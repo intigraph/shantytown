@@ -1,6 +1,6 @@
 """ephemeral — short-lived, SUPERVISED agents for one job (aegis-c01c.2).
 
-`st agent spawn --ephemeral --job review|merge|triage|task --item ID` starts an
+`st agent spawn --ephemeral --job review|merge|triage|task|apply --item ID` starts an
 agent that does one job, reports the result to the administrator and is torn
 down. docs/ephemeral-agents.md is the design; this module is the mechanism.
 
@@ -41,7 +41,7 @@ from typing import Callable
 from . import job_profiles
 
 PREFIX = "eph-"
-JOBS = job_profiles.KINDS
+JOBS = job_profiles.SPAWN_KINDS
 #: "enqueued" (aegis-1jtb): the guarded merge ADDED the PR to the forge's merge
 #: queue and it has not landed. Appended, so the legacy prefix stays stable.
 VERDICTS = job_profiles.VERDICTS
@@ -692,6 +692,8 @@ class Request:
     # Attribution of a Chaski-started job, {"requester": "chaski", "source":
     # "chaski:<condition>"}; None for a hand spawn. It grants nothing.
     recruit: dict | None = None
+    limit: str | None = None
+    tags: str | None = None
 
 
 def validate(req: Request) -> None:
@@ -705,6 +707,11 @@ def validate(req: Request) -> None:
     if req.repo is not None and (not _REPO.fullmatch(req.repo) or any(
             part in (".", "..") for part in req.repo.split("/"))):
         raise Refused("--repo must be owner/name")
+    if req.job == "apply":
+        from .job_apply import validate_scope
+        validate_scope(req)
+    elif req.limit is not None or req.tags is not None:
+        raise Refused("--limit and --tags require --job apply")
     if req.job in ("review", "merge") and (not req.repo or not req.pr):
         raise Refused(f"a {req.job} job needs --repo owner/name and --pr N")
     if req.pr is not None and req.pr < 1:
@@ -1011,6 +1018,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "workspace": None, "worktree_of": None, "result": None,
         "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
     }
+    if req.job == "apply":
+        record.update(limit=req.limit, tags=req.tags)
     if req.recruit is not None:
         record["recruit"] = dict(req.recruit)
 
@@ -2870,6 +2879,11 @@ If the relevant row is unavailable, report the evidence gap as UNKNOWN. Never in
 
 
 _JOBS = {
+    "apply": """JOB: scoped deployment of {repo} at {head}, limit={limit} tags={tags}.
+Run exactly once: st agent spawn --run-apply
+Report the printed before -> after recap. Only a successful verified run permits done.
+On any hold, refusal, missing key, failure or uncertainty report blocked to the lead.
+Never retry, change scope, obtain credentials or invoke deployment tools directly.""",
     "review": """JOB: an INDEPENDENT, NON-AUTHOR review of {repo}#{pr}.
 1. Read the PR at its current head: `gh pr view {pr} --repo {repo} --json headRefOid,author,title,body,files,commits`
    and `gh pr diff {pr} --repo {repo}`. Record the head SHA you reviewed.
@@ -3249,6 +3263,8 @@ The controller posts the verdict. Landing uses the native forge helper, which in
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
                 + "\n\n" + WORKER_READ_GUIDANCE + _SLIM_REPORT.format(**fields) + findings + grant_line)
     from .job_context import render as render_context
+    if rec["job"] == "apply":
+        return first + _COMMON.format(**fields) + job_prompt.format(**fields) + grant_line
     return (first + (metadata + "\n\n" + _COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + "\n\n" + WORKER_READ_GUIDANCE + _item_block(rec) + render_context(rec.get("quipu_context"))
             + findings + grant_line)

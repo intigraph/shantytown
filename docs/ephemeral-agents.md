@@ -107,11 +107,40 @@ that spawn path; Release Please remains on its existing workflow.
 
 
 `st agent spawn --ephemeral` starts a short-lived, supervised agent for one job:
-review a PR, merge a PR, triage a red CI run, or do one small task. The
+review a PR, merge a PR, triage a red CI run, do one small task, or apply a merged change. The
 administrator or a lead manages these agents, and they report back to the
 administrator. This is step 3
 of the GitHub → quipu → chaski → st pipeline (aegis-c01c). chaski's routing
 rules call this command; the administrator or a lead can also run it by hand.
+
+## Scoped apply jobs
+
+`st agent spawn --ephemeral --job apply --item ID --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS`
+requires the current Forgejo main commit, one inventory group and explicit
+comma-separated tags. A fresh request must match a protected UID slot including
+`head`, `limit` and `tags`. Apply has no attended fallback or deferred queue.
+Sites using registry profiles must publish an apply AgentType before use.
+
+The operator freezes an additional `apply` object in the launch manifest.
+Set `identity` to `scoped`, `forge_url` to the admission forge, `dispatcher` to
+the absolute neutral execution source path ending in
+`scripts/ansible-apply-dispatch.sh`, `lock_dir` to the manual lane's shared
+lock directory and `preflight_repo` to the declared inventory checkout.
+Supply absolute executable argument arrays for these commands.
+
+- `guard` checks the job's signing readiness, operator holds, deployment policy
+  and scoped play eligibility. It receives the dispatcher's limit, tags, ref
+  and identity flags. Refuse legacy or bootstrap plays and unknown evidence.
+- Optional `stage` builds or stages the pinned artifact after admission.
+- `verify` is the stated read-only probe. Print a short, non-secret measurement
+  before and after. Exit nonzero for an unacceptable result.
+
+The job runs `st agent spawn --run-apply` once. It checks its own Shuttle key
+and guard, measures the baseline, stages if configured, then uses the same
+dispatcher for rehearsal and confirmation. The dispatcher retains CI, scope,
+locking and rehearsal checks. A failed leg or hold stops the sequence. Report
+the before and after measurements or the blocked step to the lead. Reconcile
+uncertain effects before considering any new request.
 
 ## Terminal reconciliation (staged, disabled by default)
 

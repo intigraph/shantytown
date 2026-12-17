@@ -30,7 +30,7 @@ class _JobName:
     @staticmethod
     def fullmatch(name):
         from .ephemeral import is_job_name
-        return is_job_name(name, 'review', 'merge', 'triage', 'task')
+        return is_job_name(name, 'review', 'merge', 'triage', 'task', 'apply')
 
 
 _NAME = _JobName()
@@ -85,7 +85,8 @@ def validate_manifest(spec, name, *, allow_identity=False):
     """Shared data-only validation for reviewed renderers and protected loading."""
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise IdentityError('invalid registered job principal')
-    schemas = (FIELDS, IDENTITY_FIELDS) if allow_identity else (FIELDS,)
+    fields = FIELDS | {'apply'} if name.startswith('eph-apply-') else FIELDS
+    schemas = (fields, IDENTITY_FIELDS) if allow_identity else (fields,)
     if (not isinstance(spec, dict) or set(spec) not in schemas or type(spec['version']) is not int or spec['version'] != 1
             or spec['principal'] != name):
         raise IdentityError('invalid job manifest schema')
@@ -114,6 +115,10 @@ def validate_manifest(spec, name, *, allow_identity=False):
     if spec['harness'] not in ('codex', 'claude') or not isinstance(spec['request'], dict):
         raise IdentityError('invalid job request/harness')
     expected = {'job', 'item', 'repo', 'pr', 'checkout', 'head', 'request_id'}
+    if name.startswith('eph-apply-'):
+        from .job_apply import validate_policy
+        expected.update(('limit', 'tags'))
+        validate_policy(spec)
     if set(spec['request']) != expected or not name.startswith('eph-' + str(spec['request']['job']) + '-'):
         raise IdentityError('job principal/request mismatch')
     if (Path(spec['controller_root']).is_relative_to(Path(spec['root']))
@@ -141,7 +146,10 @@ def validate_manifest(spec, name, *, allow_identity=False):
 
 
 def request_fields(req):
-    return {key: getattr(req, key) for key in ('job', 'item', 'repo', 'pr', 'checkout', 'head', 'request_id')}
+    keys = ('job', 'item', 'repo', 'pr', 'checkout', 'head', 'request_id')
+    if req.job == 'apply':
+        keys += ('limit', 'tags')
+    return {key: getattr(req, key) for key in keys}
 
 
 def inventory():

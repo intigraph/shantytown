@@ -2198,7 +2198,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_despite_hold(nw)
 
     # aegis-c01c.2: ephemeral, administrator-managed agents for one job.
-    sp = leaf("spawn", help="ephemeral agent for one job (review, merge, triage, task), "
+    sp = leaf("spawn", help="ephemeral agent for one job (review, merge, triage, task, apply), "
                             "managed by the administrator or a lead; docs/ephemeral-agents.md")
     sp_mode = sp.add_mutually_exclusive_group(required=True)
     sp_mode.add_argument("--ephemeral", action="store_true",
@@ -2261,7 +2261,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--workflow-run", help="recruit the next hosted performer from a pinned run IRI")
     sp_mode.add_argument("--agent-types", action="store_true", help="project packaged AgentTypes; --dry-run prints exact Turtle")
     sp.add_argument("--project-via", nargs="+", help="governed graph-extract/Camayoc command accepting Turtle on stdin")
-    sp.add_argument("--job", choices=("review", "merge", "triage", "task"))
+    sp.add_argument("--job", choices=("review", "merge", "triage", "task", "apply"))
+    sp.add_argument("--ref", dest="apply_ref", help="apply the exact merged main SHA")
+    sp.add_argument("--limit", help="apply to one inventory group")
+    sp.add_argument("--tags", help="comma-separated apply tags")
+    sp_mode.add_argument("--run-apply", action="store_true", help="execute the protected apply request")
     sp.add_argument("--item", help="the work item this job reports on")
     sp.add_argument("--priority", type=int, default=None,
                     help="queue priority if over cap, 0 highest (default: the item's)")
@@ -5653,6 +5657,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if not isinstance(recruitment, Admission):
             print('  refused: controller admission context required', file=sys.stderr)
             return REFUSED
+    if getattr(a, "run_apply", False):
+        from . import job_apply
+        if a.dry_run:
+            return REFUSED
+        return OK if job_apply.execute() else REFUSED
     if a.report:
         from . import job_launch
         from .actor_identity import IdentityError
@@ -6065,10 +6074,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     "a task job needs --repo OWNER/NAME (and --checkout PATH for a "
                     "non-default clone); no ticket was queued"
                     + ("; --checkout without --repo names no repository" if a.checkout else ""))
+            if a.job != "apply" and getattr(a, "apply_ref", None) is not None:
+                raise eph.Refused("--ref requires --job apply")
+            if a.job == "apply" and a.head is not None:
+                raise eph.Refused("use --ref for apply")
             head, request_id = a.head, None
             req = eph.Request(job=a.job, item=a.item, harness=a.harness, repo=a.pr_repo,
                               pr=a.pr, checkout=str(a.checkout) if a.checkout else None,
-                              head=head if a.job in ("task", "merge", "triage", "review") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
+                              head=a.apply_ref if a.job == "apply" else head, request_id=request_id,
+                              limit=getattr(a, "limit", None), tags=getattr(a, "tags", None),
                               track=getattr(a, "track", None))
             import dataclasses
             req = dataclasses.replace(req, forge=_request_forge(req, policy, cfg=cfg))
@@ -6175,6 +6189,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise TriagePreflightDeferred(str(error)) from error
                 raise
 
+        if req.job == "apply":
+            from . import job_apply
+            eph.validate(req)
+            if preflight_overrides:
+                raise eph.Refused("apply refuses preflight overrides")
+            job_apply.require_merged(req, preflight_api)
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
             info = preflight_api(f"repos/{req.repo}/pulls/{req.pr}")
@@ -6219,6 +6239,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         unattended = admin_dangerous if policy.unattended is None else policy.unattended
         if (recruiter_scope is not None or recruitment is not None) and not unattended:
             raise eph.Refused('scoped recruitment requires a separate protected job UID, never attended identity sharing')
+        if req.job == "apply" and not unattended:
+            raise eph.Refused("apply requires a distinct protected job UID")
         if unattended and not policy.unattended_uid_ready:
             raise eph.Refused("unattended ephemeral launches are gated: "
                               "ephemeral.unattended_uid_ready is false; "
@@ -6261,6 +6283,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 uid_launch = job_launch.select(req, root=a.root,
                     harness=eph.harness_for(req, policy),
                     used=eph.ledger_names(a.root), native_probe=not a.dry_run)
+                if req.job == "apply":
+                    from .deployment_values import forge_value
+                    forge = forge_value("URL", cfg.env if _spawn_forge_files(cfg) else None)
+                    if uid_launch[0]["apply"]["forge_url"].rstrip("/") != forge.rstrip("/"):
+                        raise eph.Refused("dispatcher forge differs from merged ref authority")
             except (IdentityError, OSError, ValueError, subprocess.SubprocessError) as error:
                 raise eph.Refused("protected job UID admission failed: " + type(error).__name__) from None
         if recruiter_scope is not None and (uid_launch is None or uid_launch[0]['uid'] == recruiter_scope.uid):
@@ -6979,6 +7006,8 @@ def _spawn_item_state(a, item) -> str:
 def _spawn_enqueue(a, req, policy, actor, over) -> int:
     """Over cap: queue a ticket instead of refusing. Caller holds the ledger lock."""
     from . import ephemeral as eph
+    if req.job == "apply":
+        raise eph.Refused("apply capacity unavailable; scope cannot be queued for later execution")
     if eph.source_job({"job": req.job, "pr": req.pr, "repo": req.repo}) and req.repo:
         import dataclasses
         shared = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
