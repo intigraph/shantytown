@@ -139,10 +139,12 @@ def test_input_refusal_has_no_output(inputs, tmp_path, fault):
 
 def test_bound_slot_matches_only_its_episode(inputs, monkeypatch):
     from shantytown import job_launch
-    from shantytown.investigate_alert import episode_id
-
     identity, launch, alert = inputs
-    launch['request']['request_id'] = episode_id(alert)
+    launch['request']['request_id'] = 'e' * 64
+    for bad in ('E' * 64, 'e' * 63, 7):
+        with pytest.raises(IdentityError):
+            job.compile_bindings(identity, dict(launch, request=dict(
+                launch['request'], request_id=bad)), alert)
     bindings, proof = job.compile_bindings(*inputs)
     spec = dict(identity, **bindings[identity['principal']])
     assert spec['argv'][-1] == job.frozen_prompt(alert)
@@ -153,10 +155,7 @@ def test_bound_slot_matches_only_its_episode(inputs, monkeypatch):
     options = dict(root=launch['controller_root'], harness=launch['harness'],
                    used=set(), native_probe=False)
     assert job_launch.select(job.Request(**launch['request']), **options) == (spec, 'digest')
-    changed = dict(alert, onset_utc='2026-11-14T19:08:22.353000001Z')
-    with pytest.raises(IdentityError):
-        job.compile_bindings(identity, launch, changed)
-    other = dict(launch['request'], request_id=episode_id(changed))
+    other = dict(launch['request'], request_id='f' * 64)
     with pytest.raises(IdentityError):
         job_launch.select(job.Request(**other), **options)
 
@@ -164,10 +163,8 @@ def test_bound_slot_matches_only_its_episode(inputs, monkeypatch):
 def test_native_alert_never_resolves_jobs_or_inherits_forge(inputs, monkeypatch):
     import os
     from shantytown import actor_identity, credentials, job_forgejo_auth, job_launch
-    from shantytown.investigate_alert import episode_id
-
     identity, launch, alert = inputs
-    launch['request']['request_id'] = episode_id(alert)
+    launch['request']['request_id'] = 'e' * 64
     bindings, _ = job.compile_bindings(*inputs)
     spec = dict(identity, **bindings[identity['principal']])
     observed = []
@@ -185,8 +182,7 @@ def test_native_alert_never_resolves_jobs_or_inherits_forge(inputs, monkeypatch)
     monkeypatch.setattr(os, 'chdir', lambda path: None)
     monkeypatch.setattr(os, 'closerange', lambda *args: None)
     monkeypatch.setattr(os, 'execve', lambda path, argv, env: observed.append((argv, env)))
-    for key, value in [('request_id', None), ('request_id', '0' * 64),
-                       ('item', 'other'), ('repo', 'o/n')]:
+    for key, value in [('request_id', None), ('item', 'other'), ('repo', 'o/n')]:
         with pytest.raises(IdentityError):
             job_launch.execute(dict(spec, request=dict(spec['request'], **{key: value})))
     with pytest.raises(IdentityError):
@@ -222,3 +218,25 @@ def test_shell_delivery_refuses_before_legacy_or_generic_credentials(tmp_path, m
             credentials.wrap(card, 'example', tmp_path)
         assert credentials.main(['--root', str(tmp_path), '--name', card.name,
                                  '--command', 'example']) == 1
+
+
+def test_slot_request_id_is_bound_only_by_the_job_record(inputs):
+    from shantytown import investigate_alert as alerts
+    from shantytown.ephemeral import Refused
+
+    identity, launch, alert = inputs
+    launch['request']['request_id'] = 'e' * 64
+    bindings, _ = job.compile_bindings(*inputs)
+    spec = dict(identity, **bindings[identity['principal']])
+    hint = dict(reason=alerts.REASON, job='triage', alert_identity=alert, revision=1,
+                event_id='e' * 64)
+    record = dict(name=spec['principal'], harness=spec['harness'], job='triage',
+                  item=alert['item'], request_id='e' * 64, alert_event=hint,
+                  source=alerts.SOURCE, requester='pool', ticket='q-fixture',
+                  recruit={'requester': 'chaski', 'source': alerts.SOURCE},
+                  alert_drainer='boss', spawned_by='boss', alert_graph='board')
+    assert alerts.verify_slot(spec, record)
+    for change in (dict(request_id='f' * 64, alert_event=dict(hint, event_id='f' * 64)),
+                   dict(alert_graph=None)):
+        with pytest.raises((IdentityError, Refused)):
+            alerts.verify_slot(spec, record | change)

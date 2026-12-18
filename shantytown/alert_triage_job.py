@@ -114,9 +114,13 @@ def compile_bindings(identity, launch, source):
             or launch['review'] is not None):
         raise IdentityError('triage must bind only the original alert carrier')
     if request['request_id'] is not None:
-        from .investigate_alert import episode_id
-        if request['request_id'] != episode_id(alert):
-            raise IdentityError('triage request does not match the alert episode')
+        # The producer owns the request ID. The controller reservation binds
+        # it to this episode before launch, so only its form is checked here.
+        from .investigate_alert import episode
+        episode(alert)
+        if (not isinstance(request['request_id'], str)
+                or not re.fullmatch(r'[0-9a-f]{64}', request['request_id'])):
+            raise IdentityError('triage request ID must be a 64-hex producer ID')
     argv = launch['argv']
     if (not isinstance(argv, list) or len(argv) < 2
             or argv[-1] != PROMPT_MARKER or argv.count(PROMPT_MARKER) != 1

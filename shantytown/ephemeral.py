@@ -1107,7 +1107,10 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                 release(root, t["id"], recovered=True)
                 lines.append(f"{t['id']}: claimer gone before launch; back in the queue")
     for t in tickets(root):
-        if not selected(t):
+        # An alert ticket keeps an exclusive intent reservation. Expiring the
+        # ticket would leave that reservation behind and hold every replay, so
+        # a capacity hold keeps it queued for the next fresh recheck.
+        if not selected(t) or alert_ids is not None:
             continue
         if t.get("state") == QUEUED and now - t["enqueued_at"] >= QUEUE_TTL_S:
             lines.append(drop(root, t["id"], "expired after 24h", now))
@@ -1118,7 +1121,6 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         # Claiming would only bounce off plan()'s disk gate and requeue.
         return None, lines + [disk_hold + "; nothing launched"]
     # Disabling alerts must also hold existing claims and queued tickets.
-    # Do not expire or recover a ticket with an unresolved alert intent.
     candidates = route([t for t in tickets(root) if selected(t)], live(root), cap=cap,
                        harness_caps=harness_caps or {}, shares=shares or {},
                        job_caps=job_caps or {})

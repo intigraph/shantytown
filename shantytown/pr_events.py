@@ -337,8 +337,8 @@ def thread_prompt(rec: dict) -> str:
 
 
 def is_alert(ev: dict) -> bool:
-    from .investigate_alert import REASON, WIRE_REASON
-    return ev.get("reason") in (REASON, WIRE_REASON)
+    from .investigate_alert import REASON
+    return ev.get("reason") == REASON
 
 
 def parse(line: str) -> dict:
@@ -351,8 +351,10 @@ def parse(line: str) -> dict:
     if not isinstance(ev, dict):
         raise ValueError("not a JSON object")
     if is_alert(ev) or "alert_identity" in ev:
-        from .investigate_alert import parse_action
-        return parse_action(ev)
+        # Only the normalized job request is accepted; producer wire shapes
+        # stay with the producer.
+        from .investigate_alert import parse_hint
+        return parse_hint(ev)
     if is_main_red(ev):
         return _parse_main_red(ev)
     if is_thread(ev):

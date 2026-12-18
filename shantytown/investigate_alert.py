@@ -12,8 +12,8 @@ from .alert_triage_job import alert_input
 from .actor_identity import IdentityError
 
 
-def episode_id(identity):
-    """Hash the bridge episode independently of item edits and poll time."""
+def episode(identity):
+    """The bridge episode, independent of item edits and poll time."""
     alert_input(identity)
     kind = identity['fingerprint_kind']
     if kind != 'escalation-bridge':
@@ -21,12 +21,20 @@ def episode_id(identity):
     # Strip insignificant zeros without collapsing sub-microsecond onsets.
     base, _, fraction = identity['onset_utc'][:-1].partition('.')
     fraction = fraction.rstrip('0')
-    onset = base + ('.' + fraction if fraction else '') + 'Z'
-    body = json.dumps([kind, identity['fingerprint'], onset], separators=(',', ':'))
-    return hashlib.sha256(('chaski.investigate-unacked/v1\n' + body).encode()).hexdigest()
+    return kind, identity['fingerprint'], base + ('.' + fraction if fraction else '') + 'Z'
 
 
-def eligible(identity, request_id, observation, *, now_ns, interval_ns):
+def episode_key(identity):
+    """Name this controller's one reservation per episode.
+
+    The producer's event ID scheme belongs to the producer. A local key keeps a
+    second event ID for the same episode from reserving a second job here.
+    """
+    body = json.dumps(list(episode(identity)), separators=(',', ':'))
+    return hashlib.sha256(('shantytown.alert-episode/v1\n' + body).encode()).hexdigest()
+
+
+def eligible(identity, observation, *, now_ns, interval_ns):
     """Recheck a normalized generation at admission and again at dequeue.
 
     Times are UTC Unix nanoseconds. The observation must describe the unique
@@ -36,8 +44,7 @@ def eligible(identity, request_id, observation, *, now_ns, interval_ns):
         return False
     current = observation.get('identity')
     try:
-        if (episode_id(identity) != request_id or episode_id(current) != request_id
-                or identity['item'] != current['item']):
+        if episode(identity) != episode(current) or identity['item'] != current['item']:
             return False
     except IdentityError:
         return False
@@ -66,38 +73,25 @@ def _start_ns(identity):
 
 
 REASON = 'investigate-unacked'
-WIRE_REASON = 'investigate-alert'
-
-
-def parse_action(event):
-    """Normalize the producer action without trusting its timestamp as evidence."""
-    if event.get('reason') != WIRE_REASON:
-        return parse_hint(event)
-    if (set(event) != {'reason', 'job', 'alert_identity', 'revision', 'event_id',
-                       'item', 'observed_ns'}
-            or type(event['observed_ns']) is not int or event['observed_ns'] <= 0
-            or type(event['alert_identity']) is not list or len(event['alert_identity']) != 3):
-        raise ValueError('invalid investigate alert action')
-    kind, fingerprint, onset = event['alert_identity']
-    identity = dict(version=1, item=event['item'], fingerprint_kind=kind,
-                    fingerprint=fingerprint, onset_utc=onset)
-    return parse_hint(dict(reason=REASON, job=event['job'], alert_identity=identity,
-                           revision=event['revision'], event_id=event['event_id']))
-
 
 
 def parse_hint(event):
-    """Validate only episode identity. A hint never supplies live authority."""
+    """Validate a normalized job request. A hint never supplies live authority.
+
+    The producer owns its event ID scheme and wire shape, so the ID is opaque
+    here and the producer must send this normalized request.
+    """
+    import re
     if (set(event) != {'reason', 'job', 'alert_identity', 'revision', 'event_id'}
             or event['reason'] != REASON or event['job'] != 'triage'
-            or type(event['revision']) is not int or not 0 < event['revision'] < 2**53):
+            or type(event['revision']) is not int or not 0 < event['revision'] < 2**53
+            or type(event['event_id']) is not str
+            or not re.fullmatch(r'[0-9a-f]{64}', event['event_id'])):
         raise ValueError('invalid investigate alert envelope')
     try:
-        expected = episode_id(event['alert_identity'])
+        episode(event['alert_identity'])
     except IdentityError as exc:
         raise ValueError('invalid investigate alert identity') from exc
-    if event['event_id'] != expected:
-        raise ValueError('investigate alert episode mismatch')
     return event
 
 
@@ -177,8 +171,8 @@ def bind_request(req, ticket, intent, *, authenticate, role_of):
     return replace(req, request_id=ticket['request_id'])
 
 
-def attribute_job(record, ticket):
-    """Carry verified ticket attribution into the job counted by the metric."""
+def attribute_job(record, ticket, graph):
+    """Carry verified ticket attribution and the proven board into the job."""
     from . import ephemeral as eph
     from .recruit import REQUESTER
 
@@ -188,8 +182,11 @@ def attribute_job(record, ticket):
             or ticket.get('requester') != REQUESTER or ticket.get('source') != SOURCE
             or ticket.get('recruit') != {'requester': 'chaski', 'source': SOURCE}):
         raise eph.Refused('alert attribution conflicts with planned job')
+    if type(graph) is not str or not graph:
+        raise eph.Refused('alert board unproven')
     record.update(requester=REQUESTER, recruit=dict(ticket['recruit']), source=SOURCE,
-                  alert_drainer=ticket['alert_drainer'], alert_event=ticket['alert_event'])
+                  alert_drainer=ticket['alert_drainer'], alert_event=ticket['alert_event'],
+                  alert_graph=graph)
 
 
 def _check_current(event, read_current):
@@ -206,18 +203,19 @@ def _check_current(event, read_current):
             or owner.get('open') is not True or owner.get('reportable') is not True
             or type(owner.get('keeper')) is not str or not owner['keeper'].strip()
             or owner.get('assignee') != owner['keeper']
+            or type(owner.get('graph')) is not str or not owner['graph']
             or type(row) is not dict or row.get('keeper') != owner['keeper']
-            or not eligible(identity, event['event_id'], row, now_ns=now_ns,
-                            interval_ns=interval_ns)):
+            or not eligible(identity, row, now_ns=now_ns, interval_ns=interval_ns)):
         raise Refused('alert owner or observation no longer eligible')
-    return owner['keeper']
+    return owner['keeper'], owner['graph']
 
 
-def _intent_bytes(ticket, keeper):
-    # Only lease fields may change across a claim or release.
+def _intent_bytes(ticket, keeper, graph):
+    # Only lease fields may change across a claim or release. The graph pins
+    # the board: another board can reuse the same item ID.
     frozen = {k: v for k, v in ticket.items()
               if k not in ('state', 'claimed_by', 'claimed_at', 'recoveries', 'not_before')}
-    return json.dumps(dict(version=1, keeper=keeper, ticket=frozen),
+    return json.dumps(dict(version=2, keeper=keeper, graph=graph, ticket=frozen),
                       sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
 
 
@@ -226,6 +224,7 @@ def check_intent(root, ticket, *, authenticate, role_of, read_current, reserve=F
 
     The deployment must supply a private controller-owned directory under
     the trusted root. A crash leaving even a partial file holds this episode.
+    Returns the intent with the board graph proven at admission.
     """
     from . import ephemeral as eph
 
@@ -233,13 +232,13 @@ def check_intent(root, ticket, *, authenticate, role_of, read_current, reserve=F
     intent = dict(event=event, drainer=ticket.get('alert_drainer'), ticket_id=ticket.get('id'))
     verify_ticket(ticket, intent, authenticate=authenticate, role_of=role_of)
     try:
-        keeper = _check_current(event, read_current)
-        expected = _intent_bytes(ticket, keeper)
-        name = event['event_id'] + '.json'
+        keeper, graph = _check_current(event, read_current)
+        expected = _intent_bytes(ticket, keeper, graph)
+        name = episode_key(event['alert_identity']) + '.json'
         _private_record(root, name, expected, reserve)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, IdentityError) as exc:
         raise eph.Refused('cannot establish unique alert intent') from exc
-    return intent
+    return dict(intent, graph=graph)
 
 
 def _private_record(root, name, expected, reserve):
@@ -287,6 +286,7 @@ def job_identity(record):
             or record.get('job') != 'triage' or record.get('item') != identity['item']
             or record.get('request_id') != event['event_id']
             or not record.get('alert_drainer') or record.get('spawned_by') != record['alert_drainer']
+            or type(record.get('alert_graph')) is not str or not record['alert_graph']
             or not record.get('ticket') or not eph.is_ephemeral_name(record.get('name') or '')
             or any(record.get(k) is not None for k in ('repo', 'pr', 'head', 'checkout'))):
         raise eph.Refused('unbound alert job')
@@ -295,10 +295,24 @@ def job_identity(record):
 
 def check_job(root, record, *, reserve=False):
     """Permit one job per reservation, retaining the binding after teardown."""
-    job_identity(record)
-    fields = ('name', 'ticket', 'alert_event', 'alert_drainer', 'harness', 'request_id', 'item')
+    identity = job_identity(record)
+    fields = ('name', 'ticket', 'alert_event', 'alert_drainer', 'alert_graph', 'harness',
+              'request_id', 'item')
     expected = json.dumps({k: record[k] for k in fields}, sort_keys=True).encode()
-    _private_record(root, record['request_id'] + '.job.json', expected, reserve)
+    _private_record(root, episode_key(identity) + '.job.json', expected, reserve)
+
+
+def check_board(root, record, tracker):
+    """Every board write for an alert job must reach the board proven at admission."""
+    from .ephemeral import Refused
+    check_job(root, record)
+    try:
+        graph = tracker.prove_store().graph
+    except Exception as exc:
+        raise Refused('alert evidence board unproven') from exc
+    if type(graph) is not str or graph != record['alert_graph']:
+        raise Refused('alert evidence board changed since admission')
+    return tracker
 
 
 def bound_triage(request):
@@ -323,13 +337,16 @@ def verify_slot(spec, record=None):
         return False
     try:
         identity = json.loads(prompt.split(marker, 1)[1])
+        episode(identity)
         if (not bound_triage(request) or prompt != frozen_prompt(identity)
-                or request['request_id'] != episode_id(identity)
+                or not isinstance(request['request_id'], str)
                 or request['item'] != identity['item']
                 or any(request.get(k) is not None for k in ('repo', 'pr', 'head', 'checkout'))
                 or spec.get('review') is not None):
             raise IdentityError('alert slot scope mismatch')
+        # The opaque request ID is bound to this episode only by the record.
         if record is not None and (job_identity(record) != identity
+                                   or record['request_id'] != request['request_id']
                                    or record['name'] != spec['principal']
                                    or record['harness'] != spec['harness']):
             raise IdentityError('alert slot job mismatch')
@@ -381,9 +398,10 @@ def current_reader(root, tracker, event):
             observed_identity = dict(identity, item=row['item'], onset_utc=row['startsAt'])
             window = row['ack_window_s']
             if (row['active'] is not True or type(window) is not int or window <= 0
-                    or episode_id(observed_identity) != event['event_id']):
+                    or episode(observed_identity) != episode(identity)):
                 raise Refused('inactive or changed alert episode')
             board = dict(item=owner.id, episode=event['event_id'], revision=owner.revision,
+                         graph=graph,
                          open=owner.status == 'open', assignee=owner.assignee,
                          keeper=row['keeper'], reportable=bool(owner.issue_type)
                          and owner.issue_type != 'ops')

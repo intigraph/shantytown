@@ -61,23 +61,31 @@ def _write(path, *events):
 # --- investigate alert events
 
 def _alert_hint(item='it-1', fingerprint='0123456789ab'):
-    from shantytown.investigate_alert import episode_id
+    import hashlib
     identity = dict(version=1, item=item, fingerprint_kind='escalation-bridge',
                     fingerprint=fingerprint, onset_utc='2026-01-01T00:00:00Z')
+    # Any 64-hex producer ID: shantytown never derives or recomputes it.
     return dict(reason='investigate-unacked', job='triage', alert_identity=identity,
-                revision=1, event_id=episode_id(identity))
+                revision=1, event_id=hashlib.sha256(fingerprint.encode()).hexdigest())
+
+
+def _intents(root, event, suffix='.json'):
+    from shantytown.investigate_alert import episode_key
+    return root / 'alert-intents' / (episode_key(event['alert_identity']) + suffix)
 
 
 @pytest.mark.parametrize('bad', [dict(repo='o/n'), dict(pr=None), dict(job='review'),
                                  dict(alert_identity=None), dict(revision=True),
-                                 dict(reason='ci-red'), dict(event_id='0' * 64)])
+                                 dict(reason='ci-red'), dict(event_id='0' * 63),
+                                 dict(reason='investigate-alert', observed_ns=1)])
 def test_alert_hint_refuses_conflicting_fields(bad):
     with pytest.raises(ValueError):
         pe.parse(json.dumps(_alert_hint() | bad))
 
 
-@pytest.mark.parametrize('case', ['fire', 'queued', 'lost-intent', 'acked', 'stale', 'wrong-owner',
-                                  'wrong-graph', 'duplicate', 'unsafe', 'early'])
+@pytest.mark.parametrize('case', ['fire', 'queued', 'expired', 'lost-intent', 'switched-board',
+                                  'acked', 'stale', 'wrong-owner', 'wrong-graph', 'duplicate',
+                                  'unsafe', 'early', 'wire'])
 def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
     import time
     from types import SimpleNamespace
@@ -88,7 +96,8 @@ def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
     tracker = cli._tracker(cli._parse_args(['--root', str(root), 'agent', 'spawn', '--list']))
     item = SimpleNamespace(id='it-1', status='open', assignee='other' if case == 'wrong-owner' else 'ops',
                            revision=3, priority=2, issue_type='task')
-    monkeypatch.setattr(tracker, 'prove_store', lambda: SimpleNamespace(graph='board'), raising=False)
+    board = dict(graph='board')
+    monkeypatch.setattr(tracker, 'prove_store', lambda: SimpleNamespace(**board), raising=False)
     monkeypatch.setattr(tracker, 'get', lambda _: item)
     monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
     (root / 'alert-intents').mkdir(mode=0o700)
@@ -106,15 +115,19 @@ def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
     path = root / 'investigate-alert.json'
     path.write_text(json.dumps(generation))
     path.chmod(0o666 if case == 'unsafe' else 0o600)
-    action = dict(event, reason='investigate-alert', item='it-1', observed_ns=now,
-                  alert_identity=[row['kind'], row['fingerprint'], row['startsAt']])
+    action = event
+    if case == 'wire':
+        # A producer wire shape is the producer's contract, never accepted here.
+        action = dict(event, reason='investigate-alert', item='it-1', observed_ns=now,
+                      alert_identity=[row['kind'], row['fingerprint'], row['startsAt']])
     stream = _write(tmp_path / 'events', action, dict(action, revision=2))
     args = ('--drain-events', str(stream), '--investigate-alerts')
-    if case not in ('fire', 'queued', 'lost-intent'):
-        assert _st(root, *args) == cli.CANNOT_TELL
+    if case not in ('fire', 'queued', 'expired', 'lost-intent', 'switched-board'):
+        assert _st(root, *args) != cli.OK
         assert not launched and not eph.tickets(root)
+        assert not list((root / 'alert-intents').iterdir())
         return
-    if case in ('queued', 'lost-intent'):
+    if case in ('queued', 'expired', 'lost-intent', 'switched-board'):
         original = eph.routing
         monkeypatch.setattr(eph, 'routing', lambda p: dict(original(p), cap=0))
         assert _st(root, *args) == cli.OK
@@ -122,10 +135,24 @@ def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
         monkeypatch.setattr(eph, 'routing', original)
         assert _st(root, '--drain') == cli.OK
         assert not launched
+        if case == 'expired':
+            # The capacity hold outlived the queue TTL before the replay.
+            claim = eph.claim_next
+            monkeypatch.setattr(eph, 'claim_next', lambda r, **kw: claim(
+                r, **dict(kw, now=kw['now'] + eph.QUEUE_TTL_S + 1)))
         if case == 'lost-intent':
-            (root / 'alert-intents' / (action['event_id'] + '.json')).unlink()
+            _intents(root, action).unlink()
             assert _st(root, *args) == cli.CANNOT_TELL
             assert not launched and not eph.records(root)
+            return
+        if case == 'switched-board':
+            # Another board reuses the item ID and publishes a matching snapshot.
+            board['graph'] = 'board-2'
+            path.write_text(json.dumps(dict(generation, graph='board-2')))
+            path.chmod(0o600)
+            assert _st(root, *args) == cli.CANNOT_TELL
+            assert not launched and not eph.records(root)
+            assert len(eph.tickets(root)) == 1
             return
     for _ in range(2):
         assert _st(root, *args) == cli.OK
@@ -134,10 +161,13 @@ def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
     assert job['recruit']['requester'] == 'chaski'
     assert len(launched) == 1 and not eph.tickets(root)
 
-    _write(stream, dict(action, item='it-2'))
-    assert _st(root, *args) == cli.CANNOT_TELL
+    assert job['alert_graph'] == 'board'
+    moved = dict(action, alert_identity=dict(action['alert_identity'], item='it-2'))
+    for replay in (moved, dict(action, event_id='f' * 64)):
+        _write(stream, replay)
+        assert _st(root, *args) == cli.CANNOT_TELL
     _write(stream, action)
-    (root / 'alert-intents' / (action['event_id'] + '.job.json')).unlink()
+    _intents(root, action, '.job.json').unlink()
     assert _st(root, *args) == cli.CANNOT_TELL
     assert len(launched) == 1 and not eph.tickets(root)
 
@@ -172,7 +202,8 @@ def test_alert_history_and_input_cannot_mask_pr_replay(store, tmp_path):
 
 @pytest.mark.parametrize('late_ack,unproven', [
     (False, None), (True, None), (False, 'summary'), (False, 'child'), (False, 'rebound'),
-    (False, 'wrong_parent'), (False, 'assigned'),
+    (False, 'wrong_parent'), (False, 'assigned'), (False, 'other-board'),
+    (False, 'board-after-child'),
 ])
 def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch, late_ack, unproven):
     from shantytown.investigate_alert import build_ticket
@@ -185,7 +216,7 @@ def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch, lat
         calls.append(item)
         now = 1800000000000000000
         owner = dict(item=item, episode=event['event_id'], revision=2, open=True,
-                     reportable=True, keeper='ops', assignee='ops')
+                     reportable=True, keeper='ops', assignee='ops', graph='board')
         row = dict(identity=event['alert_identity'], keeper='ops', complete=True,
                    unique=True, firing=True, ack_known=True, owner_open=True,
                    acked=late_ack and len(calls) >= 3, suppressed=False, adopted=False,
@@ -237,6 +268,7 @@ def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch, lat
     assert job['recruit']['requester'] == 'chaski'
     assert job['source'] == job['recruit']['source'] == 'chaski:investigate-alert'
     assert job['request_id'] == event['event_id']
+    from types import SimpleNamespace
     from shantytown import investigate_alert, job_evidence
     from shantytown.files import FilesTracker
     prompt = cli._spawn_job_prompt(job)
@@ -244,11 +276,20 @@ def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch, lat
     assert event['alert_identity']['fingerprint'] in prompt
     with pytest.raises(eph.Refused):
         investigate_alert.check_job(root, job, reserve=True)
+    assert job['alert_graph'] == 'board'
     board = root / 'fixture-items'
     board.mkdir()
     original = board / 'it-1.json'
     original.write_text(json.dumps(dict(assignee='ops')))
-    monkeypatch.setattr(cli, '_tracker', lambda a: FilesTracker(board))
+    graphs = {board: 'board'}
+
+    def proven(path):
+        tracker = FilesTracker(path)
+        tracker.prove_store = lambda: SimpleNamespace(graph=graphs[path])
+        return tracker
+
+    selected = [board]
+    monkeypatch.setattr(cli, '_tracker', lambda a: proven(selected[0]))
     create = cli._spawn_result_evidence(ns)
     for change in (dict(item='other'), dict(request_id='0' * 64), dict(ticket='changed'),
                    dict(spawned_by='other'), dict(source=None)):
@@ -261,6 +302,33 @@ def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch, lat
     def deliver():
         return job_evidence.deliver(root, job['name'], create=create,
                                     comment=cli._spawn_item_comment(ns))
+
+    if unproven in ('other-board', 'board-after-child'):
+        # A second board with the same item ID: the tracker switched after launch.
+        second = root / 'second-items'
+        second.mkdir()
+        twin = second / 'it-1.json'
+        twin.write_text(json.dumps(dict(assignee='ops')))
+        graphs[second] = 'board-2'
+        if unproven == 'other-board':
+            selected[0] = second
+        else:
+            post_summary = job_evidence.summary
+
+            def switch(*args):
+                selected[0] = second
+                return post_summary(*args)
+
+            monkeypatch.setattr(job_evidence, 'summary', switch)
+        for _ in range(2):
+            with pytest.raises((eph.Refused, RuntimeError)):
+                deliver()
+        assert set(second.iterdir()) == {twin}
+        assert json.loads(twin.read_text()) == dict(assignee='ops')
+        assert 'comments' not in json.loads(original.read_text())
+        children = set(board.glob('*.json')) - {original}
+        assert len(children) == int(unproven == 'board-after-child')
+        return
 
     if unproven == 'rebound':
         # Simulate a ledger edit after the child was verified, before the summary.

@@ -4922,25 +4922,27 @@ def _forge_full_name(slug: str) -> str | None:
     return name if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name) else None
 
 
-def _spawn_item_comment(a):
+def _post_item_comment(tracker, item_id, body):
     from .work_item import _comments, exact, comment_verified
+    exact(tracker, item_id)
+    receipt = _comments(tracker, item_id, body)
+    if not comment_verified(tracker, item_id, body, receipt):
+        raise RuntimeError("item comment readback unproven")
 
+
+def _spawn_item_comment(a):
     def comment(item_id, body):
         # Built HERE, not before: a tracker that cannot be reached must cost
         # only the comment leg, never the event or the teardown (notify()).
-        tracker = _tracker(a)
-        exact(tracker, item_id)
-        receipt = _comments(tracker, item_id, body)
-        if not comment_verified(tracker, item_id, body, receipt):
-            raise RuntimeError("item comment readback unproven")
+        _post_item_comment(_tracker(a), item_id, body)
     return comment
 
 
 def _spawn_result_evidence(a):
     from .work_item import exact
 
-    def create(rec, body):
-        tracker = _tracker(a)
+    def create(rec, body, tracker=None):
+        tracker = tracker or _tracker(a)
         # Some adapters silently ignore status on create, leaving work in triage.
         if not getattr(tracker, '_supports_closed_children', False):
             raise RuntimeError('tracker cannot create closed evidence children')
@@ -4959,8 +4961,15 @@ def _spawn_result_evidence(a):
             from .job_evidence import requires_alert_evidence
             if not requires_alert_evidence(rec):
                 return create(rec, body)
-            item = create(rec, self.alert_body(rec, body))
-            return self.verify(rec, item, body)
+            # One proven tracker carries the write and its readback.
+            tracker = self.board(rec)
+            item = create(rec, self.alert_body(rec, body), tracker)
+            return self.verify(rec, item, body, tracker)
+
+        @staticmethod
+        def board(rec):
+            from .investigate_alert import check_board
+            return check_board(a.root, rec, _tracker(a))
 
         @staticmethod
         def alert_body(rec, body):
@@ -4968,10 +4977,13 @@ def _spawn_result_evidence(a):
             check_job(a.root, rec)
             return f"Investigate alert episode {rec['request_id']}\n" + body
 
-        def verify(self, rec, item, body):
+        def post_summary(self, rec, body):
+            _post_item_comment(self.board(rec), rec['item'], body)
+
+        def verify(self, rec, item, body, tracker=None):
             from .work_item import evidence_parent_verified
             expected = self.alert_body(rec, body)
-            tracker = _tracker(a)
+            tracker = self.board(rec) if tracker is None else tracker
             exact(tracker, rec['item'])
             observed = exact(tracker, item)
             if (item == rec['item'] or observed.status != 'closed'
@@ -5871,10 +5883,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
                 if alert_bound:
-                    investigate_alert.check_intent(
+                    proven = investigate_alert.check_intent(
                         a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
                         read_current=alert_reader)
-                    investigate_alert.attribute_job(rec, ticket)
+                    investigate_alert.attribute_job(rec, ticket, proven["graph"])
                 elif (ticket.get("requester") == pool_requester
                       and (ticket.get("recruit") or {}).get("source") == chase_source):
                     rec["recruit"] = ticket["recruit"]
@@ -6418,21 +6430,29 @@ def _drain_alerts(a, events, policy, role_of):
     tracker = _tracker(a)
     readers = {}
     rc = OK
-    with eph.lock(a.root):
-        launched = {job.get("request_id"): job for job in eph.records(a.root)
-                    if alerts.alert_ticket(job)}
-        queued = {t.get("request_id"): t for t in eph.tickets(a.root) if alerts.alert_ticket(t)}
-    for event in events:
-        eid = event["event_id"]
+    def episode_of(rec):
         try:
-            if eid in launched:
-                # The episode hash deliberately excludes the board item.
-                job = launched[eid]
+            return alerts.episode_key(rec["alert_event"]["alert_identity"])
+        except Exception:  # noqa: BLE001 — a damaged record never matches a replay
+            return None
+
+    with eph.lock(a.root):
+        launched = {episode_of(job): job for job in eph.records(a.root)
+                    if alerts.alert_ticket(job)}
+        queued = {episode_of(t): t for t in eph.tickets(a.root) if alerts.alert_ticket(t)}
+    for event in events:
+        try:
+            # Keyed by the local episode: the producer's ID is opaque, and the
+            # episode deliberately excludes the board item.
+            key = alerts.episode_key(event["alert_identity"])
+            if key in launched:
+                job = launched[key]
                 alerts.check_job(a.root, job)
-                if job["item"] != event["alert_identity"]["item"]:
+                if (job["item"] != event["alert_identity"]["item"]
+                        or job["request_id"] != event["event_id"]):
                     raise eph.Refused("conflicting alert carrier")
                 continue
-            ticket = queued.get(eid)
+            ticket = queued.get(key)
             new = ticket is None
             if new:
                 item = event["alert_identity"]["item"]
@@ -6440,7 +6460,8 @@ def _drain_alerts(a, events, policy, role_of):
                 ticket, _ = alerts.build_ticket(
                     event, authenticate=_spawn_actor, role_of=role_of, harness=harness,
                     priority=exact(tracker, item).priority, now=time.time())
-            elif ticket["alert_event"]["alert_identity"] != event["alert_identity"]:
+            elif (ticket["alert_event"]["alert_identity"] != event["alert_identity"]
+                  or ticket["request_id"] != event["event_id"]):
                 raise eph.Refused("conflicting alert carrier")
             reader = alerts.current_reader(a.root, tracker, ticket["alert_event"])
             alerts.check_intent(a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
@@ -6448,7 +6469,7 @@ def _drain_alerts(a, events, policy, role_of):
             if new:
                 with eph.lock(a.root):
                     eph.enqueue(a.root, ticket)
-                queued[eid] = ticket
+                queued[key] = ticket
             readers[ticket["id"]] = reader
         except Exception as error:
             print(f"  holding investigate alert: {error}", file=sys.stderr)

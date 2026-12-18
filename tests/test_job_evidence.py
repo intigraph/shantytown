@@ -177,7 +177,7 @@ def test_alert_child_checks_stored_parent_on_seeds(monkeypatch, parent):
 
 @pytest.mark.parametrize('case', [
     'no-reservation', 'no-writer', 'moved', 'open', 'assigned', 'wrong-episode',
-    'wrong-report', 'missing-child', 'unreadable', 'valid',
+    'wrong-report', 'missing-child', 'unreadable', 'other-board', 'valid',
 ])
 def test_alert_finish_replay(tmp_path, monkeypatch, case):
     from shantytown import investigate_alert, job_evidence
@@ -187,13 +187,16 @@ def test_alert_finish_replay(tmp_path, monkeypatch, case):
     rec = _rec(tmp_path, job='triage', item=OWNER['item'], harness='codex',
                request_id=EVENT, requester='pool', alert_event=HINT, ticket='fixture',
                source=investigate_alert.SOURCE, alert_drainer='boss', spawned_by='boss',
+               alert_graph='board',
                recruit=dict(requester='chaski', source=investigate_alert.SOURCE))
     board = tmp_path / 'board'
     board.mkdir()
     tracker = FilesTracker(board)
+    tracker.prove_store = lambda: SimpleNamespace(graph='board')
     parent = tracker._path(rec['item'])
     parent.write_text('{}')
-    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    selected = [tracker]
+    monkeypatch.setattr(cli, '_tracker', lambda a: selected[0])
     args = SimpleNamespace(root=tmp_path)
     writer = cli._spawn_result_evidence(args)
     comment = cli._spawn_item_comment(args)
@@ -219,6 +222,15 @@ def test_alert_finish_replay(tmp_path, monkeypatch, case):
         assert data['parent'] == rec['item']
         if case == 'missing-child':
             child.unlink()
+        elif case == 'other-board':
+            # Same item ID on a second board: recovery must not post there.
+            second = FilesTracker(tmp_path / 'second')
+            (tmp_path / 'second').mkdir()
+            second.prove_store = lambda: SimpleNamespace(graph='board-2')
+            second._path(rec['item']).write_text('{}')
+            second._path(receipt['item']).write_text(child.read_text())
+            selected[0] = second
+            before_second = {f: f.read_text() for f in (tmp_path / 'second').iterdir()}
         elif case == 'unreadable':
             get = tracker.get
 
@@ -249,6 +261,8 @@ def test_alert_finish_replay(tmp_path, monkeypatch, case):
         errors.extend(problems)
     assert teardown == [name, name]
     assert set(board.glob('*.json')) == before
+    if case == 'other-board':
+        assert {f: f.read_text() for f in (tmp_path / 'second').iterdir()} == before_second
     comments = json.loads(parent.read_text()).get('comments', [])
     if case == 'valid':
         assert not errors

@@ -78,11 +78,18 @@ def deliver(root, name, *, create, comment):
             investigate_alert.check_job(root, current)
             if current['item'] != rec['item'] or current['request_id'] != rec['request_id']:
                 raise ephemeral.Refused('alert evidence binding changed')
+            # The summary goes through the writer so it reaches the proven board.
+            post = getattr(create, 'post_summary', None)
+            if post is None:
+                raise ephemeral.Refused('alert summary writer unavailable')
         body = summary(rec, receipt['item'])
         receipt['state'] = 'posting'
         _save(root, name, receipt)
         try:
-            comment(rec['item'], body)
+            if alert:
+                post(rec, body)
+            else:
+                comment(rec['item'], body)
         except Exception:
             receipt['state'] = 'unknown'
             _save(root, name, receipt)

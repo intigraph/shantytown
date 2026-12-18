@@ -1,32 +1,31 @@
-import hashlib
-
 import pytest
 
 from shantytown import ephemeral as eph
-from shantytown.investigate_alert import build_ticket, eligible, episode_id, verify_ticket
+from shantytown.investigate_alert import (build_ticket, eligible, episode, episode_key,
+                                          parse_hint, verify_ticket)
 
 OWNER = dict(version=1, item='example-1', fingerprint_kind='escalation-bridge',
              fingerprint='0123456789ab', onset_utc='1970-01-01T00:00:01.000000001Z')
-EVENT = hashlib.sha256(
-    b'chaski.investigate-unacked/v1\n["escalation-bridge","0123456789ab","1970-01-01T00:00:01.000000001Z"]'
-).hexdigest()
+# The producer's request ID is opaque here; any 64-hex value is a valid one.
+EVENT = 'e' * 64
 ROW = dict(identity=OWNER, sre_action='investigate', complete=True, unique=True,
            firing=True, ack_known=True, owner_open=True, acked=False,
            suppressed=False, adopted=False, test=False, canary=False,
            observed_ns=4_000_000_000, ack_deadline_ns=3_000_000_000)
 
 
-def check(row, event=EVENT):
-    return eligible(OWNER, event, row, now_ns=5_000_000_000, interval_ns=10**9)
+def check(row):
+    return eligible(OWNER, row, now_ns=5_000_000_000, interval_ns=10**9)
 
 
 def test_replay_and_precise_onset():
     assert check(ROW)
     assert check(dict(ROW, revision=23))
-    assert not check(ROW, '0' * 64)
     onset = '1970-01-01T00:00:01'
-    assert episode_id(dict(OWNER, onset_utc=onset + '.100Z')) == episode_id(
+    assert episode(dict(OWNER, onset_utc=onset + '.100Z')) == episode(
         dict(OWNER, onset_utc=onset + '.1Z'))
+    assert episode_key(dict(OWNER, item='moved')) == episode_key(OWNER)
+    assert episode_key(dict(OWNER, onset_utc=onset + 'Z')) != episode_key(OWNER)
     for change in [dict(item='example-2'), dict(onset_utc=onset + 'Z'),
                    dict(fingerprint='abcdef123456'), dict(version=True),
                    dict(fingerprint_kind='alertmanager-native', fingerprint='a' * 16)]:
@@ -56,6 +55,17 @@ def test_boundaries(change):
 
 HINT = dict(reason='investigate-unacked', job='triage', alert_identity=OWNER,
             revision=2, event_id=EVENT)
+
+
+@pytest.mark.parametrize('change', [
+    dict(event_id='E' * 64), dict(event_id='e' * 63), dict(event_id=None),
+    dict(reason='investigate-alert'), dict(observed_ns=1), dict(item=OWNER['item']),
+    dict(alert_identity=['escalation-bridge', OWNER['fingerprint'], OWNER['onset_utc']]),
+])
+def test_only_the_normalized_request_is_accepted(change):
+    assert parse_hint(dict(HINT)) == HINT
+    with pytest.raises(ValueError):
+        parse_hint(HINT | change)
 
 
 def auth(*, require_verified):
@@ -137,7 +147,7 @@ def test_private_reservation_survives_release_and_prevents_replay(tmp_path):
     directory.mkdir(mode=0o700)
     ticket, expected = make_ticket()
     owner = dict(item=OWNER['item'], episode=EVENT, revision=2, open=True,
-                 reportable=True, keeper='ops', assignee='ops')
+                 reportable=True, keeper='ops', assignee='ops', graph='board')
     row = dict(ROW, keeper='ops')
 
     def check_ticket(value=ticket, reserve=False):
@@ -147,11 +157,17 @@ def test_private_reservation_survives_release_and_prevents_replay(tmp_path):
 
     with pytest.raises(eph.Refused):
         check_ticket()
+    expected = dict(expected, graph='board')
     assert check_ticket(reserve=True) == expected
-    path = directory / (EVENT + '.json')
+    path = directory / (episode_key(OWNER) + '.json')
     original = path.read_bytes()
     with pytest.raises(eph.Refused):
         check_ticket(make_ticket()[0], reserve=True)
+    # A second producer ID for the same episode cannot reserve a second job.
+    other_id, _ = build_ticket(HINT | dict(event_id='f' * 64), authenticate=auth,
+                               role_of=admin, harness='codex', priority=1, now=10)
+    with pytest.raises(eph.Refused):
+        check_ticket(other_id, reserve=True)
     assert path.read_bytes() == original
     owner.update(revision=3)
     assert check_ticket(dict(ticket, recoveries=1, claimed_at=20)) == expected
@@ -161,7 +177,8 @@ def test_private_reservation_survives_release_and_prevents_replay(tmp_path):
             check_ticket(ticket | change)
     for change in (dict(episode='other'), dict(item='other'), dict(revision=1),
                    dict(revision=True), dict(open=False), dict(reportable=False),
-                   dict(assignee='other'), dict(keeper='other', assignee='other')):
+                   dict(assignee='other'), dict(keeper='other', assignee='other'),
+                   dict(graph='other-board'), dict(graph=None), dict(graph='')):
         before = owner.copy()
         owner.update(change)
         with pytest.raises(eph.Refused):
