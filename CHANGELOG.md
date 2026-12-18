@@ -36,6 +36,22 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.54.0](https://github.com/intigraph/shantytown/compare/v0.53.0...v0.54.0) (2026-12-18)
+
+
+### Features
+
+* **ephemeral:** explain apply UID readiness and verify dry-run isolation ([#1451](https://github.com/intigraph/shantytown/issues/1451)) ([75418b1](https://github.com/intigraph/shantytown/commit/75418b18f7ded993fda40f3c0698b884a2aed40e))
+
+
+### Bug Fixes
+
+* **cleanup:** refuse instead of raising on a looping log path ([#1450](https://github.com/intigraph/shantytown/issues/1450)) ([e2efc81](https://github.com/intigraph/shantytown/commit/e2efc81fa6393f808eb47e0110cbd8d0406f449b))
+* **review:** honor internal no-review policy when authorship is missing ([#1448](https://github.com/intigraph/shantytown/issues/1448)) ([ecb2129](https://github.com/intigraph/shantytown/commit/ecb21297125cc35685b77253c5db4cea22f01723))
+* **spawn:** bind a task job only to a PR that belongs to its item ([#1449](https://github.com/intigraph/shantytown/issues/1449)) ([5519c16](https://github.com/intigraph/shantytown/commit/5519c162ddcf97f340ffd2d17ecf9ae646ef4974))
+* **spawn:** retain the dispatching lead’s latest Context in task prompts ([#1447](https://github.com/intigraph/shantytown/issues/1447)) ([2042c28](https://github.com/intigraph/shantytown/commit/2042c28e40ec11cdae42a4b414f32038c2e79495))
+* **triage:** replay archived alert jobs and release stuck alert intents ([#1445](https://github.com/intigraph/shantytown/issues/1445)) ([8f21561](https://github.com/intigraph/shantytown/commit/8f2156156749b726d5f417b156c1528cf1a933f2))
+
 ## [0.53.0](https://github.com/intigraph/shantytown/compare/v0.52.3...v0.53.0) (2026-12-18)
 
 
