@@ -327,7 +327,7 @@ controller's harness session is never stamped onto the job's plate.
 
 Both launch and dry run check for a live or queued task before reading the
 item and repeat the check under the admission lock. Spawn builds the graph
-and lead briefing only after admission, PR checks and a pane collision check.
+and lead briefing only after admission, PR checks and, for tasks, a pane collision check.
 Recent landed or blocked reports can still require current comments to
 decide whether the job may proceed.
 

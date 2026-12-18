@@ -6730,17 +6730,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             raise eph.Refused(f"--repo {rec['repo']} resolved no local checkout to cut "
                               "the job's worktree from; pass --checkout <path> or clone "
                               "it first. Not falling back to a scratch dir.")
-        # Session creation remains the final clobber guard if a pane appears
-        # while we collect the briefing or prepare the worktree.
-        session = _session_for(probe)
-        try:
-            occupied = _panes(a).exists(session)
-        except OSError:
-            # Offline previews can run without tmux. A real launch must
-            # still create its own session before delivering anything.
-            occupied = False
-        if occupied:
-            raise eph.NameTaken(f"pane {session} already exists; nothing was launched")
+        if req.job == "task":
+            # Session creation remains the final clobber guard if a pane appears
+            # while we collect the briefing or prepare the worktree.
+            session = _session_for(probe)
+            try:
+                occupied = _panes(a).exists(session)
+            except OSError:
+                # Offline previews can run without tmux. A real launch must
+                # still create its own session before delivering anything.
+                occupied = False
+            if occupied:
+                raise eph.NameTaken(f"pane {session} already exists; nothing was launched")
 
         graph_ctx = job_context.collect(a.root, req.item, getattr(a, "quipu_node", []))
         graph_ctx["comments"] = comments if comments is not None else read_comments()
