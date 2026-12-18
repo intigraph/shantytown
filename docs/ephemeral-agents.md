@@ -575,6 +575,14 @@ item claimed. Each requeue increments `attempts` and updates `last_reason`
 on the same ticket. It leaves no job record, evidence or result notification
 and starts no six-hour recruitment backoff.
 
+A requeued launch that already cut its worktree keeps its name held in
+`ephemeral/held-names/` until that tree and its `wt/<name>` branch are both
+gone. Without the hold, the next launch could take the name and reuse the
+branch, which starts at the earlier launch's PR head instead of its own.
+For example, two `--pr` task jobs requeued together could come back under
+each other's names. The head guard then refused both. An unreadable hold
+keeps the name.
+
 Source jobs resolve their checkout before enqueueing and store its absolute path
 in the ticket. A later drain uses that path even if its working directory or
 repository-name resolution changes. If no local checkout can be resolved, the

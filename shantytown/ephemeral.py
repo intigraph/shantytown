@@ -154,9 +154,58 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
             name = f"{PREFIX}{job}-{short}" + (f"-{suffix}" if suffix > 1 else "")
             # A requeued attempt can still own a mini journal awaiting recovery.
             if (name not in used and not (Path(root) / "minis" / name).exists()
-                    and not _runtime_home_taken(name)):
+                    and not _runtime_home_taken(name) and not name_held(root, name)):
                 return name
         suffix += 1
+
+
+def _name_hold_path(root, name: str) -> Path:
+    return ledger_dir(root) / "held-names" / f"{name}.json"
+
+
+def hold_name(root, rec: dict) -> None:
+    """Keep a requeued launch's name until its worktree and branch are gone.
+
+    A requeue drops the ledger record, which freed the name while the tree
+    and its wt/<name> branch, cut at that launch's PR head, were still there.
+    Two --pr task jobs requeued together came back with each other's names,
+    so each one's worktree add reused the other's branch and started at the
+    other PR's head; the head guard then refused both. Call under lock()."""
+    worktrees = [dict(workspace=str(e["workspace"]), worktree_of=e.get("worktree_of"))
+                 for e in rec.get("worktrees") or [] if e.get("workspace")]
+    if rec.get("workspace") and not any(e["workspace"] == str(rec["workspace"]) for e in worktrees):
+        worktrees.append(dict(workspace=str(rec["workspace"]), worktree_of=rec.get("worktree_of")))
+    if not worktrees:
+        return
+    path = _name_hold_path(root, rec["name"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"name": rec["name"], "worktrees": worktrees}, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def name_held(root, name: str, git=None) -> bool:
+    """A held name is free again once no tree or wt/<name> branch remains.
+
+    Anything unreadable or uncertain keeps the hold: a name skipped costs one
+    suffix, a name reused onto another job's branch costs the job."""
+    path = _name_hold_path(root, name)
+    if not path.exists():
+        return False
+    git = git or _git
+    try:
+        hold = json.loads(path.read_text())
+        for entry in hold["worktrees"]:
+            if Path(entry["workspace"]).exists():
+                return True
+            shared = entry.get("worktree_of")
+            if shared and git("-C", str(shared), "rev-parse", "--verify", "--quiet",
+                              f"refs/heads/wt/{name}").returncode != 1:
+                return True
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return True
+    path.unlink(missing_ok=True)
+    return False
 
 
 def _runtime_home_taken(name: str) -> bool:
@@ -4996,6 +5045,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 # No DONE record between the reservation and its replacement.
                 # A concurrent pool fill must see one owner throughout.
                 enqueue(root, requeue)
+                hold_name(root, rec)
                 _path(root, name).unlink()
     if requeue is not None and rec.get("result"):
         raise Refused("job ended during teardown; no replacement queued")
