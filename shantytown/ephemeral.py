@@ -1275,7 +1275,18 @@ def drop(root, tid: str, reason: str, now: float) -> str:
     out.write_text(json.dumps(dict(t, state="dropped", dropped_at=now, reason=reason),
                               indent=2, sort_keys=True))
     _ticket_path(root, tid).unlink()
-    return f"dropped {tid} ({t['job']} on {t['item']}): {reason}"
+    line = f"dropped {tid} ({t['job']} on {t['item']}): {reason}"
+    from . import investigate_alert as alerts
+    if alerts.alert_ticket(t):
+        # A dropped alert ticket never launches. Keeping its exclusive intent
+        # would refuse every later replay of the episode.
+        try:
+            kept = alerts.release_intent(root, t["alert_event"]["alert_identity"],
+                                         ticket_id=tid)
+        except Exception as exc:  # noqa: BLE001 — a damaged ticket keeps the hold
+            kept = f"ticket unreadable ({type(exc).__name__})"
+        line += "; alert intent released" if kept is None else f"; alert intent kept: {kept}"
+    return line
 
 
 def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
@@ -1509,9 +1520,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                 release(root, t["id"], recovered=True)
                 lines.append(f"{t['id']}: claimer gone before launch; back in the queue")
     for t in tickets(root):
-        # An alert ticket keeps an exclusive intent reservation. Expiring the
-        # ticket would leave that reservation behind and hold every replay, so
-        # a capacity hold keeps it queued for the next fresh recheck.
+        # Alert tickets age from their last passing recheck, not from enqueue:
+        # the spawn drain sweeps them (investigate_alert.stale_reason).
         if not selected(t) or alert_ids is not None:
             continue
         if t.get("state") == QUEUED and now - t["enqueued_at"] >= QUEUE_TTL_S:

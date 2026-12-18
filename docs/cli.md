@@ -101,9 +101,13 @@ st agent                      one agent
                               producer's own wire shape and event-ID scheme stay with it.
                               Admission pins the proven board graph. Dequeue, the evidence
                               child and the summary must reach that same board.
-                              A queued alert outlives the 24h queue TTL until replayed.
-                              A replay after launch must match the original item, request
-                              and stored job reservation. A mismatch holds the event.
+                              A queued alert is dropped, releasing its intent, when its item
+                              closes or goes missing or no replay passes a recheck for 24h.
+                              A replay after launch, also after the job is archived, must
+                              match the original item, request and stored job reservation.
+                              A mismatch holds the event. An intent left by a crash before
+                              enqueue, with no ticket or job, is released on the next replay
+                              once it is an hour old.
                               · --close-superseded REPLACEMENT_PR --head SHA --summary REASON (guarded PR-triage closure).
                               docs/ephemeral-agents.md
   stop <agent> [--reason]     stop it, and RECORD that it was deliberate

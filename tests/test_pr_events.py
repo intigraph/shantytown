@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -174,6 +175,150 @@ def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
     _intents(root, action, '.job.json').unlink()
     assert _st(root, *args) == cli.CANNOT_TELL
     assert len(launched) == 1 and not eph.tickets(root)
+
+
+def _alert_drain_env(codex_store, monkeypatch, tmp_path):
+    """A firing, unacked alert on an open item, ready for `--drain-events`."""
+    import time
+    from types import SimpleNamespace
+
+    root, _, launched, _, _ = codex_store
+    with (root / 'shantytown.toml').open('a') as config:
+        config.write('triage = "codex"\n')
+    tracker = cli._tracker(cli._parse_args(['--root', str(root), 'agent', 'spawn', '--list']))
+    item = SimpleNamespace(id='it-1', status='open', assignee='ops', revision=3, priority=2,
+                           issue_type='task')
+    monkeypatch.setattr(tracker, 'prove_store', lambda: SimpleNamespace(graph='board'),
+                        raising=False)
+    monkeypatch.setattr(tracker, 'get', lambda _: item)
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    (root / 'alert-intents').mkdir(mode=0o700)
+    event = _alert_hint()
+    identity = event['alert_identity']
+    row = dict(kind=identity['fingerprint_kind'], fingerprint=identity['fingerprint'],
+               startsAt=identity['onset_utc'], item='it-1', keeper='ops', active=True,
+               sre_action='investigate', firing=True, ack_state='known', acked=False,
+               ack_window_s=60, suppressed=False, adopted=False, test=False, canary=False)
+    path = root / 'investigate-alert.json'
+    path.write_text(json.dumps(dict(graph='board', complete=True, alerts=[row],
+                                    observed_ns=time.time_ns())))
+    path.chmod(0o600)
+    stream = _write(tmp_path / 'events', event)
+    args = ('--drain-events', str(stream), '--investigate-alerts')
+    return SimpleNamespace(root=root, launched=launched, item=item, event=event, args=args)
+
+
+def _hold_capacity(monkeypatch):
+    original = eph.routing
+    monkeypatch.setattr(eph, 'routing', lambda p: dict(original(p), cap=0))
+    return lambda: monkeypatch.setattr(eph, 'routing', original)
+
+
+def test_alert_replay_after_archive_reaches_existing_job(codex_store, monkeypatch, tmp_path):
+    import time
+    from shantytown import ephemeral_archive
+
+    env = _alert_drain_env(codex_store, monkeypatch, tmp_path)
+    assert _st(env.root, *env.args) == cli.OK
+    job, = eph.records(env.root)
+    # The alert stays unacked past the archive window and the job is archived.
+    with eph.lock(env.root):
+        ended = time.time() - ephemeral_archive.ARCHIVE_AFTER_S - 60
+        eph.write(env.root, dict(job, state=eph.DONE, torn_down_at=ended))
+        ephemeral_archive.move(env.root, eph.read(env.root, job['name']))
+    assert not eph.records(env.root)
+    for _ in range(2):
+        assert _st(env.root, *env.args) == cli.OK
+    assert len(env.launched) == 1 and not eph.tickets(env.root)
+    archived, = eph.records(env.root, include_archive=True)
+    assert archived['name'] == job['name']
+    # Says no: the archived carrier still has to match the replayed request.
+    _write(Path(env.args[1]), dict(env.event, event_id='f' * 64))
+    assert _st(env.root, *env.args) == cli.CANNOT_TELL
+    assert len(env.launched) == 1 and not eph.tickets(env.root)
+
+
+@pytest.mark.parametrize('case', ['closed', 'missing', 'stale', 'rechecked'])
+def test_queued_alert_ticket_drop_releases_intent(codex_store, monkeypatch, tmp_path, case):
+    import time
+    from shantytown.investigate_alert import RECHECK_TTL_S
+
+    env = _alert_drain_env(codex_store, monkeypatch, tmp_path)
+    restore = _hold_capacity(monkeypatch)
+    assert _st(env.root, *env.args) == cli.OK
+    ticket, = eph.tickets(env.root)
+    intent = _intents(env.root, env.event)
+    assert intent.exists() and ticket['alert_checked_at']
+    if case == 'closed':
+        env.item.status = 'closed'
+    if case == 'missing':
+        from shantytown.tracker_result import ItemNotFound
+
+        def gone(_):
+            raise ItemNotFound('it-1')
+        monkeypatch.setattr(cli._tracker(None), 'get', gone)
+    old = time.time() - RECHECK_TTL_S - 60
+    if case in ('stale', 'rechecked'):
+        # Both outlived the queue TTL; only one passed a recheck since.
+        checked = time.time() if case == 'rechecked' else old
+        eph.enqueue(env.root, dict(ticket, enqueued_at=old, alert_checked_at=checked))
+    assert _st(env.root, '--drain') == cli.OK
+    assert not env.launched
+    if case == 'rechecked':
+        assert [t['id'] for t in eph.tickets(env.root)] == [ticket['id']]
+        assert intent.exists()
+        return
+    assert not eph.tickets(env.root) and not intent.exists()
+    dropped, = eph.dropped(env.root, time.time())
+    assert dropped['id'] == ticket['id']
+    assert ('no passing alert recheck' if case == 'stale' else case) in dropped['reason']
+    # The released episode is admitted again on its next replay.
+    env.item.status = 'open'
+    monkeypatch.setattr(cli._tracker(None), 'get', lambda _: env.item)
+    restore()
+    assert _st(env.root, *env.args) == cli.OK
+    assert len(env.launched) == 1 and len(eph.records(env.root)) == 1
+
+
+def test_dropped_alert_ticket_keeps_intent_held_by_job(codex_store, monkeypatch, tmp_path):
+    from shantytown import investigate_alert
+
+    env = _alert_drain_env(codex_store, monkeypatch, tmp_path)
+    assert _st(env.root, *env.args) == cli.OK
+    job, = eph.records(env.root)
+    kept = investigate_alert.release_intent(env.root, env.event['alert_identity'],
+                                            ticket_id=job['ticket'])
+    assert kept == 'a job holds this episode'
+    assert _intents(env.root, env.event).exists()
+
+
+@pytest.mark.parametrize('age', ['young', 'old'])
+def test_orphan_alert_intent_released_after_bound(codex_store, monkeypatch, tmp_path, age):
+    import os
+    import time
+    from shantytown.investigate_alert import (ORPHAN_INTENT_S, build_ticket, check_intent,
+                                              current_reader)
+
+    env = _alert_drain_env(codex_store, monkeypatch, tmp_path)
+    ticket, _ = build_ticket(env.event, authenticate=cli._spawn_actor,
+                             role_of=lambda _: 'administrator', harness='codex',
+                             priority=1, now=time.time())
+    reader = current_reader(env.root, cli._tracker(None), ticket['alert_event'])
+    # A drain crashed after reserving the intent and before enqueueing.
+    check_intent(env.root, ticket, authenticate=cli._spawn_actor,
+                 role_of=lambda _: 'administrator', read_current=reader, reserve=True)
+    intent = _intents(env.root, env.event)
+    if age == 'old':
+        stamp = time.time() - ORPHAN_INTENT_S - 60
+        os.utime(intent, (stamp, stamp))
+    if age == 'young':
+        # Says no: a fresh intent may belong to a drain still enqueueing.
+        assert _st(env.root, *env.args) == cli.CANNOT_TELL
+        assert not env.launched and not eph.tickets(env.root) and intent.exists()
+        return
+    assert _st(env.root, *env.args) == cli.OK
+    job, = eph.records(env.root)
+    assert len(env.launched) == 1 and job['ticket'] != ticket['id']
 
 
 def test_disabled_alerts_never_touch_forge_or_settle(store, tmp_path, monkeypatch, capsys):

@@ -7189,9 +7189,21 @@ def _drain_alerts(a, events, policy, role_of):
         except Exception:  # noqa: BLE001 — a damaged record never matches a replay
             return None
 
+    items = set()
+    for event in events:
+        try:
+            items.add(event["alert_identity"]["item"])
+        except (KeyError, TypeError):
+            pass
+
+    def archived_triage(row):
+        return row.get("job") == "triage" and row.get("item") in items
+
     with eph.lock(a.root):
-        launched = {episode_of(job): job for job in eph.records(a.root)
-                    if alerts.alert_ticket(job)}
+        # A replay can outlive the 24h archive window. Missing the archived job
+        # sent it down the new-ticket path, where its own reservation refused it.
+        launched = {episode_of(job): job for job in eph.records(
+            a.root, include_archive=True, where=archived_triage) if alerts.alert_ticket(job)}
         queued = {episode_of(t): t for t in eph.tickets(a.root) if alerts.alert_ticket(t)}
     for event in events:
         try:
@@ -7208,6 +7220,7 @@ def _drain_alerts(a, events, policy, role_of):
             ticket = queued.get(key)
             new = ticket is None
             if new:
+                _release_orphan_intent(a, event["alert_identity"], key, episode_of)
                 item = event["alert_identity"]["item"]
                 harness = eph.harness_for(eph.Request(job="triage", item=item), policy)
                 ticket, _ = alerts.build_ticket(
@@ -7219,19 +7232,71 @@ def _drain_alerts(a, events, policy, role_of):
             reader = alerts.current_reader(a.root, tracker, ticket["alert_event"])
             alerts.check_intent(a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
                                 read_current=reader, reserve=new)
-            if new:
-                with eph.lock(a.root):
-                    eph.enqueue(a.root, ticket)
-                queued[key] = ticket
+            with eph.lock(a.root):
+                if new:
+                    eph.enqueue(a.root, dict(ticket, alert_checked_at=time.time()))
+                else:
+                    current = eph.read_ticket(a.root, ticket["id"])
+                    if current is None:
+                        raise eph.Refused("alert ticket left the queue during recheck")
+                    eph.enqueue(a.root, dict(current, alert_checked_at=time.time()))
+            queued[key] = ticket
             readers[ticket["id"]] = reader
         except Exception as error:
             print(f"  holding investigate alert: {error}", file=sys.stderr)
             rc = CANNOT_TELL
+    _sweep_alert_tickets(a, keep=frozenset(readers))
     if readers:
         result = _spawn_drain(a, policy, alert_readers=readers)
         if result != OK:
             return result
     return rc
+
+
+def _release_orphan_intent(a, identity, key, episode_of):
+    """Recover an intent a crash left between reservation and enqueue.
+
+    Under the ledger lock no ticket and no job may hold the episode, and the
+    intent must be older than the window a live drain needs to enqueue.
+    """
+    from . import ephemeral as eph, investigate_alert as alerts
+
+    with eph.lock(a.root):
+        if any(episode_of(t) == key for t in eph.tickets(a.root) if alerts.alert_ticket(t)):
+            return
+        if any(episode_of(r) == key for r in eph.records(a.root) if alerts.alert_ticket(r)):
+            return
+        kept = alerts.release_intent(a.root, identity, now=time.time(),
+                                     older_than=alerts.ORPHAN_INTENT_S)
+    if kept is None:
+        print("  released an orphaned investigate alert intent (no ticket or job held it)",
+              file=sys.stderr)
+
+
+def _sweep_alert_tickets(a, keep=frozenset()):
+    """Drop queued alert tickets that can no longer launch, releasing their intents.
+
+    Ordinary drains skip alert tickets and only an alert drain that rechecked
+    them launches one, so without this a ticket whose item closed or whose
+    alert was never replayed stayed queued, holding its episode, forever.
+    """
+    from . import ephemeral as eph, investigate_alert as alerts
+
+    waiting = [t for t in eph.tickets(a.root) if alerts.alert_ticket(t)
+               and t["id"] not in keep and t.get("state") == eph.QUEUED]
+    if not waiting:
+        return
+    # Tracker reads stay outside the ledger lock, which every spawn and report takes.
+    states = {t["item"]: _spawn_item_state(a, t["item"]) for t in waiting}
+    now = time.time()
+    with eph.lock(a.root):
+        for t in waiting:
+            current = eph.read_ticket(a.root, t["id"])
+            if current is None or current.get("state") != eph.QUEUED:
+                continue
+            why = alerts.stale_reason(current, states.get(current["item"]), now)
+            if why:
+                print(f"  queue: {eph.drop(a.root, current['id'], why, now)}", file=sys.stderr)
 
 
 def _spawn_pool(a, cfg, actor) -> int:
@@ -8538,6 +8603,7 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
             for ticket in eph.tickets(a.root):
                 if ticket.get("job") == "merge":
                     eph.drop(a.root, ticket["id"], "merge jobs retired; forge auto-merge owns CI wait", time.time())
+        _sweep_alert_tickets(a)
     if a.dry_run:
         free = max(0, policy.max_agents - len(eph.live(a.root)))
         queued = eph.tickets(a.root)
