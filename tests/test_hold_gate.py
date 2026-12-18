@@ -8,10 +8,12 @@ hold label, green otherwise, and labels read live rather than from the payload.
 """
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import yaml
@@ -206,6 +208,50 @@ class HoldGate(unittest.TestCase):
         result, _ = self.run_gate({"EVENT": "pull_request", "PR_NUMBER": "9"}, {})
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("PASS", result.stdout)
+
+
+def render(value, **github):
+    """Evaluate the workflow's `${{ a == 'b' && c || d }}` expressions."""
+    def expression(match):
+        code = match[1].strip().replace("&&", " and ").replace("||", " or ")
+        return str(eval(code, {"__builtins__": {}}, {"github": SimpleNamespace(**github)}))
+    return re.sub(r"\$\{\{(.*?)\}\}", expression, value)
+
+
+class HoldGateConcurrencyTest(unittest.TestCase):
+    """A cancelled run reports a failed required check, so supersession must
+    stay within one pull request and never touch a merge group."""
+
+    def setUp(self):
+        self.concurrency = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)["concurrency"]
+
+    def group(self, **github):
+        return render(self.concurrency["group"], **github)
+
+    def cancels(self, event):
+        return render(self.concurrency["cancel-in-progress"], event_name=event).lower() == "true"
+
+    def test_a_newer_label_event_supersedes_the_same_pr_only(self):
+        same = {self.group(event_name="pull_request", ref="refs/pull/17/merge", run_id=run)
+                for run in (201, 202)}
+        other = self.group(event_name="pull_request", ref="refs/pull/18/merge", run_id=203)
+        self.assertEqual(len(same), 1)
+        self.assertNotIn(other, same)
+        self.assertTrue(self.cancels("pull_request"))
+
+    def test_merge_groups_never_cancel_each_other(self):
+        # Two groups built for the same base share a ref prefix but not a run.
+        groups = {self.group(event_name="merge_group",
+                             ref="refs/heads/gh-readonly-queue/main/pr-1-abc", run_id=run)
+                  for run in (301, 302)}
+        self.assertEqual(len(groups), 2)
+        self.assertFalse(self.cancels("merge_group"))
+
+    def test_a_merge_group_never_shares_a_group_with_its_pull_request(self):
+        pr = self.group(event_name="pull_request", ref="refs/pull/1/merge", run_id=401)
+        queued = self.group(event_name="merge_group",
+                            ref="refs/heads/gh-readonly-queue/main/pr-1-abc", run_id=402)
+        self.assertNotEqual(pr, queued)
 
 
 if __name__ == "__main__":
