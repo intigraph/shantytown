@@ -362,6 +362,9 @@ def parse(line: str) -> dict:
         raise ValueError(f"not JSON ({e.msg})") from None
     if not isinstance(ev, dict):
         raise ValueError("not a JSON object")
+    if ev.get("job") == "lead" or ev.get("reason") == "review-churn":
+        from .review_churn import parse as parse_churn
+        return parse_churn(ev)
     if is_alert(ev) or "alert_identity" in ev:
         # Only the normalized job request is accepted; producer wire shapes
         # stay with the producer.
@@ -943,6 +946,8 @@ def argv(ev: dict, track: str = "roadmap") -> list[str]:
     if is_thread(ev):
         return ["--ephemeral", "--job", ev["job"], "--item", ev["item"],
                 "--repo", ev["repo"], "--track", track]
+    if ev["job"] == "lead":
+        raise ValueError("lead events are notifications, never spawned")
     if ev["job"] in ("merge", "auto-merge"):
         raise ValueError("merge events are handled by forge auto-merge, never spawned")
     if is_main_red(ev):

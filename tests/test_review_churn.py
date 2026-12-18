@@ -1,0 +1,162 @@
+"""Offline producer actions through the actual PR drain and file inbox."""
+import hashlib
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from shantytown import cli, pr_events as pe
+from shantytown.inbox import FilesInbox
+from test_ephemeral import _st, store  # noqa: F401
+
+
+def action(forge="github"):
+    identity = "forgejo:o/n" if forge == "forgejo" else "o/n"
+    return dict(event_id=hashlib.sha256(f"{identity}|7||lead".encode()).hexdigest(),
+                repo="o/n", pr=7, head="a" * 40, job="lead", item=None,
+                reason="review-churn", observed_at="2026-12-18T14:00:00Z",
+                lane="product", lead="lea", change_rounds=3, trusted_comments=0,
+                held=False, changes_requested=False,
+                task="Diagnose the repeated reviews or comments and coordinate correction. "
+                     "Respect holds and vetoes. Do not request another review or merge.",
+                **({"forge": forge} if forge != "github" else {}))
+
+
+@pytest.mark.parametrize("bad", [
+    dict(job="task"), dict(reason="ci-red"), dict(task="merge"), dict(to="boss"),
+    dict(forge="forgejo"), dict(forge="unknown"), dict(pr=True), dict(head="a"),
+    dict(change_rounds=2), dict(trusted_comments=True), dict(held=1), dict(changes_requested=None),
+    dict(lane=".."), dict(lead="-x"), dict(observed_at="yesterday"), dict(item=[]),
+    dict(event_id=pe.event_id("o/n", 7, "a" * 40, "lead")),
+])
+def test_wire(bad):
+    with pytest.raises(ValueError):
+        pe.parse(json.dumps(action() | bad))
+
+
+@pytest.fixture
+def scenario(store, tmp_path, monkeypatch):
+    root, panes, launched = store
+    (root / "crew/lea.json").write_text(json.dumps(dict(role="lead", reports_to="boss")))
+    cfg = dict(repo_lanes={"o/n": "product"}, lane_leads={"product": "lea"},
+               trusted_logins=["author", "reviewer"], verdict_logins=["judge"],
+               churn_bot_logins=["checks[bot]"])
+    monkeypatch.setenv("SHANTY_REVIEW_CHURN", json.dumps(dict(github=cfg, forgejo=cfg)))
+    inbox = FilesInbox(root / "inbox")
+    monkeypatch.setattr(cli, "_inbox", lambda *args, **kw: inbox)
+    repo = dict(full_name="o/n")
+    head = "b" * 40
+    info = dict(number=7, state="open", merged=False, draft=False, user=dict(login="author"),
+                labels=[dict(name="hold")], head=dict(repo=repo, ref="wt/boss", sha=head),
+                base=dict(repo=repo), body="lead: boss")
+    reviews = [dict(id=i, state="CHANGES_REQUESTED", commit_id=str(i) * 40,
+                    user=dict(login="reviewer"), dismissed=False) for i in range(1, 4)]
+    comments = []
+    queue = dict(headRefOid=head, isInMergeQueue=False)
+    calls = []
+
+    def api(path, *args):
+        calls.append(path)
+        if path == "graphql":
+            return dict(data=dict(repository=dict(pullRequest=queue)))
+        if path == "repos/o/n/pulls/7":
+            return info.copy()
+        if path.startswith("repos/o/n/pulls/7/reviews"):
+            return reviews
+        if path.startswith("repos/o/n/issues/7/comments"):
+            return comments
+        pytest.fail(f"unexpected request {path}")
+
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda ev: api)
+
+    def run(*events, dry=False):
+        path = tmp_path / "stream"
+        path.write_text("\n".join(map(json.dumps, events)))
+        result = _st(root, "--drain-events", str(path), *(["-n"] if dry else []))
+        assert not launched
+        return result
+
+    return SimpleNamespace(**locals())
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_one_notice_even_across_pushes(scenario, forge):
+    s = scenario
+    ev = action(forge)
+    if forge == "forgejo":
+        for row in s.reviews:
+            row["state"] = "REQUEST_CHANGES"
+    with pytest.raises(ValueError):
+        pe.argv(pe.parse(json.dumps(ev)))
+    assert s.run(ev, dry=True) == cli.OK
+    assert not s.inbox.unread("lea")
+    assert s.run(ev, ev) == cli.OK
+    s.calls.clear()
+    assert s.run(dict(ev, head="c"*40)) == cli.OK
+    assert not s.calls
+    msg, = s.inbox.unread("lea")
+    assert s.head in msg.body and "Held=True" in msg.body and "Change request seen=True" in msg.body
+    assert "boss" not in msg.body and not s.inbox.unread("boss")
+
+
+@pytest.mark.parametrize("case", ["closed", "merged", "draft", "queued", "moved", "lane", "lead",
+                                  "fork", "duplicate", "labels", "truncated", "self", "actor", "bot"])
+def test_no_notice(scenario, case):
+    s = scenario
+    ev = action()
+    if case == "closed":
+        s.info["state"] = "closed"
+    elif case in ("merged", "draft"):
+        s.info[case] = True
+    elif case == "queued":
+        s.queue.update(isInMergeQueue=True, mergeQueueEntry=dict(state="QUEUED"))
+    elif case == "moved":
+        s.queue["headRefOid"] = "c"*40
+    elif case in ("lane", "lead"):
+        ev[case] = "boss"
+    elif case == "fork":
+        s.info["head"]["repo"] = dict(full_name="fork/n")
+    elif case == "duplicate":
+        s.reviews[2] = s.reviews[0]
+    elif case == "labels":
+        del s.info["labels"]
+    elif case == "truncated":
+        s.reviews.extend([s.reviews[0]] * 97)
+    elif case == "self":
+        s.reviews[0]["user"]["login"] = "author"
+    elif case == "actor":
+        s.panes.verified_actor = None
+    elif case == "bot":
+        s.info["user"]["login"] = "checks[bot]"
+    result = s.run(ev)
+    assert result == (cli.OK if case in ("closed", "merged", "draft", "queued", "duplicate", "self")
+                      else cli.CANNOT_TELL)
+    assert not list(s.inbox.root.glob("msg-*"))
+
+
+@pytest.mark.parametrize("verdict", [True, False])
+def test_comment_threshold(scenario, verdict):
+    s = scenario
+    s.reviews.clear()
+    s.comments.extend(dict(id=i, user=dict(login="judge" if verdict else "checks[bot]"),
+                           author_association="NONE", body="REQUEST CHANGES at head " + s.head)
+                      for i in range(1, 4 if verdict else 7))
+    assert s.run(action()) == cli.OK
+    msg, = s.inbox.unread("lea")
+    assert ("3 change requests" if verdict else "0 change requests, 6 trusted comments") in msg.body
+
+
+@pytest.mark.parametrize("error", [PermissionError, TimeoutError])
+def test_uncertain_delivery_never_retried(scenario, monkeypatch, error, capsys):
+    s = scenario
+    attempts = []
+
+    def fail(*args, **kw):
+        attempts.append(args)
+        raise error()
+
+    monkeypatch.setattr(s.inbox, "deliver_once", fail)
+    for _ in range(2):
+        assert s.run(action()) == cli.CANNOT_TELL
+        assert ("refused" if error is PermissionError else "unknown") in capsys.readouterr().err
+    assert len(attempts) == 1

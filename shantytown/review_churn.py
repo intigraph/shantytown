@@ -1,0 +1,183 @@
+"""Read-only PR diagnostics and one durable lead notice per forge and PR."""
+from datetime import datetime
+import json
+import os
+import re
+
+from . import ephemeral as eph, pr_events as pe, pr_triage
+from .inbox import MessageTooLong, OperationClaimRefused
+
+TASK = ("Diagnose the repeated reviews or comments and coordinate correction. "
+        "Respect holds and vetoes. Do not request another review or merge.")
+NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
+VERDICT = re.compile(r"\s*(APPROVE|REQUEST[ _-]CHANGES)\s+at\s+head\s+([0-9a-f]{40})\b", re.I)
+FIELDS = set("event_id repo pr head job item reason observed_at lane lead change_rounds "
+             "trusted_comments held changes_requested task".split())
+
+
+def parse(ev):
+    if set(ev) != FIELDS | ({"forge"} if ev.get("forge") == "forgejo" else set()):
+        raise ValueError("unexpected or missing review-churn fields")
+    repo, pr = ev["repo"], ev["pr"]
+    if (ev["job"] != "lead" or ev["reason"] != "review-churn" or ev["task"] != TASK
+            or not isinstance(repo, str) or not pe._REPO.fullmatch(repo)
+            or any(part in {".", ".."} for part in repo.split("/"))
+            or type(pr) is not int or pr < 1
+            or any(not isinstance(ev[k], str) or not pattern.fullmatch(ev[k])
+                   for k, pattern in (("head", pe._SHA), ("lane", NAME), ("lead", NAME),
+                                      ("observed_at", re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"))))
+            or ev["item"] is not None and (not isinstance(ev["item"], str) or not pe._ITEM.fullmatch(ev["item"]))
+            or any(type(ev[k]) is not bool for k in ("held", "changes_requested"))
+            or any(type(ev[k]) is not int or ev[k] < 0 for k in ("change_rounds", "trusted_comments"))
+            or ev["change_rounds"] < 3 and ev["trusted_comments"] < 6):
+        raise ValueError("invalid review-churn event")
+    datetime.fromisoformat(ev["observed_at"])
+    identity = f"forgejo:{repo}" if "forge" in ev else repo
+    if ev["event_id"] != pe.event_id(identity, pr, "", "lead"):
+        raise ValueError("wrong review-churn event_id")
+    return ev
+
+
+def ownership(ev, config, registry):
+    cfg = config[ev.get("forge", "github")]
+    lane = cfg["repo_lanes"][ev["repo"]]
+    lead = cfg["lane_leads"][lane]
+    if (lane, lead) != (ev["lane"], ev["lead"]) or eph.is_ephemeral_name(lead):
+        raise ValueError("ownership mismatch")
+    card = registry.get(lead)
+    if card.name != lead or card.role not in eph.JOB_MANAGERS:
+        raise ValueError("lead unproved")
+    policy = {}
+    for key, default in (("trusted_logins", []), ("verdict_logins", []), ("churn_bot_logins", []),
+                         ("trusted_associations", ["OWNER", "MEMBER", "COLLABORATOR"]),
+                         ("hold_labels", []), ("skip_authors", []),
+                         ("skip_branch_prefixes", ["release-please--"])):
+        values = cfg.get(key, default)
+        if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
+            raise ValueError("invalid review-churn configuration")
+        policy[key] = set(values)
+    return lead, policy
+
+
+def history(api, path, forge):
+    seen = {}
+    for page in range(1, 11):
+        # Forgejo issue comments ignore pagination and return the whole thread.
+        whole = forge == "forgejo" and path.endswith("/comments")
+        limit = 50 if forge == "forgejo" else 100
+        rows = api(path if whole else f"{path}?per_page={limit}&page={page}")
+        if not isinstance(rows, list):
+            raise ValueError("unreadable history")
+        for row in rows:
+            key = row["id"]
+            if type(key) is not int or key <= 0 or seen.setdefault(key, row) != row:
+                raise ValueError("ambiguous history")
+        if whole or len(rows) < limit:
+            return seen.values()
+    raise ValueError("incomplete history")
+
+
+def notice(ev, cfg, api):
+    forge = ev.get("forge", "github")
+    repo, number = ev["repo"], ev["pr"]
+    path = f"repos/{repo}/pulls/{number}"
+    info = api(path)
+    if type(info["number"]) is not int or info["number"] != number or info["base"]["repo"]["full_name"] != repo:
+        raise ValueError("PR identity mismatch")
+    if info["state"] == "closed" or info["merged"] is True or info.get("draft") is True:
+        return None
+    if (info["state"] != "open" or info["merged"] is not False
+            or info.get("draft", False if forge == "forgejo" else None) is not False
+            or info["head"]["repo"]["full_name"] != repo or not pe._SHA.fullmatch(info["head"]["sha"])
+            or not isinstance(info["labels"], list)):
+        raise ValueError("PR state unproved")
+    head = info["head"]["sha"]
+    labels = {label["name"] for label in info["labels"]}
+    if any(not isinstance(name, str) or not name for name in labels):
+        raise ValueError("labels unproved")
+    held = bool(labels & (cfg["hold_labels"] | {"hold", "do-not-merge"}))
+
+    def trusted(row):
+        login = row["user"]["login"]
+        if not isinstance(login, str) or not login:
+            raise ValueError("missing author")
+        return (login in cfg["trusted_logins"] or login in cfg["verdict_logins"]
+                or forge == "github" and row["author_association"] in cfg["trusted_associations"])
+
+    author = info["user"]["login"]
+    if (not trusted(info) or author in cfg["skip_authors"] or author.endswith("[bot]")
+            or info["user"].get("type", "").lower() == "bot"
+            or info["head"]["ref"].startswith(tuple(cfg["skip_branch_prefixes"]))):
+        raise ValueError("PR author or branch ineligible")
+    if forge == "github" and pr_triage.queue_state(repo, number, head, gh=api):
+        return None
+    rounds = comments = 0
+    veto = False
+    for row in history(api, path + "/reviews", forge):
+        if forge == "forgejo" and row["dismissed"] is True:
+            continue
+        if row["state"] in ("REQUEST_CHANGES", "CHANGES_REQUESTED"):
+            if not pe._SHA.fullmatch(row["commit_id"]):
+                raise ValueError("review commit unproved")
+            veto = True
+            if trusted(row) and row["user"]["login"] != author:
+                rounds += 1
+    for row in history(api, f"repos/{repo}/issues/{number}/comments", forge):
+        login = row["user"]["login"]
+        if trusted(row) or login in cfg["churn_bot_logins"]:
+            comments += 1
+        match = VERDICT.match(row["body"])
+        if match and match[1].upper() != "APPROVE":
+            veto = True
+            if login in cfg["verdict_logins"]:
+                rounds += 1
+    if rounds < 3 and comments < 6:
+        return None
+    # A push may precede this drain, but must not split its evidence snapshot.
+    final = api(path)
+    if any(final.get(k) != info.get(k) for k in (
+            "number", "state", "merged", "draft", "labels", "head", "base", "user", "updated_at")):
+        raise ValueError("PR changed during read")
+    return (f"Review churn {forge} {repo}#{number} at {head}: {rounds} change requests, "
+            f"{comments} trusted comments. Held={held}. Change request seen={veto}. "
+            f"No veto clearance implied. {TASK}")
+
+
+def drain(root, ev, *, config, registry, api_for, inbox, dry_run):
+    """Caller holds the drain lock. A missing acknowledgement requires reconciliation."""
+    key = "review-churn-" + ev["event_id"]
+    path = pe.ledger_path(root).parent / key
+    try:
+        records = path.read_text().splitlines()
+    except FileNotFoundError:
+        pass
+    else:
+        return records[-1] if records and records[-1] in ("delivered", "refused") else "unknown"
+    lead, policy = ownership(ev, config, registry)
+    body = notice(ev, policy, api_for(ev))
+    if body is None:
+        return "ineligible"
+    if dry_run:
+        return "would notify"
+    # Inbox keys can be recipient-scoped. Even a changed owner must not cause
+    # a second send after a crash or lost reply.
+    with path.open("x") as log:
+        log.write(json.dumps(dict(to=lead, body=body)) + "\n")
+        log.flush()
+        os.fsync(log.fileno())
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        try:
+            msg = inbox().deliver_once(lead, body, key, frm="pr-events")
+            result = "delivered" if msg.id and msg.to == lead and msg.body == body else "unknown"
+        except (MessageTooLong, OperationClaimRefused, eph.Refused, PermissionError):
+            result = "refused"
+        except Exception:
+            result = "unknown"
+        log.write(result + "\n")
+        log.flush()
+        os.fsync(log.fileno())
+        return result
