@@ -103,6 +103,7 @@ def test_snapshot_comments_project_like_the_graph_query(no_query):
     _row(COMMENTS, comments_folded=2),                 # folded family
     _row(COMMENTS, comments_omitted=3),
     _row([dict(COMMENTS[0], id="1")]),                 # malformed position
+    _row([COMMENTS[0], COMMENTS[0]]),                 # duplicate hides a missing comment
     _row([dict(COMMENTS[0], issue_id="another-item")]),
     _row(COMMENTS, id="another-item"),                 # a different item's row
     None,

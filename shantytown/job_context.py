@@ -130,6 +130,9 @@ def complete_comments(raw):
                    or row.get("issue_id", raw.get("id")) != raw.get("id")
                    or not isinstance(row.get("text"), str) for row in rows)):
         return None
+    # A repeated position can mask a missing ruling even when the count matches.
+    if len({row["id"] for row in rows}) != len(rows):
+        return None
     return rows
 
 
