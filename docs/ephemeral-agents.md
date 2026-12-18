@@ -1073,6 +1073,59 @@ second dead claim drops it with its reason, so a ticket that kills its claimer
 cannot block the queue or show `(launching)` forever. A launch that dies after
 its ledger write is an ordinary LAUNCHING job the reaper already ends.
 
+### Review churn notices
+
+Chaski can emit a `lead` action with reason `review-churn`. The drain handles it
+under the event lock before job discovery. It only sends a durable inbox notice.
+It cannot launch another review, modify the PR or authorize a merge.
+
+Install the consumer first. Use a protected JSONL outbox, the verified
+administrator or lead identity for the drain, a current crew registry and an
+inbox supporting `deliver_once`. Configure `SHANTY_REVIEW_CHURN` in the
+deployment from reviewed ownership data. For example, the JSON value for two
+separate forge namespaces could be
+
+```json
+{
+  "github": {
+    "repo_lanes": {"example/tools": "product"},
+    "lane_leads": {"product": "maintainer"},
+    "verdict_logins": ["reviewer"],
+    "churn_bot_logins": ["checks[bot]"]
+  },
+  "forgejo": {
+    "repo_lanes": {"example/tools": "internal"},
+    "lane_leads": {"internal": "operator"},
+    "trusted_logins": ["author", "reviewer"]
+  }
+}
+```
+
+Mirror each forge's routing and trust lists in the lifecycle emitter and
+backstop. Enable their repository mappings only after checking the drain
+with `--dry-run`. Match `skip_authors`, `skip_branch_prefixes` (default
+`release-please--`), `hold_labels` and `trusted_associations` (GitHub defaults
+to OWNER, MEMBER and COLLABORATOR). Forgejo requires explicit logins.
+Verdict logins are trusted. Churn bots alone only count toward the comment
+threshold. The recipient must match the configured lane lead and have a lead
+or administrator card. No author, label, branch, item or event text selects it.
+
+The action ID hashes `repo|pr||lead` with SHA-256, prefixing the repository
+with `forgejo:` on Forgejo. This is a replay key, not authentication. The
+observed head may predate a push. The drain checks the current open PR,
+queue on GitHub, labels, reviews and comments again. Three distinct trusted
+change requests or six trusted issue comments across heads qualify. Approval
+does not erase history. Holds and vetoes remain in force during diagnosis.
+
+Keep the `review-churn-<event_id>` files beside `pr-events.jsonl` across
+restarts and ownership changes. Each records the intended destination and
+notice before sending. A refusal, missing acknowledgement or unfinished
+write requires attended reconciliation against the inbox using that key.
+The drain exits 2 and never blindly resends. For rollback remove the
+repository from both producer maps, reconcile outstanding notices and
+archive pending lead lines before removing consumer configuration or code.
+Retain the delivery records when restoring support.
+
 ### Routing by harness and track
 
 aegis-fye. Slice 1 drained into ANY free slot. Two routing rules now apply at
