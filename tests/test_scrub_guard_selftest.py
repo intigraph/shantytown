@@ -108,13 +108,26 @@ class SelftestSetupFailureTests(unittest.TestCase):
         self.assertNotEqual(result['exit'], 0, result)
         self.assertEqual(result['caller_changes'], [], result)
 
-    def test_all_setup_failures_leave_caller_untouched(self):
-        # All six allocations/initializations, three clones and five fixture
-        # cd boundaries are exercised. Fault markers prevent vacuous passes.
-        for kind, count in [('alloc', 6), ('init', 6), ('clone', 3), ('cd', 5)]:
-            for number in range(1, count + 1):
-                with self.subTest(kind=kind, number=number):
-                    self.assert_failure_is_contained(kind, number)
+    # All six allocations/initializations, three clones and five fixture cd
+    # boundaries are exercised. Fault markers prevent vacuous passes. One test
+    # per kind: the twenty probes took 65s idle as a single test and crossed the
+    # 120s per-test timeout on a loaded four-job order-independence shard.
+    def assert_kind_contained(self, kind, count):
+        for number in range(1, count + 1):
+            with self.subTest(kind=kind, number=number):
+                self.assert_failure_is_contained(kind, number)
+
+    def test_alloc_setup_failures_leave_caller_untouched(self):
+        self.assert_kind_contained('alloc', 6)
+
+    def test_init_setup_failures_leave_caller_untouched(self):
+        self.assert_kind_contained('init', 6)
+
+    def test_clone_setup_failures_leave_caller_untouched(self):
+        self.assert_kind_contained('clone', 3)
+
+    def test_cd_setup_failures_leave_caller_untouched(self):
+        self.assert_kind_contained('cd', 5)
 
     def test_empty_failed_allocations_leave_caller_untouched(self):
         for number in range(1, 7):
