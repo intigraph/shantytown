@@ -73,9 +73,14 @@ class Handoffs:
                 ref = re.search(r'(?:!|#)\d+', body)
                 url = re.search(r'https://github\.com/[^/]+/[^/]+/pull/(\d+)', body)
                 reference = ref[0] if ref else ('#' + url[1] if url else '')
-                data['pending'].setdefault(key, dict(item=ident, requester=actor,
-                    target=target, action=action[1].lower(), since=now,
-                    reference=reference, **bindings(body)))
+                kind = action[1].lower()
+                fields = apply_bindings(body, ident) if kind == 'apply' else bindings(body)
+                previous = data['pending'].get(key)
+                # A corrected scope must replace the old command without resetting the clock.
+                if not previous or previous['action'] == kind == 'apply':
+                    data['pending'][key] = dict(item=ident, requester=actor,
+                        target=target, action=kind, since=previous['since'] if previous else now,
+                        reference=reference, **fields)
 
     def sweep(self, agents, states, active, jobs, deliver, *, now=None, unread=None, retire=None):
         """Armed by the normal tend sweep; delivery never enters the stop stream.
@@ -214,7 +219,9 @@ def stall_line(name, item, pending, age):
     at = datetime.fromtimestamp(row['since'], timezone.utc).strftime('%H:%MZ')
     body += (f", waiting on {row['target']}: {row['action']} "
              f"{row['reference']} since {at}")
-    return body + remedy(row, item | {k: row[k] for k in ('repo', 'head') if row.get(k)})
+    command = remedy(row, item | {k: row[k] for k in ('repo', 'head') if row.get(k)})
+    # A truncated tags list can still be a valid but different deployment.
+    return body + command if len((body + command).encode()) <= DIGEST_BYTES else body
 
 
 def digest_body(lines):
@@ -253,11 +260,40 @@ def drain_refusal(recipient, states, message, unread):
     return 'undrained' if answer else None
 
 
+def apply_bindings(body, ident):
+    # Require a single explicit scope. Never borrow a PR head or infer a repo from a URL.
+    tokens = body.split()
+    start = next((i for i, token in enumerate(tokens) if token.startswith('--')), len(tokens))
+    args = tokens[start:]
+    if args[:3] == ['--ephemeral', '--job', 'apply']:
+        args = args[3:]
+    if args[:2] == ['--item', ident]:
+        args = args[2:]
+    if len(args) != 8 or set(args[::2]) != {'--repo', '--ref', '--limit', '--tags'}:
+        return {}
+    return {flag[2:]: value for flag, value in zip(args[::2], args[1::2])}
+
+
 def remedy(row, item):
     kind = row['action']
-    if kind == 'build':
-        return '; ' + shlex.join(['st', 'agent', 'spawn', '--ephemeral', '--job',
-                                   'task', '--item', row['item']])
+    if kind in ('build', 'apply'):
+        from . import ephemeral as eph
+
+        apply = kind == 'apply'
+        req = eph.Request(job='apply' if apply else 'task', item=row['item'],
+                          repo=row.get('repo') if apply else item.get('repo'),
+                          head=row.get('ref'), limit=row.get('limit'), tags=row.get('tags'))
+        if not req.repo:
+            return ''
+        try:
+            eph.validate(req)
+        except eph.Refused:
+            return ''
+        args = ['st', 'agent', 'spawn', '--ephemeral', '--job', req.job,
+                '--item', req.item, '--repo', req.repo]
+        if apply:
+            args += ['--ref', req.head, '--limit', req.limit, '--tags', req.tags]
+        return '; ' + shlex.join(args)
     if kind not in ('merge', 'review') or not item.get('repo'):
         return ''
     reference = row['reference'].lstrip('!#')
