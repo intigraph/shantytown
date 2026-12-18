@@ -7493,6 +7493,7 @@ def _drain_events(a, discovery=None) -> int:
     pr_events.MAX_REVIEW_ROUNDS reviewed heads; raised once per PR."""
     from . import ephemeral as eph
     from .pr_drain_budget import Exhausted, TriagePreflightDeferred
+    import subprocess
     from . import pr_events as pe
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain PR events")
@@ -7657,7 +7658,8 @@ def _drain_events(a, discovery=None) -> int:
                     if not dropped_arm(ev["repo"], ev["pr"], ev["head"],
                                        gh=discovery.read if discovery else _gh_json):
                         continue
-                except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+                except (eph.Refused, subprocess.TimeoutExpired, RuntimeError, ValueError,
+                        OSError, KeyError, TypeError, AttributeError) as error:
                     print(f"  auto-merge reconciliation UNKNOWN: {error}", file=sys.stderr)
                     rc = CANNOT_TELL
                     continue

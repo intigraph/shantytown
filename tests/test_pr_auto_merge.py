@@ -976,14 +976,27 @@ def test_cli_requires_rest_arm_receipt(monkeypatch, tmp_path, present):
     assert len(f.calls) == 1
 
 
-@pytest.mark.parametrize("held", [False, True])
-def test_settled_event_rearms_dropped_arm_once(store, tmp_path, monkeypatch, held):
+@pytest.mark.parametrize("case", ["dropped", "held", "queued", "moved", "inconsistent", "offline"])
+def test_settled_event_rearms_dropped_arm_once(store, tmp_path, monkeypatch, case):
     from test_ephemeral import _st
     root, panes, launched = store
     f = Forge()
     f.info.update(auto_merge=None, mergeable_state="clean")
-    if held:
+    if case == "held":
         f.info["labels"] = [{"name": "hold"}]
+    elif case == "queued":
+        f.node.update(isInMergeQueue=True, mergeQueueEntry={"id": "MQ_1"})
+    elif case == "moved":
+        f.node["headRefOid"] = "b" * 40
+    elif case == "inconsistent":
+        f.node["isInMergeQueue"] = True
+
+    def run(argv, **kwargs):
+        if case == "offline":
+            raise TimeoutError("forge unavailable")
+        return f.run(argv, **kwargs)
+
+    monkeypatch.setattr(auto.subprocess, "run", run)
     def gh(path):
         if "pulls?" in path:
             return []
@@ -997,13 +1010,22 @@ def test_settled_event_rearms_dropped_arm_once(store, tmp_path, monkeypatch, hel
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: f.arm(review_mode="none"))
     event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
                  head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
-    pe.settle(root, event, "admitted", 1, "auto-merge enabled")
+    pe.settle(root, event, "admitted", 1, "enqueued; entry MQ_1")
     path = tmp_path / "events.jsonl"
     path.write_text((json.dumps(event) + "\n") * 2)
-    assert _st(root, "--drain-events", str(path)) == cli.OK
-    assert len(f.calls) == (0 if held else 1)
-    assert not launched
-    if not held:
+    before = pe._ledger(root)
+    if case != "dropped":
+        expected = cli.OK if case in {"held", "queued"} else cli.CANNOT_TELL
+        for _ in range(2):
+            assert _st(root, "--drain-events", str(path)) == expected
+            assert pe._ledger(root) == before
+            assert not f.calls and not launched
+        if case == "queued":
+            assert not auto.dropped_arm("o/n", 7, HEAD, gh=gh)
+            f.node.update(isInMergeQueue=False, mergeQueueEntry=None)
+    if case in {"dropped", "queued"}:
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+        assert len(f.calls) == 1 and not launched
         f.info["auto_merge"] = {"enabled_by": {"login": "bot"}}
         assert _st(root, "--drain-events", str(path)) == cli.OK
         assert len(f.calls) == 1

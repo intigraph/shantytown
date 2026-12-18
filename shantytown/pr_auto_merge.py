@@ -387,7 +387,7 @@ def _enable(repo, pr, head, *, read_back, run, dry_run, veto=None):
     return state, line
 
 
-def dropped_arm(repo, pr, head, *, gh):
+def dropped_arm(repo, pr, head, *, gh, run=None):
     """Require fresh ready/green evidence before reopening a settled admission.
 
     The ordinary arm path still rechecks every gate and pins the mutation.
@@ -405,7 +405,7 @@ def dropped_arm(repo, pr, head, *, gh):
     status = gh(f"repos/{repo}/commits/{head}/status")
     checks = gh(f"repos/{repo}/commits/{head}/check-runs?filter=latest&per_page=100")
     runs = checks.get("check_runs")
-    return (status.get("sha") == head
+    green = (status.get("sha") == head
             and (status.get("state") == "success" or status.get("total_count") == 0)
             and isinstance(runs, list) and type(checks.get("total_count")) is int
             and checks["total_count"] == len(runs) and len(runs) < 100
@@ -413,3 +413,15 @@ def dropped_arm(repo, pr, head, *, gh):
             and all(isinstance(c, dict) and c.get("head_sha") == head
                     and c.get("status") == "completed"
                     and c.get("conclusion") in {"success", "neutral", "skipped"} for c in runs))
+    if not green:
+        return False
+    # GitHub can clear REST auto_merge when the queue takes ownership.
+    # Reopening the ledger requires positive evidence that both are absent.
+    node_id = info.get("node_id")
+    branch = (info.get("base") or {}).get("ref")
+    if (not isinstance(node_id, str) or not node_id
+            or not isinstance(branch, str) or not branch):
+        raise eph.Refused("auto-merge target node/base is unproved")
+    state, _ = observe(repo, pr, head, run=run or subprocess.run,
+                       node_id=node_id, branch=branch)
+    return state == "unarmed"
