@@ -20768,12 +20768,21 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
             return dataclasses.replace(found, whole_scope=False)
         return found
 
+    def scope_accepted(item, merged):
+        # A design PR can be the only linked merge while acceptance is pending.
+        return cfg.velocity_accepted_scope.get(item.id) == {
+            "revision": item.revision, "proof": merged.proof,
+            "children": list(item.closed_children),
+        }
+
     closer = getattr(tracker, "fenced_close", None) if cfg.velocity_close_stale else None
 
     def stale(rows):
         checker = cv.StaleReady(
             root / "velocity" / "stale-ready.json", read, proof,
-            close=(lambda item_id, body, fence: closer(item_id, revision=fence, comment=body))
+            scope_accepted=scope_accepted,
+            close=(lambda item_id, body, fence, children: closer(
+                item_id, revision=fence, comment=body, closed_children=children))
             if callable(closer) else None,
             fences_children=getattr(tracker, "close_fence_covers_children", False) is True,
             log=lambda msg: print(f"  {msg}", file=sys.stderr))

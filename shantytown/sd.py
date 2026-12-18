@@ -334,26 +334,22 @@ class SdTracker(BrTracker):
             raise ValueError('stranded item revision unproven')
         return row
 
-    # The --if-revision fence covers the item's own fields, labels and blockers,
-    # but creating, reopening or reparenting a CHILD leaves the parent's
-    # revision unchanged (measured on a local store, sd 2026-12). A close
-    # fenced on the parent alone could therefore close over a child opened
-    # after the inventory read. Callers that need children covered must refuse.
-    close_fence_covers_children = False
+    @property
+    def close_fence_covers_children(self):
+        # Only the shared server can compare child membership and status in
+        # the update transaction. An older SDK must refuse the required flag.
+        return bool(self.quipu)
 
-    def fenced_close(self, item_id, *, revision, comment):
-        """Close and comment in ONE transaction, only at `revision`.
-
-        `sd close` takes no revision fence, so this is `update --status=closed`
-        with --if-revision and --transition-comment. Exit 4 means the SDK
-        committed nothing; every other failure is an unknown outcome the caller
-        must read back before it tries again.
-        """
-        from .crew_velocity import CloseConflict
+    def fenced_close(self, item_id, *, revision, comment, closed_children):
+        """One guarded update. Never retry an unsupported flag without it."""
+        from .crew_velocity import CloseConflict, valid_children
+        if not self.close_fence_covers_children or not valid_children(item_id, closed_children):
+            raise ValueError('shared server and exact closed child inventory required')
         if type(revision) is not int or revision < 1 or not comment:
             raise ValueError('fenced close requires an exact revision and a comment')
         result = self._bd_for(item_id, 'update', item_id, '--status=closed',
                               f'--if-revision={revision}',
+                              '--if-closed-children=' + json.dumps(closed_children),
                               '--transition-comment=' + comment, '--json')
         if result.returncode == 4:
             raise CloseConflict(item_id)
