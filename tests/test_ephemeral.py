@@ -377,6 +377,77 @@ def test_an_undelivered_live_wake_is_named_and_the_event_still_lands(tmp_path):
     assert len(events.pending("ellie")) == 1
 
 
+def _lifecycle_notify(tmp_path, job, verdict, **fields):
+    kw = dict(repo="o/n", pr=4) if job != "task" else {}
+    rec = _rec(tmp_path, job=job, spawned_by="ellie", **kw, **fields)
+    eph.record_result(tmp_path, rec["name"], verdict, "summary", "report", NOW)
+    events = FilesEvents(tmp_path / "events")
+    woke, comments = [], []
+    card_of, is_up = _route({"ellie": _Card("ellie", "lead")}, {"ellie"})
+    problems = eph.notify(eph.read(tmp_path, rec["name"]), persist_event=events.persist,
+                          comment=lambda item, body: comments.append(item),
+                          card_of=card_of, is_up=is_up,
+                          wake=lambda n, t: woke.append(n) or True)
+    return problems, events, woke, comments
+
+
+@pytest.mark.parametrize("job,verdict,fields", [
+    ("review", "approve", {"landing": {"state": "auto-merge"}}),
+    ("review", "request-changes", {}),
+    ("merge", "merged", {}),
+    ("merge", "enqueued", {}),
+    ("triage", "done", {}),
+])
+def test_a_pr_lifecycle_result_never_reaches_a_lead(tmp_path, job, verdict, fields):
+    """Leads were woken for every review verdict, landing and CI repair, and
+    spent turns re-verifying approvals and heads that the lifecycle had
+    already acted on. The item comment is the record; no event, no wake."""
+    problems, events, woke, comments = _lifecycle_notify(tmp_path, job, verdict, **fields)
+    assert problems == [] and comments == ["it-1"]
+    assert events.pending("ellie") == [] and events.pending("boss") == [] and woke == []
+
+
+@pytest.mark.parametrize("job,verdict,fields", [
+    ("review", "blocked", {}),
+    ("review", "approve", {"landing": {"state": "unproved", "error": "merge hold"}}),
+    ("review", "request-changes", {"lifecycle_refusal": "fix round refused: governor hold"}),
+    ("review", "request-changes", {"review_capped": True}),
+    ("triage", "blocked", {}),
+    ("task", "done", {}),
+    ("task", "blocked", {}),
+])
+def test_a_lead_still_hears_what_needs_its_decision(tmp_path, job, verdict, fields):
+    """The routing must be able to say yes: a task's DONE or BLOCKED, the cap,
+    and a refusal still reach the lead with its live wake."""
+    problems, events, woke, _ = _lifecycle_notify(tmp_path, job, verdict, **fields)
+    assert len(events.pending("ellie")) == 1 and woke == ["ellie"]
+    assert events.pending("boss") == []
+
+
+def test_a_failed_lifecycle_job_goes_to_the_administrator_not_the_lead(tmp_path):
+    problems, events, woke, _ = _lifecycle_notify(tmp_path, "review", "failed")
+    assert len(events.pending("boss")) == 1
+    assert events.pending("ellie") == [] and woke == []
+
+
+def test_a_lifecycle_result_with_no_item_record_falls_back_to_the_administrator(tmp_path):
+    rec = _rec(tmp_path, job="review", repo="o/n", pr=4, spawned_by="ellie")
+    eph.record_result(tmp_path, rec["name"], "approve", "lgtm", "report", NOW)
+    events = FilesEvents(tmp_path / "events")
+    woke = []
+    card_of, is_up = _route({"ellie": _Card("ellie", "lead")}, {"ellie"})
+
+    def broken(item, body):
+        raise RuntimeError("tracker down")
+    problems = eph.notify(eph.read(tmp_path, rec["name"]), persist_event=events.persist,
+                          comment=broken, card_of=card_of, is_up=is_up,
+                          wake=lambda n, t: woke.append(n) or True)
+    assert problems and "item comment NOT written" in problems[0]
+    (ev,) = events.pending("boss")
+    assert ev.rose and "no item record" in ev.detail
+    assert events.pending("ellie") == [] and woke == []
+
+
 def test_no_route_readers_means_the_administrator(tmp_path):
     """The old call shape, and an unreadable registry, never route nowhere."""
     rec = _rec(tmp_path, spawned_by="ellie")
