@@ -27,8 +27,10 @@ observations permit one guarded re-arm per drain, with the same read-back.
 Duplicate lines in one drain cannot cause repeated arm attempts.
 An attended non-author review report can arm an internal PR even when its
 signed verdict is untrusted or unavailable. Signature diagnostics remain in the
-report; they do not gate this handoff. The author agent must still be proved,
-and exact-head checks, standing change requests, outside-contributor exclusion,
+report. An internal PR with an explicit repository review mode of `none`
+can proceed without a recorded author agent. This exception does not count
+as non-author approval for workflow changes. A known self-review still refuses.
+Exact-head checks, standing change requests, outside-contributor exclusion,
 hold labels and GitHub admission requirements still apply. Both head and base
 repositories must match the review job repository; a fork cannot use this
 attended approval handoff. The exact head is the one the review job was

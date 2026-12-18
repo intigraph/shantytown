@@ -1158,6 +1158,41 @@ def test_review_event_disarms_before_review_admission(store, tmp_path, monkeypat
         assert f.node["autoMergeRequest"] is None
 
 
+@pytest.mark.parametrize("fault", [None, "veto", "external", "workflow", "fork", "hold", "unknown-policy"])
+def test_internal_no_review_policy_without_recorded_author(monkeypatch, tmp_path, fault):
+    from shantytown import gate_verdict as gv
+
+    f = Forge()
+    f.after = "queue"
+    proof = dict(approved=False, approvals=[], author_agent_unknown=True, blocking=[],
+                 ignored=[{"why": "registration-not-chained-to-trust-root"}])
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **kw: proof)
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
+        SimpleNamespace(verdict_graph="urn:test:reviews"), None))
+    monkeypatch.setattr(gv, "author_agent", lambda *a, **kw: None)
+    job = dict(job="review", repo="o/n", pr=7, name="reviewer-agent", head=HEAD)
+    if fault == "veto": proof["blocking"] = [{"verdict": "changes"}]
+    if fault == "external": f.info["author_association"] = "NONE"
+    if fault == "workflow": f.changed[0]["filename"] = ".github/workflows/test.yml"
+    if fault == "fork": f.info["head"]["repo"]["full_name"] = "outside/n"
+    if fault == "hold": f.info["labels"] = [{"name": "do-not-merge"}]
+    rows = [] if fault == "unknown-policy" else [{"mode": "none"}]
+
+    def arm():
+        return cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
+            "o/n", 7, HEAD, gh=f.gh, run=f.run, review_job=job, quipu=object(),
+            review_reader=lambda *a, **kw: rows)
+
+    if fault:
+        with pytest.raises(eph.Refused):
+            arm()
+        assert not f.calls
+    else:
+        assert arm()[0] == "enqueued"
+        assert len(f.calls) == 1
+    assert not proof["approved"]
+
+
 def test_trust_root_registration_refusal_still_arms_attended_approval(monkeypatch, tmp_path):
     from test_gate_verdict import FakeQuipu, GRAPH, SEED, SIGNER, _record
     from shantytown import gate_verdict as gv

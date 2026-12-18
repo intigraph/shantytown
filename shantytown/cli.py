@@ -5050,9 +5050,10 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
         if (review_job.get("job") != "review" or review_job.get("repo") != repo
                 or review_job.get("pr") != pr or not reviewer):
             why = "the report is not this PR's review job"
-        elif not author:
+        elif not author and (mode != "none" or review_detail.get("docs_only_exempt")
+                             or info.get("author_association") not in pr_auto_merge.eph.INSIDE):
             why = "the PR has no recorded author agent"
-        elif reviewer.lower() == author.lower():
+        elif author and reviewer.lower() == author.lower():
             why = "the reviewer is the PR's author agent"
         elif not review_job.get("head"):
             why = "the review job was launched without a pinned head"
@@ -5067,7 +5068,9 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
             raise pr_auto_merge.eph.Refused(f"non-author exact-head review job is unproved: {why}")
         # The controller has this attended report; signer registration must not
         # strand an approval. Existing vetoes still pass through the merge gate.
-        verdict = {**verdict, "approved": True}
+        # Explicit no-review policy can admit an internal PR without an
+        # author record. It cannot supply non-author proof to the workflow gate.
+        verdict = {**verdict, "approved": bool(author)}
     cfg, config_error = config.load_or_default(Path(a.root))
     if config_error:
         raise pr_auto_merge.eph.Refused("auto-merge release configuration unproved")
