@@ -124,10 +124,17 @@ for line in sys.stdin:
   result={'isError':sys.argv[1]=='error','structuredContent':{'answer':{'noul':0.1}}}
  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)
 ''')
-    with bt.JevMCP(shlex.join([sys.executable,str(script),mode]),timeout=.3) as client:
-        if mode=='ok': assert client.call('jev_noul',{})['answer']['noul']==.1
+    # Starting Python on a busy runner can exceed the simulated call deadline.
+    with bt.JevMCP(shlex.join([sys.executable, str(script), mode]), timeout=5) as client:
+        if mode == 'ok':
+            assert client.call('jev_noul', {})['answer']['noul'] == .1
         else:
-            with pytest.raises(bt.TriageError): client.call('jev_noul',{})
+            if mode == 'timeout':
+                client.timeout = .3
+            expected = {'error': 'tool failed', 'eof': 'closed without an answer',
+                        'timeout': 'timed out'}
+            with pytest.raises(bt.TriageError, match=expected[mode]):
+                client.call('jev_noul', {})
 
 
 def test_explicit_ineligible_target_refuses(monkeypatch):
