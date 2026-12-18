@@ -2458,6 +2458,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="declare a task boundary for the current tool-hook session")
     ss.add_argument("--task-order", action="store_true",
                     help="report observed reads before actions in declared task scopes")
+    ss.add_argument("--tool-outcomes", action="store_true",
+                    help="weekly stack tool calls by family and end state, per job "
+                         "and crew agent, reconciled to the job ledger (JSON)")
+    ss.add_argument("--week", metavar="YYYY-Www",
+                    help="ISO week for --tool-outcomes (default: the current week)")
     ss.add_argument("--queue-order", action="store_true",
                     help="report retained queue-order refusal and override observations; missing history is UNKNOWN")
     ss.add_argument("--files", action="store_true",
@@ -3487,6 +3492,21 @@ def _run_command(a) -> int:
         from . import cost
         return cost.run(a)
     if a.cmd == "stats":
+        if a.week and not a.tool_outcomes:
+            print("--week needs --tool-outcomes", file=sys.stderr)
+            return 2
+        if a.tool_outcomes:
+            if a.begin_task or a.task_order or a.graph or a.files or a.queue_order or a.agent:
+                print("tool-outcomes cannot combine with another stats report", file=sys.stderr)
+                return 2
+            from . import tool_outcomes
+            try:
+                data = tool_outcomes.report(a.root, week=a.week, now=time.time())
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            print(json.dumps(data, indent=2, sort_keys=True))
+            return 0
         if a.queue_order:
             if a.begin_task or a.task_order or a.graph or a.files:
                 print("queue-order cannot combine with another stats report", file=sys.stderr)

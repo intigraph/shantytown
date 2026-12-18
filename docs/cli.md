@@ -561,6 +561,22 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
+`st agent stats --tool-outcomes [--week 2026-W51]` prints one ISO week (Monday
+00:00 UTC, default the current week) of stack tool calls as JSON. The tool hook
+records one row per harness call ID with the stack families it touched (Quipu,
+Bobbin, Yupana, Camayoc and Seeds, including `st work` and `st-context`), its
+end state and latency; it never stores arguments. Shell calls are attributed in
+every segment, so `$( )`, backticks, `bash -c`, `env`/`timeout`/`uv run`
+wrappers and `a && sd ...` lists count. A call with no end hook is `open`, an
+end hook without a readable response is `unknown`, and a call with no start
+hook has no latency; each is a counted denominator, never a success. Calls are
+grouped per ephemeral job, joined to the job ledger's role, harness, item,
+verdict and usage receipt, and per crew agent; job-named agents without a
+ledger record are counted as `UNMATCHED-JOB`. Spawn-time Seeds and Quipu
+context st injected into a job is counted from the ledger in its own section,
+never as calls. `reconciliation.balanced` is false when the joined buckets do
+not equal an independent store count.
+
 Fifty-four. Eight verbs at the top level and forty-six grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
