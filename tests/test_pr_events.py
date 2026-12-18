@@ -76,7 +76,7 @@ def test_alert_hint_refuses_conflicting_fields(bad):
         pe.parse(json.dumps(_alert_hint() | bad))
 
 
-@pytest.mark.parametrize('case', ['fire', 'queued', 'acked', 'stale', 'wrong-owner',
+@pytest.mark.parametrize('case', ['fire', 'queued', 'lost-intent', 'acked', 'stale', 'wrong-owner',
                                   'wrong-graph', 'duplicate', 'unsafe', 'early'])
 def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
     import time
@@ -110,11 +110,11 @@ def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
                   alert_identity=[row['kind'], row['fingerprint'], row['startsAt']])
     stream = _write(tmp_path / 'events', action, dict(action, revision=2))
     args = ('--drain-events', str(stream), '--investigate-alerts')
-    if case not in ('fire', 'queued'):
+    if case not in ('fire', 'queued', 'lost-intent'):
         assert _st(root, *args) == cli.CANNOT_TELL
         assert not launched and not eph.tickets(root)
         return
-    if case == 'queued':
+    if case in ('queued', 'lost-intent'):
         original = eph.routing
         monkeypatch.setattr(eph, 'routing', lambda p: dict(original(p), cap=0))
         assert _st(root, *args) == cli.OK
@@ -122,11 +122,23 @@ def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
         monkeypatch.setattr(eph, 'routing', original)
         assert _st(root, '--drain') == cli.OK
         assert not launched
+        if case == 'lost-intent':
+            (root / 'alert-intents' / (action['event_id'] + '.json')).unlink()
+            assert _st(root, *args) == cli.CANNOT_TELL
+            assert not launched and not eph.records(root)
+            return
     for _ in range(2):
         assert _st(root, *args) == cli.OK
     job, = eph.records(root)
     assert job['request_id'] == action['event_id']
     assert job['recruit']['requester'] == 'chaski'
+    assert len(launched) == 1 and not eph.tickets(root)
+
+    _write(stream, dict(action, item='it-2'))
+    assert _st(root, *args) == cli.CANNOT_TELL
+    _write(stream, action)
+    (root / 'alert-intents' / (action['event_id'] + '.job.json')).unlink()
+    assert _st(root, *args) == cli.CANNOT_TELL
     assert len(launched) == 1 and not eph.tickets(root)
 
 

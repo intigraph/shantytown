@@ -91,6 +91,8 @@ st agent                      one agent
                               600 seconds, the configured board graph, an open matching owner
                               and a private controller-owned alert-intents directory (0700).
                               Omit the flag to hold queued alerts. Replay the event to retry.
+                              A replay after launch must match the original item and stored
+                              job reservation. A mismatch holds the event without relaunching.
                               · --close-superseded REPLACEMENT_PR --head SHA --summary REASON (guarded PR-triage closure).
                               docs/ephemeral-agents.md
   stop <agent> [--reason]     stop it, and RECORD that it was deliberate

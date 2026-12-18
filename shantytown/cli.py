@@ -6419,14 +6419,19 @@ def _drain_alerts(a, events, policy, role_of):
     readers = {}
     rc = OK
     with eph.lock(a.root):
-        launched = {job.get("request_id") for job in eph.records(a.root)
+        launched = {job.get("request_id"): job for job in eph.records(a.root)
                     if alerts.alert_ticket(job)}
         queued = {t.get("request_id"): t for t in eph.tickets(a.root) if alerts.alert_ticket(t)}
     for event in events:
         eid = event["event_id"]
-        if eid in launched:
-            continue
         try:
+            if eid in launched:
+                # The episode hash deliberately excludes the board item.
+                job = launched[eid]
+                alerts.check_job(a.root, job)
+                if job["item"] != event["alert_identity"]["item"]:
+                    raise eph.Refused("conflicting alert carrier")
+                continue
             ticket = queued.get(eid)
             new = ticket is None
             if new:
