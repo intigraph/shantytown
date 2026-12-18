@@ -38,7 +38,9 @@ def repair(tmp_path, monkeypatch):
     file.write_text('tested fix')
     assert git('-C', ws, 'commit', '-am', 'tested fix').returncode == 0
     head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    # The body names the item: an open PR binds implicitly only when it is the item's own.
     info = dict(visibility='private', number=7, state='open', merged=False, author_association='MEMBER',
+                body='Repairs it-1.',
                 head=dict(ref='feature/fix', sha=tip, repo=dict(full_name='o/n')),
                 base=dict(ref='main', repo=dict(full_name='o/n')))
     rec = dict(name='eph-task-abc123', job='task', state=eph.LIVE, workspace=str(ws), repo='o/n', pr=7)
@@ -1033,3 +1035,74 @@ def test_the_main_only_item_that_bound_silently_now_refuses(store, repair, monke
     err = capsys.readouterr().err
     assert "('main only')" in err and 'o/n#7' in err and '--no-pr' in err, err
     assert launched == [] and eph.records(root) == []
+
+
+def test_names_item_matches_the_whole_id_only():
+    assert pub.names_item('Repairs x-1.', 'x-1')
+    assert pub.names_item('fix/x-1', 'x-1')
+    for text in ('x-12', 'x-1.2', 'x-1-2', 'ax-1', 'x-1_b', '', None):
+        assert not pub.names_item(text, 'x-1'), text
+
+
+@pytest.mark.parametrize('proof, owned', [
+    (dict(title='fix: it-1'), True),
+    (dict(body='Closes it-1.'), True),
+    (dict(head=dict(ref='fix/it-1')), True),
+    (dict(head=dict(ref='wt/eph-task-own')), True),
+    (dict(head=dict(ref='wt/eph-task-else')), False),
+    (dict(body='Closes it-1.2'), False),
+    ({}, False),
+])
+def test_pr_ownership_needs_the_pr_or_the_ledger_to_name_the_item(proof, owned):
+    info = {'number': 9, 'title': 'fix: other', 'body': 'other work', 'head': {'ref': 'feature/x'}, **proof}
+    assert pub.pr_owned(info, 'it-1', job_names={'eph-task-own'}) is owned
+    # A job for this item that recorded the PR proves it whatever the PR says.
+    assert pub.pr_owned(info, 'it-1', job_prs={9}) is True
+
+
+@pytest.mark.parametrize('checkpoint', [True, False])
+def test_another_items_open_pr_named_in_a_comment_is_never_bound(
+        store, repair, monkeypatch, capsys, checkpoint):
+    """The quipu#1672 shape: the item's comment text (an auto-written checkpoint)
+    named an open PR of a different item, and the task job was bound to it."""
+    from types import SimpleNamespace
+    from shantytown import cli, work_item
+    from shantytown.precompact import CHECKPOINT_MARKER
+    from test_ephemeral import _st
+    root, _, launched = store
+    foreign = dict(repair[2], title='fix: other item', body='Repairs other-9.')
+    body = ((CHECKPOINT_MARKER + ' agent: context compacted.\n') if checkpoint else 'Seen: ') + \
+        'reading https://github.com/o/n/pull/7'
+    monkeypatch.setattr(cli, '_spawn_item_context', lambda a, item: setattr(
+        a, '_spawn_item_snapshot', SimpleNamespace(description='Fix the bug.', notes='')) or '')
+    monkeypatch.setattr(work_item, '_comments', lambda *a: [{'body': body}])
+    reads = []
+    monkeypatch.setattr(cli, '_gh_json', lambda path: reads.append(path) or (
+        {'full_name': 'o/n'} if path == 'repos/o/n' else foreign))
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    captured = capsys.readouterr()
+    assert 'bound to PR' not in captured.out and 'for PR' not in captured.out
+    rec, = eph.records(root)
+    assert rec.get('pr') is None and 'pr_adoption' not in rec and 'publication_binding' not in rec
+    assert len(launched) == 1
+    if checkpoint:
+        # A checkpoint is not a binding source at all: the PR is not even read.
+        assert not [p for p in reads if '/pulls/' in p]
+    else:
+        assert 'o/n#7 is linked from it-1 but does not name it' in captured.err
+
+
+def test_a_pr_recorded_by_an_earlier_job_for_the_item_still_binds(store, repair, monkeypatch):
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    info = dict(repair[2], body='A neutral public body.')
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', repair[5], info['head']['sha']).returncode == 0
+    with eph.lock(root):
+        eph.write(root, dict(name='eph-task-old111', job='task', item='it-1', repo='o/n', pr=7,
+                             state=eph.DONE))
+    _linked_item(monkeypatch, info, [], link='Earlier work: https://github.com/o/n/pull/7')
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1',
+               '--despite-live', 'test') == cli.OK
+    rec = next(r for r in eph.records(root) if r['name'] != 'eph-task-old111')
+    assert rec['pr'] == 7 and len(launched) == 1

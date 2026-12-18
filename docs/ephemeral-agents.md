@@ -2443,8 +2443,15 @@ once. Closed, unmerged PRs are ignored. A merged link or approval of the
 current open head holds the task unless the launcher gives
 `--despite-landed REASON`. Several open PRs refuse implicit adoption. Use
 `--pr N` to select deliberately. A link to a PR in another repository or forge
-is not this job's PR: it is skipped and the task starts a fresh branch. An
-unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
+is not this job's PR: it is skipped and the task starts a fresh branch.
+
+A link is only a mention, so an open PR binds implicitly only when it belongs
+to the item. The PR's title, body or head ref must name the exact item ID, or a
+job for this item must have recorded that PR in the ledger, or the head ref must
+be the `wt/<job>` branch of such a job. An open PR without that proof is skipped
+with a note naming `--pr N`. Auto-written precompact checkpoint comments are
+never a binding source, because they quote whatever PRs the agent was reading,
+including PRs of other items. An unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
 binding. The ledger retains the adoption source and publication binding.
 
 Adoption is never silent: the launch prints `bound to PR R#N: linked from <item>
