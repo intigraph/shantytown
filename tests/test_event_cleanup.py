@@ -991,6 +991,32 @@ def _receipt(tree, *names):
         name: fingerprint(tree, name) for name in names})))
 
 
+def test_ignored_instruction_edits_still_hold_the_tree(repo):
+    _, primary, tree = repo
+    (primary / '.git/info/exclude').write_text('/AGENTS.md\n')
+    (tree / 'AGENTS.md').write_text('private notes')
+    sweep(repo)
+    assert (tree / 'AGENTS.md').read_text() == 'private notes'
+
+
+def test_empty_projection_receipt_alone_does_not_hold_a_clean_tree(repo):
+    _receipt(repo[2])
+    sweep(repo)
+    assert not repo[2].exists()
+
+
+def test_changed_remote_tip_cannot_reuse_a_cached_fetch(repo):
+    _, primary, tree = repo
+    (tree / 'source').write_text('published work')
+    git('-C', tree, 'commit', '-am', 'topic')
+    git('-C', tree, 'push', 'origin', 'worker')
+    with c.one_fetch_per_repository():
+        assert c.tree_refusal(tree) == ''
+        git('-C', primary.parent / 'remote.git', 'update-ref', 'refs/heads/worker',
+            git('-C', primary, 'rev-parse', 'HEAD'))
+        assert c.tree_refusal(tree) == 'HEAD not backed by a fetched remote'
+
+
 def test_unverified_instructions_survive_archive_with_other_output(repo):
     _, _, tree = repo
     (tree / 'CLAUDE.md').write_text('notes')

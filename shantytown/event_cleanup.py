@@ -365,7 +365,7 @@ def projected_instructions(tree, record):
                     and is_committed_plus_block('', path.read_bytes().decode()) is not None)
 
         if name == RECEIPT:
-            return bool(files) and all(unchanged(key) for key in files)
+            return all(unchanged(key) for key in files)
         return unchanged(name)
     except (OSError, ValueError, AttributeError, TypeError):
         return False
@@ -408,6 +408,14 @@ def tree_refusal(tree, run=git, *, fetch=True):
     if state.returncode or any(not projected_instructions(tree, record)
                                for record in state.stdout.split('\0') if record):
         return 'dirty or untracked work, or unreadable status'
+    # A project can exclude either instruction file. Restrict the ignored
+    # scan to these two paths so it never walks dependency or build trees.
+    from .ephemeral import INSTRUCTION_FILES
+    ignored = run('-C', tree, 'ls-files', '--others', '--ignored', '--exclude-standard',
+                  '-z', '--', *INSTRUCTION_FILES)
+    if ignored.returncode or any(not projected_instructions(tree, '?? ' + name)
+                                 for name in ignored.stdout.split('\0') if name):
+        return 'ignored instructions unverified'
     peers = run('-C', tree, 'remote')
     if peers.returncode or not peers.stdout.strip():
         return 'no configured remote'

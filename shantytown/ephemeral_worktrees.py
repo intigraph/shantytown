@@ -277,10 +277,8 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             claimed = True
             # Repeat source, commit and process observations before force:
             # force is needed solely for the accepted projected job kit.
-            # Inside a tend reap the remote half of this proof reuses the
-            # pass's one fetch per repository, so it can be up
-            # to one pass old, not seconds. Accepted: HEAD of an ended tree
-            # does not move, and the local re-checks here are fresh.
+            # A pass shares its fetch, but a branch can disappear between
+            # trees. Recheck the advertised tip even on a cached fetch.
             if inspect_tree(tree, rec) != proof or event_cleanup.in_use(tree) is not False:
                 raise ValueError('worktree changed or in use')
             bundle = retain_stashes(root, tree, stashes)
