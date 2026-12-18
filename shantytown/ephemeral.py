@@ -4788,7 +4788,7 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
         return f"kept (worktree identity uncertain or branch changed): {dest}"
     from . import event_cleanup
     rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec,
-                                 retain_until=retain_until(rec))
+                                 retain_until=retain_until(rec), dry_run=False)
     _storage_job_end(root)
     if not dest.exists():
         return 'removed'
@@ -4955,7 +4955,8 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     # Exact external owner declarations also apply to scratch-only jobs.
     from . import event_cleanup
     try:
-        out['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec)
+        out['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec,
+                                                          dry_run=False)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         out['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
     return out
@@ -5243,7 +5244,7 @@ def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | Non
     try:
         rows = event_cleanup.cleanup(root, rec["name"], _ended_trees(rec), trigger=trigger,
                                      run=git, rec=rec, busy=busy, log=lambda _l: None,
-                                     retain_until=retain_until(rec))
+                                     retain_until=retain_until(rec), dry_run=False)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return dict(name=rec["name"], item=rec.get("item"), trigger=trigger, bytes=0,
                     removed=[], line=f"{rec['name']}: {trigger} reap unknown: {type(error).__name__}")

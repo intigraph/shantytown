@@ -5,7 +5,7 @@ checkout is never removed. External targets require an explicit owner/repo row.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import json
 import os
@@ -100,7 +100,9 @@ def held(state, *, wait=None):
 
 
 def git(*args):
-    return subprocess.run(['git', *map(str, args)], capture_output=True, text=True, timeout=30)
+    # A preview must not write: plain `git status` refreshes the index file.
+    return subprocess.run(['git', '--no-optional-locks', *map(str, args)],
+                          capture_output=True, text=True, timeout=30)
 
 
 def inside(path, root):
@@ -434,21 +436,31 @@ def metrics(root):
 
 
 def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=print, rec=None,
-            retain_until=None):
+            retain_until=None, dry_run=True):
     """Only caller-declared own trees, plus exact configured owner targets.
 
+    Preview by default: no fetch, rescue push, removal, receipt or counter.
+    Lifecycle callers pass dry_run=False to remove.
     Returns per-path dispositions. Refusals do not interrupt a cycle/teardown.
     Caller must prove the lifecycle boundary; no periodic caller is installed.
     """
     busy = in_use if busy is None else busy
     rows = []
     state = Path(root) / 'cleanup'
-    state.mkdir(parents=True, exist_ok=True)
+    # Receipts and logs can sit inside ignored build output (a `build/` state
+    # root); reaping them would erase the record of what was reaped.
+    protected = [(Path(root) / name).resolve() for name in ('cleanup', 'logs', 'log')]
+
+    def locked():
+        return nullcontext() if dry_run else held(state)
+
+    if not dry_run:
+        state.mkdir(parents=True, exist_ok=True)
     # The lock covers the snapshot, each delete with its re-check, and the
     # receipts. Inspection (fetch, rescue push, status) runs outside it: held
     # across that I/O it queued every spawn behind one slow remote.
     try:
-        with held(state):
+        with locked():
             cfg = policy(root, owner)
         trees = list(dict.fromkeys(Path(p).absolute() for p in trees if p))
         primary = {Path(p).absolute() for p in primary if p}
@@ -464,7 +476,20 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 if common.returncode == 0 and common.stdout.strip():
                     groups.setdefault(common.stdout.strip(), []).append(p)
                     registered.add(p)
-        from .workspace_preservation import guard, retire
+        from .workspace_preservation import guard as preserve, inspect, retire
+
+        def guard(root, owner, tree, **kwargs):
+            # The preservation guard records receipts and may push a rescue
+            # branch; a preview only observes.
+            if not dry_run:
+                return preserve(root, owner, tree, **kwargs)
+            try:
+                observed = inspect(tree, kwargs['run'])
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                return 'workspace retained: Git state UNKNOWN: ' + str(error)
+            reason = ', '.join(key for key, present in observed.items() if present)
+            return 'workspace retained: ' + reason if reason else ''
+
         blocked = set()
         candidates = []
         for tree in trees:
@@ -536,6 +561,9 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
             if refusal:
                 rows.append(dict(path=str(path), bytes=0, reason=refusal))
                 continue
+            if any(inside(p, path) or inside(path, p) for p in protected):
+                rows.append(dict(path=str(path), bytes=0, reason='cleanup receipts or logs retained'))
+                continue
             if any(inside(path, k) or inside(k, path) for k in keep):
                 rows.append(dict(path=str(path), bytes=0, reason='kept warm'))
                 continue
@@ -550,6 +578,10 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 rows.append(dict(path=str(path), bytes=0,
                                  reason=f'allocation refused: {type(error).__name__}: {error}'))
                 continue
+            if dry_run:
+                rows.append(dict(path=str(path), bytes=0, planned_bytes=size,
+                                 reason='would remove ' + reason))
+                continue
             # A second observation immediately before removal, under the
             # lock; uncertain process reads never count as an idle target.
             with held(state):
@@ -563,11 +595,14 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 continue
             if tree in blocked:
                 continue
+            if any(inside(p, tree) or inside(tree, p) for p in protected):
+                rows.append(dict(path=str(tree), bytes=0, reason='cleanup receipts or logs retained'))
+                continue
             if tree in primary or not (tree / '.git').is_file():
                 rows.append(dict(path=str(tree), bytes=0, reason='primary checkout retained'))
                 continue
             refusal = ('contains kept warm target' if any(inside(k, tree) for k in keep)
-                       else tree_refusal(tree, run))
+                       else tree_refusal(tree, run, fetch=not dry_run))
             if not refusal and busy(tree) is not False:
                 refusal = 'worktree in use or process state unknown'
             if refusal:
@@ -589,6 +624,13 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                        or tree_refusal(tree, run, fetch=False))
             if refusal or busy(tree) is not False:
                 rows.append(dict(path=str(tree), bytes=0, reason=refusal or 'use changed or unknown'))
+                continue
+            if dry_run:
+                # Earlier preview rows count bytes this tree's size already includes.
+                size -= sum(row.get('planned_bytes', 0) for row in rows
+                            if inside(Path(row['path']), tree))
+                rows.append(dict(path=str(tree), bytes=0, planned_bytes=max(0, size),
+                                 reason='would remove clean remote-backed worktree'))
                 continue
             # The delete itself is local: the files go under the lock after
             # a re-check, and git forgets the tree by `worktree prune` after
@@ -615,6 +657,10 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
         rows.append(dict(path=str(root), bytes=0, reason='cleanup refused: ' + str(error)))
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
         rows.append(dict(path=str(root), bytes=0, reason='cleanup unknown: ' + type(error).__name__))
+    if dry_run:
+        for row in rows:
+            log(f"cleanup preview: {row['path']} planned_bytes={row.get('planned_bytes', 0)} {row['reason']}")
+        return rows
     for row in rows:
         log(f"cleanup {trigger}: {row['path']} bytes={row['bytes']} {row['reason']}")
     try:
@@ -637,3 +683,23 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
     except LockBusy as error:
         log(f'cleanup {trigger}: receipt and counter not written: {error}')
     return rows
+
+
+def main(argv=None):
+    """Read-only listing for explicitly declared paths; lifecycle hooks apply."""
+    import argparse
+    parser = argparse.ArgumentParser(
+        description='Preview lifecycle cleanup without removing files or writing receipts')
+    parser.add_argument('--root', type=Path, required=True, help='st state root')
+    parser.add_argument('--owner', required=True)
+    parser.add_argument('--tree', type=Path, action='append', default=[],
+                        help='own declared worktree (repeatable)')
+    parser.add_argument('--primary', type=Path, action='append', default=[],
+                        help='primary checkout to retain')
+    args = parser.parse_args(argv)
+    cleanup(args.root, args.owner, args.tree, primary=args.primary, trigger='preview')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
