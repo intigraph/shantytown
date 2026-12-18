@@ -2963,10 +2963,10 @@ kit-only proof and retained bundle described above; their HEAD must be contained
 in origin. Restore an exported stash with `git fetch <bundle>
 refs/retained/0:refs/recovered/stash-0`, then inspect or apply that commit with
 `git stash apply refs/recovered/stash-0`. The receipt lists every stash in order.
-For a tree without stashes, a fresh fetch must
-prove HEAD reachable from origin's default branch, or every divergent patch
-already landed there (including cherry-picks). Unknown checks retain the tree;
-no ledger record also means retain. Reap records successful removals in the job's
+The reaper verifies that an origin branch containing HEAD still advertises
+the fetched tip. This includes a pushed topic branch after a squash merge.
+Patch equivalence and stale tracking refs alone cannot authorize removal.
+Unknown checks retain the tree. Reap records successful removals in the job's
 worktree teardown entries. It does not delete branches.
 
 ### Recruitment from a workflow run

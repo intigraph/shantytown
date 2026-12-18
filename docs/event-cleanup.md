@@ -106,8 +106,11 @@ unpushed commits, stash (including kit-only stashes), or unreadable observation
 retains the workspace. The orphan reaper repeats this guard before removal;
 job teardown also retains its private temporary directory when its workspace
 is retained. The kit-only exceptions are narrow and proven file by file. An untracked
-`AGENTS.md` or `CLAUDE.md` holding only provisioning's tooling block is not a local
-change. Neither is a skill link under `.claude/skills/` or `.agents/skills/` whose
+`AGENTS.md` or `CLAUDE.md` counts as kit only when its complete tooling
+block matches the bytes recorded in `.work/kit-projection.json`. The receipt
+itself can accompany those files. Missing proof or edits inside the block
+retain the tree. A fetched branch containing HEAD must still have the same
+tip on the remote, even when a narrow fetch leaves stale refs behind. A skill link also qualifies under `.claude/skills/` or `.agents/skills/` whose
 target matches the tree's tooling receipt (`.shantytown-tooling.json`). Such links
 are counted as links and removed without being followed. Every other directory link,
 retargeted kit link, link without a receipt, and mount point still refuses with
