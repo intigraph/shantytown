@@ -45,8 +45,12 @@ class Handoffs:
         if not actor:
             return
         now = time.time() if now is None else now
-        ids = [item] if item else sorted(set(ITEM.findall(body)))
         action = ACTION.search(body)
+        # Hyphenated repository, group and tag names can look like held item IDs.
+        subject = body
+        if action and action[1].lower() == 'apply':
+            subject = re.split(r'(?<!\S)--(?:repo|ref|limit|tags)\s+', body, maxsplit=1)[0]
+        ids = [item] if item else sorted(set(ITEM.findall(subject)))
         if re.search(r"\b(?:do not|don't|never)\s+(?:apply|merge|review|build)\b", body, re.I):
             action = None
         if target is None and action:
@@ -74,7 +78,10 @@ class Handoffs:
                 url = re.search(r'https://github\.com/[^/]+/[^/]+/pull/(\d+)', body)
                 reference = ref[0] if ref else ('#' + url[1] if url else '')
                 kind = action[1].lower()
-                fields = apply_bindings(body, ident) if kind == 'apply' else bindings(body)
+                if kind == 'apply':
+                    fields = apply_bindings(body, ident) if len(ids) == 1 else {}
+                else:
+                    fields = bindings(body)
                 previous = data['pending'].get(key)
                 # A corrected scope must replace the old command without resetting the clock.
                 if not previous or previous['action'] == kind == 'apply':

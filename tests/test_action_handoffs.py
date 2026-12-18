@@ -421,12 +421,14 @@ def test_tend_updates_one_receipt_and_retires_only_that_stall(tmp_path, monkeypa
 
 def test_apply_handoff_refreshes_scope_and_preserves_wait(replay):
     store, tracker, _, sent, sweep = replay
-    scope = f"--repo org/project --ref {'a' * 40} --limit web --tags app,assets"
+    scope = f"--repo org/my-project --ref {'a' * 40} --limit web-east --tags app,assets"
     for at, suffix in [(0, scope.replace('web', 'old')), (600, scope)]:
         store.observe(tracker, 'holder', f'please apply work-123 {suffix}',
                       target='target', now=at)
         sweep(at)
     sweep(900)
+    with store.state() as data:
+        assert len(data['pending']) == 1
     assert sent[0][1].endswith(
         f'since 00:00Z; st agent spawn --ephemeral --job apply --item work-123 {scope}')
 
@@ -455,3 +457,14 @@ def test_build_task_needs_repository():
     assert remedy(row, {}) == ''
     assert remedy(row, dict(repo='org/project')) == (
         '; st agent spawn --ephemeral --job task --item work-123 --repo org/project')
+
+
+def test_apply_scope_is_not_shared_across_items(replay):
+    store, tracker, _, sent, sweep = replay
+    store.observe(tracker, 'holder',
+                  f"apply work-123 work-456 --repo org/project --ref {'a' * 40} --limit web --tags app",
+                  target='target', now=0)
+    sweep(0)
+    sweep(900)
+    assert 'waiting on target: apply' in sent[0][1]
+    assert 'spawn' not in sent[0][1]
