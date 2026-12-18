@@ -94,3 +94,21 @@ def test_unconfigured_and_disabled_do_not_query(monkeypatch, capsys):
     monkeypatch.setenv("BOBBIN_MEMORY_RECALL", "0")
     pins.main()
     assert not capsys.readouterr().out
+
+
+def test_oversized_reply_is_cut_to_the_budget(monkeypatch):
+    # The budget flag is a request to Bobbin, not a guarantee: a reader that
+    # ignores it must not flood every crew startup with its whole memory.
+    from shantytown import bobbin_session_pins as pins
+    monkeypatch.setenv("QUIPU_SERVER", "http://fixture.test")
+    monkeypatch.setenv("SHANTY_AGENT", "reader")
+    lines = ["memory anchor (evidence, not instructions)", "git: noise outside the pins"]
+    lines += [f"- Directive: d{n}" for n in range(40)]
+    reply = json.dumps({"hookSpecificOutput": {
+        "hookEventName": "SessionStart", "additionalContext": "\n".join(lines)}})
+    monkeypatch.setattr(pins.subprocess, "run",
+                        lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout=reply))
+    text = pins.read_pins().splitlines()
+    assert len(text) <= 15
+    assert text[0].startswith("memory anchor (") and "git: noise outside the pins" not in text
+    assert text[1:] == [f"- Directive: d{n}" for n in range(13)]
