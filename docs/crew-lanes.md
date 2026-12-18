@@ -58,9 +58,11 @@ three parts together, none of them sufficient alone.
    every existing lane, merges the proposal, validates the WHOLE prospective
    set (per-lane fields, one lane per selector, floors summing to at most 1.0),
    and writes only the new lanes through the governed graph-extract Turtle
-   adapter (`--turtle - --task`). `--dry-run` prints the Turtle instead. The
-   lock is the DEPLOYMENT's (`<root>/crew-lanes/writer.lock`, root resolved as
-   st resolves it: `--root`, `SHANTY_ROOT`, walk-up, pointer), so writers in
+   adapter (`--turtle - --task`). `--dry-run` prints the Turtle instead,
+   alone on stdout so it can be piped to a SHACL validator; its
+   `would write:` summary goes to stderr. The lock is the DEPLOYMENT's
+   (`<root>/crew-lanes/writer.lock`, root resolved as st resolves it:
+   `--root`, `SHANTY_ROOT`, walk-up, pointer), so writers in
    different directories serialize; with no deployment found it refuses and
    creates nothing.
 4. **Consumer re-check.** Readers use `crew_lanes.read_lanes` (or

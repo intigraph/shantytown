@@ -331,3 +331,19 @@ def test_an_unconfigured_namespace_refuses(monkeypatch, capsys):
     monkeypatch.setattr("shantytown.quipu.QuipuRegistry", Unconfigured)
     assert cl.main(["check"]) == 2
     assert "not configured" in capsys.readouterr().out
+
+
+def test_dry_run_stdout_is_turtle_only(cli, deployment, monkeypatch, capsys):
+    spec_file, projected, _ = cli
+    root, deep = deployment
+    monkeypatch.chdir(deep)
+    assert cl.main(["write", str(spec_file), "--task", "t", "--dry-run"]) == 0
+    captured = capsys.readouterr()
+    lines = [l for l in captured.out.splitlines() if l.strip()]
+    assert lines and lines[-1].rstrip().endswith(" .")
+    assert "would write" not in captured.out
+    assert captured.err.startswith("would write: ")
+    # A real write still reports on stdout.
+    assert cl.main(["write", str(spec_file), "--task", "t"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.startswith("written: ") and captured.err == ""

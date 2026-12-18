@@ -413,7 +413,10 @@ def _run(args, registry, root, how) -> int:
         print(f"write UNKNOWN: {error}")
         return 3
     verb = "would write" if args.dry_run else "written"
-    print(f"{verb}: " + (", ".join(written) if written else "nothing new"))
+    # --dry-run stdout is the Turtle alone, so it can be piped to a validator;
+    # the summary goes to stderr there.
+    print(f"{verb}: " + (", ".join(written) if written else "nothing new"),
+          file=sys.stderr if args.dry_run else sys.stdout)
     return 0
 
 
