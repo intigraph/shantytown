@@ -79,15 +79,20 @@ def publication_readiness(req, *, api, root):
     except (OSError, ValueError, re.error):
         return 'publication guard configuration unreadable', None
     try:
-        info = api(f"repos/{req.repo}")
+        info = publication_text.read_target(api, req.repo, forge=req.forge)
+    except publication_text.Refused as error:
+        return '', str(error).removeprefix("publication refused: ") + " (publication readiness UNKNOWN)"
+    except Refused:
+        return '', 'target metadata read failed (publication readiness UNKNOWN)'
+    try:
         if isinstance(info, dict) and info.get("full_name") == req.repo:
             if info.get("archived") is True or info.get("mirror") is True:
                 return 'target repository is archived or a read-only mirror', None
             permissions = info.get("permissions")
             if isinstance(permissions, dict) and permissions.get("push") is False:
                 return 'target repository denies push permission', None
-        publication_text.public_target(lambda path: info, req.repo,
-                                       forge=req.forge, configuration=cfg)
+        publication_text.target_visibility(info, req.repo,
+                                           forge=req.forge, configuration=cfg)
         # Use the same guard used by publication, never scan historical commits
         # or the work item's private prompt as if they were newly authored code.
         # Loading and compiling the selected root's policy proves guard readiness.
