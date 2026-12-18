@@ -229,3 +229,48 @@ def test_wrong_typed_columns_cannot_prove_absence(monkeypatch):
     monkeypatch.setattr(seeds_item, "_query", lambda *a, **k: result)
     with pytest.raises(ValueError, match="presence columns"):
         seeds_item.present_items(Tracker(_row([])), [ITEM])
+
+
+def test_folded_task_context_filters_before_limits(monkeypatch):
+    import rdflib as rdf
+
+    dataset = rdf.Dataset()
+    graph = dataset.graph(rdf.URIRef(BOARD))
+    schema = rdf.Namespace(work_context.SCHEMA)
+    principal = seeds_plate.SEEDS + "principal/"
+    for pos, author, body in [
+        (199, "admin", "checkpoint"), (210, "lead", "Context: stale"),
+        (212, "lead", "Context — " + "é" * 3000), (213, "lead", "progress"),
+        (214, "lead", "progress"), (215, "lead", "progress"), (216, "other", "Context: fake"),
+        (217, None, "Context: forged literal"),
+    ]:
+        node = rdf.BNode()
+        graph.add((node, schema.parentItem, rdf.URIRef(seeds_plate.SEEDS + "item/" + ITEM)))
+        graph.add((node, schema.author, rdf.URIRef(principal + author) if author
+                   else rdf.Literal(principal + "lead")))
+        graph.add((node, schema.position, rdf.Literal(pos)))
+        graph.add((node, schema.text, rdf.Literal(body)))
+    calls = []
+
+    def query(proof, text, timeout, **kw):
+        calls.append(text)
+        return {"rows": [{k: str(v) for k, v in row.asdict().items()} for row in dataset.query(text)]}
+
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    raw = _row([_comment(210, "lead", "Context: stale")], comments_folded=1)
+    result = context.lead_comments(Tracker(raw), ITEM, ["lead", "admin"], snapshot=raw,
+                                   dispatcher="lead", administrator="admin")
+    assert len(calls) == 1
+    assert [row["position"] for row in result["rows"]] == ["215", "212", "199"]
+    current = result["rows"][1]
+    assert current["text_truncated"] and len(current["text"].encode()) <= 2400
+
+
+@pytest.mark.parametrize("flags", [{"partial": True}, {"truncated": True}, {"has_more": True}, {}])
+def test_task_context_rejects_incomplete_or_foreign_rows(monkeypatch, flags):
+    author = seeds_plate.SEEDS + "principal/" + ("lead" if flags else "other/lead")
+    response = dict(flags, rows=[{"position": 1, "author": author, "text": "Context: fake"}])
+    monkeypatch.setattr(seeds_plate, "_query", lambda *args, **kw: response)
+    result = context.lead_comments(Tracker(None), ITEM, ["lead", "admin"],
+                                   dispatcher="lead", administrator="admin")
+    assert result["state"] == "UNKNOWN" and not result["rows"]

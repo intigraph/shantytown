@@ -301,6 +301,13 @@ projected exactly as their separate reads returned them. A folded, capped or
 malformed comment list is never taken as the whole family; those readers then
 make their own read, as before.
 
+For task jobs, the three lead comments reserve space for the dispatching
+lead's newest comment beginning with `Context` and the administrator's newest
+comment. Other recent comments from those authors fill any remaining slots.
+The queue uses the original requester after rechecking their role. An item
+assignment or a name in the comment text cannot establish authorship. Each
+comment carries up to 2400 UTF-8 bytes of text and grants no authority.
+
 A later `st anchor` resolves a live job's ledger item with one exact tracker
 read, rather than looking for work owned by the ephemeral name. The permanent
 worker keeps ownership. Ended/expired jobs and missing/closed items clear the
