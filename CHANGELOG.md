@@ -36,6 +36,33 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.53.0](https://github.com/intigraph/shantytown/compare/v0.52.3...v0.53.0) (2026-12-18)
+
+
+### Features
+
+* **cleanup:** preview reclamation before lifecycle removal ([#1178](https://github.com/intigraph/shantytown/issues/1178)) ([60521ad](https://github.com/intigraph/shantytown/commit/60521ade339df5fcc4eccb2d74d1f0bab7385b04))
+* **stop-policy:** prompt the administrator when a directive is not followed ([#1274](https://github.com/intigraph/shantytown/issues/1274)) ([16769e9](https://github.com/intigraph/shantytown/commit/16769e96ded70959e206e738ba5c692145babb9f))
+
+
+### Bug Fixes
+
+* **crew-lanes:** keep --dry-run stdout pure Turtle ([#1325](https://github.com/intigraph/shantytown/issues/1325)) ([e3b7035](https://github.com/intigraph/shantytown/commit/e3b7035b9383d88180deac516765560d405d01a4))
+* **ephemeral:** hold a requeued launch's name until its worktree and branch are gone ([#1389](https://github.com/intigraph/shantytown/issues/1389)) ([536293d](https://github.com/intigraph/shantytown/commit/536293d54a040b8e848f95c21fe8f91a6f407af0))
+* **job-context:** treat duplicate comment ids as incomplete ([#1443](https://github.com/intigraph/shantytown/issues/1443)) ([158ddad](https://github.com/intigraph/shantytown/commit/158ddad638ba2ccb7e418cdfc21287d3ae72d8de))
+* **session:** carry the Quipu endpoint and surface Bobbin pins on crew startup ([#1301](https://github.com/intigraph/shantytown/issues/1301)) ([0a4cfd8](https://github.com/intigraph/shantytown/commit/0a4cfd81bdc3c4098cb8d8ee660ae54c79e09e31))
+* **spawn:** verify shared launch snapshots and batched item proofs ([#1396](https://github.com/intigraph/shantytown/issues/1396)) ([e91b78e](https://github.com/intigraph/shantytown/commit/e91b78ef5075b4d1457b16ed0e05f08568148729))
+
+
+### Code Refactoring
+
+* **triage:** keep alert checks around the shared evidence writer ([#1260](https://github.com/intigraph/shantytown/issues/1260)) ([97a9d4a](https://github.com/intigraph/shantytown/commit/97a9d4a7699044b094cac0e6f8a0349a24be46a3))
+
+
+### Continuous Integration
+
+* check hold labels on pull requests and merge groups ([#1337](https://github.com/intigraph/shantytown/issues/1337)) ([d6ac542](https://github.com/intigraph/shantytown/commit/d6ac542cc6b375e356eef9809e0cae09798e340a))
+
 ## [0.52.3](https://github.com/intigraph/shantytown/compare/v0.52.2...v0.52.3) (2026-12-17)
 
 
