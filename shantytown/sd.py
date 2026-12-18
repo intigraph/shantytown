@@ -300,6 +300,14 @@ class SdTracker(BrTracker):
         from .seeds_item import read_item
         return read_item(self, item_id)
 
+    def present_ids(self, identifiers):
+        """Which exact ids have any board fact, batched; None where defer_read
+        would not use the native projection (the caller then reads each id)."""
+        if not self.quipu or not self._use_remote_projection():
+            return None
+        from .seeds_item import present_items
+        return present_items(self, identifiers)
+
     def capacity_read(self, item_id):
         """Fresh seed fields for producer admission, retaining the owner fence."""
         return self.defer_read(item_id)
@@ -828,6 +836,18 @@ class SdTracker(BrTracker):
                                  quipu_url=w.get("quipu_url"), prefix=w.get("prefix"),
                                  graph=w.get("graph"))
         return self._proof
+
+    def show_with_comments(self, item_id):
+        """(item, raw row) from ONE `sd show --all-comments` read.
+
+        A spawn used to read its item, then the comment family with a separate
+        `sd comments list`, then the newest and the lead comments with two more
+        queries, then the item twice again for its grant: a median of about 47
+        Seeds requests per launch, measured on the server. The raw row carries the
+        complete comment list, so every one of those readers can share it.
+        """
+        return self._shown(item_id, self._bd_for(
+            item_id, "show", item_id, "--json", "--all-comments"))
 
     def gate_details(self, identifiers):
         """Exact candidate metadata only; no imported payload or SDK snapshot."""

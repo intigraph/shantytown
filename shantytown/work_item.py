@@ -11,9 +11,14 @@ import subprocess
 from .tracker_result import phase
 
 
-def exact(tracker, item_id):
+def opaque_id(item_id):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", item_id):
         raise ValueError("item ID must be an opaque identifier, not a path")
+    return item_id
+
+
+def exact(tracker, item_id):
+    opaque_id(item_id)
     item = tracker.get(item_id)
     if item.id != item_id:
         raise ValueError("tracker answered a different work item ID")

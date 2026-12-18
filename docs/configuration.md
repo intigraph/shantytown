@@ -774,7 +774,10 @@ The denylist maps class names (lowercase letters, digits and hyphens, starting
 with a letter) to Python regular expressions. Patterns are case sensitive unless
 they include `(?i)`. Configure child identifier shapes as needed. An optional
 `item_prefix` enables exact tracker proof for bare four-character candidates;
-unreadable proof refuses publication and lookups are cached per attempt.
+unreadable proof refuses publication and lookups are cached per attempt. On a
+native Seeds board one presence query per 64 candidates settles every absent
+candidate of a scan or commit range; a present candidate still takes the exact
+read, and a failed presence query leaves every candidate to its exact read.
 Hyphenated words and paths such as `fixtures/named-sprites.pxl` are not bare
 item candidates. Full identifiers are matched by configured prefix patterns.
 
