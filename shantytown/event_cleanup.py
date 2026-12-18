@@ -347,11 +347,46 @@ def fetch_repository(tree, run=git):
 
 
 def projected_instructions(tree, record):
-    """An untracked AGENTS.md/CLAUDE.md that is exactly provisioning's tooling
-    block is st's kit, not work: it alone read ~82 ended trees as dirty."""
-    from .ephemeral import INSTRUCTION_FILES, _created_tooling_block
-    return (record[:3] == '?? ' and record[3:] in INSTRUCTION_FILES
-            and _created_tooling_block(Path(tree) / record[3:]))
+    """Markers alone cannot distinguish provisioning from edits inside the block."""
+    from .ephemeral import INSTRUCTION_FILES
+    from .kit_projection import RECEIPT, fingerprint, read
+    from .tooling import is_committed_plus_block
+
+    name = record[3:]
+    if record[:3] != '?? ' or name not in (*INSTRUCTION_FILES, RECEIPT):
+        return False
+    try:
+        files = read(tree)
+
+        def unchanged(key):
+            path = Path(tree) / key
+            return (key in INSTRUCTION_FILES and key in files
+                    and fingerprint(tree, key) == files[key] and not path.is_symlink()
+                    and is_committed_plus_block('', path.read_bytes().decode()) is not None)
+
+        if name == RECEIPT:
+            return all(unchanged(key) for key in files)
+        return unchanged(name)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
+def remote_contains(tree, run, peer, head):
+    """A narrow refspec can leave deleted branches behind even after fetch --prune."""
+    prefix = f'refs/remotes/{peer}/'
+    local = run('-C', tree, 'for-each-ref', '--contains=' + head,
+                '--format=%(objectname) %(refname)', prefix)
+    if local.returncode or not local.stdout.strip():
+        return False
+    advertised = run('-C', tree, 'ls-remote', '--heads', peer)
+    if advertised.returncode:
+        return False
+    tips = set(advertised.stdout.splitlines())
+    for line in local.stdout.splitlines():
+        oid, _, ref = line.partition(' ')
+        if ref.startswith(prefix) and f'{oid}\trefs/heads/{ref[len(prefix):]}' in tips:
+            return True
+    return False
 
 
 def tree_refusal(tree, run=git, *, fetch=True):
@@ -373,6 +408,14 @@ def tree_refusal(tree, run=git, *, fetch=True):
     if state.returncode or any(not projected_instructions(tree, record)
                                for record in state.stdout.split('\0') if record):
         return 'dirty or untracked work, or unreadable status'
+    # A project can exclude either instruction file. Restrict the ignored
+    # scan to these two paths so it never walks dependency or build trees.
+    from .ephemeral import INSTRUCTION_FILES
+    ignored = run('-C', tree, 'ls-files', '--others', '--ignored', '--exclude-standard',
+                  '-z', '--', *INSTRUCTION_FILES)
+    if ignored.returncode or any(not projected_instructions(tree, '?? ' + name)
+                                 for name in ignored.stdout.split('\0') if name):
+        return 'ignored instructions unverified'
     peers = run('-C', tree, 'remote')
     if peers.returncode or not peers.stdout.strip():
         return 'no configured remote'
@@ -380,8 +423,7 @@ def tree_refusal(tree, run=git, *, fetch=True):
         fetched = fetch_repository(tree, run)
         if fetched.returncode:
             return 'remote refresh failed'
-    remote = run('-C', tree, 'branch', '-r', '--contains', 'HEAD')
-    if remote.returncode or not remote.stdout.strip():
+    if not any(remote_contains(tree, run, peer, 'HEAD') for peer in peers.stdout.splitlines()):
         return 'HEAD not backed by a fetched remote'
     return ''
 

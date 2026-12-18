@@ -112,7 +112,8 @@ def _kit(rel):
     """st's launcher kit (provisioning output): dropped, never archived, and a
     kit-only tree keeps its existing disposition."""
     from .ephemeral import KIT_PATHS
-    return rel.split('/', 1)[0] in KIT_PATHS
+    from .kit_projection import RECEIPT
+    return rel == RECEIPT or rel.split('/', 1)[0] in KIT_PATHS
 
 
 def archive_untracked(root, owner, tree, files, run):
@@ -231,7 +232,14 @@ def _guard(root, owner, tree, *, run, rec, attempt_rescue, data, release=False):
                 and not observed['unpushed'] and not observed['stashes']):
             files = untracked_only(tree, run)
             # A link among them is never followed or removed: the tree stays.
+            from .ephemeral import INSTRUCTION_FILES
+            from .event_cleanup import projected_instructions
+            from .kit_projection import RECEIPT
+            # The archive drops kit paths. A second untracked file must
+            # never turn an unverified instruction edit into disposable kit.
             if (files and not any((tree / f).is_symlink() for f in files)
+                    and all(projected_instructions(tree, '?? ' + f) for f in files
+                            if f in (*INSTRUCTION_FILES, RECEIPT))
                     and any(not _kit(f) for f in files)):
                 row['untracked_archive'] = archive_untracked(root, owner, tree, files, run)
                 observed = inspect(tree, run)
