@@ -16,8 +16,8 @@ from test_haul import _Reg, _run, _haul_at
 
 MARKERS = [
     {'labels': ['blocked:human']}, {'labels': ['desk']},
-    {'labels': ['needs-stiwi']}, {'labels': ['decision-stiwi']},
-    {'labels': ['decision-needed']}, {'title': '  ASK Stiwi: choose'},
+    {'labels': ['needs-operator']}, {'labels': ['decision-operator']},
+    {'labels': ['decision-needed']}, {'title': '  ASK operator: choose'},
     {'blocker_kind': 'blocked:human'},
 ]
 
@@ -99,7 +99,7 @@ def test_go_refuses_ask_before_any_item_change_or_send(tmp_path, monkeypatch, ma
 
 
 def test_ordinary_work_mentioning_ask_or_desk_stays_eligible():
-    item = ask(title='Document ASK Stiwi and desk syntax', labels=['desk-notes'])
+    item = ask(title='Document ASK operator and desk syntax', labels=['desk-notes'])
     assert real_work(item)
     assert stop_event._assigned_to('billy', [item]) == [item]
     assert feed_check.hauls([], [item]) == {'billy': ['fixture-ask']}

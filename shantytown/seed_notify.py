@@ -1,6 +1,6 @@
 """Tell the triage recipient about every NEW seed, batched, with its likely duplicates.
 
-Stiwi 2026-11-27, verbatim: "I feel st should notify you when new seeds are
+The operator 2026-11-27, verbatim: "I feel st should notify you when new seeds are
 created so you can prioritize and also reject or modify or link to others".
 Before this, a new seed reached the administrator only through a hand sweep or a
 ranking check, so duplicates, unranked items and missing links piled up (the
@@ -56,6 +56,13 @@ seen set at a cursor of now, so every seed inside LOOKBACK is announced again: a
 duplicate notice is cheaper than a lost seed. (The first version re-announced
 only the last day, which lost a pending late-listed seed stamped earlier.)
 
+Every pass that changes anything logs ONE accounting line: rows listed, ids
+first seen, ids passed over with their reason (once each), and for a notice that
+landed each id's creation-to-notice lag. A field check found ids it could not
+account for and could not tell a skipped board message from a lost seed; the
+line makes the answer a count instead of an inference. A board read failure keeps
+its own line, so lag and read failures are measured separately.
+
 A stand-in host (owner unreachable) does NOT announce. Its notify state is its
 own, so when the owner returned it re-announced every seed the stand-in had sent.
 The owner's cursor already covers the outage, so it catches up on return, but
@@ -99,16 +106,32 @@ def _labels(row: dict) -> list[str]:
     return [str(label).strip() for label in raw if str(label).strip()]
 
 
-def excluded(row: dict) -> bool:
-    """An inbox pointer or an ephemeral job report: mechanics, not work to rank."""
+def exclusion(row: dict) -> str | None:
+    """Why `row` is mechanics rather than work to rank, or None when it is work.
+
+    The reason is logged, so a seed the notice never named can be told apart
+    from a lost one: a field check found board messages it could not account for."""
     from .inbox import is_board_message
     title = (row.get("title") or "").lstrip()
     labels = set(_labels(row))
     if is_board_message(title, labels):
-        return True
+        return "board message"
     if title.lower().startswith("[ephemeral"):
-        return True
-    return any(label.startswith(("ephemeral-report", "job-report")) for label in labels)
+        return "job report"
+    if any(label.startswith(("ephemeral-report", "job-report")) for label in labels):
+        return "job report"
+    return None
+
+
+def excluded(row: dict) -> bool:
+    """An inbox pointer or an ephemeral job report: mechanics, not work to rank."""
+    return exclusion(row) is not None
+
+
+def _lag(pending: dict, now: datetime) -> str:
+    """Seconds from creation to this notice; the stamp may be skewed, so say so."""
+    at = _time(pending.get("at"))
+    return f"{int((now - at).total_seconds())}s" if at else "UNKNOWN"
 
 
 def _words(row: dict) -> frozenset[str]:
@@ -281,15 +304,39 @@ class NewSeedNotifier:
         cursor = _time(state["cursor"]) or now
         floor = cursor - timedelta(seconds=LOOKBACK)
         known = set(state["seen"]) | {p["id"] for p in state["pending"]}
+        skipped = state.get("skipped") if isinstance(state.get("skipped"), dict) else {}
+        fresh, passed_over = [], []
         for at, row in sorted(created, key=lambda c: c[0]):
-            if at < floor or str(row["id"]) in known or excluded(row):
+            if at < floor or str(row["id"]) in known:
+                continue
+            reason = exclusion(row)
+            if reason:
+                # Logged once per id: a skip that recurs every pass hides new ones.
+                if str(row["id"]) not in skipped:
+                    skipped[str(row["id"])] = at.isoformat()
+                    passed_over.append(f"{row['id']}({reason})")
                 continue
             known.add(str(row["id"]))
+            fresh.append(str(row["id"]))
             state["pending"].append({
                 "id": str(row["id"]), "at": at.isoformat(), "first_seen": min(at, now).isoformat(),
                 "title": row.get("title") or "", "priority": row.get("priority"),
                 "labels": _labels(row), "creator": _creator(row)})
+        state["skipped"] = {i: t for i, t in skipped.items() if (_time(t) or cursor) >= floor}
+
+        def account(outcome: str) -> None:
+            # One line per pass that changed anything. A field check counts
+            # these against the board instead of inferring loss from silence,
+            # and keeps lag (here) apart from read failures (their own line).
+            if not (fresh or passed_over or outcome):
+                return
+            self._log(f"new-seeds: pass listed={len(board)} "
+                      f"new={','.join(fresh) or '-'} "
+                      f"skipped={','.join(passed_over) or '-'} "
+                      f"pending={len(state['pending'])}{outcome}")
+
         if not state["pending"]:
+            account("")
             self._save(state)
             return []
 
@@ -299,6 +346,7 @@ class NewSeedNotifier:
         quiet = (now - max(times)).total_seconds() >= WINDOW
         overdue = (now - min(times)).total_seconds() >= MAX_WAIT
         if not (quiet or overdue):
+            account("")
             self._save(state)       # keep the burst open; nothing announced yet
             return []
 
@@ -311,9 +359,12 @@ class NewSeedNotifier:
             entries.append({**pending, **row, "creator": _creator(row), "related": related(row, board)})
         if not push(self._reg, self._panes, render(entries, now, held=len(held))):
             self._log(f"new-seeds: notice for {len(entries)} seed(s) did not land; retry next pass")
+            account(f" undelivered={','.join(p['id'] for p in batch)}")
             self._save(state)
             return []
         ids = [p["id"] for p in batch]
+        account(" announced=" + ",".join(f"{p['id']}={_lag(p, now)}" for p in batch)
+                + f" held={len(held)}")
         for p in batch:
             state["seen"][p["id"]] = p["at"]
         flushed = min(max(_time(p["at"]) or now for p in batch), now)

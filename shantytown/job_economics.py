@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import hashlib
 from html import escape
@@ -47,29 +48,34 @@ def read_ledger(directory, *, start=None, end=None):
             raise ValueError('require both finite spawn window bounds with start < end')
     records, errors, digest, retained = [], Counter(), hashlib.sha256(), 0
     started = time.monotonic()
-    with os.scandir(directory) as entries:
-        for index, entry in enumerate(entries):
+    from .ephemeral import ledger_entries
+
+    def note(kind):
+        errors[kind] += 1
+    # Hot and archived records (aegis-wye3.2), through the ledger module.
+    with closing(ledger_entries(directory, since=start, on_error=note)) as entries:
+        for index, (parent, name) in enumerate(entries):
             if index >= MAX_FILES or time.monotonic() - started > 3:
                 errors['scan bound reached'] += 1
                 break
-            if not entry.name.startswith('eph-') or not entry.name.endswith('.json'):
+            if not name or not name.startswith('eph-') or not name.endswith('.json'):
                 continue
             try:
-                fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
                 with os.fdopen(fd, 'rb') as stream:
                     before = os.fstat(stream.fileno())
                     if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_BYTES:
                         raise ValueError('not a bounded regular record')
                     data = stream.read(MAX_BYTES + 1)
                     after = os.fstat(stream.fileno())
-                current = os.stat(entry.path, follow_symlinks=False)
+                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
                 if len(data) > MAX_BYTES or identity(before) != identity(after) or identity(after) != identity(current):
                     raise ValueError('record changed during read')
                 rec = json.loads(data)
-                if not isinstance(rec, dict) or rec.get('name') != entry.name[:-5]:
+                if not isinstance(rec, dict) or rec.get('name') != name[:-5]:
                     raise ValueError('record identity mismatch')
-                digest.update(entry.name.encode() + b'\0' + data + b'\0')
+                digest.update(name.encode() + b'\0' + data + b'\0')
                 if start is not None:
                     spawned = rec.get('spawned_at')
                     if not number(spawned):

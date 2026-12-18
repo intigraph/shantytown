@@ -627,3 +627,43 @@ def test_failed_media_after_ending_uses_last_good_observation(tmp_path, monkeypa
     assert quiet._probe(tmp_path, spec, tmp_path, 1131).state == 'clear'
     data = json.loads((quiet.folder(tmp_path, 'media') / 'state.json').read_text())
     assert data['last_good']['state'] == 'clear' and len(data['failures']) == 2
+
+
+def test_launch_status_ignores_builds_only_hold_but_builds_status_defers(tmp_path, monkeypatch):
+    # A media builds-only hold made `hold gaming --status` exit 1, which deferred
+    # deploys that only need launch safety. Each consumer now reads its own gate.
+    configure(tmp_path, BUILDS_ONLY)
+    monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
+    monkeypatch.setattr(gaming, 'read', lambda *a, **k: gaming.Status('clear', observed=1000))
+    quiet.manual(tmp_path, 'media')
+    for kind in ('gaming', 'all', 'media'):
+        root = ['--root', str(tmp_path), 'hold', kind]
+        assert cli.main([*root, '--launch-status']) == 0
+        assert cli.main([*root, '--builds-status']) == 1
+        assert cli.main([*root, '--status']) == 1  # legacy aggregate unchanged
+    quiet.manual(tmp_path, 'media', clear=True)
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--builds-status']) == 0
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--launch-status']) == 0
+
+
+def test_full_hold_fails_both_launch_and_builds_status(tmp_path, monkeypatch):
+    configure(tmp_path)  # media defaults to a full hold
+    monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
+    monkeypatch.setattr(gaming, 'read', lambda *a, **k: gaming.Status('clear', observed=1000))
+    quiet.manual(tmp_path, 'media')
+    for flag in ('--launch-status', '--builds-status', '--status'):
+        assert cli.main(['--root', str(tmp_path), 'hold', 'gaming', flag]) == 1
+    # Read-only: neither flag creates or clears a manual hold.
+    assert (quiet.folder(tmp_path, 'media') / 'manual').exists()
+    assert not (quiet.folder(tmp_path, 'gaming') / 'manual').exists()
+
+
+@pytest.mark.parametrize('state, launch, builds', [('shader', 0, 1), ('unknown', 2, 2)])
+def test_launch_status_shader_and_unknown(tmp_path, monkeypatch, state, launch, builds):
+    configure(tmp_path)
+    monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
+    monkeypatch.setattr(gaming, 'read', lambda *a, **k: gaming.Status(state, observed=1000))
+    monkeypatch.setattr(quiet, '_read', lambda *a, **k: quiet.Observation(
+        'clear' if state == 'shader' else 'unknown'))
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--launch-status']) == launch
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--builds-status']) == builds

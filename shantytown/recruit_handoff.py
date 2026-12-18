@@ -26,14 +26,21 @@ def _lease(body, clock):
 
 
 
+def _used(root):
+    """Principals that ever launched, hot or archived (aegis-wye3.2): an
+    archived job's protected capability is still spent."""
+    from .ephemeral_archive import archived_names
+    return {r['name'] for r in _records(root)} | archived_names(root)
+
+
 def _records(root):
     # Existing records() skips unreadable entries. An automated handoff cannot
     # interpret that as spare capacity or an unused protected UID.
-    paths = list(ephemeral.ledger_dir(root).glob('eph-*.json'))
-    if len(paths) > 1024:
+    names = ephemeral.hot_names(root)
+    if len(names) > 1024:
         raise IdentityError('controller job inventory exceeds bound')
     rows = ephemeral.records(root)
-    if ({p.stem for p in paths} != {r.get('name') for r in rows}
+    if (names != {r.get('name') for r in rows}
             or any(r.get('state') not in (ephemeral.LAUNCHING, ephemeral.LIVE,
                                          ephemeral.ENDING, ephemeral.DONE) for r in rows)):
         raise IdentityError('controller job inventory incomplete')
@@ -85,7 +92,7 @@ def prepare(envelope, *, root, host, policy, actor, inside, role_of,
                     raise IdentityError('controller launch window is held or unknown')
                 selected, digest = job_launch.select(
                     request, root=root, harness=ephemeral.harness_for(request, policy),
-                    used={r['name'] for r in _records(root)}, native_probe=False)
+                    used=_used(root), native_probe=False)
                 if (type(selected['uid']) is not int or selected['uid'] < 10000
                         or selected['uid'] in (pin.uid, os.geteuid())
                         or not ephemeral.is_job_name(selected['principal'], 'review')
@@ -109,7 +116,7 @@ def prepare(envelope, *, root, host, policy, actor, inside, role_of,
                 # An independently read protected capability is not a lease
                 # either: re-select and require the exact same unused manifest.
                 final = job_launch.select(request, root=root, harness=plan['harness'],
-                                          used={r['name'] for r in _records(root)},
+                                          used=_used(root),
                                           native_probe=False)
                 if final != (selected, digest):
                     raise IdentityError('protected launch capability changed during admission')

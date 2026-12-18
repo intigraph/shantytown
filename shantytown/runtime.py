@@ -505,7 +505,7 @@ def _stale_hook(root=None) -> dict:
 
 
 def _precompact_hook(root=None) -> dict:
-    """The PreCompact checkpoint (aegis-902vnu, Stiwi 2026-09-03).
+    """The PreCompact checkpoint (aegis-902vnu, the operator 2026-09-03).
 
     MATCHER-FREE. PreCompact matches on its TRIGGER ("auto"|"manual"), not on a
     tool name, and both triggers want this hook: a `/compact` typed by hand
@@ -575,7 +575,7 @@ def incident_recall_hooks(harness: str = "claude") -> list[dict]:
 
 
 def _resume_brief_cmd(root=None) -> dict:
-    """The SessionStart RESUME BRIEF (Stiwi 2026-09-21). See resume_brief.py.
+    """The SessionStart RESUME BRIEF (the operator 2026-09-21). See resume_brief.py.
 
     FIRST in the SessionStart group, ahead of the query-first directive and the
     work-item briefing, and the order is the message: a session that was just
@@ -707,7 +707,7 @@ def _yupana_trace_cmd() -> dict:
             "timeout": 5}
 
 
-# --- yupana policy guard (first-class, Stiwi 2026-07-19) ------------------------
+# --- yupana policy guard (first-class, the operator 2026-07-19) ------------------------
 # Every shantytown-launched agent runs its edits past yupana's guard: the agent's
 # edit tool call IS the change event (yupana FR-30), so yupana answers with a
 # blast-radius advisory and MAY deny. Wired here, once, rather than per-agent —
@@ -1096,8 +1096,10 @@ def session_start_hooks(root=None) -> list[dict]:
     caller keep working unchanged; passing it is what lets the brief find a
     store that is not under the agent's cwd.
     """
+    pins = {"type": "command", "timeout": 5,
+            "command": f"{_hook_interpreter()} -m shantytown.bobbin_session_pins"}
     return [{"hooks": [_resume_brief_cmd(root), _session_anchor_cmd(root),
-                       _query_first_cmd(), _yupana_brief_cmd()]}]
+                       _query_first_cmd(), _yupana_brief_cmd(), pins]}]
 
 
 # THE MATCHER, once. Both harnesses emit it and both readers look for it, so a
@@ -1454,6 +1456,10 @@ def _settings_env(role: str, root=None) -> dict:
             else os.environ.get(key)
         if val:
             env[key] = val
+    # Bobbin's memory reader does not consult QUIPU_SERVER. Both harnesses
+    # must follow the same deployment selection, including graph moves.
+    if "QUIPU_SERVER" in env:
+        env["BOBBIN_QUIPU_REMOTE"] = env["QUIPU_SERVER"]
     env.update(_dp_metrics_env(root))
     return env
 
@@ -1494,7 +1500,7 @@ def apply_carried_env(merged: dict, emitted: dict) -> dict:
     if not isinstance(env, dict):
         return merged
     still_emitted = emitted.get("env") if isinstance(emitted.get("env"), dict) else {}
-    for key in _CARRIED_ENV:
+    for key in (*_CARRIED_ENV, "BOBBIN_QUIPU_REMOTE"):
         if key not in still_emitted:
             env.pop(key, None)
     return merged
@@ -2149,7 +2155,7 @@ class ClaudeRuntime:
                    for m in self.AUTH_MARKERS)
 
     def limit_reached(self, screen: str) -> bool:
-        """Is this pane's MODEL out of usage budget? (Stiwi 2026-09-21)
+        """Is this pane's MODEL out of usage budget? (the operator 2026-09-21)
 
         TAIL-ONLY, exactly like auth_dead above and for the identical measured
         reason: an agent DISCUSSING a usage limit — reading this source, grepping

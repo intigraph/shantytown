@@ -147,7 +147,10 @@ next one. Burst timing runs on when the sweep first saw a seed, not its stamp, s
 future-stamped seed cannot hold a burst past ten minutes. A corrupt state file is kept aside,
 logged, and recovered by re-announcing every seed inside the lookback; a stand-in host (owner
 unreachable) announces nothing, and the owner catches up when it returns, but an owner outage
-longer than the seven-day lookback drops the seeds stamped before that floor.
+longer than the seven-day lookback drops the seeds stamped before that floor. Every pass that
+changes anything logs one `new-seeds: pass` line naming the ids first seen, the ids skipped with
+their reason (once each) and, for a notice that landed, each id's creation-to-notice lag, so a field
+check can account for every id; a board read failure keeps its own line.
 
 ## Panes
 

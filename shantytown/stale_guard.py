@@ -1,6 +1,6 @@
 """stale_guard — tell an agent its tree is behind AT THE MOMENT IT EDITS.
 
-THE GAP THIS FILLS (aegis-ib65p decision 5, Stiwi: "we cannot leave it up to the
+THE GAP THIS FILLS (aegis-ib65p decision 5, the operator: "we cannot leave it up to the
 agent"). Dispatch-time refresh is necessary and NOT sufficient, for two reasons
 that are both routine rather than exotic:
 

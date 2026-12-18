@@ -6,6 +6,7 @@ import json
 import hashlib
 from pathlib import Path
 import subprocess
+import sys
 
 from .cycle import lifecycle_lock
 from .owned_work import OwnedWork
@@ -45,6 +46,19 @@ def checkpoint(card):
 
 
 def sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False, census_only=False):
+    try:
+        return _sweep(root, registry, tracker, panes, inbox, now=now, dry_run=dry_run,
+                      census_only=census_only)
+    except Exception as error:
+        # Item projection reads (watermark races, a mid-deploy module skew)
+        # fail after invalidate(); say so instead of looking like record().
+        if not dry_run:
+            from . import item_orphan_metrics
+            item_orphan_metrics.failed(root, error)
+        raise
+
+
+def _sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False, census_only=False):
     selected = mode()
     if selected == 'off':
         return []  # No board, process, stop-store or credential read by default.
@@ -148,6 +162,11 @@ def sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False, cen
         seen = inbox.find_delivery(target, key)
         if seen is None or seen.id != receipt.id or seen.body != body:
             raise ValueError('stranded-owner error receipt UNKNOWN')
+    def confirm(target, body, key):
+        # Keyed read-back reconciles an uncertain send without resending it.
+        find = getattr(inbox, 'find_delivery', None)
+        seen = find(target, key) if callable(find) else None
+        return seen is not None and seen.body == body
     read = getattr(tracker, 'stranded_read', None)
     release = getattr(tracker, 'release_stranded', None)
     if not dry_run and selected == 'release' and (not callable(read) or not callable(release)):
@@ -163,7 +182,15 @@ def sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False, cen
         checkpoint=lambda name, card: checkpoint(card),
         fence=lambda name: lifecycle_lock(root, name), now=measured,
         release_admitted=selected == 'release', operator_release_only=True,
-        priority_tiered=True, census=observations)
+        priority_tiered=True, census=observations, confirm=confirm)
+    if not census_only:
+        # The sweep's wall time mixes mandatory census reads with delivery
+        # latency; this split shows which one a slow pass actually spent.
+        timing = detector.last_pass
+        print(f"  stranded-owner delivery_s={timing['delivery_s']:.3f} "
+              f"release_s={timing['release_s']:.3f} sends={timing['sends']} "
+              f"readbacks={timing['readbacks']} retries_deferred={timing['retries_deferred']}",
+              file=sys.stderr)
     result = duty_findings + item_findings
     if census_only:
         from .duty_metrics import publish

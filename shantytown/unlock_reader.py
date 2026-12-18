@@ -16,7 +16,8 @@ from .files import write_json_atomic
 
 
 class UnlockReader:
-    def __init__(self, tracker, root, *, identifier=None):
+    def __init__(self, tracker, root, *, identifier=None, registry=None, panes=None, log=print):
+        self.registry, self.panes, self.log = registry, panes, log or print
         self.tracker = tracker
         self.identifier = identifier
         name = "unlock-reconcile.json"
@@ -40,6 +41,15 @@ class UnlockReader:
             write_json_atomic(self.path, {"unknown":False})
         # Reads never promote UNKNOWN prerequisites: only retained producer events
         # are eligible. An unknown write never authorizes another reconciliation.
+        from .sd import SdTracker
+        if self.registry is not None and isinstance(self.tracker, SdTracker):
+            from .lapsed_blocks import project
+            from .tmux import Tmux, declared_socket
+            root = self.path.parent.parent
+            answer = self.tracker.unlock_events(self.identifier, include_observed=True)
+            rows = project(root, self.tracker, answer.exact(), self.registry,
+                           self.panes or Tmux(socket=declared_socket(root)), self.log)
+            return Answer.complete_read(rows, how=answer.how)
         if self.identifier is None:
             return self.tracker.unlock_events()
         return self.tracker.unlock_events(self.identifier)
@@ -65,7 +75,7 @@ def react(tracker, root, registry, identifier, *, deliver, receipt, log=None):
     the shared retained delivery ledger remain authoritative on every invocation.
     """
     from .overdue import OverdueAlerter
-    reader = UnlockReader(tracker, root, identifier=identifier)
+    reader = UnlockReader(tracker, root, identifier=identifier, registry=registry, log=log)
     return OverdueAlerter(root,registry,read=None,deliver=deliver,receipt=receipt,
                          events=reader.events,ack=reader.ack,log=log,
                          unlock_target=identifier).sweep()

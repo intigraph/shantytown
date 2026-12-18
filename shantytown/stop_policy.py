@@ -15,6 +15,7 @@ must be able to answer "why did my coordinator not stop?" from it alone.
   1a explicit admin routine-wake budget (opt-in) -> ALLOW: batch ordinary wakes
   2  RULE ZERO: free feedable AND dispatchable      -> BLOCK: dispatch
   2a P0 PLATE: ready P0 nobody works AND capacity    -> BLOCK once per state
+  2b DIRECTIVE NOT FOLLOWED (tend's evaluation)       -> BLOCK once per evidence
   3  hibernate declines                             -> ALLOW, loudly
   4  a DELIVERABLE pending event                    -> BLOCK: deliver
   5  idle because a GOVERNOR TIER holds the queue   -> ALLOW, loudly
@@ -30,7 +31,7 @@ and it defeats the throttle at exactly the moment the throttle is working.
 
 The fix is to remove the PUSH, not the escape hatch: `st go`'s refusal still
 offers the bump, because bd history records priority per revision so an inflation
-is auditable after the fact (ruled by Stiwi, who withdrew the decision that would
+is auditable after the fact (ruled by the operator, who withdrew the decision that would
 have reworded it). What this rank removes is the blocking hook demanding an action
 the governor forbids — nobody is herded toward the hatch, so a bump becomes a
 judgement someone made rather than one the mechanism extracted.
@@ -49,6 +50,16 @@ member or a free ephemeral slot for unassigned work, a free self slot
 its own. It yields to stood-down and over-capacity exactly as rank 2 does, and
 it blocks ONCE per unchanged (plate, capacity) state: a second stop over the
 same state ALLOWS, loudly, so a deliberate "not now" cannot become a loop.
+
+RANK 2b IS THE OPERATOR'S STANDING INSTRUCTIONS, CHECKED. Directives were
+recorded and nothing checked them: "full speed ahead" was in force while one
+ephemeral job ran against 303 ready items and 23 free slots, and nobody was
+prompted until the operator noticed. The tend pass evaluates every directive's
+compliance predicate (`directive_compliance`) and records the result; this rank
+only READS that record, because a Stop hook fires every turn and must not
+re-measure the fleet. A FAIL or an UNKNOWN blocks once per changed evidence,
+exactly like rank 2a; unchanged evidence is named on the final allow. It yields
+to stood-down and over-capacity: a declared quiet outranks "full speed".
 
 RANK 3 ABOVE RANK 4 IS THE FEATURE, not a gap. A hibernating administrator sleeps
 through ORDINARY worker reports: with nothing dispatchable, a "kelly stopped" is
@@ -91,6 +102,8 @@ BY_URGENT = "urgent"
 BY_RULE_ZERO = "rule-zero"
 BY_P0_PLATE = "p0-plate"
 BY_P0_UNCHANGED = "p0-plate-unchanged"
+BY_DIRECTIVE = "directive-not-followed"
+BY_DIRECTIVE_UNCHANGED = "directive-unchanged"
 BY_HIBERNATE = "hibernating"
 BY_EVENTS = "events"
 BY_THROTTLED = "governor-throttled"
@@ -123,22 +136,35 @@ class Capacity:
     Unassigned work needs a crew member or an ephemeral slot; the
     administrator's own items need a self slot. A coordinator is not told to
     execute unassigned work itself — it is told to hand it out.
+
+    pool_recruits — `[ephemeral] recruit` is on: the pool fills its own free
+                    slots from ranked ready work. Those slots are then not the
+                    administrator's to fill, so they make no item startable
+                    here. Counting them told the administrator to hand-spawn
+                    P0s the pool had already declined for a stated reason
+                    (claimed, reported done or blocked, review-capped).
     """
     free_crew: tuple = ()
     ephemeral_slots: int = 0
     self_slots: int = 0
+    pool_recruits: bool = False
+
+    @property
+    def spawnable_slots(self) -> int:
+        """Ephemeral slots the administrator is asked to fill by hand."""
+        return 0 if self.pool_recruits else self.ephemeral_slots
 
     def can_start(self, item: "P0Item") -> bool:
         if item.owner:
             return self.self_slots > 0
-        return bool(self.free_crew) or self.ephemeral_slots > 0
+        return bool(self.free_crew) or self.spawnable_slots > 0
 
     def describe(self) -> str:
         parts = []
         if self.free_crew:
             parts.append(f"free crew: {', '.join(sorted(self.free_crew))}")
-        if self.ephemeral_slots:
-            parts.append(f"{self.ephemeral_slots} free ephemeral slot(s)")
+        if self.spawnable_slots:
+            parts.append(f"{self.spawnable_slots} free ephemeral slot(s)")
         if self.self_slots:
             parts.append(f"{self.self_slots} free slot(s) of your own")
         return "; ".join(parts) or "none"
@@ -189,6 +215,10 @@ class Inputs:
     p0_held: int = 0
     throttled_ids: set[str] = field(default_factory=set)
     p0_held_ids: set[str] = field(default_factory=set)
+    # RANK 2b: the last tend evaluation of every directive, and the state this
+    # rank last blocked on (from its ledger).
+    directives: list = field(default_factory=list)
+    directive_last: str | None = None
     admin_wake_mode: str = "off"
     admin_usage_pct: float | None = None
     admin_wake_elapsed: float | None = None
@@ -215,6 +245,14 @@ class Inputs:
         if self.role != "administrator":
             return []
         return [i for i in self.p0_plate if self.capacity.can_start(i)]
+
+    @property
+    def directive_bad(self) -> list:
+        """Directives not followed, or whose compliance is UNKNOWN."""
+        if self.role != "administrator":
+            return []
+        from .directive_compliance import FAIL, UNKNOWN
+        return [r for r in self.directives if r.status in (FAIL, UNKNOWN)]
 
     @property
     def urgent(self) -> list:
@@ -311,6 +349,14 @@ def decide(inp: Inputs) -> Verdict:
                        f"say why. Blocks once per unchanged plate.{note}",
                        BY_P0_PLATE)
 
+    bad = inp.directive_bad
+    if bad and not (stood_down or over_capacity) and not _directive_unchanged(inp):
+        lines = "\n".join(r.line() for r in bad)
+        return Verdict(True,
+                       f"{lines}\nAct on each, or record on the directive why "
+                       f"not. Blocks once per changed evidence; `st fleet tend "
+                       f"--directives` shows every directive.", BY_DIRECTIVE)
+
     # NOTHING PENDING IS NOT A HIBERNATION. It is the ordinary idle stop (rank 5),
     # which allows anyway. Claiming rank 3 here would report holding a backlog back
     # when there was no backlog, and an operator reading that goes looking for
@@ -360,6 +406,11 @@ def decide(inp: Inputs) -> Verdict:
                      f"blocking twice for the same state; a change to the "
                      f"plate or capacity re-arms it.")
 
+    if bad:
+        keys = ", ".join(r.key for r in bad)
+        unchanged = (f"{unchanged} Directive(s) still not followed, evidence "
+                     f"unchanged since the last block: {keys}.").strip()
+
     # RANK 5. Nothing to dispatch — and the governor is WHY. Said out loud, on an
     # ALLOW, because silence here is what trains a coordinator to go hunting for
     # a way to make work dispatchable. Deliberately AFTER the event ranks: a
@@ -376,8 +427,33 @@ def decide(inp: Inputs) -> Verdict:
                        f"{inp.throttled_why} {unchanged}".strip(),
                        BY_THROTTLED)
     if unchanged:
-        return Verdict(False, unchanged, BY_P0_UNCHANGED)
+        return Verdict(False, unchanged,
+                       BY_P0_UNCHANGED if startable else BY_DIRECTIVE_UNCHANGED)
     return Verdict(False, "", BY_NOTHING)
+
+
+def _directive_unchanged(inp: Inputs) -> bool:
+    from .directive_compliance import state
+    return (inp.directive_last is not None
+            and state(inp.directives) == inp.directive_last)
+
+
+def directive_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
+    """What the rank-2b ledger should hold after this verdict, or None to leave
+    it alone. Same rules as `p0_ledger_update`: a rank above 2b that decided
+    first leaves it untouched; unchanged evidence is kept; nothing wrong clears
+    it, so a violation that clears and returns blocks again."""
+    from .directive_compliance import state
+    if inp.role != "administrator":
+        return None
+    if verdict.by == BY_DIRECTIVE:
+        return state(inp.directives)
+    if verdict.by in (BY_URGENT, BY_ADMIN_BUDGET, BY_RULE_ZERO, BY_STOOD_DOWN,
+                      BY_ERROR, BY_P0_PLATE):
+        return None
+    if inp.directive_bad:
+        return inp.directive_last if _directive_unchanged(inp) else None
+    return ""
 
 
 def _top(items) -> tuple[str, str]:
@@ -405,7 +481,7 @@ def p0_state(inp: Inputs) -> str:
     own = any(item.owner for item in inp.p0_startable)
     crew = c.free_crew if unassigned else ()
     return (f"{ids}|crew={','.join(sorted(crew))}"
-            f"|eph={c.ephemeral_slots if unassigned else 0}"
+            f"|eph={c.spawnable_slots if unassigned else 0}"
             f"|self={c.self_slots if own else 0}")
 
 
@@ -479,7 +555,7 @@ def _batch_is_stale(inp: Inputs) -> bool:
 
 def gather(root, me: str, *, reg=None, panes=None, runtime=None,
            events=None, wake_log=None, now=None, p0_reader=None,
-           p0_ledger=None) -> Inputs:
+           p0_ledger=None, directive_ledger=None) -> Inputs:
     """One sweep. Every dependency injectable so a test drives the ranks without
     tmux or bd."""
     import time
@@ -564,12 +640,21 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
             inp.p0_plate = plate
             inp.capacity = Capacity(
                 free_crew=tuple(inp.free_feedable), ephemeral_slots=slots,
-                self_slots=max(0, cfg.fleet.admin_self_slots - in_flight))
+                self_slots=max(0, cfg.fleet.admin_self_slots - in_flight),
+                pool_recruits=bool(cfg.ephemeral.recruit))
             inp.p0_last = (p0_ledger or P0Ledger(root)).last(me)
     except Exception as exc:      # noqa: BLE001 — fail open: no plate, no block
         print(f"stop_policy: P0-plate read FAILED ({exc!r}) — rank 2a is OFF "
               "this stop", file=sys.stderr)
         inp.p0_plate, inp.capacity, inp.p0_held = [], Capacity(), 0
+    try:
+        from . import directive_compliance as dc
+        inp.directives, _age = dc.latest(root, now=now)
+        inp.directive_last = (directive_ledger or dc.Ledger(root)).last(me)
+    except Exception as exc:      # noqa: BLE001 — fail open: no record, no block
+        print(f"stop_policy: directive compliance read FAILED ({exc!r}) — rank "
+              "2b is OFF this stop", file=sys.stderr)
+        inp.directives = []
     if err:
         print(f"stop_policy: {err} — running with hibernate OFF", file=sys.stderr)
     policy = cfg.admin_wake_budget
@@ -809,6 +894,9 @@ def run(root, me: str, **kw) -> int:
     """Gather, decide, emit. Returns the process exit code (always 0 — a stop hook
     that exits non-zero is a stop hook that breaks the agent)."""
     import time
+    from . import halt
+    if halt.active(root, now=kw.get("now")) is not None:
+        return 0  # aegis-c3wr: no Rule Zero wakes while the fleet is halted
     try:
         reg = kw.get("reg") or FilesRegistry(root / "crew")
         try:
@@ -833,6 +921,14 @@ def run(root, me: str, **kw) -> int:
             except Exception as exc:  # noqa: BLE001 — never fails a stop
                 print(f"stop_policy: P0 ledger write FAILED ({exc!r})",
                       file=sys.stderr)
+        dstate = directive_ledger_update(inp, verdict)
+        if dstate is not None and dstate != inp.directive_last:
+            try:
+                from .directive_compliance import Ledger
+                (kw.get("directive_ledger") or Ledger(root)).record(me, dstate)
+            except Exception as exc:  # noqa: BLE001 — never fails a stop
+                print(f"stop_policy: directive ledger write FAILED ({exc!r})",
+                      file=sys.stderr)
         if inp.admin_wake_mode != "off":
             from .admin_wake_budget import record
             record(root, inp, verdict, now=kw.get("now"))
@@ -855,7 +951,7 @@ def run(root, me: str, **kw) -> int:
     payload = _drain_payload(root, me, kw)
     reason = verdict.reason if not payload else f"{verdict.reason}\n\n{payload}"
     # THE ROOT ENFORCES THIS RULE ON THE CREW AND HAD NO CHANNEL FOR ITSELF
-    # (aegis-902vnu item 3, Stiwi: "same with all st agents"). This block payload
+    # (aegis-902vnu item 3, the operator: "same with all st agents"). This block payload
     # is the one message a coordinator reads every turn, so it is where its own
     # depth belongs. Prepended, not appended — the drain below it is long, and a
     # handoff line at the bottom of a workflow digest is a line nobody reaches.

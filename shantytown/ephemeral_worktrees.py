@@ -29,7 +29,7 @@ def inventory():
 
 
 def inspect_tree(tree, rec, run=event_cleanup.git):
-    """Return the registered primary checkout only after all retention checks."""
+    """Prove the primary checkout, HEAD and owned kit stashes together."""
     def git(*args):
         result = run('-C', tree, *args)
         if result.returncode:
@@ -109,7 +109,7 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
     pushed = git('for-each-ref', '--contains=' + head, '--format=%(refname)',
                  'refs/remotes/origin/')
     if pushed:
-        return primary, head
+        return primary, head, stashes
     if stashes:
         raise ValueError('stashed tree HEAD not contained in origin')
     default = git('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')
@@ -124,7 +124,7 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
         patches = git('cherry', default, head).splitlines()
         if not patches or any(not p.startswith('- ') for p in patches):
             raise ValueError('commits not landed on default branch')
-    return primary, head
+    return primary, head, stashes
 
 
 ORPHAN_BUDGET_S = 30
@@ -280,9 +280,9 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                             attempt_rescue=not dry_run)
             if refusal:
                 raise ValueError(refusal)
-            from .stash_retention import kit_stashes, retain_stashes
-            stashes = kit_stashes(tree)
-            primary, head = inspect_tree(tree, rec)
+            from .stash_retention import retain_stashes
+            proof = inspect_tree(tree, rec)
+            primary, _, stashes = proof
             if event_cleanup.in_use(tree) is not False:
                 raise ValueError('worktree in use or process state unknown')
             if dry_run:
@@ -297,12 +297,11 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             # pass's one fetch per repository, so it can be up
             # to one pass old, not seconds. Accepted: HEAD of an ended tree
             # does not move, and the local re-checks here are fresh.
-            if inspect_tree(tree, rec) != (primary, head) or event_cleanup.in_use(tree) is not False:
+            if inspect_tree(tree, rec) != proof or event_cleanup.in_use(tree) is not False:
                 raise ValueError('worktree changed or in use')
             bundle = retain_stashes(root, tree, stashes)
-            if stashes and (kit_stashes(tree) != stashes
-                    or inspect_tree(tree, rec) != (primary, head)
-                    or event_cleanup.in_use(tree) is not False):
+            if stashes and (inspect_tree(tree, rec) != proof
+                            or event_cleanup.in_use(tree) is not False):
                 raise ValueError('worktree or stash changed after retention')
             refusal = guard(root, tree.name, tree, run=event_cleanup.git, rec=rec, attempt_rescue=False)
             if refusal:

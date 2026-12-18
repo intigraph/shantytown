@@ -1,4 +1,4 @@
-"""A resumed draft PR that already landed must not block a fresh task job.
+"""Resuming a merged draft requires a deliberate follow-up.
 
 task_checkpoint.resume() adopts the latest earlier job's published PR for the
 item. Once that PR merged, the strict publication binding refused every later
@@ -32,6 +32,11 @@ def _api(info=None, error=None):
 def test_a_landed_or_closed_resumed_pr_is_dropped_and_recorded(monkeypatch, info, reason):
     monkeypatch.setattr(cli, "_lifecycle_api", _api(info))
     rec = _rec()
+    if reason == "merged":
+        with pytest.raises(eph.Refused, match="already merged"):
+            cli._spawn_drop_landed_resume(rec)
+        assert rec["pr"] == 41
+        rec["preflight_overrides"] = {"landed": "next slice"}
     cli._spawn_drop_landed_resume(rec)
     assert "pr" not in rec and "resumed_from" not in rec
     assert rec["resume_skipped"] == {"pr": 41, "from": "eph-task-abc123", "reason": reason}

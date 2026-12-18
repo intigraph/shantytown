@@ -183,10 +183,11 @@ def test_two_sessions_never_share_a_passing_projection(job):
     assert p.read(job,AGENT,'s1')['contexts']==[]
 
 
-def test_terminal_ledger_cannot_republish(job):
+@pytest.mark.parametrize('state', ['ending', 'done'])
+def test_terminal_ledger_cannot_republish(job, state):
     evidence(job)
     from shantytown.ephemeral import read,write
-    rec=read(job,AGENT);rec['state']='done';write(job,rec)
+    rec=read(job,AGENT);rec['state']=state;write(job,rec)
     p.retire(job,AGENT)
     assert not (job/'task-order-projections'/f'{AGENT}.json').exists()
     pair(job,'Edit','late')

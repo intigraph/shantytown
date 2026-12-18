@@ -146,7 +146,7 @@ def test_private_reservation_survives_release_and_prevents_replay(tmp_path):
     directory = tmp_path / 'alert-intents'
     directory.mkdir(mode=0o700)
     ticket, expected = make_ticket()
-    owner = dict(item=OWNER['item'], episode=EVENT, revision=2, open=True,
+    owner = dict(item=OWNER['item'], revision=2, open=True,
                  reportable=True, keeper='ops', assignee='ops', graph='board')
     row = dict(ROW, keeper='ops')
 
@@ -175,7 +175,7 @@ def test_private_reservation_survives_release_and_prevents_replay(tmp_path):
                    dict(preflight_overrides={'test': True}), dict(forge='forgejo')):
         with pytest.raises(eph.Refused):
             check_ticket(ticket | change)
-    for change in (dict(episode='other'), dict(item='other'), dict(revision=1),
+    for change in (dict(item='other'), dict(revision=1),
                    dict(revision=True), dict(open=False), dict(reportable=False),
                    dict(assignee='other'), dict(keeper='other', assignee='other'),
                    dict(graph='other-board'), dict(graph=None), dict(graph='')):

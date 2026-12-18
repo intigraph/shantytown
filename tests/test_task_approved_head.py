@@ -73,7 +73,7 @@ def test_spawn_uses_bound_head_before_settings(store, monkeypatch):
     root, _, launched = store
     repo = cli._resolve_repo('o/n')
     _, head = heads(repo)
-    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec, *, cfg: record(head)['publication_binding'])
+    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec, *, cfg, task_args=None: record(head)['publication_binding'])
     original = eph.write_attended_settings
     def settings(rec, **kwargs):
         assert git(rec['workspace'], 'rev-parse', 'HEAD') == head
@@ -149,5 +149,91 @@ def test_repair_prompt_allows_merge_and_path_resolution_without_head_switch(job)
                administrator='admin', max_turns=40)
     prompt = eph.prompt(rec)
     assert 'merge the current base branch into this branch' in prompt
+    # A merge into a mergeable PR adds only main's history, which a stale scrub refused.
+    assert 'If the PR reads mergeable, do not merge the base branch' in prompt
+    assert 'If the PR reads\n   mergeable, do not merge the base branch' in eph._PR_TRIAGE
     assert 'git restore --ours --worktree -- <paths>' in prompt
     assert 'fresh controller launch if a head move is needed' not in prompt
+
+
+def test_requeued_launch_names_never_hand_a_job_another_prs_branch(store, monkeypatch):
+    # Two --pr task jobs requeued after their worktrees were cut came back with
+    # each other's names; worktree add reused the other's wt/<name> branch, so
+    # each started at the other PR's head and the head guard refused both.
+    root, _, _ = store
+    repo = cli._resolve_repo('o/n')
+    first_head, second_head = heads(repo)
+    monkeypatch.setattr(eph, '_teardown_io', lambda root, name, rec, *, git: {
+        'workspace_teardown': 'kept (holds work): ' + str(rec['workspace'])})
+    names = ('ankylo', 'cory')
+
+    def launch(pr, head):
+        with eph.lock(root):
+            rec = dict(record(head), name=eph.new_name('task', root=root, names=names),
+                       pr=pr, state=eph.LAUNCHING, item=f'it-{pr}')
+            rec['publication_binding']['pr'] = pr
+            rec['workspace'] = str(workspace.worktree_for(repo, rec['name']).absolute())
+            rec['worktree_of'] = str(repo)
+            rec['worktrees'] = [dict(workspace=rec['workspace'], worktree_of=str(repo))]
+            eph.write(root, rec)
+        return rec, eph.prepare_source_worktree(repo, rec, ensure=workspace.ensure_worktree)
+
+    def requeue(rec):
+        ticket = eph.ticket_for(eph.Request(job='task', item=rec['item']), harness='claude',
+                                priority=1, requester='boss', now=1)
+        eph.teardown(root, rec['name'], kill_session=lambda _: None,
+                     session_exists=lambda _: False, requeue=ticket)
+
+    # The first attempt: PR 1 takes ankylo, PR 2 takes cory, both requeue.
+    a, _ = launch(1, first_head)
+    b, _ = launch(2, second_head)
+    assert (a['name'], b['name']) == ('eph-task-ankylo', 'eph-task-cory')
+    requeue(a)
+    requeue(b)
+    assert eph.records(root) == []
+
+    # The check can fail: without the holds the names are free again and the
+    # retry for PR 2 lands on ankylo's branch at PR 1's head.
+    holds = {p.name: p.read_bytes() for p in (eph.ledger_dir(root) / 'held-names').iterdir()}
+    assert sorted(holds) == ['eph-task-ankylo.json', 'eph-task-cory.json']
+    for p in (eph.ledger_dir(root) / 'held-names').iterdir():
+        p.unlink()
+    with eph.lock(root):
+        assert eph.new_name('task', root=root, names=names) == 'eph-task-ankylo'
+    for name, body in holds.items():
+        (eph.ledger_dir(root) / 'held-names' / name).write_bytes(body)
+
+    # The retries arrive in the other order; each still starts at its own head.
+    second, second_ws = launch(2, second_head)
+    first, first_ws = launch(1, first_head)
+    assert {second['name'], first['name']}.isdisjoint({'eph-task-ankylo', 'eph-task-cory'})
+    assert git(second_ws, 'rev-parse', 'HEAD') == second_head
+    assert git(first_ws, 'rev-parse', 'HEAD') == first_head
+
+    # Once its tree and branch are gone, a held name is free again; a branch
+    # left behind keeps it held.
+    _git('worktree', 'remove', '--force', a['workspace'], cwd=repo)
+    assert eph.name_held(root, 'eph-task-ankylo')
+    _git('branch', '-D', 'wt/eph-task-ankylo', cwd=repo)
+    assert not eph.name_held(root, 'eph-task-ankylo')
+    assert not (eph.ledger_dir(root) / 'held-names' / 'eph-task-ankylo.json').exists()
+    assert eph.name_held(root, 'eph-task-cory')
+
+
+def test_unreadable_name_hold_keeps_the_name(tmp_path):
+    hold = eph.ledger_dir(tmp_path) / 'held-names' / 'eph-task-rex.json'
+    hold.parent.mkdir(parents=True)
+    hold.write_text('{not json')
+    assert eph.name_held(tmp_path, 'eph-task-rex')
+    assert eph.new_name('task', root=tmp_path, names=('rex',)) == 'eph-task-rex-2'
+
+
+def test_requeue_without_a_worktree_holds_no_name(tmp_path):
+    name = 'eph-task-rex'
+    eph.write(tmp_path, dict(name=name, state=eph.LAUNCHING, item='it-1'))
+    ticket = eph.ticket_for(eph.Request(job='task', item='it-1'), harness='claude',
+                            priority=1, requester='boss', now=1)
+    eph.teardown(tmp_path, name, kill_session=lambda _: None,
+                 session_exists=lambda _: False, requeue=ticket)
+    assert not (eph.ledger_dir(tmp_path) / 'held-names').exists()
+    assert eph.new_name('task', root=tmp_path, names=('rex',)) == name

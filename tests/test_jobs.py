@@ -281,7 +281,7 @@ def test_a_host_scoped_job_runs_only_on_its_host(tmp_path):
     _write(tmp_path, "mac-only", 'host = "mac"\n[trigger]\nevery = "1h"\n'
                                  '[action]\ninbox = "h"\nmessage = "go"\n')
     calls = []
-    for host in ("vati", None):
+    for host in ("alpha", None):
         _runner(tmp_path, _Clock(1_000_000), host=host,
                 actions={"inbox": _recording_inbox(calls)}).sweep()
     assert calls == [], "ran on a host it was not scoped to (or on an undeclared one)"
@@ -295,8 +295,8 @@ def test_a_host_scoped_job_runs_only_on_its_host(tmp_path):
 PR_JOB = """
 [trigger]
 on = "gh.pr.opened"
-repo = "scbrown/pixelsrc"
-match = { author_not = "scbrown" }
+repo = "legacy-owner/pixelsrc"
+match = { author_not = "legacy-owner" }
 [action]
 dispatch = "hammond"
 title = "triage #{{event.number}}: {{event.title}}"
@@ -317,28 +317,28 @@ class _Gh:
             return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502")
         return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([
             {"number": n, "title": t, "author": {"login": who},
-             "url": f"https://github.com/scbrown/pixelsrc/pull/{n}"}
+             "url": f"https://github.com/legacy-owner/pixelsrc/pull/{n}"}
             for n, t, who in self.prs]))
 
 
 def test_gh_source_seeds_then_fires_only_for_new_outside_prs(tmp_path):
     _write(tmp_path, "pr-triage", PR_JOB)
     gh, calls = _Gh(), []
-    gh.prs = [(40, "old one", "someone"), (41, "older", "scbrown")]
+    gh.prs = [(40, "old one", "someone"), (41, "older", "legacy-owner")]
     r = _runner(tmp_path, _Clock(1_000_000), sources=jobs.Sources(tmp_path, run=gh),
                 actions={"dispatch": _recording_inbox(calls)})
     r.sweep()
     assert calls == [], "a new job dispatched the backlog"
     assert jobs.read_state(tmp_path, "pr-triage")["cursor"] == 41
 
-    gh.prs = [(43, "fix palette", "outsider"), (42, "bump", "scbrown")] + gh.prs
+    gh.prs = [(43, "fix palette", "outsider"), (42, "bump", "legacy-owner")] + gh.prs
     r.sweep()
     assert len(calls) == 1
     rendered = calls[0][2]
     assert rendered["title"] == "triage #43: fix palette"
-    assert rendered["body"] == "by outsider https://github.com/scbrown/pixelsrc/pull/43"
+    assert rendered["body"] == "by outsider https://github.com/legacy-owner/pixelsrc/pull/43"
     assert jobs.read_state(tmp_path, "pr-triage")["cursor"] == 43
-    assert gh.calls[-1][:3] == ["gh", "pr", "list"] and "scbrown/pixelsrc" in gh.calls[-1]
+    assert gh.calls[-1][:3] == ["gh", "pr", "list"] and "legacy-owner/pixelsrc" in gh.calls[-1]
 
     r.sweep()
     assert len(calls) == 1, "the same PR fired twice"
@@ -741,7 +741,7 @@ def test_a_runner_under_systemd_leaves_the_tend_units_cgroup(tmp_path, monkeypat
     argv = _spawned_argv(tmp_path, monkeypatch, _systemd_env(bin_dir), ["sh", "-c", "echo ${USER} $$"])
     assert argv[:5] == [str(bin_dir / "systemd-run"), "--user", "--scope", "--quiet", "--collect"]
     assert argv[5].startswith("--unit=st-job-sweep.result-")
-    # Without this, systemd-run rewrites the job's own argv: ${USER} -> braino, $$ -> $.
+    # Without this, systemd-run rewrites the job's own argv: ${USER} -> <user>, $$ -> $.
     assert argv[6] == "--expand-environment=no"
     assert argv[7:10] == [jobs.sys.executable, "-m", "shantytown.jobs"]
     assert argv[-3:] == ["sh", "-c", "echo ${USER} $$"]

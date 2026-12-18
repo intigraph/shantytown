@@ -1,4 +1,4 @@
-"""aegis-6vto.5 amendment (Stiwi 2026-11-16): assignment, not only dispatch,
+"""aegis-6vto.5 amendment (the operator 2026-11-16): assignment, not only dispatch,
 must respect board rank; an out-of-order assignment needs a recorded override."""
 from types import SimpleNamespace
 import json
@@ -158,10 +158,10 @@ def test_task_assignee_behind_unassigned_work_is_created_unassigned(monkeypatch,
 def test_task_override_assigns_with_recorded_reason(monkeypatch, tmp_path, capsys):
     tracker = Native(); tracker.rows = [row('t-top', rank='1')]
     assert task(monkeypatch, tmp_path, tracker, '-a', 'ellie',
-                '--queue-override', 'Stiwi asked directly') == cli.OK
+                '--queue-override', 'the operator asked directly') == cli.OK
     last = tracker.writes[-1]
     assert last[0] == 'update' and last[2]['assignee'] == 'ellie'
-    assert json.loads(last[2]['transition_comment'])['reason'] == 'Stiwi asked directly'
+    assert json.loads(last[2]['transition_comment'])['reason'] == 'the operator asked directly'
     assert tracker.items['test-new'].assignee == 'ellie'
 
 

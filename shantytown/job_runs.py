@@ -58,7 +58,7 @@ def quipu_definitions_enabled():
 
 def definition_for(job: str | None) -> dict:
     """Review jobs end on a verdict; every other job kind is the task shape."""
-    if job not in ('task', 'review', 'merge', 'triage'):
+    if job not in ('task', 'review', 'merge', 'triage', 'apply'):
         raise RunRefused(f'unknown job kind {job!r}')
     if not quipu_definitions_enabled():
         return REVIEW if job == 'review' else TASK
@@ -351,7 +351,7 @@ def resync(rec: dict, defn: dict, signer: Signer | None) -> None:
     rec["shuttle_run"] = entry
 
 
-def end(rec: dict, verdict: str, signer: Signer | None, on_step=None) -> dict:
+def end(rec: dict, verdict: str, signer: Signer | None, on_step=None, *, on_terminal=None) -> dict:
     """Walk the run to a terminal state for this result. Stops at the first
     refusal and leaves it on the entry; never raises (the job must still end).
     `on_step(entry)` is called after each signed step so the caller can store
@@ -378,4 +378,7 @@ def end(rec: dict, verdict: str, signer: Signer | None, on_step=None) -> dict:
             break
         if on_step is not None:
             on_step(_entry(rec))
-    return _entry(rec)
+    final = _entry(rec)
+    if on_terminal and final.get("state") in defn["terminal"] and not final.get("error"):
+        on_terminal(final)
+    return final

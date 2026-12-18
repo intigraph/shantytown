@@ -205,11 +205,15 @@ def private_json(path, value):
             os.unlink(temporary)
 
 
-def bind_job(root, rec, seed, *, tracker=None, resolver=resolve, persist=True, admins=frozenset()):
-    """Grant errors are observations, never spawn gates."""
+def bind_job(root, rec, seed, *, tracker=None, resolver=resolve, persist=True, admins=frozenset(),
+             shown=None):
+    """Grant errors are observations, never spawn gates.
+
+    `shown` is the spawn's (item, raw row) from its one `sd show` read; the
+    grant reuses it instead of reading the item twice more."""
     try:
         grant = (resolve_item(root, tracker, rec['item'], admins=admins, job=rec['name'],
-                              principal=rec['name'], deadline=rec['deadline'])
+                              principal=rec['name'], deadline=rec['deadline'], shown=shown)
                  if tracker and resolver is resolve else
                  resolver(root, seed_data(seed), job=rec['name'], principal=rec['name'],
                           deadline=rec['deadline']))
@@ -262,7 +266,7 @@ def environment(root, name):
 
 def stats(root, since=None):
     from .ephemeral import records
-    rows = [r for r in records(root) if r.get('grant') and
+    rows = [r for r in records(root, include_archive=True) if r.get('grant') and
             (not since or r['grant']['resolved_at'] >= since)]
     rules, reasons, never, refused_commands = Counter(), Counter(), Counter(), Counter()
     calls, bound, total, logs, empty, unknown = 0, 0, 0, 0, 0, 0
@@ -312,15 +316,27 @@ def stats(root, since=None):
         logs=logs, empty_logs=empty, unknown_logs=unknown, not_run_logs=len(rows)-logs)
 
 
-def read_seed(tracker, item):
+def _shows(shown, item):
+    return (isinstance(shown, tuple) and len(shown) == 2 and getattr(shown[0], 'id', None) == item
+            and isinstance(shown[1], dict) and shown[1].get('id') == item)
+
+
+def read_seed(tracker, item, *, shown=None):
     """Retain bind inputs discarded by the generic WorkItem view."""
     from .work_item import exact
-    data = seed_data(exact(tracker, item))
-    if hasattr(tracker, '_bd_for'):
-        response = tracker._bd_for(item, 'show', item, '--json')
-        if response.returncode:
-            raise ValueError('grant seed detail unavailable')
-        raw = json.loads(response.stdout)
+    if _shows(shown, item):
+        data = seed_data(shown[0])
+    else:
+        shown = None
+        data = seed_data(exact(tracker, item))
+    if shown is not None or hasattr(tracker, '_bd_for'):
+        if shown is not None:
+            raw = shown[1]
+        else:
+            response = tracker._bd_for(item, 'show', item, '--json')
+            if response.returncode:
+                raise ValueError('grant seed detail unavailable')
+            raw = json.loads(response.stdout)
         if isinstance(raw, dict) and 'issues' in raw:
             raw = raw['issues']
         if isinstance(raw, list):
@@ -334,15 +350,19 @@ def read_seed(tracker, item):
     return data
 
 
-def resolve_item(root, tracker, item, *, seen=(), admins=frozenset(), **kwargs):
+def resolve_item(root, tracker, item, *, seen=(), admins=frozenset(), shown=None, **kwargs):
     if item in seen or len(seen) > 8:
         raise ValueError('grant parent cycle or depth exceeded')
-    seed = read_seed(tracker, item)
+    shown = shown if _shows(shown, item) else None
+    seed = read_seed(tracker, item, shown=shown) if shown else read_seed(tracker, item)
     assigned = [x[6:] for x in seed.get('labels', []) if x.startswith('grant:')]
     assignment = None
     if assigned:
+        from .job_context import complete_comments
         from .work_item import _comments
-        assignment = assignment_from(_comments(tracker, item), assigned[0], admins)
+        rows = complete_comments(shown[1]) if shown else None
+        assignment = assignment_from(rows if rows is not None else _comments(tracker, item),
+                                     assigned[0], admins)
     parent = seed.get('parent')
     # Parent lookup is lower priority than assignment/template. An unavailable
     # parent must not prevent an explicit assignment from resolving.

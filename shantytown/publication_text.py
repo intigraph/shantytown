@@ -3,10 +3,9 @@
 # arming: library -- called by PR creation and both guarded push paths.
 """
 from collections import Counter
-from functools import cache
 import hashlib
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 from urllib.parse import quote
@@ -37,29 +36,73 @@ _BARE_ITEM = re.compile(r"(?<![\w-])(?=[a-z0-9]{4}\b)(?=[a-z0-9]*[a-z])(?=[a-z0-
 
 
 def item_checker():
-    """One exact selected-tracker read per candidate per publication attempt."""
-    @cache
+    """One exact selected-tracker read per present candidate per publication
+    attempt; `prefetch` settles every absent candidate with one batched read.
+
+    Every four-character token of a public diff used to cost its own exact
+    item query on a freshly proven tracker. A job's publication paid dozens
+    of Seeds requests for tokens such as "utf8" that name no item.
+    """
+    known = {}
+    trackers = []
+
+    def tracker():
+        if not trackers:
+            from types import SimpleNamespace
+            from .cli import _default_root, _raw_tracker
+            # Resolve the store exactly as the CLI does. root=None made deployment
+            # config unreadable, so every candidate token refused as unreadable.
+            trackers.append(_raw_tracker(SimpleNamespace(root=_default_root())))
+        return trackers[0]
+
     def exists(token):
+        if token in known:
+            return known[token]
         prefix = policy().publication_item_prefix
         if not prefix:
             return False
-        from types import SimpleNamespace
-        from .cli import _default_root, _raw_tracker
         from .tracker_result import ItemNotFound
-        # Resolve the store exactly as the CLI does. root=None made deployment
-        # config unreadable, so every candidate token refused as unreadable.
-        tracker = _raw_tracker(SimpleNamespace(root=_default_root()))
         identifier = prefix + token
         try:
             # Native Seeds has a typed absence; legacy ambiguous misses refuse.
-            read = getattr(tracker, "defer_read", tracker.get)
+            reader = tracker()
+            read = getattr(reader, "defer_read", reader.get)
             item = read(identifier)
         except ItemNotFound:
+            known[token] = False
             return False
         if item.id != identifier:
             raise ValueError("tracker identity unproved")
+        known[token] = True
         return True
+
+    def prefetch(tokens):
+        """Settle absent candidates in one read. Advisory: any failure leaves
+        each token to its own exact read, which keeps its refusal."""
+        tokens = sorted({token for token in tokens if token not in known})
+        try:
+            prefix = policy().publication_item_prefix if tokens else ""
+            if not prefix:
+                return
+            present = getattr(tracker(), "present_ids", lambda ids: None)(
+                [prefix + token for token in tokens])
+        except Exception:  # noqa: BLE001 — the exact per-token read decides
+            return
+        if present is None:
+            return
+        for token in tokens:
+            if prefix + token not in present:
+                known[token] = False
+
+    exists.prefetch = prefetch
     return exists
+
+
+def _prefetch(item_exists, texts):
+    prefetch = getattr(item_exists, "prefetch", None)
+    if callable(prefetch):
+        prefetch({match.group().lower() for text in texts if isinstance(text, str)
+                  for match in _BARE_ITEM.finditer(text)})
 
 
 def public_target(api, repo, *, forge="github", configuration=None):
@@ -286,6 +329,9 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
         # Reusing a class must not weaken the built-in digest check.
         patterns["configured-" + kind] = re.compile(pattern)
     hits = []
+    fields = list(fields)
+    if public:
+        _prefetch(item_exists, [text for _, text in fields])
     for field, text in fields:
         if not isinstance(text, str):
             raise Refused("publication refused: text unreadable")
@@ -374,6 +420,9 @@ def redact(fields, *, item_exists=None, public=True):
     than to strand. Returns (fields, [(field, kind), ...]) and proves the result
     with scan(), so a pattern redaction cannot remove still refuses."""
     item_exists = item_exists or item_checker()
+    fields = list(fields)
+    if public:
+        _prefetch(item_exists, [text for _, text in fields])
     cleaned, removed = [], []
     for field, text in fields:
         hits = findings([(field, text)], item_exists=item_exists, public=public, spans=True)
@@ -449,8 +498,81 @@ def commits(read, base, head, *, item_exists=None, public=True):
                      "--no-ext-diff", "--no-textconv", "--no-renames", span)
     except Exception:
         raise Refused("publication refused: delta-unreadable") from None
+    item_exists = item_exists or item_checker()
+    if public:
+        # One batch for the whole range; the per-hunk scans below then hit
+        # the settled answers instead of a read per new token.
+        _prefetch(item_exists, [messages, "\n".join(
+            line[1:] for line in patch.splitlines() if line.startswith("+"))])
     scan(((f"commit {i}", msg) for i, msg in enumerate(messages.split("\0"), 1)),
          item_exists=item_exists, public=public)
+    _scan_patch(read, patch, head, item_exists=item_exists, public=public)
+
+
+def staged(read, message, *, public):
+    """Use Git's index (including an alternate index for a partial commit)."""
+    item_exists = item_checker()
+    scan([("commit message", message)], item_exists=item_exists, public=public)
+    options = ("--unified=0", "--no-ext-diff", "--no-textconv", "--no-renames")
+    patch = read("diff", "--cached", *options)
+    merging = _merge_heads(read)
+    if merging:
+        # A merge's index differs from HEAD by everything the other side already
+        # published, so merging main into a stale PR was refused for main's own
+        # changelog lines. Only lines new to every parent are this commit's work.
+        patch = _common_additions([patch] + [read("diff", "--cached", *options, parent)
+                                             for parent in merging])
+    # The empty revision makes post-image reads use :path from the same index.
+    _scan_patch(read, patch, "", item_exists=item_exists, public=public)
+
+
+def _merge_heads(read):
+    """Return the other parents of a merge in progress, or none for a normal commit."""
+    path = Path(read("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").strip())
+    if not path.is_file():
+        return []
+    heads = path.read_text().split()
+    if not heads or not all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head) for head in heads):
+        raise ValueError("unreadable merge parents")
+    return heads
+
+
+def _added_lines(patch):
+    """Map each file header to its added post-image lines in a --unified=0 patch."""
+    added, header, number = {}, None, 0
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            header = None
+        elif header is None and line.startswith("+++ "):
+            header = line
+            added.setdefault(header, {})
+        elif line.startswith("@@ "):
+            hunk = re.match(r"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@", line)
+            number = int(hunk[1]) if hunk else 0
+        elif header is not None and line.startswith("+"):
+            added[header][number] = line[1:]
+            number += 1
+    return added
+
+
+def _common_additions(patches):
+    """Rebuild a patch holding only the index lines that every parent lacks."""
+    maps = [_added_lines(patch) for patch in patches]
+    out = []
+    for header, lines in maps[0].items():
+        common = sorted(n for n in lines if all(n in other.get(header, {}) for other in maps[1:]))
+        path = header[4:]
+        out.append(f"diff --git {path} {path}")
+        out.append(header)
+        for index, number in enumerate(common):
+            if not index or number != common[index - 1] + 1:
+                out.append(f"@@ -0,0 +{number} @@")
+            out.append("+" + lines[number])
+    return "\n".join(out)
+
+
+def _scan_patch(read, patch, head, *, item_exists, public):
+    sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     additions = []
     in_hunk = False
     workflow = False

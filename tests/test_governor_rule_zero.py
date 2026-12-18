@@ -170,7 +170,7 @@ def test_hibernate_names_the_throttle_instead_of_bare_nothing_dispatchable():
     assert "held by the usage governor" in v.reason
 
 
-# --- the escape hatch stays (ruled by Stiwi, decision 3 WITHDRAWN) ----------
+# --- the escape hatch stays (ruled by the operator, decision 3 WITHDRAWN) ----------
 
 def test_st_go_still_offers_the_priority_bump():
     """DECISION 3 WAS WITHDRAWN and this test is why it stays withdrawn: the

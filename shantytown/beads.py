@@ -267,6 +267,11 @@ class BeadsTracker:
 
     def get(self, item_id: str) -> WorkItem:
         r = self._bd_for(item_id, "show", item_id, "--json")
+        return self._shown(item_id, r)[0]
+
+    def _shown(self, item_id: str, r) -> "tuple[WorkItem, dict]":
+        """(item, raw row) from one `show --json` result: one parser, so a
+        caller that also needs the raw row cannot drift from get()."""
         if r.returncode != 0:
             # exit 2 territory: could not tell vs does not exist. Say which.
             #
@@ -357,7 +362,7 @@ class BeadsTracker:
                 1 for dep in (d.get("dependencies") or [])
                 if _is_placeholder_dep(dep)
             ),
-        )
+        ), d
 
     def create(self, title: str, **fields) -> WorkItem:
         """`bd create`. Returns the item, because the caller needs the new id.

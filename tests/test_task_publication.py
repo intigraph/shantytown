@@ -818,3 +818,218 @@ def test_a_receipt_never_admits_someone_elses_head(repair, fault):
         pub.publish(rec, final, gh=lambda _: info, git=run)
     assert len([c for c in calls if c[2] == 'push']) == pushes
     assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
+
+
+def _linked_item(monkeypatch, info, reads, link='Watch main only. Earlier work: https://github.com/o/n/pull/7'):
+    from types import SimpleNamespace
+    from shantytown import cli, work_item
+    def context(a, item):
+        a._spawn_item_snapshot = SimpleNamespace(description=link, notes='')
+        return ''
+    monkeypatch.setattr(cli, '_spawn_item_context', context)
+    monkeypatch.setattr(work_item, '_comments', lambda *a: [])
+    def gh(path):
+        reads.append(path)
+        return {'full_name': 'o/n'} if path == 'repos/o/n' else info
+    monkeypatch.setattr(cli, '_gh_json', gh)
+
+
+@pytest.mark.parametrize("case", ["merged", "comment", "review", "signed", "explicit"])
+def test_task_refuses_landed_or_approved_pr(store, repair, monkeypatch, capsys, case):
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    info = repair[2]
+    head = info['head']['sha']
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', repair[5], head).returncode == 0
+    _linked_item(monkeypatch, info, [], link='Earlier work: o/n#7')
+    if case == 'merged':
+        info.update(state='closed', merged=True)
+    if case == 'signed':
+        info['node_id'] = 'node'
+        monkeypatch.setattr(cli, '_spawn_verdict_approval',
+                            lambda a, repo, pr, node, sha: {'approved': sha == head})
+    read = cli._gh_json
+
+    def gh(path):
+        if '/comments?' in path:
+            return [dict(author_association='MEMBER', body=f'APPROVE at head {head}')] if case == 'comment' else []
+        if '/reviews?' in path:
+            return [dict(user=dict(login='reviewer'), state='APPROVED', commit_id=head)] if case in ('review', 'explicit') else []
+        return read(path)
+
+    monkeypatch.setattr(cli, '_gh_json', gh)
+    args = ['--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1']
+    if case == 'explicit':
+        args.extend(['--pr', '7'])
+    assert _st(root, *args) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert 'o/n#7' in err and '--despite-landed REASON' in err
+    assert ('already merged' if case == 'merged' else head[:12]) in err
+    assert not launched and not eph.records(root)
+    assert _st(root, *args, '--despite-landed', 'next slice') == cli.OK
+    rec, = eph.records(root)
+    assert rec['preflight_overrides']['landed'] == 'next slice'
+    assert rec.get('pr') == (None if case == 'merged' else 7)
+
+
+def test_unattended_task_refuses_approved_explicit_pr(store, repair, monkeypatch, capsys):
+    from shantytown import cli, job_launch
+    from test_ephemeral import _st
+    root, _, launched = store
+    info = repair[2]
+    head = info['head']['sha']
+    (root / 'shantytown.toml').write_text(
+        '[ephemeral]\nunattended = true\nunattended_uid_ready = true\nrequire_verified_identity = true\n')
+    monkeypatch.setattr(job_launch, 'select', lambda *args, **kwargs: (
+        {'principal': 'eph-task-123abc', 'uid': 10002, 'workspace': str(root / 'job')}, 'a' * 64))
+
+    def gh(path):
+        if '/comments?' in path:
+            return [dict(author_association='MEMBER', body=f'APPROVE at head {head}')]
+        return {'full_name': 'o/n'} if path == 'repos/o/n' else info
+
+    monkeypatch.setattr(cli, '_gh_json', gh)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--pr', '7', '--item', 'it-1') == cli.REFUSED
+    assert 'approved head' in capsys.readouterr().err
+    assert not launched and not eph.records(root)
+
+
+def test_task_ignores_stale_or_withdrawn_approvals(repair):
+    from shantytown import cli
+    rec, _, info, *_ = repair
+    head = info['head']['sha']
+    comments = [dict(author_association='MEMBER', body=f'{word} at head {head}')
+                for word in ('APPROVE', 'REQUEST CHANGES')]
+    reviews = [dict(user=dict(login='one'), state='APPROVED', commit_id='a' * 40),
+               dict(user=dict(login='two'), state='APPROVED', commit_id=head),
+               dict(user=dict(login='two'), state='CHANGES_REQUESTED', commit_id=head)]
+    assert not cli._spawn_task_approval(None, rec, info,
+                                        lambda path: comments if '/comments?' in path else reviews)
+
+
+def test_an_adopted_item_pr_is_announced_at_launch(store, repair, monkeypatch, capsys):
+    """aegis-prt: the launcher passed no --pr and was never told the job would
+    work the item's linked PR; the launch line and the spawned line now say so."""
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    _, _, info, *_ = repair
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', repair[5], info['head']['sha']).returncode == 0
+    # A neutral brief: a main-only one now refuses the implicit binding instead.
+    _linked_item(monkeypatch, info, [], link='Earlier work: https://github.com/o/n/pull/7')
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    out = capsys.readouterr().out
+    assert 'bound to PR o/n#7: linked from it-1 (no --pr given); pass --no-pr' in out
+    assert 'for PR o/n#7' in out
+    rec, = eph.records(root)
+    assert rec['pr'] == 7 and len(launched) == 1
+
+
+def test_no_pr_keeps_a_task_job_off_the_items_linked_pr(store, repair, monkeypatch, capsys):
+    """The #1818 case: a main-only watch job on an item that links a PR."""
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    reads = []
+    _linked_item(monkeypatch, repair[2], reads)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1',
+               '--no-pr') == cli.OK
+    out = capsys.readouterr().out
+    assert 'no PR binding (--no-pr)' in out and 'for PR' not in out
+    rec, = eph.records(root)
+    assert rec.get('pr') is None and 'pr_adoption' not in rec and 'publication_binding' not in rec
+    assert rec['no_pr'] is True
+    assert not [p for p in reads if '/pulls/' in p]          # the linked PR is not even read
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize('extra,why', [
+    (['--pr', '7'], 'conflicts with --pr'),
+    (['--job', 'review', '--pr', '7'], 'only to --job task'),
+])
+def test_no_pr_refuses_a_conflicting_launch(store, repair, monkeypatch, capsys, extra, why):
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    _linked_item(monkeypatch, repair[2], [])
+    job = [] if '--job' in extra else ['--job', 'task']
+    assert _st(root, '--ephemeral', *job, '--repo', 'o/n', '--item', 'it-1',
+               '--no-pr', *extra) == cli.REFUSED
+    assert why in capsys.readouterr().err
+    assert launched == [] and eph.records(root) == []
+
+
+def _watch_item(monkeypatch, info, *, brief, comment):
+    """An item whose only PR link is an old job-result comment (the shape that
+    bound two exact-main watch jobs to an unrelated open PR)."""
+    from types import SimpleNamespace
+    from shantytown import cli, work_item
+    def context(a, item):
+        a._spawn_item_snapshot = SimpleNamespace(description=brief, notes='')
+        return ''
+    monkeypatch.setattr(cli, '_spawn_item_context', context)
+    monkeypatch.setattr(work_item, '_comments', lambda *a: [{'body': '[ephemeral task o/n#7] earlier job: DONE'}]
+                        + ([{'body': comment}] if comment else []))
+    looked = []
+    monkeypatch.setattr(cli, '_gh_json', lambda path: looked.append(path) or (
+        {'full_name': 'o/n'} if path == 'repos/o/n' else info))
+    return looked
+
+
+@pytest.mark.parametrize('brief, comment, phrase', [
+    ('exact-main watch only; edit nothing.', None, 'exact-main'),
+    ('Watch main CI.', 'lead: relaunching with the PR binding excluded', 'PR binding excluded'),
+    ('This is main-only work.', None, 'main-only'),
+    ('Do not touch the PR; read main.', None, 'Do not touch the PR'),
+])
+def test_a_brief_that_excludes_pr_work_refuses_an_implicit_binding_loudly(
+        store, repair, monkeypatch, capsys, brief, comment, phrase):
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    _watch_item(monkeypatch, repair[2], brief=brief, comment=comment)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.REFUSED
+    err = capsys.readouterr().err
+    assert repr(phrase) in err and 'o/n#7' in err and '--no-pr' in err and '--pr 7' in err, err
+    assert launched == [] and eph.records(root) == []
+
+
+def test_only_current_text_excludes_and_ordinary_wording_does_not(store, repair, monkeypatch):
+    # An OLD comment saying main-only, followed by a newer brief, does not refuse;
+    # nor does "no PR yet". Each binds and is announced.
+    from shantytown import cli, work_item
+    from test_ephemeral import _st
+    root, _, launched = store
+    info = repair[2]
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', repair[5], info['head']['sha']).returncode == 0
+    _watch_item(monkeypatch, info, brief='There is no PR yet for the docs part.', comment=None)
+    monkeypatch.setattr(work_item, '_comments', lambda *a: [
+        {'body': 'old: main-only watch'}, {'body': '[ephemeral task o/n#7] earlier job: DONE'},
+        {'body': 'now repair o/n#7 please'}])
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    rec, = eph.records(root)
+    assert rec['pr'] == 7 and len(launched) == 1
+    # Every text that linked the PR is recorded on the adoption.
+    assert rec['pr_adoption']['sources'] == ['comment 2', 'comment 3']
+
+
+def test_pr_exclusion_phrases_are_narrow():
+    for text in ('no PR yet', 'the PR is green', 'mainly', 'domain-only', 'exact main-tenance'):
+        assert pub.pr_exclusion(text) is None, text
+    for text in ('main only', 'Main-Only', 'exact main', 'pass --no-pr', 'no PR binding',
+                 'excluding the PR', 'do not push to a PR'):
+        assert pub.pr_exclusion(text), text
+
+
+def test_the_main_only_item_that_bound_silently_now_refuses(store, repair, monkeypatch, capsys):
+    """The #1818 shape end to end: a main-only description that also links the PR."""
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    _linked_item(monkeypatch, repair[2], [])
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "('main only')" in err and 'o/n#7' in err and '--no-pr' in err, err
+    assert launched == [] and eph.records(root) == []

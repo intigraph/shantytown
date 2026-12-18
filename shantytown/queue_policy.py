@@ -134,7 +134,7 @@ def _owner(row):
 
 
 def assignment_refusal(candidate, rows, owner):
-    """Stiwi 2026-11-16 (aegis-6vto.5): assigning unranked work, or work that
+    """The operator 2026-11-16 (aegis-6vto.5): assigning unranked work, or work that
     ranks below an unassigned ranked item on the board, needs a recorded override.
 
     ``rows`` is the complete capped Now/Next projection. An unreadable or
@@ -208,6 +208,12 @@ def promotion(quote, requester, urgent, *, expected_requester=None, displaced=()
         raise ValueError("Now promotion requires the configured requester's explicit now quote")
     return json.dumps({'schema': 'queue-promotion/v1', 'quote': quote,
         'requester': requester, 'urgent': True, 'displaced': list(displaced)}, sort_keys=True)
+
+
+def reorder(previous_rank, rank):
+    """Record both ranks for a move within Now."""
+    return json.dumps({'schema': 'queue-reorder/v1', 'lane': 'now',
+                       'previous_rank': previous_rank, 'rank': rank}, sort_keys=True)
 
 
 def stage(tracker, item, plan):

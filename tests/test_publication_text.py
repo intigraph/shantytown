@@ -1127,3 +1127,178 @@ def test_bare_python_checksum_assertion_under_tests():
     line = "                         '" + 'a' * 64 + "')"
     guard.commits(_added('tests/test_pins.py', line), 'b' * 40, 'a' * 40,
                   item_exists=lambda _: False)
+
+
+class BatchTracker:
+    """A native tracker: one batched presence read, exact reads only on demand."""
+
+    def __init__(self, present=("example-r2cd",), fail=False):
+        self.present, self.fail = set(present), fail
+        self.batches, self.exact = [], []
+
+    def present_ids(self, identifiers):
+        self.batches.append(sorted(identifiers))
+        if self.fail:
+            raise TimeoutError("batch unavailable")
+        return self.present & set(identifiers)
+
+    def defer_read(self, identifier):
+        from types import SimpleNamespace
+        from shantytown.tracker_result import ItemNotFound
+        self.exact.append(identifier)
+        if identifier in self.present:
+            return SimpleNamespace(id=identifier)
+        raise ItemNotFound("exact item absent")
+
+    get = defer_read
+
+
+@pytest.fixture
+def batch_tracker(monkeypatch):
+    from shantytown import cli
+    tracker = BatchTracker()
+    built = []
+    monkeypatch.setattr(cli, "_raw_tracker", lambda args: built.append(1) or tracker)
+    tracker.built = built
+    return tracker
+
+
+TOKENS = "Support utf8, ipv4, ipv6, sha1, md5s, h264, arm7, x509 and r2cd"
+
+
+def test_one_batched_read_settles_every_absent_candidate(batch_tracker):
+    with pytest.raises(guard.Refused, match="item-id at"):
+        guard.scan([("PR title", "fix utf8"), ("PR body", TOKENS)])
+    assert len(batch_tracker.batches) == 1 and len(batch_tracker.batches[0]) == 9
+    # Only the present candidate takes the exact identity read.
+    assert batch_tracker.exact == ["example-r2cd"]
+    assert len(batch_tracker.built) == 1
+
+
+def test_batched_and_exact_guards_find_the_same_items(batch_tracker, token_tracker):
+    exact_only = guard.findings([("PR body", TOKENS)], item_exists=lambda t: t == "r2cd")
+    assert guard.findings([("PR body", TOKENS)]) == exact_only != []
+
+
+def test_a_failed_batch_leaves_each_token_to_its_exact_read(monkeypatch):
+    from shantytown import cli
+    tracker = BatchTracker(fail=True)
+    monkeypatch.setattr(cli, "_raw_tracker", lambda args: tracker)
+    with pytest.raises(guard.Refused, match="item-id at"):
+        guard.scan([("PR body", TOKENS)])
+    assert len(tracker.batches) == 1 and len(tracker.exact) == 9
+
+
+def test_a_tracker_without_a_native_batch_reads_each_token(monkeypatch):
+    from shantytown import cli
+    tracker = BatchTracker(present=())
+    tracker.present_ids = lambda identifiers: None      # legacy store: no batch
+    monkeypatch.setattr(cli, "_raw_tracker", lambda args: tracker)
+    guard.scan([("PR body", "utf8 x509")])
+    assert sorted(tracker.exact) == ["example-utf8", "example-x509"]
+
+
+def test_commit_range_is_settled_in_one_batch(batch_tracker):
+    patch = "\n".join(["a" * 40, "diff --git a/x b/x", "+++ b/x", "@@ -0,0 +1,2 @@",
+                       "+utf8 sha1", "+x509", "diff --git a/y b/y", "+++ b/y",
+                       "@@ -0,0 +1 @@", "+h264 arm7"])
+
+    def read(*args):
+        if args[0] == "merge-base":
+            return "b" * 40
+        return "fix ipv4\0" if "--format=%B%x00" in args else patch
+    guard.commits(read, "b" * 40, "a" * 40)
+    assert len(batch_tracker.batches) == 1
+    assert batch_tracker.batches[0] == sorted(
+        "example-" + t for t in ("ipv4", "utf8", "sha1", "x509", "h264", "arm7"))
+    assert batch_tracker.exact == []
+
+
+def test_commit_lint_is_worktree_scoped_and_reads_the_index(tmp_path, publication_policy, monkeypatch):
+    from shantytown import job_commit
+    monkeypatch.setenv("SHANTY_ROOT", str(publication_policy))
+    shared, job = tmp_path / "shared", tmp_path / "job"
+    assert git("init", "-q", shared).returncode == 0
+    for key, value in (("user.name", "Example"), ("user.email", "test@example.org")):
+        assert git("-C", shared, "config", key, value).returncode == 0
+    assert git("-C", shared, "commit", "--allow-empty", "-m", "base").returncode == 0
+    assert git("-C", shared, "worktree", "add", "-b", "repair", job).returncode == 0
+    assert job_commit.install(job, public=True) == "installed"
+    assert job_commit.install(job, public=True) == "installed"
+
+    def commit(ws, message):
+        return git("-C", ws, "commit", "--allow-empty", "-m", message)
+
+    private = "node.example.test"
+    assert commit(shared, private).returncode == 0
+    result = commit(job, private)
+    assert result.returncode and "internal-host" in result.stderr and private not in result.stderr
+    source = job / "source"
+    source.write_text("# " + private + "\n")
+    assert git("-C", job, "add", "source").returncode == 0
+    source.write_text("clean\n")
+    result = commit(job, "fix: repair")
+    assert result.returncode and "internal-host" in result.stderr and private not in result.stderr
+    assert git("-C", job, "add", "source").returncode == 0
+    result = commit(job, "fix: repair")
+    assert result.returncode == 0, result.stderr
+
+
+def test_commit_lint_judges_a_merge_by_its_own_additions(tmp_path, publication_policy, monkeypatch):
+    from shantytown import job_commit
+    monkeypatch.setenv("SHANTY_ROOT", str(publication_policy))
+    shared, job = tmp_path / "shared", tmp_path / "job"
+    assert git("init", "-q", shared).returncode == 0
+    for key, value in (("user.name", "Example"), ("user.email", "test@example.org")):
+        assert git("-C", shared, "config", key, value).returncode == 0
+    assert git("-C", shared, "commit", "--allow-empty", "-m", "base").returncode == 0
+    main = git("-C", shared, "branch", "--show-current").stdout.strip()
+    assert git("-C", shared, "worktree", "add", "-b", "repair", job).returncode == 0
+    assert job_commit.install(job, public=True) == "installed"
+    (job / "own").write_text("clean\n")
+    assert git("-C", job, "add", "own").returncode == 0
+    assert git("-C", job, "commit", "-m", "fix: own work").returncode == 0
+
+    def upstream(name, text):
+        (shared / name).write_text(text)
+        assert git("-C", shared, "add", name).returncode == 0
+        assert git("-C", shared, "commit", "-m", "upstream").returncode == 0
+
+    private = "node.example.test"
+    # Main's history already carries the token: merging it forward adds nothing.
+    upstream("CHANGELOG.md", "intro\n* fixed on " + private + "\n")
+    result = git("-C", job, "merge", "--no-edit", main)
+    assert result.returncode == 0, result.stderr
+    assert git("-C", job, "rev-parse", "HEAD^2").returncode == 0
+
+    # A line the merge itself introduces is the job's own and still refuses.
+    upstream("CHANGELOG.md", "intro\n* fixed on " + private + "\n* more\n")
+    assert git("-C", job, "merge", "--no-commit", "--no-ff", main).returncode == 0
+    (job / "CHANGELOG.md").write_text("intro\n* fixed on " + private + "\n* more\nsee " + private + "\n")
+    assert git("-C", job, "add", "CHANGELOG.md").returncode == 0
+    result = git("-C", job, "commit", "--no-edit")
+    assert result.returncode and "internal-host at 1:5" in result.stderr and private not in result.stderr
+    (job / "CHANGELOG.md").write_text("intro\n* fixed on " + private + "\n* more\n")
+    assert git("-C", job, "add", "CHANGELOG.md").returncode == 0
+    result = git("-C", job, "commit", "--no-edit")
+    assert result.returncode == 0, result.stderr
+
+
+def test_foreign_commit_hook_is_preserved(tmp_path):
+    from shantytown import job_commit
+    shared, job = tmp_path / "shared", tmp_path / "job"
+    assert git("init", "-q", shared).returncode == 0
+    assert git("-C", shared, "-c", "user.name=Example", "-c", "user.email=test@example.org",
+               "commit", "--allow-empty", "-m", "base").returncode == 0
+    assert git("-C", shared, "worktree", "add", "-b", "repair", job).returncode == 0
+    hook = shared / ".git/hooks/commit-msg"
+    hook.write_text("foreign")
+    assert "preserved" in job_commit.install(job, public=True)
+    assert hook.read_text() == "foreign"
+
+
+def test_present_candidate_still_requires_exact_identity(batch_tracker, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(batch_tracker, "defer_read", lambda identifier: SimpleNamespace(id="other"))
+    with pytest.raises(guard.Refused, match="tracker unreadable"):
+        guard.scan([("PR body", TOKENS)])

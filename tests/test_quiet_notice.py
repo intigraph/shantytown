@@ -154,7 +154,7 @@ def test_actual_cli_first_clear_migrates_before_legacy_write(tmp_path, monkeypat
     monkeypatch.setattr(cli.quiet_time_mod, 'probe', lambda root: clear)
     monkeypatch.setattr(cli, '_registry', lambda a: reg)
     monkeypatch.setattr(cli, '_panes', lambda a: panes)
-    monkeypatch.setattr(notify, 'push_to_own_pane', lambda r, p, n, text: sent.append((n, text)) or n)
+    monkeypatch.setattr(notify, 'push_to_own_pane', lambda r, p, n, text, **kw: sent.append((n, text)) or n)
     monkeypatch.setattr(notify, 'push_to_admin', lambda *a: pytest.fail('unexpected admin delivery'))
     args = SimpleNamespace(root=tmp_path, kind='all', metrics=None, slowdown=False,
                            probe=True, status=False, enable_detection=False,
@@ -238,3 +238,87 @@ def test_mail_quoting_the_marker_is_not_superseded_but_a_genuine_notice_is(tmp_p
     assert states == {hold: 'superseded', quoted: 'queued'}
     assert not quiet_notice.is_notice(quoted)
     assert not quiet_notice.is_notice(attribute('a tend note' + quiet_notice.NOTICE_MARK, ST_TEND))
+
+
+def _crew():
+    cards = {n: SimpleNamespace(name=n, pane='%' + n) for n in ['sattler', 'worker']}
+    def get(name):
+        return cards[name]
+    return SimpleNamespace(get=get, all=lambda: SimpleNamespace(exact=lambda: list(cards.values())))
+
+
+def test_busy_codex_deferral_is_recorded_retried_and_cleared_on_idle(tmp_path):
+    from shantytown.tmux import PaneSubmissionUnverified
+    busy, typed, logged = {'%worker'}, [], []
+    def send(pane, text):
+        if pane in busy:
+            raise PaneSubmissionUnverified(f'UNVERIFIED: busy Codex delivery to {pane} deferred; nothing typed')
+        typed.append(pane)
+    panes = SimpleNamespace(exists=lambda p: True, send=send)
+    held = quiet.Status((('media', quiet.Observation('active')),))
+    ledger = tmp_path / 'notify/quiet_time_delivery.json'
+    run = lambda t: quiet_notice.sweep(tmp_path, held, _crew(), panes, now=t,
+                                       page=lambda *a: None, log=logged.append)
+    assert run(1000) == ['sattler']
+    data = json.loads(ledger.read_text())
+    assert data['pending'] == ['worker']
+    assert data['deferred'] == {'worker': {'first_deferred': 1000, 'reason': 'busy-codex'}}
+    assert logged == ['quiet-time transition deferred: worker (busy-codex)']
+    metric = quiet_notice.metrics(tmp_path, now=1000)
+    assert 'aegis_quiet_time_notice_pending 1\n' in metric
+    assert 'aegis_quiet_time_notice_pending_by_reason{reason="busy-codex"} 1\n' in metric
+    # Retried while still busy: the first deferral keeps its time and the gauge ages.
+    assert run(1090) == []
+    assert json.loads(ledger.read_text())['deferred']['worker']['first_deferred'] == 1000
+    assert len(logged) == 2
+    assert 'aegis_quiet_time_notice_pending_oldest_seconds 90\n' in quiet_notice.metrics(tmp_path, now=1090)
+    busy.clear()
+    assert run(1120) == ['worker']
+    data = json.loads(ledger.read_text())
+    assert data['pending'] == [] and data['deferred'] == {}
+    assert typed == ['%sattler', '%worker']
+    metric = quiet_notice.metrics(tmp_path, now=1200)
+    assert 'aegis_quiet_time_notice_pending 0\n' in metric
+    assert 'aegis_quiet_time_notice_pending_oldest_seconds 0\n' in metric
+    assert 'pending_by_reason{' not in metric
+
+
+@pytest.mark.parametrize('case, reason', [
+    ('not-agent', 'pane-not-agent'), ('gone', 'pane-gone'), ('no-card', 'no-card')])
+def test_every_deferral_names_its_reason(tmp_path, case, reason):
+    from shantytown.tmux import PaneNotAgent
+    crew = _crew()
+    if case == 'no-card':
+        real = crew.get
+        crew.get = lambda name: (_ for _ in ()).throw(LookupError(name)) if name == 'worker' else real(name)
+    def send(pane, text):
+        if pane == '%worker':
+            raise PaneNotAgent('pane %worker is a shell')
+    exists = lambda p: not (case == 'gone' and p == '%worker')
+    # The roster lists the pane as live when the notice is journaled; it goes
+    # before the push, which is the race this reason names.
+    panes = SimpleNamespace(exists=lambda p: True, send=send)
+    held = quiet.Status((('media', quiet.Observation('active')),))
+    quiet_notice.sweep(tmp_path, held, crew, panes, now=1000, page=lambda *a: None,
+                       log=lambda line: None)
+    panes.exists = exists
+    logged = []
+    quiet_notice.sweep(tmp_path, held, crew, panes, now=1030, page=lambda *a: None,
+                       log=logged.append)
+    data = json.loads((tmp_path / 'notify/quiet_time_delivery.json').read_text())
+    assert data['deferred']['worker']['reason'] == reason
+    assert data['deferred']['worker']['first_deferred'] == 1000
+    assert logged == [f'quiet-time transition deferred: worker ({reason})']
+    assert f'pending_by_reason{{reason="{reason}"}} 1\n' in quiet_notice.metrics(tmp_path, now=1030)
+
+
+def test_unreadable_ledger_is_still_pending_and_ages(tmp_path):
+    import os
+    ledger = tmp_path / 'notify/quiet_time_delivery.json'
+    ledger.parent.mkdir()
+    ledger.write_text('broken')
+    os.utime(ledger, (500, 500))
+    metric = quiet_notice.metrics(tmp_path, now=800)
+    assert 'aegis_quiet_time_notice_pending 1\n' in metric
+    assert 'aegis_quiet_time_notice_pending_oldest_seconds 300\n' in metric
+    assert 'pending_by_reason{reason="unreadable"} 1\n' in metric

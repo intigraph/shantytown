@@ -77,6 +77,7 @@ class Candidate:
     why: str = ""                     # ranker's note
     stopped_ago: float | None = None  # seconds since `st agent stop` (STOPPED_BY_OPERATOR)
     plate_unknown: bool = False       # independent of physical pane/retirement state
+    plate_error: str = ""             # why the plate read failed, short
 
 
 @dataclass
@@ -100,7 +101,9 @@ class PrioritizedWorkflow:
         notes = [n for n in (self._stood_down_note(), self._deliberate_note()) if n]
         if self.unknown:
             notes.append("  PLATE UNKNOWN — " + ", ".join(
-                f"{c.agent} ({c.state.value})" for c in self.unknown)
+                f"{c.agent} ({c.state.value}"
+                + (f": {c.plate_error}" if c.plate_error else "") + ")"
+                for c in self.unknown)
                          + "; tracker read failed, capacity unverified")
         if not self.steps:
             return "\n".join(notes)        # may be '' — then no lines at all
@@ -174,11 +177,12 @@ def classify(
     """
     out: list[Candidate] = []
     for a in agents:
-        failed = False
+        failed, why = False, ""
         try:
             item = plate(a.name) if plate else None
-        except Exception:  # an unreadable plate must not claim spare capacity
+        except Exception as error:  # an unreadable plate must not claim spare capacity
             item, failed = None, True
+            why = " ".join(str(error).split())[:80]
         ago = None
         if a.retired:
             state = AgentState.RETIRED
@@ -205,7 +209,7 @@ def classify(
         else:
             state = AgentState.WORKING
         out.append(Candidate(agent=a.name, role=a.role, state=state, item=item,
-                             stopped_ago=ago, plate_unknown=failed))
+                             stopped_ago=ago, plate_unknown=failed, plate_error=why))
     return out
 
 

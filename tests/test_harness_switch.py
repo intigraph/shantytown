@@ -1,5 +1,5 @@
 """Tests for `harness_switch` — the conversion planner and the cross-lane
-recommendation (aegis-6glmer, Stiwi 2026-09-04).
+recommendation (aegis-6glmer, the operator 2026-09-04).
 
 Test names shout the invariant they turn on. Both halves are pure, so every arm
 here runs without a fleet, a governor reading or a tmux pane — which is the

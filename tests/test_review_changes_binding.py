@@ -1,0 +1,371 @@
+"""A REQUEST CHANGES verdict binds on the forge, and nothing else arms over it.
+
+The scenario these tests replay: a review job requested changes as a comment
+and a signed record only, the authoring task job then armed auto-merge on its
+own PR with the shared token, and GitHub merged it because branch protection
+saw no blocking review. Each check below is shown refusing, and each refusal
+has a control that shows the same fixture still arms or posts when it should.
+"""
+import json
+from subprocess import CompletedProcess
+from types import SimpleNamespace
+
+import pytest
+
+from test_ephemeral import store  # noqa: F401
+from test_pr_auto_merge import HEAD, Forge
+
+from shantytown import actor_identity, cli, ephemeral as eph
+
+OLD = "b" * 40
+JOB = dict(name="eph-review-abc123", job="review", repo="o/n", pr=7, head=HEAD)
+
+
+class ReviewForge(Forge):
+    """Forge plus the review write and read-back endpoints."""
+
+    def __init__(self):
+        super().__init__()
+        self.node["autoMergeRequest"] = {"enabledAt": "armed-by-the-author"}
+        self.posted, self.dismissed, self.disarms = [], [], []
+        self.post_reply = None  # None: GitHub accepts the review
+
+    def gh(self, path):
+        prefix = "repos/o/n/pulls/7/reviews/"
+        if path.startswith(prefix):
+            rid = int(path[len(prefix):])
+            return next(r for r in self.reviews if r["id"] == rid)
+        return super().gh(path)
+
+    def run(self, argv, **kw):
+        if argv[:2] == ["gh", "api"] and "-X" in argv:
+            method, path = argv[argv.index("-X") + 1], argv[argv.index("-X") + 2]
+            payload = json.loads(kw["input"])
+            if method == "POST" and path == "repos/o/n/pulls/7/reviews":
+                self.posted.append(payload)
+                if self.post_reply is not None:
+                    return CompletedProcess(argv, 1, "", self.post_reply)
+                review = dict(id=100 + len(self.reviews), state="CHANGES_REQUESTED",
+                              commit_id=payload["commit_id"], body=payload["body"],
+                              user={"login": "operator"}, submitted_at="2026-12-16T17:20:00Z")
+                self.reviews.append(review)
+                return CompletedProcess(argv, 0, json.dumps(review), "")
+            if method == "PUT" and path.endswith("/dismissals"):
+                rid = int(path.split("/")[-2])
+                self.dismissed.append(rid)
+                review = next(r for r in self.reviews if r["id"] == rid)
+                review["state"] = "DISMISSED"
+                return CompletedProcess(argv, 0, json.dumps(review), "")
+            raise AssertionError(argv)
+        if "--disable-auto" in argv:
+            self.disarms.append(argv)
+            self.node["autoMergeRequest"] = None
+            return CompletedProcess(argv, 0, "", "")
+        return super().run(argv, **kw)
+
+
+@pytest.fixture(autouse=True)
+def no_identity_service(monkeypatch):
+    monkeypatch.setattr(actor_identity, "authenticated_actor", lambda **kw: None)
+
+
+def a_for(tmp_path):
+    return SimpleNamespace(root=tmp_path, dry_run=False)
+
+
+def arm(tmp_path, f, *, review_job=None, verdict=None):
+    return cli._spawn_auto_merge(a_for(tmp_path), "o/n", 7, HEAD, gh=f.gh, run=f.run,
+                                 review_job=review_job, quipu=object(),
+                                 review_reader=lambda *a, **k: [{"mode": "non-author"}])
+
+
+def signed(monkeypatch, *states):
+    """Successive fresh reads of the signed verdicts, last one repeating."""
+    reads = list(states)
+    monkeypatch.setattr(cli, "_spawn_verdict_approval",
+                        lambda *a, **k: reads.pop(0) if len(reads) > 1 else reads[0])
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
+        SimpleNamespace(verdict_graph="urn:test:reviews"), None))
+
+
+# --- 1. a changes verdict posts a blocking review and disarms ------------------
+
+def test_changes_verdict_posts_a_real_review_and_disarms_with_read_back():
+    f = ReviewForge()
+    notes, problem = cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=f.run)
+    assert problem == ""
+    (payload,) = f.posted
+    assert payload["event"] == "REQUEST_CHANGES" and payload["commit_id"] == HEAD
+    assert payload["body"].startswith(cli._CHANGES_REVIEW_MARK) and "1. a bug" in payload["body"]
+    assert any("read back" in n for n in notes)
+    assert len(f.disarms) == 1 and f.node["autoMergeRequest"] is None
+    assert any("disarmed" in n for n in notes)
+
+
+def test_own_pr_review_refusal_is_reported_and_never_skips_the_disarm():
+    f = ReviewForge()
+    f.post_reply = "HTTP 422: Can not request changes on your own pull request"
+    notes, problem = cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=f.run)
+    assert "REQUEST_CHANGES review NOT posted" in problem and "422" in problem
+    assert len(f.disarms) == 1 and f.node["autoMergeRequest"] is None
+    assert any("disarmed" in n for n in notes)
+
+
+def test_a_disarm_that_does_not_read_back_is_a_problem_not_a_success():
+    f = ReviewForge()
+    real = f.run
+    def stuck(argv, **kw):
+        if "--disable-auto" in argv:
+            return CompletedProcess(argv, 0, "", "")  # exit 0, still armed
+        return real(argv, **kw)
+    notes, problem = cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=stuck)
+    assert "disarm unproved" in problem
+    assert not any("disarmed" in n for n in notes)
+
+
+def test_report_path_posts_the_review_and_surfaces_a_refusal(store, monkeypatch):
+    from test_ephemeral import _attended_review, _st
+    root, rec = _attended_review(store, monkeypatch)
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a: ("", "comment posted"))
+    monkeypatch.setattr(cli, "_spawn_write_verdict", lambda *a: ("", ""))
+    calls = []
+    monkeypatch.setattr(cli, "_spawn_request_changes", lambda job, head, summary:
+                        calls.append((job["name"], head)) or
+                        (["auto-merge: disarmed"], "GitHub REQUEST_CHANGES review NOT posted: 422"))
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: pytest.fail("changes never arms"))
+    assert _st(root, "--report", "--verdict", "request-changes", "--head", HEAD,
+               "--summary", "1. a bug") == cli.CANNOT_TELL
+    assert calls == [(rec["name"], HEAD)]
+    summary = eph.read(root, rec["name"])["result"]["summary"]
+    assert "disarmed" in summary and "NOT posted: 422" in summary
+
+
+# --- 2. a task job never arms --------------------------------------------------
+
+def _ledger(root, name, job):
+    eph.write(root, dict(name=name, job=job, state=eph.LIVE, repo="o/n", pr=7,
+                         item="it-1", workspace=str(root / "ws" / name)))
+
+
+def test_task_job_arming_its_own_pr_after_changes_is_refused(tmp_path, monkeypatch):
+    """The replayed incident: changes verdict, then the author task arms."""
+    f = ReviewForge()
+    cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=f.run)
+    assert f.node["autoMergeRequest"] is None
+    signed(monkeypatch, {"approved": True})
+    _ledger(tmp_path, "eph-task-def456", "task")
+    monkeypatch.setenv("SHANTY_AGENT", "eph-task-def456")
+    with pytest.raises(eph.Refused, match="task job eph-task-def456 never arms auto-merge"):
+        arm(tmp_path, f)
+    assert f.calls == [] and f.node["autoMergeRequest"] is None
+
+
+def test_task_job_is_refused_even_with_a_clean_approval(tmp_path, monkeypatch):
+    f = Forge()
+    signed(monkeypatch, {"approved": True})
+    _ledger(tmp_path, "eph-task-def456", "task")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SHANTY_AGENT", "eph-task-def456")
+    with pytest.raises(eph.Refused, match="never arms"):
+        arm(tmp_path, f)
+    assert f.calls == []
+    monkeypatch.delenv("SHANTY_AGENT")  # control: the controller itself still arms
+    assert arm(tmp_path, f)[0] == "auto-merge" and len(f.calls) == 1
+
+
+def test_task_job_found_by_its_workspace_is_refused_without_the_env(tmp_path, monkeypatch):
+    f = Forge()
+    signed(monkeypatch, {"approved": True})
+    _ledger(tmp_path, "eph-task-def456", "task")
+    ws = tmp_path / "ws" / "eph-task-def456"
+    ws.mkdir(parents=True)
+    monkeypatch.chdir(ws)
+    with pytest.raises(eph.Refused, match="never arms"):
+        arm(tmp_path, f)
+    assert f.calls == []
+
+
+def test_review_job_arms_only_through_its_own_report(tmp_path, monkeypatch):
+    from shantytown import gate_verdict as gv
+    f = Forge()
+    signed(monkeypatch, {"approved": False})
+    monkeypatch.setattr(gv, "author_agent", lambda *a, **k: "author-agent")
+    _ledger(tmp_path, JOB["name"], "review")
+    monkeypatch.setenv("SHANTY_AGENT", JOB["name"])
+    with pytest.raises(eph.Refused, match="only through its own approve report"):
+        arm(tmp_path, f)
+    with pytest.raises(eph.Refused, match="only through its own approve report"):
+        arm(tmp_path, f, review_job=dict(JOB, name="eph-review-999999"))
+    assert f.calls == []
+    assert arm(tmp_path, f, review_job=JOB)[0] == "auto-merge"  # control
+
+
+def test_unknown_job_kind_never_arms(tmp_path, monkeypatch):
+    f = Forge()
+    signed(monkeypatch, {"approved": True})
+    monkeypatch.setenv("SHANTY_AGENT", "eph-task-0a0a0a")  # no ledger entry
+    with pytest.raises(eph.Refused, match="no ledger entry"):
+        arm(tmp_path, f)
+    assert f.calls == []
+
+
+def test_claude_task_settings_deny_merge_review_and_api(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / ".claude").mkdir(parents=True)
+    provisioned = {"permissions": {"allow": ["Bash(*)"], "deny": ["AskUserQuestion"],
+                                   "defaultMode": "acceptEdits"}, "hooks": {"x": []}}
+    path = ws / ".claude" / "settings.local.json"
+    path.write_text(json.dumps(provisioned))
+    import hashlib
+    rec = dict(name="eph-task-def456", job="task", harness="claude", workspace=str(ws),
+               state=eph.LIVE, item="it-1",
+               kit_settings_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    eph.write(tmp_path, rec)
+    assert eph.reapply_attended_settings(tmp_path, rec["name"]) == path
+    cfg = json.loads(path.read_text())
+    perms = cfg["permissions"]
+    assert perms["allow"] == ["Bash(*)"]          # a task keeps its working allowlist
+    assert perms["defaultMode"] == "acceptEdits" and cfg["hooks"] == {"x": []}
+    assert {"Bash(gh pr merge:*)", "Bash(gh pr review:*)", "Bash(gh api:*)",
+            "AskUserQuestion"} <= set(perms["deny"])
+    new = eph.read(tmp_path, rec["name"])
+    assert new["kit_settings_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    # Control: a Codex task is governed by its exec-policy rules, not this file.
+    eph.write(tmp_path, dict(new, harness="codex"))
+    before = path.read_bytes()
+    assert eph.reapply_attended_settings(tmp_path, rec["name"]) is None
+    assert path.read_bytes() == before
+
+
+# --- 3. the veto is re-read immediately before arming --------------------------
+
+def test_signed_changes_written_after_the_gate_refuses_the_arm(tmp_path, monkeypatch):
+    f = Forge()
+    # The gate's read approves; the veto's fresh read sees the new REQUEST CHANGES.
+    signed(monkeypatch, {"approved": True}, {"approved": False, "blocking": ["changes"]})
+    with pytest.raises(eph.Refused, match="requests changes on this head; auto-merge not armed"):
+        arm(tmp_path, f)
+    assert f.calls == []
+
+
+def test_unknown_signed_state_at_arming_refuses(tmp_path, monkeypatch):
+    f = Forge()
+    signed(monkeypatch, {"approved": True}, None)
+    with pytest.raises(eph.Refused, match="UNKNOWN signed veto state"):
+        arm(tmp_path, f)
+    assert f.calls == []
+
+
+def test_outstanding_change_request_in_history_refuses_at_arming(tmp_path, monkeypatch):
+    f = Forge()
+    old = {"verdict": "changes", "head": OLD, "at": "2026-12-16T17:00:00Z", "by": "peer"}
+    signed(monkeypatch, {"approved": True}, {"approved": True, "history": [old]})
+    with pytest.raises(eph.Refused, match="outstanding REQUEST CHANGES"):
+        arm(tmp_path, f)
+    assert f.calls == []
+
+
+def test_veto_sees_a_github_change_request_posted_after_the_gate(tmp_path, monkeypatch):
+    f = Forge()
+    signed(monkeypatch, {"approved": True})
+    veto = cli._spawn_veto(a_for(tmp_path), "o/n", 7, "PR_1", HEAD, gh=f.gh)
+    assert veto() == ""
+    f.reviews.append({"state": "CHANGES_REQUESTED", "user": {"login": "peer"},
+                      "commit_id": HEAD, "submitted_at": "2026-12-16T17:20:00Z"})
+    assert veto() == "a reviewer's latest review requests changes"
+
+
+def test_veto_exception_is_unknown_and_refuses():
+    from shantytown import pr_auto_merge as auto
+    def broken():
+        raise OSError("quipu down")
+    with pytest.raises(eph.Refused, match="UNKNOWN veto state"):
+        auto._vetoed(broken)
+
+
+def test_approve_after_changes_at_a_new_head_still_arms(tmp_path, monkeypatch):
+    f = ReviewForge()
+    f.node["autoMergeRequest"] = None
+    # st's REQUEST_CHANGES review on the older head, and a human's, both stand at first.
+    cli._spawn_request_changes(dict(JOB, head=OLD), OLD, "1. a bug", gh=f.gh,
+                               run=lambda argv, **kw: f.run(argv, **kw))
+    for review in f.reviews:
+        review["commit_id"] = OLD
+    human = dict(id=7, state="CHANGES_REQUESTED", commit_id=OLD, body="please fix",
+                 user={"login": "human"}, submitted_at="2026-12-16T17:10:00Z")
+    history = [{"verdict": "changes", "head": OLD, "at": "2026-12-16T17:20:00Z", "by": "rev-1"},
+               {"verdict": "approve", "head": HEAD, "at": "2026-12-16T18:00:00Z", "by": "rev-2"}]
+    signed(monkeypatch, {"approved": True, "history": history})
+    with pytest.raises(eph.Refused, match="latest review requests changes"):
+        arm(tmp_path, f)  # st's own review blocks until the approve clears it
+    notes, problem = cli._spawn_clear_own_changes(JOB, HEAD, gh=f.gh, run=f.run)
+    assert problem == "" and f.dismissed == [100] and any("read back" in n for n in notes)
+    assert arm(tmp_path, f)[0] == "auto-merge" and len(f.calls) == 1
+    # A human's REQUEST_CHANGES is never dismissed by st.
+    f.calls.clear(); f.node["autoMergeRequest"] = None
+    f.reviews.append(human)
+    assert cli._spawn_clear_own_changes(JOB, HEAD, gh=f.gh, run=f.run) == ([], "")
+    with pytest.raises(eph.Refused, match="latest review requests changes"):
+        arm(tmp_path, f)
+    assert f.calls == [] and human["state"] == "CHANGES_REQUESTED"
+
+
+def test_st_change_review_at_the_approved_head_is_not_dismissed():
+    f = ReviewForge()
+    cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=f.run)
+    assert cli._spawn_clear_own_changes(JOB, HEAD, gh=f.gh, run=f.run) == ([], "")
+    assert f.dismissed == [] and f.reviews[0]["state"] == "CHANGES_REQUESTED"
+
+
+def test_stale_approve_preserves_current_change_review():
+    f = ReviewForge()
+    cli._spawn_request_changes(JOB, HEAD, "a bug", gh=f.gh, run=f.run)
+    notes, problem = cli._spawn_clear_own_changes(JOB, OLD, gh=f.gh, run=f.run)
+    assert f.dismissed == [] and f.reviews[0]["state"] == "CHANGES_REQUESTED"
+    assert not notes and "stale" in problem
+
+
+def test_head_is_rechecked_before_each_dismissal():
+    f = ReviewForge()
+    for _ in range(2):
+        cli._spawn_request_changes(JOB, OLD, "a bug", gh=f.gh, run=f.run)
+
+    def moved(path):
+        if f.dismissed and path == "repos/o/n/pulls/7":
+            return {"head": {"sha": OLD}}
+        return f.gh(path)
+
+    notes, problem = cli._spawn_clear_own_changes(JOB, HEAD, gh=moved, run=f.run)
+    assert f.dismissed == [100] and len(notes) == 1
+    assert "stale" in problem
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_reap_unverified_changes_disarms_without_posting(tmp_path, monkeypatch, stuck):
+    from shantytown import job_launch
+    f = ReviewForge()
+    rec = dict(JOB, state=eph.LIVE, uid_binding={"uid": 1})
+    result = {"verdict": "request-changes", "summary": "a bug"}
+    endings = []
+
+    def run(argv, **kw):
+        if stuck and "--disable-auto" in argv:
+            return CompletedProcess(argv, 0, "", "")
+        return f.run(argv, **kw)
+
+    monkeypatch.setattr(cli, "_gh_json", f.gh)
+    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(cli, "_panes", lambda _: SimpleNamespace(exists=lambda _: True))
+    monkeypatch.setattr(eph, "live", lambda _: [rec])
+    monkeypatch.setattr(eph, "reap", lambda *a, **kw: [])
+    monkeypatch.setattr(job_launch, "poll", lambda *a: {})
+    monkeypatch.setattr(eph, "apply_mailbox", lambda *a: (result, None))
+    monkeypatch.setattr(cli, "_spawn_end", lambda *a, **kw: endings.append(a))
+    cli._spawn_reap(a_for(tmp_path), quiet=True)
+    (ending,) = endings
+    assert ending[2] == "blocked" and "signature/scope unproved" in ending[3]
+    assert not f.posted
+    if stuck:
+        assert "disarm unproved" in ending[3] and "disarmed" not in ending[3]
+    else:
+        assert f.node["autoMergeRequest"] is None and "disarmed" in ending[3]

@@ -843,3 +843,66 @@ def test_own_push_branch_movement_invalidates_discovery(own_push):
     with pytest.raises(eph.Refused, match='head changed'):
         reads.read(rec, 'ci-runs', SHA, request=moving)
     assert calls[-1].endswith('/pulls/7')
+
+
+def _superseding(discovery, newer_conclusion=None, newer_status='in_progress', newer_workflow=5):
+    """A cancelled run 34 on the head plus a newer run 40 for the same head."""
+    rec, responses, calls, request = discovery
+    old = dict(responses['repos/owner/repo/actions/runs/34'], workflow_id=5,
+               status='completed', conclusion='cancelled')
+    new = dict(old, id=40, workflow_id=newer_workflow, status=newer_status,
+               conclusion=newer_conclusion)
+    responses[f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=100&page=1'] = {
+        'total_count': 2, 'workflow_runs': [new, old]}
+    responses['repos/owner/repo/actions/runs/34/jobs?filter=latest&per_page=100&page=1'] = {
+        'total_count': 1, 'jobs': [dict(id=12, run_id=34, head_sha=SHA, name='test',
+                                      status='completed', conclusion='cancelled')]}
+    responses['repos/owner/repo/actions/runs/40/jobs?filter=latest&per_page=100&page=1'] = {
+        'total_count': 1, 'jobs': [dict(id=13, run_id=40, head_sha=SHA, name='test',
+                                      status=newer_status, conclusion=newer_conclusion)]}
+    return json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+
+
+def test_cancelled_run_superseded_by_pending_newer_run_does_not_block(discovery):
+    """Five reviews blocked on a cancelled run whose newer run was still pending."""
+    body = _superseding(discovery)
+    old = next(run for run in body['runs'] if run['id'] == 34)
+    assert old['superseded_by'] == 40 and old['workflow_id'] == 5
+    assert body['superseded_run_ids'] == [34]
+    assert body['blocking_run_ids'] == []
+
+
+def test_cancelled_run_of_another_workflow_still_blocks(discovery):
+    body = _superseding(discovery, newer_workflow=6)
+    assert body['superseded_run_ids'] == [] and body['blocking_run_ids'] == [34]
+
+
+def test_failure_on_newer_run_blocks_while_cancelled_one_is_superseded(discovery):
+    body = _superseding(discovery, newer_conclusion='failure', newer_status='completed')
+    assert body['superseded_run_ids'] == [34] and body['blocking_run_ids'] == [40]
+
+
+@pytest.mark.parametrize('runs,superseded,blocking', [
+    # A cancelled run nothing replaced: green is unproven, so it blocks.
+    ([dict(id=1, head_sha=SHA, workflow_id=5, status='completed', conclusion='cancelled')], {}, [1]),
+    # Unknown workflow cannot be shown superseded (fail closed).
+    ([dict(id=1, head_sha=SHA, workflow_id=None, status='completed', conclusion='cancelled'),
+      dict(id=2, head_sha=SHA, workflow_id=None, status='queued', conclusion=None)], {}, [1]),
+    # A non-cancelled failure is never superseded, even by a newer run.
+    ([dict(id=1, head_sha=SHA, workflow_id=5, status='completed', conclusion='failure'),
+      dict(id=2, head_sha=SHA, workflow_id=5, status='completed', conclusion='success')], {}, [1]),
+    # A newer run on another head supersedes nothing on this one.
+    ([dict(id=1, head_sha=SHA, workflow_id=5, status='completed', conclusion='cancelled'),
+      dict(id=2, head_sha='b' * 40, workflow_id=5, status='queued', conclusion=None)], {}, [1]),
+    ([dict(id=1, head_sha=SHA, workflow_id=5, status='completed', conclusion='cancelled'),
+      dict(id=2, head_sha=SHA, workflow_id=5, status='completed', conclusion='success')], {1: 2}, []),
+])
+def test_classify_runs(runs, superseded, blocking):
+    assert reads.classify_runs(runs) == (superseded, blocking)
+
+
+def test_review_prompts_name_superseded_cancelled_runs_as_non_blocking():
+    for job in ('review', 'review_attended'):
+        text = eph._JOBS[job]
+        assert 'SUPERSEDED' in text and 'never block or request changes on it' in text
+        assert '--json name,workflow,state,bucket,startedAt,link' in text

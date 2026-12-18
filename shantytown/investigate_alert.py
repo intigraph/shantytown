@@ -198,7 +198,6 @@ def _check_current(event, read_current):
     owner, row, now_ns, interval_ns = read_current(event['alert_identity']['item'])
     identity = event['alert_identity']
     if (type(owner) is not dict or owner.get('item') != identity['item']
-            or owner.get('episode') != event['event_id']
             or type(owner.get('revision')) is not int or owner['revision'] < event['revision']
             or owner.get('open') is not True or owner.get('reportable') is not True
             or type(owner.get('keeper')) is not str or not owner['keeper'].strip()
@@ -400,7 +399,7 @@ def current_reader(root, tracker, event):
             if (row['active'] is not True or type(window) is not int or window <= 0
                     or episode(observed_identity) != episode(identity)):
                 raise Refused('inactive or changed alert episode')
-            board = dict(item=owner.id, episode=event['event_id'], revision=owner.revision,
+            board = dict(item=owner.id, revision=owner.revision,
                          graph=graph,
                          open=owner.status == 'open', assignee=owner.assignee,
                          keeper=row['keeper'], reportable=bool(owner.issue_type)

@@ -20,7 +20,7 @@ GATES = ('credential', 'publication', 'governor')
 
 def overrides(args, inherited=None):
     result = dict(inherited or {})
-    for gate in (*GATES, 'red-base'):
+    for gate in (*GATES, 'red-base', 'landed'):
         value = getattr(args, 'despite_' + gate.replace('-', '_'), None)
         if value is not None:
             if not value.strip():

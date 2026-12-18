@@ -112,6 +112,37 @@ notices, waiting senders and unknown liveness remain deliverable. Only events
 in the measured snapshot are discarded; a new event arriving during that check
 is left for the next observation.
 
+## Directive compliance
+
+Each `st fleet tend` pass checks whether the operator's directives are being
+followed. Bind a directive to a check in the config:
+
+```toml
+[directives.full-speed-ahead]
+excerpt = "full speed ahead"
+check = "utilization:min_live_ratio=0.7"
+action = "spawn ephemeral jobs toward the governor cap"
+```
+
+The built-in checks are listed below. Thresholds go after the colon as
+`key=value` pairs separated by commas.
+
+| check | FAIL when | thresholds (default) |
+|---|---|---|
+| `utilization` | a governor lane has fewer than `min_live_ratio` × cap agents live, every rated window is under pace, and ready work exists | `min_live_ratio` (0.7) |
+| `backlog-ranked` | more ready items than allowed have no rank or no lane, or name no repository | `max_unranked` (25), `max_no_repo` (25) |
+| `idle-with-ready` | a live crew member has been idle for `idle_minutes` or more while ready work exists | `idle_minutes` (15) |
+| `hold-scope` | a launch or dispatch hold is active and gaming is the only detector holding it (gaming should hold builds only) | — |
+| `query:<name>` | the stored Quipu query returns any row | — |
+
+A directive with no `check` is reported UNCHECKED, and an input that cannot be
+read is reported UNKNOWN. Neither counts as PASS. Every verdict other than PASS
+is printed in the tend output. The administrator's Stop hook blocks with
+`DIRECTIVE NOT FOLLOWED: <key> "<excerpt>" | evidence: … | do: …`, once for each
+change in evidence (see the [Stop policy spec](stop-policy-spec.md), rank 2b).
+`st fleet tend --directives` prints every directive with its verdict and
+evidence, and exits 2 when any is FAIL or UNKNOWN.
+
 ## Scheduled reminders in `st fleet tend`
 
 When enabled, the shared overdue/spec/unlock notifier gets the first best-effort
@@ -208,7 +239,13 @@ an agent cannot decide the game is over.
 
 `st fleet hold gaming --status` is a read-only gate for local build/reindex wrappers:
 exit 1 means defer, 0 means clear/off, and 2 means unknown. Never interpret 2 as
-proof of absence. `--probe --metrics <path.prom>` writes an atomic textfile for
+proof of absence. Two narrower reads share those exit codes.
+`--builds-status` is the builds-held gate (heavy local builds, CI build pools).
+It answers exactly what `--status` answers. `--launch-status` is the
+launch/deploy-hold gate. It exits 1 only while a full-effect hold holds
+launches, so a deploy is not deferred by a builds-only hold such as media
+playback. `--status` keeps its aggregate exit code until consumers migrate.
+Deploys should read `--launch-status` and build pools `--builds-status`. `--probe --metrics <path.prom>` writes an atomic textfile for
 Prometheus, including hold state, probe freshness and session start. The probe
 and tend both retry coordinator advisory delivery until accepted, then dedupe
 repeats. Initial clear does not send a spurious session-ended notification.
@@ -513,6 +550,17 @@ consume the following 120-second best-effort admission budget. A slow cycle
 cannot skip this observation. Census failures remain incomplete/unknown, and
 no in-flight mutation is interrupted to enforce a wall-clock deadline.
 
+An operator-stop notice whose delivery is uncertain (send raised, or a pass
+died mid-send) is first read back from the keyed inbox. If that does not prove
+delivery, the notice is resent once per pass, after the pass's first-time
+notices have used the budget. Each stop generation gets at most three resends,
+and the least recently attempted notice goes first. The attempts persist in
+`stranded-work/notice-intents.json`. Once the bound is reached, the notice is
+only read back. Work is never released while its notice is UNKNOWN. After each
+pass the sweep logs `stranded-owner delivery_s=… release_s=… sends=…`, so
+delivery and release latency can be told apart from census cost in the
+sweep's `wall_s`.
+
 Idle crew wakes run on every fleet-owner tend pass, even when optional sweeps
 rotate. A claimed wake item remains the retry target while the pane stays idle,
 including after failed delivery and across tend restarts; retrying does not claim
@@ -536,7 +584,20 @@ work outside Now/Next, and ordinary work occupying Now/Next while directives
 wait. These notices advise; they do not rewrite lanes or ranks.
 
 Directive evidence uses a bounded flat read of operator links, labels and
-parent relations, with local ancestry resolution. Plate ordering preserves
+parent relations and epic types. An explicit `directiveKind` must be
+`operator`. Older directives without a kind retain the legacy name check.
+A direct link applies to its target. Inheritance requires a recorded parent
+path to a typed epic, so a dotted ID alone cannot promote work. Resolving
+paths locally keeps the read count independent of the number of candidates.
+The read omits parent edges from closed leaves so completed evidence
+items do not exhaust the budget. It keeps closed intermediates with children
+in either the shared or ephemeral graph to preserve paths for active work.
+The query requests one overflow row beyond 4,096 and has a two-second,
+512 KiB budget. Incomplete reads discard graph evidence, while explicit
+local labels remain usable. Administrator READY witnesses use the same
+snapshot evidence after priority and exact rank, before date and ID ties.
+
+Plate ordering preserves
 lifecycle, readiness, lane and explicit rank before applying the signal;
 Now/Next continue to suppress priority ordering. A tracker invocation reads
 its directive index at most once for plate/queue selection. Capacity-only
@@ -554,17 +615,28 @@ request; closing the item resolves it too. Observation failures are reported as
 UNKNOWN without changing the outcome of an already successful send or comment.
 
 The normal tend pass separately observes prompt-idle pane state. After 15
-minutes of observed idle time, a holder of in-progress work gets a STALL notice
-to both the administrator and their lead, including the oldest unresolved
-handoff and its time, or the absence of a handoff and live ephemeral job.
+minutes of observed idle time, a holder of in-progress work is reported in a
+STALL notice to their lead, including the oldest unresolved handoff and its
+time, or the absence of a handoff and live ephemeral job. Administrators get
+the stall only when the holder has no lead in the roster, or once the stall is
+four hours old and the lead has not acted on it.
 A live ephemeral job on the item or spawned by the holder suppresses the notice.
 Busy or unreadable panes reset the idle observation; process liveness alone
 cannot establish idleness. The first observation starts the clock, so a restart
 without an observation ledger cannot claim earlier idle time.
 
-Notices use durable inbox receipts independent of generic stop notifications,
-with a separate hourly limit for each recipient. Partial delivery retries the
-same payload and receipt identity. Build requests include the exact task spawn
+Each recipient gets at most one notice an hour: a digest of every stall routed
+to them, capped to fit one inbox message. A new digest supersedes the previous
+one only after the recipient has read it. A recipient whose pane is not live
+(absent, wedged, auth-dead, usage-limited or unreadable), whose previous digest
+is still unread, or whose receipt cannot be read is recorded under
+`undeliverable` in the tend state and sent nothing; nothing is queued for it.
+Notices use durable inbox receipts independent of generic stop notifications.
+While the digest is unread, `st inbox` shows the latest stalls, duration,
+reason, UTC observation time and tick count on the same receipt. Tend marks
+that receipt read when all its stalls clear. An unreadable pane alone cannot
+prove recovery. The transport keeps the original payload for retries.
+Partial delivery retries the same payload and receipt identity. Build requests include the exact task spawn
 command. Review and merge requests include a spawn command when the request
 supplies the repository (`--repo` or a GitHub pull URL), PR number and, for
 merge, the full `--head` SHA. Missing bindings are never guessed. Apply has no
