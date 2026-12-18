@@ -163,6 +163,17 @@ def background_invocation(args):
     return False
 
 
+def seeds_read_client():
+    """The X-Quipu-Client for st's own SPARQL over the Seeds store.
+
+    Native reads inherited sd's "seeds" label, so a tend pass's slow reads and
+    /query cancels were counted against sd and a fix to sd could not move
+    them. Inside `st fleet tend` they now say "st-tend"; every other caller
+    keeps "seeds" so the lead and plate dashboards that key on it are unchanged.
+    """
+    return "st-tend" if _source.get() == "st-tend" else "seeds"
+
+
 def read_headers():
     return {"X-Quipu-" + key.removeprefix("QUIPU_").title(): value
             for key, value in read_context().items()}

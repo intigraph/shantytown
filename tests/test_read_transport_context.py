@@ -65,9 +65,18 @@ def test_real_http_explicit_context_wins_and_preserves_task(clean_context, monke
     assert h["x-quipu-session"] == "declared-session"
     assert h["x-quipu-source"] == "st-tend"
     assert h["x-quipu-operation"] == "tend"
-    assert h["x-quipu-client"] == "seeds"
+    # st's own tend SPARQL is attributed to st-tend, not to sd's "seeds".
+    assert h["x-quipu-client"] == "st-tend"
     assert len(seen) == 1 and seen[0][1] == {"query": "ASK {}"}
     assert dict(os.environ) == before
+
+
+def test_only_tend_reads_leave_the_seeds_client_label(clean_context, transport):
+    url, seen = transport
+    with declared_query_identity("reader", source="st-anchor"):
+        assert query(url) == {"result": False}
+    assert query(url) == {"result": False}
+    assert [lower(headers)["x-quipu-client"] for headers, _ in seen] == ["seeds", "seeds"]
 
 
 def test_missing_caller_and_stale_inherited_identity_are_not_crew(clean_context, monkeypatch, transport):
