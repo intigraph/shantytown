@@ -435,6 +435,27 @@ def metrics(root):
         for t in TRIGGERS)
 
 
+class ProtectedPathUnknown(ValueError):
+    """A receipt or log path whose real location cannot be established."""
+
+
+def _protected(root):
+    # A `logs -> logs` loop made Path.resolve() raise RuntimeError on 3.11
+    # and 3.12, which escaped every handler and interrupted a lifecycle
+    # cycle; 3.13+ returns the looping link unresolved instead. Either way
+    # what the path protects is unknown, so nothing may be reaped.
+    paths = []
+    for name in ('cleanup', 'logs', 'log'):
+        try:
+            path = (Path(root) / name).resolve()
+        except RuntimeError as error:
+            raise ProtectedPathUnknown(f'{name} path unresolvable: {error}') from error
+        if path.is_symlink():
+            raise ProtectedPathUnknown(f'{name} path unresolvable: symlink loop at {path}')
+        paths.append(path)
+    return paths
+
+
 def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=print, rec=None,
             retain_until=None, dry_run=True):
     """Only caller-declared own trees, plus exact configured owner targets.
@@ -447,10 +468,6 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
     busy = in_use if busy is None else busy
     rows = []
     state = Path(root) / 'cleanup'
-    # Receipts and logs can sit inside ignored build output (a `build/` state
-    # root); reaping them would erase the record of what was reaped.
-    protected = [(Path(root) / name).resolve() for name in ('cleanup', 'logs', 'log')]
-
     def locked():
         return nullcontext() if dry_run else held(state)
 
@@ -460,6 +477,9 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
     # receipts. Inspection (fetch, rescue push, status) runs outside it: held
     # across that I/O it queued every spawn behind one slow remote.
     try:
+        # Receipts and logs can sit inside ignored build output (a `build/` state
+        # root); reaping them would erase the record of what was reaped.
+        protected = _protected(root)
         with locked():
             cfg = policy(root, owner)
         trees = list(dict.fromkeys(Path(p).absolute() for p in trees if p))
@@ -653,7 +673,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
             retire(root, owner, tree)
             run('--git-dir', common.stdout.strip(), 'worktree', 'prune')
             rows.append(dict(path=str(tree), bytes=size, reason='clean remote-backed worktree'))
-    except LockBusy as error:
+    except (LockBusy, ProtectedPathUnknown) as error:
         rows.append(dict(path=str(root), bytes=0, reason='cleanup refused: ' + str(error)))
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
         rows.append(dict(path=str(root), bytes=0, reason='cleanup unknown: ' + type(error).__name__))

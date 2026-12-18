@@ -1449,3 +1449,22 @@ def test_apply_retains_derived_directory_inside_log_storage(repo):
                      busy=lambda p: False, log=lambda s: None)
     assert (tree / 'build/session.log').read_text() == 'retained log'
     assert any(row['reason'] == 'cleanup receipts or logs retained' for row in rows)
+
+
+@pytest.mark.parametrize('name', ['logs', 'log'])
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_symlink_loop_at_log_storage_refuses_instead_of_raising(repo, name, dry_run):
+    # On 3.11/3.12 resolving a looping link raised RuntimeError out of
+    # cleanup(); 3.13+ returned it unresolved. Both must refuse, reap nothing.
+    root, _, tree = repo
+    (tree / 'build').mkdir()
+    (tree / 'build/output').write_bytes(b'x' * 8192)
+    root.mkdir()
+    (root / name).symlink_to(name)
+    rows = c.cleanup(root, 'worker', [tree], trigger='cycle', dry_run=dry_run,
+                     busy=lambda p: False, log=lambda s: None)
+    assert tree.is_dir() and (tree / 'build/output').read_bytes() == b'x' * 8192
+    assert not any(row['bytes'] or row.get('planned_bytes') for row in rows)
+    assert len(rows) == 1
+    assert rows[0]['reason'].startswith(f'cleanup refused: {name} path unresolvable: ')
+    assert 'loop' in rows[0]['reason'].lower()
