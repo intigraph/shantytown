@@ -413,6 +413,13 @@ class Config:
     overdue_spec_changes: bool = False
     overdue_external_unlocks: bool = False
     overdue_enabled: bool = False
+    # Crew velocity census (off when empty): where the tend pass writes it, the
+    # textfile writer it hands the file to, and the full crew repository
+    # inventory. Quiet repositories must be listed too: an omitted repository
+    # cannot report a lull.
+    velocity_census: str = ""
+    velocity_writer: str = ""
+    velocity_repos: tuple = ()
     # Explicit per-host scheduler cutover; omission preserves local TOML jobs.
     jobs_scheduler: str = "local"
     # The Quipu graph holding this deployment's job declarations. File job
@@ -593,6 +600,25 @@ def config_path(root) -> Path:
     return Path(root) / CONFIG_NAME
 
 
+def _velocity(path, table) -> dict:
+    _refuse_unknown(path, "velocity", table, {"census", "writer", "repos"})
+    out = {}
+    for key in ("census", "writer"):
+        value = table.get(key, "")
+        if not isinstance(value, str) or (value and not value.startswith("/")):
+            raise ConfigError(f"{path}: velocity.{key} must be an absolute path")
+        out["velocity_" + key] = value
+    repos = table.get("repos", [])
+    if (not isinstance(repos, list)
+            or any(not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r)
+                   for r in repos)):
+        raise ConfigError(f"{path}: velocity.repos must be a list of owner/name repositories")
+    if out["velocity_writer"] and not out["velocity_census"]:
+        raise ConfigError(f"{path}: velocity.writer requires velocity.census")
+    out["velocity_repos"] = tuple(dict.fromkeys(repos))
+    return out
+
+
 def load(root, *, refresh_source=False) -> Config:
     """Read <root>/shantytown.toml. Absent -> the built-in defaults. Malformed or
     unrecognised or unreadable -> ConfigError.
@@ -656,7 +682,7 @@ def load_or_default(root) -> tuple[Config, str | None]:
 _TOP_KEYS = {"triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time", "halt",
              "harness",
-             "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
+             "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "velocity", "memory",
              "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene", "operator",
              "directives"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
@@ -755,6 +781,7 @@ def _resolve(data: dict, path: Path) -> Config:
     spec_changes = overdue.get("spec_changes",False)
     if type(spec_changes) is not bool:
         raise ConfigError(f"{path}: overdue.spec_changes must be boolean")
+    velocity = _velocity(path, _table(path, data, "velocity"))
     publication = _table(path, data, "publication")
     _refuse_unknown(path, "publication", publication, {"denylist", "item_prefix", "public_forgejo_repos"})
     denylist = _table(path, publication, "denylist")
@@ -803,6 +830,7 @@ def _resolve(data: dict, path: Path) -> Config:
     return Config(hygiene=hygiene, **frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
                   publication_public_forgejo_repos=tuple(value.lower() for value in public_forgejo),
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
+                  **velocity,
                   jobs_scheduler=_jobs_scheduler(path, _table(path, data, "jobs")),
                   jobs_graph=_jobs_graph(path, _table(path, data, "jobs")),
                   jobs_timed_files=_jobs_timed_files(path, _table(path, data, "jobs")),

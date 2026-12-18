@@ -20653,6 +20653,81 @@ def _cmd_tend(a) -> int:
         time.sleep(loop)
 
 
+def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
+    """Bind the velocity census sources to this pass's own readings.
+
+    Observe-only: the stale-ready checker gets no comment or close port here,
+    so the tend pass never mutates an item. Closure needs a reviewed binding.
+    """
+    from . import crew_velocity as cv, ephemeral as eph
+    root = Path(a.root)
+    records = eph.records(root)
+    live = eph.live(root)
+
+    def lanes():
+        policy = eph.pooled(cfg.ephemeral, eph.pool_state(root))
+        pool = eph.pool_state(root)
+        persistent = [c for c in agents if not eph.is_ephemeral_name(c.name)]
+        charged = _live_by_governor(persistent, panes, cfg, governors, root)
+        room = {}
+        for lane in eph.BALANCE_HARNESSES:
+            gov = lane if lane in governors else "base"
+            verdict = verdicts.get(gov)
+            if verdict is None:
+                room[lane] = None if not governors else 0
+            elif verdict.signal_lost:
+                raise cv.Unknown(f"governor {gov} cannot read usage")
+            else:
+                cap = verdict.max_agents
+                room[lane] = None if cap is None else cap - charged.get(gov, 0)
+        return cv.lane_rows(live, {h: eph.harness_cap(policy, h) for h in eph.BALANCE_HARNESSES},
+                            host_cap=policy.max_agents, governor_room=room,
+                            paused=bool(pool["paused"] or pool["draining"]))
+
+    snapshot = {}
+
+    def ready_rows():
+        snapshot["rows"] = list(_priority_snapshot(a)[0])
+        return snapshot["rows"]
+
+    def leads():
+        names = [c.name for c in agents if not getattr(c, "retired", False)
+                 and "lead" in (c.effective_roles() if callable(getattr(c, "effective_roles", None))
+                                else (c.role,))]
+        return cv.lead_observations(names, snapshot["rows"], records,
+                                    {r.get("name") for r in live})
+
+    tracker = _tracker(a)
+
+    def read(item_id):
+        item = tracker.get(item_id)
+        return cv.ItemRead(
+            id=item.id, revision=item.revision, status=item.status, labels=tuple(item.labels),
+            # No backend here lists children; UNKNOWN keeps the item unverified.
+            open_children=None, deferred=item.status == "deferred" or bool(item.defer_until),
+            blocked=item.status == "blocked" or bool(item.open_blockers))
+
+    links = {}
+    for rec in eph.records(root, include_archive=True,
+                           where=lambda r: r.get("item") and r.get("repo")
+                           and type(r.get("pr")) is int):
+        links.setdefault(rec["item"], set()).add((rec["repo"], rec["pr"]))
+
+    def proof(item_id):
+        return cv.gh_merge_proof(links.get(item_id, ()))
+
+    def stale(rows):
+        checker = cv.StaleReady(root / "velocity" / "stale-ready.json", read, proof,
+                                log=lambda msg: print(f"  {msg}", file=sys.stderr))
+        return checker.sweep(r["id"] for r in rows if r.get("id") in links)
+
+    sources = cv.Sources(lanes=lanes, ready_rows=ready_rows, leads=leads,
+                         repo_events=lambda repo, cutoff: cv.gh_repo_events(repo, cutoff),
+                         repos=cfg.velocity_repos, stale=stale)
+    return "crew velocity: " + cv.tend_callback(root, Path(cfg.velocity_census), sources,
+                                                writer=cfg.velocity_writer or None)
+
+
 def _code_fingerprint(pkg=None) -> str | None:
     """A cheap identity for the package code THIS process would import: name,
     mtime and size of every module file. Editable install: these are the
@@ -21220,6 +21295,13 @@ def _tend_once(a, quiet: bool = False) -> int:
                      lambda: _directive_compliance(a, reg, panes, runtime, cfg,
                                                    gov_metric_lanes),
                      must_run=True)
+        # The velocity detector expires a census after 15 minutes, so a sweep
+        # the budget could shed would read as a stopped producer on a busy pass.
+        if cfg.velocity_census:
+            _fleet_sweep('crew-velocity',
+                         lambda: _log(_crew_velocity(a, cfg, agents, panes, governors,
+                                                     verdicts)) or [],
+                         must_run=True)
         sweep_deadline = time.monotonic() + _TEND_SWEEP_BUDGET_S
 
         # crs7: reserve the first best-effort slot for the shared notifier.

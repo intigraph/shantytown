@@ -68,6 +68,7 @@ for the restrictions.
 | `[ephemeral]` | limits on one-job agents | the example file, [Ephemeral agents](ephemeral-agents.md) |
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
+| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew `owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. The stale-ready count is observe-only: tend never comments on or closes items, and a candidate it cannot prove (children, revision, merge ref) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[directives.<key>]` | operator directives bound to a compliance check (`excerpt`, `check`, `action`); one without `check` is reported UNCHECKED | [Directive compliance](cli-supervision.md#directive-compliance) |
 | `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
@@ -928,3 +929,23 @@ invocations. `forgejo_hosts` lists trusted Forgejo hostnames, without scheme or
 port; GitHub-only remotes do not meet the policy. No host is guessed from a URL's
 name. With remotes present and no configured hosts, classification is UNKNOWN.
 Exemptions are globs against absolute paths; they are not read from dotfiles.
+
+## Velocity census (`[velocity]`)
+
+Off unless `census` is set. On the fleet owner host, every tend pass reads one
+cutoff: live ephemeral jobs against each lane's allowance (the harness cap, the
+host cap and the governor ceiling less the persistent agents already charged to
+it), ready P0/P1 counts, each lead's continuous idle-with-ready seconds, merged
+PRs over 169 hours and PR comments and reviews over six hours for every listed
+repository, and the stale-ready counts. It writes them as one JSON file and
+hands that file to `writer`. A blind governor, a truncated forge page or any
+failed read writes `complete: false` instead, so the consumer drops the sample
+rather than alerting on a number nobody could read. The idle clock only
+advances on complete passes.
+
+`shantytown.crew_velocity.StaleReady` closes a stale-ready item only after it
+posts the exact merged ref once, proves the whole scope, reads back the
+revision the comment produced and fences the close on it. Parents with open
+children, post-merge acceptance, deferred and blocked items are skipped. The
+tend binding passes no write ports, so it only counts.
+
