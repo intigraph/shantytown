@@ -23,10 +23,10 @@ def crew(up):
         list(cards.values()), how="fixture")), SimpleNamespace(exists=lambda n: up or n == "admin"))
 
 
-def sweep(root, tracker, up, sent):
+def sweep(root, tracker, up, sent, *, read=None):
     reg, panes = crew(up)
     reader = UnlockReader(tracker, root, registry=reg, panes=panes)
-    return OverdueAlerter(root, reg, read=lambda: Answer.complete_read([], how="fixture"),
+    return OverdueAlerter(root, reg, read=read or (lambda: Answer.complete_read([], how="fixture")),
                           deliver=lambda *args: sent.append(args) or "receipt-1",
                           events=reader.events, ack=reader.ack, log=print).sweep()
 
@@ -68,7 +68,13 @@ def test_lapse_replay_and_ranking(tmp_path, up):
 
 
 @pytest.mark.skipif(not shutil.which("sd"), reason="requires Seeds CLI")
-def test_natural_lapse_local_seeds(tmp_path):
+@pytest.mark.parametrize("due_available", [False, True])
+def test_natural_lapse_local_seeds(tmp_path, due_available):
+    def due_rows():
+        if due_available:
+            return Answer.complete_read([], how="fixture")
+        return Answer.capped([], how="fixture", caveat="due projection UNKNOWN")
+
     tracker = SdTracker(store=str(tmp_path / "test.db"))
 
     def run(*args):
@@ -85,7 +91,9 @@ def test_natural_lapse_local_seeds(tmp_path):
             run("blockers", "gate", key, "--who", "human", "--reason", "answer",
                 "--recheck-at", deadline.isoformat())
         time.sleep(max(0, deadline.timestamp() - time.time()) + 0.2)
-        assert sweep(tmp_path, tracker, True, sent) == ["bob"]
+        assert sweep(tmp_path, tracker, True, sent, read=due_rows) == ["bob"]
+        ledger = tmp_path / "notify" / "lapsed-blocks.json"
+        assert list(json.loads(ledger.read_text())) == [key]
         assert sweep(tmp_path, tracker, True, sent) == []
         assert "1 lapsed blocks" in sent[-1][2] and key in lapse.digest(tmp_path)[0]
         if outcome == "still-blocked":
@@ -96,3 +104,31 @@ def test_natural_lapse_local_seeds(tmp_path):
             lapse.recheck(tmp_path, tracker, key, outcome)
         assert lapse.digest(tmp_path) == ("", False)
     assert len(sent) == 2
+
+
+def test_failed_due_read_preserves_unrelated_receipts(tmp_path):
+    reg, _ = crew(True)
+
+    def unavailable():
+        raise TimeoutError
+
+    event = dict(kind="unlock", id="lab-1", episode="seeds:unlock:lab-1:1",
+                 recipient="bob", lapsed=True)
+    sent = []
+    alerter = OverdueAlerter(
+        tmp_path, reg, read=unavailable,
+        events=lambda: Answer.complete_read([event], how="fixture"),
+        deliver=lambda *args: sent.append(args) or "receipt-1",
+        receipt=lambda *args: pytest.fail("unrelated packet reconciled"),
+    )
+    old = json.dumps(["overdue", "lab-2", "2026-01-01", "admin"])
+    pending = {"admin": {"keys": [old, json.dumps(["unlock", "lab-3", "episode", None])],
+                         "attempted": True, "marker": "existing", "receipt_id": "prior"}}
+    alerter.path.parent.mkdir()
+    alerter.path.write_text(json.dumps({"entries": {old: 123}, "pending": pending}))
+    assert alerter.sweep() == ["bob"]
+    assert alerter.sweep() == []
+    assert len(sent) == 1
+    retained = json.loads(alerter.path.read_text())
+    assert retained["entries"][old] == 123
+    assert retained["pending"] == pending
