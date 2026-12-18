@@ -1972,6 +1972,19 @@ def _bead_age_days(row: dict, now: float | None = None) -> float | None:
         return None
 
 
+def _blocked_snapshot(root, reg, cwd, listing, show):
+    from .feed_check import backend_adapter, bd_show
+    if listing is not None:
+        return listing(), show or (lambda bid: bd_show(cwd, bid, root=root, reg=reg))
+    adapter = backend_adapter(root, reg, cwd=cwd)
+    snapshot = getattr(adapter.tracker, "blocked_alert_snapshot", None)
+    if snapshot is not None and show is None:
+        projected = snapshot()
+        if projected is not None:
+            return projected
+    return adapter.blocked().exact(), show or (lambda bid: adapter.show(bid).exact())
+
+
 def _blocked_kind(detail: dict) -> tuple[str, list[str]]:
     """Classify a blocked bead from the status of its issue blockers.
 
@@ -2606,23 +2619,14 @@ class BlockedStaleAlerter:
     def sweep(self) -> list[str]:
         """One pass. Returns the bead ids actually re-surfaced (usually none)."""
         from .inbox import is_blocked, is_decision
-        from .feed_check import bd_cwd, bd_show
-        cwd = bd_cwd(self._reg) if self._bd_blocked is None else None
+        from .feed_check import bd_cwd
         try:
-            if self._bd_blocked is not None:
-                rows = self._bd_blocked()
-            else:
-                from .feed_check import bd_blocked
-                rows = bd_blocked(bd_cwd(self._reg), root=self._root, reg=self._reg)
-        except Exception as e:                      # FAIL OPEN
+            cwd = bd_cwd(self._reg) if self._bd_blocked is None else None
+            rows, show = _blocked_snapshot(self._root, self._reg, cwd,
+                                           self._bd_blocked, self._bd_show)
+        except Exception as e:
             self._log(f"blocked-stale: could not read the store ({e!r})")
             return []
-        if self._bd_show is None and cwd is None:
-            try:
-                cwd = bd_cwd(self._reg)
-            except Exception as e:
-                self._log(f"blocked-stale: could not resolve the store ({e!r})")
-                return []
 
         now = self._now() if callable(self._now) else self._now
         if now is None:
@@ -2656,7 +2660,7 @@ class BlockedStaleAlerter:
                   and (now - last) < BLOCKED_RENOTIFY_DAYS * 86400):
                 continue                            # already nudged this cadence
             try:
-                detail = self._bd_show(bid) if self._bd_show else bd_show(cwd, bid, root=self._root, reg=self._reg)
+                detail = show(bid)
             except Exception as e:
                 self._log(f"blocked-stale: could not inspect {bid} ({e!r})")
                 continue
@@ -2760,7 +2764,7 @@ class BlockedMisstatusAlerter:
         self._log = log or (lambda msg: None)
 
     def sweep(self) -> list[str]:
-        from .feed_check import bd_blocked, bd_cwd, bd_show
+        from .feed_check import bd_cwd
         from .files import write_json_atomic
         from .inbox import is_blocked
         # A fully injected reader is hermetic and has no registry/cwd at all in
@@ -2770,7 +2774,8 @@ class BlockedMisstatusAlerter:
         cwd = (bd_cwd(self._reg)
                if self._bd_blocked is None or self._bd_show is None else None)
         try:
-            rows = self._bd_blocked() if self._bd_blocked else bd_blocked(cwd, root=self._root, reg=self._reg)
+            rows, show = _blocked_snapshot(self._root, self._reg, cwd,
+                                           self._bd_blocked, self._bd_show)
         except Exception as e:
             self._log(f"blocked-misstatus: could not read blocked items ({e!r})")
             return []
@@ -2790,7 +2795,7 @@ class BlockedMisstatusAlerter:
             if not bid or not is_blocked(row.get("status")):
                 continue
             try:
-                detail = self._bd_show(bid) if self._bd_show else bd_show(cwd, bid, root=self._root, reg=self._reg)
+                detail = show(bid)
             except Exception as e:
                 self._log(f"blocked-misstatus: could not inspect {bid} ({e!r})")
                 continue

@@ -247,3 +247,65 @@ def test_ready_count_honours_legacy_and_current_blocking_edges(monkeypatch):
 
     monkeypatch.setattr(seeds_plate, "_query", query)
     assert seeds_plate.ready_count(PROOF, now=NOW) == 1
+
+
+def test_blocked_sweeps_batch_native_dependencies_and_recheck(monkeypatch, tmp_path):
+    from shantytown import feed_check, notify
+    from shantytown.sd import SdTracker
+    rdf = pytest.importorskip("rdflib")
+    dataset = rdf.Dataset()
+    shared = dataset.graph(rdf.URIRef(G))
+    ephemeral = dataset.graph(rdf.URIRef(G + "#seeds-ephemeral"))
+    schema = rdf.Namespace(seeds_plate.SCHEMA)
+    items = rdf.Namespace(seeds_plate.SEEDS + "item/")
+    status = rdf.URIRef(seeds_plate.SEEDS + "ontology/status")
+    edge = rdf.URIRef(seeds_plate.BLOCKED_ON[0])
+    for graph, ident, state in [(shared, "a", "blocked"), (ephemeral, "b", "blocked"),
+                                (shared, "c", "open")]:
+        for predicate, value in [(rdf.RDF.type, schema.Action), (schema.identifier, rdf.Literal(ident)),
+                                 (schema.name, rdf.Literal(ident)), (status, rdf.Literal(state)),
+                                 (schema.dateCreated, rdf.Literal("2025-01-01T00:00:00Z")),
+                                 (rdf.URIRef(seeds_plate.SEEDS + "ontology/priority"), rdf.Literal(1))]:
+            graph.add((items[ident], predicate, value))
+    shared.add((items.a, edge, items.c))
+    ephemeral.add((items.b, edge, items.a))
+    tracker = SdTracker(quipu=PROOF.quipu_url, prefix="test")
+    tracker._proof = PROOF
+    tracker._native_projection = True
+    monkeypatch.setattr(tracker, "_bd", lambda *args: pytest.fail(str(args)))
+    monkeypatch.setattr(feed_check, "_br_tracker", lambda *args: tracker)
+    monkeypatch.setattr(feed_check, "bd_cwd", lambda reg: None)
+    queries = []
+
+    def query(proof, text, timeout):
+        queries.append(text)
+        return {"rows": [{str(k): v.toPython() for k, v in r.asdict().items()}
+                         for r in dataset.query(text)]}
+
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    notices, logs = [], []
+    kwargs = dict(reg=None, panes=None, now=NOW.timestamp(), log=logs.append,
+                  push=lambda reg, panes, msg: notices.append(msg) or True)
+    stale = notify.BlockedStaleAlerter(tmp_path, **kwargs)
+    misstatus = notify.BlockedMisstatusAlerter(tmp_path, **kwargs)
+    assert sorted(stale.sweep()) == ["a", "b"], logs
+    assert len(queries) == 4 and all("BLOCKED-ON-WORK" in msg for msg in notices)
+    assert queries[0].index('ontology/status> "blocked"') < queries[0].index("schema.org/Action")
+    shared.set((items.c, status, rdf.Literal("closed")))
+    assert misstatus.sweep() == ["a"], logs
+    assert len(queries) == 8
+    before = misstatus.path.read_bytes()
+    shared.remove((items.c, status, None))
+    assert misstatus.sweep() == []
+    assert "coverage absent" in logs[-1]
+    assert misstatus.path.read_bytes() == before
+
+
+def test_blocked_alerts_refuse_shadow_and_cap(monkeypatch):
+    candidates = [row("a"), row("a", graph=G + "#seeds-ephemeral")]
+    wire(monkeypatch, candidates)
+    with pytest.raises(ValueError, match="shadowed"):
+        seeds_plate.blocked_alert_rows(PROOF)
+    wire(monkeypatch, [row("a")] * 1001)
+    with pytest.raises(ValueError, match="budget"):
+        seeds_plate.blocked_alert_rows(PROOF)

@@ -933,6 +933,21 @@ class SdTracker(BrTracker):
         if "tx" not in value or (value["tx"] is not None and type(value["tx"]) is not int):
             raise ValueError("unlock ACK result UNKNOWN")
 
+    def blocked_alert_snapshot(self):
+        """Keep dependency evidence local to one sweep. A correction can run between sweeps."""
+        if not self._use_remote_projection():
+            return None
+        from .board_rank import dependency_states
+        from .seeds_plate import blocked_alert_rows
+        rows = blocked_alert_rows(self.prove_store(), timeout=self.timeout)
+        details = {}
+        for start in range(0, len(rows), 125):
+            for ident, states in dependency_states(self, rows[start:start + 125]).items():
+                details[ident] = {"dependencies": [
+                    {"id": dep, "dependency_type": "blocks", "status": state}
+                    for dep, state in states.items()]}
+        return rows, details.__getitem__
+
     def due_rows(self):
         if self._use_remote_projection():
             from .seeds_plate import due_rows

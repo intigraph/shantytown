@@ -519,6 +519,14 @@ def benchmark(cases, policies, *, client=None, inference_sink=None):
 
 
 def dependencies(tracker, rows):
+    details = dependency_states(tracker, rows)
+    return [dict(row, blocked_by=sorted(details[row['id']]),
+                 open_blockers=sorted(dep for dep, state in details[row['id']].items()
+                                      if state in ACTIVE))
+            for row in rows]
+
+
+def dependency_states(tracker, rows):
     """One candidate-bound native edge projection; missing controls are UNKNOWN.
 
     Every item must supply its identity/status even when it has no blockedOn
@@ -531,7 +539,7 @@ def dependencies(tracker, rows):
     if not proof.graph or not proof.quipu_url:
         raise TriageError('native dependency graph is not proven')
     if not rows:
-        return rows
+        return {}
     targets = {_iri(SEEDS + 'item/' + quote(r['id'], safe='')):r for r in rows}
     values = ' '.join(targets)
     branches = []
@@ -590,9 +598,8 @@ def dependencies(tracker, rows):
         if set(observed) != external or any(len(v) != 1 for v in observed.values()):
             raise TriageError('dependency endpoint coverage absent or shadowed; no zero-blocker assumption')
         states.update({ident: next(iter(value))[0] for ident, value in observed.items()})
-    return [dict(row, blocked_by=sorted(output[row['id']]),
-                 open_blockers=sorted(dep for dep in output[row['id']] if states[dep] in ACTIVE))
-            for row in rows]
+    return {row['id']: {dep: states[dep] for dep in sorted(output[row['id']])}
+            for row in rows}
 
 
 def snapshot(tracker):
