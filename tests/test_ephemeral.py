@@ -5779,9 +5779,15 @@ def test_apply_preview_requires_exact_main_and_bound_uid(store, monkeypatch, cap
     monkeypatch.setattr(job_launch, "inventory", lambda: [(job_launch.validate_manifest(spec, name), "a"*64)])
     monkeypatch.setattr(job_launch, "protected", lambda path: None)
     monkeypatch.setattr(job_launch, "os", types.SimpleNamespace(geteuid=lambda: 51000))
-    other = ["db" if arg == "web" else arg for arg in args]
-    assert _st(root, *other) == cli.REFUSED
-    assert "protected job UID admission failed" in capsys.readouterr().err
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("apply preview invoked the native UID helper")
+
+    monkeypatch.setattr(job_launch, "subprocess", types.SimpleNamespace(run=unexpected_probe))
+    for option, value in (("--limit", "db"), ("--tags", "backend")):
+        other = args.copy()
+        other[other.index(option) + 1] = value
+        assert _st(root, *other) == cli.REFUSED
+        assert "protected job UID admission failed" in capsys.readouterr().err
     assert _st(root, *args) == cli.OK
     preview = capsys.readouterr().out
     assert "ephemeral.unattended_uid_ready=true" in preview
