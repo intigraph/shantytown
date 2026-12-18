@@ -94,8 +94,11 @@ def pr_title(subjects):
 
     The most significant conventional subject wins; among equals the newest is
     the author's latest wording. Non-conventional subjects (the wip snapshot)
-    never title a PR."""
-    titles = [line.strip() for line in subjects if CONVENTIONAL.fullmatch(line.strip())]
+    never title a PR, and neither does the checkpoint placeholder: a commit that
+    copies WIP_TITLE passes lint, and as the newest chore it outranked an older
+    docs or test subject that actually described the change."""
+    titles = [subject for subject in map(str.strip, subjects)
+              if subject != WIP_TITLE and CONVENTIONAL.fullmatch(subject)]
     return min(titles, key=significance, default='')
 
 

@@ -282,6 +282,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         # The matrix's public Forgejo rows are a deployment-declared public repository.
         publication_public_forgejo_repos=(rec['repo'].lower(),)))
     content = {'inventory': 'changed', 'clean': 'changed', 'tracker': 'example-ticket',
+               'digest': 'value ' + 'ab' * 32,
                'secret': 'gh' + 'p_' + 'A' * 30}[payload]
     (ws / 'module.py').write_text(content + '\n')
     if payload == 'inventory':
@@ -385,6 +386,8 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         monkeypatch.setattr(p.ForgejoAPI, '__call__', lambda self, *a, **kw: request(*a, **kw))
     monkeypatch.setattr(eph, 'run_end', lambda *a: None)
     comments, events = [], []
+    denied = (visibility == 'unknown' or payload == 'secret'
+              or (visibility == 'public' and payload in ('tracker', 'digest')))
 
     def publish():
         if ending:
@@ -395,12 +398,11 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
                                    create_evidence=lambda *a: 'run-1',
                                    schedule_teardown=lambda *a: None, now=2)
             assert result['result']['verdict'] == verdict
-            if fault in (None, 'existing') and not (visibility == 'unknown' or payload == 'secret' or (visibility == 'public' and payload == 'tracker')):
+            if fault in (None, 'existing') and not denied:
                 assert result['end_publication']['state'] == ('published' if done else 'pushed'), result['end_publication']
             return result
         return checkpoint.publish(rec, head, api=cli._publication_api(rec))
 
-    denied = visibility == 'unknown' or payload == 'secret' or (visibility == 'public' and payload == 'tracker')
     final = done and ending
 
     def remote_head():
@@ -496,6 +498,7 @@ def test_ending_adapter_construction_failure_still_records_result_and_teardown(s
 @pytest.mark.parametrize('ending', [False, True])
 @pytest.mark.parametrize('visibility,payload', [
     ('public', 'tracker'), ('internal', 'tracker'), ('private', 'tracker'),
+    ('public', 'digest'), ('internal', 'digest'), ('private', 'digest'),
     ('public', 'secret'), ('private', 'secret'), ('internal', 'secret'),
     ('unknown', 'clean'), ('public', 'clean'), ('public', 'inventory'),
 ])
@@ -788,6 +791,29 @@ def test_redaction_still_refuses_what_it_cannot_remove(source, monkeypatch):
     with pytest.raises(eph.Refused, match='public publication refused'):
         checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
     assert writes == [] and None in calls
+
+
+def test_done_skips_lint_valid_checkpoint_subject(source):
+    _, ws, rec = source
+    # docs and chore rank equal, so without the filter the newer copied
+    # placeholder would title the PR.
+    git(ws, 'commit', '--allow-empty', '-qm', 'docs(module): explain the change')
+    git(ws, 'commit', '--allow-empty', '-qm', checkpoint.WIP_TITLE)
+    head = git(ws, 'rev-parse', 'HEAD')
+    assert checkpoint.final_metadata(rec, head, SUMMARY)[0] == 'docs(module): explain the change'
+
+
+def test_done_refuses_when_only_the_checkpoint_subject_qualifies(source):
+    _, ws, rec = source
+    git(ws, 'commit', '--allow-empty', '-qm', checkpoint.WIP_TITLE)
+    head = git(ws, 'rev-parse', 'HEAD')
+    with pytest.raises(eph.Refused, match='not a conventional'):
+        checkpoint.final_metadata(rec, head, SUMMARY)
+
+
+def test_pr_title_ignores_placeholder_among_equal_rank_subjects():
+    assert checkpoint.pr_title([checkpoint.WIP_TITLE, 'test(module): cover it']) == 'test(module): cover it'
+    assert checkpoint.pr_title([checkpoint.WIP_TITLE]) == ''
 
 
 def test_done_uses_jobs_conventional_subject_below_the_snapshot_commit(source):

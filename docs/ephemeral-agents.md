@@ -3172,7 +3172,9 @@ whole PR, not its newest commit: it is the most release-significant conventional
 first, then `feat`, `fix`, `perf`, `refactor`, then any other type; the newest wins
 among equals). A squash merge lands under the PR title, so a perf change titled
 from its last `style` commit was released under Style. The automatic `wip(task)`
-snapshot commit never titles a PR; a job with no conventional subject refuses with
+snapshot commit never titles a PR, and neither does the checkpoint placeholder
+`chore(task): preserve source progress`, even when a commit copies that lint-valid
+subject; a job with no other conventional subject refuses with
 that reason rather than inventing a title. The body is the result summary. Instead of refusing, the public
 text guard redacts what it finds in the final title and body (tracker IDs, configured
 classes, credentials, digests) to `[redacted]`, re-scans the result, and records the
