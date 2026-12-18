@@ -125,6 +125,34 @@ def test_without_asks_no_notes_scan(monkeypatch):
     assert len(queries) == 6 and not any('ontology/notes>' in q for q in queries)
 
 
+def test_every_candidate_scan_binds_status_before_the_type_triple(monkeypatch):
+    """Quipu joins in written order. A leading `?s a Action` walked every item
+    before the status narrowed it: the six notes scans took 1.5-1.9 s each on
+    the live board and status-first took about 0.1 s for the same subjects."""
+    _, queries = new_candidates(monkeypatch, dataset(), include_asks=True)
+    type_triple = f'?s a <{SCHEMA}Action>'
+    for q in queries:
+        status = q.index(f'<{SEEDS}ontology/status>')
+        assert q.index(type_triple) > status, q
+        if 'ontology/notes>' in q:
+            assert q.index(type_triple) > q.index('FILTER('), q
+
+
+def test_status_first_scans_still_require_the_action_type(monkeypatch):
+    data = dataset()
+    for graph in GRAPHS:
+        g = data.graph(URIRef(graph))
+        for n, status in enumerate(('deferred', 'open', 'blocked', 'in_progress')):
+            untyped = URIRef(SEEDS + f'item/untyped-{n}')
+            g.add((untyped, URIRef(SEEDS + 'ontology/status'), Literal(status)))
+            g.add((untyped, URIRef(SEEDS + 'ontology/notes'), Literal('operator_quote: x')))
+            g.add((untyped, URIRef(SCHEMA + 'scheduledTime'), Literal('2026-12-14T00:00:00Z')))
+    old = {(r['subject'], r['graph']) for b in old_branches(GRAPHS) for r in run(data, select(b))}
+    new, _ = new_candidates(monkeypatch, data, include_asks=True)
+    assert new == old
+    assert not any('untyped' in subject for subject, _ in new)
+
+
 # --- 429: retried inside the existing deadline, never past it ---------------
 
 def shed(code=429, retry_after=None):

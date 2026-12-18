@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 from .answer import Answer
 from . import operator_policy
 from .owner_display_cache import shared_owner_display
-from .query_identity import read_headers, declared_read_operation, declared_query_identity
+from .query_identity import read_headers, declared_read_operation, declared_query_identity, seeds_read_client
 from . import seeds_read_cache, seeds_push_read, query_terms
 
 SCHEMA = "https://schema.org/"
@@ -183,7 +183,7 @@ def root_context_query(proof, query: str, timeout: int, *, verbose: bool = True)
 
 def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
                 declared_agent: str | None = None, typed=False) -> dict:
-    headers = {"Content-Type": "application/json", "X-Quipu-Client": "seeds"}
+    headers = {"Content-Type": "application/json", "X-Quipu-Client": seeds_read_client()}
     headers.update(read_headers())
     if declared_agent is not None:
         if declared_agent not in ("st-typed-cells", "st-context-root"):
@@ -1261,16 +1261,22 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
     try:
         graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
         branches = []
+        # Status and the selective predicate come BEFORE the type triple:
+        # Quipu joins in written order, and a leading `?s a Action` walked
+        # every item on the board before the status narrowed it. The notes
+        # scans below were the slowest reads of a tend pass (1.5-1.9 s each,
+        # 7 s for six) and the pass's /query client cancels; status-first
+        # selects the same subjects in about a sixteenth of the time.
         for graph in graphs:
             branches.append(
-                f'{{ GRAPH {_iri(graph)} {{ ?s a <{SCHEMA}Action> ; '
-                f'<{SEEDS}ontology/status> "deferred" }} '
+                f'{{ GRAPH {_iri(graph)} {{ ?s <{SEEDS}ontology/status> "deferred" . '
+                f'?s a <{SCHEMA}Action> }} '
                 f'BIND({json.dumps(graph)} AS ?graph) }}'
             )
             for predicate in (SCHEMA + "scheduledTime", SEEDS + "ontology/deferUntil"):
                 branches.append(
-                    f'{{ GRAPH {_iri(graph)} {{ ?s a <{SCHEMA}Action> ; '
-                    f'<{SEEDS}ontology/status> "open" ; {_iri(predicate)} ?date }} '
+                    f'{{ GRAPH {_iri(graph)} {{ ?s <{SEEDS}ontology/status> "open" ; '
+                    f'{_iri(predicate)} ?date . ?s a <{SCHEMA}Action> }} '
                     f'BIND({json.dumps(graph)} AS ?graph) }}'
                 )
         if include_asks:
@@ -1283,10 +1289,9 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
                     if status != "in_progress":
                         test += ' || CONTAINS(?markerNotes, "resume_when:")'
                     branches.append(
-                        f'{{ GRAPH {_iri(graph)} {{ ?s a <{SCHEMA}Action> ; '
-                        f'<{SEEDS}ontology/status> {json.dumps(status)} ; '
+                        f'{{ GRAPH {_iri(graph)} {{ ?s <{SEEDS}ontology/status> {json.dumps(status)} ; '
                         f'<{SEEDS}ontology/notes> ?markerNotes . '
-                        f'FILTER({test}) }} '
+                        f'FILTER({test}) ?s a <{SCHEMA}Action> }} '
                         f'BIND({json.dumps(graph)} AS ?graph) }}')
         if target_ids is not None:
             if not target_ids or len(target_ids) > 25:

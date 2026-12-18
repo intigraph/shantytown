@@ -30,7 +30,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request
 from urllib.error import HTTPError, URLError
 
-from .query_identity import read_headers
+from .query_identity import read_headers, seeds_read_client
 from . import quipu_busy
 from .quipu_read_budget import open_read, ReadBudgetRefused
 
@@ -326,7 +326,7 @@ def certify_projection(server, graphs, entities, membership, timeout, opener):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ValueError("projection change-feed time budget reached")
-            headers = {"X-Quipu-Client": "seeds", **read_headers()}
+            headers = {"X-Quipu-Client": seeds_read_client(), **read_headers()}
             headers["X-Quipu-Operation"] = "cache-changes"
             request = Request(server.rstrip("/") + "/changes?" + urlencode(
                 {"since": cursor, "graph": graph, "limit": _CHANGE_TX_LIMIT,
@@ -629,7 +629,7 @@ def _watermark_live(server: str, timeout: int, opener) -> tuple[str, int]:
 
 
 def _watermark_once(server: str, timeout: float, opener, *, cap=2) -> tuple[str, int]:
-    headers = {"X-Quipu-Client": "seeds", **read_headers()}
+    headers = {"X-Quipu-Client": seeds_read_client(), **read_headers()}
     headers["X-Quipu-Operation"] = "cache-watermark"
     request = Request(server.rstrip("/") + "/watermark", headers=headers)
     with open_read(server, request, timeout=min(timeout, cap), opener=opener) as response:
