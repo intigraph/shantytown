@@ -46,7 +46,7 @@ def check(adapter, event, ready, now=None):
         row = _detail(adapter, item)
         if (row["revision"] != event["revision"] or row["status"] != "open"
                 or row["issue_type"] not in {"task", "bug", "feature", "chore"}
-                or row["defer_until"] or row["lane"] == "later"
+                or row["defer_until"] or row["lane"] in ("later", "icebox")
                 or row["title"].strip().lower().startswith(operator_policy.current().ask_title_prefixes)
                 or any(_held(v) for v in row["labels"])
                 or any(d["dependency_type"] == "blocks" and d["status"] != "closed" for d in row["dependencies"])):
