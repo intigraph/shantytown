@@ -1243,17 +1243,22 @@ tree gets the same sync-then-delete rule as any other ended tree.
 retention has passed. It retries each tree at most once an hour and handles at
 most eight trees per pass, least recently tried first, so trees that stay held
 go to the back instead of taking every pass. When free space is below the floor
-plus 20G, the tend pass also reaps ended jobs' storage through the same
-cleanup: trees on the pressured filesystem first, then least recently tried.
+plus 80 GiB, the tend pass also reaps ended jobs' storage, prioritizing
+trees on the pressured filesystem and then the least recently tried.
+Both the storage inventory and ended-job cleanup aim to restore 50 GiB
+above the admission floor plus 30 GiB for a measured 29.7 GiB build burst.
+For a 50 GiB floor, cleanup starts below 130 GiB and stops at 130 GiB.
+Each pass reports any remaining shortfall. Eligible storage can run out,
+so this does not guarantee the reserve. Full inventory pressure passes
+are limited to once every ten minutes.
 Under pressure it skips a tree whose last reap, within the hour, freed 0 bytes
 and keeps trees with no receipt or a positive recovery eligible. Hourly and
 pressure cleanup share a limit of 16 attempts and 60 seconds per pass.
 Below the floor, a spawn and each drain claim do the same; above it they skip
 the reap entirely. Build output goes,
 synced trees are removed, trees holding unsynced work stay, and a tree inside
-its diagnosis window keeps everything except its caches. Pressure reaping stops
-as soon as free space is back above the floor plus 20G, or after ten minutes,
-and never touches a live job. Each
+its diagnosis window keeps everything except its caches. Pressure reaping
+never touches a live job. Each
 reap appends `{at, trigger, bytes, removed}` to the job's `reaps` ledger entry.
 A reap that frees bytes also posts a `[workspace reap]` comment on the job's
 item. Posting is best effort and never blocks a spawn.

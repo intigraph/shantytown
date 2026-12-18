@@ -5086,7 +5086,7 @@ def test_pressure_reap_frees_ended_build_output_oldest_first(tmp_path, monkeypat
         _rec(state, name=name, state=st, workspace=str(tree), worktree_of=str(primary),
              torn_down_at=at, last_reap_at=now)
     G = disk_mod.GB
-    usage = lambda _p: SimpleNamespace(free=(10 if (old / "target").exists() else 90) * G,
+    usage = lambda _p: SimpleNamespace(free=(119 if (old / "target").exists() else 130) * G,
                                        total=500 * G)
     policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
     receipts = eph.reap_ended(state, policy, git=eph._git, usage=usage, busy=lambda p: False, now=now)
@@ -5211,12 +5211,12 @@ def test_pressure_starts_at_floor_plus_headroom_not_below_the_floor(tmp_path, mo
     _, other = _synced(tmp_path, "eph-task-other")
     _rec(state, name="eph-task-other", state=eph.DONE, workspace=str(other), worktree_of=str(primary),
          torn_down_at=now, last_reap_at=now)
-    usage = lambda _p: SimpleNamespace(free=(eph.PRESSURE_HEADROOM_GB + 50) * G, total=500 * G)
+    usage = lambda _p: SimpleNamespace(free=130 * G, total=500 * G)
     assert eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now) == []
     assert other.exists()
 
 
-def test_pressure_pass_stops_at_its_time_budget(tmp_path, monkeypatch):
+def test_pressure_pass_stops_at_its_time_budget(tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
     from shantytown import disk as disk_mod, event_cleanup
     monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
@@ -5230,6 +5230,7 @@ def test_pressure_pass_stops_at_its_time_budget(tmp_path, monkeypatch):
     policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
     assert eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now) == []
     assert tree.exists()
+    assert "1.00 GiB free, target 130 GiB" in capsys.readouterr().err
 
 
 def test_pressure_tries_trees_on_the_pressured_filesystem_first(tmp_path, monkeypatch):
