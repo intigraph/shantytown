@@ -121,6 +121,35 @@ comma-separated tags. A fresh request must match a protected UID slot including
 `head`, `limit` and `tags`. Apply has no attended fallback or deferred queue.
 Sites using registry profiles must publish an apply AgentType before use.
 
+### Check the protected apply slot
+
+The refusal “apply requires a distinct protected job UID” means effective
+unattended mode is off. Check `[ephemeral].unattended` and, when omitted,
+the administrator card. The next gate checks `unattended_uid_ready`, an
+operator declaration that defaults to false. Both settings affect other
+jobs on this controller. Use a dedicated controller configuration and keep
+`require_verified_identity = true`.
+
+1. Run the provisioning play in check mode against the controller only.
+   Review one unused Linux account per slot (`_stjobs_123abc` for example),
+   a private same-name group with GID equal to UID, a non-login shell
+   (`/usr/sbin/nologin`) and a private home. Both controller and job UIDs
+   must be at least 10000 and distinct. Reject collisions or reuse.
+2. Check the protected actor binding, private workspace and settings,
+   separate metadata store, and root-owned manifest and slot reservation.
+   Bind the controller's effective UID, root, harness and exact request.
+   Allow the controller only the fixed launcher operations. Give the job
+   no sudo access or copy of controller credentials. Verify the neutral
+   dispatcher can use the existing scoped authority as that UID.
+3. After native isolation is independently verified, declare readiness
+   and repeat the scoped spawn command above with `--dry-run`. Expect
+   `ephemeral.unattended_uid_ready=true` and a matching slot. Change the
+   limit to an unreserved group and expect refusal. Preview skips the
+   privileged native check and cannot establish account or key access.
+   Keep readiness false if those checks are incomplete.
+
+### Dispatcher policy
+
 The operator freezes an additional `apply` object in the launch manifest.
 Set `identity` to `scoped`, `forge_url` to the admission forge, `dispatcher` to
 the absolute neutral execution source path ending in
