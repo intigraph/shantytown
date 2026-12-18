@@ -46,7 +46,8 @@ def _publication_binding(monkeypatch):
 
 
 def _ev(job="task", item="it-1", head=HEAD, pr=7, repo="o/n", reason=None, **over):
-    ev = {"event_id": pe.event_id(repo, pr, head, job), "repo": repo, "pr": pr,
+    wire_repo = f"forgejo:{repo}" if over.get("forge") == "forgejo" else repo
+    ev = {"event_id": pe.event_id(wire_repo, pr, head, job), "repo": repo, "pr": pr,
           "head": head, "job": job, "item": item, "reason": reason or REASON.get(job, "ci-red"),
           "observed_at": "2026-11-27T08:00:00Z"}
     ev.update(over)

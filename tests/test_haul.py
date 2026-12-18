@@ -1014,7 +1014,8 @@ def test_chaski_wakes_only_matching_wait_once(tmp_path, monkeypatch, capsys):
                      head="a" * 40, job="merge", reason="ci-green",
                      observed_at="2024-01-02T00:00:00Z")
         event.update(changes)
-        event["event_id"] = pr_events.event_id(event["repo"], 7, event["head"], event["job"])
+        identity = f"forgejo:{event['repo']}"
+        event["event_id"] = pr_events.event_id(identity, event["pr"], event["head"], event["job"])
         pr_events.settle(tmp_path, pr_events.parse(json.dumps(event)), "admitted", 1)
 
     send(head="b" * 40)
