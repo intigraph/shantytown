@@ -50,7 +50,7 @@ def scenario(store, tmp_path, monkeypatch):
                 labels=[dict(name="hold")], head=dict(repo=repo, ref="wt/boss", sha=head),
                 base=dict(repo=repo), body="lead: boss")
     reviews = [dict(id=i, state="CHANGES_REQUESTED", commit_id=str(i) * 40,
-                    user=dict(login="reviewer"), dismissed=False) for i in range(1, 4)]
+                    user=dict(login="reviewer"), dismissed=False, submitted_at="2026-12-18T14:00:00Z") for i in range(1, 4)]
     comments = []
     queue = dict(headRefOid=head, isInMergeQueue=False)
     calls = []
@@ -62,7 +62,7 @@ def scenario(store, tmp_path, monkeypatch):
         if path == "repos/o/n/pulls/7":
             return info.copy()
         if path.startswith("repos/o/n/pulls/7/reviews"):
-            return reviews
+            return [] if path.endswith("&page=2") and "per_page=50" in path else reviews
         if path.startswith("repos/o/n/issues/7/comments"):
             return comments
         pytest.fail(f"unexpected request {path}")
@@ -95,7 +95,7 @@ def test_one_notice_even_across_pushes(scenario, forge):
     assert s.run(dict(ev, head="c"*40)) == cli.OK
     assert not s.calls
     msg, = s.inbox.unread("lea")
-    assert s.head in msg.body and "Held=True" in msg.body and "Change request seen=True" in msg.body
+    assert s.head in msg.body and "Held=True" in msg.body and "Outstanding change request=True" in msg.body
     assert "boss" not in msg.body and not s.inbox.unread("boss")
 
 
@@ -139,7 +139,8 @@ def test_comment_threshold(scenario, verdict):
     s = scenario
     s.reviews.clear()
     s.comments.extend(dict(id=i, user=dict(login="judge" if verdict else "checks[bot]"),
-                           author_association="NONE", body="REQUEST CHANGES at head " + s.head)
+                           author_association="NONE", created_at="2026-12-18T14:00:00Z",
+                           body="REQUEST CHANGES at head " + s.head)
                       for i in range(1, 4 if verdict else 7))
     assert s.run(action()) == cli.OK
     msg, = s.inbox.unread("lea")
@@ -160,3 +161,36 @@ def test_uncertain_delivery_never_retried(scenario, monkeypatch, error, capsys):
         assert s.run(action()) == cli.CANNOT_TELL
         assert ("refused" if error is PermissionError else "unknown") in capsys.readouterr().err
     assert len(attempts) == 1
+
+
+def test_ambiguous_destination():
+    with pytest.raises(ValueError, match="duplicate"):
+        pe.parse('{"lead":"boss",' + json.dumps(action())[1:])
+
+
+@pytest.mark.parametrize("current", [True, False])
+def test_later_approval_preserves_churn(scenario, current):
+    s = scenario
+    s.reviews.append(dict(id=4, user=dict(login="reviewer"), state="APPROVED",
+                          submitted_at="2026-12-18T14:01:00Z",
+                          commit_id=s.head if current else "a" * 40))
+    assert s.run(action()) == cli.OK
+    msg, = s.inbox.unread("lea")
+    assert f"Outstanding change request={not current}" in msg.body
+    assert "3 change requests" in msg.body
+
+
+def test_both_forges_are_independent(scenario):
+    s = scenario
+    assert s.run(action(), action("forgejo")) == cli.OK
+    assert len(s.inbox.unread("lea")) == 2
+
+
+def test_crash_after_intent(scenario):
+    s = scenario
+    ev = action()
+    parent = pe.ledger_path(s.root).parent
+    parent.mkdir(parents=True, exist_ok=True)
+    (parent / ("review-churn-" + ev["event_id"])).touch()
+    assert s.run(ev) == cli.CANNOT_TELL
+    assert not s.inbox.unread("lea")

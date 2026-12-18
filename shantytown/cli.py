@@ -7462,7 +7462,8 @@ def _drain_churn(a, ev, policy, role_of):
         eph.authority(_spawn_actor(require_verified=verified), role_of,
                       require_verified=verified, admit=eph.JOB_MANAGERS)
         result = review_churn.drain(
-            a.root, ev, config=json.loads(_deployment_default(a, "SHANTY_REVIEW_CHURN") or "{}"),
+            a.root, ev, config=json.loads(_deployment_default(a, "SHANTY_REVIEW_CHURN") or "{}",
+                                          object_pairs_hook=review_churn.unique_fields),
             registry=_registry(a), api_for=_lifecycle_api,
             inbox=lambda: _inbox(a, default="beads"), dry_run=a.dry_run)
     except Exhausted:

@@ -363,8 +363,8 @@ def parse(line: str) -> dict:
     if not isinstance(ev, dict):
         raise ValueError("not a JSON object")
     if ev.get("job") == "lead" or ev.get("reason") == "review-churn":
-        from .review_churn import parse as parse_churn
-        return parse_churn(ev)
+        from . import review_churn
+        return review_churn.parse(json.loads(line, object_pairs_hook=review_churn.unique_fields))
     if is_alert(ev) or "alert_identity" in ev:
         # Only the normalized job request is accepted; producer wire shapes
         # stay with the producer.

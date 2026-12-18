@@ -1,5 +1,5 @@
 """Read-only PR diagnostics and one durable lead notice per forge and PR."""
-from datetime import datetime
+from datetime import UTC, datetime
 import json
 import os
 import re
@@ -13,6 +13,13 @@ NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
 VERDICT = re.compile(r"\s*(APPROVE|REQUEST[ _-]CHANGES)\s+at\s+head\s+([0-9a-f]{40})\b", re.I)
 FIELDS = set("event_id repo pr head job item reason observed_at lane lead change_rounds "
              "trusted_comments held changes_requested task".split())
+
+
+def unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate review-churn field")
+    return obj
 
 
 def parse(ev):
@@ -61,7 +68,7 @@ def ownership(ev, config, registry):
 
 def history(api, path, forge):
     seen = {}
-    for page in range(1, 11):
+    for page in range(1, 12):
         # Forgejo issue comments ignore pagination and return the whole thread.
         whole = forge == "forgejo" and path.endswith("/comments")
         limit = 50 if forge == "forgejo" else 100
@@ -72,7 +79,8 @@ def history(api, path, forge):
             key = row["id"]
             if type(key) is not int or key <= 0 or seen.setdefault(key, row) != row:
                 raise ValueError("ambiguous history")
-        if whole or len(rows) < limit:
+        # A Forgejo installation may cap pages below the requested size.
+        if whole or not rows or (forge == "github" and len(rows) < limit):
             return seen.values()
     raise ValueError("incomplete history")
 
@@ -93,7 +101,7 @@ def notice(ev, cfg, api):
         raise ValueError("PR state unproved")
     head = info["head"]["sha"]
     labels = {label["name"] for label in info["labels"]}
-    if any(not isinstance(name, str) or not name for name in labels):
+    if any(not isinstance(name, str) or not name.strip() for name in labels):
         raise ValueError("labels unproved")
     held = bool(labels & (cfg["hold_labels"] | {"hold", "do-not-merge"}))
 
@@ -109,28 +117,45 @@ def notice(ev, cfg, api):
             or info["user"].get("type", "").lower() == "bot"
             or info["head"]["ref"].startswith(tuple(cfg["skip_branch_prefixes"]))):
         raise ValueError("PR author or branch ineligible")
-    if forge == "github" and pr_triage.queue_state(repo, number, head, gh=api):
-        return None
     rounds = comments = 0
-    veto = False
+    verdicts = []
+
+    def record(word, commit, stamp):
+        when = datetime.fromisoformat(stamp)
+        if when.tzinfo is None or not pe._SHA.fullmatch(commit):
+            raise ValueError("verdict identity unproved")
+        verdicts.append(dict(verdict=word, head=commit, source="discussion",
+                             at=when.astimezone(UTC).isoformat(timespec="microseconds")))
+
     for row in history(api, path + "/reviews", forge):
-        if forge == "forgejo" and row["dismissed"] is True:
-            continue
-        if row["state"] in ("REQUEST_CHANGES", "CHANGES_REQUESTED"):
-            if not pe._SHA.fullmatch(row["commit_id"]):
-                raise ValueError("review commit unproved")
-            veto = True
-            if trusted(row) and row["user"]["login"] != author:
-                rounds += 1
+        if forge == "forgejo":
+            if type(row["dismissed"]) is not bool:
+                raise ValueError("dismissal unknown")
+            if row["dismissed"]:
+                continue
+        state = row["state"]
+        if not isinstance(state, str) or not state:
+            raise ValueError("review state unknown")
+        if state in ("REQUEST_CHANGES", "CHANGES_REQUESTED", "APPROVED"):
+            eligible = trusted(row) and row["user"]["login"] != author
+            if state != "APPROVED":
+                record("changes", row["commit_id"], row["submitted_at"])
+                if eligible:
+                    rounds += 1
+            elif eligible:
+                record("approve", row["commit_id"], row["submitted_at"])
     for row in history(api, f"repos/{repo}/issues/{number}/comments", forge):
         login = row["user"]["login"]
         if trusted(row) or login in cfg["churn_bot_logins"]:
             comments += 1
         match = VERDICT.match(row["body"])
         if match and match[1].upper() != "APPROVE":
-            veto = True
+            record("changes", match[2].lower(), row["created_at"])
             if login in cfg["verdict_logins"]:
                 rounds += 1
+        elif match and login in cfg["verdict_logins"] and forge == "github":
+            record("approve", match[2].lower(), row["created_at"])
+    veto = bool(eph.outstanding_change_request(head, verdicts))
     if rounds < 3 and comments < 6:
         return None
     # A push may precede this drain, but must not split its evidence snapshot.
@@ -138,8 +163,10 @@ def notice(ev, cfg, api):
     if any(final.get(k) != info.get(k) for k in (
             "number", "state", "merged", "draft", "labels", "head", "base", "user", "updated_at")):
         raise ValueError("PR changed during read")
+    if forge == "github" and pr_triage.queue_state(repo, number, head, gh=api):
+        return None
     return (f"Review churn {forge} {repo}#{number} at {head}: {rounds} change requests, "
-            f"{comments} trusted comments. Held={held}. Change request seen={veto}. "
+            f"{comments} trusted comments. Held={held}. Outstanding change request={veto}. "
             f"No veto clearance implied. {TASK}")
 
 
