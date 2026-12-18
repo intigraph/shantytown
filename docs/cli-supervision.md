@@ -573,6 +573,8 @@ The owner tend sweep sends both new-seed batches and unranked reminders
 to the role selected by `[triage] recipient_role` (default `administrator`).
 It repeats open, unlaned work every pass: a total count
 and the oldest ten items, even if those items were previously announced.
+When a batch is due, the reminder follows it in the same message so the
+reminder cannot occupy the pane first. A failed send leaves the batch pending.
 New-seed notices show current priority, board lane, team lane, directive
 link evidence and a suggested `st work item update` command. Directive P0
 work is suggested for Next (Now when already in progress); other directive

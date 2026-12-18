@@ -833,22 +833,26 @@ def push_to_admin(reg, panes, message: str) -> str | None:
     return push_to_role(reg, panes, message, role="administrator")
 
 
-def push_to_role(reg, panes, message: str, *, role: str) -> str | None:
+def push_to_role(reg, panes, message: str, *, role: str, log=None) -> str | None:
     """A failed delivery stays pending for the selected role alone."""
     from .tier import find_role_recipient
+    def failed(reason):
+        if log:
+            log(f"triage delivery role={role} failed: {reason}")
+
     recipient = find_role_recipient(reg, role)
     if not recipient:
-        return None
+        return failed("no matching recipient")
     try:
         card = reg.get(recipient)
     except LookupError:
-        return None
+        return failed("recipient lookup failed")
     if not card.pane or not panes.exists(card.pane):
-        return None
+        return failed("recipient pane unavailable")
     try:
         panes.send(card.pane, attribute(message, ST_TEND))   # aegis-5vxmz
-    except PaneNotAgent:
-        return None
+    except PaneNotAgent as exc:
+        return failed(type(exc).__name__)
     return recipient
 
 
