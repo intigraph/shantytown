@@ -14,10 +14,17 @@ Two rules govern every function in this module:
   timestamp, and a stopped producer simply expires. Reporting zero merges for a
   repository nobody could read would fire the lull alert on our own blindness,
   or worse, hide a real lull behind a stale count.
-* CLOSING A STALE-READY ITEM IS A MUTATION ON SOMEBODY ELSE'S BOARD. It happens
-  only after the exact merged ref is posted, the whole scope is proven, the
-  item revision read back matches the fence, and the close is read back. Every
-  uncertain step leaves the candidate in `unverified` for manual review instead.
+* CLOSING A STALE-READY ITEM IS A MUTATION ON SOMEBODY ELSE'S BOARD. It is one
+  write that closes the item and commits the exact merged refs as its comment,
+  conditional on the revision that was read, and only after every linked PR is
+  proven merged and the children are inventoried. A check followed by an
+  unconditional close would race the very edits that make an item not stale.
+  The close is read back, and every uncertain step leaves the candidate in
+  `unverified`, which the census exports for manual review.
+
+Comment churn counts PR conversation comments and review submissions. Inline
+review comments are not listed by the forge CLI read used here, so a review
+with many inline comments counts once: that coverage is partial.
 """
 from __future__ import annotations
 
@@ -217,9 +224,19 @@ def gh_repo_events(repo: str, cutoff: int, *, run=subprocess.run, timeout: float
 
 # ---------------------------------------------------------------- stale ready
 
+# A parent whose child list is longer than this is not inventoried: a bounded
+# read that might be cut short cannot prove "no open children".
+CHILD_LIMIT = 200
+_OID = re.compile(r"[0-9a-f]{40}")
+
+
 @dataclass(frozen=True)
 class ItemRead:
-    """One exact tracker read. `revision` None means UNKNOWN, never zero."""
+    """One exact tracker read. `revision` None means UNKNOWN, never zero.
+
+    `open_children` None means the child inventory could not be read
+    completely; `comments` None means the comment history was not read.
+    """
     id: str
     revision: int | None
     status: str
@@ -227,16 +244,60 @@ class ItemRead:
     open_children: int | None = None
     deferred: bool = False
     blocked: bool = False
+    comments: tuple | None = None
+
+
+def item_from_row(row: dict, item_id: str) -> ItemRead:
+    """An ItemRead from one full `show --json --all-comments` row.
+
+    The child inventory is the row's parent-child dependents. Anything that is
+    not a well-formed bounded list leaves it UNKNOWN rather than zero, because
+    "no children" is what licenses closing a parent.
+    """
+    if not isinstance(row, dict) or row.get("id") != item_id:
+        raise Unknown(f"{item_id}: read returned a different item")
+    revision = row.get("revision")
+    if type(revision) is not int or revision < 1:
+        revision = None
+    status = row.get("status") if isinstance(row.get("status"), str) else "UNKNOWN"
+    labels = row.get("labels") if isinstance(row.get("labels"), list) else []
+
+    def edges(key):
+        rows = row.get(key)
+        if not isinstance(rows, list) or len(rows) > CHILD_LIMIT:
+            return None
+        if any(not isinstance(r, dict) or not all(isinstance(r.get(k), str) and r.get(k)
+                                                  for k in ("id", "status", "dependency_type"))
+               for r in rows):
+            return None
+        return rows
+
+    dependents, dependencies = edges("dependents"), edges("dependencies")
+    open_children = None if dependents is None else sum(
+        1 for r in dependents
+        if r["dependency_type"] == "parent-child" and r["status"] != "closed")
+    # An unreadable blocker list cannot prove the item unblocked.
+    blocked = (status == "blocked" or dependencies is None or any(
+        r["dependency_type"] == "blocks" and r["status"] != "closed" for r in dependencies))
+    comments = row.get("comments")
+    texts = (tuple(c.get("text") for c in comments if isinstance(c, dict))
+             if isinstance(comments, list) else None)
+    return ItemRead(id=item_id, revision=revision, status=status,
+                    labels=tuple(str(x) for x in labels), open_children=open_children,
+                    deferred=status == "deferred" or bool(row.get("defer_until")),
+                    blocked=blocked, comments=texts)
 
 
 @dataclass(frozen=True)
 class MergeProof:
-    """`state` is "merged" only for an exact ref reachable from main.
+    """`state` is "merged" only when every linked PR merged into main.
 
-    `whole_scope` is a separate claim: one merged slice of a multi-slice item is
-    common, so a merged PR alone never licenses closing the item.
+    `whole_scope` is a separate claim the binding makes: every linked PR is
+    merged with an exact commit AND no job is still working the item. One
+    merged slice of a multi-slice item is common, so "merged" alone never
+    licenses closing it. `proof` lists every repo#number@commit it rests on.
     """
-    state: str              # merged | partial | open | unknown
+    state: str              # merged | partial | none | unknown
     repo: str = ""
     ref: str = ""
     whole_scope: bool = False
@@ -245,14 +306,18 @@ class MergeProof:
 
 def gh_merge_proof(links: Iterable[tuple[str, int]], *, run=subprocess.run,
                    timeout: float = 30) -> MergeProof:
-    """The first linked PR merged into main, with its exact merge commit.
+    """Merge state over ALL of an item's linked PRs, with exact merge commits.
 
     Any unreadable link makes the whole answer UNKNOWN: "none merged" from a
     read that failed halfway is exactly the guess this checker exists to avoid.
-    whole_scope stays False; a merged PR is one slice, not proof of the item.
+    Some merged and some not is "partial", which is never closed. A merged PR
+    whose merge commit is not a full object id is UNKNOWN, not merged.
+    whole_scope is True only when every link is merged; the binding withdraws
+    it again while a job for the item is still live.
     """
-    found = None
-    for repo, number in sorted(links):
+    links = sorted(set(links))
+    merged = []
+    for repo, number in links:
         try:
             proc = run(["gh", "pr", "view", str(number), "-R", repo, "--json",
                         "state,baseRefName,mergeCommit"],
@@ -262,10 +327,18 @@ def gh_merge_proof(links: Iterable[tuple[str, int]], *, run=subprocess.run,
             row = None
         if not isinstance(row, dict):
             return MergeProof("unknown")
-        commit = (row.get("mergeCommit") or {}).get("oid") or ""
-        if found is None and row.get("state") == "MERGED" and row.get("baseRefName") == "main":
-            found = MergeProof("merged", repo, commit, proof=f"{repo}#{number}")
-    return found or MergeProof("none")
+        if row.get("state") == "MERGED" and row.get("baseRefName") == "main":
+            commit = (row.get("mergeCommit") or {}).get("oid") or ""
+            if not _OID.fullmatch(commit):
+                return MergeProof("unknown")
+            merged.append((repo, number, commit))
+    if not merged:
+        return MergeProof("none")
+    repo, _number, commit = merged[-1]
+    proof = ", ".join(f"{r}#{n}@{c}" for r, n, c in merged)
+    if len(merged) < len(links):
+        return MergeProof("partial", repo, commit, proof=proof)
+    return MergeProof("merged", repo, commit, whole_scope=True, proof=proof)
 
 
 # Masrani's exclusions from the sweep that motivated this checker.
@@ -289,22 +362,35 @@ def exclusion(item: ItemRead) -> str | None:
     return None
 
 
+class CloseConflict(Exception):
+    """The fenced close was refused because the item moved; nothing was written."""
+
+
+def close_body(proof: MergeProof) -> str:
+    return f"Merged on main: {proof.proof}"
+
+
 @dataclass
 class StaleReady:
     """Counts the stale-ready signal and, only when asked, closes fenced items.
 
-    Ports are injected so the closure path is exercised with fakes; the tend
-    wiring passes no `comment`/`close`, which makes this observe-only.
+    Ports are injected so the closure path is exercised with fakes:
       read(item_id) -> ItemRead
       proof(item_id) -> MergeProof
-      comment(item_id, body, if_revision) -> int   (revision after the comment)
-      close(item_id, reason, if_revision) -> None
+      close(item_id, body, if_revision) -> None
+          ONE write: close the item and commit `body` as its comment in the
+          same transaction, only if the item is still at `if_revision`. Raises
+          CloseConflict when the fence refused (nothing written); any other
+          raise is an unknown outcome.
+    `fences_children` says whether that revision fence also covers the item's
+    child membership and child status. Without it, a child opened between the
+    inventory read and the close would be closed over, so no close is sent.
     """
     ledger: Path
     read: Callable[[str], ItemRead]
     proof: Callable[[str], MergeProof]
-    comment: Callable[[str, str, int], int] | None = None
     close: Callable[[str, str, int], None] | None = None
+    fences_children: bool = False
     log: Callable[[str], None] = lambda _msg: None
     _state: dict = field(default_factory=dict, init=False)
 
@@ -314,7 +400,7 @@ class StaleReady:
         except FileNotFoundError:
             self._state = {}
         except (OSError, ValueError) as exc:
-            # An unreadable ledger may hide posted refs; never re-post blind.
+            # An unreadable ledger may hide an attempted close; never retry blind.
             raise Unknown(f"stale-ready ledger unreadable ({type(exc).__name__})") from None
         if not isinstance(self._state, dict):
             raise Unknown("stale-ready ledger is not an object")
@@ -331,9 +417,9 @@ class StaleReady:
         """Return {"merged_on_main", "unverified", "closed"} for this pass."""
         merged = closed = 0
         candidates = set(candidates)
-        # Unverified and commented rows outlive the ready queue: the first waits
-        # for manual review, the second remembers a posted ref so it is never
-        # posted twice. Plain observations are rebuilt every pass.
+        # Unverified rows outlive the ready queue: they wait for manual review,
+        # and an attempted close is remembered so it is never sent twice.
+        # Plain observations are rebuilt every pass.
         for item_id in [k for k, row in self._state.items()
                         if k not in candidates and row.get("state") in ("observed", "closed")]:
             del self._state[item_id]
@@ -349,8 +435,31 @@ class StaleReady:
         unverified = sum(1 for row in self._state.values() if row.get("state") == "unverified")
         return {"merged_on_main": merged, "unverified": unverified, "closed": closed}
 
+    def _landed(self, item_id: str, body: str, fence: int) -> ItemRead | None:
+        """The item as read back, if it shows OUR close: closed, past the fence,
+        with the exact body committed. None when that is not proven."""
+        after = self.read(item_id)
+        if (after.status == "closed" and isinstance(after.revision, int)
+                and after.revision > fence and after.comments is not None
+                and body in after.comments):
+            return after
+        return None
+
     def _one(self, item_id: str) -> str:
+        row = self._state.get(item_id, {})
         item = self.read(item_id)
+        if row.get("state") in ("closing", "unverified") and "fence" in row:
+            # A close was sent and its outcome never proven. Read it back
+            # before anything else; a lost acknowledgement is not a failure,
+            # and an unproven one is never sent a second time.
+            after = self._landed(item_id, row["body"], row["fence"])
+            if after is not None:
+                self._state[item_id] = dict(row, state="closed", closed_revision=after.revision)
+                self._state[item_id].pop("why", None)
+                return "closed"
+            if row.get("state") == "closing":
+                self._unverified(item_id, "earlier close outcome UNKNOWN")
+            return "unverified-merged"
         if item.revision is None:
             self._unverified(item_id, "revision UNKNOWN")
             return "unverified"
@@ -359,14 +468,16 @@ class StaleReady:
             if proof.state == "unknown":
                 self._unverified(item_id, "merge proof UNKNOWN")
                 return "unverified"
+            if proof.state == "partial" and not exclusion(item):
+                self._unverified(item_id, f"partial merge ({proof.proof})")
+                return "unverified-merged"
             self._state.pop(item_id, None)
             return "none"
-        if not (proof.repo and proof.ref):
+        if not (proof.repo and proof.ref and proof.proof):
             self._unverified(item_id, "merged without an exact ref")
             return "unverified-merged"
-        row = self._state.get(item_id, {})
-        if row.get("state") == "unverified" and row.get("ref") != proof.ref:
-            # A new ref is new evidence; reconcile from scratch.
+        if row.get("state") == "unverified" and row.get("proof") != proof.proof:
+            # New merge evidence; reconcile from scratch.
             row = {}
         excluded = exclusion(item)
         record = {"item": item_id, "revision": item.revision, "repo": proof.repo,
@@ -379,46 +490,48 @@ class StaleReady:
             # purpose; counting it would hold the stale signal above zero forever.
             self._state.pop(item_id, None)
             return "excluded"
-        if self.comment is None or self.close is None:
+        if self.close is None:
             self._state[item_id] = dict(row, **record, state=row.get("state", "observed"))
             return "merged"
         if row.get("state") == "unverified":
-            # Reconcile before retry: a prior write had an unknown outcome.
+            # Waiting for manual review; the same evidence is not retried.
             return "unverified-merged"
         if not proof.whole_scope:
             self._unverified(item_id, "whole scope not proven", **record)
             return "unverified-merged"
-        if row.get("posted_ref") == proof.ref:
-            fence = row.get("revision_after_comment")
-        else:
-            try:
-                fence = self.comment(item_id, f"Merged on main: {proof.repo} {proof.ref}",
-                                     item.revision)
-            except Exception as exc:  # noqa: BLE001 — outcome unproven
-                self._unverified(item_id, f"ref comment outcome UNKNOWN ({type(exc).__name__})",
-                                 **record)
-                return "unverified-merged"
-            self._state[item_id] = dict(record, state="commented", posted_ref=proof.ref,
-                                        revision_after_comment=fence)
-            self._save()
-        after = self.read(item_id)
-        if not isinstance(fence, int) or after.revision != fence:
-            self._unverified(item_id, f"revision moved ({fence} -> {after.revision})", **record)
+        if not self.fences_children:
+            self._unverified(item_id, "close fence does not cover children", **record)
             return "unverified-merged"
-        if exclusion(after) or self.proof(item_id) != proof:
-            self._unverified(item_id, "item or proof changed after the ref comment", **record)
-            return "unverified-merged"
+        body, fence = close_body(proof), item.revision
+        # Record the intent BEFORE the write: a crash after the send must make
+        # the next pass read back, never send a second close.
+        self._state[item_id] = dict(record, state="closing", body=body, fence=fence)
+        self._save()
         try:
-            self.close(item_id, f"merged on main: {proof.repo} {proof.ref}", fence)
+            self.close(item_id, body, fence)
+        except CloseConflict:
+            # The item moved after our read. A previous pass may have closed it.
+            after = self._landed(item_id, body, fence)
+            if after is not None:
+                self._state[item_id] = dict(record, state="closed", body=body,
+                                            closed_revision=after.revision)
+                return "closed"
+            self._unverified(item_id, "revision moved before the close", **record)
+            return "unverified-merged"
         except Exception as exc:  # noqa: BLE001 — outcome unproven
-            self._unverified(item_id, f"close outcome UNKNOWN ({type(exc).__name__})", **record)
+            self._unverified(item_id, f"close outcome UNKNOWN ({type(exc).__name__})",
+                             **record, body=body, fence=fence)
             return "unverified-merged"
-        final = self.read(item_id)
-        if final.status != "closed":
-            self._unverified(item_id, f"close not read back (status {final.status})", **record)
+        after = self._landed(item_id, body, fence)
+        if after is None:
+            self._unverified(item_id, "close not read back", **record, body=body, fence=fence)
             return "unverified-merged"
-        self._state[item_id] = dict(record, state="closed", posted_ref=proof.ref,
-                                    closed_revision=final.revision)
+        if after.open_children != 0:
+            self._unverified(item_id, "closed, but children read back open or UNKNOWN",
+                             **record, body=body, closed_revision=after.revision)
+            return "unverified-merged"
+        self._state[item_id] = dict(record, state="closed", body=body,
+                                    closed_revision=after.revision)
         return "closed"
 
 

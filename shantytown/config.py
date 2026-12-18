@@ -420,6 +420,9 @@ class Config:
     velocity_census: str = ""
     velocity_writer: str = ""
     velocity_repos: tuple = ()
+    # Stale-ready closure (off by default). Even when set, a close is sent only
+    # through a backend fence that also covers the item's children.
+    velocity_close_stale: bool = False
     # Explicit per-host scheduler cutover; omission preserves local TOML jobs.
     jobs_scheduler: str = "local"
     # The Quipu graph holding this deployment's job declarations. File job
@@ -601,7 +604,7 @@ def config_path(root) -> Path:
 
 
 def _velocity(path, table) -> dict:
-    _refuse_unknown(path, "velocity", table, {"census", "writer", "repos"})
+    _refuse_unknown(path, "velocity", table, {"census", "writer", "repos", "close_stale"})
     out = {}
     for key in ("census", "writer"):
         value = table.get(key, "")
@@ -616,6 +619,12 @@ def _velocity(path, table) -> dict:
     if out["velocity_writer"] and not out["velocity_census"]:
         raise ConfigError(f"{path}: velocity.writer requires velocity.census")
     out["velocity_repos"] = tuple(dict.fromkeys(repos))
+    close_stale = table.get("close_stale", False)
+    if type(close_stale) is not bool:
+        raise ConfigError(f"{path}: velocity.close_stale must be boolean")
+    if close_stale and not out["velocity_census"]:
+        raise ConfigError(f"{path}: velocity.close_stale requires velocity.census")
+    out["velocity_close_stale"] = close_stale
     return out
 
 

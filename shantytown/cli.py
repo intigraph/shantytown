@@ -20656,8 +20656,10 @@ def _cmd_tend(a) -> int:
 def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
     """Bind the velocity census sources to this pass's own readings.
 
-    Observe-only: the stale-ready checker gets no comment or close port here,
-    so the tend pass never mutates an item. Closure needs a reviewed binding.
+    Stale-ready closure is off unless `[velocity] close_stale` is set, and even
+    then a close is sent only through a backend's atomic fenced close whose
+    fence also covers children. Seeds' does not, so on seeds every proven
+    candidate is left unverified for manual review and nothing is written.
     """
     from . import crew_velocity as cv, ephemeral as eph
     root = Path(a.root)
@@ -20698,12 +20700,17 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
                                     {r.get("name") for r in live})
 
     tracker = _tracker(a)
+    full_read = getattr(tracker, "stranded_read", None)
 
     def read(item_id):
+        if callable(full_read):
+            # The exact full read: revision, blockers, parent-child dependents
+            # and every comment, which the close read-back needs.
+            return cv.item_from_row(full_read(item_id), item_id)
         item = tracker.get(item_id)
         return cv.ItemRead(
             id=item.id, revision=item.revision, status=item.status, labels=tuple(item.labels),
-            # No backend here lists children; UNKNOWN keeps the item unverified.
+            # This backend lists no children; UNKNOWN keeps the item unverified.
             open_children=None, deferred=item.status == "deferred" or bool(item.defer_until),
             blocked=item.status == "blocked" or bool(item.open_blockers))
 
@@ -20712,13 +20719,24 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
                            where=lambda r: r.get("item") and r.get("repo")
                            and type(r.get("pr")) is int):
         links.setdefault(rec["item"], set()).add((rec["repo"], rec["pr"]))
+    working = {r.get("item") for r in live}
 
     def proof(item_id):
-        return cv.gh_merge_proof(links.get(item_id, ()))
+        found = cv.gh_merge_proof(links.get(item_id, ()))
+        if found.whole_scope and item_id in working:
+            # A live job on the item means its scope is still being worked.
+            return dataclasses.replace(found, whole_scope=False)
+        return found
+
+    closer = getattr(tracker, "fenced_close", None) if cfg.velocity_close_stale else None
 
     def stale(rows):
-        checker = cv.StaleReady(root / "velocity" / "stale-ready.json", read, proof,
-                                log=lambda msg: print(f"  {msg}", file=sys.stderr))
+        checker = cv.StaleReady(
+            root / "velocity" / "stale-ready.json", read, proof,
+            close=(lambda item_id, body, fence: closer(item_id, revision=fence, comment=body))
+            if callable(closer) else None,
+            fences_children=getattr(tracker, "close_fence_covers_children", False) is True,
+            log=lambda msg: print(f"  {msg}", file=sys.stderr))
         return checker.sweep(r["id"] for r in rows if r.get("id") in links)
 
     sources = cv.Sources(lanes=lanes, ready_rows=ready_rows, leads=leads,

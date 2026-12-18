@@ -221,75 +221,164 @@ def test_atomic_write_never_leaves_a_torn_file(tmp_path, monkeypatch):
 # ---------------------------------------------------------------- stale ready
 
 class Board:
-    """A fake tracker whose comment bumps the revision, like the real one may."""
+    """A fake tracker with seeds' fenced close: one transaction that closes the
+    item and commits the comment, refused (nothing written) on a stale fence."""
 
     def __init__(self, **items):
-        self.items = items
-        self.comments, self.closes, self.attempts = [], [], []
+        self.items = {k: replace(v, comments=v.comments or ()) for k, v in items.items()}
+        self.closes, self.attempts = [], []
+        self.before_close = lambda item_id: None
 
     def read(self, item_id):
         return self.items[item_id]
 
-    def comment(self, item_id, body, if_revision):
-        item = self.items[item_id]
-        assert item.revision == if_revision
-        self.comments.append((item_id, body))
-        self.items[item_id] = replace(item, revision=item.revision + 1)
-        return item.revision + 1
-
-    def close(self, item_id, reason, if_revision):
+    def close(self, item_id, body, if_revision):
         self.attempts.append((item_id, if_revision))
+        self.before_close(item_id)
         item = self.items[item_id]
         if item.revision != if_revision:
-            raise RuntimeError("CONFLICT")
-        self.closes.append((item_id, reason))
-        self.items[item_id] = replace(item, status="closed", revision=item.revision + 1)
+            raise cv.CloseConflict(item_id)
+        self.closes.append((item_id, body))
+        self.items[item_id] = replace(item, status="closed", revision=item.revision + 1,
+                                      comments=item.comments + (body,))
 
 
 OPEN = cv.ItemRead("w-1", 7, "open", open_children=0)
 SHA = "a" * 40
-WHOLE = cv.MergeProof("merged", "o/r", SHA, whole_scope=True, proof="o/r#5")
+WHOLE = cv.MergeProof("merged", "o/r", SHA, whole_scope=True, proof=f"o/r#5@{SHA}")
+BODY = f"Merged on main: o/r#5@{SHA}"
 
 
-def _checker(tmp_path, board, proof=WHOLE, *, write=True):
+def _checker(tmp_path, board, proof=WHOLE, *, write=True, fences=True):
     proofs = proof if callable(proof) else (lambda _id: proof)
     return cv.StaleReady(tmp_path / "stale.json", board.read, proofs,
-                         comment=board.comment if write else None,
-                         close=board.close if write else None)
+                         close=board.close if write else None, fences_children=fences)
 
 
-def test_closes_only_after_ref_comment_and_fenced_readback(tmp_path):
+def test_closes_with_one_fenced_write_and_reads_it_back(tmp_path):
     board = Board(**{"w-1": OPEN})
     got = _checker(tmp_path, board).sweep(["w-1"])
     assert got == {"merged_on_main": 1, "unverified": 0, "closed": 1}
-    assert board.comments == [("w-1", f"Merged on main: o/r {SHA}")]
-    assert board.closes and board.items["w-1"].status == "closed"
+    assert board.attempts == [("w-1", 7)] and board.closes == [("w-1", BODY)]
     row = json.loads((tmp_path / "stale.json").read_text())["w-1"]
-    assert row["revision"] == 7 and row["ref"] == SHA and row["repo"] == "o/r"
+    assert row["state"] == "closed" and row["closed_revision"] == 8 and row["ref"] == SHA
 
 
-def test_stale_revision_after_comment_is_unverified_and_not_closed(tmp_path):
+def test_revision_change_before_close_writes_nothing(tmp_path):
     board = Board(**{"w-1": OPEN})
-    real_comment = board.comment
 
-    def racing_comment(item_id, body, rev):
-        new = real_comment(item_id, body, rev)
-        # Someone edits the item between our comment and our close.
-        board.items[item_id] = replace(board.items[item_id], revision=new + 1)
-        return new
-    board.comment = racing_comment
+    def edit(item_id):
+        # Someone relabels the item between our read and our close.
+        board.items[item_id] = replace(board.items[item_id], revision=8)
+    board.before_close = edit
     got = _checker(tmp_path, board).sweep(["w-1"])
     assert got["closed"] == 0 and got["unverified"] == 1
-    # The fence is ours, not only the backend's: no close is even attempted.
-    assert board.attempts == [] and board.items["w-1"].status == "open"
+    assert board.closes == [] and board.items["w-1"].status == "open"
+    # The refused fence is not retried on the same evidence.
+    board.before_close = lambda _id: None
+    assert _checker(tmp_path, board).sweep(["w-1"])["closed"] == 0
+    assert board.closes == [] and len(board.attempts) == 1
 
 
-def test_partial_merge_is_never_closed(tmp_path):
+def test_child_opened_during_close_is_flagged_not_hidden(tmp_path):
     board = Board(**{"w-1": OPEN})
-    partial = replace(WHOLE, whole_scope=False)
-    got = _checker(tmp_path, board, partial).sweep(["w-1"])
+
+    def child(item_id):
+        # A child appears; like seeds, the parent's revision does not move.
+        board.items[item_id] = replace(board.items[item_id], open_children=1)
+    board.before_close = child
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["closed"] == 0 and got["unverified"] == 1
+    row = json.loads((tmp_path / "stale.json").read_text())["w-1"]
+    assert "children" in row["why"]
+
+
+def test_no_close_when_the_fence_does_not_cover_children(tmp_path):
+    board = Board(**{"w-1": OPEN})
+    got = _checker(tmp_path, board, fences=False).sweep(["w-1"])
     assert got == {"merged_on_main": 1, "unverified": 1, "closed": 0}
-    assert board.comments == [] and board.closes == []
+    assert board.attempts == []
+    row = json.loads((tmp_path / "stale.json").read_text())["w-1"]
+    assert row["why"] == "close fence does not cover children"
+
+
+def test_duplicate_cycles_close_once(tmp_path):
+    board = Board(**{"w-1": OPEN})
+    assert _checker(tmp_path, board).sweep(["w-1"])["closed"] == 1
+    # A stale ready snapshot offers the item again: it reads closed, no write.
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["closed"] == 0 and got["unverified"] == 0
+    assert len(board.attempts) == 1 and len(board.closes) == 1
+
+
+def test_concurrent_pass_that_already_closed_is_read_back(tmp_path):
+    board = Board(**{"w-1": OPEN})
+
+    def other_pass(item_id):
+        # Another tend pass closed it first with the same evidence.
+        board.items[item_id] = replace(board.items[item_id], status="closed", revision=8,
+                                       comments=(BODY,))
+    board.before_close = other_pass
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["closed"] == 1 and got["unverified"] == 0 and board.closes == []
+
+
+def test_close_by_someone_else_is_not_claimed(tmp_path):
+    board = Board(**{"w-1": OPEN})
+
+    def human(item_id):
+        # Closed by hand for another reason: our merged-ref comment is absent.
+        board.items[item_id] = replace(board.items[item_id], status="closed", revision=8,
+                                       comments=("superseded",))
+    board.before_close = human
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["closed"] == 0 and got["unverified"] == 1 and board.closes == []
+
+
+def test_lost_acknowledgement_is_read_back_and_never_resent(tmp_path):
+    board = Board(**{"w-1": OPEN})
+    real = board.close
+
+    def lost(*args):
+        real(*args)
+        raise TimeoutError
+    board.close = lost
+    assert _checker(tmp_path, board).sweep(["w-1"])["unverified"] == 1
+    board.close = real
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["closed"] == 1 and got["unverified"] == 0
+    assert len(board.attempts) == 1
+
+
+def test_unproven_close_is_reconciled_not_retried(tmp_path):
+    board = Board(**{"w-1": OPEN})
+
+    def lost(*_a):
+        raise TimeoutError
+    board.close = lost
+    assert _checker(tmp_path, board).sweep(["w-1"])["unverified"] == 1
+    board.close = Board.close.__get__(board)
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["unverified"] == 1 and board.closes == []
+
+
+def test_crash_after_intent_reads_back_before_any_write(tmp_path):
+    board = Board(**{"w-1": OPEN})
+    cv.write_private_json(tmp_path / "stale.json", {"w-1": {
+        "state": "closing", "fence": 7, "body": BODY, "proof": WHOLE.proof}})
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["unverified"] == 1 and board.attempts == []
+
+
+@pytest.mark.parametrize("proof", [
+    replace(WHOLE, whole_scope=False),                    # a live job still works it
+    cv.MergeProof("partial", "o/r", SHA, proof=f"o/r#5@{SHA}"),  # one PR of two
+])
+def test_partial_merge_is_never_closed(tmp_path, proof):
+    board = Board(**{"w-1": OPEN})
+    got = _checker(tmp_path, board, proof).sweep(["w-1"])
+    assert got == {"merged_on_main": 1, "unverified": 1, "closed": 0}
+    assert board.attempts == []
 
 
 @pytest.mark.parametrize("item", [
@@ -303,7 +392,7 @@ def test_exclusions_are_neither_counted_nor_written(tmp_path, item):
     board = Board(**{"w-1": item})
     got = _checker(tmp_path, board).sweep(["w-1"])
     assert got == {"merged_on_main": 0, "unverified": 0, "closed": 0}
-    assert board.comments == [] and board.closes == []
+    assert board.attempts == []
 
 
 @pytest.mark.parametrize("item,proof", [
@@ -316,34 +405,7 @@ def test_unknowns_fail_closed_to_unverified(tmp_path, item, proof):
     board = Board(**{"w-1": item})
     got = _checker(tmp_path, board, proof).sweep(["w-1"])
     assert got["unverified"] == 1 and got["closed"] == 0
-    assert board.comments == [] and board.closes == []
-
-
-def test_uncertain_comment_is_reconciled_not_retried(tmp_path):
-    board = Board(**{"w-1": OPEN})
-
-    def lost(*_a):
-        raise TimeoutError
-    board.comment = lost
-    assert _checker(tmp_path, board).sweep(["w-1"])["unverified"] == 1
-    board.comment = Board.comment.__get__(board)
-    # Same ref next pass: still waiting for manual reconciliation, no retry.
-    got = _checker(tmp_path, board).sweep(["w-1"])
-    assert got["unverified"] == 1 and board.comments == [] and board.closes == []
-
-
-def test_posted_ref_is_not_posted_twice(tmp_path):
-    board = Board(**{"w-1": OPEN})
-
-    def refuse(*_a):
-        raise RuntimeError("UPDATE_FAILED")
-    board.close = refuse
-    _checker(tmp_path, board).sweep(["w-1"])
-    assert len(board.comments) == 1
-    ledger = json.loads((tmp_path / "stale.json").read_text())
-    assert ledger["w-1"]["state"] == "unverified"
-    _checker(tmp_path, board).sweep(["w-1"])
-    assert len(board.comments) == 1
+    assert board.attempts == []
 
 
 def test_observe_only_counts_without_writing(tmp_path):
@@ -351,7 +413,7 @@ def test_observe_only_counts_without_writing(tmp_path):
     proofs = {"w-1": WHOLE, "w-2": cv.MergeProof("none")}
     got = _checker(tmp_path, board, proofs.get, write=False).sweep(["w-1", "w-2"])
     assert got == {"merged_on_main": 1, "unverified": 0, "closed": 0}
-    assert board.comments == [] and board.closes == []
+    assert board.attempts == []
     # The item left the ready queue: its observation is dropped.
     assert _checker(tmp_path, board, proofs.get, write=False).sweep([])["merged_on_main"] == 0
     assert json.loads((tmp_path / "stale.json").read_text()) == {}
@@ -363,14 +425,57 @@ def test_unreadable_ledger_refuses(tmp_path):
         _checker(tmp_path, Board())
 
 
-def test_gh_merge_proof():
+def test_gh_merge_proof_requires_every_link_merged_with_an_exact_commit():
     merged = json.dumps({"state": "MERGED", "baseRefName": "main", "mergeCommit": {"oid": SHA}})
     other = json.dumps({"state": "MERGED", "baseRefName": "dev", "mergeCommit": {"oid": SHA}})
+    short = json.dumps({"state": "MERGED", "baseRefName": "main", "mergeCommit": {"oid": "abc"}})
+    opened = json.dumps({"state": "OPEN", "baseRefName": "main", "mergeCommit": None})
     got = cv.gh_merge_proof([("o/r", 5)], run=Run((0, merged)))
-    assert got == cv.MergeProof("merged", "o/r", SHA, proof="o/r#5") and not got.whole_scope
+    assert got == WHOLE
     assert cv.gh_merge_proof([("o/r", 5)], run=Run((0, other))).state == "none"
+    assert cv.gh_merge_proof([("o/r", 5)], run=Run((0, short))).state == "unknown"
+    part = cv.gh_merge_proof([("o/r", 4), ("o/r", 5)], run=Run((0, opened), (0, merged)))
+    assert part.state == "partial" and not part.whole_scope and part.ref == SHA
     assert cv.gh_merge_proof([("o/r", 4), ("o/r", 5)],
                              run=Run((0, merged), (1, ""))).state == "unknown"
+
+
+def _row(**over):
+    row = {"id": "w-1", "revision": 7, "status": "open", "labels": [], "defer_until": None,
+           "dependencies": [], "dependents": [], "comments": [{"text": "hi"}]}
+    return row | over
+
+
+def _edge(kind, status, ident="w-9"):
+    return {"id": ident, "status": status, "dependency_type": kind, "title": "t"}
+
+
+def test_item_from_row_inventories_children_and_blockers():
+    item = cv.item_from_row(_row(dependents=[_edge("parent-child", "closed"),
+                                             _edge("parent-child", "open"),
+                                             _edge("blocks", "open")]), "w-1")
+    assert item.open_children == 1 and not item.blocked and item.comments == ("hi",)
+    assert cv.item_from_row(_row(dependencies=[_edge("blocks", "open")]), "w-1").blocked
+    assert not cv.item_from_row(_row(dependencies=[_edge("blocks", "closed")]), "w-1").blocked
+    assert cv.item_from_row(_row(defer_until="2027-01-01"), "w-1").deferred
+
+
+@pytest.mark.parametrize("over", [
+    {"dependents": None},                                          # not read
+    {"dependents": [{"id": "w-9", "status": "open"}]},             # malformed edge
+    {"dependents": [_edge("parent-child", "closed", f"w-{i}")
+                    for i in range(cv.CHILD_LIMIT + 1)]},          # over the bound
+])
+def test_item_from_row_child_inventory_unknown(over):
+    item = cv.item_from_row(_row(**over), "w-1")
+    assert item.open_children is None and cv.exclusion(item) == "children UNKNOWN"
+
+
+def test_item_from_row_refuses_another_item_and_unknown_revision():
+    with pytest.raises(cv.Unknown):
+        cv.item_from_row(_row(id="w-2"), "w-1")
+    assert cv.item_from_row(_row(revision=0), "w-1").revision is None
+    assert cv.item_from_row(_row(dependencies=None), "w-1").blocked
 
 
 # ---------------------------------------------------------------- config
@@ -383,13 +488,16 @@ def _load(tmp_path, body):
 def test_config_defaults_off(tmp_path):
     cfg = _load(tmp_path, "")
     assert cfg.velocity_census == "" and cfg.velocity_writer == "" and cfg.velocity_repos == ()
+    assert cfg.velocity_close_stale is False
 
 
 def test_config_reads_velocity_table(tmp_path):
     cfg = _load(tmp_path, '[velocity]\ncensus = "/run/st/velocity.json"\n'
                           'writer = "/usr/local/libexec/crew-velocity"\nrepos = ["o/a", "o/b"]\n')
     assert cfg.velocity_census == "/run/st/velocity.json"
-    assert cfg.velocity_repos == ("o/a", "o/b")
+    assert cfg.velocity_repos == ("o/a", "o/b") and cfg.velocity_close_stale is False
+    cfg = _load(tmp_path, '[velocity]\ncensus = "/run/st/v.json"\nclose_stale = true\n')
+    assert cfg.velocity_close_stale is True
 
 
 @pytest.mark.parametrize("body", [
@@ -397,6 +505,8 @@ def test_config_reads_velocity_table(tmp_path):
     '[velocity]\nwriter = "/usr/local/libexec/crew-velocity"\n',
     '[velocity]\nrepos = ["not a repo"]\n',
     '[velocity]\nenabled = true\n',
+    '[velocity]\ncensus = "/run/st/v.json"\nclose_stale = "yes"\n',
+    '[velocity]\nclose_stale = true\n',
 ])
 def test_config_refuses_bad_velocity_table(tmp_path, body):
     with pytest.raises(config.ConfigError):
@@ -444,3 +554,135 @@ def test_tend_binding_is_observe_only_and_governed(tmp_path, monkeypatch):
                              {"base": object()}, {"base": blind})
     assert "PARTIAL" in msg
     assert json.loads((tmp_path / "out" / "v.json").read_text())["complete"] is False
+
+
+class SeedsLike:
+    """The seeds tracker surface the binding uses: the exact full read and the
+    atomic fenced close, with the fence's child coverage declared."""
+
+    def __init__(self, covers_children):
+        self.close_fence_covers_children = covers_children
+        self.row = {"id": "w-1", "revision": 7, "status": "open", "labels": [],
+                    "dependencies": [], "dependents": [], "comments": []}
+        self.closes = []
+
+    def stranded_read(self, item_id):
+        assert item_id == "w-1"
+        return json.loads(json.dumps(self.row))
+
+    def fenced_close(self, item_id, *, revision, comment):
+        if revision != self.row["revision"]:
+            raise cv.CloseConflict(item_id)
+        self.closes.append((item_id, revision, comment))
+        self.row.update(status="closed", revision=revision + 1,
+                        comments=self.row["comments"] + [{"text": comment}])
+
+    def update(self, *a, **k):
+        raise AssertionError("the binding must not use the unfenced update path")
+
+
+def _bind(tmp_path, monkeypatch, tracker, *, close_stale, live=()):
+    from types import SimpleNamespace
+    from shantytown import cli, ephemeral as eph
+    body = '[velocity]\ncensus = "%s"\nrepos = ["o/r"]\n' % (tmp_path / "out" / "v.json")
+    if close_stale:
+        body += "close_stale = true\n"
+    cfg = _load(tmp_path, body)
+    records = [{"name": "eph-1", "item": "w-1", "repo": "o/r", "pr": 5}]
+    monkeypatch.setattr(eph, "records", lambda root, include_archive=False, where=None:
+                        [r for r in records if where is None or where(r)])
+    monkeypatch.setattr(eph, "live", lambda root: [dict(r) for r in live])
+    monkeypatch.setattr(cli, "_tracker", lambda a, **k: tracker)
+    monkeypatch.setattr(cli, "_priority_snapshot",
+                        lambda a: ([{"id": "w-1", "priority": 0, "assignee": "lead-a"}], []))
+    monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
+    monkeypatch.setattr(cv, "gh_repo_events",
+                        lambda repo, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
+                                                         [], [], cutoff))
+    monkeypatch.setattr(cv, "gh_merge_proof", lambda links: WHOLE if set(links) == {("o/r", 5)}
+                        else cv.MergeProof("unknown"))
+    lead = SimpleNamespace(name="lead-a", role="lead", retired=False,
+                           effective_roles=lambda: ("lead",))
+    verdict = SimpleNamespace(max_agents=7, signal_lost=False)
+    cli._crew_velocity(SimpleNamespace(root=str(tmp_path)), cfg, [lead], None,
+                       {"base": object()}, {"base": verdict})
+    return json.loads((tmp_path / "out" / "v.json").read_text())
+
+
+def test_binding_closure_is_off_by_default(tmp_path, monkeypatch):
+    tracker = SeedsLike(covers_children=True)
+    data = _bind(tmp_path, monkeypatch, tracker, close_stale=False)
+    assert data["complete"] and data["merged_on_main"] == 1 and data["unverified"] == 0
+    assert tracker.closes == []
+
+
+def test_binding_on_seeds_refuses_because_children_are_unfenced(tmp_path, monkeypatch):
+    tracker = SeedsLike(covers_children=False)
+    data = _bind(tmp_path, monkeypatch, tracker, close_stale=True)
+    # Flagged for manual review through the census, never closed.
+    assert data["merged_on_main"] == 1 and data["unverified"] == 1
+    assert tracker.closes == [] and tracker.row["status"] == "open"
+
+
+def test_binding_closes_through_a_child_covering_fence(tmp_path, monkeypatch):
+    tracker = SeedsLike(covers_children=True)
+    data = _bind(tmp_path, monkeypatch, tracker, close_stale=True)
+    assert data["unverified"] == 0
+    assert tracker.closes == [("w-1", 7, f"Merged on main: o/r#5@{SHA}")]
+    # Duplicate cycle: the next pass reads it closed and writes nothing.
+    _bind(tmp_path, monkeypatch, tracker, close_stale=True)
+    assert len(tracker.closes) == 1
+
+
+def test_binding_open_child_and_live_job_block_closure(tmp_path, monkeypatch):
+    tracker = SeedsLike(covers_children=True)
+    tracker.row["dependents"] = [{"id": "w-1.1", "status": "open", "title": "t",
+                                  "dependency_type": "parent-child"}]
+    data = _bind(tmp_path, monkeypatch, tracker, close_stale=True)
+    assert data["merged_on_main"] == 0 and tracker.closes == []
+    tracker.row["dependents"] = []
+    (tmp_path / "live").mkdir()
+    data = _bind(tmp_path / "live", monkeypatch, tracker, close_stale=True,
+                 live=[{"name": "eph-2", "item": "w-1", "harness": "claude"}])
+    assert data["unverified"] == 1 and tracker.closes == []
+
+
+@pytest.mark.parametrize("code,raised", [(4, cv.CloseConflict), (1, RuntimeError),
+                                         (8, RuntimeError)])
+def test_sd_fenced_close_is_one_conditional_update(code, raised):
+    from shantytown.sd import SdTracker
+    tracker = object.__new__(SdTracker)
+    calls = []
+
+    def bd(item_id, *argv):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, run_code[0], "", "")
+    run_code = [0]
+    tracker._bd_for = bd
+    tracker.fenced_close("w-1", revision=7, comment="Merged on main: o/r#5@" + SHA)
+    assert calls == [("update", "w-1", "--status=closed", "--if-revision=7",
+                      "--transition-comment=Merged on main: o/r#5@" + SHA, "--json")]
+    run_code[0] = code
+    with pytest.raises(raised):
+        tracker.fenced_close("w-1", revision=7, comment="x")
+    with pytest.raises(ValueError):
+        tracker.fenced_close("w-1", revision=None, comment="x")
+    assert SdTracker.close_fence_covers_children is False
+
+
+
+def test_intent_is_on_disk_before_the_close_is_sent(tmp_path):
+    board = Board(**{"w-1": OPEN})
+    real = board.close
+
+    def dies(*args):
+        real(*args)
+        raise KeyboardInterrupt  # the process dies before recording the outcome
+    board.close = dies
+    with pytest.raises(KeyboardInterrupt):
+        _checker(tmp_path, board).sweep(["w-1"])
+    row = json.loads((tmp_path / "stale.json").read_text())["w-1"]
+    assert row["state"] == "closing" and row["fence"] == 7
+    board.close = real
+    assert _checker(tmp_path, board).sweep(["w-1"])["closed"] == 1
+    assert len(board.attempts) == 1
