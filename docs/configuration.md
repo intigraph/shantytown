@@ -223,6 +223,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_FORGE_LOG_READER` | Controller executable for bound Forgejo CI task logs; absolute path, argv described below | undeclared (logs refused) |
 | `SHANTY_CI_RED_NOTIFY` | Deliver durable CI-red notices after PR-event admission | off |
 | `SHANTY_VERDICT_APPROVAL_SUPERSEDES` | Merge-gate verdicts: a trusted non-author APPROVE recorded after another reviewer's REQUEST CHANGES on the same head supersedes it (a tie keeps the veto). `0`/`off`/`false`/`no` restores "any reviewer's veto blocks" for rollback. | on |
+| `SHANTY_REVIEW_CHURN` | JSON ownership and trust maps by forge for [PR review churn](ephemeral-agents.md#review-churn-notices) | unset (no lead delivery) |
 | `SHANTY_CI_RED_FALLBACKS` | JSON object mapping repository slugs to fallback crew leads | `{}` |
 | `SHANTY_FORGE_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured self-hosted forge API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGE_URL` | empty (same host only) |
 | `SHANTY_FORGE_TOKEN` | API token for `--backend <forge-backend>` (issue read/write on the repo) | — |

@@ -5826,6 +5826,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           require_verified=policy.require_verified_identity, admit=eph.JOB_MANAGERS)
             return _spawn_recruit(a, policy, cfg)
         if getattr(a, "drain_events", None) is not None:
+            a._drain_churn = lambda ev: _drain_churn(a, ev, policy, role_of)
             a._drain_alerts = lambda events: _drain_alerts(a, events, policy, role_of)
             return _spawn_drain_events(a)
         if getattr(a, "approve_workflow", None):
@@ -7453,6 +7454,29 @@ def _drain_serial(a):
                      run=subprocess.run, verdict=verdict, priority=priority))
 
 
+def _drain_churn(a, ev, policy, role_of):
+    from . import ephemeral as eph, review_churn
+    from .pr_drain_budget import Exhausted
+    try:
+        verified = policy.require_verified_identity
+        eph.authority(_spawn_actor(require_verified=verified), role_of,
+                      require_verified=verified, admit=eph.JOB_MANAGERS)
+        result = review_churn.drain(
+            a.root, ev, config=json.loads(_deployment_default(a, "SHANTY_REVIEW_CHURN") or "{}",
+                                          object_pairs_hook=review_churn.unique_fields),
+            registry=_registry(a), api_for=_lifecycle_api,
+            inbox=lambda: _inbox(a, default="beads"), dry_run=a.dry_run)
+    except Exhausted:
+        raise
+    except eph.Refused:
+        result = "refused"
+    except Exception as error:
+        result = f"unknown ({type(error).__name__})"
+    print(f"  review-churn {ev.get('forge', 'github')} {ev['repo']}#{ev['pr']}: {result}",
+          file=sys.stderr)
+    return OK if result in ("delivered", "ineligible", "would notify") else CANNOT_TELL
+
+
 def _drain_events(a, discovery=None) -> int:
     """`st agent spawn --drain-events <jsonl>` (aegis-za4f.21): chaski's
     pr-lifecycle emitter writes one line per PR step needed; each unseen
@@ -7494,6 +7518,14 @@ def _drain_events(a, discovery=None) -> int:
                 pe.note_malformed(a.root, lid, problem, time.time())
             reported.add(lid)
         # Partition before PR discovery, retries, head indexing or Forge access.
+        leads = [e for e in events if e["job"] == "lead"]
+        if leads:
+            for ev in leads:
+                if a._drain_churn(ev) != OK:
+                    rc = CANNOT_TELL
+            events = [e for e in events if e["job"] != "lead"]
+            if not events:
+                return rc
         alerts = [e for e in events if pe.is_alert(e)]
         if alerts:
             result = a._drain_alerts(alerts)
