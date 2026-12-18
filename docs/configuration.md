@@ -896,6 +896,21 @@ An unavailable status read says
 `checks UNKNOWN`; an unproved or superseded PR head suppresses delivery. Disable
 `SHANTY_CI_RED_NOTIFY` to roll back; inbox receipts and the event ledger remain.
 
+To check notice latency from recorded evidence, offline, run
+`python -m shantytown.ci_red_acceptance --probes probes.json --ledger <pr-event ledger>
+--checks checks.jsonl --receipts receipts.jsonl`. The probes file lists the expected red
+heads (`forge`, `repo`, `pr`, `head`, `item`). Check rows carry `forge`, `repo`, `head`,
+`name`, `required`, `conclusion` and a timezone `completed_at`. Receipt rows carry the
+inbox `key`, `recipient` and a timezone `received_at`. Each probe is measured from the
+latest failing required-check completion on its head to the inbox receipt keyed
+`ci-red:<event_id>` of the one `notify-sent` row for that head. Observation-based
+latency is reported beside it, but it does not decide the result. Superseded or
+duplicate rows never stand in for a delivery. A missing record makes a probe UNKNOWN,
+and more than one notice or receipt for a head makes it FAIL. The verdict is PASS only
+when every probe passes within 120 seconds (`--limit`) and at least 7 probes are listed
+(`--required`). Exit codes: 0 PASS, 1 FAIL, 2 UNKNOWN. The check makes no forge or inbox
+reads, so it cannot show that the live path meets the target.
+
 ### Ephemeral mini proposals
 
 `[ephemeral.mini]` defaults to disabled. Its `enabled` boolean is the enrollment
