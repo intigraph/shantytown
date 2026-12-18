@@ -105,15 +105,33 @@ def _prefetch(item_exists, texts):
                   for match in _BARE_ITEM.finditer(text)})
 
 
-def public_target(api, repo, *, forge="github", configuration=None):
+def read_target(api, repo, *, forge):
+    from .pr_preflight import ForgejoAPI, GitHubError, github
+
+    # A wrong client could send a private repository name to another forge.
+    if (forge not in ("github", "forgejo")
+            or isinstance(api, ForgejoAPI) and forge != "forgejo"
+            or api is github and forge != "github"):
+        raise Refused("publication refused: target forge mismatch")
+    try:
+        return api(f"repos/{repo}")
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+        if isinstance(error, GitHubError) and error.status in (401, 403, 404):
+            raise Refused("publication refused: target unreadable by publication credential "
+                          f"({forge}, HTTP {error.status})") from None
+        raise Refused(f"publication refused: target metadata read failed ({forge})") from None
+
+
+def public_target(api, repo, *, forge, configuration=None):
     """GitHub: only a fresh explicit private/internal visibility exempts a target.
 
     Forgejo: internal unless the deployment declares the repository public.
     """
-    try:
-        info = api(f"repos/{repo}")
-    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
-        raise Refused("publication refused: target visibility unreadable") from None
+    info = read_target(api, repo, forge=forge)
+    return target_visibility(info, repo, forge=forge, configuration=configuration)
+
+
+def target_visibility(info, repo, *, forge, configuration=None):
     if forge == "forgejo":
         if (not isinstance(info, dict) or info.get("full_name") != repo
                 or type(info.get("private")) is not bool
@@ -658,7 +676,7 @@ def check_push(checkout, urls, src, dst, *, run):
         if not parsed or parsed[0].lower() not in ("github.com", "www.github.com"):
             continue
         repo = "/".join(parsed[1:])
-        public = public_target(github, repo)
+        public = public_target(github, repo, forge="github")
         head = read("rev-parse", "--verify", src + "^{commit}").strip()
         try:
             remote = github(f"repos/{repo}/commits/{quote(dst, safe='')}")

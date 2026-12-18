@@ -1302,3 +1302,39 @@ def test_present_candidate_still_requires_exact_identity(batch_tracker, monkeypa
     monkeypatch.setattr(batch_tracker, "defer_read", lambda identifier: SimpleNamespace(id="other"))
     with pytest.raises(guard.Refused, match="tracker unreadable"):
         guard.scan([("PR body", TOKENS)])
+
+
+def test_bound_forgejo_read_refuses_without_disclosing_target(monkeypatch, publication_policy):
+    from shantytown import cli, ephemeral, spawn_preflight
+
+    monkeypatch.setenv("SHANTY_FORGE_URL", "https://forge.example.test")
+    monkeypatch.setattr(p, "github", lambda path: pytest.fail("unexpected GitHub read"))
+    calls = []
+
+    def missing(self, path):
+        calls.append(path)
+        raise p.ForgejoError("GET", path, 1, 404, "private credential detail")
+
+    monkeypatch.setattr(p.ForgejoAPI, "__call__", missing)
+    req = ephemeral.Request("task", "it-1", repo="owner/hidden", forge="forgejo")
+    api = cli._publication_api({"forge": req.forge})
+    with pytest.raises(guard.Refused) as error:
+        guard.public_target(api, req.repo, forge=req.forge)
+    reason = "target unreadable by publication credential (forgejo, HTTP 404)"
+    assert str(error.value) == "publication refused: " + reason
+    assert error.value.__suppress_context__
+    assert spawn_preflight.publication_readiness(req, api=api, root=publication_policy) == (
+        "", reason + " (publication readiness UNKNOWN)")
+    assert calls == ["repos/owner/hidden"] * 2
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo", "invalid"])
+def test_forge_mismatch_refuses_before_repository_read(monkeypatch, forge):
+    def unexpected(*args):
+        pytest.fail("repository disclosed to mismatched client")
+
+    monkeypatch.setattr(p, "github", unexpected)
+    monkeypatch.setattr(p.ForgejoAPI, "__call__", unexpected)
+    api = p.ForgejoAPI("forge.example.test", environ={}) if forge == "github" else p.github
+    with pytest.raises(guard.Refused, match="target forge mismatch"):
+        guard.public_target(api, "owner/hidden", forge=forge)

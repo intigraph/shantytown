@@ -734,7 +734,10 @@ are not forced through text decoding. An unreadable delta refuses with
 `delta-unreadable`. Repairs to existing PRs check new commits
 and report pre-existing title/body hits as `WARNING` entries in the publication
 record, with class and field only. Existing metadata is not rewritten. Target visibility is read live; unreadable visibility
-refuses publication before a first branch push or PR mutation. Forgejo visibility
+refuses publication before a first branch push or PR mutation. A repository read returning HTTP 401, 403 or 404 reports
+the publication credential's forge and HTTP status. A 404 alone cannot
+distinguish a missing repository from one hidden from that credential.
+A mismatched forge client refuses before the repository read. Forgejo visibility
 requires matching repository identity and explicit private/internal booleans;
 conflicting visibility refuses. A Forgejo repository is internal unless
 `publication.public_forgejo_repos` names it: a forge on a LAN host reports
