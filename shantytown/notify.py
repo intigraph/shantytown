@@ -2797,6 +2797,9 @@ class BlockedMisstatusAlerter:
             try:
                 detail = show(bid)
             except Exception as e:
+                # UNKNOWN is not "no longer mis-statused": keep its ledger
+                # entry so an unreadable dependency cannot re-arm a fresh alert.
+                live.add(bid)
                 self._log(f"blocked-misstatus: could not inspect {bid} ({e!r})")
                 continue
             deps = [d for d in (detail.get("dependencies") or [])

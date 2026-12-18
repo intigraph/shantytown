@@ -294,11 +294,21 @@ def test_blocked_sweeps_batch_native_dependencies_and_recheck(monkeypatch, tmp_p
     shared.set((items.c, status, rdf.Literal("closed")))
     assert misstatus.sweep() == ["a"], logs
     assert len(queries) == 8
-    before = misstatus.path.read_bytes()
+    before = json.loads(misstatus.path.read_text())
     shared.remove((items.c, status, None))
-    assert misstatus.sweep() == []
-    assert "coverage absent" in logs[-1]
-    assert misstatus.path.read_bytes() == before
+    # An unrelated mis-statused item must still alert while a's blocker is UNKNOWN.
+    for graph, ident, state in [(shared, "d", "blocked"), (shared, "e", "closed")]:
+        for predicate, value in [(rdf.RDF.type, schema.Action), (schema.identifier, rdf.Literal(ident)),
+                                 (schema.name, rdf.Literal(ident)), (status, rdf.Literal(state)),
+                                 (schema.dateCreated, rdf.Literal("2025-01-01T00:00:00Z")),
+                                 (rdf.URIRef(seeds_plate.SEEDS + "ontology/priority"), rdf.Literal(1))]:
+            graph.add((items[ident], predicate, value))
+    shared.add((items.d, edge, items.e))
+    assert misstatus.sweep() == ["d"], logs
+    assert any("could not inspect a" in line and "UNKNOWN" in line for line in logs), logs
+    after = json.loads(misstatus.path.read_text())
+    assert after["a"] == before["a"] and "d" in after
+    assert stale.sweep() == ["d"] and set(json.loads(stale.path.read_text())) >= {"a", "b"}
 
 
 def test_blocked_alerts_refuse_shadow_and_cap(monkeypatch):

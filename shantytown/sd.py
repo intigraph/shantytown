@@ -942,11 +942,18 @@ class SdTracker(BrTracker):
         rows = blocked_alert_rows(self.prove_store(), timeout=self.timeout)
         details = {}
         for start in range(0, len(rows), 125):
-            for ident, states in dependency_states(self, rows[start:start + 125]).items():
-                details[ident] = {"dependencies": [
+            batch = dependency_states(self, rows[start:start + 125], per_item=True)
+            for ident, states in batch.items():
+                details[ident] = None if states is None else {"dependencies": [
                     {"id": dep, "dependency_type": "blocks", "status": state}
                     for dep, state in states.items()]}
-        return rows, details.__getitem__
+
+        def show(ident):
+            # Raising sends only this item down the sweeps' per-item UNKNOWN path.
+            if details[ident] is None:
+                raise ValueError(f"dependency state UNKNOWN for {ident}")
+            return details[ident]
+        return rows, show
 
     def due_rows(self):
         if self._use_remote_projection():
