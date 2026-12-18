@@ -944,7 +944,10 @@ before any retry.
 
 - **Idempotent on event_id.** Settled events are appended to
   `<root>/ephemeral/pr-events.jsonl` and never offered again. An `event_id`
-  that is not `sha256(repo|pr|head|job)`, or any malformed field, skips that
+  must match `sha256(repo|pr|head|job)` for GitHub or
+  `sha256(forgejo:repo|pr|head|job)` for Forgejo. Forgejo keeps its existing
+  internal ledger key across upgrades. CI triage with a failing check list
+  uses its separate check-set digest. A mismatch or malformed field skips that
   line with its reason; the rest of the file still drains. The first sighting
   of a bad line exits 2 and is recorded by the sha256 of its text. Later drains
   still print it but exit clean, because an append-only file keeps the line

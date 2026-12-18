@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import sys
@@ -14,9 +15,33 @@ def history(path):
 
 
 def event(forge='forgejo', job='merge'):
+    prefix = 'forgejo:' if forge == 'forgejo' else ''
+    wire = f'{prefix}owner/repo|7|{SHA}|{job}'
     return dict(forge=forge, repo='owner/repo', pr=7, head=SHA, job=job, item='item-1',
                 reason='green-and-approved' if job == 'merge' else 'new-head-unreviewed',
-                event_id=pe.event_id('owner/repo', 7, SHA, job))
+                event_id=hashlib.sha256(wire.encode()).hexdigest())
+
+
+@pytest.mark.parametrize(('job', 'reason'), [
+    ('merge', 'ci-green'), ('review', 'new-head-unreviewed'),
+    ('task', 'ci-red'), ('triage', 'pr-old'), ('auto-merge', 'review-satisfied'),
+])
+def test_forgejo_producer_id_and_legacy_ledger(job, reason):
+    wire = dict(event(job=job), reason=reason)
+    parsed = pe.parse(json.dumps(wire))
+    github_id = event('github', job)['event_id']
+    legacy = hashlib.sha256(('forgejo\n' + github_id).encode()).hexdigest()
+    assert parsed['event_id'] == legacy
+    for bad in (github_id, legacy, '0' * 64, wire['event_id'].upper()):
+        with pytest.raises(ValueError, match='event_id'):
+            pe.parse(json.dumps(dict(wire, event_id=bad)))
+    with pytest.raises(ValueError, match='event_id'):
+        pe.parse(json.dumps(dict(wire, head='b' * 40)))
+
+
+def test_github_refuses_forgejo_digest():
+    with pytest.raises(ValueError, match='event_id'):
+        pe.parse(json.dumps(dict(event(), forge='github')))
 
 
 def pull():
@@ -629,6 +654,7 @@ def test_drain_settles_ci_green_landing_once(store, monkeypatch, tmp_path, outco
     stream.write_text(json.dumps(ci_green_event()) + '\n')
     calls = []
     def land(repo, pr, head, **kw):
+        assert (repo, pr, head) == ('owner/repo', 7, SHA)
         calls.append(kw)
         if outcome == 'merged':
             return 'merged', 'forge owner/repo#7 merged'

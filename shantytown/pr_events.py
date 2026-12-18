@@ -405,16 +405,23 @@ def parse(line: str) -> dict:
             or any(not isinstance(x, str) or not x or len(x) > 512
                    or any(ord(c) < 32 for c in x) for x in failing)):
         raise ValueError("triage failing checks are invalid")
-    want = (triage_id(repo, pr, head, failing) if failing is not None
-            else event_id(repo, pr, head, job))
+    base_id = (triage_id(repo, pr, head, failing) if failing is not None
+               else event_id(repo, pr, head, job))
+    prefixed = forge == "forgejo" and failing is None
+    want = base_id
+    if prefixed:
+        want = event_id(f"forgejo:{repo}", pr, head, job)
     if eid != want:
         # A mismatched id would let one line defeat idempotency for another.
+        if prefixed:
+            raise ValueError("event_id is not sha256(forgejo:repo|pr|head|job)")
         raise ValueError("event_id is not sha256(repo|pr|head|job)")
     out = {"event_id": eid, "repo": repo, "pr": pr, "head": head, "job": job,
            "item": item, "reason": reason, "observed_at": ev.get("observed_at")}
     if forge == "forgejo":
         out["forge"] = forge
-        out["event_id"] = hashlib.sha256(("forgejo\n" + eid).encode()).hexdigest()
+        # Keep the pre-prefix ledger key so upgrades cannot repeat a settled landing.
+        out["event_id"] = hashlib.sha256(("forgejo\n" + base_id).encode()).hexdigest()
     if failing is not None:
         out["failing"] = sorted(set(failing))
     return out
