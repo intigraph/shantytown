@@ -128,7 +128,10 @@ def complete_comments(raw):
             or raw["comments_total"] != len(rows)
             or any(not isinstance(row, dict) or type(row.get("id")) is not int
                    or row.get("issue_id", raw.get("id")) != raw.get("id")
-                   or not isinstance(row.get("text"), str) for row in rows)):
+                   or not isinstance(row.get("text"), str) for row in rows)
+            # A duplicated row can stand in for a missing one and still match
+            # comments_total, so [1, 2, 2] would hide a ruling at position 3.
+            or len({row["id"] for row in rows}) != len(rows)):
         return None
     return rows
 
