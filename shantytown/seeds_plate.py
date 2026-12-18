@@ -967,6 +967,40 @@ def queue_rows(proof, *, timeout=30, lanes=('now', 'next')):
         return Answer.capped([], how=how, caveat=f'queue unreadable: {error}')
 
 
+@declared_read_operation("blocked-alerts")
+def blocked_alert_rows(proof, *, timeout=30):
+    """Only the fields used by the stale and misstatus sweeps."""
+    graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
+    branches = [
+        f'{{ GRAPH {_iri(g)} {{ ?s <{SEEDS}ontology/status> "blocked" . '
+        f'?s a <{SCHEMA}Action> }} BIND({json.dumps(g)} AS ?graph) }}'
+        for g in graphs
+    ]
+    query = ("SELECT (STR(?s) AS ?subject) ?graph WHERE { "
+             + " UNION ".join(branches) + " } LIMIT 1001")
+    candidates = _query(proof, query, timeout)["rows"]
+    if len(candidates) >= 1001:
+        raise ValueError("blocked candidate budget reached")
+    selected = {}
+    for candidate in candidates:
+        subject, graph = candidate["subject"], candidate["graph"]
+        if (not subject.startswith(SEEDS + "item/") or graph not in graphs
+                or subject in selected):
+            raise ValueError("invalid or shadowed blocked candidate")
+        selected[subject] = graph
+    fields = {p: key for p, key in FIELDS.items() if key in {
+        "id", "status", "title", "assignee", "labels", "priority", "created_at", "updated_at"}}
+    grouped = _project_fields(proof, selected, graphs, timeout, fields=fields, batch_size=125)
+    for subject, row in grouped.items():
+        if (not isinstance(row.get("id"), str) or not row["id"].strip()
+                or subject != SEEDS + "item/" + quote(row["id"], safe="")
+                or row.get("status") != "blocked" or not isinstance(row.get("title"), str)
+                or type(row.get("priority")) is not int
+                or not isinstance(row.get("assignee", ""), str)):
+            raise ValueError("incomplete or changed blocked candidate")
+    return list(grouped.values())
+
+
 def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_size=500,
                     recover_timeouts=False, fields=None):
     """Bind every selected subject to the lean FIELDS; never hydrate bodies.

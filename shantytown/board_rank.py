@@ -519,7 +519,19 @@ def benchmark(cases, policies, *, client=None, inference_sink=None):
 
 
 def dependencies(tracker, rows):
+    details = dependency_states(tracker, rows)
+    return [dict(row, blocked_by=sorted(details[row['id']]),
+                 open_blockers=sorted(dep for dep, state in details[row['id']].items()
+                                      if state in ACTIVE))
+            for row in rows]
+
+
+def dependency_states(tracker, rows, *, per_item=False):
     """One candidate-bound native edge projection; missing controls are UNKNOWN.
+
+    per_item=True maps an item whose own row or any blocker cannot be proven
+    to None instead of raising: one missing endpoint must not silence alerts
+    for every unrelated item in the same batch. A malformed reply still raises.
 
     Every item must supply its identity/status even when it has no blockedOn
     edge. That distinguishes a proven empty dependency list from an unreadable
@@ -531,7 +543,7 @@ def dependencies(tracker, rows):
     if not proof.graph or not proof.quipu_url:
         raise TriageError('native dependency graph is not proven')
     if not rows:
-        return rows
+        return {}
     targets = {_iri(SEEDS + 'item/' + quote(r['id'], safe='')):r for r in rows}
     values = ' '.join(targets)
     branches = []
@@ -546,10 +558,14 @@ def dependencies(tracker, rows):
     wire = response['rows']
     if len(wire) >= 5001:
         raise TriageError('dependency edge projection coverage bound reached')
-    seen, output = defaultdict(set), defaultdict(set)
+    seen, output, unknown = defaultdict(set), defaultdict(set), set()
     for record in wire:
         subject = '<' + str(record.get('s', '')) + '>'
         row = targets.get(subject)
+        if (per_item and row is not None and record.get('id') == row['id']
+                and record.get('status') != row['status']):
+            unknown.add(row['id'])
+            continue
         if (row is None or record.get('id') != row['id']
                 or record.get('status') != row['status']
                 or record.get('graph') not in (proof.graph, proof.graph + '#seeds-ephemeral')):
@@ -564,7 +580,11 @@ def dependencies(tracker, rows):
             if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]*', identifier):
                 raise TriageError('dependency item identity UNKNOWN')
             output[row['id']].add(identifier)
-    if set(seen) != {row['id'] for row in rows} or any(len(g) != 1 for g in seen.values()):
+    if per_item:
+        unknown |= {row['id'] for row in rows if len(seen.get(row['id'], ())) != 1}
+        for ident in unknown:
+            output.pop(ident, None)
+    elif set(seen) != {row['id'] for row in rows} or any(len(g) != 1 for g in seen.values()):
         raise TriageError('dependency coverage absent or shadowed; no empty-list assumption')
     states = {row['id']: row['status'] for row in rows}
     external = set().union(*output.values()) - set(states) if output else set()
@@ -583,16 +603,26 @@ def dependencies(tracker, rows):
         for record in wire:
             ident = endpoints.get('<' + str(record.get('s', '')) + '>')
             if (ident is None or record.get('id') != ident
-                    or record.get('status') not in ACTIVE | {'closed'}
                     or record.get('graph') not in (proof.graph, proof.graph + '#seeds-ephemeral')):
                 raise TriageError('dependency endpoint identity/status UNKNOWN')
+            if record.get('status') not in ACTIVE | {'closed'}:
+                if not per_item:
+                    raise TriageError('dependency endpoint identity/status UNKNOWN')
+                observed[ident].add((None, record['graph']))
+                continue
             observed[ident].add((record['status'], record['graph']))
-        if set(observed) != external or any(len(v) != 1 for v in observed.values()):
+        if not per_item and (set(observed) != external
+                             or any(len(v) != 1 for v in observed.values())):
             raise TriageError('dependency endpoint coverage absent or shadowed; no zero-blocker assumption')
-        states.update({ident: next(iter(value))[0] for ident, value in observed.items()})
-    return [dict(row, blocked_by=sorted(output[row['id']]),
-                 open_blockers=sorted(dep for dep in output[row['id']] if states[dep] in ACTIVE))
-            for row in rows]
+        states.update({ident: next(iter(value))[0] if len(value) == 1 else None
+                       for ident, value in observed.items()})
+    if per_item:
+        return {row['id']: None if row['id'] in unknown
+                or any(states.get(dep) is None for dep in output[row['id']])
+                else {dep: states[dep] for dep in sorted(output[row['id']])}
+                for row in rows}
+    return {row['id']: {dep: states[dep] for dep in sorted(output[row['id']])}
+            for row in rows}
 
 
 def snapshot(tracker):
