@@ -348,6 +348,11 @@ def thread_prompt(rec: dict) -> str:
             "st agent spawn --report --verdict <done|blocked> --summary '<draft and evidence>'")
 
 
+def is_alert(ev: dict) -> bool:
+    from .investigate_alert import REASON
+    return ev.get("reason") == REASON
+
+
 def parse(line: str) -> dict:
     """One validated event, or ValueError naming what is wrong. Every field is
     checked because each one becomes an argv value for the spawn."""
@@ -357,6 +362,11 @@ def parse(line: str) -> dict:
         raise ValueError(f"not JSON ({e.msg})") from None
     if not isinstance(ev, dict):
         raise ValueError("not a JSON object")
+    if is_alert(ev) or "alert_identity" in ev:
+        # Only the normalized job request is accepted; producer wire shapes
+        # stay with the producer.
+        from .investigate_alert import parse_hint
+        return parse_hint(ev)
     if is_main_red(ev):
         return _parse_main_red(ev)
     if is_thread(ev):
@@ -487,7 +497,10 @@ def _ledger(root) -> list[dict]:
         except json.JSONDecodeError:
             continue
         if isinstance(rec, dict) and isinstance(rec.get("event_id"), str):
-            out.append(rec)
+            # PR replay is lossy and keyed by source head. Alert recovery
+            # requires a complete read and exact request identity.
+            if not is_alert(rec) and "alert_identity" not in rec:
+                out.append(rec)
     return out
 
 

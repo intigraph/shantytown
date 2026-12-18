@@ -157,6 +157,124 @@ def test_unsupported_tracker_refused_before_child_creation(monkeypatch):
         cli._spawn_result_evidence(None)({'item': 'work-1', 'name': 'example'}, 'result')
 
 
+@pytest.mark.parametrize('parent', ['work-1', 'work-2', None])
+def test_alert_child_checks_stored_parent_on_seeds(monkeypatch, parent):
+    from shantytown.sd import SdTracker
+    from shantytown.work_item import evidence_parent_verified
+
+    tracker = SdTracker()
+    calls = []
+
+    def read(*args):
+        calls.append(args)
+        row = {'id': 'work-1.1', 'parent': parent}
+        return SimpleNamespace(returncode=0, stdout=json.dumps([row]))
+
+    monkeypatch.setattr(tracker, '_bd', read)
+    assert evidence_parent_verified(tracker, 'work-1.1', 'work-1') is (parent == 'work-1')
+    assert calls == [('show', 'work-1.1', '--json')]
+
+
+@pytest.mark.parametrize('case', [
+    'no-reservation', 'no-writer', 'moved', 'open', 'assigned', 'wrong-episode',
+    'wrong-report', 'missing-child', 'unreadable', 'other-board', 'valid',
+])
+def test_alert_finish_replay(tmp_path, monkeypatch, case):
+    from shantytown import investigate_alert, job_evidence
+    from shantytown.files import FilesTracker
+    from test_investigate_alert import EVENT, HINT, OWNER
+
+    rec = _rec(tmp_path, job='triage', item=OWNER['item'], harness='codex',
+               request_id=EVENT, requester='pool', alert_event=HINT, ticket='fixture',
+               source=investigate_alert.SOURCE, alert_drainer='boss', spawned_by='boss',
+               alert_graph='board',
+               recruit=dict(requester='chaski', source=investigate_alert.SOURCE))
+    board = tmp_path / 'board'
+    board.mkdir()
+    tracker = FilesTracker(board)
+    tracker.prove_store = lambda: SimpleNamespace(graph='board')
+    parent = tracker._path(rec['item'])
+    parent.write_text('{}')
+    selected = [tracker]
+    monkeypatch.setattr(cli, '_tracker', lambda a: selected[0])
+    args = SimpleNamespace(root=tmp_path)
+    writer = cli._spawn_result_evidence(args)
+    comment = cli._spawn_item_comment(args)
+    name = rec['name']
+    report = 'x' * 1800
+    if case != 'no-reservation':
+        (tmp_path / 'alert-intents').mkdir(mode=0o700)
+        investigate_alert.check_job(tmp_path, rec, reserve=True)
+    if case not in ('no-reservation', 'no-writer'):
+        eph.record_result(tmp_path, name, 'done', report, 'report', NOW)
+
+        def interrupt(*args):
+            raise RuntimeError('restart before posting')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(job_evidence, 'summary', interrupt)
+            with pytest.raises(RuntimeError, match='restart before posting'):
+                job_evidence.deliver(tmp_path, name, create=writer, comment=comment)
+        receipt = eph.read(tmp_path, name)['report_evidence']
+        assert receipt['state'] == 'created'
+        child = tracker._path(receipt['item'])
+        data = json.loads(child.read_text())
+        assert data['parent'] == rec['item']
+        if case == 'missing-child':
+            child.unlink()
+        elif case == 'other-board':
+            # Same item ID on a second board: recovery must not post there.
+            second = FilesTracker(tmp_path / 'second')
+            (tmp_path / 'second').mkdir()
+            second.prove_store = lambda: SimpleNamespace(graph='board-2')
+            second._path(rec['item']).write_text('{}')
+            second._path(receipt['item']).write_text(child.read_text())
+            selected[0] = second
+            before_second = {f: f.read_text() for f in (tmp_path / 'second').iterdir()}
+        elif case == 'unreadable':
+            get = tracker.get
+
+            def unavailable(item):
+                if item == receipt['item']:
+                    raise TimeoutError
+                return get(item)
+
+            monkeypatch.setattr(tracker, 'get', unavailable)
+        elif case != 'valid':
+            change = {
+                'moved': dict(parent='other'),
+                'open': dict(status='open'),
+                'assigned': dict(assignee='someone'),
+                'wrong-episode': dict(description=data['description'].replace(EVENT, 'other')),
+                'wrong-report': dict(description=data['description'] + 'changed'),
+            }[case]
+            child.write_text(json.dumps(data | change))
+
+    before = set(board.glob('*.json'))
+    events, errors, teardown = [], [], []
+    for _ in range(2):
+        saved, problems = eph.finish(
+            tmp_path, name, 'done', report, 'report', now=NOW,
+            persist_event=lambda **event: events.append(event['detail']),
+            comment=comment, create_evidence=None if case == 'no-writer' else writer,
+            schedule_teardown=teardown.append)
+        errors.extend(problems)
+    assert teardown == [name, name]
+    assert set(board.glob('*.json')) == before
+    if case == 'other-board':
+        assert {f: f.read_text() for f in (tmp_path / 'second').iterdir()} == before_second
+    comments = json.loads(parent.read_text()).get('comments', [])
+    if case == 'valid':
+        assert not errors
+        assert saved['report_evidence']['state'] == 'posted'
+        assert len(comments) == 1 and len(comments[0]['body']) <= 600
+        assert receipt['item'] in comments[0]['body']
+    else:
+        assert [len(c['body']) for c in comments] == []
+        assert len(errors) == 2 and all('evidence UNKNOWN' in e for e in errors)
+        assert len(events) == 2 and all('evidence UNKNOWN' in e and len(e) <= 600 for e in events)
+
+
 @pytest.mark.parametrize('repo_size, oversized', [(105, False), (200, False), (200, True)])
 def test_fallback_event_preserves_pointer_or_reports_unknown_and_tears_down(tmp_path, repo_size, oversized):
     rec = _rec(tmp_path, spawned_by='worker', publication={

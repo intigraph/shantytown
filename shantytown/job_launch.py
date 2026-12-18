@@ -246,6 +246,9 @@ def for_card(root, card):
             or spec['workspace'] != card.workspace or spec['controller_root'] != str(Path(root).resolve())
             or spec['harness'] != card.harness):
         raise IdentityError('job launch capability changed since admission')
+    from . import investigate_alert
+    if investigate_alert.verify_slot(spec, rec):
+        investigate_alert.check_job(Path(root), rec)
     return spec, digest
 
 
@@ -520,9 +523,14 @@ def execute(spec):
     if maximum == resource.RLIM_INFINITY or maximum > 1048576:
         raise IdentityError('cannot bound inherited file descriptors')
     from .job_forgejo_auth import protected_environment
-    credentials = protected_environment(spec)
     from .credentials import protected_payloads, materialize
-    generic_payloads = protected_payloads(spec)
+    from .investigate_alert import verify_slot
+    if verify_slot(spec):
+        # A dedicated, single-use slot has no controller credential deliveries.
+        credentials, generic_payloads = {}, {}
+    else:
+        credentials = protected_environment(spec)
+        generic_payloads = protected_payloads(spec)
     if set(generic_payloads) & {'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}:
         credentials = {}
     argv = list(spec['argv'])

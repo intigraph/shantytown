@@ -12,7 +12,7 @@ from shantytown import cli
 from shantytown import ephemeral as eph
 from shantytown import pr_events as pe
 
-from test_ephemeral import _st, store  # noqa: F401
+from test_ephemeral import _st, codex_store, store  # noqa: F401
 
 @pytest.fixture(autouse=True)
 def no_discovery(monkeypatch):
@@ -56,6 +56,367 @@ def _write(path, *events):
     path.write_text("".join((e if isinstance(e, str) else json.dumps(e)) + "\n"
                             for e in events))
     return path
+
+
+# --- investigate alert events
+
+def _alert_hint(item='it-1', fingerprint='0123456789ab'):
+    import hashlib
+    identity = dict(version=1, item=item, fingerprint_kind='escalation-bridge',
+                    fingerprint=fingerprint, onset_utc='2026-01-01T00:00:00Z')
+    # Any 64-hex producer ID: shantytown never derives or recomputes it.
+    return dict(reason='investigate-unacked', job='triage', alert_identity=identity,
+                revision=1, event_id=hashlib.sha256(fingerprint.encode()).hexdigest())
+
+
+def _intents(root, event, suffix='.json'):
+    from shantytown.investigate_alert import episode_key
+    return root / 'alert-intents' / (episode_key(event['alert_identity']) + suffix)
+
+
+@pytest.mark.parametrize('bad', [dict(repo='o/n'), dict(pr=None), dict(job='review'),
+                                 dict(alert_identity=None), dict(revision=True),
+                                 dict(reason='ci-red'), dict(event_id='0' * 63),
+                                 dict(reason='investigate-alert', observed_ns=1)])
+def test_alert_hint_refuses_conflicting_fields(bad):
+    with pytest.raises(ValueError):
+        pe.parse(json.dumps(_alert_hint() | bad))
+
+
+@pytest.mark.parametrize('case', ['fire', 'queued', 'expired', 'lost-intent', 'switched-board',
+                                  'acked', 'stale', 'wrong-owner', 'wrong-graph', 'duplicate',
+                                  'unsafe', 'early', 'wire', 'changed-onset', 'moved-item'])
+def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
+    import time
+    from types import SimpleNamespace
+
+    root, _, launched, _, _ = codex_store
+    with (root / 'shantytown.toml').open('a') as config:
+        config.write('triage = "codex"\n')
+    tracker = cli._tracker(cli._parse_args(['--root', str(root), 'agent', 'spawn', '--list']))
+    item = SimpleNamespace(id='it-1', status='open', assignee='other' if case == 'wrong-owner' else 'ops',
+                           revision=3, priority=2, issue_type='task')
+    board = dict(graph='board')
+    monkeypatch.setattr(tracker, 'prove_store', lambda: SimpleNamespace(**board), raising=False)
+    monkeypatch.setattr(tracker, 'get', lambda _: item)
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    (root / 'alert-intents').mkdir(mode=0o700)
+    event = _alert_hint()
+    identity = event['alert_identity']
+    row = dict(kind=identity['fingerprint_kind'], fingerprint=identity['fingerprint'],
+               startsAt=identity['onset_utc'], item='it-1', keeper='ops', active=True,
+               sre_action='investigate', firing=True, ack_state='known', acked=case == 'acked',
+               ack_window_s=10**10 if case == 'early' else 60, suppressed=False,
+               adopted=False, test=False, canary=False)
+    if case == 'changed-onset':
+        row['startsAt'] = '2026-01-01T00:00:01Z'
+    if case == 'moved-item':
+        row['item'] = 'it-2'
+    now = time.time_ns()
+    generation = dict(graph='other' if case == 'wrong-graph' else 'board', complete=True,
+                      alerts=[row, row] if case == 'duplicate' else [row],
+                      observed_ns=now - (601 * 10**9 if case == 'stale' else 0))
+    path = root / 'investigate-alert.json'
+    path.write_text(json.dumps(generation))
+    path.chmod(0o666 if case == 'unsafe' else 0o600)
+    action = event
+    if case == 'wire':
+        # A producer wire shape is the producer's contract, never accepted here.
+        action = dict(event, reason='investigate-alert', item='it-1', observed_ns=now,
+                      alert_identity=[row['kind'], row['fingerprint'], row['startsAt']])
+    stream = _write(tmp_path / 'events', action, dict(action, revision=2))
+    args = ('--drain-events', str(stream), '--investigate-alerts')
+    if case not in ('fire', 'queued', 'expired', 'lost-intent', 'switched-board'):
+        assert _st(root, *args) != cli.OK
+        assert not launched and not eph.tickets(root)
+        assert not list((root / 'alert-intents').iterdir())
+        return
+    if case in ('queued', 'expired', 'lost-intent', 'switched-board'):
+        original = eph.routing
+        monkeypatch.setattr(eph, 'routing', lambda p: dict(original(p), cap=0))
+        assert _st(root, *args) == cli.OK
+        assert len(eph.tickets(root)) == 1 and not launched
+        monkeypatch.setattr(eph, 'routing', original)
+        assert _st(root, '--drain') == cli.OK
+        assert not launched
+        if case == 'expired':
+            # The capacity hold outlived the queue TTL before the replay.
+            claim = eph.claim_next
+            monkeypatch.setattr(eph, 'claim_next', lambda r, **kw: claim(
+                r, **dict(kw, now=kw['now'] + eph.QUEUE_TTL_S + 1)))
+        if case == 'lost-intent':
+            _intents(root, action).unlink()
+            assert _st(root, *args) == cli.CANNOT_TELL
+            assert not launched and not eph.records(root)
+            return
+        if case == 'switched-board':
+            # Another board reuses the item ID and publishes a matching snapshot.
+            board['graph'] = 'board-2'
+            path.write_text(json.dumps(dict(generation, graph='board-2')))
+            path.chmod(0o600)
+            assert _st(root, *args) == cli.CANNOT_TELL
+            assert not launched and not eph.records(root)
+            assert len(eph.tickets(root)) == 1
+            return
+    for _ in range(2):
+        assert _st(root, *args) == cli.OK
+    job, = eph.records(root)
+    assert job['request_id'] == action['event_id']
+    assert job['recruit']['requester'] == 'chaski'
+    assert len(launched) == 1 and not eph.tickets(root)
+
+    assert job['alert_graph'] == 'board'
+    moved = dict(action, alert_identity=dict(action['alert_identity'], item='it-2'))
+    for replay in (moved, dict(action, event_id='f' * 64)):
+        _write(stream, replay)
+        assert _st(root, *args) == cli.CANNOT_TELL
+    _write(stream, action)
+    _intents(root, action, '.job.json').unlink()
+    assert _st(root, *args) == cli.CANNOT_TELL
+    assert len(launched) == 1 and not eph.tickets(root)
+
+
+def test_disabled_alerts_never_touch_forge_or_settle(store, tmp_path, monkeypatch, capsys):
+    from shantytown import pr_triage
+    root, _, launched = store
+    def fail(*args, **kwargs):
+        pytest.fail('alert reached PR handling')
+    monkeypatch.setattr(pr_triage, 'discover', fail)
+    monkeypatch.setattr(cli, '_spawn_api', fail)
+    path = _write(tmp_path / 'alerts', _alert_hint(), _alert_hint('it-2', 'abcdef012345'))
+    for _ in range(2):
+        assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+        assert 'holding 2 investigate alert' in capsys.readouterr().err
+    assert not launched and not eph.tickets(root) and not pe.settled(root)
+
+
+def test_alert_history_and_input_cannot_mask_pr_replay(store, tmp_path):
+    root, _, launched = store
+    a, b = _alert_hint(), _alert_hint('it-2', 'abcdef012345')
+    ledger = pe.ledger_path(root)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    _write(ledger, dict(a, outcome='admitted'), dict(b, outcome='spawning'))
+    path = _write(tmp_path / 'mixed', a, _ev(), b)
+    for _ in range(2):
+        assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+    assert set(pe.settled(root)) == {_ev()['event_id']}
+    assert not pe.attempted(root).keys() & {a['event_id'], b['event_id']}
+    assert len(launched) == 1 and not eph.tickets(root)
+
+
+@pytest.mark.parametrize('late_ack,unproven', [
+    (False, None), (True, None), (False, 'summary'), (False, 'child'), (False, 'rebound'),
+    (False, 'wrong_parent'), (False, 'assigned'), (False, 'other-board'),
+    (False, 'board-after-child'),
+])
+def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch, late_ack, unproven):
+    from shantytown.investigate_alert import build_ticket
+    root, _, launched, _, _ = codex_store
+    from shantytown.investigate_alert import check_intent
+    event = _alert_hint()
+    calls = []
+
+    def current(item):
+        calls.append(item)
+        now = 1800000000000000000
+        owner = dict(item=item, episode=event['event_id'], revision=2, open=True,
+                     reportable=True, keeper='ops', assignee='ops', graph='board')
+        row = dict(identity=event['alert_identity'], keeper='ops', complete=True,
+                   unique=True, firing=True, ack_known=True, owner_open=True,
+                   acked=late_ack and len(calls) >= 3, suppressed=False, adopted=False,
+                   test=False, canary=False, observed_ns=now, ack_deadline_ns=now-1,
+                   sre_action='investigate')
+        return owner, row, now, 100
+
+    (root / 'alert-intents').mkdir(mode=0o700)
+    ticket, intent = build_ticket(event, authenticate=cli._spawn_actor,
+                                  role_of=lambda _: 'administrator',
+                                  harness='codex', priority=1, now=10)
+    with eph.lock(root):
+        check_intent(root, ticket, authenticate=cli._spawn_actor,
+                     role_of=lambda _: 'administrator', read_current=current, reserve=True)
+        eph.enqueue(root, ticket)
+        eph.release(root, ticket['id'])
+    queued, = eph.tickets(root)
+    # Exercise the spawn consumer with fixture intent and the intercepted
+    # launcher. The live queue continues to hold all alert tickets.
+    ns = cli._parse_args(['--root', str(root), 'agent', 'spawn', '--ephemeral',
+                          '--job', 'triage', '--item', queued['item'], '--harness', 'codex'])
+    ns.root = root
+    ns._ticket = queued
+    ns._alert_reader = current
+    from shantytown import spawn_preflight
+    with (root / 'shantytown.toml').open('a') as config:
+        config.write('\n[[credentials]]\nname="SHANTY_FORGE_TOKEN_FILE"\n'
+                     'source="env:MISSING_FIXTURE_SOURCE"\ndeliver="file"\nto=["jobs"]\n')
+    checked = []
+    original_preflight = spawn_preflight.credential_presence
+
+    def preflight(rows):
+        checked.append(rows)
+        return original_preflight(rows)
+
+    monkeypatch.setattr(spawn_preflight, 'credential_presence', preflight)
+    monkeypatch.setattr(cli, '_request_forge', lambda *a, **k: pytest.fail('Forge lookup'))
+    outcome = cli._cmd_spawn(ns)
+    assert checked == [()]
+    if late_ack:
+        assert outcome != cli.OK
+        assert len(calls) == 3 and not launched and not eph.records(root)
+        return
+    assert outcome == cli.OK
+    job, = eph.records(root)
+    assert len(launched) == 1
+    assert job['requester'] == 'pool'
+    assert job['spawned_by'] == 'boss'
+    assert job['recruit']['requester'] == 'chaski'
+    assert job['source'] == job['recruit']['source'] == 'chaski:investigate-alert'
+    assert job['request_id'] == event['event_id']
+    from types import SimpleNamespace
+    from shantytown import investigate_alert, job_evidence
+    from shantytown.files import FilesTracker
+    prompt = cli._spawn_job_prompt(job)
+    assert 'NO ACK' in prompt and 'runbook' in prompt
+    assert event['alert_identity']['fingerprint'] in prompt
+    with pytest.raises(eph.Refused):
+        investigate_alert.check_job(root, job, reserve=True)
+    assert job['alert_graph'] == 'board'
+    board = root / 'fixture-items'
+    board.mkdir()
+    original = board / 'it-1.json'
+    original.write_text(json.dumps(dict(assignee='ops')))
+    graphs = {board: 'board'}
+
+    def proven(path):
+        tracker = FilesTracker(path)
+        tracker.prove_store = lambda: SimpleNamespace(graph=graphs[path])
+        return tracker
+
+    selected = [board]
+    monkeypatch.setattr(cli, '_tracker', lambda a: proven(selected[0]))
+    create = cli._spawn_result_evidence(ns)
+    for change in (dict(item='other'), dict(request_id='0' * 64), dict(ticket='changed'),
+                   dict(spawned_by='other'), dict(source=None)):
+        with pytest.raises(eph.Refused):
+            create(job | change, 'must never post')
+    assert 'comments' not in json.loads(original.read_text())
+    summary = 'Observed two failures ' + '測' * 6000
+    eph.record_result(root, job['name'], 'done', summary, 'report', 20)
+
+    def deliver():
+        return job_evidence.deliver(root, job['name'], create=create,
+                                    comment=cli._spawn_item_comment(ns))
+
+    if unproven in ('other-board', 'board-after-child'):
+        # A second board with the same item ID: the tracker switched after launch.
+        second = root / 'second-items'
+        second.mkdir()
+        twin = second / 'it-1.json'
+        twin.write_text(json.dumps(dict(assignee='ops')))
+        graphs[second] = 'board-2'
+        if unproven == 'other-board':
+            selected[0] = second
+        else:
+            post_summary = job_evidence.summary
+
+            def switch(*args):
+                selected[0] = second
+                return post_summary(*args)
+
+            monkeypatch.setattr(job_evidence, 'summary', switch)
+        for _ in range(2):
+            with pytest.raises((eph.Refused, RuntimeError)):
+                deliver()
+        assert set(second.iterdir()) == {twin}
+        assert json.loads(twin.read_text()) == dict(assignee='ops')
+        assert 'comments' not in json.loads(original.read_text())
+        children = set(board.glob('*.json')) - {original}
+        assert len(children) == int(unproven == 'board-after-child')
+        return
+
+    if unproven == 'rebound':
+        # Simulate a ledger edit after the child was verified, before the summary.
+        write_child = create
+
+        def create(record, body):
+            child = write_child(record, body)
+            eph.write(root, eph.read(root, job['name']) | dict(item='other'))
+            return child
+
+        for _ in range(2):
+            with pytest.raises(eph.Refused):
+                deliver()
+        assert 'comments' not in json.loads(original.read_text())
+        [child_path] = set(board.glob('*.json')) - {original}
+        assert json.loads(child_path.read_text())['parent'] == job['item']
+        return
+    if unproven:
+        from shantytown import work_item
+        if unproven == 'summary':
+            monkeypatch.setattr(work_item, 'comment_verified', lambda *args: False)
+        elif unproven == 'wrong_parent':
+            create_item = FilesTracker.create
+
+            def wrong_parent(tracker, title, **fields):
+                return create_item(tracker, title, **(fields | dict(parent='other')))
+
+            monkeypatch.setattr(FilesTracker, 'create', wrong_parent)
+        else:
+            from dataclasses import replace
+            read = work_item.exact
+
+            def stale_child(tracker, item):
+                observed = read(tracker, item)
+                if item == job['item']:
+                    return observed
+                if unproven == 'assigned':
+                    return replace(observed, assignee='ops')
+                return replace(observed, description='stale')
+
+            monkeypatch.setattr(work_item, 'exact', stale_child)
+            create = cli._spawn_result_evidence(ns)
+        with pytest.raises(RuntimeError, match='readback unproven'):
+            deliver()
+        assert eph.read(root, job['name'])['report_evidence']['state'] == 'unknown'
+        with pytest.raises(RuntimeError, match='UNKNOWN'):
+            deliver()
+        assert len(json.loads(original.read_text()).get('comments', [])) == int(unproven == 'summary')
+        [child_path] = set(board.glob('*.json')) - {original}
+        child = json.loads(child_path.read_text())
+        assert child['status'] == 'closed' and not child.get('assignee')
+        return
+    for _ in range(2):
+        result = deliver()
+        assert result['report_evidence']['state'] == 'posted'
+    parent = json.loads(original.read_text())
+    assert parent['assignee'] == 'ops'
+    [comment] = parent['comments']
+    receipt = result['report_evidence']
+    assert receipt['kind'] == 'child'
+    assert comment['body'] == job_evidence.summary(result, receipt['item'])
+    assert len(comment['body']) <= 600 and summary not in comment['body']
+    assert f"Evidence: {receipt['item']}." in comment['body']
+    [child_path] = set(board.glob('*.json')) - {original}
+    assert child_path.stem == receipt['item']
+    child = json.loads(child_path.read_text())
+    assert child['parent'] == job['item'] == event['alert_identity']['item']
+    assert child['status'] == 'closed' and child['close_reason'] and not child.get('assignee')
+    assert child['description'] == f"Investigate alert episode {event['event_id']}\n" + eph.report_text(result)
+    assert summary in child['description']
+    result['report_evidence']['state'] = 'created'
+    eph.write(root, result | dict(item='other'))
+    with pytest.raises(eph.Refused):
+        job_evidence.deliver(root, job['name'], create=create,
+                             comment=lambda *_: pytest.fail('redirected receipt'))
+    assert not (board / 'other.json').exists()
+
+
+def test_hand_spawn_has_no_alert_source(store):
+    root, _, launched = store
+    assert _st(root, '--ephemeral', '--job', 'triage', '--item', 'it-1') == cli.OK
+    job, = eph.records(root)
+    assert len(launched) == 1
+    assert 'source' not in job and 'recruit' not in job and job['request_id'] is None
 
 
 # --- the contract -----------------------------------------------------------

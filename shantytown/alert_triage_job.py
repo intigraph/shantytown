@@ -33,6 +33,7 @@ and scoped read-only escalation-poller projection. A home path is YOUR job home,
 not a crew/controller home. Never search for, copy or borrow credentials/keys.
 Missing read or original-item report authority means BLOCKED, not a fallback.
 
+Read the alert runbook and measure the cause. Never edit alert rules.
 Match the exact episode onset and full alert labels from both evidence sources.
 For escalation-bridge fingerprints use SHA256 of sorted label key=value pairs
 joined by |, first 12 lowercase hex characters. Alertmanager-native fingerprints
@@ -89,6 +90,13 @@ def alert_input(value):
     return value
 
 
+def frozen_prompt(alert):
+    alert_input(alert)
+    return (CONTRACT + "\nRead the alert runbook and measure the condition. "
+            "Report the measurements with the cause.\nFROZEN ALERT INPUT:\n"
+            + encoded(alert).decode())
+
+
 def compile_bindings(identity, launch, source):
     """Return renderer-compatible bindings and proof, without mutating inputs."""
     alert = alert_input(source)
@@ -102,15 +110,23 @@ def compile_bindings(identity, launch, source):
     if (not isinstance(request, dict) or set(request) != {
             'job', 'item', 'repo', 'pr', 'checkout', 'head', 'request_id'}
             or request['job'] != 'triage' or request['item'] != alert['item']
-            or any(request[key] is not None for key in ('repo', 'pr', 'checkout', 'head', 'request_id'))
+            or any(request[key] is not None for key in ('repo', 'pr', 'checkout', 'head'))
             or launch['review'] is not None):
         raise IdentityError('triage must bind only the original alert carrier')
+    if request['request_id'] is not None:
+        # The producer owns the request ID. The controller reservation binds
+        # it to this episode before launch, so only its form is checked here.
+        from .investigate_alert import episode
+        episode(alert)
+        if (not isinstance(request['request_id'], str)
+                or not re.fullmatch(r'[0-9a-f]{64}', request['request_id'])):
+            raise IdentityError('triage request ID must be a 64-hex producer ID')
     argv = launch['argv']
     if (not isinstance(argv, list) or len(argv) < 2
             or argv[-1] != PROMPT_MARKER or argv.count(PROMPT_MARKER) != 1
             or any(not isinstance(arg, str) or PROMPT_MARKER in arg for arg in argv[:-1])):
         raise IdentityError('one exact final argv prompt marker required')
-    prompt = CONTRACT + '\nFROZEN ALERT INPUT:\n' + encoded(alert).decode()
+    prompt = frozen_prompt(alert)
     extra = dict(launch, argv=[*argv[:-1], prompt])
     validate_manifest(dict(identity, **extra), principal)
     try:

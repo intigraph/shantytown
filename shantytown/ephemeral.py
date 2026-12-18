@@ -1469,7 +1469,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                pid: int | None = None, pid_alive: Callable[[int], bool] = _pid_alive,
                harness_caps: dict | None = None, shares: dict | None = None,
                job_caps: dict | None = None,
-               disk_hold: str = "", skip=()) -> tuple[dict | None, list[str]]:
+               disk_hold: str = "", skip=(), alert_ids=None) -> tuple[dict | None, list[str]]:
     """Recover interrupted claims, then claim the best routed ticket (track
     share, priority, age; within its harness's capacity) whose item is open, if
     a slot is free. Caller holds lock().
@@ -1477,6 +1477,12 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     item_state(item) answers "open", "closed", "missing" or "unknown". Closed and
     missing tickets are dropped, never launched; unknown ones stay queued and are
     skipped this pass, so a tracker hiccup does not lose work."""
+    from .investigate_alert import alert_ticket
+    def selected(ticket):
+        if alert_ids is None:
+            return not alert_ticket(ticket)
+        return alert_ticket(ticket) and ticket["id"] in alert_ids
+
     lines = []
     claimed = {t["id"] for t in tickets(root) if t.get("state") == CLAIMED}
     # A claimed ticket whose job was archived must still read as launched.
@@ -1484,6 +1490,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         root, include_archive=bool(claimed), where=lambda row: row.get("ticket") in claimed)
         if r.get("ticket")}
     for t in tickets(root):
+        if not selected(t):
+            continue
         if t.get("state") != CLAIMED:
             continue
         if t["id"] in launched:
@@ -1501,6 +1509,11 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                 release(root, t["id"], recovered=True)
                 lines.append(f"{t['id']}: claimer gone before launch; back in the queue")
     for t in tickets(root):
+        # An alert ticket keeps an exclusive intent reservation. Expiring the
+        # ticket would leave that reservation behind and hold every replay, so
+        # a capacity hold keeps it queued for the next fresh recheck.
+        if not selected(t) or alert_ids is not None:
+            continue
         if t.get("state") == QUEUED and now - t["enqueued_at"] >= QUEUE_TTL_S:
             lines.append(drop(root, t["id"], "expired after 24h", now))
     pool = pool_state(root)
@@ -1509,7 +1522,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     if disk_hold:
         # Claiming would only bounce off plan()'s disk gate and requeue.
         return None, lines + [disk_hold + "; nothing launched"]
-    candidates = route(tickets(root), live(root), cap=cap,
+    # Disabling alerts must also hold existing claims and queued tickets.
+    candidates = route([t for t in tickets(root) if selected(t)], live(root), cap=cap,
                        harness_caps=harness_caps or {}, shares=shares or {},
                        job_caps=job_caps or {})
     for t in candidates:
@@ -4503,10 +4517,16 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     wake returns True (delivered), False (not typed) or None (typed, submit
     unconfirmed); the text it is given is wake_text, never the summary."""
     problems = []
-    if rec.get('report_evidence', {}).get('item'):
-        from .job_evidence import summary
+    from .job_evidence import requires_alert_evidence, summary
+    alert = requires_alert_evidence(rec)
+    receipt = rec.get('report_evidence') or {}
+    if alert and receipt.get('state') != 'posted':
+        # A refusal can precede the first receipt. Never publish the full
+        # report or advertise an unverified child through the fallback.
+        text = "Result evidence UNKNOWN. Inspect the job ledger."
+    elif receipt.get('item'):
         try:
-            text = summary(rec, rec['report_evidence']['item'])
+            text = summary(rec, receipt['item'])
         except ValueError:
             # A pointer too large for delivery must not also prevent teardown.
             text = "Result evidence UNKNOWN. Inspect the job ledger."
@@ -4559,7 +4579,7 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
                 problems.append(f"live wake of spawner {to} NOT delivered; "
                                 "the durable event is pending")
     try:
-        if not rec.get("report_evidence"):
+        if not alert and not receipt:
             comment(rec["item"], text)
     except Exception as exc:  # noqa: BLE001
         problems.append(f"item comment NOT written ({type(exc).__name__}: {str(exc)[:120]})")
@@ -5168,6 +5188,10 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     problems = evidence_problems + notify(rec, persist_event=persist_event, comment=comment,
                       card_of=card_of, is_up=is_up, wake=wake,
                       assignee_of=assignee_of)
+    if create_evidence is None:
+        from .job_evidence import requires_alert_evidence
+        if requires_alert_evidence(rec):
+            problems.append("report evidence UNKNOWN (missing writer)")
     schedule_teardown(name)
     return rec, problems
 

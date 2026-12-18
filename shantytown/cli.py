@@ -2209,6 +2209,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--recruit", action="store_true",
                          help="fill free pool slots from ranked ready work as queued task "
                               "tickets ([ephemeral] recruit); job ends and drains run this")
+    sp.add_argument("--investigate-alerts", action="store_true",
+                    help="with --drain-events, verify alert triage against investigate-alert.json")
     sp.add_argument("--event", type=Path, default=None, metavar="JSONL",
                     help="with --recruit: the ready-work event that triggered it, recorded "
                          "as the trigger")
@@ -5424,21 +5426,20 @@ def _forge_full_name(slug: str) -> str | None:
     return name if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name) else None
 
 
-def _spawn_item_comment(a, actor=None):
-    """The item-comment leg. `actor` names the ephemeral job a result comment
-    is written for: st's controller may record it (a refused launch), but job
-    writes carry the job identity."""
+def _post_item_comment(tracker, item_id, body, actor):
     from .work_item import _comments, exact, comment_verified
+    exact(tracker, item_id)
+    with _declared_actor(tracker, actor):
+        receipt = _comments(tracker, item_id, body)
+    if not comment_verified(tracker, item_id, body, receipt):
+        raise RuntimeError("item comment readback unproven")
 
+
+def _spawn_item_comment(a, actor=None):
     def comment(item_id, body):
         # Built HERE, not before: a tracker that cannot be reached must cost
         # only the comment leg, never the event or the teardown (notify()).
-        tracker = _tracker(a)
-        exact(tracker, item_id)
-        with _declared_actor(tracker, actor):
-            receipt = _comments(tracker, item_id, body)
-        if not comment_verified(tracker, item_id, body, receipt):
-            raise RuntimeError("item comment readback unproven")
+        _post_item_comment(_tracker(a), item_id, body, actor)
     return comment
 
 
@@ -5463,9 +5464,10 @@ def _declared_actor(tracker, actor):
 def _spawn_result_evidence(a):
     from .work_item import exact
 
-    def create(rec, body):
+    def create(rec, body, tracker=None):
         from .job_evidence import EVIDENCE_WRITE_TIMEOUT_S
-        tracker = _tracker(a)
+        if tracker is None:
+            tracker = _tracker(a)
         # Some adapters silently ignore status on create, leaving work in triage.
         if not getattr(tracker, '_supports_closed_children', False):
             raise RuntimeError('tracker cannot create closed evidence children')
@@ -5488,7 +5490,44 @@ def _spawn_result_evidence(a):
                 or observed.description != body):
             raise RuntimeError('report evidence readback unproven')
         return child.id
-    return create
+
+    class EvidenceWriter:
+        def __call__(self, rec, body):
+            from .job_evidence import requires_alert_evidence
+            if not requires_alert_evidence(rec):
+                return create(rec, body)
+            # One proven tracker carries the write and its readback.
+            tracker = self.board(rec)
+            item = create(rec, self.alert_body(rec, body), tracker)
+            return self.verify(rec, item, body, tracker)
+
+        @staticmethod
+        def board(rec):
+            from .investigate_alert import check_board
+            return check_board(a.root, rec, _tracker(a))
+
+        @staticmethod
+        def alert_body(rec, body):
+            from .investigate_alert import check_job
+            check_job(a.root, rec)
+            return f"Investigate alert episode {rec['request_id']}\n" + body
+
+        def post_summary(self, rec, body):
+            _post_item_comment(self.board(rec), rec['item'], body, rec['name'])
+
+        def verify(self, rec, item, body, tracker=None):
+            from .work_item import evidence_parent_verified
+            expected = self.alert_body(rec, body)
+            tracker = self.board(rec) if tracker is None else tracker
+            exact(tracker, rec['item'])
+            observed = exact(tracker, item)
+            if (item == rec['item'] or observed.status != 'closed'
+                    or observed.description != expected or observed.assignee
+                    or not evidence_parent_verified(tracker, item, rec['item'])):
+                raise RuntimeError('report evidence readback unproven')
+            return item
+
+    return EvidenceWriter()
 
 
 def _spawn_item_assignee(a):
@@ -5766,6 +5805,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           require_verified=policy.require_verified_identity, admit=eph.JOB_MANAGERS)
             return _spawn_recruit(a, policy, cfg)
         if getattr(a, "drain_events", None) is not None:
+            a._drain_alerts = lambda events: _drain_alerts(a, events, policy, role_of)
             return _spawn_drain_events(a)
         if getattr(a, "approve_workflow", None):
             from . import workflow_approval
@@ -6079,11 +6119,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 print(f"  ⚠ {p}", file=sys.stderr)
             print(f"  stopped {a.stop}; worktree {rec.get('workspace_teardown', '?')}")
             return OK
+        from . import investigate_alert
+        alert_bound = ticket is not None and investigate_alert.alert_ticket(ticket)
         retry_of, attempt = None, 1
         if a.retry:
             old = eph.read(a.root, a.retry)
             if old is None:
                 raise eph.Refused(f"no ephemeral job named {a.retry}")
+            if investigate_alert.alert_ticket(old):
+                raise eph.Refused("alert triage requires a fresh event recheck")
             attempt = int(old.get("attempt", 1)) + 1
             if attempt > eph.MAX_ATTEMPTS:
                 raise eph.Refused(f"{a.retry} already ran {attempt - 1} attempts; "
@@ -6117,7 +6161,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                               limit=getattr(a, "limit", None), tags=getattr(a, "tags", None),
                               track=getattr(a, "track", None))
             import dataclasses
-            req = dataclasses.replace(req, forge=_request_forge(req, policy, cfg=cfg))
+            if alert_bound:
+                # Only the protected queue consumer may supply the independent
+                # intent. Neither argv nor ticket attribution grants authority.
+                alert_reader = getattr(a, "_alert_reader", None)
+                intent = investigate_alert.check_intent(
+                    a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
+                    read_current=alert_reader)
+                req = investigate_alert.bind_request(
+                    req, ticket, intent,
+                    authenticate=_spawn_actor, role_of=role_of)
+            else:
+                req = dataclasses.replace(req, forge=_request_forge(req, policy, cfg=cfg))
             expected_forge = getattr(a, "_event_forge", (ticket or {}).get("forge", req.forge))
             if req.forge != expected_forge:
                 raise eph.Refused("event forge does not match checkout")
@@ -6237,7 +6292,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
 
         if refusal := _spawn_checkout_refusal(req):
             raise eph.Refused(refusal)
-        credential_reason, credential_unknown = spawn_preflight.credential_presence(cfg.credentials)
+        if alert_bound and preflight_overrides:
+            raise eph.Refused("alert triage does not admit preflight overrides")
+        # Alert reads and reporting require independently provisioned routes.
+        # Generic jobs credentials (including Forge) are never their source.
+        credential_reason, credential_unknown = spawn_preflight.credential_presence(
+            () if alert_bound else cfg.credentials)
         spawn_preflight.admit("credential", credential_reason, preflight_overrides)
         if credential_unknown:
             print("  note: credential resolver payload presence UNKNOWN for "
@@ -6512,8 +6572,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["supersedes"] = workflow_supersedes
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
-                if (ticket.get("requester") == pool_requester
-                        and (ticket.get("recruit") or {}).get("source") == chase_source):
+                if alert_bound:
+                    proven = investigate_alert.check_intent(
+                        a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
+                        read_current=alert_reader)
+                    investigate_alert.attribute_job(rec, ticket, proven["graph"])
+                elif (ticket.get("requester") == pool_requester
+                      and (ticket.get("recruit") or {}).get("source") == chase_source):
                     rec["recruit"] = ticket["recruit"]
                     rec["source"] = chase_source
             if after_report:
@@ -6668,6 +6733,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # the source checkout before the prompt is built (aegis-za4f).
             print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
             return OK
+        if alert_bound:
+            investigate_alert.check_job(a.root, rec, reserve=True)
         if uid_launch:
             # Staged by the operator under the target UID. Never copy the
             # controller's credentials or equip it with the crew's MCP kit.
@@ -6939,6 +7006,10 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
 
 
 def _spawn_job_prompt(rec):
+    from . import investigate_alert
+    if investigate_alert.alert_ticket(rec):
+        from .alert_triage_job import frozen_prompt
+        return frozen_prompt(investigate_alert.job_identity(rec))
     from . import pr_events as pe
     if not rec.get("external_thread"):
         return _spawn_main_red_prompt(rec)
@@ -7100,6 +7171,67 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
           f"{ticket['track']}), queued #{ahead + 1} by priority; "
           f"{over}. It launches when a job ends; `st agent spawn --list` shows the queue.")
     return OK
+
+
+def _drain_alerts(a, events, policy, role_of):
+    from . import ephemeral as eph, investigate_alert as alerts
+    from .work_item import exact
+
+    if not a.investigate_alerts or a.dry_run:
+        print(f"  holding {len(events)} investigate alert(s): admission disabled", file=sys.stderr)
+        return CANNOT_TELL
+    tracker = _tracker(a)
+    readers = {}
+    rc = OK
+    def episode_of(rec):
+        try:
+            return alerts.episode_key(rec["alert_event"]["alert_identity"])
+        except Exception:  # noqa: BLE001 — a damaged record never matches a replay
+            return None
+
+    with eph.lock(a.root):
+        launched = {episode_of(job): job for job in eph.records(a.root)
+                    if alerts.alert_ticket(job)}
+        queued = {episode_of(t): t for t in eph.tickets(a.root) if alerts.alert_ticket(t)}
+    for event in events:
+        try:
+            # Keyed by the local episode: the producer's ID is opaque, and the
+            # episode deliberately excludes the board item.
+            key = alerts.episode_key(event["alert_identity"])
+            if key in launched:
+                job = launched[key]
+                alerts.check_job(a.root, job)
+                if (job["item"] != event["alert_identity"]["item"]
+                        or job["request_id"] != event["event_id"]):
+                    raise eph.Refused("conflicting alert carrier")
+                continue
+            ticket = queued.get(key)
+            new = ticket is None
+            if new:
+                item = event["alert_identity"]["item"]
+                harness = eph.harness_for(eph.Request(job="triage", item=item), policy)
+                ticket, _ = alerts.build_ticket(
+                    event, authenticate=_spawn_actor, role_of=role_of, harness=harness,
+                    priority=exact(tracker, item).priority, now=time.time())
+            elif (ticket["alert_event"]["alert_identity"] != event["alert_identity"]
+                  or ticket["request_id"] != event["event_id"]):
+                raise eph.Refused("conflicting alert carrier")
+            reader = alerts.current_reader(a.root, tracker, ticket["alert_event"])
+            alerts.check_intent(a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
+                                read_current=reader, reserve=new)
+            if new:
+                with eph.lock(a.root):
+                    eph.enqueue(a.root, ticket)
+                queued[key] = ticket
+            readers[ticket["id"]] = reader
+        except Exception as error:
+            print(f"  holding investigate alert: {error}", file=sys.stderr)
+            rc = CANNOT_TELL
+    if readers:
+        result = _spawn_drain(a, policy, alert_readers=readers)
+        if result != OK:
+            return result
+    return rc
 
 
 def _spawn_pool(a, cfg, actor) -> int:
@@ -7264,6 +7396,15 @@ def _drain_events(a, discovery=None) -> int:
             if not a.dry_run:
                 pe.note_malformed(a.root, lid, problem, time.time())
             reported.add(lid)
+        # Partition before PR discovery, retries, head indexing or Forge access.
+        alerts = [e for e in events if pe.is_alert(e)]
+        if alerts:
+            result = a._drain_alerts(alerts)
+            if result != OK:
+                rc = result
+            events = [e for e in events if not pe.is_alert(e)]
+            if not events:
+                return rc
         from . import pr_triage
         pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
                    and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
@@ -8384,7 +8525,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     return OK
 
 
-def _spawn_drain(a, policy) -> int:
+def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     """Launch queued tickets while slots are free (aegis-cui). Run by the job
     end paths through eph.kick_drain; there is no poller. Each ticket goes
     through the full spawn path as its requester; see ephemeral.py for the
@@ -8392,7 +8533,7 @@ def _spawn_drain(a, policy) -> int:
     from . import ephemeral as eph
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
-    if not a.dry_run:
+    if alert_readers is None and not a.dry_run:
         with eph.lock(a.root):
             for ticket in eph.tickets(a.root):
                 if ticket.get("job") == "merge":
@@ -8415,7 +8556,7 @@ def _spawn_drain(a, policy) -> int:
         return OK
     rc = OK
     seen = set()
-    recruited = False
+    recruited = alert_readers is not None
     from . import disk as disk_mod
     while True:
         # Re-read every pass: each launch provisions a worktree, so the drain
@@ -8435,7 +8576,7 @@ def _spawn_drain(a, policy) -> int:
                 harness_caps=r["harness_caps"], shares=r["shares"],
                 job_caps=r["job_caps"], disk_hold=disk_hold,
                 item_state=lambda i: states[i] if i in states else _spawn_item_state(a, i),
-                skip=frozenset(seen))
+                skip=frozenset(seen), alert_ids=alert_readers)
         for note in notes:
             print(f"  queue: {note}", file=sys.stderr)
         for dropped in eph.dropped(a.root, time.time()):
@@ -8470,6 +8611,8 @@ def _spawn_drain(a, policy) -> int:
             ns.root, ns.registry = a.root, getattr(a, "registry", None)
             ns.repo = getattr(a, "repo", None)
             ns._ticket = ticket
+            if alert_readers is not None:
+                ns._alert_reader = alert_readers[ticket["id"]]
             out = _cmd_spawn(ns)
         except (Exception, SystemExit) as error:  # noqa: BLE001
             # One ticket's launch must never end the drain (aegis-za4f.16):

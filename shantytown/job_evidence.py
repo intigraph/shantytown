@@ -43,6 +43,11 @@ def authorship_failure(rec):
     return None
 
 
+def requires_alert_evidence(rec):
+    from . import investigate_alert
+    return investigate_alert.alert_ticket(rec) or investigate_alert.bound_triage(rec)
+
+
 def summary(rec, evidence):
     result = rec['result']
     ending = rec.get('end_publication') or {}
@@ -94,6 +99,20 @@ def deliver(root, name, *, create, comment):
     with ephemeral.run_lock(root, name):
         rec = ephemeral.read(root, name)
         receipt = rec.get('report_evidence')
+        # A recovered receipt must still belong to the original alert job.
+        # Verify before claiming a write or accepting an earlier receipt.
+        from . import investigate_alert
+        alert = requires_alert_evidence(rec)
+        if alert:
+            investigate_alert.check_job(root, rec)
+        if alert and receipt is not None and receipt['state'] == 'created':
+            # A restart may have outlived the original readback. Never recreate
+            # a child on recovery, even if the tracker cannot prove the edge.
+            item = receipt.get('item')
+            verify = getattr(create, 'verify', None)
+            if (receipt.get('kind') != 'child' or not isinstance(item, str) or not item
+                    or verify is None or verify(rec, item, ephemeral.report_text(rec)) != item):
+                raise ephemeral.Refused('alert evidence readback unproven')
         if receipt is None:
             receipt = {'state': 'creating', 'kind': 'child'}
             rec['report_evidence'] = receipt
@@ -112,11 +131,25 @@ def deliver(root, name, *, create, comment):
             if receipt['state'] == 'posted':
                 return ephemeral.read(root, name)
             raise RuntimeError('report evidence write UNKNOWN; inspect before retrying')
+        if alert:
+            # The child write and summary can straddle a restart or ledger edit.
+            # Never redirect the second write to a different parent.
+            current = ephemeral.read(root, name)
+            investigate_alert.check_job(root, current)
+            if current['item'] != rec['item'] or current['request_id'] != rec['request_id']:
+                raise ephemeral.Refused('alert evidence binding changed')
+            # The summary goes through the writer so it reaches the proven board.
+            post = getattr(create, 'post_summary', None)
+            if post is None:
+                raise ephemeral.Refused('alert summary writer unavailable')
         body = summary(rec, receipt['item'])
         receipt['state'] = 'posting'
         _save(root, name, receipt)
         try:
-            comment(rec['item'], body)
+            if alert:
+                post(rec, body)
+            else:
+                comment(rec['item'], body)
         except Exception as error:
             receipt.update(state='unknown', error=failure_class(error))
             _save(root, name, receipt)

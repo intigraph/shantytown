@@ -88,6 +88,22 @@ st agent                      one agent
                               · --report (by the agent) · --reap (tend) · --drain
                               · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)
                               · --drain-events FILE (chaski pr-lifecycle events and old/conflicted/red PR triage, idempotent).
+                              Add --investigate-alerts to admit non-PR triage from a protected
+                              investigate-alert.json in the controller root. The poller must
+                              atomically replace this root- or controller-owned file without
+                              group or other write access. Require a complete observation within
+                              600 seconds, the configured board graph and a unique active
+                              alert matching the request's fingerprint, onset and item.
+                              The item must be open and assigned to the observed keeper.
+                              Require a private controller-owned alert-intents directory (0700).
+                              Omit the flag to hold queued alerts. Replay the event to retry.
+                              Events must be normalized investigate-unacked job requests; the
+                              producer's own wire shape and event-ID scheme stay with it.
+                              Admission pins the proven board graph. Dequeue, the evidence
+                              child and the summary must reach that same board.
+                              A queued alert outlives the 24h queue TTL until replayed.
+                              A replay after launch must match the original item, request
+                              and stored job reservation. A mismatch holds the event.
                               · --close-superseded REPLACEMENT_PR --head SHA --summary REASON (guarded PR-triage closure).
                               docs/ephemeral-agents.md
   stop <agent> [--reason]     stop it, and RECORD that it was deliberate
