@@ -4776,7 +4776,7 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     """Only complete item/comment reads can establish a unique implicit PR."""
     from dataclasses import replace
     from . import ephemeral as eph
-    from .task_publication import linked_pr, pr_exclusion, pr_links
+    from .task_publication import linked_pr, pr_exclusion, pr_links, pr_owned
     from .work_item import _comments, _comment_body
     snapshot = getattr(a, "_spawn_item_snapshot", None)
     if req.job != "task" or not req.repo or req.pr is not None or snapshot is None:
@@ -4794,8 +4794,14 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
         bodies = [_comment_body(row) for row in rows]
         if any(body is None for body in bodies):
             raise ValueError("malformed comment")
-        texts.extend(bodies)
-        labelled.extend((f"comment {i}", body) for i, body in enumerate(bodies, 1))
+        from .precompact import CHECKPOINT_MARKER
+        # An auto-written checkpoint is a transcript scrape, not a handoff: the
+        # PR numbers in it are whatever the agent was reading, including other
+        # items' PRs, so it is never a binding source.
+        bound = [(i, body) for i, body in enumerate(bodies, 1)
+                 if not body.lstrip().startswith(CHECKPOINT_MARKER)]
+        texts.extend(body for _, body in bound)
+        labelled.extend((f"comment {i}", body) for i, body in bound)
     except Exception:
         # An advisory store failure does not stop ordinary source work. Do not
         # promote a partial snapshot to an implicit publication capability.
@@ -4807,8 +4813,20 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
     remote = parse_remote(git_origin(checkout) or "") if checkout else None
     host = remote[0] if remote else "github.com"
+    own = [r for r in eph.records(a.root, include_archive=True,
+                                  where=lambda row: row.get("item") == req.item)
+           if r.get("item") == req.item and r.get("repo") == req.repo]
+    job_prs = {r.get("pr") for r in own} | {(r.get("publication") or {}).get("pr") for r in own}
+    unowned = []
     number = linked_pr(req.repo, texts, gh=_spawn_api({"forge": req.forge}, cfg), host=host,
-                       despite_landed=bool(a._spawn_preflight_overrides.get("landed")))
+                       despite_landed=bool(a._spawn_preflight_overrides.get("landed")),
+                       owned=lambda info: pr_owned(info, req.item, job_prs=job_prs - {None},
+                                                   job_names={r.get("name") for r in own}),
+                       on_unowned=unowned.append)
+    for skipped in unowned:
+        print(f"  note: {req.repo}#{skipped} is linked from {req.item} but does not name it and no "
+              f"job for {req.item} recorded it; not bound (pass --pr {skipped} to bind it deliberately)",
+              file=sys.stderr)
     if number is None:
         return req, None
     sources = [label for label, text in labelled if number in pr_links(req.repo, text, host)]

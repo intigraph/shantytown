@@ -95,13 +95,41 @@ def refuse_landed_pr(repo, number, evidence):
                       "For deliberate follow-up work pass --despite-landed REASON")
 
 
-def linked_pr(repo, texts, *, gh, host="github.com", despite_landed=False):
+def names_item(text, item):
+    """Whether `text` names `item` as a whole ID: 'x-1' is not named by 'x-1.2' or 'x-12'."""
+    if not item or not isinstance(text, str):
+        return False
+    return re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(item)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9])",
+                     text) is not None
+
+
+def pr_owned(info, item, *, job_names=(), job_prs=()):
+    """Whether the forge's own PR proves it belongs to `item`.
+
+    A link in item text is only a mention: a task job bound to another item's
+    open PR because that PR's number appeared in an auto-written checkpoint
+    comment. Ownership comes from the PR itself (its title, body or head ref
+    names the item), from the ledger (a job for this item recorded that PR),
+    or from its head ref being the wt/<job> branch of a job for this item."""
+    head = (info.get('head') or {}).get('ref')
+    if any(names_item(info.get(key), item) for key in ('title', 'body')) or names_item(head, item):
+        return True
+    if info.get('number') in set(job_prs):
+        return True
+    return isinstance(head, str) and head.startswith('wt/') and head[3:] in set(job_names)
+
+
+def linked_pr(repo, texts, *, gh, host="github.com", despite_landed=False,
+              owned=None, on_unowned=None):
     """Resolve explicit PR links, never bare issue numbers or nearest matches.
 
     A link to a PR in another repository or forge is not this job's PR, so it
     is skipped rather than refused. Refusing it blocked new work on any item
     that mentioned a related PR elsewhere (a version pin, a diagnosis), with
-    no PR here to bind: the task starts a fresh branch instead."""
+    no PR here to bind: the task starts a fresh branch instead.
+
+    `owned(info)` decides whether an open PR belongs to the item. One that does
+    not is skipped the same way, and reported through `on_unowned(number)`."""
     links = set()
     for text in texts:
         links |= pr_links(repo, text, host)
@@ -120,6 +148,10 @@ def linked_pr(repo, texts, *, gh, host="github.com", despite_landed=False):
         if info.get('merged') is True and not despite_landed:
             refuse_landed_pr(repo, number, 'already merged')
         if info['state'] == 'open':
+            if owned is not None and not owned(info):
+                if on_unowned is not None:
+                    on_unowned(number)
+                continue
             opened.append(number)
     if len(opened) > 1:
         raise eph.Refused('item links several open PRs; pass an explicit --pr')
