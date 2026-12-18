@@ -2871,6 +2871,7 @@ edge to verify. Two dependents share one event for the same blocker revision.
 The drain checks the ready set, ownership and pool rules, then reads both
 items and the full blocker comment history. An open task, bug, feature or
 chore must have gone more than 24 hours without an update or comment.
+A blocker in the `later` or `icebox` lane is ineligible even if listed as ready.
 An external gate, a decision or a missing edge prevents admission.
 Incomplete reads leave the event pending. The ticket retains the pool
 launch identity and records `recruit.requester=chaski` with source

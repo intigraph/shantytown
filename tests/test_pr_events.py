@@ -2082,6 +2082,18 @@ def test_chase_no_fire(store, tmp_path, monkeypatch, kwargs, rc):
     assert eph.tickets(root) == [] and launched == []
 
 
+@pytest.mark.parametrize("lane", ["later", "icebox"])
+def test_chase_rechecks_parked_lane_even_when_listed_ready(store, tmp_path, monkeypatch, lane):
+    root, _, launched = store
+    row = _row(item="it-1")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _ready_ctx(monkeypatch, root, [row])
+    _chase_backend(monkeypatch, {**row, "lane": lane})
+    path = _write(tmp_path / "chase.jsonl", _chase())
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert eph.tickets(root) == [] and launched == []
+
+
 @pytest.mark.parametrize("field", ["dependency_count", "comments_total"])
 def test_chase_boolean_count_keeps_event_pending(store, tmp_path, monkeypatch, field):
     root, panes, launched = store
