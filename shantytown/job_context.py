@@ -187,12 +187,29 @@ def current_comments(tracker, item, timeout=2, *, snapshot=None):
 LEAD_COMMENT_BYTES = 2400
 
 
-def lead_comments(tracker, item, authors, timeout=2, *, snapshot=None):
-    """One exact-board read: filter authors before the newest-three bound.
+_CONTEXT = r"^\s*Context(\s|[:—–-]|$)"
 
-    A complete `snapshot` comment list (see current_comments) answers without
-    the query; the rows are projected exactly as the query would return them.
-    """
+
+def _select_lead_rows(rows, dispatcher, administrator):
+    rows.sort(key=lambda row: int(row["position"]), reverse=True)
+    if not dispatcher:
+        return rows[:3]
+    # Reserve a slot for each before filling with recent progress comments.
+    context = next((row for row in rows if row.get("author") == dispatcher
+                    and re.match(_CONTEXT, row["text"], re.I)), None)
+    checkpoint = next((row for row in rows if row.get("author") == administrator), None)
+    selected = [row for row in (context, checkpoint) if row is not None]
+    for row in rows:
+        if len(selected) == 3:
+            break
+        if row not in selected:
+            selected.append(row)
+    return sorted(selected, key=lambda row: int(row["position"]), reverse=True)
+
+
+def lead_comments(tracker, item, authors, timeout=2, *, snapshot=None,
+                  dispatcher=None, administrator=None):
+    """One exact-board read, or reuse the launch's complete comment list."""
     try:
         from . import work_context as wc
         from .seeds_plate import SEEDS, _query
@@ -202,36 +219,49 @@ def lead_comments(tracker, item, authors, timeout=2, *, snapshot=None):
         tracker = tracker() if callable(tracker) else tracker
         proof = tracker.prove_store()
         shown = complete_comments(snapshot) if (snapshot or {}).get("id") == item else None
+        principal = SEEDS + "principal/"
+        allowed = [principal + name for name in authors]
+        dispatch = principal + dispatcher if dispatcher in authors else None
+        admin = principal + administrator if administrator in authors else None
         if shown is not None:
-            rows = []
-            for row in _newest([row for row in shown if row.get("author") in authors])[:3]:
-                clean = _comment_row(row, "text", row["text"][:LEAD_COMMENT_BYTES + 1])
-                raw = clean["text"].encode()
-                clean["text"] = raw[:LEAD_COMMENT_BYTES].decode("utf-8", errors="ignore")
-                clean["text_truncated"] = len(raw) > LEAD_COMMENT_BYTES
-                rows.append(clean)
-            return {"state": "PARTIAL", "rows": rows, "graph": proof.graph}
-        # Principal identifiers are escaped as RDF literals, never query syntax.
-        matches = " || ".join("STR(?author) = " + json.dumps(SEEDS + "principal/" + a)
-                              for a in authors)
-        query = ("SELECT ?position ?when ?author (SUBSTR(STR(?body), 1, 2401) AS ?text) WHERE { GRAPH " + wc._iri(proof.graph)
-                 + " { ?c " + wc._iri(wc.SCHEMA + "parentItem") + " "
-                 + wc._iri(SEEDS + "item/" + item) + " ; "
-                 + wc._iri(wc.SCHEMA + "author") + " ?author ; "
-                 + wc._iri(wc.SCHEMA + "text") + " ?body . "
-                 + "OPTIONAL { ?c " + wc._iri(wc.SCHEMA + "position") + " ?position } "
-                 + "OPTIONAL { ?c " + wc._iri(wc.SCHEMA + "dateCreated") + " ?when } "
-                 + "FILTER(" + matches + ") } } ORDER BY DESC(?position) LIMIT 3")
-        response = _query(proof, query, timeout, verbose=True)
-        if not isinstance(response.get("rows"), list) or response.get("truncated"):
-            raise ValueError("incomplete lead comment read")
-        rows = []
-        for row in response["rows"][:3]:
-            clean = {k: wc._value(v) for k, v in row.items()}
-            raw = str(clean.get("text", "")).encode()
+            candidates = [_comment_row(row, "text", row["text"][:LEAD_COMMENT_BYTES + 1])
+                          for row in shown if row.get("author") in authors]
+        else:
+            # Each branch is bounded independently so newer progress cannot
+            # crowd out Context when the launch row was folded or capped.
+            def newest(names, limit, context=False):
+                matches = " || ".join("STR(?author) = " + json.dumps(a) for a in names)
+                marker = ('FILTER(REGEX(STR(?body), ' + json.dumps(_CONTEXT, ensure_ascii=False)
+                          + ', "i")) ' if context else "")
+                return ("SELECT ?position ?when ?author (SUBSTR(STR(?body), 1, 2401) AS ?text) WHERE { GRAPH "
+                        + wc._iri(proof.graph) + " { ?c " + wc._iri(wc.SCHEMA + "parentItem") + " "
+                        + wc._iri(SEEDS + "item/" + item) + " ; "
+                        + wc._iri(wc.SCHEMA + "author") + " ?author ; "
+                        + wc._iri(wc.SCHEMA + "text") + " ?body ; "
+                        + wc._iri(wc.SCHEMA + "position") + " ?position . "
+                        + "OPTIONAL { ?c " + wc._iri(wc.SCHEMA + "dateCreated") + " ?when } "
+                        + "FILTER(isIRI(?author)) FILTER(" + matches + ") " + marker
+                        + "} } ORDER BY DESC(?position) LIMIT " + str(limit))
+
+            query = newest(allowed, 3)
+            if dispatch:
+                branches = [query, newest([dispatch], 1, context=True)]
+                if admin:
+                    branches.append(newest([admin], 1))
+                query = "SELECT DISTINCT * WHERE { { " + " } UNION { ".join(branches) + " } }"
+            response = _query(proof, query, timeout, verbose=True)
+            if (not isinstance(response.get("rows"), list)
+                    or any(response.get(k) for k in ("truncated", "partial", "has_more"))):
+                raise ValueError("incomplete lead comment read")
+            candidates = [{k: wc._value(row[k]) for k in ("position", "when", "author", "text") if k in row}
+                          for row in response["rows"]]
+            if administrator and any(row.get("author") not in allowed for row in candidates):
+                raise ValueError("unexpected task comment author")
+        rows = _select_lead_rows(candidates, dispatch, admin)
+        for clean in rows:
+            raw = clean["text"].encode()
             clean["text"] = raw[:LEAD_COMMENT_BYTES].decode("utf-8", errors="ignore")
             clean["text_truncated"] = len(raw) > LEAD_COMMENT_BYTES
-            rows.append(clean)
         return {"state": "PARTIAL", "rows": rows, "graph": proof.graph}
     except Exception as exc:
         return {"state": "UNKNOWN", "rows": [], "reason": type(exc).__name__}

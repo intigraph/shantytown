@@ -6465,16 +6465,24 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                          None, time.time(), ancestors=ancestors)
                 if why:
                     raise eph.Refused(why)
-        assignee = getattr(snapshot, "assignee", None)
-        try:
-            lead = files.get(assignee) if assignee else None
-        except (LookupError, OSError, ValueError):
-            lead = None
+        if req.job == "task":
+            # The drain restores the ticket requester as actor before authority
+            # checks. Neither the draining process nor item fields identify it.
+            dispatcher = actor if actor and recruiter_scope is None and role_of(actor) == "lead" else None
+            authors = [admin, dispatcher]
+            shown_row.update(dispatcher=dispatcher, administrator=admin)
+        else:
+            assignee = getattr(snapshot, "assignee", None)
+            try:
+                lead = files.get(assignee) if assignee else None
+            except (LookupError, OSError, ValueError):
+                lead = None
+            authors = [assignee, getattr(lead, "reports_to", None), admin]
         if not item_ctx:
             item_ctx = "UNKNOWN: st could not read the item at spawn (this is not an empty item)."
         item_ctx += render_lead_comments(lead_comments(
             lambda: _spawn_reader(a), req.item,
-            [assignee, getattr(lead, "reports_to", None), admin], **shown_row))
+            authors, **shown_row))
         _spawn_floor_reap(a, policy)
         with eph.lock(a.root):
             if workflow is not None:

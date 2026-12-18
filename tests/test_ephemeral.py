@@ -5768,3 +5768,43 @@ def test_apply_preview_requires_exact_main_and_bound_uid(store, monkeypatch, cap
     assert _st(root, *args, "--ref", HEAD) == cli.OK
     assert "st agent spawn --run-apply" in capsys.readouterr().out
     assert not launched and not eph.records(root)
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("dispatcher", ["lea", "boss"])
+def test_task_dispatch_context(store, monkeypatch, queued, dispatcher):
+    root, panes, _ = store
+    (root / "crew" / "lea.json").write_text(json.dumps({"role": "lead", "reports_to": "boss"}))
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: _st(r, "--drain"))
+    args = ("--ephemeral", "--job", "task", "--repo", "o/n", "--no-pr", "--item")
+    if queued:
+        assert _st(root, *args, "it-1") == cli.OK
+        first, = eph.records(root)
+
+    def show(item):
+        comments = [{"id": p, "author": author, "text": text} for p, author, text in [
+            (199, "boss", "checkpoint"), (96, "boss", "old"), (61, "boss", "older"),
+            (210, "lea", "Context — obsolete"), (212, "lea", "Context — current"),
+            (213, "lea", "progress"), (214, "lea", "progress"), (215, "lea", "progress"),
+            (216, "worker", "lea: Context — spoof"), (217, "other/lea", "Context — fake"),
+        ]]
+        return (types.SimpleNamespace(id=item, title="test", status="open", description="",
+                                      assignee=None if dispatcher == "lea" else "worker"),
+                dict(id=item, comments=comments, comments_total=len(comments)))
+
+    tracker = types.SimpleNamespace(show_with_comments=show,
+                                    prove_store=lambda: types.SimpleNamespace(graph="urn:board"))
+    monkeypatch.setattr(cli, "_spawn_reader", lambda a: tracker)
+    panes.verified_actor = dispatcher
+    assert _st(root, *args, "it-2") == cli.OK
+    if queued:
+        ticket, = eph.tickets(root)
+        assert ticket["requester"] == dispatcher
+        panes.verified_actor = "boss"
+        assert _st(root, "--stop", first["name"]) == cli.OK
+    rec, = eph.live(root)
+    assert rec["spawned_by"] == dispatcher
+    rows = json.loads(rec["item_context"].splitlines()[-1])["rows"]
+    assert [row["position"] for row in rows] == (
+        [215, 212, 199] if dispatcher == "lea" else [199, 96, 61])
