@@ -325,6 +325,12 @@ when known. Unavailable revision/transaction values remain `null`; a later
 watermark is never substituted for the transaction of that read. The
 controller's harness session is never stamped onto the job's plate.
 
+Both launch and dry run check for a live or queued task before reading the
+item and repeat the check under the admission lock. Spawn builds the graph
+and lead briefing only after admission, PR checks and a pane collision check.
+Recent landed or blocked reports can still require current comments to
+decide whether the job may proceed.
+
 On a Seeds board that item read is the launch's only one: a single
 `sd show --all-comments`. Its complete comment list serves implicit PR
 adoption, the newest and lead comments in the prompt, and the grant's seed,

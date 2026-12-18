@@ -13,6 +13,7 @@ import pytest
 
 from shantytown import grants, job_context as context, seeds_plate, work_context
 from shantytown.sd import SdTracker
+from test_ephemeral import store  # noqa: F401
 
 ITEM = "fixture-7"
 BOARD = "https://example.invalid/board"
@@ -274,3 +275,58 @@ def test_task_context_rejects_incomplete_or_foreign_rows(monkeypatch, flags):
     result = context.lead_comments(Tracker(None), ITEM, ["lead", "admin"],
                                    dispatcher="lead", administrator="admin")
     assert result["state"] == "UNKNOWN" and not result["rows"]
+
+
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize("case", ["live", "queued", "blocker", "governor", "busy", "merged", "launch"])
+def test_spawn_read_budget(store, monkeypatch, capsys, case, preview):
+    from shantytown import cli, ephemeral as eph
+    from shantytown.spawn_preflight import GovernorExclusion
+    from test_ephemeral import _task
+
+    root, panes, launched = store
+    # Force both comment readers off the shared row to expose any early queries.
+    raw = _row(COMMENTS, comments_folded=1, dependencies=[])
+    tracker = Tracker(raw)
+    monkeypatch.setattr(cli, "_tracker", lambda a: tracker)
+    queries, graphs = [], []
+
+    def query(proof, text, timeout, **kw):
+        queries.append(text)
+        return {"rows": [], "truncated": False}
+
+    def collect(root, item, nodes):
+        graphs.append(item)
+        return {"state": "UNKNOWN", "nodes": ["example"]}
+
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    monkeypatch.setattr(context, "collect", collect)
+    flags = ["--no-pr"]
+    if case in ("live", "queued"):
+        monkeypatch.setattr(eph, "task_holders", lambda *a, **kw: [case])
+    elif case == "blocker":
+        raw["dependencies"] = [dict(id="fixture-1", dependency_type="blocks", status="open")]
+    elif case == "governor":
+        monkeypatch.setattr(cli, "_spawn_governor_refusal", lambda *a: GovernorExclusion("tier"))
+    elif case == "busy":
+        monkeypatch.setattr(panes, "exists", lambda name: name.startswith("st-eph-task-"))
+    elif case == "merged":
+        flags = ["--pr", "7"]
+        monkeypatch.setattr(cli, "_gh_json", lambda path: dict(number=7, state="closed", merged=True))
+    if preview:
+        flags.append("-n")
+    rc = _task(root, ITEM, *flags)
+    out = capsys.readouterr()
+    if case == "launch":
+        assert rc == cli.OK and len(launched) == int(not preview)
+        assert graphs == [ITEM] and len(queries) == 2
+        prompt = out.out if preview else cli._spawn_job_prompt(eph.live(root)[0])
+        assert "one launch read" in prompt and "example" in prompt
+    else:
+        assert rc == cli.REFUSED and not launched and not eph.live(root)
+        reason = {"live": "task job: live", "queued": "task job: queued",
+                  "blocker": "open blocker", "busy": "already exists",
+                  "governor": "--despite-governor", "merged": "PR head branch is unproved"}
+        assert reason[case] in out.err
+        assert not graphs and not queries
+    assert len(tracker.calls) == (0 if case in ("live", "queued") else 1)

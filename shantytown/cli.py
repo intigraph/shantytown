@@ -6428,24 +6428,37 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if a.retry and old.get("no_pr"):
             # A retried main-only job stays main-only (aegis-prt).
             a.no_pr = True
-        if a.retry and (req.job == "task" or req.job == "triage" and req.pr) and not despite:
-            # Checked again under the lock below; this pass exists because the
-            # supersede that follows ends the original, and a retry refused for
-            # a sibling job afterwards had already lost the original's lane
-            # (eph-review-093a9c on #770).
-            with eph.lock(a.root):
-                held = eph.task_holders(a.root, req.item, superseded=retry_of)
-            if held:
+
+        def check_holders():
+            """Caller holds the ledger lock. A drain excludes its own ticket."""
+            held = (eph.task_holders(a.root, req.item,
+                                     ticket=ticket["id"] if ticket is not None else None,
+                                     superseded=retry_of)
+                    if req.job == "task" or req.job == "triage" and req.pr else [])
+            if held and not despite:
+                detail = (f"{a.retry} was left running and nothing was launched." if a.retry
+                          else "nothing was launched or queued. Wait for it to end, or")
                 raise eph.Refused(
-                    f"{req.item} already has a task job: {', '.join(held)}; {a.retry} was "
-                    "left running and nothing was launched. Pass --despite-live REASON "
-                    "for a deliberate parallel slice")
+                    f"{req.item} already has a task job: {', '.join(held)}; {detail} "
+                    "pass --despite-live REASON for a deliberate parallel slice")
+            return held
+
+        # Avoid a tracker read for duplicates and preserve the original lane
+        # when a sibling prevents retry. Admission repeats this under lock.
+        if (req.job == "task" or req.job == "triage" and req.pr) and not despite:
+            with eph.lock(a.root):
+                check_holders()
         if a.retry and old.get("state") != eph.DONE and not a.dry_run:
             # drain=False: this slot is the retry's, not the queue's.
             _spawn_end(a, a.retry, "failed", f"superseded by a retry ({actor})",
                        "retried", detached=False, drain=False)
         # Read once, outside the ledger lock: a job's sandbox has no network.
         item_ctx = _spawn_item_context(a, req.item)
+        snapshot = getattr(a, "_spawn_item_snapshot", None)
+        fresh_task = req.job == "task" and not a.retry and ticket is None
+        despite_blocker = (getattr(a, "despite_blocker", None) or "").strip() or None
+        if fresh_task and (why := eph.item_state_refusal(req.item, snapshot, despite_blocker)):
+            raise eph.Refused(why)
         adopted_pr = None
         no_pr = bool(getattr(a, "no_pr", False))
         if no_pr:
@@ -6464,16 +6477,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # job will work and how to refuse it.
                 print(f"  bound to PR {adopted_pr['repo']}#{adopted_pr['pr']}: linked from "
                       f"{req.item} (no --pr given); pass --no-pr to work without it")
-        from .job_context import collect as collect_job_context
-        graph_ctx = collect_job_context(a.root, req.item, getattr(a, "quipu_node", []))
-        from .job_context import current_comments
+        from . import job_context
         shown = getattr(a, "_spawn_item_shown", None)
-        # Only an sd launch has a raw row; other trackers keep the old call.
         shown_row = {"snapshot": shown[1]} if shown else {}
-        graph_ctx["comments"] = current_comments(lambda: _spawn_reader(a), req.item,
-                                                 **shown_row)
-        from .job_context import lead_comments, render_lead_comments
-        snapshot = getattr(a, "_spawn_item_snapshot", None)
+        comments = None
+
+        def read_comments():
+            return job_context.current_comments(lambda: _spawn_reader(a), req.item, **shown_row)
+
         if req.job == "task" and not a.retry:
             # Checked for a drained ticket too: the job that found the item
             # already landed may have ended after the ticket was queued. The
@@ -6483,28 +6494,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
                 ancestors = eph.cited_ancestors((landed.get("result") or {}).get("summary") or "",
                                                 checkout)
-                why = eph.landed_refusal(req.item, landed, graph_ctx.get("comments"),
+                comments = read_comments()
+                why = eph.landed_refusal(req.item, landed, comments,
                                          None, time.time(), ancestors=ancestors)
                 if why:
                     raise eph.Refused(why)
-        if req.job == "task":
-            # The drain restores the ticket requester as actor before authority
-            # checks. Neither the draining process nor item fields identify it.
-            dispatcher = actor if actor and recruiter_scope is None and role_of(actor) == "lead" else None
-            authors = [admin, dispatcher]
-            shown_row.update(dispatcher=dispatcher, administrator=admin)
-        else:
-            assignee = getattr(snapshot, "assignee", None)
-            try:
-                lead = files.get(assignee) if assignee else None
-            except (LookupError, OSError, ValueError):
-                lead = None
-            authors = [assignee, getattr(lead, "reports_to", None), admin]
-        if not item_ctx:
-            item_ctx = "UNKNOWN: st could not read the item at spawn (this is not an empty item)."
-        item_ctx += render_lead_comments(lead_comments(
-            lambda: _spawn_reader(a), req.item,
-            authors, **shown_row))
+        # Only a recent report needs comment evidence before admission. Keep
+        # fallback queries outside the ledger lock. A report racing this read
+        # still holds the item below unless the caller names it explicitly.
+        if fresh_task and comments is None and eph.recent_blocked_end(a.root, req.item, time.time()):
+            comments = read_comments()
         _spawn_floor_reap(a, policy)
         with eph.lock(a.root):
             if workflow is not None:
@@ -6512,26 +6511,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # Under the ledger lock, before plan(): an over-cap spawn must not
             # queue a duplicate ticket either, and two leads racing from the
             # ready list serialise here (aegis-bmu3).
-            held = (eph.task_holders(a.root, req.item,
-                                     ticket=ticket["id"] if ticket is not None else None,
-                                     superseded=retry_of)
-                    if req.job == "task" or req.job == "triage" and req.pr else [])
-            if held and not despite:
-                raise eph.Refused(
-                    f"{req.item} already has a task job: {', '.join(held)}; nothing was "
-                    "launched or queued. Wait for it to end, or pass --despite-live "
-                    "REASON for a deliberate parallel slice")
+            held = check_holders()
             # A fresh task spawn on an item whose last job just
             # reported blocked. A retry names its job and a drained ticket was
             # admitted at enqueue, so neither is checked again.
             after_report = None
-            despite_blocker = (getattr(a, "despite_blocker", None) or "").strip() or None
-            if req.job == "task" and not a.retry and ticket is None:
-                why = eph.item_state_refusal(req.item, snapshot, despite_blocker)
-                if why:
-                    raise eph.Refused(why)
+            if fresh_task:
                 prior = eph.recent_blocked_end(a.root, req.item, time.time())
-                why = eph.after_report_refusal(req.item, prior, graph_ctx.get("comments"),
+                why = eph.after_report_refusal(req.item, prior, comments,
                                                getattr(a, "after_report", None), time.time())
                 if why:
                     raise eph.Refused(why)
@@ -6646,12 +6633,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 stamp = main_event.get("red_at")
                 delta = (rec["spawned_at"] - datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()) if stamp else None
                 rec["event_to_spawn_s"] = round(delta, 3) if delta is not None and delta >= 0 else None
-            rec["item_context"] = item_ctx
             from .terminal_reconciliation import capture
             rec['item_ownership'] = capture(getattr(a, '_spawn_item_snapshot', None))
             if thread_action is not None:
                 rec["external_thread"] = pe.thread_wire(thread_action)
-            rec["quipu_context"] = graph_ctx
             known = {h.name for h in harness_mod.all_harnesses()}
             if rec["harness"] not in known:
                 raise eph.Refused(f"unknown harness {rec['harness']!r}; one of "
@@ -6745,6 +6730,40 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             raise eph.Refused(f"--repo {rec['repo']} resolved no local checkout to cut "
                               "the job's worktree from; pass --checkout <path> or clone "
                               "it first. Not falling back to a scratch dir.")
+        # Session creation remains the final clobber guard if a pane appears
+        # while we collect the briefing or prepare the worktree.
+        session = _session_for(probe)
+        try:
+            occupied = _panes(a).exists(session)
+        except OSError:
+            # Offline previews can run without tmux. A real launch must
+            # still create its own session before delivering anything.
+            occupied = False
+        if occupied:
+            raise eph.NameTaken(f"pane {session} already exists; nothing was launched")
+
+        graph_ctx = job_context.collect(a.root, req.item, getattr(a, "quipu_node", []))
+        graph_ctx["comments"] = comments if comments is not None else read_comments()
+        if req.job == "task":
+            # The drain restores the ticket requester as actor before authority
+            # checks. Neither the draining process nor item fields identify it.
+            dispatcher = actor if actor and recruiter_scope is None and role_of(actor) == "lead" else None
+            authors = [admin, dispatcher]
+            shown_row.update(dispatcher=dispatcher, administrator=admin)
+        else:
+            assignee = getattr(snapshot, "assignee", None)
+            try:
+                lead = files.get(assignee) if assignee else None
+            except (LookupError, OSError, ValueError):
+                lead = None
+            authors = [assignee, getattr(lead, "reports_to", None), admin]
+        if not item_ctx:
+            item_ctx = "UNKNOWN: st could not read the item at spawn (this is not an empty item)."
+        item_ctx += job_context.render_lead_comments(job_context.lead_comments(
+            lambda: _spawn_reader(a), req.item,
+            authors, **shown_row))
+        rec["item_context"] = item_ctx
+        rec["quipu_context"] = graph_ctx
         if a.dry_run:
             from .grants import bind_job
             bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
