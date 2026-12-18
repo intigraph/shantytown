@@ -130,10 +130,25 @@ def _parked(info, forge):
     return bare != WIP_TITLE
 
 
-def _with_prefix(info, forge, title):
-    """The title to write so that a Forgejo draft keeps its draft prefix."""
-    prefix = _draft_prefix(info.get('title')) if forge == 'forgejo' else ''
-    return prefix + title
+def _still_draft(info, forge):
+    """Whether a read-back shows the PR still a draft.
+
+    An explicit draft=false is the forge's own answer and outranks the title:
+    a WIP: title on a Forgejo instance whose configured markers no longer
+    include it reads as a draft to _is_draft yet is landable."""
+    return info.get('draft') is not False and _is_draft(info, forge)
+
+
+def _draft_title(info, forge, title):
+    """The title to write over a draft so it stays a draft, or None to keep the title.
+
+    A Forgejo instance may configure markers other than WIP:/[WIP]. Writing the
+    bare title over such a marker un-drafted the PR before any read-back could
+    refuse, so a marker this code cannot reproduce keeps the existing title."""
+    if forge != 'forgejo':
+        return title
+    prefix = _draft_prefix(info.get('title'))
+    return prefix + title if prefix else None
 
 
 def _real_title(title):
@@ -263,9 +278,15 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
             del patch['title']
         else:
             # A retitle without the prefix un-drafts a Forgejo PR; keep it.
-            patch['title'] = _with_prefix(info, forge, wanted)
-            if info.get('title') == patch['title']:
+            wanted = _draft_title(info, forge, wanted) if was_draft else wanted
+            if wanted is None:
+                kept = ('existing draft title kept: its draft marker is not one '
+                        'publication can carry over')
                 del patch['title']
+            elif info.get('title') == wanted:
+                del patch['title']
+            else:
+                patch['title'] = wanted
     if not patch:
         return {**receipt, 'metadata': [], **({'title_kept': kept} if kept else {})}
     api(path, patch, method='PATCH')
@@ -273,7 +294,7 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
     if ('title' in patch and info.get('title') != patch['title']
             or 'body' in patch and (info.get('body') or '').strip() != patch['body'].strip()):
         raise eph.Refused('PR metadata read-back UNKNOWN; inspect the PR before retrying')
-    if was_draft and not _is_draft(info, forge):
+    if was_draft and not _still_draft(info, forge):
         raise eph.Refused('PR draft state lost on metadata update; re-draft the PR by hand')
     return {**receipt, 'metadata': sorted(patch), **({'redacted': redacted} if redacted else {}),
             **({'title_kept': kept} if kept else {})}
@@ -312,7 +333,7 @@ def finalize(rec, receipt, title, body, *, api):
     # subject; the PR keeps the title that already describes it.
     title = kept_title(info.get('title'), title)
     if parked:
-        title = _with_prefix(info, forge, title)
+        title = _draft_title(info, forge, title) or info.get('title')
     patch = {'body': body}
     if info.get('title') != title:
         patch['title'] = title
@@ -325,7 +346,7 @@ def finalize(rec, receipt, title, body, *, api):
                                  'input:{pullRequestId:$id}){pullRequest{id isDraft}}}',
                         'variables': {'id': node}})
     info = bound(api(path))
-    if (info.get('title') != title or _is_draft(info, forge) != parked
+    if (info.get('title') != title or _still_draft(info, forge) != parked
             or (info.get('body') or '').strip() != body.strip()):
         raise eph.Refused('final publication read-back UNKNOWN; inspect the PR before retrying')
     return {**receipt, 'final': True, **({'redacted': redacted} if redacted else {}),

@@ -3255,9 +3255,11 @@ must listen on both so CI runs on the final title. On Forgejo the final title ha
 no `WIP:` prefix. Only the job's own WIP placeholder draft is promoted: a draft
 with any other title was parked by someone and stays a draft (on Forgejo its
 `WIP:` or `[WIP]` prefix is kept on every retitle, because the prefix is the draft
-flag), the ending records `draft_kept: true`, and a person un-drafts it. A
-`--publish` metadata update never changes draft state and refuses if the read-back
-shows a draft was lost. Blocked, partial and interrupted endings without a PR record
+flag; a draft under any other configured marker keeps its existing title), the
+ending records `draft_kept: true`, and a person un-drafts it. A `--publish`
+metadata update never changes draft state and refuses if the read-back shows a
+draft was lost. An explicit `draft: false` on read-back outranks a `WIP:` title:
+both paths refuse, and `draft_kept` is never recorded. Blocked, partial and interrupted endings without a PR record
 `end_publication` state `pushed` with the branch and head; a PR that already exists
 (adopted or explicit) keeps its WIP placeholder. A finalized ending records `final: true` on `end_publication`.
 
