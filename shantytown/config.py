@@ -420,6 +420,9 @@ class Config:
     velocity_census: str = ""
     velocity_writer: str = ""
     velocity_repos: tuple = ()
+    # Closing proven stale-ready items mutates the main board, so it is a
+    # separate opt-in from the census and binds only to a seeds tracker.
+    velocity_close_stale_ready: bool = False
     # Explicit per-host scheduler cutover; omission preserves local TOML jobs.
     jobs_scheduler: str = "local"
     # The Quipu graph holding this deployment's job declarations. File job
@@ -601,8 +604,14 @@ def config_path(root) -> Path:
 
 
 def _velocity(path, table) -> dict:
-    _refuse_unknown(path, "velocity", table, {"census", "writer", "repos"})
+    _refuse_unknown(path, "velocity", table, {"census", "writer", "repos", "close_stale_ready"})
     out = {}
+    close = table.get("close_stale_ready", False)
+    if type(close) is not bool:
+        raise ConfigError(f"{path}: velocity.close_stale_ready must be boolean")
+    if close and not table.get("census"):
+        raise ConfigError(f"{path}: velocity.close_stale_ready requires velocity.census")
+    out["velocity_close_stale_ready"] = close
     for key in ("census", "writer"):
         value = table.get(key, "")
         if not isinstance(value, str) or (value and not value.startswith("/")):
