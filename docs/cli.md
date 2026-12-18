@@ -131,6 +131,7 @@ st fleet                      the whole crew
   tend                        supervise the crew: respawn what DIED, never what was RETIRED
   tend --reauth               relaunch every AUTH-DEAD agent (run AFTER the operator re-logs in)
   tend --target N             respawn only toward N LIVE agents (scale UP on loss; never stops a surplus)
+  tend --directives           every operator directive: PASS / FAIL / UNKNOWN / UNCHECKED, with evidence
   roles [--check|set|band|sync]
                               the hierarchy: show it, verify it, write it, import it.
                               `band <agent> <first|normal|support|last>` writes the

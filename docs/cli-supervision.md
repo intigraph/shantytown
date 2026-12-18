@@ -112,6 +112,37 @@ notices, waiting senders and unknown liveness remain deliverable. Only events
 in the measured snapshot are discarded; a new event arriving during that check
 is left for the next observation.
 
+## Directive compliance
+
+Each `st fleet tend` pass checks whether the operator's directives are being
+followed. Bind a directive to a check in the config:
+
+```toml
+[directives.full-speed-ahead]
+excerpt = "full speed ahead"
+check = "utilization:min_live_ratio=0.7"
+action = "spawn ephemeral jobs toward the governor cap"
+```
+
+The built-in checks are listed below. Thresholds go after the colon as
+`key=value` pairs separated by commas.
+
+| check | FAIL when | thresholds (default) |
+|---|---|---|
+| `utilization` | a governor lane has fewer than `min_live_ratio` × cap agents live, every rated window is under pace, and ready work exists | `min_live_ratio` (0.7) |
+| `backlog-ranked` | more ready items than allowed have no rank or no lane, or name no repository | `max_unranked` (25), `max_no_repo` (25) |
+| `idle-with-ready` | a live crew member has been idle for `idle_minutes` or more while ready work exists | `idle_minutes` (15) |
+| `hold-scope` | a launch or dispatch hold is active and gaming is the only detector holding it (gaming should hold builds only) | — |
+| `query:<name>` | the stored Quipu query returns any row | — |
+
+A directive with no `check` is reported UNCHECKED, and an input that cannot be
+read is reported UNKNOWN. Neither counts as PASS. Every verdict other than PASS
+is printed in the tend output. The administrator's Stop hook blocks with
+`DIRECTIVE NOT FOLLOWED: <key> "<excerpt>" | evidence: … | do: …`, once for each
+change in evidence (see the [Stop policy spec](stop-policy-spec.md), rank 2b).
+`st fleet tend --directives` prints every directive with its verdict and
+evidence, and exits 2 when any is FAIL or UNKNOWN.
+
 ## Scheduled reminders in `st fleet tend`
 
 When enabled, the shared overdue/spec/unlock notifier gets the first best-effort

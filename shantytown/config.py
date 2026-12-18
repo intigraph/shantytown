@@ -439,6 +439,9 @@ class Config:
     hibernate: Hibernate = field(default_factory=Hibernate)
     triage_recipient_role: str = "administrator"
     admin_wake_budget: AdminWakeBudget = field(default_factory=AdminWakeBudget)
+    # [directives.<key>] — operator directives bound to a compliance check. A
+    # directive declared without `check` reports UNCHECKED, never PASS.
+    directives: tuple = ()
     fleet: Fleet = field(default_factory=Fleet)
     # [crew.<name>] — identity declared IN THIS FILE (GitHub #11). Empty means the
     # file declares no crew, which is the normal case: cards or the graph own it.
@@ -654,7 +657,8 @@ _TOP_KEYS = {"triage", "agents", "startup", "modes", "hibernate", "admin_wake_bu
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time", "halt",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
-             "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene", "operator"}
+             "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene", "operator",
+             "directives"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -819,6 +823,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   hibernate=_hibernate(path, _table(path, data, "hibernate")),
                   triage_recipient_role=recipient,
                   admin_wake_budget=_admin_wake_budget(path, _table(path, data, "admin_wake_budget")),
+                  directives=_directives(path, _table(path, data, "directives")),
                   fleet=_fleet(path, _table(path, data, "fleet")),
                   crew=_crew(path, _table(path, data, "crew"),
                              declared=set(declared_roles)),
@@ -2039,6 +2044,14 @@ def _halt(path: Path, tbl: dict) -> halt_mod.Policy:
 def _admin_wake_budget(path, tbl):
     try:
         return parse_admin_wake_budget(tbl)
+    except (ValueError, TypeError) as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+
+def _directives(path, tbl):
+    from .directive_compliance import parse
+    try:
+        return parse(tbl)
     except (ValueError, TypeError) as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 

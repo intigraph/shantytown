@@ -94,6 +94,7 @@ able to answer "why did my coordinator not stop?" from this list alone.
 | 1 | a pending event is **urgent** — a governance alert, or one that ROSE past an unreachable lead | **BLOCK**: deliver | the alert's content is "an agent is working untracked right now"; a risen event means the tier already failed once |
 | 2 | **Rule Zero**: free feedable workers AND dispatchable work both exist | **BLOCK**: dispatch | there is work to hand out. Sleeping through this is the stall the gate exists to prevent, and it OVERRIDES hibernate |
 | 2a | **P0 plate**: a ready P0 nobody is working on AND capacity to start it, in a state not already blocked on | **BLOCK** once: start, or re-rank or record a real blocker; milestone CI/review waits stay in_progress and say why | Rule Zero for the administrator's own plate and for ephemeral slots (§3.1). Yields to stood-down and over-capacity; overrides hibernate out loud |
+| 2b | **directive not followed**: the last `st fleet tend` evaluation has a FAIL or UNKNOWN directive, in evidence not already blocked on | **BLOCK** once: `DIRECTIVE NOT FOLLOWED: <key> "<excerpt>" \| evidence: … \| do: …` | the operator's standing instructions, checked (§3.2). Reads tend's record, never re-measures. Yields to stood-down and over-capacity |
 | 3 | **hibernate** declines (policy on, schedule not elapsed) | **ALLOW**, loudly | nothing to dispatch and nothing urgent: quiet is correct. Says how many events stay pending |
 | 4 | a **deliverable** pending event (sender not mid-flight) | **BLOCK**: deliver | the ordinary drain |
 | 5 | idle because a **usage-governor tier** holds the whole queue | **ALLOW**, loudly | idle is the CORRECT state under an engaged floor — and indistinguishable from a broken feeder unless something says so |
@@ -109,6 +110,27 @@ for the coordinator to stop hearing from its crew. And rank 2's `dispatchable`
 now means *passes the governor's priority floor* — computed by the governor's own
 `Verdict.admits`, the resolver `st go` gates on, so the gate can no longer demand
 a dispatch that dispatch will refuse.
+
+### 3.2 Rank 2b — directive compliance
+
+Directives were recorded verbatim and nothing checked them. A directive can now
+carry a compliance predicate (`[directives.<key>] check = …`, or a `check`
+column from the `SHANTY_DIRECTIVE_LIST_QUERY` stored query): one of the
+built-in checks `utilization`, `backlog-ranked`, `idle-with-ready` and
+`hold-scope`, or `query:<stored query>`, whose returned rows are violations.
+Every `st fleet tend` pass evaluates every directive once and writes
+`<root>/directive-compliance/latest.json`. A directive with no predicate is
+UNCHECKED and an unreadable input is UNKNOWN; neither is reported as PASS.
+
+Rank 2b reads that record. A FAIL or an UNKNOWN blocks with one
+`DIRECTIVE NOT FOLLOWED` (or `DIRECTIVE COMPLIANCE UNKNOWN`) line per directive,
+once per changed evidence: the fingerprint is kept in
+`<root>/directive-compliance/<agent>.ledger.json`, and drifting numbers such as
+the ready count are left out of it, so they do not re-arm the block. Unchanged
+evidence is named on the final ALLOW. A record older than 20 minutes is
+UNKNOWN: a stopped tend timer must not look like a compliant fleet. UNCHECKED
+alone never blocks. `st fleet tend --directives` prints every directive with its
+verdict and evidence, and exits 2 when any is FAIL or UNKNOWN.
 
 ### 3.1 Rank 2a — the P0 plate (aegis-c01c.1)
 
