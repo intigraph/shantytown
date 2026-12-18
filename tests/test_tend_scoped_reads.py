@@ -270,7 +270,7 @@ def test_blocked_sweeps_batch_native_dependencies_and_recheck(monkeypatch, tmp_p
     shared.add((items.a, edge, items.c))
     ephemeral.add((items.b, edge, items.a))
     tracker = SdTracker(quipu=PROOF.quipu_url, prefix="test")
-    tracker._proof = PROOF
+    monkeypatch.setattr(tracker, "prove_store", lambda: PROOF)
     tracker._native_projection = True
     monkeypatch.setattr(tracker, "_bd", lambda *args: pytest.fail(str(args)))
     monkeypatch.setattr(feed_check, "_br_tracker", lambda *args: tracker)
