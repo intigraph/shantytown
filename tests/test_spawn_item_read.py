@@ -105,6 +105,7 @@ def test_snapshot_comments_project_like_the_graph_query(no_query):
     _row([dict(COMMENTS[0], id="1")]),                 # malformed position
     _row([dict(COMMENTS[0], issue_id="another-item")]),
     _row(COMMENTS, id="another-item"),                 # a different item's row
+    _row([COMMENTS[0], COMMENTS[1], COMMENTS[1]]),     # duplicate position
     None,
 ])
 def test_an_incomplete_snapshot_is_never_read_as_the_whole_family(monkeypatch, raw):
