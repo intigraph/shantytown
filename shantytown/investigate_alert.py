@@ -213,7 +213,8 @@ def _intent_bytes(ticket, keeper, graph):
     # Only lease fields may change across a claim or release. The graph pins
     # the board: another board can reuse the same item ID.
     frozen = {k: v for k, v in ticket.items()
-              if k not in ('state', 'claimed_by', 'claimed_at', 'recoveries', 'not_before')}
+              if k not in ('state', 'claimed_by', 'claimed_at', 'recoveries', 'not_before',
+                           'alert_checked_at')}
     return json.dumps(dict(version=2, keeper=keeper, graph=graph, ticket=frozen),
                       sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
 
@@ -240,17 +241,26 @@ def check_intent(root, ticket, *, authenticate, role_of, read_current, reserve=F
     return dict(intent, graph=graph)
 
 
+def _intent_directory(root):
+    import os
+    from . import ephemeral as eph
+
+    directory = os.open(root / 'alert-intents', os.O_DIRECTORY | os.O_NOFOLLOW)
+    info = os.fstat(directory)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        os.close(directory)
+        raise eph.Refused('unsafe alert intent directory')
+    return directory
+
+
 def _private_record(root, name, expected, reserve):
     import os
     import stat
     from . import ephemeral as eph
 
     try:
-        directory = os.open(root / 'alert-intents', os.O_DIRECTORY | os.O_NOFOLLOW)
+        directory = _intent_directory(root)
         try:
-            info = os.fstat(directory)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                raise eph.Refused('unsafe alert intent directory')
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL if reserve else os.O_RDONLY
             fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
             with os.fdopen(fd, 'wb' if reserve else 'rb') as stream:
@@ -269,6 +279,76 @@ def _private_record(root, name, expected, reserve):
             os.close(directory)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise eph.Refused('cannot establish unique alert intent') from exc
+
+
+# A queued alert launches only from an alert drain that has just rechecked it.
+# Without this bound, a ticket whose alert resolved and was never replayed kept
+# its exclusive intent forever, and no later episode replay could be admitted.
+RECHECK_TTL_S = 24 * 3600
+# Admission reserves the intent before it takes the queue lock to enqueue. An
+# intent younger than this may belong to a drain still between the two steps.
+ORPHAN_INTENT_S = 3600
+
+
+def stale_reason(ticket, item_state, now):
+    """Why a queued alert ticket must be dropped, or None to keep it."""
+    if item_state in ('closed', 'missing'):
+        return f"item {ticket['item']} is {item_state}"
+    checked = ticket.get('alert_checked_at') or ticket.get('enqueued_at') or 0
+    if now - checked >= RECHECK_TTL_S:
+        return f'no passing alert recheck for {RECHECK_TTL_S // 3600}h'
+    return None
+
+
+def release_intent(root, identity, *, ticket_id=None, now=None, older_than=None):
+    """Free an episode's admission intent that no job holds.
+
+    With `ticket_id`, only the intent written for that ticket is removed: the
+    caller just dropped it. With `older_than`, the caller holds the ledger lock
+    and found no ticket or job for the episode, so an intent that old was left
+    by a crash between reservation and enqueue. Returns None when released,
+    otherwise why the intent stays.
+    """
+    import os
+    import stat
+
+    key = episode_key(identity)
+    try:
+        directory = _intent_directory(root)
+    except Exception as exc:  # noqa: BLE001 — an unproven directory keeps the hold
+        return f'intent directory unproven ({type(exc).__name__})'
+    try:
+        try:
+            os.stat(key + '.job.json', dir_fd=directory, follow_symlinks=False)
+            return 'a job holds this episode'
+        except FileNotFoundError:
+            pass
+        try:
+            fd = os.open(key + '.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=directory)
+        except FileNotFoundError:
+            return 'no intent'
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != os.geteuid()):
+                return 'unsafe intent file'
+            if older_than is not None and (now - info.st_mtime) < older_than:
+                return 'intent may still be enqueuing'
+            if ticket_id is not None:
+                try:
+                    owner = json.loads(stream.read(4_194_305))['ticket']['id']
+                except (ValueError, TypeError, KeyError):
+                    return 'intent unreadable'
+                if owner != ticket_id:
+                    return 'intent belongs to another ticket'
+        os.unlink(key + '.json', dir_fd=directory)
+        os.fsync(directory)
+        return None
+    except OSError as exc:
+        return f'intent release failed ({exc.strerror or type(exc).__name__})'
+    finally:
+        os.close(directory)
 
 
 def job_identity(record):
