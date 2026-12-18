@@ -5755,18 +5755,44 @@ def test_apply_preview_requires_exact_main_and_bound_uid(store, monkeypatch, cap
     assert _st(root, *args) == cli.REFUSED
     assert "--ref" in capsys.readouterr().err
     assert _st(root, *args, "--ref", HEAD) == cli.REFUSED
-    assert "distinct protected job UID" in capsys.readouterr().err
-    (root / "shantytown.toml").write_text(
-        "[ephemeral]\nmax_agents=1\nunattended=true\nunattended_uid_ready=true\nrequire_verified_identity=true\n")
+    assert "unattended mode is off" in capsys.readouterr().err
+    path = root / "shantytown.toml"
+    policy = "[ephemeral]\nmax_agents=1\nunattended=true\nrequire_verified_identity=true\n"
+    path.write_text(policy)
+    args.extend(["--ref", HEAD, "--harness", "codex"])
+    assert _st(root, *args) == cli.REFUSED
+    assert "unattended_uid_ready is false" in capsys.readouterr().err
+    path.write_text(policy + "unattended_uid_ready=true\n")
 
-    def select(req, **options):
-        assert (req.head, req.limit, req.tags) == (HEAD, "web", "frontend")
-        assert not options["native_probe"]
-        return dict(principal="eph-apply-123abc", uid=51001, apply={"forge_url": forge}), "a"*64
+    name = "eph-apply-123abc"
+    home = "/var/lib/shantytown/agents/crew-" + name
+    request = eph.Request(job="apply", repo="o/n", item="it-1", head=HEAD,
+                          limit="web", tags="frontend", forge="forgejo")
+    spec = dict(version=1, principal=name, username="_stjobs_123abc", uid=51001, gid=51001,
+                home=home, root="/var/lib/shantytown/job-stores/" + name,
+                controller_uid=51000, controller_root=str(root.resolve()), harness="codex",
+                workspace=home + "/work", settings=home + "/settings", argv=["/opt/bin/st"],
+                environment={"PATH": "/usr/bin"}, review=None, request=job_launch.request_fields(request),
+                apply=dict(identity="scoped", forge_url=forge, lock_dir="/opt/locks",
+                           preflight_repo="/opt/site", guard=["/opt/check"], verify=["/opt/version"],
+                           dispatcher="/opt/source/scripts/ansible-apply-dispatch.sh"))
+    monkeypatch.setattr(job_launch, "inventory", lambda: [(job_launch.validate_manifest(spec, name), "a"*64)])
+    monkeypatch.setattr(job_launch, "protected", lambda path: None)
+    monkeypatch.setattr(job_launch, "os", types.SimpleNamespace(geteuid=lambda: 51000))
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("apply preview invoked the native UID helper")
 
-    monkeypatch.setattr(job_launch, "select", select)
-    assert _st(root, *args, "--ref", HEAD) == cli.OK
-    assert "st agent spawn --run-apply" in capsys.readouterr().out
+    monkeypatch.setattr(job_launch, "subprocess", types.SimpleNamespace(run=unexpected_probe))
+    for option, value in (("--limit", "db"), ("--tags", "backend")):
+        other = args.copy()
+        other[other.index(option) + 1] = value
+        assert _st(root, *other) == cli.REFUSED
+        assert "protected job UID admission failed" in capsys.readouterr().err
+    assert _st(root, *args) == cli.OK
+    preview = capsys.readouterr().out
+    assert "ephemeral.unattended_uid_ready=true" in preview
+    assert "native UID check skipped" in preview
+    assert "st agent spawn --run-apply" in preview
     assert not launched and not eph.records(root)
 
 

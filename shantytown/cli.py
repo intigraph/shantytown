@@ -6353,7 +6353,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if (recruiter_scope is not None or recruitment is not None) and not unattended:
             raise eph.Refused('scoped recruitment requires a separate protected job UID, never attended identity sharing')
         if req.job == "apply" and not unattended:
-            raise eph.Refused("apply requires a distinct protected job UID")
+            raise eph.Refused("apply requires a distinct protected job UID; unattended mode is off")
         if unattended and not policy.unattended_uid_ready:
             raise eph.Refused("unattended ephemeral launches are gated: "
                               "ephemeral.unattended_uid_ready is false; "
@@ -6758,6 +6758,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
                   f"{rec['harness']}, worktree of {shared or 'scratch'}, "
                   f"reports to {rec['administrator']})")
+            if req.job == "apply":
+                print(f"  ephemeral.unattended_uid_ready={str(policy.unattended_uid_ready).lower()} "
+                      "(operator declaration, matching slot found, native UID check skipped)")
             # Preview the prompt the job would get: a real launch records
             # the source checkout before the prompt is built (aegis-za4f).
             print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
