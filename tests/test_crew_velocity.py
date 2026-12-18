@@ -1,0 +1,688 @@
+"""The velocity census and the revision-fenced stale-ready checker.
+
+Every check here is shown saying no as well as yes: a partial read must make a
+partial census, and every uncertain closure step must leave the item open.
+"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from shantytown import config
+from shantytown import crew_velocity as cv
+
+NOW = 1_800_000_000
+
+
+# ---------------------------------------------------------------- lanes
+
+def test_lane_allowance_is_bounded_by_governor_room():
+    live = [{"name": "eph-a", "harness": "claude"}, {"name": "eph-b", "harness": "codex"}]
+    rows = cv.lane_rows(live, {"claude": 6, "codex": 4}, host_cap=8,
+                        governor_room={"claude": 2, "codex": None})
+    assert rows == {"claude": {"live_eph": 1, "allowed": 2},
+                    "codex": {"live_eph": 1, "allowed": 4}}
+
+
+def test_lane_room_never_negative_and_pause_zeroes_allowance():
+    rows = cv.lane_rows([], {"claude": 6}, host_cap=8, governor_room={"claude": -3})
+    assert rows["claude"]["allowed"] == 0
+    rows = cv.lane_rows([], {"claude": 6}, host_cap=8, governor_room={"claude": None},
+                        paused=True)
+    assert rows["claude"]["allowed"] == 0
+
+
+def test_lane_without_governor_reading_or_unknown_harness_is_unknown():
+    with pytest.raises(cv.Unknown):
+        cv.lane_rows([], {"claude": 6}, host_cap=8, governor_room={})
+    with pytest.raises(cv.Unknown):
+        cv.lane_rows([{"name": "x", "harness": "opencode"}], {"claude": 6}, host_cap=8,
+                     governor_room={"claude": None})
+
+
+# ---------------------------------------------------------------- ready & idle
+
+def test_ready_priority_ignores_unstated_priority():
+    rows = [{"priority": 0}, {"priority": 1}, {"priority": 1}, {"priority": None}, {}]
+    assert cv.ready_priority(rows) == (1, 2)
+
+
+def test_idle_clock_starts_at_zero_and_accrues():
+    obs = {"owen": cv.LeadObservation(ready=2, live_jobs=0, last_dispatch=NOW - 7200)}
+    seconds, state = cv.advance_idle({}, obs, NOW)
+    assert seconds == {"owen": 0} and state == {"owen": NOW}
+    seconds, state = cv.advance_idle(state, obs, NOW + 1260)
+    assert seconds == {"owen": 1260} and state == {"owen": NOW}
+
+
+@pytest.mark.parametrize("obs", [
+    cv.LeadObservation(ready=0, live_jobs=0, last_dispatch=None),   # empty queue
+    cv.LeadObservation(ready=3, live_jobs=1, last_dispatch=None),   # working
+])
+def test_idle_clock_resets(obs):
+    seconds, state = cv.advance_idle({"owen": NOW - 3600}, {"owen": obs}, NOW)
+    assert seconds == {"owen": 0} and "owen" not in state
+
+
+def test_idle_clock_restarts_on_new_dispatch():
+    obs = {"owen": cv.LeadObservation(ready=1, live_jobs=0, last_dispatch=NOW - 60)}
+    seconds, state = cv.advance_idle({"owen": NOW - 3600}, obs, NOW)
+    assert seconds == {"owen": 60} and state == {"owen": NOW - 60}
+
+
+def test_lead_observations_count_only_own_work():
+    rows = [{"id": "a", "assignee": "owen"}, {"id": "b", "assignee": "grant"}]
+    recs = [{"name": "eph-1", "spawned_by": "owen", "spawned_at": NOW - 10},
+            {"name": "eph-2", "spawned_by": "grant", "spawned_at": NOW - 5}]
+    obs = cv.lead_observations(["owen"], rows, recs, {"eph-2"})
+    assert obs == {"owen": cv.LeadObservation(ready=1, live_jobs=0, last_dispatch=NOW - 10)}
+
+
+# ---------------------------------------------------------------- repositories
+
+def test_repo_windows_exclude_left_endpoint_and_include_cutoff():
+    since = NOW - cv.MERGE_COVERAGE_S - 10
+    row = cv.repo_row(since, [since, since + 1, NOW, NOW + 1],
+                      [("c1", NOW), ("c1", NOW - 5), ("c2", NOW - cv.COMMENT_COVERAGE_S),
+                       ("c3", NOW - cv.COMMENT_COVERAGE_S + 1), ("c4", NOW + 1)], NOW)
+    assert row["merges"] == [NOW, since + 1]
+    # c1 deduplicated by source ID, c2 on the left endpoint, c4 after cutoff.
+    assert sorted(row["comments"]) == [NOW - cv.COMMENT_COVERAGE_S + 1, NOW]
+
+
+def test_repo_short_coverage_is_unknown():
+    with pytest.raises(cv.Unknown):
+        cv.repo_row(NOW - 7 * 86400, [], [], NOW)
+
+
+class Run:
+    def __init__(self, *outputs):
+        self.outputs, self.calls = list(outputs), []
+
+    def __call__(self, argv, **_kw):
+        self.calls.append(argv)
+        code, out = self.outputs.pop(0)
+        return subprocess.CompletedProcess(argv, code, out, "")
+
+
+def _iso(stamp):
+    return cv._iso(stamp)
+
+
+def test_gh_repo_events_reads_merges_reviews_and_comments():
+    merged = [{"number": 1, "mergedAt": _iso(NOW - 60)}]
+    active = [{"number": 1, "comments": [{"id": "IC_1", "createdAt": _iso(NOW - 30)}],
+               "reviews": [{"id": "PRR_1", "submittedAt": _iso(NOW - 20)},
+                           {"id": "PRR_old", "submittedAt": _iso(NOW - 86400)}]}]
+    run = Run((0, json.dumps(merged)), (0, json.dumps(active)))
+    row = cv.gh_repo_events("o/r", NOW, run=run)
+    assert row["merges"] == [NOW - 60] and row["comments"] == [NOW - 20, NOW - 30]
+    assert all(call[:3] == ["gh", "pr", "list"] for call in run.calls)
+
+
+@pytest.mark.parametrize("outputs", [
+    [(1, "")],
+    [(0, "not json")],
+    [(0, json.dumps([{"number": n, "mergedAt": _iso(NOW)} for n in range(cv.PAGE_LIMIT)]))],
+    [(0, "[]"), (0, json.dumps([{"comments": [{"createdAt": _iso(NOW)}]}]))],
+])
+def test_gh_repo_events_partial_reads_are_unknown(outputs):
+    with pytest.raises(cv.Unknown):
+        cv.gh_repo_events("o/r", NOW, run=Run(*outputs))
+
+
+# ---------------------------------------------------------------- tend callback
+
+def _sources(**over):
+    base = dict(
+        lanes=lambda: {"claude": {"live_eph": 1, "allowed": 4}},
+        ready_rows=lambda: [{"id": "a", "priority": 0, "assignee": "owen"}],
+        leads=lambda: {"owen": cv.LeadObservation(1, 0, None)},
+        repo_events=lambda repo, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
+                                                     [cutoff], [], cutoff),
+        repos=("o/r",),
+        stale=lambda rows: {"merged_on_main": 0, "unverified": 0, "closed": 0})
+    base.update(over)
+    return cv.Sources(**base)
+
+
+def test_callback_writes_complete_census_and_invokes_writer(tmp_path):
+    out = tmp_path / "census" / "velocity.json"
+    run = Run((0, ""))
+    msg = cv.tend_callback(tmp_path, out, _sources(), writer="/usr/local/libexec/crew-velocity",
+                           now=NOW, run=run)
+    assert msg == "census published"
+    data = json.loads(out.read_text())
+    assert data["schema"] == "crew-velocity/v1" and data["complete"] is True
+    assert data["timestamp"] == NOW and data["ready_p0"] == 1 and data["ready_p1"] == 0
+    assert set(data) == {"schema", "complete", "timestamp", "lanes", "ready_p0", "ready_p1",
+                         "merged_on_main", "unverified", "idle_with_ready_seconds", "repos"}
+    assert run.calls == [["/usr/local/libexec/crew-velocity", str(out)]]
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    assert sorted(p.name for p in out.parent.iterdir()) == ["velocity.json"]
+
+
+def _boom():
+    raise cv.Unknown("tracker unreadable")
+
+
+@pytest.mark.parametrize("over", [
+    dict(lanes=_boom), dict(ready_rows=_boom), dict(leads=lambda: {}),
+    dict(lanes=lambda: {}), dict(repos=()),
+    dict(repo_events=lambda repo, cutoff: _boom()),
+    dict(stale=lambda rows: _boom()),
+    dict(leads=lambda: {'a"b': cv.LeadObservation(1, 0, None)}),
+])
+def test_any_unknown_source_publishes_partial_census(tmp_path, over):
+    out = tmp_path / "velocity.json"
+    cv.tend_callback(tmp_path, out, _sources(), now=NOW)        # a good one first
+    msg = cv.tend_callback(tmp_path, out, _sources(**over), now=NOW + 300)
+    assert msg.startswith("census PARTIAL")
+    data = json.loads(out.read_text())
+    assert data["complete"] is False and data["timestamp"] == NOW + 300
+
+
+def test_partial_pass_does_not_touch_idle_clock(tmp_path):
+    out = tmp_path / "velocity.json"
+    cv.tend_callback(tmp_path, out, _sources(), now=NOW)
+    idle = tmp_path / "velocity" / "idle.json"
+    before = idle.read_text()
+    cv.tend_callback(tmp_path, out, _sources(repos=()), now=NOW + 600)
+    assert idle.read_text() == before
+    cv.tend_callback(tmp_path, out, _sources(), now=NOW + 900)
+    assert json.loads(out.read_text())["idle_with_ready_seconds"] == {"owen": 900}
+
+
+def test_writer_failure_is_reported(tmp_path):
+    msg = cv.tend_callback(tmp_path, tmp_path / "v.json", _sources(), writer="/x", now=NOW,
+                           run=Run((3, "")))
+    assert msg == "writer exited 3"
+
+
+def test_atomic_write_never_leaves_a_torn_file(tmp_path, monkeypatch):
+    target = tmp_path / "v.json"
+    cv.write_private_json(target, {"old": True})
+
+    def fail(*_a, **_k):
+        raise OSError("disk full")
+    monkeypatch.setattr(cv.os, "replace", fail)
+    with pytest.raises(OSError):
+        cv.write_private_json(target, {"new": True})
+    assert json.loads(target.read_text()) == {"old": True}
+    assert [p.name for p in tmp_path.iterdir()] == ["v.json"]
+
+
+# ---------------------------------------------------------------- stale ready
+
+class Board:
+    """A fake tracker with seeds' fenced close: one transaction that closes the
+    item and commits the comment, refused (nothing written) on a stale fence."""
+
+    def __init__(self, **items):
+        self.items = {k: replace(v, comments=v.comments or ()) for k, v in items.items()}
+        self.closes, self.attempts = [], []
+        self.before_close = lambda item_id: None
+
+    def read(self, item_id):
+        return self.items[item_id]
+
+    def close(self, item_id, body, if_revision):
+        self.attempts.append((item_id, if_revision))
+        self.before_close(item_id)
+        item = self.items[item_id]
+        if item.revision != if_revision:
+            raise cv.CloseConflict(item_id)
+        self.closes.append((item_id, body))
+        self.items[item_id] = replace(item, status="closed", revision=item.revision + 1,
+                                      comments=item.comments + (body,))
+
+
+OPEN = cv.ItemRead("w-1", 7, "open", open_children=0)
+SHA = "a" * 40
+WHOLE = cv.MergeProof("merged", "o/r", SHA, whole_scope=True, proof=f"o/r#5@{SHA}")
+BODY = f"Merged on main: o/r#5@{SHA}"
+
+
+def _checker(tmp_path, board, proof=WHOLE, *, write=True, fences=True):
+    proofs = proof if callable(proof) else (lambda _id: proof)
+    return cv.StaleReady(tmp_path / "stale.json", board.read, proofs,
+                         close=board.close if write else None, fences_children=fences)
+
+
+def test_closes_with_one_fenced_write_and_reads_it_back(tmp_path):
+    board = Board(**{"w-1": OPEN})
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got == {"merged_on_main": 1, "unverified": 0, "closed": 1}
+    assert board.attempts == [("w-1", 7)] and board.closes == [("w-1", BODY)]
+    row = json.loads((tmp_path / "stale.json").read_text())["w-1"]
+    assert row["state"] == "closed" and row["closed_revision"] == 8 and row["ref"] == SHA
+
+
+def test_revision_change_before_close_writes_nothing(tmp_path):
+    board = Board(**{"w-1": OPEN})
+
+    def edit(item_id):
+        # Someone relabels the item between our read and our close.
+        board.items[item_id] = replace(board.items[item_id], revision=8)
+    board.before_close = edit
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["closed"] == 0 and got["unverified"] == 1
+    assert board.closes == [] and board.items["w-1"].status == "open"
+    # The refused fence is not retried on the same evidence.
+    board.before_close = lambda _id: None
+    assert _checker(tmp_path, board).sweep(["w-1"])["closed"] == 0
+    assert board.closes == [] and len(board.attempts) == 1
+
+
+def test_child_opened_during_close_is_flagged_not_hidden(tmp_path):
+    board = Board(**{"w-1": OPEN})
+
+    def child(item_id):
+        # A child appears; like seeds, the parent's revision does not move.
+        board.items[item_id] = replace(board.items[item_id], open_children=1)
+    board.before_close = child
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["closed"] == 0 and got["unverified"] == 1
+    row = json.loads((tmp_path / "stale.json").read_text())["w-1"]
+    assert "children" in row["why"]
+
+
+def test_no_close_when_the_fence_does_not_cover_children(tmp_path):
+    board = Board(**{"w-1": OPEN})
+    got = _checker(tmp_path, board, fences=False).sweep(["w-1"])
+    assert got == {"merged_on_main": 1, "unverified": 1, "closed": 0}
+    assert board.attempts == []
+    row = json.loads((tmp_path / "stale.json").read_text())["w-1"]
+    assert row["why"] == "close fence does not cover children"
+
+
+def test_duplicate_cycles_close_once(tmp_path):
+    board = Board(**{"w-1": OPEN})
+    assert _checker(tmp_path, board).sweep(["w-1"])["closed"] == 1
+    # A stale ready snapshot offers the item again: it reads closed, no write.
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["closed"] == 0 and got["unverified"] == 0
+    assert len(board.attempts) == 1 and len(board.closes) == 1
+
+
+def test_concurrent_pass_that_already_closed_is_read_back(tmp_path):
+    board = Board(**{"w-1": OPEN})
+
+    def other_pass(item_id):
+        # Another tend pass closed it first with the same evidence.
+        board.items[item_id] = replace(board.items[item_id], status="closed", revision=8,
+                                       comments=(BODY,))
+    board.before_close = other_pass
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["closed"] == 1 and got["unverified"] == 0 and board.closes == []
+
+
+def test_close_by_someone_else_is_not_claimed(tmp_path):
+    board = Board(**{"w-1": OPEN})
+
+    def human(item_id):
+        # Closed by hand for another reason: our merged-ref comment is absent.
+        board.items[item_id] = replace(board.items[item_id], status="closed", revision=8,
+                                       comments=("superseded",))
+    board.before_close = human
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["closed"] == 0 and got["unverified"] == 1 and board.closes == []
+
+
+def test_lost_acknowledgement_is_read_back_and_never_resent(tmp_path):
+    board = Board(**{"w-1": OPEN})
+    real = board.close
+
+    def lost(*args):
+        real(*args)
+        raise TimeoutError
+    board.close = lost
+    assert _checker(tmp_path, board).sweep(["w-1"])["unverified"] == 1
+    board.close = real
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["closed"] == 1 and got["unverified"] == 0
+    assert len(board.attempts) == 1
+
+
+def test_unproven_close_is_reconciled_not_retried(tmp_path):
+    board = Board(**{"w-1": OPEN})
+
+    def lost(*_a):
+        raise TimeoutError
+    board.close = lost
+    assert _checker(tmp_path, board).sweep(["w-1"])["unverified"] == 1
+    board.close = Board.close.__get__(board)
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["unverified"] == 1 and board.closes == []
+
+
+def test_crash_after_intent_reads_back_before_any_write(tmp_path):
+    board = Board(**{"w-1": OPEN})
+    cv.write_private_json(tmp_path / "stale.json", {"w-1": {
+        "state": "closing", "fence": 7, "body": BODY, "proof": WHOLE.proof}})
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got["unverified"] == 1 and board.attempts == []
+
+
+@pytest.mark.parametrize("proof", [
+    replace(WHOLE, whole_scope=False),                    # a live job still works it
+    cv.MergeProof("partial", "o/r", SHA, proof=f"o/r#5@{SHA}"),  # one PR of two
+])
+def test_partial_merge_is_never_closed(tmp_path, proof):
+    board = Board(**{"w-1": OPEN})
+    got = _checker(tmp_path, board, proof).sweep(["w-1"])
+    assert got == {"merged_on_main": 1, "unverified": 1, "closed": 0}
+    assert board.attempts == []
+
+
+@pytest.mark.parametrize("item", [
+    replace(OPEN, open_children=2),
+    replace(OPEN, labels=("post-merge-acceptance",)),
+    replace(OPEN, deferred=True),
+    replace(OPEN, blocked=True),
+    replace(OPEN, status="in_progress"),
+])
+def test_exclusions_are_neither_counted_nor_written(tmp_path, item):
+    board = Board(**{"w-1": item})
+    got = _checker(tmp_path, board).sweep(["w-1"])
+    assert got == {"merged_on_main": 0, "unverified": 0, "closed": 0}
+    assert board.attempts == []
+
+
+@pytest.mark.parametrize("item,proof", [
+    (replace(OPEN, open_children=None), WHOLE),   # children unreadable
+    (replace(OPEN, revision=None), WHOLE),        # revision unknown
+    (OPEN, cv.MergeProof("unknown")),             # forge unreadable
+    (OPEN, replace(WHOLE, ref="")),               # no exact ref
+])
+def test_unknowns_fail_closed_to_unverified(tmp_path, item, proof):
+    board = Board(**{"w-1": item})
+    got = _checker(tmp_path, board, proof).sweep(["w-1"])
+    assert got["unverified"] == 1 and got["closed"] == 0
+    assert board.attempts == []
+
+
+def test_observe_only_counts_without_writing(tmp_path):
+    board = Board(**{"w-1": OPEN, "w-2": replace(OPEN, id="w-2")})
+    proofs = {"w-1": WHOLE, "w-2": cv.MergeProof("none")}
+    got = _checker(tmp_path, board, proofs.get, write=False).sweep(["w-1", "w-2"])
+    assert got == {"merged_on_main": 1, "unverified": 0, "closed": 0}
+    assert board.attempts == []
+    # The item left the ready queue: its observation is dropped.
+    assert _checker(tmp_path, board, proofs.get, write=False).sweep([])["merged_on_main"] == 0
+    assert json.loads((tmp_path / "stale.json").read_text()) == {}
+
+
+def test_unreadable_ledger_refuses(tmp_path):
+    (tmp_path / "stale.json").write_text("{")
+    with pytest.raises(cv.Unknown):
+        _checker(tmp_path, Board())
+
+
+def test_gh_merge_proof_requires_every_link_merged_with_an_exact_commit():
+    merged = json.dumps({"state": "MERGED", "baseRefName": "main", "mergeCommit": {"oid": SHA}})
+    other = json.dumps({"state": "MERGED", "baseRefName": "dev", "mergeCommit": {"oid": SHA}})
+    short = json.dumps({"state": "MERGED", "baseRefName": "main", "mergeCommit": {"oid": "abc"}})
+    opened = json.dumps({"state": "OPEN", "baseRefName": "main", "mergeCommit": None})
+    got = cv.gh_merge_proof([("o/r", 5)], run=Run((0, merged)))
+    assert got == WHOLE
+    assert cv.gh_merge_proof([("o/r", 5)], run=Run((0, other))).state == "none"
+    assert cv.gh_merge_proof([("o/r", 5)], run=Run((0, short))).state == "unknown"
+    part = cv.gh_merge_proof([("o/r", 4), ("o/r", 5)], run=Run((0, opened), (0, merged)))
+    assert part.state == "partial" and not part.whole_scope and part.ref == SHA
+    assert cv.gh_merge_proof([("o/r", 4), ("o/r", 5)],
+                             run=Run((0, merged), (1, ""))).state == "unknown"
+
+
+def _row(**over):
+    row = {"id": "w-1", "revision": 7, "status": "open", "labels": [], "defer_until": None,
+           "dependencies": [], "dependents": [], "comments": [{"text": "hi"}]}
+    return row | over
+
+
+def _edge(kind, status, ident="w-9"):
+    return {"id": ident, "status": status, "dependency_type": kind, "title": "t"}
+
+
+def test_item_from_row_inventories_children_and_blockers():
+    item = cv.item_from_row(_row(dependents=[_edge("parent-child", "closed"),
+                                             _edge("parent-child", "open"),
+                                             _edge("blocks", "open")]), "w-1")
+    assert item.open_children == 1 and not item.blocked and item.comments == ("hi",)
+    assert cv.item_from_row(_row(dependencies=[_edge("blocks", "open")]), "w-1").blocked
+    assert not cv.item_from_row(_row(dependencies=[_edge("blocks", "closed")]), "w-1").blocked
+    assert cv.item_from_row(_row(defer_until="2027-01-01"), "w-1").deferred
+
+
+@pytest.mark.parametrize("over", [
+    {"dependents": None},                                          # not read
+    {"dependents": [{"id": "w-9", "status": "open"}]},             # malformed edge
+    {"dependents": [_edge("parent-child", "closed", f"w-{i}")
+                    for i in range(cv.CHILD_LIMIT + 1)]},          # over the bound
+])
+def test_item_from_row_child_inventory_unknown(over):
+    item = cv.item_from_row(_row(**over), "w-1")
+    assert item.open_children is None and cv.exclusion(item) == "children UNKNOWN"
+
+
+def test_item_from_row_refuses_another_item_and_unknown_revision():
+    with pytest.raises(cv.Unknown):
+        cv.item_from_row(_row(id="w-2"), "w-1")
+    assert cv.item_from_row(_row(revision=0), "w-1").revision is None
+    assert cv.item_from_row(_row(dependencies=None), "w-1").blocked
+
+
+# ---------------------------------------------------------------- config
+
+def _load(tmp_path, body):
+    (tmp_path / "shantytown.toml").write_text(body)
+    return config.load(tmp_path)
+
+
+def test_config_defaults_off(tmp_path):
+    cfg = _load(tmp_path, "")
+    assert cfg.velocity_census == "" and cfg.velocity_writer == "" and cfg.velocity_repos == ()
+    assert cfg.velocity_close_stale is False
+
+
+def test_config_reads_velocity_table(tmp_path):
+    cfg = _load(tmp_path, '[velocity]\ncensus = "/run/st/velocity.json"\n'
+                          'writer = "/usr/local/libexec/crew-velocity"\nrepos = ["o/a", "o/b"]\n')
+    assert cfg.velocity_census == "/run/st/velocity.json"
+    assert cfg.velocity_repos == ("o/a", "o/b") and cfg.velocity_close_stale is False
+    cfg = _load(tmp_path, '[velocity]\ncensus = "/run/st/v.json"\nclose_stale = true\n')
+    assert cfg.velocity_close_stale is True
+
+
+@pytest.mark.parametrize("body", [
+    '[velocity]\ncensus = "relative.json"\n',
+    '[velocity]\nwriter = "/usr/local/libexec/crew-velocity"\n',
+    '[velocity]\nrepos = ["not a repo"]\n',
+    '[velocity]\nenabled = true\n',
+    '[velocity]\ncensus = "/run/st/v.json"\nclose_stale = "yes"\n',
+    '[velocity]\nclose_stale = true\n',
+])
+def test_config_refuses_bad_velocity_table(tmp_path, body):
+    with pytest.raises(config.ConfigError):
+        _load(tmp_path, body)
+
+
+# ---------------------------------------------------------------- tend binding
+
+def test_tend_binding_is_observe_only_and_governed(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import cli
+    from shantytown.protocols import WorkItem
+    cfg = _load(tmp_path, '[velocity]\ncensus = "%s"\nrepos = ["o/r"]\n'
+                % (tmp_path / "out" / "v.json"))
+    writes = []
+
+    class Tracker:
+        def get(self, item_id):
+            return WorkItem(item_id, status="open", revision=3)
+
+        def update(self, *a, **k):
+            writes.append((a, k))
+    monkeypatch.setattr(cli, "_tracker", lambda a, **k: Tracker())
+    monkeypatch.setattr(cli, "_priority_snapshot",
+                        lambda a: ([{"id": "w-1", "priority": 1, "assignee": "owen"}], []))
+    monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {"base": 5})
+    monkeypatch.setattr(cv, "gh_repo_events",
+                        lambda repo, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
+                                                         [], [], cutoff))
+    owen = SimpleNamespace(name="owen", role="lead", retired=False,
+                           effective_roles=lambda: ("lead",))
+    verdict = SimpleNamespace(max_agents=7, signal_lost=False)
+    msg = cli._crew_velocity(SimpleNamespace(root=str(tmp_path)), cfg, [owen], None,
+                             {"base": object()}, {"base": verdict})
+    assert msg.endswith("no writer bound"), msg
+    data = json.loads((tmp_path / "out" / "v.json").read_text())
+    assert data["complete"] is True and data["ready_p1"] == 1
+    # The governor ceiling (7) less five persistent agents leaves two slots.
+    assert all(row["allowed"] <= 2 for row in data["lanes"].values())
+    assert data["idle_with_ready_seconds"] == {"owen": 0}
+    assert writes == []
+
+    blind = SimpleNamespace(max_agents=7, signal_lost=True)
+    msg = cli._crew_velocity(SimpleNamespace(root=str(tmp_path)), cfg, [owen], None,
+                             {"base": object()}, {"base": blind})
+    assert "PARTIAL" in msg
+    assert json.loads((tmp_path / "out" / "v.json").read_text())["complete"] is False
+
+
+class SeedsLike:
+    """The seeds tracker surface the binding uses: the exact full read and the
+    atomic fenced close, with the fence's child coverage declared."""
+
+    def __init__(self, covers_children):
+        self.close_fence_covers_children = covers_children
+        self.row = {"id": "w-1", "revision": 7, "status": "open", "labels": [],
+                    "dependencies": [], "dependents": [], "comments": []}
+        self.closes = []
+
+    def stranded_read(self, item_id):
+        assert item_id == "w-1"
+        return json.loads(json.dumps(self.row))
+
+    def fenced_close(self, item_id, *, revision, comment):
+        if revision != self.row["revision"]:
+            raise cv.CloseConflict(item_id)
+        self.closes.append((item_id, revision, comment))
+        self.row.update(status="closed", revision=revision + 1,
+                        comments=self.row["comments"] + [{"text": comment}])
+
+    def update(self, *a, **k):
+        raise AssertionError("the binding must not use the unfenced update path")
+
+
+def _bind(tmp_path, monkeypatch, tracker, *, close_stale, live=()):
+    from types import SimpleNamespace
+    from shantytown import cli, ephemeral as eph
+    body = '[velocity]\ncensus = "%s"\nrepos = ["o/r"]\n' % (tmp_path / "out" / "v.json")
+    if close_stale:
+        body += "close_stale = true\n"
+    cfg = _load(tmp_path, body)
+    records = [{"name": "eph-1", "item": "w-1", "repo": "o/r", "pr": 5}]
+    monkeypatch.setattr(eph, "records", lambda root, include_archive=False, where=None:
+                        [r for r in records if where is None or where(r)])
+    monkeypatch.setattr(eph, "live", lambda root: [dict(r) for r in live])
+    monkeypatch.setattr(cli, "_tracker", lambda a, **k: tracker)
+    monkeypatch.setattr(cli, "_priority_snapshot",
+                        lambda a: ([{"id": "w-1", "priority": 0, "assignee": "lead-a"}], []))
+    monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
+    monkeypatch.setattr(cv, "gh_repo_events",
+                        lambda repo, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
+                                                         [], [], cutoff))
+    monkeypatch.setattr(cv, "gh_merge_proof", lambda links: WHOLE if set(links) == {("o/r", 5)}
+                        else cv.MergeProof("unknown"))
+    lead = SimpleNamespace(name="lead-a", role="lead", retired=False,
+                           effective_roles=lambda: ("lead",))
+    verdict = SimpleNamespace(max_agents=7, signal_lost=False)
+    cli._crew_velocity(SimpleNamespace(root=str(tmp_path)), cfg, [lead], None,
+                       {"base": object()}, {"base": verdict})
+    return json.loads((tmp_path / "out" / "v.json").read_text())
+
+
+def test_binding_closure_is_off_by_default(tmp_path, monkeypatch):
+    tracker = SeedsLike(covers_children=True)
+    data = _bind(tmp_path, monkeypatch, tracker, close_stale=False)
+    assert data["complete"] and data["merged_on_main"] == 1 and data["unverified"] == 0
+    assert tracker.closes == []
+
+
+def test_binding_on_seeds_refuses_because_children_are_unfenced(tmp_path, monkeypatch):
+    tracker = SeedsLike(covers_children=False)
+    data = _bind(tmp_path, monkeypatch, tracker, close_stale=True)
+    # Flagged for manual review through the census, never closed.
+    assert data["merged_on_main"] == 1 and data["unverified"] == 1
+    assert tracker.closes == [] and tracker.row["status"] == "open"
+
+
+def test_binding_closes_through_a_child_covering_fence(tmp_path, monkeypatch):
+    tracker = SeedsLike(covers_children=True)
+    data = _bind(tmp_path, monkeypatch, tracker, close_stale=True)
+    assert data["unverified"] == 0
+    assert tracker.closes == [("w-1", 7, f"Merged on main: o/r#5@{SHA}")]
+    # Duplicate cycle: the next pass reads it closed and writes nothing.
+    _bind(tmp_path, monkeypatch, tracker, close_stale=True)
+    assert len(tracker.closes) == 1
+
+
+def test_binding_open_child_and_live_job_block_closure(tmp_path, monkeypatch):
+    tracker = SeedsLike(covers_children=True)
+    tracker.row["dependents"] = [{"id": "w-1.1", "status": "open", "title": "t",
+                                  "dependency_type": "parent-child"}]
+    data = _bind(tmp_path, monkeypatch, tracker, close_stale=True)
+    assert data["merged_on_main"] == 0 and tracker.closes == []
+    tracker.row["dependents"] = []
+    (tmp_path / "live").mkdir()
+    data = _bind(tmp_path / "live", monkeypatch, tracker, close_stale=True,
+                 live=[{"name": "eph-2", "item": "w-1", "harness": "claude"}])
+    assert data["unverified"] == 1 and tracker.closes == []
+
+
+@pytest.mark.parametrize("code,raised", [(4, cv.CloseConflict), (1, RuntimeError),
+                                         (8, RuntimeError)])
+def test_sd_fenced_close_is_one_conditional_update(code, raised):
+    from shantytown.sd import SdTracker
+    tracker = object.__new__(SdTracker)
+    calls = []
+
+    def bd(item_id, *argv):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, run_code[0], "", "")
+    run_code = [0]
+    tracker._bd_for = bd
+    tracker.fenced_close("w-1", revision=7, comment="Merged on main: o/r#5@" + SHA)
+    assert calls == [("update", "w-1", "--status=closed", "--if-revision=7",
+                      "--transition-comment=Merged on main: o/r#5@" + SHA, "--json")]
+    run_code[0] = code
+    with pytest.raises(raised):
+        tracker.fenced_close("w-1", revision=7, comment="x")
+    with pytest.raises(ValueError):
+        tracker.fenced_close("w-1", revision=None, comment="x")
+    assert SdTracker.close_fence_covers_children is False
+
+
+
+def test_intent_is_on_disk_before_the_close_is_sent(tmp_path):
+    board = Board(**{"w-1": OPEN})
+    real = board.close
+
+    def dies(*args):
+        real(*args)
+        raise KeyboardInterrupt  # the process dies before recording the outcome
+    board.close = dies
+    with pytest.raises(KeyboardInterrupt):
+        _checker(tmp_path, board).sweep(["w-1"])
+    row = json.loads((tmp_path / "stale.json").read_text())["w-1"]
+    assert row["state"] == "closing" and row["fence"] == 7
+    board.close = real
+    assert _checker(tmp_path, board).sweep(["w-1"])["closed"] == 1
+    assert len(board.attempts) == 1

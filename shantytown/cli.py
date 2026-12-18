@@ -20693,6 +20693,99 @@ def _cmd_tend(a) -> int:
         time.sleep(loop)
 
 
+def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
+    """Bind the velocity census sources to this pass's own readings.
+
+    Stale-ready closure is off unless `[velocity] close_stale` is set, and even
+    then a close is sent only through a backend's atomic fenced close whose
+    fence also covers children. Seeds' does not, so on seeds every proven
+    candidate is left unverified for manual review and nothing is written.
+    """
+    from . import crew_velocity as cv, ephemeral as eph
+    root = Path(a.root)
+    records = eph.records(root)
+    live = eph.live(root)
+
+    def lanes():
+        policy = eph.pooled(cfg.ephemeral, eph.pool_state(root))
+        pool = eph.pool_state(root)
+        persistent = [c for c in agents if not eph.is_ephemeral_name(c.name)]
+        charged = _live_by_governor(persistent, panes, cfg, governors, root)
+        room = {}
+        for lane in eph.BALANCE_HARNESSES:
+            gov = lane if lane in governors else "base"
+            verdict = verdicts.get(gov)
+            if verdict is None:
+                room[lane] = None if not governors else 0
+            elif verdict.signal_lost:
+                raise cv.Unknown(f"governor {gov} cannot read usage")
+            else:
+                cap = verdict.max_agents
+                room[lane] = None if cap is None else cap - charged.get(gov, 0)
+        return cv.lane_rows(live, {h: eph.harness_cap(policy, h) for h in eph.BALANCE_HARNESSES},
+                            host_cap=policy.max_agents, governor_room=room,
+                            paused=bool(pool["paused"] or pool["draining"]))
+
+    snapshot = {}
+
+    def ready_rows():
+        snapshot["rows"] = list(_priority_snapshot(a)[0])
+        return snapshot["rows"]
+
+    def leads():
+        names = [c.name for c in agents if not getattr(c, "retired", False)
+                 and "lead" in (c.effective_roles() if callable(getattr(c, "effective_roles", None))
+                                else (c.role,))]
+        return cv.lead_observations(names, snapshot["rows"], records,
+                                    {r.get("name") for r in live})
+
+    tracker = _tracker(a)
+    full_read = getattr(tracker, "stranded_read", None)
+
+    def read(item_id):
+        if callable(full_read):
+            # The exact full read: revision, blockers, parent-child dependents
+            # and every comment, which the close read-back needs.
+            return cv.item_from_row(full_read(item_id), item_id)
+        item = tracker.get(item_id)
+        return cv.ItemRead(
+            id=item.id, revision=item.revision, status=item.status, labels=tuple(item.labels),
+            # This backend lists no children; UNKNOWN keeps the item unverified.
+            open_children=None, deferred=item.status == "deferred" or bool(item.defer_until),
+            blocked=item.status == "blocked" or bool(item.open_blockers))
+
+    links = {}
+    for rec in eph.records(root, include_archive=True,
+                           where=lambda r: r.get("item") and r.get("repo")
+                           and type(r.get("pr")) is int):
+        links.setdefault(rec["item"], set()).add((rec["repo"], rec["pr"]))
+    working = {r.get("item") for r in live}
+
+    def proof(item_id):
+        found = cv.gh_merge_proof(links.get(item_id, ()))
+        if found.whole_scope and item_id in working:
+            # A live job on the item means its scope is still being worked.
+            return dataclasses.replace(found, whole_scope=False)
+        return found
+
+    closer = getattr(tracker, "fenced_close", None) if cfg.velocity_close_stale else None
+
+    def stale(rows):
+        checker = cv.StaleReady(
+            root / "velocity" / "stale-ready.json", read, proof,
+            close=(lambda item_id, body, fence: closer(item_id, revision=fence, comment=body))
+            if callable(closer) else None,
+            fences_children=getattr(tracker, "close_fence_covers_children", False) is True,
+            log=lambda msg: print(f"  {msg}", file=sys.stderr))
+        return checker.sweep(r["id"] for r in rows if r.get("id") in links)
+
+    sources = cv.Sources(lanes=lanes, ready_rows=ready_rows, leads=leads,
+                         repo_events=lambda repo, cutoff: cv.gh_repo_events(repo, cutoff),
+                         repos=cfg.velocity_repos, stale=stale)
+    return "crew velocity: " + cv.tend_callback(root, Path(cfg.velocity_census), sources,
+                                                writer=cfg.velocity_writer or None)
+
+
 def _code_fingerprint(pkg=None) -> str | None:
     """A cheap identity for the package code THIS process would import: name,
     mtime and size of every module file. Editable install: these are the
@@ -21260,6 +21353,13 @@ def _tend_once(a, quiet: bool = False) -> int:
                      lambda: _directive_compliance(a, reg, panes, runtime, cfg,
                                                    gov_metric_lanes),
                      must_run=True)
+        # The velocity detector expires a census after 15 minutes, so a sweep
+        # the budget could shed would read as a stopped producer on a busy pass.
+        if cfg.velocity_census:
+            _fleet_sweep('crew-velocity',
+                         lambda: _log(_crew_velocity(a, cfg, agents, panes, governors,
+                                                     verdicts)) or [],
+                         must_run=True)
         sweep_deadline = time.monotonic() + _TEND_SWEEP_BUDGET_S
 
         # crs7: reserve the first best-effort slot for the shared notifier.

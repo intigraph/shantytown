@@ -68,6 +68,7 @@ for the restrictions.
 | `[ephemeral]` | limits on one-job agents | the example file, [Ephemeral agents](ephemeral-agents.md) |
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
+| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew `owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it is refused while that fence does not cover children, which is the case on seeds. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[directives.<key>]` | operator directives bound to a compliance check (`excerpt`, `check`, `action`); one without `check` is reported UNCHECKED | [Directive compliance](cli-supervision.md#directive-compliance) |
 | `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
@@ -943,3 +944,41 @@ invocations. `forgejo_hosts` lists trusted Forgejo hostnames, without scheme or
 port; GitHub-only remotes do not meet the policy. No host is guessed from a URL's
 name. With remotes present and no configured hosts, classification is UNKNOWN.
 Exemptions are globs against absolute paths; they are not read from dotfiles.
+
+## Velocity census (`[velocity]`)
+
+Off unless `census` is set. On the fleet owner host, every tend pass reads one
+cutoff: live ephemeral jobs against each lane's allowance (the harness cap, the
+host cap and the governor ceiling less the persistent agents already charged to
+it), ready P0/P1 counts, each lead's continuous idle-with-ready seconds, merged
+PRs over 169 hours and PR comments and reviews over six hours for every listed
+repository, and the stale-ready counts. It writes them as one JSON file and
+hands that file to `writer`. A blind governor, a truncated forge page or any
+failed read writes `complete: false` instead, so the consumer drops the sample
+rather than alerting on a number nobody could read. The idle clock only
+advances on complete passes.
+
+PR comments are conversation comments and review submissions. The forge CLI
+read does not list inline review comments, so a review with many inline
+comments counts once: comment coverage is partial.
+
+A stale-ready candidate is a ready item with a PR recorded by one of its jobs.
+It counts as merged only when every linked PR merged into `main` with an exact
+merge commit; some merged and some not is a partial merge and is `unverified`.
+Whole scope additionally needs no live job on the item. The exact item read
+supplies the revision, blockers, every comment and the parent-child children;
+a child list that is missing, malformed or longer than 200 entries is
+UNKNOWN. Parents with open children, post-merge acceptance, deferred and
+blocked items are skipped.
+
+With `close_stale = true`, `shantytown.crew_velocity.StaleReady` closes a
+proven item with ONE write that closes it and commits the merged refs as its
+comment, conditional on the revision it read. It records the attempt first,
+so a lost acknowledgement is read back on the next pass and never resent. A
+refused fence or any unproven step leaves the item `unverified`, which the
+census exports for manual review. On seeds this write is never sent:
+`sd update --if-revision` does not change when a child is created, reopened or
+reparented, so the fence cannot exclude a child opened after the read. Closure
+there needs a fence that covers child membership, such as a store-transaction
+precondition.
+
