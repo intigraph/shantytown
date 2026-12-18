@@ -1107,10 +1107,12 @@ with `--dry-run`. Match `skip_authors`, `skip_branch_prefixes` (default
 `release-please--`), `hold_labels` and `trusted_associations` (GitHub defaults
 to OWNER, MEMBER and COLLABORATOR). Forgejo requires explicit logins.
 Only `verdict_logins` can supply verdicts through issue comments in a lead
-notice. Churn bots alone only count toward the comment threshold. An unknown
-review state stops delivery without claiming the notice, so the same event
-can be retried once the evidence is complete. The recipient must match the configured lane lead and have a lead
-or administrator card. No author, label, branch, item or event text selects it.
+notice. Churn bots alone only count toward the comment threshold. The drain requires
+a nonblank head branch and known review states. When GitHub trust depends
+on author association, an explicit `NONE` is valid evidence. Missing or
+unrecognized values stop delivery before the claim, allowing a retry with
+complete evidence. The recipient must match the configured lane lead and
+have a lead or administrator card. No author, label, branch, item or event text selects it.
 
 The action ID hashes `repo|pr||lead` with SHA-256, prefixing the repository
 with `forgejo:` on Forgejo. This is a replay key, not authentication. The

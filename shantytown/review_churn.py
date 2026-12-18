@@ -11,6 +11,10 @@ TASK = ("Diagnose the repeated reviews or comments and coordinate correction. "
         "Respect holds and vetoes. Do not request another review or merge.")
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
 VERDICT = re.compile(r"\s*(APPROVE|REQUEST[ _-]CHANGES)\s+at\s+head\s+([0-9a-f]{40})\b", re.I)
+GITHUB_ASSOCIATIONS = {
+    "OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIMER",
+    "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN", "NONE",
+}
 REVIEW_STATES = {
     "github": {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"},
     "forgejo": {"APPROVED", "REQUEST_CHANGES", "COMMENT", "PENDING", "REQUEST_REVIEW"},
@@ -111,15 +115,24 @@ def notice(ev, cfg, api):
 
     def trusted(row):
         login = row["user"]["login"]
-        if not isinstance(login, str) or not login:
+        if not isinstance(login, str) or not login or login != login.strip():
             raise ValueError("missing author")
-        return (login in cfg["trusted_logins"] or login in cfg["verdict_logins"]
-                or forge == "github" and row["author_association"] in cfg["trusted_associations"])
+        if login in cfg["trusted_logins"] or login in cfg["verdict_logins"]:
+            return True
+        if forge != "github" or not cfg["trusted_associations"]:
+            return False
+        association = row.get("author_association")
+        if not isinstance(association, str) or association not in GITHUB_ASSOCIATIONS:
+            raise ValueError("author association unknown")
+        return association in cfg["trusted_associations"]
 
+    branch = info["head"].get("ref")
+    if not isinstance(branch, str) or not branch or branch != branch.strip():
+        raise ValueError("branch unproved")
     author = info["user"]["login"]
     if (not trusted(info) or author in cfg["skip_authors"] or author.endswith("[bot]")
             or info["user"].get("type", "").lower() == "bot"
-            or info["head"]["ref"].startswith(tuple(cfg["skip_branch_prefixes"]))):
+            or branch.startswith(tuple(cfg["skip_branch_prefixes"]))):
         raise ValueError("PR author or branch ineligible")
     rounds = comments = 0
     verdicts = []
@@ -150,7 +163,7 @@ def notice(ev, cfg, api):
                 record("approve", row["commit_id"], row["submitted_at"])
     for row in history(api, f"repos/{repo}/issues/{number}/comments", forge):
         login = row["user"]["login"]
-        if trusted(row) or login in cfg["churn_bot_logins"]:
+        if login in cfg["churn_bot_logins"] or trusted(row):
             comments += 1
         if login not in cfg["verdict_logins"]:
             continue
@@ -165,7 +178,7 @@ def notice(ev, cfg, api):
         return None
     # A push may precede this drain, but must not split its evidence snapshot.
     final = api(path)
-    if any(final.get(k) != info.get(k) for k in (
+    if not trusted(final) or any(final.get(k) != info.get(k) for k in (
             "number", "state", "merged", "draft", "labels", "head", "base", "user", "updated_at")):
         raise ValueError("PR changed during read")
     if forge == "github" and pr_triage.queue_state(repo, number, head, gh=api):

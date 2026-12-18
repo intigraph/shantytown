@@ -255,3 +255,65 @@ def test_verdict_after_first_hundred_comments(discussion, forge):
     msg, = s.inbox.unread("lea")
     assert "1 change requests, 7 trusted comments" in msg.body
     assert "Outstanding change request=True" in msg.body
+
+
+def assert_unclaimed(s, ev):
+    assert s.run(ev) == cli.CANNOT_TELL
+    assert not s.inbox.unread("lea")
+    assert not (pe.ledger_path(s.root).parent / ("review-churn-" + ev["event_id"])).exists()
+
+
+@pytest.mark.parametrize("association", [pytest.param(..., id="missing"), None, "", " ", "UNKNOWN", 1, "NONE"])
+def test_approval_association(discussion, association):
+    s = discussion
+    ev = action()
+    approval = dict(id=2, user=dict(login="new-reviewer"), state="APPROVED",
+                    submitted_at="2026-12-18T14:01:00Z", commit_id=s.head)
+    if association is not ...:
+        approval["author_association"] = association
+    s.reviews.extend([dict(id=1, user=dict(login="reviewer"), state="CHANGES_REQUESTED",
+                           submitted_at="2026-12-18T14:00:00Z", commit_id=s.head), approval])
+    if association != "NONE":
+        assert_unclaimed(s, ev)
+        approval["author_association"] = "MEMBER"
+    assert s.run(ev, ev) == cli.OK
+    msg, = s.inbox.unread("lea")
+    assert f"Outstanding change request={association == 'NONE'}" in msg.body
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+@pytest.mark.parametrize("ref", [pytest.param(..., id="missing"), None, 1, "", "   "])
+def test_incomplete_branch(discussion, forge, ref):
+    s = discussion
+    ev = action(forge)
+    head = s.info["head"]
+    if ref is ...:
+        del head["ref"]
+    else:
+        head["ref"] = ref
+    assert_unclaimed(s, ev)
+    head["ref"] = "wt/fixed"
+    assert s.run(ev, ev) == cli.OK
+    assert len(s.inbox.unread("lea")) == 1
+
+
+def test_author_loses_trust_during_read(discussion, monkeypatch):
+    s = discussion
+    s.info.update(user=dict(login="new-author"), author_association="MEMBER")
+
+    def api(path, *args):
+        result = s.api(path, *args)
+        if path == "repos/o/n/pulls/7" and s.calls.count(path) == 2:
+            result["author_association"] = "NONE"
+        return result
+
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda ev: api)
+    assert_unclaimed(s, action())
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_explicit_comment_bot_needs_no_association(discussion, forge):
+    s = discussion
+    s.comments[0]["user"]["login"] = "checks[bot]"
+    assert s.run(action(forge)) == cli.OK
+    assert len(s.inbox.unread("lea")) == 1
