@@ -10,6 +10,10 @@ from shantytown.inbox import FilesInbox
 from test_ephemeral import _st, store  # noqa: F401
 
 
+EARLY = "2026-12-18T14:00:00Z"
+LATER = "2026-12-18T14:01:00Z"
+
+
 def action(forge="github"):
     identity = "forgejo:o/n" if forge == "forgejo" else "o/n"
     return dict(event_id=hashlib.sha256(f"{identity}|7||lead".encode()).hexdigest(),
@@ -39,7 +43,7 @@ def scenario(store, tmp_path, monkeypatch):
     root, panes, launched = store
     (root / "crew/lea.json").write_text(json.dumps(dict(role="lead", reports_to="boss")))
     cfg = dict(repo_lanes={"o/n": "product"}, lane_leads={"product": "lea"},
-               trusted_logins=["author", "reviewer"], verdict_logins=["judge"],
+               trusted_logins=["author", "reviewer", "Judge"], verdict_logins=["judge"],
                churn_bot_logins=["checks[bot]"])
     monkeypatch.setenv("SHANTY_REVIEW_CHURN", json.dumps(dict(github=cfg, forgejo=cfg)))
     inbox = FilesInbox(root / "inbox")
@@ -142,7 +146,7 @@ def test_comment_threshold(scenario, verdict):
     s = scenario
     s.reviews.clear()
     s.comments.extend(dict(id=i, user=dict(login="judge" if verdict else "checks[bot]"),
-                           author_association="NONE", created_at="2026-12-18T14:00:00Z",
+                           author_association="NONE", created_at=EARLY, updated_at=EARLY,
                            body="REQUEST CHANGES at head " + s.head)
                       for i in range(1, 4 if verdict else 7))
     assert s.run(action()) == cli.OK
@@ -216,7 +220,7 @@ def discussion(scenario):
 def test_comment_verdict_authority(discussion, forge, login, count, veto):
     s = discussion
     s.comments.append(dict(id=7, user=dict(login=login), author_association="NONE",
-                           created_at="2026-12-18T14:00:00Z",
+                           created_at=EARLY, updated_at=EARLY,
                            body="REQUEST CHANGES at head " + s.head))
     assert s.run(action(forge)) == cli.OK
     msg, = s.inbox.unread("lea")
@@ -249,7 +253,7 @@ def test_verdict_after_first_hundred_comments(discussion, forge):
     s = discussion
     s.comments.extend(dict(id=i, user=dict(login="outsider"), author_association="NONE",
                            body="question") for i in range(7, 101))
-    s.comments.append(dict(id=101, user=dict(login="judge"), created_at="2026-12-18T14:00:00Z",
+    s.comments.append(dict(id=101, user=dict(login="judge"), created_at=EARLY, updated_at=EARLY,
                            body="REQUEST CHANGES at head " + s.head))
     assert s.run(action(forge)) == cli.OK
     msg, = s.inbox.unread("lea")
@@ -317,3 +321,59 @@ def test_explicit_comment_bot_needs_no_association(discussion, forge):
     s.comments[0]["user"]["login"] = "checks[bot]"
     assert s.run(action(forge)) == cli.OK
     assert len(s.inbox.unread("lea")) == 1
+
+
+@pytest.mark.parametrize("forge,source", [
+    ("github", "comment"), ("github", "review"), ("forgejo", "review"),
+])
+@pytest.mark.parametrize("author,stamp,current,veto", [
+    ("judge", LATER, True, True), ("Judge", LATER, True, True),
+    ("author", EARLY, True, True), ("author", LATER, False, True),
+    ("author", LATER, True, False),
+])
+def test_independent_approval(discussion, forge, source, author, stamp, current, veto):
+    s = discussion
+    s.info["user"]["login"] = author
+    s.reviews.append(dict(id=1, user=dict(login="reviewer"), dismissed=False,
+                          state="CHANGES_REQUESTED" if forge == "github" else "REQUEST_CHANGES",
+                          commit_id="a" * 40, submitted_at=EARLY))
+    commit = s.head if current else "a" * 40
+    if source == "comment":
+        s.comments.append(dict(id=7, user=dict(login="judge"), created_at=stamp,
+                               updated_at=stamp, body="APPROVE at head " + commit))
+    else:
+        s.reviews.append(dict(id=2, user=dict(login="judge"), dismissed=False,
+                              state="APPROVED", submitted_at=stamp, commit_id=commit))
+    assert s.run(action(forge)) == cli.OK
+    msg, = s.inbox.unread("lea")
+    assert f"Outstanding change request={veto}" in msg.body
+
+
+@pytest.mark.parametrize("forge,word", [
+    ("github", "REQUEST CHANGES"), ("forgejo", "REQUEST CHANGES"), ("github", "APPROVE"),
+])
+@pytest.mark.parametrize("field,value", [
+    ("updated_at", "2026-12-18T14:02:00Z"), ("updated_at", None),
+    ("updated_at", "bad"), ("created_at", "bad"), ("created_at", None),
+    ("updated_at", "2026-12-18T14:00:00.0000001Z"), ("created_at", "0001-01-01T00:00:00+01:00"),
+    ("updated_at", "2026-12-18T14:00:00"), ("created_at", "2026-12-18T14:00:00"),
+])
+def test_ambiguous_comment_time_retries(discussion, forge, word, field, value):
+    s = discussion
+    ev = action(forge)
+    changes = word == "REQUEST CHANGES"
+    s.reviews.append(dict(id=1, user=dict(login="reviewer"), dismissed=False,
+                          state="APPROVED" if changes else "CHANGES_REQUESTED",
+                          commit_id=s.head, submitted_at=LATER if changes else EARLY))
+    comment = dict(id=7, user=dict(login="judge"), body=word + " at head " + s.head,
+                   created_at=EARLY, updated_at=EARLY)
+    s.comments.append(comment)
+    if value is None:
+        del comment[field]
+    else:
+        comment[field] = value
+    assert_unclaimed(s, ev)
+    comment.update(created_at=LATER, updated_at="2026-12-18T15:01:00+01:00")
+    assert s.run(ev, ev) == cli.OK
+    msg, = s.inbox.unread("lea")
+    assert f"Outstanding change request={changes}" in msg.body

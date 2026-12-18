@@ -1107,7 +1107,13 @@ with `--dry-run`. Match `skip_authors`, `skip_branch_prefixes` (default
 `release-please--`), `hold_labels` and `trusted_associations` (GitHub defaults
 to OWNER, MEMBER and COLLABORATOR). Forgejo requires explicit logins.
 Only `verdict_logins` can supply verdicts through issue comments in a lead
-notice. Churn bots alone only count toward the comment threshold. The drain requires
+notice. Only GitHub accepts comment approvals for this diagnostic. An
+approval must come from someone other than the PR author (ignoring case),
+name the current head and follow the last change request strictly in time.
+For each comment used as a verdict, creation and update times must both
+identify the same instant. Missing, malformed or conflicting times leave
+the notice unclaimed for retry. Churn bots alone only count toward the
+comment threshold. The drain requires
 a nonblank head branch and known review states. When GitHub trust depends
 on author association, an explicit `NONE` is valid evidence. Missing or
 unrecognized values stop delivery before the claim, allowing a retry with

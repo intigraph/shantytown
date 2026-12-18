@@ -93,6 +93,18 @@ def history(api, path, forge):
     raise ValueError("incomplete history")
 
 
+def verdict_time(stamp):
+    # fromisoformat alone silently truncates sub-microsecond edits.
+    if not isinstance(stamp, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", stamp):
+        raise ValueError("verdict time unproved")
+    try:
+        return datetime.fromisoformat(stamp).astimezone(UTC)
+    except OverflowError as exc:
+        raise ValueError("verdict time out of range") from exc
+
+
 def notice(ev, cfg, api):
     forge = ev.get("forge", "github")
     repo, number = ev["repo"], ev["pr"]
@@ -137,12 +149,11 @@ def notice(ev, cfg, api):
     rounds = comments = 0
     verdicts = []
 
-    def record(word, commit, stamp):
-        when = datetime.fromisoformat(stamp)
-        if when.tzinfo is None or not pe._SHA.fullmatch(commit):
+    def record(word, commit, when):
+        if not pe._SHA.fullmatch(commit):
             raise ValueError("verdict identity unproved")
         verdicts.append(dict(verdict=word, head=commit, source="discussion",
-                             at=when.astimezone(UTC).isoformat(timespec="microseconds")))
+                             at=when.isoformat(timespec="microseconds")))
 
     for row in history(api, path + "/reviews", forge):
         state = row["state"]
@@ -154,13 +165,13 @@ def notice(ev, cfg, api):
             if row["dismissed"]:
                 continue
         if state in ("REQUEST_CHANGES", "CHANGES_REQUESTED", "APPROVED"):
-            eligible = trusted(row) and row["user"]["login"] != author
+            eligible = trusted(row) and row["user"]["login"].casefold() != author.casefold()
             if state != "APPROVED":
-                record("changes", row["commit_id"], row["submitted_at"])
+                record("changes", row["commit_id"], verdict_time(row["submitted_at"]))
                 if eligible:
                     rounds += 1
             elif eligible:
-                record("approve", row["commit_id"], row["submitted_at"])
+                record("approve", row["commit_id"], verdict_time(row["submitted_at"]))
     for row in history(api, f"repos/{repo}/issues/{number}/comments", forge):
         login = row["user"]["login"]
         if login in cfg["churn_bot_logins"] or trusted(row):
@@ -168,11 +179,18 @@ def notice(ev, cfg, api):
         if login not in cfg["verdict_logins"]:
             continue
         match = VERDICT.match(row["body"])
-        if match and match[1].upper() != "APPROVE":
-            record("changes", match[2].lower(), row["created_at"])
+        if not match:
+            continue
+        approval = match[1].upper() == "APPROVE"
+        if approval and (forge != "github" or login.casefold() == author.casefold()):
+            continue
+        # Neither timestamp tells us when an edited body acquired its verdict.
+        created = verdict_time(row["created_at"])
+        if created != verdict_time(row["updated_at"]):
+            raise ValueError("edited verdict comment")
+        record("approve" if approval else "changes", match[2].lower(), created)
+        if not approval:
             rounds += 1
-        elif match and forge == "github":
-            record("approve", match[2].lower(), row["created_at"])
     veto = bool(eph.outstanding_change_request(head, verdicts))
     if rounds < 3 and comments < 6:
         return None
