@@ -36,6 +36,15 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.54.1](https://github.com/intigraph/shantytown/compare/v0.54.0...v0.54.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **pr-events:** validate Forgejo producer IDs and retain ledger keys ([#1452](https://github.com/intigraph/shantytown/issues/1452)) ([10dbac0](https://github.com/intigraph/shantytown/commit/10dbac0b5eadadabaf4822cc3f3e9478becdae63))
+* **publication:** never un-draft a parked PR on publish ([#1456](https://github.com/intigraph/shantytown/issues/1456)) ([4f52df2](https://github.com/intigraph/shantytown/commit/4f52df2cc1a433f2aa9b527592492c42c93e2438))
+* **tend:** batch blocked-item scans and dependency reads on native Seeds ([#1454](https://github.com/intigraph/shantytown/issues/1454)) ([fbe157a](https://github.com/intigraph/shantytown/commit/fbe157a0843cb34d9d29987f4b78020958c61893))
+
 ## [0.54.0](https://github.com/intigraph/shantytown/compare/v0.53.0...v0.54.0) (2026-12-18)
 
 
