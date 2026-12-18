@@ -8837,6 +8837,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                                   *([refused] if refused else [])]).strip()
                             if refused:
                                 problems.append(f"{rec['name']}: {refused}")
+                                _spawn_record_landing(a.root, rec['name'], refused[:300],
+                                                      field="lifecycle_refusal")
                         if verified and verdict == 'approve':
                             cleared, uncleared = _spawn_clear_own_changes(
                                 rec, result['review']['head'])
@@ -8851,6 +8853,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                 detail = f"auto-merge unproved ({type(error).__name__}: {str(error)[:240]})"
                                 summary += "\n\n" + detail
                                 problems.append(f"{rec['name']}: {detail}")
+                                # A refused landing needs a lead's decision.
+                                _spawn_record_landing(a.root, rec['name'], {
+                                    "state": "unproved", "head": result["review"]["head"],
+                                    "error": detail})
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary
