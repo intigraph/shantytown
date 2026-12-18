@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import job_profiles
+from .disk import PRESSURE_HEADROOM_GB
 
 PREFIX = "eph-"
 JOBS = job_profiles.SPAWN_KINDS
@@ -4844,10 +4845,6 @@ SWEEP_INTERVAL_S = 3600
 # Trees swept per call. The sweep runs on the spawn path, and a first pass
 # over a full pool (63 trees on 2026-12-11) must not hold a launch for minutes.
 SWEEP_BATCH = 8
-# Pressure starts this far above the floor (the same headroom as fleet_storage),
-# not below it: 2026-12-12 43G free over a 35G floor read "ok" while ended trees
-# held 270G and spawns waited (aegis-wye3).
-PRESSURE_HEADROOM_GB = 20
 # Share admission across hourly and pressure cleanup. A single cleanup
 # finishes with its receipt even if it crosses the deadline.
 PRESSURE_BUDGET_S = 60
@@ -5298,7 +5295,7 @@ def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | Non
 
 
 def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> list[dict]:
-    """Sync, then delete, ended jobs' trees; reclaim oldest-first under the floor.
+    """Sync, then delete, ended jobs' trees; reclaim oldest-first under pressure.
 
     2026-12-11 the eph pool took /srv/fleet2 from 224G to 41G free in 1.5h and
     the floor then queued every spawn until a human reaped 17 ended targets by
@@ -5325,7 +5322,7 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
                  key=lambda r: (r.get("last_reap_at") or 0, r.get("torn_down_at") or 0))
     for rec in due[:SWEEP_BATCH]:
         if time.monotonic() >= deadline:
-            return out
+            break
         out.append(_reap(root, rec, "sweep", git=git, busy=busy, now=now))
 
     def pressured():
@@ -5346,7 +5343,8 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     def order(rec):
         here = dev is not None and any(_device(p) == dev for p in _ended_trees(rec))
         return (not here, rec.get("last_reap_at") or 0, rec.get("torn_down_at") or 0)
-    for rec in sorted(ended, key=order):
+    candidates = sorted(ended, key=order) if time.monotonic() < deadline else []
+    for rec in candidates:
         if len(out) >= PRESSURE_BATCH or time.monotonic() >= deadline:
             break
         if rec["name"] in swept or not _ended_trees(rec):
@@ -5354,8 +5352,12 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
         if _fruitless_recently(rec, now):
             continue
         out.append(_reap(root, rec, "pressure", git=git, busy=busy, now=now))
-        if pressured() is None:
-            break
+        reading = pressured()
+        if reading is None:
+            return out
+    print(f"  disk: pressure remains after ended-tree cleanup "
+          f"({reading.free_gb:.2f} GiB free, target "
+          f"{reading.floor_gb + PRESSURE_HEADROOM_GB} GiB)", file=sys.stderr)
     return out
 
 

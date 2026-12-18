@@ -1,6 +1,7 @@
 """st owns fleet storage lifecycle (aegis-wye3): owner records, TTL and pressure reaping."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from collections import namedtuple
@@ -154,11 +155,28 @@ def test_within_ttl_only_pressure_takes_build_output_and_stops_when_free(world):
         age(d, 3 - i)  # harding-0 is the oldest
     run_reap(mount, root, dry_run=False)
     assert all(t.exists() for _d, t in trees)
-    reads = iter([0, 0, 10 ** 15, 10 ** 15, 10 ** 15, 10 ** 15])
-    run_reap(mount, root, trigger="pressure", floor_gb=1, dry_run=False,
-             usage=lambda _p: Usage(0, 0, next(reads)))
-    gone = [not t.exists() for _d, t in trees]
-    assert gone[0] and not gone[2]
+    def usage(_path):
+        return Usage(0, 0, (119 if trees[0][1].exists() else 130) * fs.GB)
+
+    out = run_reap(mount, root, trigger="pressure", floor_gb=50, dry_run=False, usage=usage)
+    assert [t.exists() for _d, t in trees] == [False, True, True]
+    assert "shortfall_bytes" not in out
+
+
+def test_pressure_reports_shortfall_without_taking_unknown_or_busy_output(world, monkeypatch):
+    mount, root = world
+    busy, unknown = mount / "busy", mount / "unknown"
+    busy.mkdir()
+    unknown.mkdir()
+    targets = [cargo_target(tree) for tree in (busy, unknown)]
+    fs.register(root, busy, owner="test", kind="crew-scratch", mount=mount)
+    monkeypatch.setattr(fs, "open_paths", lambda: ({str(targets[0] / "blob")}, False))
+    lines = []
+    out = fs.on_event(root, mount=mount, floor_gb=50, job_end=False,
+                      usage=lambda _p: Usage(0, 0, 119 * fs.GB), log=lines.append)
+    assert all(t.exists() for t in targets)
+    assert out["shortfall_bytes"] == 11 * fs.GB
+    assert json.loads(lines[-1])["shortfall_bytes"] == 11 * fs.GB
 
 
 def test_rehearsals_keep_the_newest_two_per_scope(world):
@@ -236,9 +254,12 @@ def test_events_job_end_reads_records_only_and_pressure_is_rate_limited(world, m
                       log=lambda _l: None)
     assert not scratch.exists() and (unregistered / "target").exists()
     assert [a["path"] for a in out["actions"]] == [str(scratch)]
-    low = lambda _p: Usage(0, 0, 0)
+    low = lambda _p: Usage(0, 0, 130 * fs.GB - 1)
     calls = []
     monkeypatch.setattr(fs, "reap", lambda *a, **k: calls.append(k["trigger"]) or {})
+    for free in (130, 131):
+        assert fs.on_event(root, mount=mount, floor_gb=50, job_end=False, now=999,
+                           usage=lambda _p: Usage(0, 0, free * fs.GB)) is None
     fs.on_event(root, mount=mount, floor_gb=50, job_end=False, usage=low, now=1000)
     fs.on_event(root, mount=mount, floor_gb=50, job_end=False, usage=low, now=1100)
     fs.on_event(root, mount=mount, floor_gb=50, job_end=False, usage=low, now=1700)

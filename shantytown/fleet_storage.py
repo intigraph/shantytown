@@ -40,8 +40,9 @@ import subprocess
 import sys
 import time
 
+from .disk import GB, PRESSURE_HEADROOM_GB
+
 SCHEMA = 1
-GB = 1024 ** 3
 HOUR = 3600
 DAY = 24 * HOUR
 
@@ -64,7 +65,6 @@ REHEARSALS_KEEP = 2
 # Kinds deleted whole under pressure before their TTL (after the same sync checks).
 PRESSURE_WHOLE = ("cargo-target",)
 ROOT_LANE = ("restore", "cold")
-PRESSURE_HEADROOM_GB = 20
 # Rebuildable output, removed without a sync check.
 BUILD_NAMES = ("target", "node_modules", ".venv", "__pycache__")
 LOCAL_FS = {"ext4", "ext3", "xfs", "btrfs", "f2fs"}
@@ -637,6 +637,8 @@ def reap(mount, st_root, *, crew, trigger: str, floor_gb: int, now=None, dry_run
             if r.get("decision") not in ("build-only", "delete") or not r.get("build_bytes"):
                 continue
             for b in build_dirs(Path(r["path"])):
+                if enough():
+                    break
                 opened, unknown = open_paths()
                 if unknown or in_use(b, opened):
                     actions.append(dict(path=str(b), action="kept", reason="live or UNKNOWN"))
@@ -671,7 +673,14 @@ def reap(mount, st_root, *, crew, trigger: str, floor_gb: int, now=None, dry_run
         _count(st_root, trigger, freed["build"] + freed["whole"])
     for a in actions:
         log(json.dumps(a, sort_keys=True))
-    return dict(trigger=trigger, freed=freed, actions=actions, dry_run=dry_run)
+    result = dict(trigger=trigger, freed=freed, actions=actions, dry_run=dry_run)
+    if pressure and not dry_run:
+        free = usage(mount).free
+        if free < target:
+            result["shortfall_bytes"] = target - free
+            log(json.dumps(dict(trigger=trigger, free_bytes=free, target_bytes=target,
+                                shortfall_bytes=target - free)))
+    return result
 
 
 def _count(st_root, trigger, n):

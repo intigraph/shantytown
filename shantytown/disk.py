@@ -21,6 +21,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 GB = 1024 ** 3
+# Keep 50 GiB above admission plus room for a measured 29.7 GiB build
+# burst between cleanup passes. This target never gates a launch.
+PRESSURE_HEADROOM_GB = 50 + 30
 
 OFF, OK, LOW, LOST = "off", "ok", "low", "lost"
 
