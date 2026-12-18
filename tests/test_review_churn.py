@@ -64,6 +64,9 @@ def scenario(store, tmp_path, monkeypatch):
         if path.startswith("repos/o/n/pulls/7/reviews"):
             return [] if path.endswith("&page=2") and "per_page=50" in path else reviews
         if path.startswith("repos/o/n/issues/7/comments"):
+            if "per_page=100" in path:
+                start = (int(path.split("&page=")[1]) - 1) * 100
+                return comments[start:start + 100]
             return comments
         pytest.fail(f"unexpected request {path}")
 
@@ -180,8 +183,8 @@ def test_later_approval_preserves_churn(scenario, current):
     assert "3 change requests" in msg.body
 
 
-def test_both_forges_are_independent(scenario):
-    s = scenario
+def test_both_forges_are_independent(discussion):
+    s = discussion
     assert s.run(action(), action("forgejo")) == cli.OK
     assert len(s.inbox.unread("lea")) == 2
 
@@ -194,3 +197,61 @@ def test_crash_after_intent(scenario):
     (parent / ("review-churn-" + ev["event_id"])).touch()
     assert s.run(ev) == cli.CANNOT_TELL
     assert not s.inbox.unread("lea")
+
+
+@pytest.fixture
+def discussion(scenario):
+    s = scenario
+    s.reviews.clear()
+    s.comments.extend(dict(id=i, user=dict(login="reviewer"), body="Please clarify")
+                      for i in range(1, 7))
+    return s
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+@pytest.mark.parametrize("login,count,veto", [
+    ("outsider", 6, False), ("checks[bot]", 7, False),
+    ("reviewer", 7, False), ("judge", 7, True),
+])
+def test_comment_verdict_authority(discussion, forge, login, count, veto):
+    s = discussion
+    s.comments.append(dict(id=7, user=dict(login=login), author_association="NONE",
+                           created_at="2026-12-18T14:00:00Z",
+                           body="REQUEST CHANGES at head " + s.head))
+    assert s.run(action(forge)) == cli.OK
+    msg, = s.inbox.unread("lea")
+    assert f"{int(veto)} change requests, {count} trusted comments" in msg.body
+    assert f"Outstanding change request={veto}" in msg.body
+
+
+@pytest.mark.parametrize("forge,valid,other", [
+    ("github", "CHANGES_REQUESTED", "REQUEST_CHANGES"),
+    ("forgejo", "REQUEST_CHANGES", "CHANGES_REQUESTED"),
+])
+@pytest.mark.parametrize("state", ["UNKNOWN", "other-forge", " ", None, []])
+def test_bad_review_preserves_notice(discussion, forge, valid, other, state):
+    s = discussion
+    ev = action(forge)
+    s.reviews.append(dict(id=1, user=dict(login="reviewer"), dismissed=False,
+                          state=other if state == "other-forge" else state,
+                          commit_id=s.head, submitted_at="2026-12-18T14:00:00Z"))
+    assert s.run(ev) == cli.CANNOT_TELL
+    assert not s.inbox.unread("lea")
+    assert not (pe.ledger_path(s.root).parent / ("review-churn-" + ev["event_id"])).exists()
+    s.reviews[0]["state"] = valid
+    assert s.run(ev, ev) == cli.OK
+    msg, = s.inbox.unread("lea")
+    assert "Outstanding change request=True" in msg.body
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_verdict_after_first_hundred_comments(discussion, forge):
+    s = discussion
+    s.comments.extend(dict(id=i, user=dict(login="outsider"), author_association="NONE",
+                           body="question") for i in range(7, 101))
+    s.comments.append(dict(id=101, user=dict(login="judge"), created_at="2026-12-18T14:00:00Z",
+                           body="REQUEST CHANGES at head " + s.head))
+    assert s.run(action(forge)) == cli.OK
+    msg, = s.inbox.unread("lea")
+    assert "1 change requests, 7 trusted comments" in msg.body
+    assert "Outstanding change request=True" in msg.body

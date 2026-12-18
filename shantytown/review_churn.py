@@ -11,6 +11,10 @@ TASK = ("Diagnose the repeated reviews or comments and coordinate correction. "
         "Respect holds and vetoes. Do not request another review or merge.")
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
 VERDICT = re.compile(r"\s*(APPROVE|REQUEST[ _-]CHANGES)\s+at\s+head\s+([0-9a-f]{40})\b", re.I)
+REVIEW_STATES = {
+    "github": {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"},
+    "forgejo": {"APPROVED", "REQUEST_CHANGES", "COMMENT", "PENDING", "REQUEST_REVIEW"},
+}
 FIELDS = set("event_id repo pr head job item reason observed_at lane lead change_rounds "
              "trusted_comments held changes_requested task".split())
 
@@ -128,14 +132,14 @@ def notice(ev, cfg, api):
                              at=when.astimezone(UTC).isoformat(timespec="microseconds")))
 
     for row in history(api, path + "/reviews", forge):
+        state = row["state"]
+        if not isinstance(state, str) or state not in REVIEW_STATES[forge]:
+            raise ValueError("review state unknown")
         if forge == "forgejo":
             if type(row["dismissed"]) is not bool:
                 raise ValueError("dismissal unknown")
             if row["dismissed"]:
                 continue
-        state = row["state"]
-        if not isinstance(state, str) or not state:
-            raise ValueError("review state unknown")
         if state in ("REQUEST_CHANGES", "CHANGES_REQUESTED", "APPROVED"):
             eligible = trusted(row) and row["user"]["login"] != author
             if state != "APPROVED":
@@ -148,12 +152,13 @@ def notice(ev, cfg, api):
         login = row["user"]["login"]
         if trusted(row) or login in cfg["churn_bot_logins"]:
             comments += 1
+        if login not in cfg["verdict_logins"]:
+            continue
         match = VERDICT.match(row["body"])
         if match and match[1].upper() != "APPROVE":
             record("changes", match[2].lower(), row["created_at"])
-            if login in cfg["verdict_logins"]:
-                rounds += 1
-        elif match and login in cfg["verdict_logins"] and forge == "github":
+            rounds += 1
+        elif match and forge == "github":
             record("approve", match[2].lower(), row["created_at"])
     veto = bool(eph.outstanding_change_request(head, verdicts))
     if rounds < 3 and comments < 6:
