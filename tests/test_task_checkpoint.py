@@ -619,8 +619,11 @@ def test_done_missing_node_warns_without_retracting_pr(source, monkeypatch, caps
 
 
 def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visibility='public',
-                 title=None):
-    """A job PR already published as the WIP draft, at the tested head."""
+                 title=None, marker='WIP: ', markers=('wip:', '[wip]')):
+    """A job PR already published as the WIP draft, at the tested head.
+
+    On Forgejo the draft flag follows the title and the instance's configured
+    work-in-progress markers (case-insensitive), as the forge computes it."""
     from types import SimpleNamespace
     from shantytown import publication_text as guard, task_publication
     root, ws, rec = source
@@ -636,7 +639,7 @@ def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visib
     pushed = []
     monkeypatch.setattr(task_publication, 'publish', lambda record, h, **kw: pushed.append(h) or dict(
         repo=record['repo'], pr=7, branch=branch, head=h, verified=True))
-    title = ('WIP: ' if forge == 'forgejo' and draft else '') + (title or checkpoint.WIP_TITLE)
+    title = (marker if forge == 'forgejo' and draft else '') + (title or checkpoint.WIP_TITLE)
     pull = dict(number=7, state='open', draft=draft, node_id='PR_node7', title=title,
                 body=checkpoint.WIP_BODY, head=dict(ref=branch, sha=head, repo={'full_name': rec['repo']}),
                 base=dict(ref='main', repo={'full_name': rec['repo']}))
@@ -657,7 +660,7 @@ def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visib
         writes.append(('patch', body))
         pull.update(body)
         if forge == 'forgejo':
-            pull['draft'] = pull['title'].startswith('WIP:')
+            pull['draft'] = pull['title'].lower().startswith(tuple(markers))
         return dict(pull)
     return root, rec, head, api, writes, pushed
 
@@ -873,7 +876,9 @@ def test_metadata_update_sets_body_and_title_without_touching_draft(source, monk
     got = checkpoint.update_metadata(rec, receipt, 'fix(module): finish the change', BODY, api=api)
     assert got['metadata'] == ['body', 'title'] and got['head'] == head
     assert [w[0] for w in writes] == ['patch']                     # no ready-for-review mutation
-    assert writes[0][1]['title'] == 'fix(module): finish the change'
+    # On Forgejo the WIP: prefix is the draft flag, so the retitle keeps it.
+    assert writes[0][1]['title'] == ('WIP: ' if forge == 'forgejo' else '') + 'fix(module): finish the change'
+    assert api(f"repos/{rec['repo']}/pulls/7")['draft'] is True
     assert writes[0][1]['body'].startswith(BODY)
 
 
@@ -1553,12 +1558,98 @@ def test_follow_on_done_publication_leaves_a_feat_title_unchanged(source, monkey
     assert api(f"repos/{rec['repo']}/pulls/7")['title'] == FEAT
 
 
-def test_follow_on_done_publication_still_undrafts_a_forgejo_feat_title(source, monkeypatch):
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_done_publication_never_undrafts_a_parked_draft(source, monkeypatch, forge):
+    """Two parked Forgejo drafts lost their WIP: prefix to a job's publication
+    and became landable while their change was still gated on a watch."""
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge, title=FEAT)
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    eph.write(root, rec)
+    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
+    assert note == 'end publication: published; PR kept as a draft (parked before this job)', note
+    assert writes == [('patch', {'body': SUMMARY})]                # no retitle, no ready-for-review
+    pull = api(f"repos/{rec['repo']}/pulls/7")
+    assert pull['draft'] is True
+    assert pull['title'] == ('WIP: ' if forge == 'forgejo' else '') + FEAT
+    assert eph.read(root, rec['name'])['end_publication']['draft_kept'] is True
+
+
+@pytest.mark.parametrize('scope_change', [False, True])
+@pytest.mark.parametrize('prefix', ['WIP: ', '[WIP] ', 'wip: '])
+def test_republish_to_a_forgejo_wip_pr_keeps_it_a_draft(source, monkeypatch, scope_change, prefix):
     _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'forgejo', title=FEAT)
+    api(f"repos/{rec['repo']}/pulls/7", {'title': prefix + FEAT}, method='PATCH')
+    writes.clear()
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    # The same title the PR already carries under its prefix: this used to be
+    # written back bare, which is exactly the un-draft.
+    got = checkpoint.update_metadata(rec, receipt, FEAT, BODY, api=api, scope_change=scope_change)
+    assert got['metadata'] == ['body'] and all('title' not in w[1] for w in writes)
+    # A declared scope change still retitles, under the same prefix.
+    got = checkpoint.update_metadata(rec, receipt, 'feat(module): rescope it', None, api=api,
+                                     scope_change=True)
+    want = prefix.strip() + ' feat(module): rescope it'
+    assert writes[-1] == ('patch', {'title': want}) and got['metadata'] == ['title']
+    pull = api(f"repos/{rec['repo']}/pulls/7")
+    assert pull['title'] == want
+
+
+def test_metadata_update_refuses_when_the_forge_drops_the_draft(source, monkeypatch):
+    """The read-back check must be able to say no: a forge that un-drafts on
+    edit is reported, not recorded as a clean publication."""
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', title=FEAT,
+                                                readback={'draft': False})
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    with pytest.raises(eph.Refused, match='draft state lost'):
+        checkpoint.update_metadata(rec, receipt, FEAT, BODY, api=api)
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_done_publication_refuses_when_a_parked_draft_is_undrafted(source, monkeypatch, forge):
+    """On Forgejo the read-back keeps the WIP: title yet says draft=false; the
+    title must not outvote the forge's own answer."""
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge, title=FEAT,
+                                                readback={'draft': False})
+    with pytest.raises(eph.Refused, match='read-back UNKNOWN'):
+        checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    if forge == 'forgejo':
+        assert api(f"repos/{rec['repo']}/pulls/7")['title'] == 'WIP: ' + FEAT
+
+
+def test_forgejo_metadata_update_refuses_an_explicit_draft_false(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'forgejo', title=FEAT,
+                                                readback={'draft': False})
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    with pytest.raises(eph.Refused, match='draft state lost'):
+        checkpoint.update_metadata(rec, receipt, FEAT, BODY, api=api)
     assert api(f"repos/{rec['repo']}/pulls/7")['title'] == 'WIP: ' + FEAT
-    checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
-    assert writes[0][1]['title'] == FEAT
-    assert api(f"repos/{rec['repo']}/pulls/7")['draft'] is False
+
+
+CUSTOM = dict(marker='Draft: ', markers=('draft:',))
+
+
+def test_forgejo_metadata_update_keeps_a_custom_draft_marker(source, monkeypatch):
+    """A marker publication cannot reproduce used to be PATCHed away before the
+    read-back, un-drafting the PR; no title write may happen at all."""
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'forgejo', title=FEAT, **CUSTOM)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    got = checkpoint.update_metadata(rec, receipt, 'feat(module): rescope it', BODY, api=api,
+                                     scope_change=True)
+    assert got['metadata'] == ['body'] and 'draft marker' in got['title_kept']
+    assert writes and all('title' not in w[1] for w in writes)
+    pull = api(f"repos/{rec['repo']}/pulls/7")
+    assert pull['title'] == 'Draft: ' + FEAT and pull['draft'] is True
+
+
+def test_forgejo_done_publication_keeps_a_custom_draft_marker(source, monkeypatch):
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'forgejo', title=FEAT, **CUSTOM)
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    eph.write(root, rec)
+    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
+    assert note == 'end publication: published; PR kept as a draft (parked before this job)', note
+    assert writes == [('patch', {'body': SUMMARY})]
+    pull = api(f"repos/{rec['repo']}/pulls/7")
+    assert pull['title'] == 'Draft: ' + FEAT and pull['draft'] is True
 
 
 @pytest.mark.parametrize('scope_change', [False, True])

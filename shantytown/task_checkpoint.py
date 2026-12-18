@@ -102,11 +102,60 @@ def pr_title(subjects):
     return min(titles, key=significance, default='')
 
 
+# Forgejo's default work-in-progress prefixes, matched case-insensitively as it does.
+_DRAFT_PREFIX = re.compile(r'^(?:WIP:|\[WIP\])\s*', re.IGNORECASE)
+
+
+def _draft_prefix(title):
+    """The work-in-progress prefix on a title, normalized to 'WIP: ' style, or ''."""
+    match = _DRAFT_PREFIX.match((title or '').strip())
+    return match.group(0).strip() + ' ' if match else ''
+
+
+def _is_draft(info, forge):
+    """Whether the PR is a draft. On Forgejo the title prefix IS the draft flag."""
+    return bool(info.get('draft')) or (forge == 'forgejo' and bool(_draft_prefix(info.get('title'))))
+
+
+def _parked(info, forge):
+    """A draft someone chose, as opposed to a job's own checkpoint placeholder.
+
+    Publication rewrote two parked Forgejo PRs' titles without their WIP:
+    prefix, which un-drafted them and made gated changes landable. Only the
+    checkpoint placeholder draft is a job's to promote; every other draft stays
+    a draft until a person un-drafts it."""
+    if not _is_draft(info, forge):
+        return False
+    bare = _DRAFT_PREFIX.sub('', (info.get('title') or '').strip())
+    return bare != WIP_TITLE
+
+
+def _still_draft(info, forge):
+    """Whether a read-back shows the PR still a draft.
+
+    An explicit draft=false is the forge's own answer and outranks the title:
+    a WIP: title on a Forgejo instance whose configured markers no longer
+    include it reads as a draft to _is_draft yet is landable."""
+    return info.get('draft') is not False and _is_draft(info, forge)
+
+
+def _draft_title(info, forge, title):
+    """The title to write over a draft so it stays a draft, or None to keep the title.
+
+    A Forgejo instance may configure markers other than WIP:/[WIP]. Writing the
+    bare title over such a marker un-drafted the PR before any read-back could
+    refuse, so a marker this code cannot reproduce keeps the existing title."""
+    if forge != 'forgejo':
+        return title
+    prefix = _draft_prefix(info.get('title'))
+    return prefix + title if prefix else None
+
+
 def _real_title(title):
     """The existing PR title as a keepable conventional title, or '' for a placeholder.
 
     Forgejo marks drafts with a WIP: prefix, so the title under it is judged."""
-    title = re.sub(r'^(?:WIP:|\[WIP\])\s*', '', (title or '').strip(), flags=re.IGNORECASE)
+    title = _DRAFT_PREFIX.sub('', (title or '').strip())
     if title == WIP_TITLE or not CONVENTIONAL.fullmatch(title):
         return ''
     return title
@@ -220,14 +269,24 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
 
     kept = None
     info = bound(api(path))
+    was_draft = _is_draft(info, forge)
     if 'title' in patch:
         wanted = kept_title(info.get('title'), patch['title'], scope_change=scope_change)
         if wanted != patch['title']:
             kept = ('existing PR title kept: a later publication replaces it only with '
                     '--pr-scope-change and a type at least as significant')
             del patch['title']
-        elif info.get('title') == wanted:
-            del patch['title']
+        else:
+            # A retitle without the prefix un-drafts a Forgejo PR; keep it.
+            wanted = _draft_title(info, forge, wanted) if was_draft else wanted
+            if wanted is None:
+                kept = ('existing draft title kept: its draft marker is not one '
+                        'publication can carry over')
+                del patch['title']
+            elif info.get('title') == wanted:
+                del patch['title']
+            else:
+                patch['title'] = wanted
     if not patch:
         return {**receipt, 'metadata': [], **({'title_kept': kept} if kept else {})}
     api(path, patch, method='PATCH')
@@ -235,6 +294,8 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
     if ('title' in patch and info.get('title') != patch['title']
             or 'body' in patch and (info.get('body') or '').strip() != patch['body'].strip()):
         raise eph.Refused('PR metadata read-back UNKNOWN; inspect the PR before retrying')
+    if was_draft and not _still_draft(info, forge):
+        raise eph.Refused('PR draft state lost on metadata update; re-draft the PR by hand')
     return {**receipt, 'metadata': sorted(patch), **({'redacted': redacted} if redacted else {}),
             **({'title_kept': kept} if kept else {})}
 
@@ -245,6 +306,10 @@ def finalize(rec, receipt, title, body, *, api):
     GitHub does not re-run checks when a draft is merely undrafted after a stale
     title failed them. The PATCH emits `edited` and markPullRequestReadyForReview
     emits `ready_for_review`; CI workflows must listen on both to see the final title.
+
+    Only the job's own checkpoint placeholder draft is promoted. A draft with a
+    real title was parked by someone (_parked) and stays a draft; the receipt
+    says so.
     """
     from . import task_publication
     repo, pr, forge = rec['repo'], receipt['pr'], rec.get('forge', 'github')
@@ -263,14 +328,17 @@ def finalize(rec, receipt, title, body, *, api):
         return info
 
     info = bound(api(path))
+    parked = _parked(info, forge)
     # A follow-on job's DONE ending used to rename a feat PR to its own newest
     # subject; the PR keeps the title that already describes it.
     title = kept_title(info.get('title'), title)
+    if parked:
+        title = _draft_title(info, forge, title) or info.get('title')
     patch = {'body': body}
     if info.get('title') != title:
         patch['title'] = title
     api(path, patch, method='PATCH')
-    if forge != 'forgejo' and info.get('draft'):
+    if forge != 'forgejo' and info.get('draft') and not parked:
         node = info.get('node_id')
         if not isinstance(node, str) or not node:
             raise eph.Refused('PR node identity missing; draft state unchanged')
@@ -278,9 +346,11 @@ def finalize(rec, receipt, title, body, *, api):
                                  'input:{pullRequestId:$id}){pullRequest{id isDraft}}}',
                         'variables': {'id': node}})
     info = bound(api(path))
-    if info.get('title') != title or info.get('draft') or (info.get('body') or '').strip() != body.strip():
+    if (info.get('title') != title or _still_draft(info, forge) != parked
+            or (info.get('body') or '').strip() != body.strip()):
         raise eph.Refused('final publication read-back UNKNOWN; inspect the PR before retrying')
-    return {**receipt, 'final': True, **({'redacted': redacted} if redacted else {})}
+    return {**receipt, 'final': True, **({'redacted': redacted} if redacted else {}),
+            **({'draft_kept': 'existing draft kept; a person un-drafts it'} if parked else {})}
 
 
 def push_branch(rec, head, *, api, git=eph._git):
@@ -566,6 +636,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
                 outcome = {'state': 'pushed', 'head': head, 'branch': receipt['branch']}
             if receipt.get('final'):
                 outcome['final'] = True
+            if receipt.get('draft_kept'):
+                outcome['draft_kept'] = True
             if receipt.get('redacted'):
                 outcome['redacted'] = receipt['redacted']
         if receipt.get('authorship'):
@@ -598,6 +670,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
             pr_note = 'no PR until done'
         where += f"; last pushed checkpoint {saved['branch']} at {saved['head']}; {pr_note}"
 
+    if outcome.get('draft_kept'):
+        where += '; PR kept as a draft (parked before this job)'
     if left:
         where += '; left uncommitted (st tooling block only): ' + ', '.join(left)
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')
