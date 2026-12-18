@@ -68,7 +68,7 @@ for the restrictions.
 | `[ephemeral]` | limits on one-job agents | the example file, [Ephemeral agents](ephemeral-agents.md) |
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
-| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) `repos` (every crew `owner/name`, quiet ones included) and `close_stale_ready` (default false; needs `census` and a seeds board). Empty `census` is off. Any unreadable source publishes `complete: false`. Without `close_stale_ready` the stale-ready count is observe-only: tend never comments on or closes items. A candidate it cannot prove (children, revision, merge ref) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
+| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew `owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. The stale-ready count is observe-only: tend never comments on or closes items, and a candidate it cannot prove (children, revision, merge ref) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[directives.<key>]` | operator directives bound to a compliance check (`excerpt`, `check`, `action`); one without `check` is reported UNCHECKED | [Directive compliance](cli-supervision.md#directive-compliance) |
 | `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
@@ -936,11 +936,8 @@ Off unless `census` is set. On the fleet owner host, every tend pass reads one
 cutoff: live ephemeral jobs against each lane's allowance (the harness cap, the
 host cap and the governor ceiling less the persistent agents already charged to
 it), ready P0/P1 counts, each lead's continuous idle-with-ready seconds, merged
-PRs over 169 hours and PR comments, reviews and inline (diff) review comments
-over six hours for every listed repository, and the stale-ready counts. Inline
-comments come from the repository's review-comment listing, newest first, at
-most five pages of 100; five full pages still inside the window are a partial
-census, never a capped count. It writes them as one JSON file and
+PRs over 169 hours and PR comments and reviews over six hours for every listed
+repository, and the stale-ready counts. It writes them as one JSON file and
 hands that file to `writer`. A blind governor, a truncated forge page or any
 failed read writes `complete: false` instead, so the consumer drops the sample
 rather than alerting on a number nobody could read. The idle clock only
@@ -949,23 +946,6 @@ advances on complete passes.
 `shantytown.crew_velocity.StaleReady` closes a stale-ready item only after it
 posts the exact merged ref once, proves the whole scope, reads back the
 revision the comment produced and fences the close on it. Parents with open
-children, post-merge acceptance, deferred and blocked items are skipped.
-
-Open children come from one bounded Seeds read per tend pass
-(`X-Quipu-Operation: velocity-open-children`): the candidates' exact item IRIs,
-the store's shared and ephemeral graphs, batches of 25 parents and a declared
-500-row limit. A read-back during closure asks again for that one parent. The
-count is UNKNOWN, and the candidate `unverified`, when the read fails, times
-out or does not prove completeness, when a batch reaches the row limit, when
-the parent is absent or shadowed, when a child has no status, several or one
-outside the vocabulary, and on any backend without a Quipu projection.
-
-The tend binding passes no write ports unless `close_stale_ready = true`, and
-then only to a seeds board: the comment and the close are each one
-`sd update --if-revision` on the primary store, which the store refuses,
-writing nothing, when the item has changed. Any other backend logs the refusal
-and keeps counting.
-The tend binding's merge proof still never claims the whole scope of an item,
-so with closure on, a merged candidate is moved to `unverified` for manual
-review rather than closed until a whole-scope proof is bound.
+children, post-merge acceptance, deferred and blocked items are skipped. The
+tend binding passes no write ports, so it only counts.
 

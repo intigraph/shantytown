@@ -20656,9 +20656,8 @@ def _cmd_tend(a) -> int:
 def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
     """Bind the velocity census sources to this pass's own readings.
 
-    Observe-only by default: the stale-ready checker gets comment and close
-    ports only with [velocity] close_stale_ready on a seeds board, and those
-    ports are revision-checked writes that refuse when the item has changed.
+    Observe-only: the stale-ready checker gets no comment or close port here,
+    so the tend pass never mutates an item. Closure needs a reviewed binding.
     """
     from . import crew_velocity as cv, ephemeral as eph
     root = Path(a.root)
@@ -20699,29 +20698,14 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
                                     {r.get("name") for r in live})
 
     tracker = _tracker(a)
-    # Only the seeds backend offers a bounded exact children read; every other
-    # backend leaves the count UNKNOWN, which keeps the candidate unverified.
-    lookup = getattr(tracker, "open_children", None)
-    children = cv.ChildCounts(lookup if callable(lookup) else (lambda ids: dict.fromkeys(ids)))
 
     def read(item_id):
         item = tracker.get(item_id)
         return cv.ItemRead(
             id=item.id, revision=item.revision, status=item.status, labels=tuple(item.labels),
-            open_children=children(item_id),
-            deferred=item.status == "deferred" or bool(item.defer_until),
+            # No backend here lists children; UNKNOWN keeps the item unverified.
+            open_children=None, deferred=item.status == "deferred" or bool(item.defer_until),
             blocked=item.status == "blocked" or bool(item.open_blockers))
-
-    # Closure is a second opt-in and needs the seeds board's revision-checked
-    # write; without both, the checker gets no ports and only counts.
-    ports = {}
-    transition = getattr(tracker, "fenced_transition", None)
-    if cfg.velocity_close_stale_ready:
-        if callable(transition):
-            ports = dict(zip(("comment", "close"), cv.closure_ports(transition)))
-        else:
-            print("  crew velocity: close_stale_ready refused: the tracker has no "
-                  "revision-checked transition; counting only", file=sys.stderr)
 
     links = {}
     for rec in eph.records(root, include_archive=True,
@@ -20733,11 +20717,9 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
         return cv.gh_merge_proof(links.get(item_id, ()))
 
     def stale(rows):
-        checker = cv.StaleReady(root / "velocity" / "stale-ready.json", read, proof, **ports,
+        checker = cv.StaleReady(root / "velocity" / "stale-ready.json", read, proof,
                                 log=lambda msg: print(f"  {msg}", file=sys.stderr))
-        candidates = [r["id"] for r in rows if r.get("id") in links]
-        children.prefetch(candidates)
-        return checker.sweep(candidates)
+        return checker.sweep(r["id"] for r in rows if r.get("id") in links)
 
     sources = cv.Sources(lanes=lanes, ready_rows=ready_rows, leads=leads,
                          repo_events=lambda repo, cutoff: cv.gh_repo_events(repo, cutoff),

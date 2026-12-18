@@ -1276,55 +1276,6 @@ class SdTracker(BrTracker):
             closed_statuses(self.prove_store(), identifiers, timeout=self.timeout),
             how="candidate condition map; every requested target present, unknown verdicts explicit")
 
-    def open_children(self, parents) -> dict[str, int | None]:
-        """Open-child counts per exact parent; every value None without a
-        remote projection, because a local store offers no bounded read."""
-        parents = list(dict.fromkeys(parents))
-        if not parents:
-            return {}
-        if not self._use_remote_projection():
-            return dict.fromkeys(parents)
-        from .seeds_plate import open_children
-        return open_children(self.prove_store(), parents, timeout=self.timeout)
-
-    def fenced_transition(self, item_id: str, if_revision: int, comment: str, *,
-                          close: bool = False) -> int:
-        """One revision-checked write: a comment, or a close carrying it.
-
-        Returns the revision the write produced. A changed item is refused by
-        the store with nothing written (UpdateConflict); any other failure or
-        an unreadable acknowledgement is an unproven outcome, which callers
-        must read back rather than retry.
-        """
-        from .br import UpdateConflict, UpdateIndeterminate
-        if type(if_revision) is not int or if_revision < 1 or not comment:
-            raise ValueError("fenced transition needs a revision and a comment")
-        # The primary (main-board) store only: _bd_for would carry a refused
-        # write on to an extra store after a conflict here.
-        result = self._bd("update", item_id,
-                              *(["--status=closed"] if close else []),
-                              f"--if-revision={if_revision}",
-                              "--transition-comment=" + comment, "--json")
-        if result.returncode in (4, 8):
-            try:
-                error = json.loads(result.stdout)["error"]
-            except (ValueError, KeyError, TypeError):
-                error = {"code": "UNREADABLE", "exit_code": result.returncode}
-            raise (UpdateConflict if result.returncode == 4 else UpdateIndeterminate)(error)
-        if result.returncode != 0:
-            raise RuntimeError(f"fenced transition on {item_id} outcome UNKNOWN "
-                               f"(exit {result.returncode})")
-        try:
-            row = json.loads(result.stdout)
-            row = row[0] if isinstance(row, list) and len(row) == 1 else row
-            revision = row["revision"]
-        except (ValueError, KeyError, TypeError, IndexError):
-            raise RuntimeError(f"fenced transition on {item_id} acknowledgement unreadable") from None
-        if (type(revision) is not int or revision <= if_revision or row.get("id") != item_id
-                or close and row.get("status") != "closed"):
-            raise RuntimeError(f"fenced transition on {item_id} acknowledgement inconsistent")
-        return revision
-
     @staticmethod
     def _tend_order(rows):
         # Haul queues use the first row: retain SDK priority/creation/id order.

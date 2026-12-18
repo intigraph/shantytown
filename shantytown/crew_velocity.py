@@ -210,53 +210,9 @@ def gh_repo_events(repo: str, cutoff: int, *, run=subprocess.run, timeout: float
             comments.append((row.get("id") or row.get("url"), _stamp(row.get("createdAt"))))
         for row in pr.get("reviews") or []:
             comments.append((row.get("id"), _stamp(row.get("submittedAt"))))
-    comments.extend(gh_inline_comments(repo, cutoff, run=run, timeout=timeout))
     if any(source is None for source, _ in comments):
         raise Unknown(f"{repo}: comment without a source ID")
     return repo_row(since, [_stamp(pr.get("mergedAt")) for pr in merged], comments, cutoff)
-
-
-# The repository review-comment listing pages at most 100 rows.
-INLINE_PAGE = 100
-INLINE_PAGES = 5
-
-
-def gh_inline_comments(repo: str, cutoff: int, *, run=subprocess.run,
-                       timeout: float = 30) -> list[tuple[str, int]]:
-    """Inline (diff) review comments created in the six-hour comment window.
-
-    `gh pr list` returns reviews and conversation comments but not the comments
-    left on diff lines, so a review of twenty inline remarks counted once and
-    review churn read as calm. This reads the repository-wide listing newest
-    first, at most INLINE_PAGES pages; it stops at the first page that ends
-    before the window. Every page full and still inside the window is UNKNOWN,
-    never a capped count. Source IDs are GraphQL node IDs, the same namespace
-    as the other comment kinds, so repo_row's deduplication holds across them.
-    """
-    start = cutoff - COMMENT_COVERAGE_S
-    out = []
-    for page in range(1, INLINE_PAGES + 1):
-        try:
-            proc = run(["gh", "api", "--method", "GET", f"repos/{repo}/pulls/comments",
-                        "-f", "sort=created", "-f", "direction=desc",
-                        "-f", f"since={_iso(start)}", "-f", f"per_page={INLINE_PAGE}",
-                        "-f", f"page={page}"],
-                       capture_output=True, text=True, timeout=timeout)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise Unknown(f"{repo}: inline comment read failed ({type(exc).__name__})") from None
-        if proc.returncode != 0:
-            raise Unknown(f"{repo}: inline comment read exited {proc.returncode}")
-        try:
-            rows = json.loads(proc.stdout)
-        except ValueError:
-            raise Unknown(f"{repo}: inline comment read returned non-JSON") from None
-        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-            raise Unknown(f"{repo}: inline comment read returned a non-list")
-        stamps = [(row.get("node_id"), _stamp(row.get("created_at"))) for row in rows]
-        out.extend(stamps)
-        if len(rows) < INLINE_PAGE or min(stamp for _, stamp in stamps) <= start:
-            return out
-    raise Unknown(f"{repo}: inline comments exceed {INLINE_PAGES} pages")
 
 
 # ---------------------------------------------------------------- stale ready
@@ -310,58 +266,6 @@ def gh_merge_proof(links: Iterable[tuple[str, int]], *, run=subprocess.run,
         if found is None and row.get("state") == "MERGED" and row.get("baseRefName") == "main":
             found = MergeProof("merged", repo, commit, proof=f"{repo}#{number}")
     return found or MergeProof("none")
-
-
-class ChildCounts:
-    """Open-child counts for stale-ready candidates, None meaning UNKNOWN.
-
-    `lookup(ids) -> {id: int | None}` is one bounded tracker read. A pass
-    prefetches every candidate in one call, so the count costs one read per
-    tend pass and adds no polling. Only the first read of an item in the pass
-    is served from that batch; the closure path's later read-backs ask again,
-    so a child filed after the prefetch still holds the parent open.
-    """
-
-    def __init__(self, lookup: Callable[[list], dict]):
-        self.lookup = lookup
-        self._batch: dict = {}
-        self._served: set = set()
-
-    @staticmethod
-    def _count(value) -> int | None:
-        return value if type(value) is int and value >= 0 else None
-
-    def prefetch(self, item_ids: Iterable[str]) -> None:
-        ids = sorted(set(item_ids))
-        self._served = set()
-        try:
-            self._batch = dict(self.lookup(ids)) if ids else {}
-        except Exception:  # noqa: BLE001 — an unreadable batch is UNKNOWN
-            self._batch = dict.fromkeys(ids)
-
-    def __call__(self, item_id: str) -> int | None:
-        if item_id in self._batch and item_id not in self._served:
-            self._served.add(item_id)
-            return self._count(self._batch[item_id])
-        try:
-            return self._count(dict(self.lookup([item_id])).get(item_id))
-        except Exception:  # noqa: BLE001 — an unreadable read-back is UNKNOWN
-            return None
-
-
-def closure_ports(transition) -> tuple[Callable, Callable]:
-    """StaleReady's comment and close ports over one revision-fenced write.
-
-    `transition(item_id, if_revision, text, close=bool) -> revision` must
-    refuse, writing nothing, when the item is no longer at `if_revision`.
-    """
-    def comment(item_id: str, body: str, if_revision: int) -> int:
-        return transition(item_id, if_revision, body, close=False)
-
-    def close(item_id: str, reason: str, if_revision: int) -> None:
-        transition(item_id, if_revision, reason, close=True)
-
-    return comment, close
 
 
 # Masrani's exclusions from the sweep that motivated this checker.
