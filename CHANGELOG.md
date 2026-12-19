@@ -36,6 +36,16 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.56.1](https://github.com/intigraph/shantytown/compare/v0.56.0...v0.56.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **blocked:** count active Seeds gates as blockers in tend alarms and item show ([#1483](https://github.com/intigraph/shantytown/issues/1483)) ([514beed](https://github.com/intigraph/shantytown/commit/514beed84352ed77b5ff484f8f27e3f479239b70))
+* **inbox:** serve st inbox from the bounded sd msg inbox page ([#1484](https://github.com/intigraph/shantytown/issues/1484)) ([9c4a532](https://github.com/intigraph/shantytown/commit/9c4a532acefe7638ab12295af5dfca76c992e731))
+* **serial-landing:** identify failed reads in drain skip messages ([#1481](https://github.com/intigraph/shantytown/issues/1481)) ([2cbc67a](https://github.com/intigraph/shantytown/commit/2cbc67a0016da39fa43e55e9db4ba821f3f4dc77))
+* **spawn:** preserve identity checks before pinned retry reads ([#1482](https://github.com/intigraph/shantytown/issues/1482)) ([86c3f23](https://github.com/intigraph/shantytown/commit/86c3f23608d0f654ce0b305cea5f786b572d7bfa))
+
 ## [0.56.0](https://github.com/intigraph/shantytown/compare/v0.55.0...v0.56.0) (2026-12-19)
 
 
