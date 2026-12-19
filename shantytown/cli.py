@@ -8707,8 +8707,8 @@ def _drain_event_held(a, pe, ev, info) -> str:
 
     Unreadable verdict comments raise _HoldUnknown: the caller leaves this one
     event pending (re-offered next drain, expired after PENDING_TTL_S) rather
-    than launch onto a head that may be approved (aegis-z1p). An incomplete
-    read raises Exhausted and defers the drain. An unreadable item only skips
+    than launch onto a head that may be approved. Only REST
+    budget exhaustion defers the drain. An unreadable item only skips
     the crew-claim part, noted on stderr. The live-job check is local."""
     from . import ephemeral as eph
     red = _drain_event_red_required(ev, info) if info.get("auto_merge") else []
@@ -8720,7 +8720,6 @@ def _drain_event_held(a, pe, ev, info) -> str:
     comments = []
     if info:                       # the PR itself was readable
         from . import pr_preflight
-        from .pr_drain_budget import Exhausted
         # A later page can grant or withdraw approval. Let REST exhaustion
         # reach the drain before it records a hold or a launch attempt.
         total = info.get("comments")
@@ -8729,7 +8728,7 @@ def _drain_event_held(a, pe, ev, info) -> str:
                 _lifecycle_api(ev), f"repos/{ev['repo']}/issues/{ev['pr']}/comments",
                 maximum=max(3200, total + 1) if isinstance(total, int) else 3200)
         except pr_preflight.Refused as error:
-            raise Exhausted(f"verdict comments incomplete: {error}") from error
+            raise _HoldUnknown(f"verdict comments incomplete: {error}") from error
         except (RuntimeError, ValueError, OSError) as error:
             raise _HoldUnknown(f"verdict comments unreadable ({error})") from error
     claim = None

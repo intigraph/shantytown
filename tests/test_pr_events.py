@@ -2405,3 +2405,35 @@ def test_merge_gate_review_respects_reported_changes(store, tmp_path, monkeypatc
     assert pe.settled(root)[pe.event_id("o/n", 7, HEAD, "review")]["outcome"] == "capped"
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert raised == ["capped"] and not launched and not eph.tickets(root)
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_forgejo_repeated_comments_only_defer_one_pr(store, tmp_path, monkeypatch, persistent):
+    from shantytown.pr_preflight import ForgejoAPI
+
+    root, _, launched = store
+    calls = []
+    approval = {"id": 2, "author_association": "MEMBER", "created_at": "t",
+                "body": f"APPROVE at head {HEAD}"}
+
+    class Forge(ForgejoAPI):
+        def __call__(self, path):
+            if "/pulls/" in path:
+                return {"state": "open", "head": {"sha": HEAD}}
+            page = int(path.split("&page=")[1])
+            if "/issues/8/" in path:
+                return [approval] if page == 1 else []
+            calls.append(page)
+            if page == 1 or page == 2 and (persistent or calls.count(2) == 1):
+                return [{"id": 1, "updated_at": len(calls)}]
+            return [{"id": 1}, approval] if page == 2 else []
+
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda ev: Forge("forge.example", environ={}))
+    monkeypatch.setattr(cli, "_tracker", lambda a: SimpleNamespace(
+        get=lambda item: SimpleNamespace(status="open", assignee=None)))
+    path = _write(tmp_path / "events", _ev(forge="forgejo"), _ev(pr=8, forge="forgejo"))
+    assert _st(root, "--drain-events", str(path)) == (cli.CANNOT_TELL if persistent else cli.OK)
+    assert calls == ([1, 2, 2, 2] if persistent else [1, 2, 2, 3])
+    assert not launched and not pe.attempted(root)
+    assert {r["pr"] for r in pe.settled(root).values() if r["outcome"] == "held"} == (
+        {8} if persistent else {7, 8})
