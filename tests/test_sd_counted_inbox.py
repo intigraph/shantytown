@@ -36,8 +36,8 @@ def test_feature_probe_is_cached_but_pages_are_fresh():
     assert trk.message_inbox('reader')['total'] == 1
     trk.message_inbox('reader')
     assert calls == [('msg', 'inbox', '--help'),
-                     ('msg', 'inbox', '--to', 'reader', '--limit', '50', '--json')] * 1 + [
-                     ('msg', 'inbox', '--to', 'reader', '--limit', '50', '--json')]
+                     ('msg', 'inbox', '--to', 'reader', '--limit', '100', '--json')] * 1 + [
+                     ('msg', 'inbox', '--to', 'reader', '--limit', '100', '--json')]
 
 
 @pytest.mark.parametrize('reason', ["error: unrecognized subcommand 'inbox'",
@@ -299,3 +299,85 @@ def test_a_busy_read_leaves_the_status_bar_count_unknown_not_zero(tmp_path, monk
     assert out.out == '' and 'busy' in out.err
     assert inbox_count_cache.get('reader') is None
     assert len(calls) == 2
+
+
+# --- st inbox reads only the bounded `sd msg inbox` page --------------------
+
+def backlog_page(total, limit=100):
+    rows = [dict(id=f'msg-{i}', to='lead', text=f'm{i}', read_at=None, window='window')
+            for i in range(min(total, limit))]
+    return dict(messages=rows, total=total, returned=len(rows), has_more=total > len(rows),
+                to='lead', since='2026-12-01T00:00:00Z', windows=['window'])
+
+
+@pytest.mark.parametrize('oldest_first', [False, True])
+def test_plain_view_of_a_large_backlog_never_lists_the_whole_mailbox(oldest_first):
+    """A lead with 944 unread messages: the plain `st inbox` listing used to
+    widen the has_more page to `sd msg list --all-windows`, one read per
+    backlog row. The view is the counted page and its total, nothing more."""
+    calls = []
+    trk = SimpleNamespace(
+        message_inbox=lambda to: calls.append('inbox') or backlog_page(944),
+        list_messages=lambda *a, **k: calls.append('list') or pytest.fail('whole mailbox listed'))
+    box = MessageGraphInbox(FakeLegacy([]), trk, legacy_read=False)
+    total, rows = box.unread_view('lead', limit=100, oldest_first=oldest_first)
+    assert calls == ['inbox']
+    assert total == 944 and len(rows) == 100
+    assert rows[0].id == ('msg-0' if oldest_first else 'msg-99')
+
+
+def test_the_native_page_fills_the_bounded_view_budget():
+    """The disposition-filtered view refuses a page shorter than it asked for
+    while more exist; the native page therefore carries the view's 100 rows."""
+    trk, calls = tracker([ok({}), ok(backlog_page(944))])
+    assert len(trk.message_inbox('lead')['messages']) == 100
+    assert calls[-1] == ('msg', 'inbox', '--to', 'lead', '--limit', '100', '--json')
+
+
+def test_cli_plain_listing_reads_one_bounded_page(monkeypatch, capsys, tmp_path):
+    from shantytown import cli
+    from shantytown.inbox_disposition import ControlledInbox, Dispositions
+    calls = []
+    trk = SimpleNamespace(
+        message_inbox=lambda to: calls.append('inbox') or backlog_page(944),
+        list_messages=lambda *a, **k: calls.append('list') or pytest.fail('whole mailbox listed'))
+    box = ControlledInbox(MessageGraphInbox(FakeLegacy([]), trk, legacy_read=False),
+                          Dispositions(tmp_path, 'beads'))
+    monkeypatch.setattr(cli, '_inbox', lambda *a, **k: box)
+    a = SimpleNamespace(count=False, read=False, read_id=[], dry_run=False, root=str(tmp_path))
+    assert cli._inbox_read(a, 'lead') == cli.OK
+    out = capsys.readouterr().out
+    assert calls == ['inbox']
+    assert 'showing 100 of 944' in out and '944 unread' in out
+
+
+def test_read_id_selection_is_exact_never_the_unread_listing():
+    shown = []
+    def show(ident):
+        shown.append(ident)
+        from shantytown.answer import Answer
+        return Answer.complete_read(dict(id=ident, to='lead', text='x', read_at=None),
+                                    how='exact fixture')
+    trk = SimpleNamespace(get_message=show,
+                          list_messages=lambda *a, **k: pytest.fail('whole mailbox listed'))
+    box = MessageGraphInbox(FakeLegacy([]), trk, legacy_read=False)
+    assert [m.id for m in box.unread_selected('lead', ['msg-7', 'msg-7'])] == ['msg-7']
+    assert shown == ['msg-7']
+
+
+@pytest.mark.parametrize('row', [dict(to='other', read_at=None),
+                                 dict(to='lead', read_at='2026-12-01T00:00:00Z')])
+def test_read_id_selection_omits_foreign_or_already_read_receipts(row):
+    from shantytown.answer import Answer
+    trk = SimpleNamespace(get_message=lambda i: Answer.complete_read(
+        dict(id=i, text='x', **row), how='exact fixture'))
+    box = MessageGraphInbox(FakeLegacy([]), trk, legacy_read=False)
+    assert box.unread_selected('lead', ['msg-7']) == []
+
+
+def test_read_id_selection_failure_is_unknown_not_absent():
+    def show(ident):
+        raise RuntimeError('sd msg show failed: HTTP 503')
+    box = MessageGraphInbox(FakeLegacy([]), SimpleNamespace(get_message=show), legacy_read=False)
+    with pytest.raises(RuntimeError, match='UNKNOWN'):
+        box.unread_selected('lead', ['msg-7'])

@@ -1053,10 +1053,11 @@ class MessageGraphInbox:
         # using its counted bounded reader even when native rows are cached.
         total, legacy = (self._legacy.unread_view(
             me, limit=limit, oldest_first=oldest_first) if self._legacy_read else (0, []))
-        _, window, count, more = self._unread_parts(me, include_legacy=False, counted=True)
-        if more and (not oldest_first or limit > len(window)):
-            _, window = self._unread_parts(me, include_legacy=False)
-            count = len(window)
+        # The view is the counted native page and nothing wider. Widening a
+        # page that has_more to `sd msg list --all-windows` made every plain
+        # `st inbox` cost the whole unread backlog (944 rows for one lead),
+        # so the per-window read grew with the backlog the page bounds.
+        _, window, count, _ = self._unread_parts(me, include_legacy=False, counted=True)
         if not oldest_first:
             window.reverse()
         merged = (legacy + window) if oldest_first else (window + legacy)
@@ -1069,7 +1070,28 @@ class MessageGraphInbox:
             raise RuntimeError("legacy inbox is drained; seed IDs cannot be selected")
         found = self._legacy.unread_selected(me, legacy_ids) if legacy_ids else []
         if wanted:
-            found += [m for m in self._window_unread(me) if m.id in wanted]
+            found += self._window_selected(me, [i for i in dict.fromkeys(ids) if i in wanted])
+        return found
+
+    def _window_selected(self, me: str, wanted: list[str]) -> list[Message]:
+        """Exact unread rows for named IDs; absent, read or foreign ones are omitted.
+
+        `st inbox --read-id` listed every unread message to find a few named
+        ones. Exact receipt reads cost per ID, not per backlog row.
+        """
+        name = me.split("/")[-1]
+        reader = getattr(self._tracker, "get_message", None)
+        if not callable(reader) or len(wanted) > self.EXACT_ACK_LIMIT:
+            return [m for m in self._window_unread(me) if m.id in set(wanted)]
+        found = []
+        for i in wanted:
+            try:
+                row = reader(i).exact()
+            except RuntimeError as error:
+                raise RuntimeError(f"exact receipt {i} UNKNOWN ({error})") from error
+            if (row.get("id") == i and row.get("to") in (me, name)
+                    and row.get("read_at") is None):
+                found.append(self._as_message(name, row))
         return found
 
     # A named acknowledgment (the live-delivery pointer close on every durable
