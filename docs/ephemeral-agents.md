@@ -741,8 +741,10 @@ A retry's superseded job does not drain: that slot is the retry's.
 
 Before this, nothing turned ready work into jobs. A slot that freed with an
 empty queue stayed idle until an administrator or lead spawned into it by hand.
-The pool fills itself (`shantytown/recruit.py`). This is on by default;
-`[ephemeral] recruit = false` switches it off. Set `recruit_max_priority = 0` in
+The pool can fill itself (`shantytown/recruit.py`). This is off by default:
+Chaski's ready-work condition is the ready-item recruiter, and its tickets
+launch with the key off. `[ephemeral] recruit = true` switches the drain
+recruiter on; on by default it was a second recruiter beside Chaski. Set `recruit_max_priority = 0` in
 `[ephemeral.pool]` to limit new recruits to P0 while allowing explicit
 launches at any priority. The default allows all priorities.
 

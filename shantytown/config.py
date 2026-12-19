@@ -172,10 +172,11 @@ class Ephemeral:
     unattended: bool | None = None
     require_verified_identity: bool = False
     task_publish_first: bool = True
-    # The pool recruits task jobs from ranked ready work when a slot frees
-    # (shantytown/recruit.py). On by default (aegis-dj67): the governor and the
-    # disk floor are the brakes, and `recruit = false` is the off switch.
-    recruit: bool = True
+    # The pool drain recruiting task jobs from ranked ready work when a slot
+    # frees (shantytown/recruit.py). Off by default: on by default it was a
+    # second recruiter beside Chaski's ready-work condition and launched jobs
+    # nobody's condition had fired for. `recruit = true` opts back in.
+    recruit: bool = False
     recruit_max_priority: int | None = None
     recruit_reserve: int = 0
     mini: dict = field(default_factory=dict)
@@ -1782,7 +1783,7 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     if type(publish_first) is not bool:
         raise ConfigError(f'{path}: ephemeral.task_publish_first must be true or false')
     values['task_publish_first'] = publish_first
-    recruit = tbl.get('recruit', True)
+    recruit = tbl.get('recruit', False)
     if type(recruit) is not bool:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
     values['recruit'] = recruit

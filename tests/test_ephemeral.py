@@ -665,8 +665,8 @@ def store(tmp_path, monkeypatch):
     (root / "crew").mkdir(parents=True)
     (root / "crew" / "boss.json").write_text(json.dumps(
         {"role": "administrator", "pane": "st-boss", "dangerous": True}))
-    # The pool recruits by default (aegis-dj67); these fixtures pin it off so no
-    # test that is not about recruitment reads a ready list.
+    # The pool drain recruiter is off by default; these fixtures also pin it off
+    # explicitly so no test that is not about recruitment reads a ready list.
     (root / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 1\nunattended = false\nrequire_verified_identity = true\nrecruit = false\n")
     from shantytown import workspace
     real_run = workspace.run_with_group_timeout

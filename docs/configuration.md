@@ -733,7 +733,9 @@ branch or published PR for the same item and repository. Unfinished work never
 opens a pull request; the PR opens when the job reports done. Set it to `false` to disable these automatic checkpoints and resume
 selection. Publication refusals retain their gates and local work is kept.
 
-`[ephemeral] recruit` defaults to `true`: the pool fills its own
+`[ephemeral] recruit` defaults to `false`. Chaski's ready-work condition is
+the ready-item recruiter: its tickets launch whatever this key says. Set
+`recruit = true` to also let the pool drain fill its own
 free slots from ranked ready work: a job ending, a slot releasing, a queue drain
 that ends with room, or `st agent spawn --recruit` queues one `task` ticket per
 free slot, and the normal drain launches them. Picks follow directive-linked
@@ -742,7 +744,8 @@ rank order within each. Held, blocked, parked, decision-gated and assigned items
 items a job or ticket already holds, items with an open PR whose head names them,
 and items with no single `repo:owner/name` label are skipped. Claude takes the
 work while its governor admits; Codex takes P0 and P1 work when Claude is
-refused. Set `recruit = false` in `[ephemeral]` to switch recruitment off.
+refused. Left on by default, the drain was a second recruiter beside Chaski and
+launched jobs no Chaski condition had fired for.
 In `[ephemeral.pool]`, `recruit_max_priority` accepts an integer from 0 to 4.
 Set it to 0 for P0 recruits only or 1 for P0 and P1. Omit it for no ceiling.
 The same table accepts `reserve`, a nonnegative number of slots withheld from

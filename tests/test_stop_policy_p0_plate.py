@@ -577,11 +577,11 @@ def test_gather_reads_the_recruit_switch(tmp_path, monkeypatch):
     monkeypatch.setattr(sp, "ephemeral_free_slots", lambda root: 2)
     reader = lambda: ([_row(1)], [])                       # noqa: E731
     seen = {}
-    for text, expected in (("", True), ("[ephemeral]\nrecruit = false\n", False)):
+    for text, expected in (("[ephemeral]\nrecruit = true\n", True), ("", False)):
         (tmp_path / "shantytown.toml").write_text("[fleet]\nmax_load_per_core = 0\n" + text)
         inp = sp.gather(tmp_path, "hammond", reg=_Reg(), panes=object(),
                         runtime=object(), events=_Events(), p0_reader=reader)
         seen[expected] = (inp.capacity.pool_recruits, sp.decide(inp).by)
     assert seen[True] == (True, sp.BY_NOTHING)
-    # Switched off, the slots are the administrator's to fill again.
+    # Off (the default), the slots are the administrator's to fill again.
     assert seen[False] == (False, sp.BY_P0_PLATE)
