@@ -645,10 +645,8 @@ def is_blocked(status: str | None, ident: str, ready_ids: "set[str] | None") -> 
     return ident not in ready_ids
 
 
-#: Capped Seeds lanes in serving order (aegis-6vto.4, the operator 2026-11-11 ruling:
-#: "Plates are served from Now, then Next by rank"; P0-P4 remains severity).
-#: Later, an absent lane (historical items) or any other value keeps the
-#: priority-first order below, unchanged.
+#: Now and Next each have their own priority bands. Later and unlaned
+#: work share the final bucket.
 PLATE_LANES = {"now": 0, "next": 1}
 
 
@@ -669,15 +667,11 @@ def plate_key(status: str | None, priority: "int | None", ident: str,
        invisible at this surface unless readiness is consulted; serving one tells
        an agent to execute work that cannot proceed while hiding the item that
        can. Note this only ever separates NOT-STARTED items — see is_blocked.
+    2b. **lane** within the same lifecycle and readiness. Now precedes Next,
+       then Later and unlaned work. Each bucket uses the same tie-breaks.
     3. **priority**, stated ones first and in order. Unstated sorts last rather
        than defaulting: `_priority` refuses to invent a 2, and an item whose
        importance nobody stated must not outrank a stated P1 by accident.
-    2b. **lane** (aegis-6vto.4): among items in the same lifecycle and
-       readiness, a Now item precedes a Next item, which precedes everything
-       else. Within Now and Next, priority does NOT order (it is severity, not
-       sequence); work rank does, then due, then oldest. Later and unlaned
-       items fall through to keys 3-5 exactly as before, so a board with no
-       lanes set orders identically to the previous key.
     4. **work rank**, exact decimals, ranked before unranked within priority.
        Ties put proven operator-directive work first, then due and creation time;
        unranked work uses the same directive signal before oldest first.
@@ -698,7 +692,7 @@ def plate_key(status: str | None, priority: "int | None", ident: str,
         _PLATE_RANK.get(status, 2),
         1 if is_blocked(status, ident, ready_ids) else 0,
         bucket,
-        (0, 0) if bucket < 2 else (1, 0) if priority is None else (0, priority),
+        (1, 0) if priority is None else (0, priority),
         *order[:2],
         0 if directive is True else 1,
         *order[2:],

@@ -1,5 +1,8 @@
 # Plate lanes: Now, then Next by rank (aegis-6vto.4)
 
+This historical recording predates priority ordering within Now and Next.
+Current plates compare priority before rank within each lane.
+
 The same mocked Seeds rows go through the real `SdTracker` plate (`br.plate`)
 on base source `5646631bf428` and candidate source `a198065ab00f`:
 
@@ -9,7 +12,7 @@ on base source `5646631bf428` and candidate source `a198065ab00f`:
 | Add one P4 Now item | `p0-unlaned` | `p4-now` |
 | Control: no lanes or ranks anywhere | `p0-unlaned` | `p0-unlaned` |
 
-Priority still orders unlaned and Later items exactly as before. Inside Now and
+In the recorded version, priority orders unlaned and Later items exactly as before. Inside Now and
 Next, rank orders (then due, then age), not priority. The tracker process is
 mocked; no board or session is changed.
 

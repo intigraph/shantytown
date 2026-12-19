@@ -313,12 +313,17 @@ created ID for reconciliation. Dry runs perform no writes.
 
 With enforcement on, fresh `st go` refuses anything outside Now or behind the
 head of the target's ranked plate. Existing active custody retains precedence;
-priority is severity, not ordering within Now/Next. Missing lane/rank or partial
+within each lane, P0 precedes P1 and so on, followed by exact work rank.
+At equal priority and rank, a direct operator directive or one inherited
+through an epic breaks the tie before due date and age. The plate reader
+reuses its bounded link lookup across candidates. Unknown links confer no
+boost. Later and unlaned work share the last bucket after Now and Next.
+Missing lane/rank or partial
 reads refuse. Existing governor, dependency and ownership checks remain active.
 Pending dispatch receipts still reconcile without re-sending: this does not
 retroactively revoke custody already delivered by an older binary.
 
-Assignment follows the same order as dispatch. With enforcement on, `st task -a`,
+Assignment checks the board’s lane and rank. With enforcement on, `st task -a`,
 `st work item update --assignee` and `st go` refuse to give an item to a new owner
 when it has no Now/Next rank, or when an unassigned, open, workable item ranks
 above it on the board (Now before Next, then rank). The refusal names that item.
