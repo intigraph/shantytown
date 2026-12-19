@@ -366,7 +366,7 @@ seconds once per fleet, including intervals with zero idle crew. Divide by
 Tend checks Codex rollouts for the launched card before recovery and once after
 delivery, without waiting. Only a matching worker and serve marker in a user
 message on the same started turn confirms a start.
-A Codex serve without a matching turn-start receipt after 30 seconds becomes
+A Codex serve without a matching receipt observed within 30 seconds becomes
 `START_UNACKNOWLEDGED`. On the next tend tick, if that crew pane remains idle
 with the same admitted work, tend re-serves that item through the normal input
 and budget gates. Each failed serve gets at most one linked retry; a failed
