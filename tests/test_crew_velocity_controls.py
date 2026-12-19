@@ -20,40 +20,32 @@ from shantytown import cli, config
 from shantytown import crew_velocity as cv
 
 SHA = "c" * 40
-WHOLE = cv.MergeProof("merged", "o/r", SHA, whole_scope=True, proof="o/r#5")
+WHOLE = cv.MergeProof("merged", "o/r", SHA, whole_scope=True, proof=f"o/r#5@{SHA}")
 
 
 class Board:
-    """A fake board: the comment bumps the revision; the close is a CAS."""
+    """Model a single transaction so a conflict cannot leave a comment."""
 
     def __init__(self, item):
         self.item = item
         self.comments, self.closes, self.close_attempts = [], [], []
-        self.after_comment = None  # another writer, between comment and close
 
     def read(self, _item_id):
         return self.item
 
-    def comment(self, item_id, body, if_revision):
-        if self.item.revision != if_revision:
-            raise RuntimeError("CONFLICT: revision moved before the comment")
-        self.comments.append((item_id, body, if_revision))
-        self.item = replace(self.item, revision=self.item.revision + 1)
-        if self.after_comment:
-            self.item = self.after_comment(self.item)
-        return if_revision + 1
-
-    def close(self, item_id, reason, if_revision):
+    def close(self, item_id, body, if_revision, children):
         self.close_attempts.append((item_id, if_revision))
-        if self.item.revision != if_revision:
-            raise RuntimeError("CONFLICT: revision moved before the close")
+        if self.item.revision != if_revision or self.item.closed_children != children:
+            raise cv.CloseConflict(item_id)
         self.closes.append(item_id)
-        self.item = replace(self.item, status="closed", revision=self.item.revision + 1)
+        self.comments.append(body)
+        self.item = replace(self.item, status="closed", revision=if_revision + 1,
+                            comments=tuple(self.comments))
 
 
 def _checker(tmp_path, board, name="stale.json"):
     return cv.StaleReady(tmp_path / name, board.read, lambda _id: WHOLE,
-                         comment=board.comment, close=board.close)
+                         fences_children=True, close=board.close)
 
 
 # ---------------------------------------------------------------- (a) children
@@ -62,7 +54,7 @@ def test_children_default_is_unknown_not_zero():
     assert cv.ItemRead("w-1", 3, "open").open_children is None
     assert cv.exclusion(cv.ItemRead("w-1", 3, "open")) == "children UNKNOWN"
     # The control says no: a counted zero is not excluded.
-    assert cv.exclusion(cv.ItemRead("w-1", 3, "open", open_children=0)) is None
+    assert cv.exclusion(cv.ItemRead("w-1", 3, "open", open_children=0, closed_children=())) is None
 
 
 def test_unknown_children_never_close_even_with_every_port_bound(tmp_path):
@@ -72,7 +64,7 @@ def test_unknown_children_never_close_even_with_every_port_bound(tmp_path):
     assert board.comments == [] and board.close_attempts == []
     # The same item with a counted zero does close, so the refusal above is
     # the UNKNOWN children and not some unrelated block.
-    board = Board(cv.ItemRead("w-1", 3, "open", open_children=0))
+    board = Board(cv.ItemRead("w-1", 3, "open", open_children=0, closed_children=()))
     assert _checker(tmp_path, board, "zero.json").sweep(["w-1"])["closed"] == 1
 
 
@@ -81,6 +73,8 @@ def _binding(tmp_path, monkeypatch, tracker, toml=""):
     cfg_path = tmp_path / "shantytown.toml"
     cfg_path.write_text('[velocity]\ncensus = "%s"\nrepos = ["o/r"]\n%s'
                         % (tmp_path / "out" / "v.json", toml))
+    with cfg_path.open("a") as stream:
+        stream.write(f'accepted_scope."w-1" = {{ revision = 3, proof = "{WHOLE.proof}", children = [] }}\n')
     cfg = config.load(tmp_path)
     record = {"item": "w-1", "repo": "o/r", "pr": 5, "name": "eph-x"}
     monkeypatch.setattr(eph, "records", lambda root, include_archive=False, where=None:
@@ -113,6 +107,12 @@ class Tracker:
         self.writes = []
         self._children = children
 
+    close_fence_covers_children = True
+
+    def stranded_read(self, item_id):
+        return {"id": item_id, "revision": 3, "status": "open", "labels": [],
+                "dependencies": [], "dependents": [], "comments": []}
+
     def get(self, _item_id):
         return self.item
 
@@ -122,7 +122,7 @@ class Tracker:
         return self._children(ids)
 
     def __getattr__(self, name):
-        if name in ("update", "close", "comment", "add_comment", "fenced_transition",
+        if name in ("update", "close", "comment", "add_comment", "fenced_close",
                     "transition", "create"):
             return lambda *a, **k: self.writes.append((name, a, k))
         raise AttributeError(name)
@@ -144,7 +144,7 @@ def _raise(error):
 def test_tend_binding_unreadable_children_count_unverified_never_zero(
         tmp_path, monkeypatch, children):
     tracker = Tracker(children)
-    census, ledger = _binding(tmp_path, monkeypatch, tracker)
+    census, ledger = _binding(tmp_path, monkeypatch, tracker, "close_stale = true\n")
     assert census["complete"] is True
     assert census["merged_on_main"] == 1 and census["unverified"] == 1
     assert ledger["w-1"]["state"] == "unverified"
@@ -154,19 +154,25 @@ def test_tend_binding_unreadable_children_count_unverified_never_zero(
 
 # ---------------------------------------------------------------- (b) revision CAS
 
-def test_revision_moved_after_the_comment_is_never_closed(tmp_path):
-    board = Board(cv.ItemRead("w-1", 3, "open", open_children=0))
-    board.after_comment = lambda item: replace(item, revision=item.revision + 1)
-    counts = _checker(tmp_path, board).sweep(["w-1"])
+@pytest.mark.parametrize("change", [{"revision": 4}, {"closed_children": ("w-2",)}])
+def test_moved_fence_refuses_both_comment_and_close(tmp_path, change):
+    before = cv.ItemRead("w-1", 3, "open", open_children=0, closed_children=())
+    board = Board(replace(before, **change))
+    reads = iter([before])
+    checker = cv.StaleReady(tmp_path / "stale.json",
+                            lambda _id: next(reads, board.item), lambda _id: WHOLE,
+                            fences_children=True, close=board.close)
+    counts = checker.sweep(["w-1"])
     assert counts["closed"] == 0 and counts["unverified"] == 1
-    assert board.closes == [] and board.item.status == "open"
+    assert board.close_attempts == [("w-1", 3)]
+    assert board.comments == board.closes == []
 
 
 def test_close_conflict_is_unverified_and_not_retried_blind(tmp_path):
-    board = Board(cv.ItemRead("w-1", 3, "open", open_children=0))
+    board = Board(cv.ItemRead("w-1", 3, "open", open_children=0, closed_children=()))
     real_close = board.close
 
-    def close(item_id, reason, if_revision):
+    def close(item_id, reason, if_revision, children):
         board.close_attempts.append((item_id, if_revision))
         raise RuntimeError("CONFLICT")
     board.close = close
@@ -176,24 +182,7 @@ def test_close_conflict_is_unverified_and_not_retried_blind(tmp_path):
     board.close = real_close
     second = _checker(tmp_path, board).sweep(["w-1"])
     assert second["closed"] == 0 and board.closes == []
-    assert len(board.comments) == 1, "a posted ref must not be posted twice"
-
-
-def test_comment_refused_on_a_moved_revision_never_reaches_close(tmp_path):
-    board = Board(cv.ItemRead("w-1", 3, "open", open_children=0))
-    reads = iter([cv.ItemRead("w-1", 3, "open", open_children=0)])
-    board.item = replace(board.item, revision=4)  # moved before the comment
-    checker = cv.StaleReady(tmp_path / "stale.json",
-                            lambda _id: next(reads, board.item), lambda _id: WHOLE,
-                            comment=board.comment, close=board.close)
-    assert checker.sweep(["w-1"])["closed"] == 0
-    assert board.comments == [] and board.close_attempts == []
-
-
-def test_close_is_fenced_on_the_revision_the_comment_produced(tmp_path):
-    board = Board(cv.ItemRead("w-1", 3, "open", open_children=0))
-    assert _checker(tmp_path, board).sweep(["w-1"])["closed"] == 1
-    assert board.comments[0][2] == 3 and board.close_attempts == [("w-1", 4)]
+    assert board.comments == []
 
 
 # ---------------------------------------------------------------- (c) off by default
@@ -201,7 +190,7 @@ def test_close_is_fenced_on_the_revision_the_comment_produced(tmp_path):
 def test_velocity_is_off_in_the_default_configuration(tmp_path):
     cfg = config.load(tmp_path)
     assert cfg.velocity_census == "" and cfg.velocity_writer == ""
-    assert getattr(cfg, "velocity_close_stale_ready", False) is False
+    assert cfg.velocity_close_stale is False
 
 
 def _tend(tmp_path, monkeypatch, toml=None):

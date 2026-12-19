@@ -325,6 +325,12 @@ when known. Unavailable revision/transaction values remain `null`; a later
 watermark is never substituted for the transaction of that read. The
 controller's harness session is never stamped onto the job's plate.
 
+Both launch and dry run check for a live or queued task before reading the
+item and repeat the check under the admission lock. Spawn builds the graph
+and lead briefing only after admission, PR checks and, for tasks, a pane collision check.
+Recent landed or blocked reports can still require current comments to
+decide whether the job may proceed.
+
 On a Seeds board that item read is the launch's only one: a single
 `sd show --all-comments`. Its complete comment list serves implicit PR
 adoption, the newest and lead comments in the prompt, and the grant's seed,
@@ -1634,6 +1640,19 @@ operations hold a per-job run lock (`.run-<name>.lock`) from the read through
 the store, so a claim racing a timeout's ending cannot drop a signed step. Teardown removes the lock file.
 The host ledger lock is never held across a shuttle call.
 
+**Verification reads the exported graph, not the local log.** st records the
+run in Shuttle's local log; `shuttle export` drains that log into Quipu's
+window graphs, and `shuttle verify <job-name>` checks the start and every
+transition from the graph alone. st does not export. A run that was recorded
+but never exported fails verify with "needs exactly one exported start time",
+so that error means the host's drain has not reached the run, not that the run
+is unsigned. Measured 2026-12-18: one host's drain had stopped at an unsigned
+start record written before Shuttle signed starts, and no later run had been
+exported. `tests/test_job_run_export.py` runs the real `shuttle export` and
+`shuttle verify` on a job run against a localhost Quipu stand-in
+(`tests/offline_quipu.py`), shows it verifying, and shows a run that was never
+exported, or whose signer key is not the one registered, failing.
+
 `SHANTY_JOB_RUNS=none` turns runs off. It is the negative control, and the
 test suite runs with it so that no test appends to the operator's shuttle log.
 
@@ -2871,6 +2890,7 @@ edge to verify. Two dependents share one event for the same blocker revision.
 The drain checks the ready set, ownership and pool rules, then reads both
 items and the full blocker comment history. An open task, bug, feature or
 chore must have gone more than 24 hours without an update or comment.
+A blocker in the `later` or `icebox` lane is ineligible even if listed as ready.
 An external gate, a decision or a missing edge prevents admission.
 Incomplete reads leave the event pending. The ticket retains the pool
 launch identity and records `recruit.requester=chaski` with source
@@ -2962,10 +2982,10 @@ kit-only proof and retained bundle described above; their HEAD must be contained
 in origin. Restore an exported stash with `git fetch <bundle>
 refs/retained/0:refs/recovered/stash-0`, then inspect or apply that commit with
 `git stash apply refs/recovered/stash-0`. The receipt lists every stash in order.
-For a tree without stashes, a fresh fetch must
-prove HEAD reachable from origin's default branch, or every divergent patch
-already landed there (including cherry-picks). Unknown checks retain the tree;
-no ledger record also means retain. Reap records successful removals in the job's
+The reaper verifies that an origin branch containing HEAD still advertises
+the fetched tip. This includes a pushed topic branch after a squash merge.
+Patch equivalence and stale tracking refs alone cannot authorize removal.
+Unknown checks retain the tree. Reap records successful removals in the job's
 worktree teardown entries. It does not delete branches.
 
 ### Recruitment from a workflow run

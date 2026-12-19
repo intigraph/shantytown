@@ -270,17 +270,28 @@ class NewSeedNotifier:
         from . import config
         from .notify import push_to_role
         from .directive_rank import load, details
-        push = self._push or partial(push_to_role, role=config.load(self._root).triage_recipient_role)
+        push = self._push or partial(push_to_role, role=config.load(self._root).triage_recipient_role,
+                                     log=self._log)
         board = load(self._root, board, reader=self._directive_reader, log=self._log)
         unlaned = sorted((r for r in board if r.get('status') == 'open'
                           and not r.get('lane') and not excluded(r)),
                          key=lambda r: (_time(r.get('created_at')) or now, r['id']))
-        if unlaned:
-            text = f"UNRANKED SEEDS ({len(unlaned)}) — oldest {min(10, len(unlaned))}; set a board lane this cycle:\n"
-            text += "\n".join(f"• {r['id']} P{r.get('priority', '?')}: {r.get('title', '')[:100]}\n    {details(r)}"
-                              for r in unlaned[:10])
-            if not push(self._reg, self._panes, text):
-                self._log('unranked-seeds: notice did not land; retry next pass')
+        def deliver(batch: str = "") -> bool:
+            # A reminder can start a turn and leave the pane busy for the
+            # batch on every pass. Give both sections one submission.
+            if not unlaned:
+                return bool(batch and push(self._reg, self._panes, batch))
+            reminder = (f"UNRANKED SEEDS ({len(unlaned)}) — oldest {min(10, len(unlaned))}; "
+                        "set a board lane this cycle:\n")
+            reminder += "\n".join(
+                f"• {r['id']} P{r.get('priority', '?')}: {r.get('title', '')[:100]}\n    {details(r)}"
+                for r in unlaned[:10])
+            text = f"{batch}\n\n{reminder}" if batch else reminder
+            if push(self._reg, self._panes, text):
+                return True
+            self._log("unranked-seeds: notice did not land; retry next pass")
+            return False
+
         created = [(t, row) for row in board
                    if isinstance(row, dict) and row.get("id")
                    and (t := _time(row.get("created_at"))) is not None]
@@ -297,6 +308,7 @@ class NewSeedNotifier:
                       f"re-announcing seeds since {floor.isoformat()} rather than lose any")
             state = {"cursor": now.isoformat(), "pending": [], "seen": {}}
         if state is None:
+            deliver()
             newest = max((t for t, _ in created), default=now)
             self._save(self._baseline(created, newest))
             self._log(f"new-seeds: baseline at {newest.isoformat()}; existing items not announced")
@@ -336,6 +348,7 @@ class NewSeedNotifier:
                       f"pending={len(state['pending'])}{outcome}")
 
         if not state["pending"]:
+            deliver()
             account("")
             self._save(state)
             return []
@@ -346,6 +359,7 @@ class NewSeedNotifier:
         quiet = (now - max(times)).total_seconds() >= WINDOW
         overdue = (now - min(times)).total_seconds() >= MAX_WAIT
         if not (quiet or overdue):
+            deliver()
             account("")
             self._save(state)       # keep the burst open; nothing announced yet
             return []
@@ -357,7 +371,7 @@ class NewSeedNotifier:
         for pending in batch:
             row = by_id.get(pending["id"], pending)
             entries.append({**pending, **row, "creator": _creator(row), "related": related(row, board)})
-        if not push(self._reg, self._panes, render(entries, now, held=len(held))):
+        if not deliver(render(entries, now, held=len(held))):
             self._log(f"new-seeds: notice for {len(entries)} seed(s) did not land; retry next pass")
             account(f" undelivered={','.join(p['id'] for p in batch)}")
             self._save(state)

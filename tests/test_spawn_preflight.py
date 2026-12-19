@@ -128,7 +128,7 @@ def test_publication_transport_unknown_is_never_content_clearance(tmp_path):
     def offline(path):
         raise OSError("secret transport detail")
     reason, unknown = pre.publication_readiness(eph.Request("task", "it-1", repo="o/n"), api=offline, root=tmp_path)
-    assert not reason and unknown == "target visibility or publication guard readiness UNKNOWN"
+    assert not reason and unknown == "target metadata read failed (github) (publication readiness UNKNOWN)"
 
 
 @pytest.mark.parametrize("fields, reason", [

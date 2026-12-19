@@ -3262,7 +3262,7 @@ def public_source(rec: dict) -> bool:
                 if remote[0].lower() not in _GITHUB_HOSTS:
                     public = rec["repo"].lower() in publication_text.policy().publication_public_forgejo_repos
                 else:
-                    public = publication_text.public_target(github, rec["repo"])
+                    public = publication_text.public_target(github, rec["repo"], forge=rec.get("forge", "github"))
             except publication_text.Refused:
                 pass
     return public

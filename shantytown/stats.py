@@ -560,6 +560,13 @@ def capture(root: Path, payload: dict) -> None:
                 task_order.capture_fault(conn, payload, now, agent)
             except Exception:
                 pass
+        # End state and latency per call ID; the events row below has neither.
+        try:
+            from . import tool_outcomes
+            tool_outcomes.capture(conn, payload, now, agent)
+        except Exception:
+            # Optional outcome evidence must never alter legacy statistics.
+            pass
         # Native transcript cells retain their own exact call IDs. Shell hook
         # payloads can lose process status; recording UNKNOWN is deliberate.
         try:

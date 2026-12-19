@@ -325,10 +325,16 @@ pane = "intake"
 
     panes.exists.side_effect = None
     panes.exists.return_value = True
+    from shantytown.tmux import PaneSubmissionUnverified
+    panes.send.side_effect = PaneSubmissionUnverified("busy")
+    assert notifier.sweep() == []
+    assert [row["id"] for row in notifier._load()["pending"]] == ["sample-3"]
+    panes.send.reset_mock(side_effect=True)
     assert notifier.sweep() == ["sample-3"]
-    reminders, batch = panes.send.call_args_list
-    assert reminders.args[0] == batch.args[0] == "intake"
-    assert "UNRANKED SEEDS" in reminders.args[1]
+    panes.send.assert_called_once()
+    batch = panes.send.call_args
+    assert batch.args[0] == "intake"
+    assert "UNRANKED SEEDS" in batch.args[1]
     assert "NEW SEEDS" in batch.args[1] and "sample-3" in batch.args[1]
 
     path.write_text(crew)
@@ -427,3 +433,34 @@ def test_an_undelivered_notice_names_its_ids_apart_from_read_failures(tmp_path):
     assert world.tick(tmp_path, 60) == ["aegis-u"]
     assert _pass_lines(world)[-1].endswith(
         f"announced=aegis-u={seed_notify.WINDOW + 64}s held=0")
+
+def test_unranked_reminder_cannot_consume_only_idle_send(tmp_path):
+    from unittest.mock import Mock
+    from shantytown.config import TomlRegistry
+    from shantytown.tmux import PaneSubmissionUnverified
+
+    (tmp_path / "shantytown.toml").write_text(
+        '[crew.intake]\nrole = "administrator"\npane = "intake"\n')
+    board = list(EXISTING)
+    now = T0
+    landed = []
+    logs = []
+
+    def send(pane, text):
+        if landed:
+            raise PaneSubmissionUnverified("busy after first submission")
+        landed.append(text)
+
+    panes = Mock()
+    panes.send.side_effect = send
+    notifier = NewSeedNotifier(tmp_path, TomlRegistry(tmp_path), panes,
+                               rows=lambda: board, now=lambda: now, log=logs.append,
+                               directive_reader=lambda root: {})
+    assert notifier.sweep() == []
+    board.append(_row("sample-1", "Needs triage", now, lane=None))
+    now += timedelta(seconds=seed_notify.WINDOW)
+    assert notifier.sweep() == ["sample-1"]
+    assert len(landed) == 1
+    assert "NEW SEEDS" in landed[0] and "UNRANKED SEEDS" in landed[0]
+    assert notifier._load()["pending"] == []
+    assert any(f"announced=sample-1={seed_notify.WINDOW}s" in line for line in logs)

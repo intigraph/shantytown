@@ -68,7 +68,7 @@ for the restrictions.
 | `[ephemeral]` | limits on one-job agents | the example file, [Ephemeral agents](ephemeral-agents.md) |
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
-| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew `owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. The stale-ready count is observe-only: tend never comments on or closes items, and a candidate it cannot prove (children, revision, merge ref) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
+| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew `owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it requires a child-aware backend and an exact `accepted_scope` entry. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[directives.<key>]` | operator directives bound to a compliance check (`excerpt`, `check`, `action`); one without `check` is reported UNCHECKED | [Directive compliance](cli-supervision.md#directive-compliance) |
 | `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
@@ -248,6 +248,40 @@ default. Claude and Codex launches materialize per-agent settings from the local
 store configuration, including on peer hosts; configure the receiving store and
 relaunch the pane after changing this setting. Prompts spool locally before the
 existing detached Quipu flush; attributed `[from x]` deliveries are excluded.
+
+### Operator capture visibility
+
+Omit `[capture]` to keep the existing shared Quipu writes without item lookups.
+To keep selected messages and directive links local, declare levels from
+least to most restrictive.
+
+```toml
+[capture]
+default_level = "shared"
+order = ["shared", "private"]
+
+[capture.levels.shared]
+destination = "quipu"
+
+[capture.levels.private]
+destination = "spool"
+
+[agents.example]
+capture_level = "private"
+```
+
+List every level exactly once. Only `shared` in first position may use
+`quipu`. The most restrictive of the workspace default, the recipient's
+level and all `capture:<level>` labels on the current item wins. With no
+current item, only the recipient and workspace apply. Tracking also checks
+the target item. Unknown configured levels are load errors.
+
+A spool decision, unknown label or unreadable routing context keeps the
+record in the local 0600 spool. An attention line appears in
+`st work directive list` and administrator notices. Flush rechecks the
+original item before delivery. Removing a restriction does not release
+previously held records. This setting covers operator messages and directive
+links only.
 
 ## The operator (`[operator]`)
 
@@ -735,7 +769,10 @@ are not forced through text decoding. An unreadable delta refuses with
 `delta-unreadable`. Repairs to existing PRs check new commits
 and report pre-existing title/body hits as `WARNING` entries in the publication
 record, with class and field only. Existing metadata is not rewritten. Target visibility is read live; unreadable visibility
-refuses publication before a first branch push or PR mutation. Forgejo visibility
+refuses publication before a first branch push or PR mutation. A repository read returning HTTP 401, 403 or 404 reports
+the publication credential's forge and HTTP status. A 404 alone cannot
+distinguish a missing repository from one hidden from that credential.
+A mismatched forge client refuses before the repository read. Forgejo visibility
 requires matching repository identity and explicit private/internal booleans;
 conflicting visibility refuses. A Forgejo repository is internal unless
 `publication.public_forgejo_repos` names it: a forge on a LAN host reports
@@ -897,6 +934,21 @@ An unavailable status read says
 `checks UNKNOWN`; an unproved or superseded PR head suppresses delivery. Disable
 `SHANTY_CI_RED_NOTIFY` to roll back; inbox receipts and the event ledger remain.
 
+To check notice latency from recorded evidence, offline, run
+`python -m shantytown.ci_red_acceptance --probes probes.json --ledger <pr-event ledger>
+--checks checks.jsonl --receipts receipts.jsonl`. The probes file lists the expected red
+heads (`forge`, `repo`, `pr`, `head`, `item`). Check rows carry `forge`, `repo`, `head`,
+`name`, `required`, `conclusion` and a timezone `completed_at`. Receipt rows carry the
+inbox `key`, `recipient` and a timezone `received_at`. Each probe is measured from the
+latest failing required-check completion on its head to the inbox receipt keyed
+`ci-red:<event_id>` of the one `notify-sent` row for that head. Observation-based
+latency is reported beside it, but it does not decide the result. Superseded or
+duplicate rows never stand in for a delivery. A missing record makes a probe UNKNOWN,
+and more than one notice or receipt for a head makes it FAIL. The verdict is PASS only
+when every probe passes within 120 seconds (`--limit`) and at least 7 probes are listed
+(`--required`). Exit codes: 0 PASS, 1 FAIL, 2 UNKNOWN. The check makes no forge or inbox
+reads, so it cannot show that the live path meets the target.
+
 ### Ephemeral mini proposals
 
 `[ephemeral.mini]` defaults to disabled. Its `enabled` boolean is the enrollment
@@ -943,9 +995,43 @@ failed read writes `complete: false` instead, so the consumer drops the sample
 rather than alerting on a number nobody could read. The idle clock only
 advances on complete passes.
 
-`shantytown.crew_velocity.StaleReady` closes a stale-ready item only after it
-posts the exact merged ref once, proves the whole scope, reads back the
-revision the comment produced and fences the close on it. Parents with open
-children, post-merge acceptance, deferred and blocked items are skipped. The
-tend binding passes no write ports, so it only counts.
+PR comments include conversation comments, review submissions and inline
+review comments. The census reads up to five pages of 100 inline comments
+per repository. If it cannot cover the six-hour window, the census is incomplete.
+
+Seeds checks the full item’s child inventory against open-child counts in
+the shared and ephemeral graphs, in batches of 25 exact parent IDs. A timeout,
+partial response, 500-row cap, missing or shadowed parent, ambiguous child
+status or disagreement with the item read leaves the candidate unverified.
+
+A stale-ready candidate is a ready item with a PR recorded by one of its jobs.
+Every linked PR must have merged into `main` with an exact merge commit.
+A partial merge remains `unverified`. A design or implementation PR alone
+cannot prove that pending decisions or operational acceptance are complete.
+After reviewing the whole scope, record the exact item revision, all merged
+refs (sorted by repository and PR number, separated by comma and space) and
+sorted direct child IDs in the velocity table. For example,
+
+```toml
+[velocity.accepted_scope."work-1"]
+revision = 7
+proof = "owner/repo#5@0123456789abcdef0123456789abcdef01234567"
+children = ["work-2"]
+```
+
+Missing or mismatched acceptance leaves the item unverified and out of the
+merged count. Live jobs prevent closure. The full item read supplies the
+revision, blockers, comments and direct children. Missing, partial, malformed,
+duplicate or oversized inventories (over 200 edges) are unknown. Open children,
+post-merge acceptance labels, deferrals and blockers exclude an item.
+
+Closure defaults off. With `close_stale = true`, shared Seeds receives one
+`sd update` with `--status=closed`, `--if-revision`, `--if-closed-children`
+and the merged refs in `--transition-comment`. Only a proven empty inventory
+sends `[]`. The server must compare membership and closed status atomically
+because child changes can leave the parent revision unchanged. Local stores
+and older backends have no fallback. The checker records intent before sending,
+then verifies the closed status, advanced revision, comment and child set.
+A lost acknowledgement triggers read-back only. Refused or uncertain updates
+stay unverified for manual review.
 

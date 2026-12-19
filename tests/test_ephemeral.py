@@ -5835,3 +5835,47 @@ def test_task_dispatch_context(store, monkeypatch, queued, dispatcher):
     rows = json.loads(rec["item_context"].splitlines()[-1])["rows"]
     assert [row["position"] for row in rows] == (
         [215, 212, 199] if dispatcher == "lea" else [199, 96, 61])
+
+
+def test_done_worktree_sweep_preserves_only_unverified_work(tmp_path, monkeypatch):
+    from shantytown import ephemeral_worktrees as ew, event_cleanup
+    from shantytown.kit_projection import RECEIPT, fingerprint
+    from shantytown.tooling import BEGIN, END
+
+    trees = {}
+    for i, case in enumerate(('clean', 'kit', 'pushed', 'edited', 'unproved', 'stale',
+                              'dirty', 'local')):
+        rec = _rec(tmp_path, name=f'eph-task-abcde{i}', state=eph.LIVE)
+        repo, tree = _job_tree(tmp_path, rec['name'], case)
+        trees[case] = tree
+        if case in ('kit', 'edited', 'unproved'):
+            for name in eph.INSTRUCTION_FILES:
+                (tree / name).write_text(f'{BEGIN}\n## Crew tooling\n{END}\n')
+            if case != 'unproved':
+                receipt = tree / RECEIPT
+                receipt.parent.mkdir(exist_ok=True)
+                receipt.write_text(json.dumps(dict(version=1, files={
+                    name: fingerprint(tree, name) for name in eph.INSTRUCTION_FILES})))
+            if case == 'edited':
+                (tree / 'AGENTS.md').write_text(f'{BEGIN}\nmy notes\n{END}\n')
+        if case in ('pushed', 'stale', 'local', 'dirty'):
+            (tree / 'tracked.txt').write_text('work\n')
+            if case != 'dirty':
+                _git('-c', 'user.email=t@t', '-c', 'user.name=T', 'commit', '-qam', 'work', cwd=tree)
+            if case in ('pushed', 'stale'):
+                _git('push', 'origin', 'HEAD:refs/heads/topic', cwd=tree)
+            if case == 'stale':
+                # A narrowed fetch succeeds without pruning the deleted topic.
+                _git('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*', cwd=repo)
+                _git('config', '--add', 'remote.origin.fetch', '^refs/heads/topic', cwd=repo)
+                _git('update-ref', '-d', 'refs/heads/topic', cwd=tmp_path / 'stale-remote.git')
+        rec.update(state=eph.DONE, worktrees=[], workspace=None, checkout=None)
+        eph.write(tmp_path, rec)
+
+    monkeypatch.setattr(ew, 'inventory', lambda: iter(trees.values()))
+    monkeypatch.setattr(event_cleanup, 'in_use', lambda _: False)
+    monkeypatch.setattr('shantytown.workspace_preservation.rescue', lambda *a: 'offline')
+    assert sum(tree.exists() for tree in trees.values()) == 8
+    rows = ew.reap_worktrees(tmp_path, pane_alive=lambda _: False, budget_s=60)
+    kept = {case for case, tree in trees.items() if tree.exists()}
+    assert kept == {'edited', 'unproved', 'stale', 'dirty', 'local'}, rows

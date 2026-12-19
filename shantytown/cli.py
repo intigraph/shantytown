@@ -2458,6 +2458,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="declare a task boundary for the current tool-hook session")
     ss.add_argument("--task-order", action="store_true",
                     help="report observed reads before actions in declared task scopes")
+    ss.add_argument("--tool-outcomes", action="store_true",
+                    help="weekly stack tool calls by family and end state, per job "
+                         "and crew agent, reconciled to the job ledger (JSON)")
+    ss.add_argument("--week", metavar="YYYY-Www",
+                    help="ISO week for --tool-outcomes (default: the current week)")
     ss.add_argument("--queue-order", action="store_true",
                     help="report retained queue-order refusal and override observations; missing history is UNKNOWN")
     ss.add_argument("--files", action="store_true",
@@ -3487,6 +3492,21 @@ def _run_command(a) -> int:
         from . import cost
         return cost.run(a)
     if a.cmd == "stats":
+        if a.week and not a.tool_outcomes:
+            print("--week needs --tool-outcomes", file=sys.stderr)
+            return 2
+        if a.tool_outcomes:
+            if a.begin_task or a.task_order or a.graph or a.files or a.queue_order or a.agent:
+                print("tool-outcomes cannot combine with another stats report", file=sys.stderr)
+                return 2
+            from . import tool_outcomes
+            try:
+                data = tool_outcomes.report(a.root, week=a.week, now=time.time())
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            print(json.dumps(data, indent=2, sort_keys=True))
+            return 0
         if a.queue_order:
             if a.begin_task or a.task_order or a.graph or a.files:
                 print("queue-order cannot combine with another stats report", file=sys.stderr)
@@ -6428,24 +6448,37 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if a.retry and old.get("no_pr"):
             # A retried main-only job stays main-only (aegis-prt).
             a.no_pr = True
-        if a.retry and (req.job == "task" or req.job == "triage" and req.pr) and not despite:
-            # Checked again under the lock below; this pass exists because the
-            # supersede that follows ends the original, and a retry refused for
-            # a sibling job afterwards had already lost the original's lane
-            # (eph-review-093a9c on #770).
-            with eph.lock(a.root):
-                held = eph.task_holders(a.root, req.item, superseded=retry_of)
-            if held:
+
+        def check_holders():
+            """Caller holds the ledger lock. A drain excludes its own ticket."""
+            held = (eph.task_holders(a.root, req.item,
+                                     ticket=ticket["id"] if ticket is not None else None,
+                                     superseded=retry_of)
+                    if req.job == "task" or req.job == "triage" and req.pr else [])
+            if held and not despite:
+                detail = (f"{a.retry} was left running and nothing was launched." if a.retry
+                          else "nothing was launched or queued. Wait for it to end, or")
                 raise eph.Refused(
-                    f"{req.item} already has a task job: {', '.join(held)}; {a.retry} was "
-                    "left running and nothing was launched. Pass --despite-live REASON "
-                    "for a deliberate parallel slice")
+                    f"{req.item} already has a task job: {', '.join(held)}; {detail} "
+                    "pass --despite-live REASON for a deliberate parallel slice")
+            return held
+
+        # Avoid a tracker read for duplicates and preserve the original lane
+        # when a sibling prevents retry. Admission repeats this under lock.
+        if (req.job == "task" or req.job == "triage" and req.pr) and not despite:
+            with eph.lock(a.root):
+                check_holders()
         if a.retry and old.get("state") != eph.DONE and not a.dry_run:
             # drain=False: this slot is the retry's, not the queue's.
             _spawn_end(a, a.retry, "failed", f"superseded by a retry ({actor})",
                        "retried", detached=False, drain=False)
         # Read once, outside the ledger lock: a job's sandbox has no network.
         item_ctx = _spawn_item_context(a, req.item)
+        snapshot = getattr(a, "_spawn_item_snapshot", None)
+        fresh_task = req.job == "task" and not a.retry and ticket is None
+        despite_blocker = (getattr(a, "despite_blocker", None) or "").strip() or None
+        if fresh_task and (why := eph.item_state_refusal(req.item, snapshot, despite_blocker)):
+            raise eph.Refused(why)
         adopted_pr = None
         no_pr = bool(getattr(a, "no_pr", False))
         if no_pr:
@@ -6464,16 +6497,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # job will work and how to refuse it.
                 print(f"  bound to PR {adopted_pr['repo']}#{adopted_pr['pr']}: linked from "
                       f"{req.item} (no --pr given); pass --no-pr to work without it")
-        from .job_context import collect as collect_job_context
-        graph_ctx = collect_job_context(a.root, req.item, getattr(a, "quipu_node", []))
-        from .job_context import current_comments
+        from . import job_context
         shown = getattr(a, "_spawn_item_shown", None)
-        # Only an sd launch has a raw row; other trackers keep the old call.
         shown_row = {"snapshot": shown[1]} if shown else {}
-        graph_ctx["comments"] = current_comments(lambda: _spawn_reader(a), req.item,
-                                                 **shown_row)
-        from .job_context import lead_comments, render_lead_comments
-        snapshot = getattr(a, "_spawn_item_snapshot", None)
+        comments = None
+
+        def read_comments():
+            return job_context.current_comments(lambda: _spawn_reader(a), req.item, **shown_row)
+
         if req.job == "task" and not a.retry:
             # Checked for a drained ticket too: the job that found the item
             # already landed may have ended after the ticket was queued. The
@@ -6483,28 +6514,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
                 ancestors = eph.cited_ancestors((landed.get("result") or {}).get("summary") or "",
                                                 checkout)
-                why = eph.landed_refusal(req.item, landed, graph_ctx.get("comments"),
+                comments = read_comments()
+                why = eph.landed_refusal(req.item, landed, comments,
                                          None, time.time(), ancestors=ancestors)
                 if why:
                     raise eph.Refused(why)
-        if req.job == "task":
-            # The drain restores the ticket requester as actor before authority
-            # checks. Neither the draining process nor item fields identify it.
-            dispatcher = actor if actor and recruiter_scope is None and role_of(actor) == "lead" else None
-            authors = [admin, dispatcher]
-            shown_row.update(dispatcher=dispatcher, administrator=admin)
-        else:
-            assignee = getattr(snapshot, "assignee", None)
-            try:
-                lead = files.get(assignee) if assignee else None
-            except (LookupError, OSError, ValueError):
-                lead = None
-            authors = [assignee, getattr(lead, "reports_to", None), admin]
-        if not item_ctx:
-            item_ctx = "UNKNOWN: st could not read the item at spawn (this is not an empty item)."
-        item_ctx += render_lead_comments(lead_comments(
-            lambda: _spawn_reader(a), req.item,
-            authors, **shown_row))
+        # Only a recent report needs comment evidence before admission. Keep
+        # fallback queries outside the ledger lock. A report racing this read
+        # still holds the item below unless the caller names it explicitly.
+        if fresh_task and comments is None and eph.recent_blocked_end(a.root, req.item, time.time()):
+            comments = read_comments()
         _spawn_floor_reap(a, policy)
         with eph.lock(a.root):
             if workflow is not None:
@@ -6512,26 +6531,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # Under the ledger lock, before plan(): an over-cap spawn must not
             # queue a duplicate ticket either, and two leads racing from the
             # ready list serialise here (aegis-bmu3).
-            held = (eph.task_holders(a.root, req.item,
-                                     ticket=ticket["id"] if ticket is not None else None,
-                                     superseded=retry_of)
-                    if req.job == "task" or req.job == "triage" and req.pr else [])
-            if held and not despite:
-                raise eph.Refused(
-                    f"{req.item} already has a task job: {', '.join(held)}; nothing was "
-                    "launched or queued. Wait for it to end, or pass --despite-live "
-                    "REASON for a deliberate parallel slice")
+            held = check_holders()
             # A fresh task spawn on an item whose last job just
             # reported blocked. A retry names its job and a drained ticket was
             # admitted at enqueue, so neither is checked again.
             after_report = None
-            despite_blocker = (getattr(a, "despite_blocker", None) or "").strip() or None
-            if req.job == "task" and not a.retry and ticket is None:
-                why = eph.item_state_refusal(req.item, snapshot, despite_blocker)
-                if why:
-                    raise eph.Refused(why)
+            if fresh_task:
                 prior = eph.recent_blocked_end(a.root, req.item, time.time())
-                why = eph.after_report_refusal(req.item, prior, graph_ctx.get("comments"),
+                why = eph.after_report_refusal(req.item, prior, comments,
                                                getattr(a, "after_report", None), time.time())
                 if why:
                     raise eph.Refused(why)
@@ -6646,12 +6653,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 stamp = main_event.get("red_at")
                 delta = (rec["spawned_at"] - datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()) if stamp else None
                 rec["event_to_spawn_s"] = round(delta, 3) if delta is not None and delta >= 0 else None
-            rec["item_context"] = item_ctx
             from .terminal_reconciliation import capture
             rec['item_ownership'] = capture(getattr(a, '_spawn_item_snapshot', None))
             if thread_action is not None:
                 rec["external_thread"] = pe.thread_wire(thread_action)
-            rec["quipu_context"] = graph_ctx
             known = {h.name for h in harness_mod.all_harnesses()}
             if rec["harness"] not in known:
                 raise eph.Refused(f"unknown harness {rec['harness']!r}; one of "
@@ -6745,6 +6750,41 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             raise eph.Refused(f"--repo {rec['repo']} resolved no local checkout to cut "
                               "the job's worktree from; pass --checkout <path> or clone "
                               "it first. Not falling back to a scratch dir.")
+        if req.job == "task":
+            # Session creation remains the final clobber guard if a pane appears
+            # while we collect the briefing or prepare the worktree.
+            session = _session_for(probe)
+            try:
+                occupied = _panes(a).exists(session)
+            except OSError:
+                # Offline previews can run without tmux. A real launch must
+                # still create its own session before delivering anything.
+                occupied = False
+            if occupied:
+                raise eph.NameTaken(f"pane {session} already exists; nothing was launched")
+
+        graph_ctx = job_context.collect(a.root, req.item, getattr(a, "quipu_node", []))
+        graph_ctx["comments"] = comments if comments is not None else read_comments()
+        if req.job == "task":
+            # The drain restores the ticket requester as actor before authority
+            # checks. Neither the draining process nor item fields identify it.
+            dispatcher = actor if actor and recruiter_scope is None and role_of(actor) == "lead" else None
+            authors = [admin, dispatcher]
+            shown_row.update(dispatcher=dispatcher, administrator=admin)
+        else:
+            assignee = getattr(snapshot, "assignee", None)
+            try:
+                lead = files.get(assignee) if assignee else None
+            except (LookupError, OSError, ValueError):
+                lead = None
+            authors = [assignee, getattr(lead, "reports_to", None), admin]
+        if not item_ctx:
+            item_ctx = "UNKNOWN: st could not read the item at spawn (this is not an empty item)."
+        item_ctx += job_context.render_lead_comments(job_context.lead_comments(
+            lambda: _spawn_reader(a), req.item,
+            authors, **shown_row))
+        rec["item_context"] = item_ctx
+        rec["quipu_context"] = graph_ctx
         if a.dry_run:
             from .grants import bind_job
             bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
@@ -7493,6 +7533,7 @@ def _drain_events(a, discovery=None) -> int:
     pr_events.MAX_REVIEW_ROUNDS reviewed heads; raised once per PR."""
     from . import ephemeral as eph
     from .pr_drain_budget import Exhausted, TriagePreflightDeferred
+    import subprocess
     from . import pr_events as pe
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain PR events")
@@ -7657,7 +7698,8 @@ def _drain_events(a, discovery=None) -> int:
                     if not dropped_arm(ev["repo"], ev["pr"], ev["head"],
                                        gh=discovery.read if discovery else _gh_json):
                         continue
-                except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+                except (eph.Refused, subprocess.TimeoutExpired, RuntimeError, ValueError,
+                        OSError, KeyError, TypeError, AttributeError) as error:
                     print(f"  auto-merge reconciliation UNKNOWN: {error}", file=sys.stderr)
                     rc = CANNOT_TELL
                     continue
@@ -20656,8 +20698,10 @@ def _cmd_tend(a) -> int:
 def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
     """Bind the velocity census sources to this pass's own readings.
 
-    Observe-only: the stale-ready checker gets no comment or close port here,
-    so the tend pass never mutates an item. Closure needs a reviewed binding.
+    Stale-ready closure is off unless `[velocity] close_stale` is set, and even
+    then a close is sent only through a backend's atomic fenced close whose
+    fence also covers children. Seeds requires a shared server that supports
+    both checks in the same transaction.
     """
     from . import crew_velocity as cv, ephemeral as eph
     root = Path(a.root)
@@ -20698,12 +20742,17 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
                                     {r.get("name") for r in live})
 
     tracker = _tracker(a)
+    full_read = getattr(tracker, "stranded_read", None)
 
-    def read(item_id):
+    def read_item(item_id):
+        if callable(full_read):
+            # The exact full read: revision, blockers, parent-child dependents
+            # and every comment, which the close read-back needs.
+            return cv.item_from_row(full_read(item_id), item_id)
         item = tracker.get(item_id)
         return cv.ItemRead(
             id=item.id, revision=item.revision, status=item.status, labels=tuple(item.labels),
-            # No backend here lists children; UNKNOWN keeps the item unverified.
+            # This backend lists no children; UNKNOWN keeps the item unverified.
             open_children=None, deferred=item.status == "deferred" or bool(item.defer_until),
             blocked=item.status == "blocked" or bool(item.open_blockers))
 
@@ -20712,14 +20761,53 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
                            where=lambda r: r.get("item") and r.get("repo")
                            and type(r.get("pr")) is int):
         links.setdefault(rec["item"], set()).add((rec["repo"], rec["pr"]))
+    working = {r.get("item") for r in live}
 
     def proof(item_id):
-        return cv.gh_merge_proof(links.get(item_id, ()))
+        found = cv.gh_merge_proof(links.get(item_id, ()))
+        if found.whole_scope and item_id in working:
+            # A live job on the item means its scope is still being worked.
+            return dataclasses.replace(found, whole_scope=False)
+        return found
+
+    def scope_accepted(item, merged):
+        # A design PR can be the only linked merge while acceptance is pending.
+        return cfg.velocity_accepted_scope.get(item.id) == {
+            "revision": item.revision, "proof": merged.proof,
+            "children": list(item.closed_children),
+        }
+
+    closer = getattr(tracker, "fenced_close", None) if cfg.velocity_close_stale else None
 
     def stale(rows):
-        checker = cv.StaleReady(root / "velocity" / "stale-ready.json", read, proof,
-                                log=lambda msg: print(f"  {msg}", file=sys.stderr))
-        return checker.sweep(r["id"] for r in rows if r.get("id") in links)
+        candidates = [r["id"] for r in rows if r.get("id") in links]
+        lookup = getattr(tracker, "open_children", None)
+        counts = None
+        if callable(lookup) and candidates:
+            try:
+                counts = lookup(candidates)
+            except Exception:
+                counts = {}
+
+        def read(item_id):
+            item = read_item(item_id)
+            # A partial graph read must never corroborate an empty show row.
+            # The transaction still checks exact membership at write time.
+            if counts is not None:
+                count = counts.get(item_id)
+                if type(count) is not int or count != item.open_children:
+                    return dataclasses.replace(item, open_children=None, closed_children=None)
+            return item
+
+        checker = cv.StaleReady(
+            root / "velocity" / "stale-ready.json", read, proof,
+            scope_accepted=scope_accepted,
+            close=(lambda item_id, body, fence, children: closer(
+                item_id, revision=fence, comment=body, closed_children=children))
+            if callable(closer) else None,
+            fences_children=getattr(tracker, "close_fence_covers_children", False) is True,
+            log=lambda msg: print(f"  {msg}", file=sys.stderr))
+        return checker.sweep(candidates)
 
     sources = cv.Sources(lanes=lanes, ready_rows=ready_rows, leads=leads,
                          repo_events=lambda repo, cutoff: cv.gh_repo_events(repo, cutoff),

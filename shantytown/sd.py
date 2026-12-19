@@ -334,6 +334,28 @@ class SdTracker(BrTracker):
             raise ValueError('stranded item revision unproven')
         return row
 
+    @property
+    def close_fence_covers_children(self):
+        # Only the shared server can compare child membership and status in
+        # the update transaction. An older SDK must refuse the required flag.
+        return bool(self.quipu)
+
+    def fenced_close(self, item_id, *, revision, comment, closed_children):
+        """One guarded update. Never retry an unsupported flag without it."""
+        from .crew_velocity import CloseConflict, valid_children
+        if not self.close_fence_covers_children or not valid_children(item_id, closed_children):
+            raise ValueError('shared server and exact closed child inventory required')
+        if type(revision) is not int or revision < 1 or not comment:
+            raise ValueError('fenced close requires an exact revision and a comment')
+        result = self._bd_for(item_id, 'update', item_id, '--status=closed',
+                              f'--if-revision={revision}',
+                              '--if-closed-children=' + json.dumps(closed_children),
+                              '--transition-comment=' + comment, '--json')
+        if result.returncode == 4:
+            raise CloseConflict(item_id)
+        if result.returncode != 0:
+            raise RuntimeError('fenced close outcome UNKNOWN; read back before retry')
+
     def release_stranded(self, row, comment, *, operator_stopped=False):
         """One CAS transaction includes its preservation comment; no fallback."""
         from .stranded_work import eligible
@@ -1008,6 +1030,17 @@ class SdTracker(BrTracker):
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
             return Answer.capped(list(rows.values()), how=how,
                                  caveat=f"deferral candidates unreadable: {error}")
+
+    def open_children(self, parents) -> dict[str, int | None]:
+        """Open-child counts per exact parent; every value None without a
+        remote projection, because a local store offers no bounded read."""
+        parents = list(dict.fromkeys(parents))
+        if not parents:
+            return {}
+        if not self._use_remote_projection():
+            return dict.fromkeys(parents)
+        from .seeds_plate import open_children
+        return open_children(self.prove_store(), parents, timeout=self.timeout)
 
     def _use_remote_projection(self) -> bool:
         if not self.quipu or not self.prove_store().graph:

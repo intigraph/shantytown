@@ -71,11 +71,11 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
         """True when `rel` is proven st kit, False when unproven; raises when a
         projected kit file changed. One proof for untracked and ignored paths."""
         path = tree / rel
+        if rel in eph.INSTRUCTION_FILES:
+            return event_cleanup.projected_instructions(tree, '?? ' + rel)
         if rel in projected:
             if fingerprint(tree, rel) != projected[rel]:
                 raise ValueError('projected kit changed')
-            return True
-        if rel in eph.INSTRUCTION_FILES and eph._created_tooling_block(path):
             return True
         if (rel.startswith(('.agents/skills/', '.claude/skills/'))
                 and path.is_symlink() and not path.resolve().is_relative_to(tree.resolve())):
@@ -106,24 +106,8 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
     head = git('rev-parse', 'HEAD')
     if event_cleanup.fetch_repository(tree, run).returncode:
         raise ValueError('git proof unavailable: fetch')
-    pushed = git('for-each-ref', '--contains=' + head, '--format=%(refname)',
-                 'refs/remotes/origin/')
-    if pushed:
-        return primary, head, stashes
-    if stashes:
-        raise ValueError('stashed tree HEAD not contained in origin')
-    default = git('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')
-    if not default.startswith('refs/remotes/origin/'):
-        raise ValueError('default branch uncertain')
-    landed = run('-C', tree, 'merge-base', '--is-ancestor', head, default)
-    if landed.returncode != 0:
-        if landed.returncode != 1:
-            raise ValueError('ancestry uncertain')
-        # Cherry-picks have different object IDs. Require every divergent patch
-        # to be represented upstream; an empty or partial answer proves nothing.
-        patches = git('cherry', default, head).splitlines()
-        if not patches or any(not p.startswith('- ') for p in patches):
-            raise ValueError('commits not landed on default branch')
+    if not event_cleanup.remote_contains(tree, run, 'origin', head):
+        raise ValueError('HEAD not contained in a verified origin branch')
     return primary, head, stashes
 
 
@@ -293,10 +277,8 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             claimed = True
             # Repeat source, commit and process observations before force:
             # force is needed solely for the accepted projected job kit.
-            # Inside a tend reap the remote half of this proof reuses the
-            # pass's one fetch per repository, so it can be up
-            # to one pass old, not seconds. Accepted: HEAD of an ended tree
-            # does not move, and the local re-checks here are fresh.
+            # A pass shares its fetch, but a branch can disappear between
+            # trees. Recheck the advertised tip even on a cached fetch.
             if inspect_tree(tree, rec) != proof or event_cleanup.in_use(tree) is not False:
                 raise ValueError('worktree changed or in use')
             bundle = retain_stashes(root, tree, stashes)
