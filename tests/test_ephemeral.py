@@ -5965,3 +5965,67 @@ def test_done_worktree_sweep_preserves_only_unverified_work(tmp_path, monkeypatc
     rows = ew.reap_worktrees(tmp_path, pane_alive=lambda _: False, budget_s=60)
     kept = {case for case, tree in trees.items() if tree.exists()}
     assert kept == {'edited', 'unproved', 'stale', 'dirty', 'local'}, rows
+
+
+@pytest.mark.parametrize("consumer", ["policy", "drain"])
+def test_lead_stop_rechecks_queued_results(tmp_path, monkeypatch, capsys, consumer):
+    from shantytown import stop_event, stop_policy
+
+    events = FilesEvents(tmp_path / "events")
+    reg = types.SimpleNamespace(get=lambda name: _Card(name, "lead"))
+    monkeypatch.setattr(stop_event, "_liveness", lambda *a: "?")
+    monkeypatch.setattr(stop_event, "_plate_reader", lambda *a, **kw: lambda name: None)
+
+    def queue(label, job, verdict, **fields):
+        rec = _rec(tmp_path, job=job, repo="o/n", pr=4, spawned_by="ellie",
+                   result={"verdict": verdict}, state=eph.DONE,
+                   report_evidence={"state": "posted", "item": label}, **fields)
+        events.persist("ellie", rec["name"], eph.RESULT_REASON, False,
+                       item=rec["item"], detail=label)
+        return rec
+
+    def consume():
+        if consumer == "policy":
+            inp = stop_policy.gather(tmp_path, "ellie", reg=reg, panes=object(),
+                                     runtime=types.SimpleNamespace(shows_ready_ui=None))
+            assert stop_policy.decide(inp).block == bool(inp.pending)
+            return " ".join(e.detail for e in inp.pending)
+        stop_event._dispatch("drain", reg, events, object(), "ellie", tmp_path)
+        return capsys.readouterr().out
+
+    rec = queue("routine-approval", "review", "approve")
+    assert consume() == ""
+    assert events.pending("ellie") == []
+    assert eph.read(tmp_path, rec["name"]) == rec
+
+    queue("routine-changes", "review", "request-changes")
+    queue("routine-landing", "merge", "merged")
+    queue("cap", "review", "request-changes", review_capped=True)
+    queue("hold", "review", "request-changes", lifecycle_refusal="policy")
+    queue("task-report", "task", "done")
+    queue("unknown-landing", "review", "approve", landing={"state": "unproved"})
+    events.persist("ellie", rec["name"], eph.RESULT_REASON, False,
+                   item="different", detail="mismatch")
+    payload = consume()
+    assert "routine-" not in payload
+    for label in ("cap", "hold", "task-report", "unknown-landing", "mismatch"):
+        assert label in payload
+
+
+@pytest.mark.parametrize("state", ["posted", "unknown"])
+def test_review_evidence_routes_before_lead_wake(tmp_path, state):
+    from shantytown.stop_event import pending_for_stop
+
+    rec = _rec(tmp_path, job="review", repo="o/n", pr=4, spawned_by="ellie",
+               report_evidence={"state": state, "item": "child"})
+    rec = eph.record_result(tmp_path, rec["name"], "request-changes", "fix", "report", NOW)
+    events = FilesEvents(tmp_path / "events")
+    card_of, is_up = _route({"ellie": _Card("ellie", "lead")}, {"ellie"})
+    eph.notify(rec, persist_event=events.persist, card_of=card_of, is_up=is_up,
+               comment=lambda *args: pytest.fail("duplicate evidence"),
+               wake=lambda *args: pytest.fail("routine wake"))
+    assert events.pending("ellie") == []
+    admin = pending_for_stop(tmp_path, events, "boss", "administrator")
+    assert len(admin) == (state == "unknown")
+    events.persist("ellie", rec["name"], eph.RESULT_REASON, False, item=rec["item"])
+    assert len(pending_for_stop(tmp_path, events, "ellie", "lead")) == (state == "unknown")
