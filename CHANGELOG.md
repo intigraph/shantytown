@@ -36,6 +36,28 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.56.3](https://github.com/intigraph/shantytown/compare/v0.56.2...v0.56.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* **ephemeral:** turn the pool drain recruiter off by default ([#1495](https://github.com/intigraph/shantytown/issues/1495)) ([19dc257](https://github.com/intigraph/shantytown/commit/19dc25782fd48cd736302691355c250a860b1bfd))
+* **lifecycle:** rotate budgeted PR admission and reconcile exact-head landing ([#1491](https://github.com/intigraph/shantytown/issues/1491)) ([78a09f8](https://github.com/intigraph/shantytown/commit/78a09f84591174baaea549903dda30e4e2c96485))
+* **serial-landing:** read large Quipu metrics and honour review mode none ([#1488](https://github.com/intigraph/shantytown/issues/1488)) ([37993ab](https://github.com/intigraph/shantytown/commit/37993abbb4ccaebdd5d163dacb8a4f39eb69473b))
+* **spawn:** refuse a task job on a PR the last report called done at the same head ([#1489](https://github.com/intigraph/shantytown/issues/1489)) ([46c5716](https://github.com/intigraph/shantytown/commit/46c5716c59065656436c6fc61102248072451acd))
+
+
+### Documentation
+
+* **crew-lanes:** name the configured ontology namespace ([#1490](https://github.com/intigraph/shantytown/issues/1490)) ([3995812](https://github.com/intigraph/shantytown/commit/3995812b8dfc073cea842d4fc58f3d27a087f7b7))
+* **crew-lanes:** name the configured ontology namespace, not one deployment's ([3995812](https://github.com/intigraph/shantytown/commit/3995812b8dfc073cea842d4fc58f3d27a087f7b7))
+* **refill:** state the laned-reservation refusal in uncertain-delivery reconciliation ([#1492](https://github.com/intigraph/shantytown/issues/1492)) ([2b80bfe](https://github.com/intigraph/shantytown/commit/2b80bfe1658d01e05a9072ee43e179cc0caf1187))
+
+
+### Tests
+
+* **rank:** pin the rank guide's dry-run samples to the parser and snapshot ([#1494](https://github.com/intigraph/shantytown/issues/1494)) ([0dd123a](https://github.com/intigraph/shantytown/commit/0dd123a5df08be711d687c47752f2133409f4632))
+
 ## [0.56.2](https://github.com/intigraph/shantytown/compare/v0.56.1...v0.56.2) (2026-12-19)
 
 
