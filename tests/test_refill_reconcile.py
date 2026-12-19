@@ -285,3 +285,16 @@ def test_oversized_target_receipt_still_refuses_without_writes(packet):
     with pytest.raises(ValueError):
         rr.reconcile(root, request, apply=True, now=1100)
     assert snapshot(root) == before
+
+
+def test_laned_reservation_refuses_until_the_receipt_can_bind_its_lane(packet):
+    # docs/automatic-refill.md states this gap: refill writes a lane into every
+    # reservation, but the receipt binds only item and pending_at. Fixing the
+    # gap must flip this test and the guide together.
+    root, request, state, *_ = packet
+    state['pending']['worker']['lane'] = 'next'
+    put(root / 'refill/state.json', state)
+    before = snapshot(root)
+    with pytest.raises(ValueError, match='reservation differs'):
+        rr.reconcile(root, request, apply=True, now=1100)
+    assert snapshot(root) == before

@@ -72,8 +72,16 @@ and the complete accepted **user** message. A quotation, compaction summary,
 assistant message, wrong hash, conflicting audit or changed reservation refuses.
 Other harnesses have no implicit compatibility fallback.
 
+The receipt has no `lane` field: qualification compares the live reservation
+with exactly `{"item": ..., "at": pending_at}`. Refill records the served
+`lane` in every reservation it writes, so this module currently refuses such a
+reservation as changed and leaves it in place. It can qualify only a
+reservation without a lane until that gap is fixed. The terminal operation
+below copies the complete reservation, including its lane.
+
 Apply takes the existing refill lock followed by the normal composer-custody
-lock. It durably appends a prepared audit with the original UNKNOWN custody and
+lock. Only custody still in its uncertain `unknown` or `queued` state qualifies.
+Apply durably appends a prepared audit with that original custody and
 reservation before recording the proven delivery and removing only its matching
 reservation. `refill/reconciliations.jsonl` remains append-only. The original
 observation journal and other workers' reservations remain unchanged. Repeating
