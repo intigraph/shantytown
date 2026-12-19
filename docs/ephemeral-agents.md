@@ -3407,7 +3407,12 @@ the reason; successful attempts record `published`, head and PR. Unchanged jobs
 record `no-work`. Interrupted attempts remain unpublished pending inspection.
 
 A `done` ending finalizes instead of leaving a WIP draft. The title describes the
-whole PR, not its newest commit: it is the most release-significant conventional
+whole PR, not its newest commit. A title and body the job declared with
+`--publish --pr-title`/`--pr-body-file` before its PR existed come first: that
+`--publish` records them in the job's own `.work/pr-metadata.json` (a later
+declaration replaces only the fields it names), and the DONE ending opens the PR
+with them. The supervisor ignores a declaration that is a symlink, names another
+job, or carries a non-conventional title. Without one, the title is the most release-significant conventional
 `type(scope): summary` subject the job committed since its base (a breaking `!`
 first, then `feat`, `fix`, `perf`, `refactor`, then any other type; the newest wins
 among equals). A squash merge lands under the PR title, so a perf change titled
@@ -3415,7 +3420,7 @@ from its last `style` commit was released under Style. The automatic `wip(task)`
 snapshot commit never titles a PR, and neither does the checkpoint placeholder
 `chore(task): preserve source progress`, even when a commit copies that lint-valid
 subject; a job with no other conventional subject refuses with
-that reason rather than inventing a title. The body is the result summary. Instead of refusing, the public
+that reason rather than inventing a title. The body is the declared body, else the result summary. Instead of refusing, the public
 text guard redacts what it finds in the final title and body (tracker IDs, configured
 classes, credentials, digests) to `[redacted]`, re-scans the result, and records the
 redacted classes as `redacted` on `end_publication`. A job's own `--publish`

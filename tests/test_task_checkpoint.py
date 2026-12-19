@@ -1764,3 +1764,95 @@ def test_pr_receipt_binds_the_forge_head_after_a_docs_push(source, monkeypatch):
     with pytest.raises(eph.Refused, match='remote head read-back differs') as refused:
         publication_receipt.merge(root, rec['name'], api=lambda path: pr)
     assert a in str(refused.value) and rec['worktree_base_sha'] in str(refused.value)
+
+
+# --- the job's declared PR title and body open its PR, not the newest commit
+
+DECLARED = 'fix(guard): refuse the unsafe write'
+
+
+def _two_fix_commits(ws):
+    (ws / 'module.py').write_text('safety\n')
+    git(ws, 'commit', '-qam', DECLARED)
+    (ws / 'module.py').write_text('fixture\n')
+    git(ws, 'commit', '-qam', 'fix(cli): load shapes in the preview fixture')
+    return git(ws, 'rev-parse', 'HEAD')
+
+
+def test_declared_title_and_body_title_the_done_pr(source):
+    _, ws, rec = source
+    head = _two_fix_commits(ws)
+    # Without a declaration the newest equal-rank subject wins: the reported bug.
+    assert checkpoint.final_metadata(rec, head, SUMMARY)[0] == 'fix(cli): load shapes in the preview fixture'
+    checkpoint.declare_metadata(rec, DECLARED, 'Refuses the unsafe write.\n\nPre-existing failures: none')
+    assert checkpoint.final_metadata(rec, head, SUMMARY) == (
+        DECLARED, 'Refuses the unsafe write.\n\nPre-existing failures: none')
+    # A later body-only declaration keeps the declared title.
+    checkpoint.declare_metadata(rec, None, 'Second body.')
+    assert checkpoint.final_metadata(rec, head, SUMMARY) == (DECLARED, 'Second body.')
+
+
+def test_declared_title_alone_keeps_the_summary_as_body(source):
+    _, ws, rec = source
+    head = _two_fix_commits(ws)
+    checkpoint.declare_metadata(rec, DECLARED, None)
+    assert checkpoint.final_metadata(rec, head, SUMMARY) == (DECLARED, SUMMARY)
+
+
+def test_declaring_a_non_conventional_title_is_refused(source):
+    _, ws, rec = source
+    with pytest.raises(eph.Refused, match='conventional'):
+        checkpoint.declare_metadata(rec, 'Fix the thing', None)
+    assert not (ws / checkpoint.DECLARED_FILE).exists()
+
+
+@pytest.mark.parametrize('fault', ['other-job', 'symlink', 'bad-title', 'not-json'])
+def test_unusable_declarations_are_ignored(source, tmp_path, fault):
+    """The supervisor reads a job-writable file: anything not this job's own,
+    well-formed declaration falls back to the commit subject."""
+    import json
+    _, ws, rec = source
+    head = _two_fix_commits(ws)
+    path = ws / checkpoint.DECLARED_FILE
+    path.parent.mkdir(exist_ok=True)
+    doc = {'job': rec['name'], 'title': DECLARED, 'body': 'declared'}
+    if fault == 'other-job':
+        path.write_text(json.dumps({**doc, 'job': 'eph-task-other'}))
+    elif fault == 'symlink':
+        target = tmp_path / 'elsewhere.json'
+        target.write_text(json.dumps(doc))
+        path.symlink_to(target)
+    elif fault == 'bad-title':
+        path.write_text(json.dumps({**doc, 'title': 'not conventional', 'body': None}))
+    else:
+        path.write_text('{')
+    assert checkpoint.final_metadata(rec, head, SUMMARY) == (
+        'fix(cli): load shapes in the preview fixture', SUMMARY)
+
+
+def test_publish_before_the_pr_keeps_title_and_body_for_done(source, monkeypatch, capsys, tmp_path):
+    """--publish before a PR exists used to answer metadata_deferred and drop both."""
+    import json
+    from shantytown import cli, publication_receipt
+    from test_ephemeral import _st
+    root, ws, rec = source
+    (root / 'crew').mkdir(parents=True, exist_ok=True)
+    head = _two_fix_commits(ws)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+    monkeypatch.setattr(cli, '_publication_api', lambda _: None)
+    monkeypatch.setattr(checkpoint, 'publish', lambda r, h, **k: {
+        'repo': r['repo'], 'branch': f"wt/{r['name']}", 'head': h, 'verified': True,
+        'pr': None, 'branch_only': True})
+    body = tmp_path / 'body.md'
+    body.write_text('Refuses the unsafe write.')
+    capsys.readouterr()
+    assert _st(root, '--publish', '--head', head, '--pr-title', DECLARED,
+               '--pr-body-file', str(body)) == cli.OK
+    printed = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert 'metadata_deferred' in printed and 'metadata_refused' not in printed
+    receipt = json.loads((ws / publication_receipt.FILE).read_text())['publication']
+    assert receipt == {'repo': rec['repo'], 'branch': f"wt/{rec['name']}", 'head': head,
+                       'verified': True, 'pr': None, 'branch_only': True}
+    assert checkpoint.final_metadata(rec, head, SUMMARY) == (DECLARED, 'Refuses the unsafe write.')

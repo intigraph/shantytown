@@ -703,15 +703,21 @@ def test_five_path_conflict_merge_publishes_descendant_without_switching(repair,
     assert len([call for call in calls if call[2] == 'push']) == 1
 
 
-@pytest.mark.parametrize('outcome', ['updated', 'guard-sanitized'])
+@pytest.mark.parametrize('outcome', ['updated', 'guard-sanitized', 'title-kept'])
 def test_publish_cli_sets_pr_body_and_keeps_the_receipt_clean(repair, monkeypatch, capsys, tmp_path, outcome):
-    """aegis-n27d.8.2 M1: --publish carries the PR body a job may not gh-edit."""
+    """--publish carries the PR body a job may not gh-edit.
+
+    title-kept: a corrected explicit --publish on a PR that already has a real
+    title keeps that title; its kept-title note once rode into the receipt and
+    the publication was refused as an invalid receipt."""
     from types import SimpleNamespace
     from shantytown import cli, publication_receipt, publication_text as guard
     from test_ephemeral import _st
     rec, head, info, run, calls, remote, _ = repair
     rec.update(head=info['head']['sha'], item='it-1')
     info.update(labels=[], draft=True, title='wip(task): x', body='old')
+    if outcome == 'title-kept':
+        info.update(draft=False, title='feat(module): the real scope')
     root = Path(rec['workspace']).parent / 'controller'
     (root / 'crew').mkdir(parents=True)
     eph.write(root, rec)
@@ -726,7 +732,7 @@ def test_publish_cli_sets_pr_body_and_keeps_the_receipt_clean(repair, monkeypatc
 
     def api(path, body=None, *, method=None):
         if path == 'repos/o/n':
-            visibility = 'private' if outcome == 'updated' else 'public'
+            visibility = 'public' if outcome == 'guard-sanitized' else 'private'
             return dict(id=1, full_name='o/n', visibility=visibility,
                         private=visibility == 'private', internal=False)
         if body is not None:
@@ -738,8 +744,8 @@ def test_publish_cli_sets_pr_body_and_keeps_the_receipt_clean(repair, monkeypatc
     monkeypatch.setattr(cli, '_publication_api', lambda _: api)
     publish = pub.publish
     monkeypatch.setattr(pub, 'publish', lambda *a, **k: publish(*a, **k, git=run))
-    text = ('Pre-existing failures\n\n- t::x pre-existing on base' if outcome == 'updated'
-            else 'Fixed example-ticket.')
+    text = ('Fixed example-ticket.' if outcome == 'guard-sanitized'
+            else 'Pre-existing failures\n\n- t::x pre-existing on base')
     body_file = tmp_path / 'body.md'
     body_file.write_text(text)
     capsys.readouterr()
@@ -749,7 +755,10 @@ def test_publish_cli_sets_pr_body_and_keeps_the_receipt_clean(repair, monkeypatc
     receipt = json.loads((Path(rec['workspace']) / publication_receipt.FILE).read_text())
     assert receipt['publication'] == dict(repo='o/n', pr=7, branch='feature/fix', head=head, verified=True)
     assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
-    if outcome == 'updated':
+    if outcome == 'title-kept':
+        assert printed['metadata'] == ['body'] and 'title_kept' in printed
+        assert info['title'] == 'feat(module): the real scope' and info['body'].startswith(text)
+    elif outcome == 'updated':
         assert printed['metadata'] == ['body', 'title']
         assert info['title'] == 'fix(module): finish it' and info['body'].startswith(text)
         assert info['draft'] is True                         # draft state untouched
