@@ -249,6 +249,40 @@ store configuration, including on peer hosts; configure the receiving store and
 relaunch the pane after changing this setting. Prompts spool locally before the
 existing detached Quipu flush; attributed `[from x]` deliveries are excluded.
 
+### Operator capture visibility
+
+Omit `[capture]` to keep the existing shared Quipu writes without item lookups.
+To keep selected messages and directive links local, declare levels from
+least to most restrictive.
+
+```toml
+[capture]
+default_level = "shared"
+order = ["shared", "private"]
+
+[capture.levels.shared]
+destination = "quipu"
+
+[capture.levels.private]
+destination = "spool"
+
+[agents.example]
+capture_level = "private"
+```
+
+List every level exactly once. Only `shared` in first position may use
+`quipu`. The most restrictive of the workspace default, the recipient's
+level and all `capture:<level>` labels on the current item wins. With no
+current item, only the recipient and workspace apply. Tracking also checks
+the target item. Unknown configured levels are load errors.
+
+A spool decision, unknown label or unreadable routing context keeps the
+record in the local 0600 spool. An attention line appears in
+`st work directive list` and administrator notices. Flush rechecks the
+original item before delivery. Removing a restriction does not release
+previously held records. This setting covers operator messages and directive
+links only.
+
 ## The operator (`[operator]`)
 
 Shantytown names no person in its source. Every label, title prefix and
