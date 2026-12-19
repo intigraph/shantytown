@@ -72,6 +72,7 @@ from .governor import Policy as GovernorPolicy, GovernorError
 from .hostmem import Limits as HostMemLimits
 from .session_budget import Limits as SessionLimits
 from .protocols import Agent
+from .capture_router import Policy as CapturePolicy
 from .dream import Policy as DreamPolicy
 from .cycle_advice import Policy as CycleAdvicePolicy
 
@@ -547,6 +548,7 @@ class Config:
     # rule the trait model uses, because it is the same question ("who decided
     # this, and how narrowly?"). Empty means every card answers for itself, which
     # is every deployment that predates this table.
+    capture: CapturePolicy | None = None
     operator_capture_by_agent: dict[str, bool] = field(default_factory=dict)
     harness_default: str | None = None
     harness_by_role: dict[str, str] = field(default_factory=dict)
@@ -701,7 +703,7 @@ def load_or_default(root) -> tuple[Config, str | None]:
 
 # --- parsing ----------------------------------------------------------------
 
-_TOP_KEYS = {"triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
+_TOP_KEYS = {"capture", "triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time", "halt",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "velocity", "memory",
@@ -735,16 +737,50 @@ def _table(path: Path, data: dict, key: str) -> dict:
     return val
 
 
+def _capture_policy(path, data, by_agent):
+    if "capture" not in data and not by_agent:
+        return None
+    table = _table(path, data, "capture")
+    _refuse_unknown(path, "capture", table, {"default_level", "order", "levels"})
+    order = table.get("order")
+    if (not isinstance(order, list) or not order
+            or not all(isinstance(name, str) and name and name == name.strip() for name in order)
+            or len(set(order)) != len(order)):
+        raise ConfigError(f"{path}: capture.order requires a nonempty list of distinct levels")
+    destinations = {}
+    levels = _table(path, table, "levels")
+    for name in levels:
+        spec = _table(path, levels, name)
+        _refuse_unknown(path, f"capture.levels.{name}", spec, {"destination"})
+        destination = spec.get("destination")
+        if destination not in ("quipu", "spool"):
+            raise ConfigError(f"{path}: capture.levels.{name}.destination must be quipu or spool")
+        if destination == "quipu" and (name != "shared" or order[0] != name):
+            raise ConfigError(f"{path}: only shared at the start of capture.order may use quipu")
+        destinations[name] = destination
+    if set(order) != set(destinations):
+        raise ConfigError(f"{path}: capture.order must list every declared capture level exactly once")
+    default = table.get("default_level", "shared")
+    for key, name in [("capture.default_level", default), *(
+            (f"agents.{agent}.capture_level", level) for agent, level in by_agent.items())]:
+        if not isinstance(name, str) or name not in destinations:
+            raise ConfigError(f"{path}: {key}: unknown capture level {name!r}")
+    return CapturePolicy(default, tuple(order), destinations, by_agent)
+
+
 def _resolve(data: dict, path: Path) -> Config:
     if not isinstance(data, dict):            # tomllib cannot produce this; be explicit
         raise ConfigError(f"{path}: top level must be a table")
     _refuse_unknown(path, "top level", data, _TOP_KEYS)
 
     capture_agents = {}
+    capture_levels = {}
     for name, spec in _table(path, data, "agents").items():
         if not re.fullmatch(r"[a-z][a-z0-9-]*", name) or not isinstance(spec, dict):
             raise ConfigError(f"{path}: [agents.<name>] requires a valid agent name and table")
-        _refuse_unknown(path, f"agents.{name}", spec, {"operator_capture"})
+        _refuse_unknown(path, f"agents.{name}", spec, {"operator_capture", "capture_level"})
+        if "capture_level" in spec:
+            capture_levels[name] = spec["capture_level"]
         if "operator_capture" in spec:
             if type(spec["operator_capture"]) is not bool:
                 raise ConfigError(f"{path}: agents.{name}.operator_capture must be boolean")
@@ -849,7 +885,8 @@ def _resolve(data: dict, path: Path) -> Config:
         hygiene = hygiene_configuration(_table(path, data, "hygiene"))
     except ValueError as error:
         raise ConfigError(f"{path}: {error}") from error
-    return Config(hygiene=hygiene, **frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
+    return Config(capture=_capture_policy(path, data, capture_levels),
+                  hygiene=hygiene, **frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
                   publication_public_forgejo_repos=tuple(value.lower() for value in public_forgejo),
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
                   **velocity,

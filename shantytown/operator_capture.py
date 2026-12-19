@@ -173,9 +173,22 @@ class Record:
     # "tracked:<seed>"). Anything derived but not listed here is still owed.
     written: list[str] = field(default_factory=list)
 
+    held: bool = False
+    item_id: str = ""
+
+    def payload(self):
+        # Keep the original spool bytes when routing is off.
+        data = vars(self).copy()
+        for key in ("held", "item_id"):
+            if not data[key]:
+                del data[key]
+        return data
+
     def owed(self) -> list[str]:
         if self.source_kind == MACHINE_KIND:
             return []
+        if self.channel == "directive-track" and self.held:
+            return [f"tracked:{seed}" for seed in self.tracked_by]
         want = ["message"] + (["directive"] if self.directive else []) \
             + [f"tracked:{seed}" for seed in self.tracked_by]
         return [w for w in want if w not in self.written]
@@ -188,8 +201,16 @@ def _path(root, key: str) -> Path:
 
 
 def _save(root, record: Record) -> None:
-    from .files import write_json_atomic
-    write_json_atomic(_path(root, record.key), record.__dict__)
+    # A replacement must stay private even under a permissive umask.
+    from tempfile import NamedTemporaryFile
+    path = _path(root, record.key)
+    with NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+        try:
+            json.dump(record.payload(), stream, indent=2, sort_keys=True)
+            stream.close()
+            os.replace(stream.name, path)
+        finally:
+            Path(stream.name).unlink(missing_ok=True)
 
 
 @contextmanager
@@ -399,6 +420,51 @@ def _default_writer(root):
     return write
 
 
+def _route(root, record, *, incoming=False):
+    """Bind the item before detaching. A later plate may hold unrelated work."""
+    from . import capture_router, config
+    from .deployment import deployment_default
+
+    if record.held:
+        return "spool"
+    try:
+        cfg = config.load(root)
+        if cfg.source_warning:
+            return "spool"
+        if cfg.capture is None:
+            return "quipu"
+        labels = []
+        if incoming and record.recipient:
+            from .stop_event import _plate_reader
+            item = _plate_reader(Path(root), require_complete=True,
+                                 owners=[record.recipient])(record.recipient)
+            if item is not None:
+                record.item_id = item.id
+                labels.extend(item.labels)
+        ids = list(record.tracked_by)
+        if not incoming and record.item_id:
+            ids.append(record.item_id)
+        if ids:
+            if (deployment_default(root, "SHANTY_BACKEND") or "files") == "files":
+                from .files import FilesTracker
+                tracker = FilesTracker(Path(root) / "items")
+            else:
+                from .precompact import _tracker
+                tracker = _tracker(Path(root))
+            for item_id in set(ids):
+                if not _NAME.fullmatch(item_id):
+                    return "spool"
+                item = tracker.get(item_id)
+                if item.id != item_id:
+                    return "spool"
+                labels.extend(item.labels)
+        return capture_router.resolve(capture_router.Context(
+            cfg.capture, record.recipient, record.channel, tuple(labels)))
+    except Exception:
+        # An unreadable policy or item must never turn into permission to send.
+        return "spool"
+
+
 def flush(root, key: str | None = None, *, writer=None) -> tuple[int, list[str]]:
     """Deliver what each spooled record still owes. Returns (written, failures).
 
@@ -413,6 +479,11 @@ def flush(root, key: str | None = None, *, writer=None) -> tuple[int, list[str]]
     done, failed = 0, [f"{name}: unreadable spool record (UNKNOWN)" for name in unreadable]
     for k in keys:
         record = load(root, k)
+        if record.owed() and _route(root, record) == "spool":
+            if not record.held:
+                _update(root, k, lambda fresh: setattr(fresh, "held", True))
+            failed.append(f"{k}: held locally by capture policy or unavailable context")
+            continue
         for statement in record.owed():
             try:
                 if write is None:
@@ -464,7 +535,7 @@ def _redelivered(root, text: str, recipient: str, channel: str, when: datetime):
     return None
 
 
-def _note_redelivery(root, path: Path, when: datetime) -> None:
+def _note_redelivery(root, path: Path, when: datetime, held: bool) -> None:
     """Keep the resend instant on the prior record (caller holds the lock).
 
     A deliberate second identical send is indistinguishable from a retry, so
@@ -474,8 +545,12 @@ def _note_redelivery(root, path: Path, when: datetime) -> None:
     except (CaptureRefused, OSError, ValueError, TypeError):
         return    # an unreadable prior is reported UNKNOWN by records()
     stamp = f"{when:%Y-%m-%dT%H:%M:%SZ}"
+    changed = held and not record.held
+    record.held |= held
     if stamp != record.received_at and stamp not in record.redelivered_at:
         record.redelivered_at.append(stamp)
+        changed = True
+    if changed:
         _save(root, record)
 
 
@@ -511,11 +586,12 @@ def capture(root, text: str, *, recipient: str, session: str, channel: str,
     record = Record(key=base, text=text,
                     received_at=f"{when:%Y-%m-%dT%H:%M:%SZ}", recipient=recipient or "",
                     session=str(session or ""), channel=channel, source_kind=source_kind)
+    record.held = _route(root, record, incoming=True) == "spool"
     redelivers = channel in REDELIVERED_CHANNELS
     with _locked(root):
         prior = _redelivered(root, text, record.recipient, channel, when)
         if prior is not None:
-            _note_redelivery(root, prior, when)
+            _note_redelivery(root, prior, when, record.held)
             return None
         for n in range(1, 1000 if not redelivers else 2):
             record.key = base if n == 1 else f"{base}-{n}"
@@ -528,12 +604,12 @@ def capture(root, text: str, *, recipient: str, session: str, channel: str,
                     return None
         else:
             raise CaptureRefused(f"999 identical prompts in one second at {base}")
-        data = json.dumps(record.__dict__, ensure_ascii=False, indent=1).encode("utf-8")
+        data = json.dumps(record.payload(), ensure_ascii=False, indent=1).encode("utf-8")
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-    if deliver:
+    if deliver and not record.held:
         flush(root, record.key, writer=writer)
     return load(root, record.key)
 
@@ -632,6 +708,18 @@ def track(root, ref: str, seed: str, *, writer=None, registry=None) -> Record | 
         raise CaptureRefused(f"not a seed id: {seed!r}")
     tail = ref.strip().rstrip("/").rsplit("/", 1)[-1].removeprefix("a:")
     if not _KEY.fullmatch(tail):
+        agent = os.environ.get("SHANTY_AGENT", "")
+        request = Record("", ref, "", agent, "", "directive-track",
+                         directive=True, tracked_by=[seed])
+        if _route(root, request) == "spool":
+            when = datetime.now(timezone.utc)
+            request.received_at = f"{when:%Y-%m-%dT%H:%M:%SZ}"
+            request.key = key_for(json.dumps([ref, seed]), when)
+            request.held = True
+            with _locked(root):
+                if not _path(root, request.key).exists():
+                    _save(root, request)
+            raise CaptureRefused(f"{request.key}: directive link held locally")
         try:
             return _track_existing(root, ref, seed, registry)
         except CaptureRefused:
@@ -724,8 +812,14 @@ def notices(root, *, now: datetime | None = None) -> list[str]:
     if unreadable:
         lines += [f"  OPERATOR MESSAGES UNKNOWN ({len(unreadable)}): spool record(s) unreadable, "
                   "kept on disk: " + ", ".join(unreadable[:8])]
+    held = [r.key for r in found if r.held and r.owed()]
+    if held:
+        lines.append(f"  OPERATOR CAPTURE ATTENTION ({len(held)} held locally): "
+                     + ", ".join(held[:8]))
     pending = late = 0
     for record in found:
+        if record.held:
+            continue
         count = len(record.owed())
         pending += count
         if count and age(record) > timedelta(minutes=30):
@@ -764,7 +858,7 @@ def hook(root, stdin_text: str, *, env=None, now=None, writer=None,
                      session=payload.get("session_id") or env.get("CLAUDE_SESSION_ID", ""),
                      channel="pane-prompt", received_at=now, writer=writer,
                      deliver=writer is not None)
-    if record is not None and writer is None:
+    if record is not None and writer is None and not record.held:
         (spawn or spawn_flush)(root, record.key)
     return record
 
