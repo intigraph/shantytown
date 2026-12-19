@@ -48,7 +48,10 @@ Native metadata and the target receipt remain limited to 2 MiB each. Unrelated
 preceding events are skipped in bounded chunks, preserving physical line numbers;
 the archive and traversal remain limited to 256 MiB.
 
-The receipt is a JSON object with exactly these fields:
+The receipt is a JSON object with exactly these fields. Include `lane` only
+when the original reservation includes it, copying its value; refill records the
+served lane in every reservation it writes. Reconcile compares the reservation's
+item, time and lane exactly, so a missing, extra or different lane refuses.
 
 ```json
 {
@@ -56,6 +59,7 @@ The receipt is a JSON object with exactly these fields:
   "worker": "worker",
   "item": "work-1",
   "pending_at": 1000,
+  "lane": "next",
   "custody": "send-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "history": "rollout-session-id.jsonl",
   "line": 2,

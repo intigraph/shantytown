@@ -285,3 +285,45 @@ def test_oversized_target_receipt_still_refuses_without_writes(packet):
     with pytest.raises(ValueError):
         rr.reconcile(root, request, apply=True, now=1100)
     assert snapshot(root) == before
+
+
+def laned(root, state, lane='next'):
+    # Refill records the served lane in every reservation it writes.
+    state['pending']['worker'] = dict(item='work-1', at=1000, lane=lane)
+    put(root / 'refill/state.json', state)
+    return state
+
+
+def test_laned_reservation_reconciles_with_a_receipt_binding_its_lane(packet):
+    root, request, state, *_ = packet
+    original = deepcopy(laned(root, state))
+    request['lane'] = 'next'
+    assert rr.reconcile(root, request, now=1100)['state'] == 'qualified'
+    assert rr.reconcile(root, request, apply=True, now=1100)['state'] == 'reconciled'
+    assert 'worker' not in rr.read(root / 'refill/state.json')['pending']
+    audit = rr.audit_rows(root / 'refill/reconciliations.jsonl')
+    assert audit[0]['original_pending'] == original['pending']['worker']
+    before = snapshot(root)
+    assert rr.reconcile(root, request, apply=True, now=1100)['state'] == 'already-reconciled'
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize('reserved,receipt', [
+    ('next', 'now'),        # Lane mismatch.
+    ('later', None),        # Laned reservation, receipt omits the lane.
+    (None, 'next'),         # Receipt claims a lane the reservation never had.
+    ('next', 'someday'),    # Not a refill lane.
+    ('next', ['next']),     # Wrong type.
+])
+def test_receipt_lane_must_equal_the_reservation_lane(packet, reserved, receipt):
+    root, request, state, *_ = packet
+    if reserved is not None:
+        laned(root, state, reserved)
+    if receipt is not None:
+        request['lane'] = receipt
+    before = snapshot(root)
+    with pytest.raises(ValueError):
+        rr.reconcile(root, request, now=1100)
+    with pytest.raises(ValueError):
+        rr.reconcile(root, request, apply=True, now=1100)
+    assert snapshot(root) == before
