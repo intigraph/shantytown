@@ -474,8 +474,8 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     admitted = {}
     for pick in picks:
         item = pick["item"]
-        snapshot = SimpleNamespace(**dict(by_id[item], priority=pick["priority"]))
-        admitted[item] = admitted_harnesses(probe, snapshot)
+        candidate = SimpleNamespace(**dict(by_id[item], priority=pick["priority"]))
+        admitted[item] = admitted_harnesses(probe, candidate)
     # A job profile may require a remote read. Resolve it once per fill.
     default = eph.harness_for(eph.Request("task", picks[0]["item"]), policy) if any(admitted.values()) else None
     refused = set()
