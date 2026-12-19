@@ -1422,3 +1422,22 @@ def test_budget_rotates_past_busy_inventory_and_pending_heads(store, tmp_path, m
     assert set(calls) == set(range(1, 9))
     assert calls.count(8) == 1 and not launched
     assert pe.settled(root)[events[-1]["event_id"]]["outcome"] == "admitted"
+
+
+def test_budget_gives_serial_pass_a_fresh_tick_after_exhaustion(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    from shantytown.pr_drain_budget import active
+    root, _, _ = store
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"),
+                                    repo="o/n", pr=7, head=HEAD, job="auto-merge", item="it-1",
+                                    reason="review-satisfied")) + "\n")
+    budgets = []
+    monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
+    monkeypatch.setattr(cli, "_drain_serial", lambda a: budgets.append(active.get().remaining))
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", lambda path:
+                        {"resources": {"core": {"remaining": 5000}}} if path == "rate_limit" else [])
+    for _ in range(2):
+        assert _st(root, "--drain-events", str(path), "--github-rest-budget", "1", "1000") == cli.CANNOT_TELL
+    assert budgets == [1] and not pe.settled(root)

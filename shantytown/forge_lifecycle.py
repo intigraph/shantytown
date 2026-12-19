@@ -94,16 +94,14 @@ def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
         # The drain admits only dry-run among preview states; any other name
         # made every Forgejo landing preview look like a refusal.
         return 'dry-run', f'would land forge {repo}#{pr}@{head} through pr-risk'
-    result = run([*argv, '--execute'], capture_output=True, text=True, timeout=120)
+    try:
+        result = run([*argv, '--execute'], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return _read_back(repo, pr, head, request, 'native landing timed out')
     if result.returncode:
         raise eph.Refused('forge native landing refused or UNKNOWN; inspect helper result')
-    fresh = request(f'repos/{repo}/pulls/{pr}')
-    if (fresh.get('number') != pr or not fresh.get('merged')
-            or (fresh.get('head') or {}).get('sha') != head
-            or any((fresh.get(side, {}).get('repo') or {}).get('full_name') != repo
-                   for side in ('head', 'base'))):
-        raise eph.Refused('forge merge acknowledgement UNKNOWN; no retry')
-    return 'merged', f'forge {repo}#{pr} merged at pinned head {head}; exact-main CI remains a handoff'
+    state, receipt = _read_back(repo, pr, head, request, 'native landing acknowledgement')
+    return state, receipt + '; exact-main CI remains a handoff'
 
 
 def landing_author(environ=None):
@@ -117,7 +115,7 @@ def landing_author(environ=None):
 
 
 class LandingSettled(eph.Refused):
-    """A ci-green landing that ends here: recorded once and never retried."""
+    """A native landing that ends here: recorded once and never retried."""
 
     def __init__(self, outcome, detail):
         super().__init__(detail)
@@ -170,13 +168,13 @@ def _read_back(repo, pr, head, request, why):
     """Lost reply or refused write: record what the forge now says, never retry."""
     try:
         fresh = request(f'repos/{repo}/pulls/{pr}') or {}
+        got = (fresh.get('head') or {}).get('sha')
+        if (fresh.get('number') == pr and fresh.get('merged') is True and got == head
+                and all((fresh.get(side, {}).get('repo') or {}).get('full_name') == repo
+                        for side in ('head', 'base'))):
+            return 'merged', f'forge {repo}#{pr} merged at pinned head {head} ({why}; read back merged)'
     except Exception as error:  # the read-back is the record; its failure is too
         raise LandingSettled(LANDING_UNKNOWN, f'{why}; PR state UNKNOWN ({type(error).__name__}); no retry') from None
-    got = (fresh.get('head') or {}).get('sha')
-    if (fresh.get('number') == pr and fresh.get('merged') is True and got == head
-            and all((fresh.get(side, {}).get('repo') or {}).get('full_name') == repo
-                    for side in ('head', 'base'))):
-        return 'merged', f'forge {repo}#{pr} merged at pinned head {head} ({why}; read back merged)'
     raise LandingSettled(LANDING_UNKNOWN, f'{why}; PR read back state={fresh.get("state")} '
                          f'merged={fresh.get("merged")} head={got}; no retry')
 

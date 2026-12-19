@@ -415,7 +415,7 @@ def test_rank_by_priority_then_age_then_number_or_abort(tmp_path, monkeypatch, c
 def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatch, capsys, mode):
     import subprocess
     from types import SimpleNamespace
-    from shantytown import cli, work_item
+    from shantytown import cli, work_item, pr_events as pe
     from test_ephemeral import _st
 
     root, _, launched = store
@@ -424,6 +424,10 @@ def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatc
         forge.issue_comments = []
     stream = tmp_path / "events.jsonl"
     stream.write_text("")
+    for head in (HEAD, "d" * 40):
+        event = dict(event_id=pe.event_id(REPO, 7, head, "auto-merge"), repo=REPO, pr=7,
+                     head=head, job="auto-merge", item="it-1", reason="review-satisfied")
+        pe.settle(root, event, "approved-waiting", 1)
     serial.admit(root, REPO, 7, HEAD, read=None, perform=lambda: pytest.fail("no proof"))
     monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
     monkeypatch.setattr(serial, "machine_read", lambda **kw: snapshot())
@@ -439,6 +443,10 @@ def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatc
     assert _st(root, "--drain-events", str(stream)) == cli.OK
     assert f"serial-landing {REPO}#7@{HEAD} enqueued" in capsys.readouterr().out
     assert len(forge.calls) == 1 and not launched
+    settled = pe.settled(root)
+    current = settled[pe.event_id(REPO, 7, HEAD, "auto-merge")]
+    assert current["outcome"] == "admitted" and "MQ_1" in current["detail"]
+    assert settled[event["event_id"]]["outcome"] == "approved-waiting"
 
 
 @pytest.mark.parametrize("fault,reason", [
@@ -477,3 +485,19 @@ def test_drain_machine_failure_is_bounded_and_retains_heads(tmp_path, monkeypatc
         for pr in (7, 8)
     ]
     assert serial.pending(tmp_path) == waiting
+
+
+@pytest.mark.parametrize("mode,blocked", [("none", False), ("non-author", True), ("unknown", True)])
+def test_serial_review_waiver_never_clears_a_veto(mode, blocked):
+    forge = RankedForge()
+    forge.issue_comments = []
+
+    def inspect():
+        return serial.candidate(dict(pr=7, head=HEAD), snapshot()["merge_sha"], gh=forge.gh,
+                                run=forge.run, priority=lambda _: 1, verdict=lambda *_: {},
+                                review_mode=lambda: mode)
+
+    assert (inspect() == "no ephemeral approval") == blocked
+    forge.issue_comments.append(dict(body="REQUEST CHANGES at head " + "d" * 40,
+                                     author_association="MEMBER", created_at="2026-01-02T00:00:00Z"))
+    assert inspect() == "outstanding REQUEST CHANGES"

@@ -37,7 +37,7 @@ class Budget:
 
 @dataclass
 class Discovery:
-    """Reuse only for deciding whether an admitted arm needs another look.
+    """Tick-local inventory for triage scheduling and arm reconciliation.
 
     A missing row never settles an event. An incomplete listing is UNKNOWN.
     Mutation gates continue to use independent live reads.
@@ -46,7 +46,6 @@ class Discovery:
     numbers: dict = field(default_factory=dict)
     complete: set = field(default_factory=set)
     details: dict = field(default_factory=dict)
-
     listings: dict = field(default_factory=dict)
     selected: list = field(default_factory=list)
     deferred: bool = False
@@ -56,7 +55,12 @@ class Discovery:
         from .pr_triage import MAX_PAGES, PAGE_SIZE
         from .pr_events import TITLE_FIXED
 
-        repos = sorted({e["repo"] for e in events})
+        pending = {}
+        for event in events:
+            numbers = pending.setdefault(event["repo"], set())
+            if settled.get(event["event_id"], {}).get("outcome") in (None, TITLE_FIXED):
+                numbers.add(event["pr"])
+        repos = sorted(pending)
         if not repos:
             return
         cycle, start = divmod(tick, len(repos))
@@ -78,9 +82,7 @@ class Discovery:
                 print(f"  events: {repo} inventory UNKNOWN ({exc})", file=sys.stderr)
                 self.deferred = True
                 continue
-            numbers = self.numbers.get(repo, set()) | {
-                e["pr"] for e in events if e["repo"] == repo and
-                settled.get(e["event_id"], {}).get("outcome") in (None, TITLE_FIXED)}
+            numbers = self.numbers.get(repo, set()) | pending[repo]
             scopes.extend((repo, n) for n in rotate(sorted(numbers), cycle))
         # Discovery costs PR, status and checks. Leave half the remaining
         # allowance for actions when a full slice fits.

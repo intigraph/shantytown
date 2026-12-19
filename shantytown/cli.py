@@ -7588,7 +7588,15 @@ def _drain_serial(a):
         verified = cfg.ephemeral.require_verified_identity
         eph.authority(_spawn_actor(require_verified=verified), lambda name: registry.get(name).role,
                       require_verified=verified, admit=eph.JOB_MANAGERS)
-        return _spawn_auto_merge(a, repo, row["pr"], row["head"], serial_selected=selected)
+        state, receipt = _spawn_auto_merge(a, repo, row["pr"], row["head"], serial_selected=selected)
+        if state in {"auto-merge", "enqueued", "merged"}:
+            from . import pr_events as pe
+            # The ranked pass can run many ticks after the original decision.
+            for event in pe.settled(a.root).values():
+                if (event["outcome"] == "approved-waiting"
+                        and pe.scope(event) == (repo, row["pr"]) and event["head"] == row["head"]):
+                    pe.settle(a.root, event, "admitted", time.time(), receipt)
+        return state, receipt
 
     serial.drain(a.root, arm=arm,
                  machine=lambda witness: serial.machine_read(gh=_gh_json, run=subprocess.run,
@@ -7850,7 +7858,6 @@ def _drain_events(a, discovery=None) -> int:
         from . import pr_triage
         pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
                    and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
-        settled = pe.settled(a.root)
         serial_first = False
         order = {}
         if discovery:
@@ -7861,6 +7868,8 @@ def _drain_events(a, discovery=None) -> int:
                 tick, serial_first = divmod(tick, 2)
                 if serial_first:
                     _drain_serial(a)
+        settled = pe.settled(a.root)
+        if discovery:
             discovery.plan(pr_only, settled, tick)
             order = {scope: i for i, scope in enumerate(discovery.selected)}
             if discovery.deferred:

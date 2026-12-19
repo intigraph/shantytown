@@ -683,3 +683,47 @@ def test_ci_green_lane_refuses_an_unconfigured_author_before_any_read(tmp_path, 
                                 request=lambda path: pytest.fail('forge read'),
                                 run=lambda *a, **k: pytest.fail('helper ran'), environ=environ)
     assert not isinstance(error.value, lifecycle.LandingSettled)  # pending until configured
+
+
+@pytest.mark.parametrize("reply", ["merged", "timeout-merged", "timeout-moved", "unreadable"])
+def test_native_auto_merge_exact_head_replay(store, monkeypatch, tmp_path, reply):
+    from test_ephemeral import _st
+    root, _, launched = store
+    stream = tmp_path / "events.jsonl"
+    wire = json.dumps(dict(event(job="auto-merge"), reason="review-satisfied"))
+    stream.write_text(wire + "\n")
+    calls = []
+
+    def request(path):
+        if path.endswith("/status"):
+            return dict(sha=SHA, state="success", statuses=[{"status": "success"}])
+        if history(path):
+            return []
+        info = pull()
+        if calls:
+            if reply == "unreadable":
+                raise RuntimeError("lost readback")
+            info["merged"] = True
+            if reply == "timeout-moved":
+                info["head"]["sha"] = "b" * 40
+        return info
+
+    def run(argv, **kwargs):
+        assert argv[-3:] == ["--expected-head", SHA, "--execute"]
+        calls.append(argv)
+        if reply.startswith("timeout"):
+            raise subprocess.TimeoutExpired(argv, 120)
+        return SimpleNamespace(returncode=0)
+
+    land = lifecycle.land
+    monkeypatch.setattr(lifecycle, "land", lambda *a, **kw: land(*a, request=request, run=run, **kw))
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda rec: request)
+    monkeypatch.setattr(cli, "_gh_json", lambda *a: pytest.fail("GitHub reconciliation"))
+    success = reply in ("merged", "timeout-merged")
+    args = ("--drain-events", str(stream), "--github-rest-budget", "0", "1000")
+    assert _st(root, *args) == (cli.OK if success else cli.CANNOT_TELL)
+    assert _st(root, *args) == cli.OK
+    assert len(calls) == 1 and not launched
+    result = pe.settled(root)[pe.parse(wire)["event_id"]]
+    assert result["outcome"] == ("admitted" if success else pe.LANDING_UNKNOWN)
+    assert result["head"] == SHA

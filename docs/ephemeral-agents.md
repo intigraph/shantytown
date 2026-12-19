@@ -1052,6 +1052,11 @@ before any retry.
 - A `merge` event whose reason is not `green-and-approved` is refused as an
   emitter bug, except `ci-green` on a Forgejo PR (a GitHub `ci-green` merge is
   refused the same way). `--dry-run` prints the spawns and settles nothing.
+- Forgejo `review-satisfied` and `green-and-approved` events use native
+  `pr-risk merge` with the expected head. After success or timeout the
+  drain reads back the exact PR and head once. An unproved merge settles
+  `landing-unknown` and requires reconciliation. Settled Forgejo events
+  never enter GitHub arm reconciliation.
 - **Forgejo `ci-green` landing** (no agent): the drain fetches the PR's base
   and head into the repository's shared checkout, runs `pr-risk.py classify
   --author $SHANTY_LANDING_AUTHOR` into `<ledger>/pr-risk-records/`, then `pr-risk.py
