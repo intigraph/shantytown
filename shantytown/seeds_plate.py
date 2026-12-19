@@ -1025,13 +1025,17 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
             bindings = " ".join(_iri(subject) for subject, graph in chunk if graph == g)
             if not bindings:
                 continue
-            for predicate in fields:
-                branches.append(
-                    f"{{ VALUES ?s {{ {bindings} }} GRAPH {_iri(g)} "
-                    f"{{ ?s {_iri(predicate)} ?value }} "
-                    f"BIND({json.dumps(g)} AS ?graph) "
-                    f"BIND({json.dumps(predicate)} AS ?predicate) }}"
-                )
+            # Repeating the entire subject list in every predicate arm
+            # made the request grow by dozens of IRIs per plate entry.
+            predicates = " UNION ".join(
+                f"{{ ?s {_iri(predicate)} ?value . "
+                f"BIND({json.dumps(predicate)} AS ?predicate) }}"
+                for predicate in fields
+            )
+            branches.append(
+                f"{{ GRAPH {_iri(g)} {{ VALUES ?s {{ {bindings} }} {predicates} }} "
+                f"BIND({json.dumps(g)} AS ?graph) }}"
+            )
         query = (
             "SELECT (STR(?s) AS ?subject) ?graph ?predicate ?value WHERE { "
             + " UNION ".join(branches) + " } LIMIT 10000"
@@ -1044,7 +1048,17 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
             raise
         if len(part) >= 10000 or len(wire) + len(part) >= budget:
             raise ValueError("plate field budget reached")
-        wire.extend(part)
+        # The old UNION emitted graph then predicate then subject. Sharing
+        # VALUES can interleave predicates by subject, changing which item
+        # appears first when only some carry optional spec metadata.
+        buckets = {(g, p): [] for g in graphs for p in fields}
+        for field in part:
+            key = (field.get("graph"), field.get("predicate"))
+            if key not in buckets:
+                raise ValueError("invalid plate field")
+            buckets[key].append(field)
+        for bucket in buckets.values():
+            wire.extend(bucket)
     grouped = {}
     subjects = {}
     for field in wire:
