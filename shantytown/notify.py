@@ -1629,6 +1629,9 @@ class StalledAlerter:
         import hashlib
         from .runtime import asks_a_question, auth_expired
 
+        agents = [ag for ag in agents if ag.role == "worker" and ag.pane]
+        if not agents:
+            return {"nudged": [], "escalated": []}
         try:
             held: dict[str, list[dict]] = {}
             for b in self._bd_in_progress():
@@ -1642,8 +1645,6 @@ class StalledAlerter:
         nudged, escalated = [], []
         try:
             for ag in agents:
-                if ag.role != "worker" or not ag.pane:
-                    continue
                 beads = held.get(ag.name, [])
                 items = sorted(b.get("id", "?") for b in beads)
                 if not items or not self._panes.exists(ag.pane):
@@ -1833,10 +1834,15 @@ class LeadStallAlerter:
 
     def sweep(self, agents) -> list[str]:
         """Returns the leads a notice was raised for on this pass."""
+        leads = [ag for ag in agents if ag.role == "lead"]
+        candidates = [ag for ag in leads if ag.pane]
         try:
-            active = list(self._in_progress())
-            ready = list(self._ready())
-            waiting_on_job = {(r.get("spawned_by") or "") for r in self._live_jobs()}
+            # Even an empty owner filter can fetch every unassigned ready
+            # item. Only roster pruning is needed without a lead pane.
+            if candidates:
+                active = list(self._in_progress())
+                ready = list(self._ready())
+                waiting_on_job = {(r.get("spawned_by") or "") for r in self._live_jobs()}
         except Exception as exc:
             # Nothing is raised on a failed read, and nothing is recorded either, so
             # the next good pass resumes every episode. Say so: a silent [] reads
@@ -1851,11 +1857,9 @@ class LeadStallAlerter:
         raised = []
         # A lead that left the roster keeps no episode: unpruned entries
         # outlive the agent and a returning name would inherit a stale one.
-        for name in set(store) - {ag.name for ag in agents if ag.role == "lead"}:
+        for name in set(store) - {ag.name for ag in leads}:
             store.pop(name, None)
-        for ag in agents:
-            if ag.role != "lead" or not ag.pane:
-                continue
+        for ag in candidates:
             # ONE TRY PER LEAD, and the store is saved whatever happens. With a
             # single try around the loop, lead A noticed (push delivered) and
             # lead B then raising returned before _save, so A's `noticed` was
