@@ -2302,6 +2302,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--despite-landed", default=None, metavar="REASON",
                     help="record a reason to work past a no-change report, merged PR "
                          "or approval of the current PR head")
+    sp.add_argument("--despite-done", default=None, metavar="REASON",
+                    help="launch a task job although the item's last task report was "
+                         "done on its still-open PR at the same head; the reason is "
+                         "recorded on the job")
     sp.add_argument("--quipu-node", action="append", default=[], metavar="IRI",
                     help="exact Quipu node IRI to include in the bounded startup snapshot")
     sp.add_argument("--harness", default=None, help="pin a harness (otherwise balance Claude and Codex, breaking ties by job)")
@@ -4468,6 +4472,70 @@ def _spawn_task_publication_binding(rec, *, cfg=None, task_args=None):
     if task_args is not None and _spawn_task_approval(task_args, rec, info, api):
         refuse_landed_pr(rec['repo'], rec['pr'], f"has an approved head {binding['head'][:12]}")
     return binding
+
+
+def _spawn_changes_requested_since(root, rec, api, since):
+    """True when a changes-requested review on rec's PR is newer than `since`.
+
+    Counts forge reviews and ledger review jobs. An unreadable forge history
+    proves nothing, so only the ledger can then lift the hold."""
+    from datetime import datetime
+    from . import ephemeral as eph
+    repo, pr = rec['repo'], rec['pr']
+    for row in eph.review_history(root, {rec.get('item')}, set()).get(rec.get('item'), []):
+        ended = row.get('ended_at')
+        if (row.get('repo') == repo and row.get('pr') == pr and isinstance(ended, (int, float))
+                and ended > since):
+            return True
+    page = 'limit=50' if rec.get('forge') == 'forgejo' else 'per_page=100'
+    try:
+        rows = api(f"repos/{repo}/pulls/{pr}/reviews?{page}")
+    except Exception:  # noqa: BLE001 - an unreadable history is not a new request
+        print(f"  note: {repo}#{pr} reviews UNKNOWN for the done-report check", file=sys.stderr)
+        return False
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or row.get('state') not in ('CHANGES_REQUESTED', 'REQUEST_CHANGES'):
+            continue
+        try:
+            when = datetime.fromisoformat(str(row.get('submitted_at')).replace('Z', '+00:00'))
+        except ValueError:
+            continue
+        if when.tzinfo is not None and when.timestamp() > since:
+            return True
+    return False
+
+
+def _spawn_done_head_guard(a, rec, binding, *, cfg=None, despite=None, actor=None):
+    """Refuse a task job on an open PR its item's last report already called done.
+
+    Reads CI and reviews only when that report left the PR at this very head,
+    so an ordinary spawn pays one ledger read. --despite-done is recorded with
+    the job, PR and head it overrode."""
+    from . import ci_red_notify
+    from . import ephemeral as eph
+    prior = eph.latest_task_report(a.root, rec['item'])
+    if prior is None or (prior.get('result') or {}).get('verdict') not in ('done', 'merged'):
+        return
+    if eph.reported_pr_head(prior) != (rec['repo'], rec['pr'], binding['head']):
+        return
+    held = {'job': prior['name'], 'repo': rec['repo'], 'pr': rec['pr'], 'head': binding['head']}
+    if despite:
+        rec['despite_done'] = dict(held, reason=despite, by=actor or 'operator')
+        print(f"  despite done report of {prior['name']} on {rec['repo']}#{rec['pr']} at "
+              f"{binding['head'][:12]}: {despite}", file=sys.stderr)
+        return
+    api = _spawn_api(rec, cfg)
+    try:
+        failing = ci_red_notify.checks(
+            {'repo': rec['repo'], 'head': binding['head'], 'forge': rec.get('forge', 'github')}, api)
+    except Exception:  # noqa: BLE001 - UNKNOWN CI proves nothing red
+        failing = None
+    changes = (not failing) and _spawn_changes_requested_since(a.root, rec, api, prior['ended_at'])
+    why = eph.done_head_refusal(rec['item'], prior, repo=rec['repo'], pr=rec['pr'],
+                                head=binding['head'], failing=failing,
+                                changes_requested=changes, despite=None)
+    if why:
+        raise eph.Refused(why)
 
 
 def _spawn_quipu(a):
@@ -6799,6 +6867,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec, cfg=cfg, task_args=a if check_task else None)
             # Protected jobs still need the admission check, but their signed
             # request must not acquire a controller publication lease.
+            if req.job == "task" and not a.retry:
+                # A refill loop over the ready list relaunched items whose last
+                # task job had already reported done on this same open PR head.
+                _spawn_done_head_guard(a, rec, binding, cfg=cfg, actor=actor,
+                                       despite=preflight_overrides.get("done"))
             if not uid_launch:
                 rec['publication_binding'] = binding
                 if adopted_pr is not None:
