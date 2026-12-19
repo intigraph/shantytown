@@ -232,18 +232,19 @@ class Board:
     def read(self, item_id):
         return self.items[item_id]
 
-    def close(self, item_id, body, if_revision):
+    def close(self, item_id, body, if_revision, closed_children):
         self.attempts.append((item_id, if_revision))
         self.before_close(item_id)
         item = self.items[item_id]
-        if item.revision != if_revision:
+        if (item.revision != if_revision or item.open_children != 0
+                or item.closed_children != closed_children):
             raise cv.CloseConflict(item_id)
         self.closes.append((item_id, body))
         self.items[item_id] = replace(item, status="closed", revision=item.revision + 1,
                                       comments=item.comments + (body,))
 
 
-OPEN = cv.ItemRead("w-1", 7, "open", open_children=0)
+OPEN = cv.ItemRead("w-1", 7, "open", open_children=0, closed_children=())
 SHA = "a" * 40
 WHOLE = cv.MergeProof("merged", "o/r", SHA, whole_scope=True, proof=f"o/r#5@{SHA}")
 BODY = f"Merged on main: o/r#5@{SHA}"
@@ -290,7 +291,7 @@ def test_child_opened_during_close_is_flagged_not_hidden(tmp_path):
     got = _checker(tmp_path, board).sweep(["w-1"])
     assert got["closed"] == 0 and got["unverified"] == 1
     row = json.loads((tmp_path / "stale.json").read_text())["w-1"]
-    assert "children" in row["why"]
+    assert row["state"] == "unverified" and not board.closes
 
 
 def test_no_close_when_the_fence_does_not_cover_children(tmp_path):
@@ -452,8 +453,8 @@ def _edge(kind, status, ident="w-9"):
 
 def test_item_from_row_inventories_children_and_blockers():
     item = cv.item_from_row(_row(dependents=[_edge("parent-child", "closed"),
-                                             _edge("parent-child", "open"),
-                                             _edge("blocks", "open")]), "w-1")
+                                             _edge("parent-child", "open", "w-8"),
+                                             _edge("blocks", "open", "w-7")]), "w-1")
     assert item.open_children == 1 and not item.blocked and item.comments == ("hi",)
     assert cv.item_from_row(_row(dependencies=[_edge("blocks", "open")]), "w-1").blocked
     assert not cv.item_from_row(_row(dependencies=[_edge("blocks", "closed")]), "w-1").blocked
@@ -570,7 +571,8 @@ class SeedsLike:
         assert item_id == "w-1"
         return json.loads(json.dumps(self.row))
 
-    def fenced_close(self, item_id, *, revision, comment):
+    def fenced_close(self, item_id, *, revision, comment, closed_children):
+        assert closed_children == ()
         if revision != self.row["revision"]:
             raise cv.CloseConflict(item_id)
         self.closes.append((item_id, revision, comment))
@@ -581,10 +583,13 @@ class SeedsLike:
         raise AssertionError("the binding must not use the unfenced update path")
 
 
-def _bind(tmp_path, monkeypatch, tracker, *, close_stale, live=()):
+def _bind(tmp_path, monkeypatch, tracker, *, close_stale, live=(), accepted=()):
     from types import SimpleNamespace
     from shantytown import cli, ephemeral as eph
     body = '[velocity]\ncensus = "%s"\nrepos = ["o/r"]\n' % (tmp_path / "out" / "v.json")
+    if accepted is not None:
+        body += ('accepted_scope."w-1" = { revision = 7, proof = "%s", children = %s }\n'
+                 % (WHOLE.proof, json.dumps(accepted)))
     if close_stale:
         body += "close_stale = true\n"
     cfg = _load(tmp_path, body)
@@ -616,7 +621,7 @@ def test_binding_closure_is_off_by_default(tmp_path, monkeypatch):
     assert tracker.closes == []
 
 
-def test_binding_on_seeds_refuses_because_children_are_unfenced(tmp_path, monkeypatch):
+def test_binding_refuses_backend_without_child_fence(tmp_path, monkeypatch):
     tracker = SeedsLike(covers_children=False)
     data = _bind(tmp_path, monkeypatch, tracker, close_stale=True)
     # Flagged for manual review through the census, never closed.
@@ -651,7 +656,7 @@ def test_binding_open_child_and_live_job_block_closure(tmp_path, monkeypatch):
                                          (8, RuntimeError)])
 def test_sd_fenced_close_is_one_conditional_update(code, raised):
     from shantytown.sd import SdTracker
-    tracker = object.__new__(SdTracker)
+    tracker = SdTracker(quipu="https://example.invalid")
     calls = []
 
     def bd(item_id, *argv):
@@ -659,15 +664,17 @@ def test_sd_fenced_close_is_one_conditional_update(code, raised):
         return subprocess.CompletedProcess(argv, run_code[0], "", "")
     run_code = [0]
     tracker._bd_for = bd
-    tracker.fenced_close("w-1", revision=7, comment="Merged on main: o/r#5@" + SHA)
+    tracker.fenced_close("w-1", closed_children=(), revision=7, comment="Merged on main: o/r#5@" + SHA)
     assert calls == [("update", "w-1", "--status=closed", "--if-revision=7",
+                      "--if-closed-children=[]",
                       "--transition-comment=Merged on main: o/r#5@" + SHA, "--json")]
     run_code[0] = code
     with pytest.raises(raised):
-        tracker.fenced_close("w-1", revision=7, comment="x")
+        tracker.fenced_close("w-1", closed_children=(), revision=7, comment="x")
     with pytest.raises(ValueError):
-        tracker.fenced_close("w-1", revision=None, comment="x")
-    assert SdTracker.close_fence_covers_children is False
+        tracker.fenced_close("w-1", closed_children=(), revision=None, comment="x")
+    assert len(calls) == 2
+    assert not SdTracker(store="local").close_fence_covers_children
 
 
 
@@ -686,3 +693,71 @@ def test_intent_is_on_disk_before_the_close_is_sent(tmp_path):
     board.close = real
     assert _checker(tmp_path, board).sweep(["w-1"])["closed"] == 1
     assert len(board.attempts) == 1
+
+
+@pytest.mark.parametrize("change", ["reopen", "reparent", "add", "unsupported", "lost", "stable"])
+def test_shared_close_compares_exact_children_once(tmp_path, monkeypatch, change):
+    from shantytown.sd import SdTracker
+    tracker = SdTracker(quipu="https://example.invalid")
+    children = [_edge("parent-child", "closed", i) for i in ("w-3", "w-2")]
+    row = _row(dependents=children + [_edge("blocks", "open")])
+    attempts = []
+
+    def run(item_id, *args):
+        if args[0] == "show":
+            return subprocess.CompletedProcess(args, 0, json.dumps([row]), "")
+        attempts.append(args)
+        if change == "unsupported":
+            return subprocess.CompletedProcess(args, 2, "", "unknown option")
+        if change == "reopen":
+            children[0]["status"] = "open"
+        if change == "reparent":
+            children.pop()
+        if change == "add":
+            children.append(_edge("parent-child", "closed", "w-4"))
+        expected = json.loads(args[4].split("=", 1)[1])
+        if (sorted(c["id"] for c in children) != expected
+                or any(c["status"] != "closed" for c in children)):
+            return subprocess.CompletedProcess(args, 4, "", "conflict")
+        row.update(status="closed", revision=8, comments=[{"text": BODY}])
+        if change == "lost":
+            raise TimeoutError
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    tracker._bd_for = run
+    for cycle in range(2):
+        result = _bind(tmp_path, monkeypatch, tracker, close_stale=True, accepted=("w-2", "w-3"))
+        assert result["unverified"] == int(change != "stable" and (change != "lost" or cycle == 0))
+    assert row["status"] == ("closed" if change in ("stable", "lost") else "open")
+    assert attempts == [("update", "w-1", "--status=closed", "--if-revision=7",
+                         '--if-closed-children=["w-2", "w-3"]',
+                         "--transition-comment=" + BODY, "--json")]
+
+
+@pytest.mark.parametrize("over", [
+    {"dependents": None}, {"dependents_complete": False}, {"truncated": True},
+    {"dependents_count": 1}, {"dependents_truncated": True}, {"partial": True},
+    {"dependents": [_edge("parent-child", "closed")] * 2},
+    {"dependents": [_edge("parent-child", "closed"), _edge("parent-child", "open")]},
+    {"dependents": [_edge("parent-child", "closed", " ")]},
+    {"dependents": [_edge("parent-child", "closed", "w-1")]},
+    {"labels": None}, {"revision": True},
+])
+def test_binding_incomplete_read_never_sends_empty_set(tmp_path, monkeypatch, over):
+    tracker = SeedsLike(True)
+    tracker.row.update(over)
+    result = _bind(tmp_path, monkeypatch, tracker, close_stale=True)
+    assert result["unverified"] == 1 and not tracker.closes
+
+
+@pytest.mark.parametrize("accepted,revision", [(None, 7), ((), 8), (("w-2",), 7)])
+def test_matching_merge_alone_does_not_prove_scope(tmp_path, monkeypatch, accepted, revision):
+    tracker = SeedsLike(True)
+    tracker.row["revision"] = revision
+    result = _bind(tmp_path, monkeypatch, tracker, close_stale=True, accepted=accepted)
+    assert result["merged_on_main"] == 0 and result["unverified"] == 1 and not tracker.closes
+
+
+def test_scope_acceptance_requires_an_exact_revision(tmp_path):
+    with pytest.raises(config.ConfigError):
+        _load(tmp_path, '[velocity]\naccepted_scope.x = { revision = true, proof = "x", children = [] }')

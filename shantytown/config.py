@@ -423,6 +423,7 @@ class Config:
     # Stale-ready closure (off by default). Even when set, a close is sent only
     # through a backend fence that also covers the item's children.
     velocity_close_stale: bool = False
+    velocity_accepted_scope: dict = field(default_factory=dict)
     # Explicit per-host scheduler cutover; omission preserves local TOML jobs.
     jobs_scheduler: str = "local"
     # The Quipu graph holding this deployment's job declarations. File job
@@ -604,7 +605,8 @@ def config_path(root) -> Path:
 
 
 def _velocity(path, table) -> dict:
-    _refuse_unknown(path, "velocity", table, {"census", "writer", "repos", "close_stale"})
+    _refuse_unknown(path, "velocity", table, {"census", "writer", "repos", "close_stale",
+                                              "accepted_scope"})
     out = {}
     for key in ("census", "writer"):
         value = table.get(key, "")
@@ -624,6 +626,17 @@ def _velocity(path, table) -> dict:
         raise ConfigError(f"{path}: velocity.close_stale must be boolean")
     if close_stale and not out["velocity_census"]:
         raise ConfigError(f"{path}: velocity.close_stale requires velocity.census")
+    accepted = table.get("accepted_scope", {})
+    if not isinstance(accepted, dict):
+        raise ConfigError(f"{path}: velocity.accepted_scope must be a table")
+    for item, entry in accepted.items():
+        if (not isinstance(entry, dict) or set(entry) != {"revision", "proof", "children"}
+                or type(entry["revision"]) is not int or entry["revision"] < 1
+                or not isinstance(entry["proof"], str) or not entry["proof"]
+                or not isinstance(entry["children"], list)
+                or not all(isinstance(child, str) for child in entry["children"])):
+            raise ConfigError(f"{path}: invalid velocity.accepted_scope entry for {item}")
+    out["velocity_accepted_scope"] = accepted
     out["velocity_close_stale"] = close_stale
     return out
 

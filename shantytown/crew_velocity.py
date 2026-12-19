@@ -245,6 +245,14 @@ class ItemRead:
     deferred: bool = False
     blocked: bool = False
     comments: tuple | None = None
+    closed_children: tuple[str, ...] | None = None
+
+
+def valid_children(parent, ids):
+    return (isinstance(ids, tuple) and len(ids) <= CHILD_LIMIT
+            and all(isinstance(i, str) and i != parent and re.fullmatch(r"[^\s\x00]+", i)
+                    for i in ids)
+            and len(set(ids)) == len(ids))
 
 
 def item_from_row(row: dict, item_id: str) -> ItemRead:
@@ -260,7 +268,12 @@ def item_from_row(row: dict, item_id: str) -> ItemRead:
     if type(revision) is not int or revision < 1:
         revision = None
     status = row.get("status") if isinstance(row.get("status"), str) else "UNKNOWN"
-    labels = row.get("labels") if isinstance(row.get("labels"), list) else []
+    labels = row.get("labels")
+    if not isinstance(labels, list) or not all(isinstance(x, str) for x in labels):
+        raise Unknown("labels unreadable")
+    if (any(row.get(key, False) is not False for key in ("partial", "truncated", "has_more"))
+            or row.get("complete", True) is not True):
+        raise Unknown("partial item read")
 
     def edges(key):
         rows = row.get(key)
@@ -270,12 +283,23 @@ def item_from_row(row: dict, item_id: str) -> ItemRead:
                                                   for k in ("id", "status", "dependency_type"))
                for r in rows):
             return None
+        count = row.get(key + "_count", len(rows))
+        if (type(count) is not int or count != len(rows)
+                or row.get(key + "_complete", True) is not True
+                or any(row.get(key + suffix, False) is not False
+                       for suffix in ("_partial", "_truncated", "_has_more"))
+                or not valid_children(item_id, tuple(r["id"] for r in rows))):
+            return None
         return rows
 
     dependents, dependencies = edges("dependents"), edges("dependencies")
     open_children = None if dependents is None else sum(
         1 for r in dependents
         if r["dependency_type"] == "parent-child" and r["status"] != "closed")
+    closed_children = None
+    if open_children == 0:
+        closed_children = tuple(sorted(r["id"] for r in dependents
+                                       if r["dependency_type"] == "parent-child"))
     # An unreadable blocker list cannot prove the item unblocked.
     blocked = (status == "blocked" or dependencies is None or any(
         r["dependency_type"] == "blocks" and r["status"] != "closed" for r in dependencies))
@@ -283,7 +307,7 @@ def item_from_row(row: dict, item_id: str) -> ItemRead:
     texts = (tuple(c.get("text") for c in comments if isinstance(c, dict))
              if isinstance(comments, list) else None)
     return ItemRead(id=item_id, revision=revision, status=status,
-                    labels=tuple(str(x) for x in labels), open_children=open_children,
+                    labels=tuple(labels), open_children=open_children, closed_children=closed_children,
                     deferred=status == "deferred" or bool(row.get("defer_until")),
                     blocked=blocked, comments=texts)
 
@@ -357,6 +381,8 @@ def exclusion(item: ItemRead) -> str | None:
         return "children UNKNOWN"
     if item.open_children:
         return f"parent with {item.open_children} open children"
+    if not valid_children(item.id, item.closed_children):
+        return "children UNKNOWN"
     if POST_MERGE_LABELS & set(item.labels):
         return "post-merge acceptance"
     return None
@@ -377,21 +403,22 @@ class StaleReady:
     Ports are injected so the closure path is exercised with fakes:
       read(item_id) -> ItemRead
       proof(item_id) -> MergeProof
-      close(item_id, body, if_revision) -> None
+      close(item_id, body, if_revision, closed_children) -> None
           ONE write: close the item and commit `body` as its comment in the
-          same transaction, only if the item is still at `if_revision`. Raises
+          same transaction, only at the observed revision and closed child set. Raises
           CloseConflict when the fence refused (nothing written); any other
           raise is an unknown outcome.
-    `fences_children` says whether that revision fence also covers the item's
+    `fences_children` says whether the transaction also covers the item's
     child membership and child status. Without it, a child opened between the
     inventory read and the close would be closed over, so no close is sent.
     """
     ledger: Path
     read: Callable[[str], ItemRead]
     proof: Callable[[str], MergeProof]
-    close: Callable[[str, str, int], None] | None = None
+    close: Callable[[str, str, int, tuple[str, ...]], None] | None = None
     fences_children: bool = False
     log: Callable[[str], None] = lambda _msg: None
+    scope_accepted: Callable[[ItemRead, MergeProof], bool] | None = None
     _state: dict = field(default_factory=dict, init=False)
 
     def __post_init__(self):
@@ -439,7 +466,9 @@ class StaleReady:
         """The item as read back, if it shows OUR close: closed, past the fence,
         with the exact body committed. None when that is not proven."""
         after = self.read(item_id)
-        if (after.status == "closed" and isinstance(after.revision, int)
+        if (after.id == item_id and after.status == "closed" and type(after.revision) is int
+                and after.open_children == 0 and valid_children(item_id, after.closed_children)
+                and list(after.closed_children) == self._state[item_id].get("closed_children")
                 and after.revision > fence and after.comments is not None
                 and body in after.comments):
             return after
@@ -460,7 +489,7 @@ class StaleReady:
             if row.get("state") == "closing":
                 self._unverified(item_id, "earlier close outcome UNKNOWN")
             return "unverified-merged"
-        if item.revision is None:
+        if item.id != item_id or type(item.revision) is not int or item.revision < 1:
             self._unverified(item_id, "revision UNKNOWN")
             return "unverified"
         proof = self.proof(item_id)
@@ -490,10 +519,13 @@ class StaleReady:
             # purpose; counting it would hold the stale signal above zero forever.
             self._state.pop(item_id, None)
             return "excluded"
+        if self.scope_accepted is not None and not self.scope_accepted(item, proof):
+            self._unverified(item_id, "scope acceptance UNKNOWN", **record)
+            return "unverified"
         if self.close is None:
             self._state[item_id] = dict(row, **record, state=row.get("state", "observed"))
             return "merged"
-        if row.get("state") == "unverified":
+        if row.get("state") == "unverified" and row.get("why") != "scope acceptance UNKNOWN":
             # Waiting for manual review; the same evidence is not retried.
             return "unverified-merged"
         if not proof.whole_scope:
@@ -502,13 +534,14 @@ class StaleReady:
         if not self.fences_children:
             self._unverified(item_id, "close fence does not cover children", **record)
             return "unverified-merged"
+        record["closed_children"] = list(item.closed_children)
         body, fence = close_body(proof), item.revision
         # Record the intent BEFORE the write: a crash after the send must make
         # the next pass read back, never send a second close.
         self._state[item_id] = dict(record, state="closing", body=body, fence=fence)
         self._save()
         try:
-            self.close(item_id, body, fence)
+            self.close(item_id, body, fence, item.closed_children)
         except CloseConflict:
             # The item moved after our read. A previous pass may have closed it.
             after = self._landed(item_id, body, fence)
@@ -525,10 +558,6 @@ class StaleReady:
         after = self._landed(item_id, body, fence)
         if after is None:
             self._unverified(item_id, "close not read back", **record, body=body, fence=fence)
-            return "unverified-merged"
-        if after.open_children != 0:
-            self._unverified(item_id, "closed, but children read back open or UNKNOWN",
-                             **record, body=body, closed_revision=after.revision)
             return "unverified-merged"
         self._state[item_id] = dict(record, state="closed", body=body,
                                     closed_revision=after.revision)

@@ -68,7 +68,7 @@ for the restrictions.
 | `[ephemeral]` | limits on one-job agents | the example file, [Ephemeral agents](ephemeral-agents.md) |
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
-| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew `owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it is refused while that fence does not cover children, which is the case on seeds. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
+| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew `owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it requires a child-aware backend and an exact `accepted_scope` entry. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[directives.<key>]` | operator directives bound to a compliance check (`excerpt`, `check`, `action`); one without `check` is reported UNCHECKED | [Directive compliance](cli-supervision.md#directive-compliance) |
 | `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
@@ -966,22 +966,33 @@ read does not list inline review comments, so a review with many inline
 comments counts once: comment coverage is partial.
 
 A stale-ready candidate is a ready item with a PR recorded by one of its jobs.
-It counts as merged only when every linked PR merged into `main` with an exact
-merge commit; some merged and some not is a partial merge and is `unverified`.
-Whole scope additionally needs no live job on the item. The exact item read
-supplies the revision, blockers, every comment and the parent-child children;
-a child list that is missing, malformed or longer than 200 entries is
-UNKNOWN. Parents with open children, post-merge acceptance, deferred and
-blocked items are skipped.
+Every linked PR must have merged into `main` with an exact merge commit.
+A partial merge remains `unverified`. A design or implementation PR alone
+cannot prove that pending decisions or operational acceptance are complete.
+After reviewing the whole scope, record the exact item revision, all merged
+refs (sorted by repository and PR number, separated by comma and space) and
+sorted direct child IDs in the velocity table. For example,
 
-With `close_stale = true`, `shantytown.crew_velocity.StaleReady` closes a
-proven item with ONE write that closes it and commits the merged refs as its
-comment, conditional on the revision it read. It records the attempt first,
-so a lost acknowledgement is read back on the next pass and never resent. A
-refused fence or any unproven step leaves the item `unverified`, which the
-census exports for manual review. On seeds this write is never sent:
-`sd update --if-revision` does not change when a child is created, reopened or
-reparented, so the fence cannot exclude a child opened after the read. Closure
-there needs a fence that covers child membership, such as a store-transaction
-precondition.
+```toml
+[velocity.accepted_scope."work-1"]
+revision = 7
+proof = "owner/repo#5@0123456789abcdef0123456789abcdef01234567"
+children = ["work-2"]
+```
+
+Missing or mismatched acceptance leaves the item unverified and out of the
+merged count. Live jobs prevent closure. The full item read supplies the
+revision, blockers, comments and direct children. Missing, partial, malformed,
+duplicate or oversized inventories (over 200 edges) are unknown. Open children,
+post-merge acceptance labels, deferrals and blockers exclude an item.
+
+Closure defaults off. With `close_stale = true`, shared Seeds receives one
+`sd update` with `--status=closed`, `--if-revision`, `--if-closed-children`
+and the merged refs in `--transition-comment`. Only a proven empty inventory
+sends `[]`. The server must compare membership and closed status atomically
+because child changes can leave the parent revision unchanged. Local stores
+and older backends have no fallback. The checker records intent before sending,
+then verifies the closed status, advanced revision, comment and child set.
+A lost acknowledgement triggers read-back only. Refused or uncertain updates
+stay unverified for manual review.
 
