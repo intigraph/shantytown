@@ -1404,7 +1404,7 @@ def _pid_alive(pid) -> bool:
 # Slice 1 drained priority-then-age into ANY free slot, so a codex ticket could
 # take the slot a claude cap had left and a burst of backlog tickets could fill
 # the host ahead of ops work. Two rules, both OFF unless configured:
-#   harness : a ticket only launches into its own harness's capacity
+#   harness : pinned tickets only launch into their own harness’s capacity
 #             ([ephemeral.max_agents_by_harness], default the single cap).
 #   track   : the track furthest below its configured share of live slots
 #             drains first ([ephemeral.track_shares]); then priority, then age.
@@ -1465,9 +1465,15 @@ def drain_plan(ts: list[dict], running: list[dict], **routing) -> list[dict]:
     For --dry-run; item states are not consulted."""
     running, ts, out = list(running), list(ts), []
     while (ready := route(ts, running, **routing)):
-        out.append(ready[0])
-        running.append(ready[0])
-        ts.remove(ready[0])
+        ticket = ready[0]
+        ts.remove(ticket)
+        if automatic_task(ticket):
+            lane = ticket["harness"]
+            used = sum(r.get("harness") == lane for r in running)
+            if used >= routing["harness_caps"].get(lane, routing["cap"]):
+                ticket = dict(ticket, harness=next(h for h in BALANCE_HARNESSES if h != lane))
+        out.append(ticket)
+        running.append(ticket)
     return out
 
 

@@ -922,3 +922,47 @@ def test_drain_keeps_same_ticket_when_alternative_account_is_busy(store, monkeyp
     assert _st(root, "--drain") == cli.OK
     assert [card.harness for card in launched] == ["claude"]
     assert not eph.tickets(root)
+
+
+def test_busy_eligible_harness_does_not_block_next_priority(store, monkeypatch):
+    from shantytown.protocols import WorkItem
+    root, _, launched = store
+    config = root / "shantytown.toml"
+    config.write_text(config.read_text().replace("max_agents = 1", "max_agents = 2")
+                      + "max_agents_by_harness = { claude = 1 }\n")
+    priority_lanes(monkeypatch, {"codex": 0, "claude": 1})
+
+    def context(a, item):
+        a._spawn_item_snapshot = WorkItem(item, priority=0 if item == "next" else 1)
+        return ""
+
+    monkeypatch.setattr(cli, "_spawn_item_context", context)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n",
+               "--item", "busy", "--harness", "claude") == cli.OK
+    for item in ("first", "next"):
+        ticket = eph.ticket_for(eph.Request("task", item, repo="o/n"), harness="claude",
+                                priority=1, requester="pool", now=recruit.time.time())
+        eph.enqueue(root, dict(ticket, auto_harness=True))
+    assert _st(root, "--drain") == cli.OK
+    assert [t["item"] for t in eph.tickets(root)] == ["first"]
+    assert [card.harness for card in launched] == ["claude", "codex"]
+
+
+def test_drain_preview_counts_the_alternate_slot_once():
+    tickets = [dict(id=i, job="task", harness="codex", state=eph.QUEUED,
+                    auto_harness=True) for i in ("a", "b")]
+    plan = eph.drain_plan(tickets, [dict(harness="codex")], cap=3,
+                          harness_caps={"codex": 1, "claude": 1}, shares={})
+    assert plan == [dict(tickets[0], harness="claude")]
+    assert tickets[0]["harness"] == "codex"
+
+
+def test_ready_event_uses_normalized_priority(store, monkeypatch):
+    from types import SimpleNamespace
+    root, _, _ = store
+    priority_lanes(monkeypatch, {"codex": 0, "claude": 1})
+    admits = cli._spawn_admits(SimpleNamespace(root=root), cli.config.load(root), "boss")
+    event = dict(item="ready", event_id="ready", revision="v1")
+    ticket, why = recruit.enqueue_ready_work(root, policy(), event, row("ready", priority="P1"),
+                                             admits=admits, balance=gb.Balance(gb.PREFER, "codex"))
+    assert ticket and ticket["harness"] == "claude" and ticket["auto_harness"], why

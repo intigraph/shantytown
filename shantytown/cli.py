@@ -5344,14 +5344,17 @@ def _spawn_balance(a, cfg):
 
 def _spawn_admits(a, cfg, admin, job="task", *, waiting=None):
     """Probe lanes outside the ledger lock. The reserved job gets its own final check."""
+    from copy import copy
     from .protocols import Agent
+
+    # Share the fleet census across probes without leaking a probe verdict
+    # into the real reservation or accounting for a dream launch twice.
+    context = copy(a)
+    context._spawn_candidate_record = None
 
     def admits(harness):
         probe = Agent(name=f"eph-{job}-pool", role="worker", roles=("worker", "first"),
                       harness=harness, host=cfg.host_name, reports_to=admin)
-        from copy import copy
-        context = copy(a)
-        context._spawn_candidate_record = None
         context._routing_verdict = None
         if refusal := _spawn_governor_refusal(context, probe):
             from .fleet_governor import CapacityWait
@@ -6626,10 +6629,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                name=uid_launch[0]['principal'] if uid_launch else None,
                                recruiter_scope=recruiter_scope)
             except eph.OverCap as over:
-                if ticket is not None and isinstance(over, eph.LaneWait):
-                    # A busy merge lane defers this ticket and only this one
-                    # (aegis-1jtb): the drain moves on to other repos' work.
-                    eph.release(a.root, ticket["id"], not_before=over.not_before)
+                if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
+                    # The free lane may exclude this priority but admit the
+                    # next ticket. The drain skips this claim for this pass.
+                    eph.release(a.root, ticket["id"], not_before=getattr(over, "not_before", None))
                     a._ticket_lane_wait = True
                     a._ticket_lane_wait_reason = str(over)
                     raise

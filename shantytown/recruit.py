@@ -20,6 +20,8 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cache
+from types import SimpleNamespace
 
 from . import ephemeral as eph
 
@@ -467,12 +469,13 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     result.skipped = skipped(rows, state)
     # Governor probes inspect registry and panes; never hold up queue writers
     # while those external reads run. The drain rechecks admission at launch.
-    from functools import cache
-    from types import SimpleNamespace
     probe = cache(admits)
     by_id = {r["id"]: r for r in rows if r.get("id")}
-    admitted = {pick["item"]: admitted_harnesses(probe, SimpleNamespace(**by_id[pick["item"]]))
-                for pick in picks}
+    admitted = {}
+    for pick in picks:
+        item = pick["item"]
+        snapshot = SimpleNamespace(**dict(by_id[item], priority=pick["priority"]))
+        admitted[item] = admitted_harnesses(probe, snapshot)
     # A job profile may require a remote read. Resolve it once per fill.
     default = eph.harness_for(eph.Request("task", picks[0]["item"]), policy) if any(admitted.values()) else None
     refused = set()
@@ -585,8 +588,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
     pick = {"item": ev["item"], "repo": repo, "priority": priority(row)}
     chase = ev.get("reason") == "stale-blocker"
     request_id = ev["producer_event_id"] if chase else ev["event_id"]
-    from types import SimpleNamespace
-    admitted = admitted_harnesses(admits, SimpleNamespace(**row))
+    admitted = admitted_harnesses(admits, SimpleNamespace(**dict(row, priority=pick["priority"])))
     default = eph.harness_for(eph.Request("task", ev["item"]), policy) if admitted else None
     with eph.lock(root):
         live_now, queued_now = eph.live(root), eph.tickets(root)
