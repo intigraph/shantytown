@@ -21703,7 +21703,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                     unlock_reader = UnlockReader(selected, Path(a.root), registry=_registry(a), panes=panes, log=_log)
                 return OverdueAlerter(
                     Path(a.root), _registry(a),
-                    read=backend_adapter(Path(a.root), _registry(a)).due_rows,
+                    read=lambda: backend_adapter(Path(a.root), _registry(a)).due_rows(),
                     deliver=deliver_due,
                     receipt=find_due_receipt,
                     events=unlock_reader.events if unlock_reader is not None else None,

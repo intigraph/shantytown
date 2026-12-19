@@ -141,13 +141,22 @@ class OverdueAlerter:
     def _sweep(self):
         from .tier import find_administrator
         now = self.now()
-        from .answer import Answer
-        answer = (self.read() if self.unlock_target is None else
-                  Answer.complete_read([],how="targeted unlock; no due-board read"))
-        if getattr(answer, "complete", True) is False:
-            self.log(f"overdue read cause: {_due_read_cause(getattr(answer, 'caveat', None))}; no repeat delivery")
-        rows = answer.exact()
-        current = findings(rows, now)
+        unlock_only = self.unlock_target is not None
+        current = []
+        if not unlock_only:
+            try:
+                answer = self.read()
+                if getattr(answer, "complete", True) is False:
+                    cause = _due_read_cause(getattr(answer, "caveat", None))
+                    self.log(f"overdue read cause: {cause}; no repeat delivery")
+                current = findings(answer.exact(), now)
+            except Exception as error:
+                if self.events is None:
+                    raise
+                # A capped due projection says nothing about pending Seeds
+                # events. Keep unrelated receipt fences intact until recovery.
+                self.log(f"overdue UNKNOWN ({type(error).__name__}); evaluating unlocks only")
+                unlock_only = True
         try:
             events = self.events().exact() if self.events is not None else []
         except Exception as error:
@@ -164,7 +173,7 @@ class OverdueAlerter:
             if self.unlock_target is not None and event["id"] != self.unlock_target:
                 raise ValueError("unlock event escaped reaction target")
         try:
-            spec_events = self.specs().exact() if self.specs is not None else []
+            spec_events = self.specs().exact() if not unlock_only and self.specs is not None else []
         except Exception as error:
             self.log(f"spec producer UNKNOWN ({type(error).__name__}); other reminders still evaluated")
             spec_events = []
@@ -234,7 +243,8 @@ class OverdueAlerter:
         # Reconcile already attempted messages byte-for-byte before new work.
         sent = []
         for recipient, packet in list(pending.items()):
-            if self.unlock_target is not None and not all(self._in_scope(key) for key in packet["keys"]):
+            if unlock_only and not all(json.loads(key)[0] == "unlock" and self._in_scope(key)
+                                       for key in packet["keys"]):
                 continue
             # A recorded attempt can have committed despite an unknown result.
             # Even a complete absent receipt read never authorizes a resend.
@@ -320,6 +330,8 @@ class OverdueAlerter:
                 if not self._in_scope(key):
                     continue
                 kind, identifier, episode, _recipient = json.loads(key)
+                if unlock_only and kind != "unlock":
+                    continue
                 acknowledge = self.spec_ack if kind == "spec" else self.ack if kind == "unlock" else None
                 if acknowledge is None or not isinstance(evidence,dict) or evidence.get("ack") == "confirmed":
                     continue
@@ -337,6 +349,6 @@ class OverdueAlerter:
                 except Exception as error:
                     self.log(f"unlock ACK UNKNOWN ({type(error).__name__}); retained receipt, no resend")
         ledger["entries"] = {key:value for key,value in entries.items()
-                             if self.unlock_target is not None or key in live_keys or json.loads(key)[0] in ("unlock","spec")}
+                             if unlock_only or key in live_keys or json.loads(key)[0] in ("unlock","spec")}
         write_json_atomic(self.path, ledger)
         return sent
