@@ -1442,3 +1442,47 @@ def test_budget_gives_serial_pass_a_fresh_tick_after_exhaustion(store, tmp_path,
     for _ in range(2):
         assert _st(root, "--drain-events", str(path), "--github-rest-budget", "1", "1000") == cli.CANNOT_TELL
     assert budgets == [1] and not pe.settled(root)
+
+
+def test_multi_repo_budget_bounds_live_wait_even_when_first_action_exhausts_quota():
+    from shantytown.pr_drain_budget import Budget, Discovery, Exhausted, active
+
+    live = set(range(1713, 1753))
+    history = set(range(1, 202))
+    events = [dict(repo=f"o/{i:02}", pr=1, event_id=f"other-{i}") for i in range(12)]
+    events.extend(dict(repo="o/n", pr=n, event_id=str(n)) for n in history | live | {1753})
+    settled = {"1753": {"outcome": "admitted"}}
+    rows = [dict(Forge().info, number=n, mergeable_state="clean") for n in live | {1753, 1754}]
+    first_selection, first_action = {}, {}
+
+    def read(path):
+        budget.debit(lambda: {"resources": {"core": {"remaining": 5000}}})
+        return rows if path.startswith("repos/o/n/pulls?") else []
+
+    for tick in range(60):
+        budget = Budget(100, 1000)
+        token = active.set(budget)
+        try:
+            scan = Discovery(read)
+            scan.plan(events, settled, tick)
+            assert budget.remaining == 87 and scan.deferred
+            assert len(set(scan.selected)) == len(scan.selected) == 14
+            for repo, n in scan.selected:
+                first_selection.setdefault((repo, n), tick)
+                if repo == "o/n" and n not in history:
+                    for _ in range(3):
+                        read("detail")
+            # Even a held candidate that consumes every action read cannot
+            # deny another candidate its own first turn.
+            first_action.setdefault(scan.selected[0], tick)
+            with pytest.raises(Exhausted):
+                for _ in range(101):
+                    read("action")
+            assert budget.remaining == 0
+        finally:
+            active.reset(token)
+
+    assert max(first_selection["o/n", n] for n in live) < 50
+    assert max(first_action["o/n", n] for n in live) < 60
+    assert ("o/n", 1753) in first_action and ("o/n", 1754) in first_action
+    assert ("o/00", 1) in first_action

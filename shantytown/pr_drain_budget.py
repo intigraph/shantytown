@@ -1,4 +1,6 @@
 """Tick-local limits and discovery hints for GitHub PR drains."""
+from collections import deque
+from itertools import cycle
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,9 +68,11 @@ class Discovery:
         cycle, start = divmod(tick, len(repos))
         budget = active.get()
         pages = max(1, budget.remaining // 4)
-        scopes = []
+        live, inventory, history = [], [], []
         for repo in rotate(repos, start):
             if len(self.listings) >= pages:
+                # This subset repeats once per repository cycle.
+                tick = cycle
                 self.deferred = True
                 break
             try:
@@ -82,12 +86,15 @@ class Discovery:
                 print(f"  events: {repo} inventory UNKNOWN ({exc})", file=sys.stderr)
                 self.deferred = True
                 continue
-            numbers = self.numbers.get(repo, set()) | pending[repo]
-            scopes.extend((repo, n) for n in rotate(sorted(numbers), cycle))
+            opened = self.numbers.get(repo, set())
+            live.extend((repo, n) for n in opened & pending[repo])
+            inventory.extend((repo, n) for n in opened - pending[repo])
+            history.extend((repo, n) for n in pending[repo] - opened)
         # Discovery costs PR, status and checks. Leave half the remaining
         # allowance for actions when a full slice fits.
-        self.selected = scopes[:max(1, budget.remaining // 6)]
-        self.deferred |= len(self.selected) < len(scopes)
+        limit = max(1, budget.remaining // 6)
+        self.selected = _schedule(live, inventory, history, tick, limit)
+        self.deferred |= len(self.selected) < len(live) + len(inventory) + len(history)
 
     def read(self, path, *args):
         if path in self.listings:
@@ -116,6 +123,29 @@ class Discovery:
         if number in self.numbers.get(repo, ()):
             return True
         raise ValueError("incomplete open PR inventory")
+
+
+def _schedule(live, inventory, history, tick, limit):
+    """Give each scope first access even if one held action uses all remaining reads."""
+    groups = [live, inventory, history]
+    turns = [i for i in (0, 0, 0, 0, 1, 2) if groups[i]]
+    if not turns:
+        return []
+    rounds, offset = divmod(tick, len(turns))
+    queues = []
+    for i, group in enumerate(groups):
+        # Sort globally so rotating the first listing cannot undo PR rotation.
+        group.sort()
+        turn = rounds * turns.count(i) + turns[:offset].count(i)
+        queues.append(deque(rotate(group, turn)))
+    selected = []
+    size = min(limit, sum(map(len, groups)))
+    for i in cycle(rotate(turns, offset)):
+        if queues[i]:
+            selected.append(queues[i].popleft())
+            if len(selected) == size:
+                break
+    return selected
 
 
 def next_tick(path, *, preview):

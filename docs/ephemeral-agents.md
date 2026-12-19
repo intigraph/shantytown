@@ -3504,7 +3504,12 @@ can still spend shared quota between the check and dispatch.
 
 Budgeted drains use the existing open PR listing to skip historical arms
 and share discovery details for the same PR. They rotate the first repository
-and PR across ticks, limiting detailed triage and admission to the same slice.
+across ticks. When all repositories fit, PRs rotate globally on every logical
+tick. When only a subset fits, its rotation advances each time it returns.
+Open PRs with pending events get four turns at the front of the slice, other
+open PRs get one for triage and reconciliation, and pending PRs missing from
+the listing get one for follow-up. Empty groups yield their turns. Detailed
+triage and admission use the same slice.
 A deferred slice stays pending (exit 2). Only a tick counter persists across
 runs for scheduling. With automatic serial landing enabled, alternating ticks
 give retained heads first access to the allowance. Incomplete coverage cannot
