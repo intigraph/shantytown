@@ -1121,8 +1121,10 @@ request rates or the one-hour acceptance target.
 
 Ephemeral spawn readiness overrides accept a nonempty reason:
 `--despite-credential`, `--despite-publication`, `--despite-governor`,
-`--despite-red-base` and `--despite-landed`. The last allows a follow-up task
-after a no-change report, a merged PR or approval of the current PR head. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
+`--despite-red-base`, `--despite-landed` and `--despite-done`. `--despite-landed`
+allows a follow-up task after a no-change report, a merged PR or approval of the
+current PR head. `--despite-done` allows a task job on a still-open PR whose head
+is the one the item's latest task report called done. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
 for the checked declarations, UNKNOWN results, retained boundaries and ledger
 attribution. An override changes readiness admission, not the job's authority.
 

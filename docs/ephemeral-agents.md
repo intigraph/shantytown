@@ -630,7 +630,7 @@ on the same ticket. It leaves no job record, evidence or result notification
 and starts no six-hour recruitment backoff.
 
 A requeued launch keeps every admission override the caller gave, with its
-reason: `--despite-landed`, `--despite-governor`, `--despite-credential`,
+reason: `--despite-landed`, `--despite-done`, `--despite-governor`, `--despite-credential`,
 `--despite-publication`, `--despite-red-base`, `--despite-blocker` and
 `--despite-live`. The drain re-evaluates the retry with them. Both the requeue
 line and the drain's launch line name the original reasons. Without the
@@ -3175,6 +3175,18 @@ check covers explicit, adopted and resumed PRs. It recognizes trusted verdict
 comments, verified signed approvals and native reviews. An old head's approval
 does not count. Unreadable review history is UNKNOWN. A closed, unmerged PR
 does not hold new work.
+
+A task job also refuses a PR that the item's latest task report already called
+done, while that PR is still open at the head the report left it at. A refill
+loop over the ready list relaunched such items, and spawn adopted the item's
+open PR, so each new job worked a head with nothing left to do. Only the job's
+own report counts as the latest report: a refused launch is not one. The hold
+lifts when the PR has new commits (a different head), when CI on the head is
+red, or when a changes-requested review, on the forge or from a review job in
+the ledger, is newer than the report. UNKNOWN CI proves nothing red and does not
+lift it. The refusal names the prior job, the PR and the head. `--despite-done
+REASON` overrides; the job records it under `despite_done` with that job, PR and
+head, and queued tickets keep it. A retry is not checked.
 
 Use `--despite-landed REASON` for a follow-up slice. This does not make a
 closed PR writable. Omit `--pr` to start fresh after a merge. The existing

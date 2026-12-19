@@ -631,6 +631,73 @@ def landed_refusal(item: str, prior: dict | None, comments: dict | None,
             f"--despite-landed REASON")
 
 
+def latest_task_report(root, item: str) -> dict | None:
+    """The newest task job on `item` that ended with its own report.
+
+    Only a report counts. A refused launch ends failed too, and counting it
+    would let the second relaunch from a refill loop through the guard that
+    refused the first."""
+    best = None
+    for rec in records(root, include_archive=True,
+                       where=lambda row: row.get("job") == "task" and row.get("item") == item):
+        result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        ended = rec.get("ended_at")
+        if (rec.get("job") != "task" or rec.get("item") != item or rec.get("state") != DONE
+                or result.get("cause") != "report" or isinstance(ended, bool)
+                or not isinstance(ended, (int, float))):
+            continue
+        if best is None or ended > best["ended_at"]:
+            best = rec
+    return best
+
+
+def reported_pr_head(rec: dict) -> tuple[str | None, int | None, str | None]:
+    """(repo, pr, head) a finished task job left its PR at, each None when unproved.
+
+    The ending's own publication is the best witness; an older record without
+    one falls back to the job's verified publication, then its launch lease
+    (a job that pushed nothing left the PR where it found it)."""
+    ending = rec.get("end_publication") if isinstance(rec.get("end_publication"), dict) else {}
+    receipt = rec.get("publication") if isinstance(rec.get("publication"), dict) else {}
+    lease = rec.get("publication_binding") if isinstance(rec.get("publication_binding"), dict) else {}
+    pr = rec.get("pr") or ending.get("pr") or receipt.get("pr") or lease.get("pr")
+    head = None
+    if ending.get("state") == "published" and _SHA.fullmatch(str(ending.get("head") or "")):
+        head = ending["head"]
+    elif receipt.get("verified") is True and _SHA.fullmatch(str(receipt.get("head") or "")):
+        head = receipt["head"]
+    elif _SHA.fullmatch(str(lease.get("head") or "")):
+        head = lease["head"]
+    repo = rec.get("repo") or receipt.get("repo") or lease.get("repo")
+    return repo, (pr if type(pr) is int else None), head
+
+
+def done_head_refusal(item: str, prior: dict | None, *, repo: str, pr: int, head: str,
+                      failing, changes_requested: bool, despite: str | None) -> str | None:
+    """Why a task job must not launch on a PR its item's last report called done, or None.
+
+    A refill loop over the ready list relaunched items whose task job had
+    already reported done on a still-open PR; spawn adopted that PR and the new
+    job worked a head that had nothing left to do. Only new commits on the PR
+    (a different head), red CI on the head, or a changes-requested review since
+    the report lift the hold; --despite-done REASON is the override. `failing`
+    None means CI is UNKNOWN, which proves nothing red and so does not lift it."""
+    if prior is None or (despite or "").strip():
+        return None
+    if (prior.get("result") or {}).get("verdict") not in ("done", "merged"):
+        return None
+    was_repo, was_pr, was_head = reported_pr_head(prior)
+    if was_repo != repo or was_pr != pr or was_head != head:
+        return None
+    if failing or changes_requested:
+        return None
+    ci = "CI UNKNOWN" if failing is None else "CI not red"
+    return (f"{item}: {prior['name']} reported done on {repo}#{pr} at head {head}, and the "
+            f"PR is still open at that head ({ci}, no changes-requested review since). "
+            f"Another task job would find nothing new; nothing was launched or queued. "
+            f"Review or merge the PR, or re-run with: --despite-done REASON")
+
+
 def after_report_refusal(item: str, prior: dict | None, comments: dict | None,
                          after_report: str | None, now: float) -> str | None:
     """Why a fresh task spawn on `item` must not launch, or None.
