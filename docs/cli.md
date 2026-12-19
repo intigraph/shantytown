@@ -197,9 +197,9 @@ class (the refusal text with its numbers collapsed, so a count or a time in it
 does not notify on every drain); an expired refusal is not offered again. A failure whose only failed
 steps are PR-metadata steps (`Conventional squash title`) that the PR's
 current title now passes is settled `title-fixed-awaiting-event`: no job is
-rerun (a rerun replays the old title) and none is recruited, and the lead of
-the item's owner gets one notice per PR and head that the next
-edited/synchronize event re-runs CI. A title that still fails gets the usual
+rerun (a rerun replays the old title) and none is recruited. No lead is
+notified: the next edited/synchronize event re-runs CI, and nothing needs a
+decision. A title that still fails gets the usual
 repair. Every drain re-reads that head's latest runs: the title step runs
 first, so the tests behind it never ran, and a later run that fails outside
 metadata steps (or a title that fails again) reopens the event and recruits

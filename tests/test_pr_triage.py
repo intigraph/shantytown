@@ -835,12 +835,13 @@ TITLE_FAIL = [("Set up job", "success"), ("Conventional squash title", "failure"
     ("fix(ranking): exclude closed leaves", [("Conventional squash title", "success"),
                                               ("Test", "failure")], False),
 ])
-def test_a_title_only_failure_with_a_fixed_title_settles_with_one_notice_and_no_rerun(
+def test_a_title_only_failure_with_a_fixed_title_settles_with_no_notice_and_no_rerun(
         store, tmp_path, monkeypatch, capsys, title, steps, fixed):
     """#1419 went red on "Conventional squash title" against its title before
     the retitle; a title edit does not re-run the step, and rerunning the job
     replays the old title and fails again under a NEW job id. The second
-    drain sees that new id: no rerun, no loop, exactly one notice."""
+    drain sees that new id: no rerun, no loop. Nothing needs a decision, so
+    no lead is told to watch CI re-run."""
     root, _, launched = store
     monkeypatch.setattr(cli.time, "time", lambda: NOW)
     pr = info(title=title)
@@ -860,10 +861,7 @@ def test_a_title_only_failure_with_a_fixed_title_settles_with_one_notice_and_no_
     outcomes = [r.get("outcome") for r in pe._ledger(root)]
     if fixed:
         assert launched == [] and eph.records(root) == []
-        assert outcomes.count(pe.TITLE_FIXED) == 1
-        (key, (to, body, frm)), = inbox.sent.items()
-        assert key.startswith("title-fixed:") and to == "boss" and frm == "pr-events"
-        assert "next edited/synchronize event re-runs CI" in body and "o/n#7" in body
+        assert outcomes.count(pe.TITLE_FIXED) == 1 and inbox.sent == {}
     else:
         assert inbox.sent == {} and len(launched) == 1 and pe.TITLE_FIXED not in outcomes
 
@@ -884,13 +882,13 @@ def test_a_real_failure_after_a_title_fixed_settlement_recruits_one_triage(
     pe.settle(root, _ev(), "admitted", NOW)
     path = _write(tmp_path / "events", _ev())
     assert _st(root, "--drain-events", str(path)) == cli.OK
-    assert launched == [] and len(inbox.sent) == 1
+    assert launched == [] and inbox.sent == {}
     job[0] = 4242
     steps[:] = [("Conventional squash title", "success"), ("Test", "failure")]
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert len(launched) == 1 and "reopened triage o/n#7" in capsys.readouterr().out
     assert _st(root, "--drain-events", str(path)) == cli.OK
-    assert len(launched) == 1 and len(inbox.sent) == 1
+    assert len(launched) == 1 and inbox.sent == {}
 
 
 def test_an_unreadable_title_fixed_recheck_keeps_the_settlement(store, tmp_path, monkeypatch):
@@ -917,29 +915,6 @@ def test_a_refusal_notice_is_keyed_by_refusal_class(second, same):
     # deliver_once binds the body to the key: equal keys need equal bodies.
     assert (first == pe.refusal_notice(ev, "o/n#7", second)) is same
     assert (first[0] == pe.refusal_notice(ev, "o/n#7", second)[0]) is same
-
-
-def test_a_title_fixed_notice_is_keyed_by_pr_and_head_only():
-    ev = _ev(job="triage", reason="ci-red")
-    assert pe.title_fixed_notice(ev, "o/n#7") != pe.title_fixed_notice(dict(ev, head=NEWER), "o/n#7")
-    assert "41" not in pe.title_fixed_notice(ev, "o/n#7")[1]
-
-
-def test_an_undelivered_title_fixed_notice_stays_pending(store, tmp_path, monkeypatch):
-    root, _, launched = store
-    monkeypatch.setattr(cli.time, "time", lambda: NOW)
-    pr = info(title="fix(ranking): exclude closed leaves")
-    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure", steps=TITLE_FAIL))
-    inbox = _Inbox(fail=True)
-    monkeypatch.setattr(cli, "_inbox", lambda a, default=None: inbox)
-    pe.settle(root, _ev(), "admitted", NOW)
-    path = _write(tmp_path / "events", _ev())
-    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
-    assert launched == [] and pe.TITLE_FIXED not in [r.get("outcome") for r in pe._ledger(root)]
-    inbox.fail = False
-    assert _st(root, "--drain-events", str(path)) == cli.OK
-    assert launched == [] and len(inbox.sent) == 1
-    assert [r.get("outcome") for r in pe._ledger(root)].count(pe.TITLE_FIXED) == 1
 
 
 def test_discovered_triage_still_launches_without_a_hold(store, tmp_path, monkeypatch):

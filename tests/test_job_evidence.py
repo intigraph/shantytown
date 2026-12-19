@@ -9,8 +9,9 @@ from shantytown.events import FilesEvents
 from test_ephemeral import NOW, _rec
 
 
-def test_ending_posts_one_bounded_pointer_and_preserves_full_result(tmp_path):
-    rec = _rec(tmp_path, job='review', repo='example/project', pr=7)
+@pytest.mark.parametrize('job', ['task', 'review'])
+def test_ending_posts_one_bounded_pointer_and_preserves_full_result(tmp_path, job):
+    rec = _rec(tmp_path, job=job, repo='example/project', pr=7)
     rec['publication'] = {'repo': 'example/project', 'pr': 7, 'head': 'a' * 40}
     rec['exit_diagnostics'] = {'state': 'exited', 'exit_code': 1, 'signal': None}
     eph.write(tmp_path, rec)
@@ -36,7 +37,12 @@ def test_ending_posts_one_bounded_pointer_and_preserves_full_result(tmp_path):
     assert len(comments[0][1]) <= 600
     assert 'DONE' in comments[0][1] and 'example/project#7' in comments[0][1]
     assert 'a' * 40 in comments[0][1] and 'Evidence: run-1' in comments[0][1]
-    assert 'Evidence: run-1' in events.pending('boss')[0].detail
+    pending = events.pending('boss')
+    if job == 'task':
+        [event] = pending
+        assert 'Evidence: run-1' in event.detail
+    else:
+        assert pending == []
     assert saved['report_evidence']['state'] == 'posted'
 
 
