@@ -486,8 +486,12 @@ class SdTracker(BrTracker):
         return read(proof.quipu_url, proof.graph, recipient, legacy_read,
                     self.timeout, fetch, counted=True)
 
-    def message_inbox(self, to: str, *, limit: int = 50):
-        """Counted live page, or None when the compatibility reader is needed."""
+    def message_inbox(self, to: str, *, limit: int = 100):
+        """Counted live page, or None when the compatibility reader is needed.
+
+        The page matches the 100-row budget of the bounded inbox view, so a
+        plain `st inbox` listing is served by this one read and never widens.
+        """
         if getattr(self, '_message_inbox_supported', None) is None:
             probe = self._bd('msg', 'inbox', '--help')
             reason = _failure_reason(probe)

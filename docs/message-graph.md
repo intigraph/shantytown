@@ -386,9 +386,14 @@ the later 24-hour no-new-inbox-seeds acceptance check.
 ### Counted inbox compatibility
 
 The message window reader probes `sd msg inbox --help` before using the native
-counted unread page. It retains the native total and `has_more` independently
-of the returned rows. Counts and bounded oldest-first views can use that page;
-exhaustive reads and newest-first views enumerate when the page is incomplete.
+counted unread page of up to 100 rows. It retains the native total and
+`has_more` independently of the returned rows. Counts and every bounded `st inbox`
+view (the plain listing and `--read`) use only that page, so their cost does not
+grow with the unread backlog; the plain listing shows that page newest first and
+reports the native total. `--read-id` reads each named receipt exactly with
+`sd msg show` (up to three IDs; more fall back to the listing). Exhaustive
+readers, such as delivery and recovery scans, still enumerate when the page is
+incomplete.
 The configured message TTL remains owned by `sd`. Legacy seed mail still joins
 the view until `legacy_read` is disabled. Counted snapshots retain the fresh
 watermark checks and have separate cache identities from exhaustive snapshots.

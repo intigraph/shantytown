@@ -223,7 +223,10 @@ def test_mail_older_than_two_weeks_remains_visible_and_acknowledgeable(operation
         count, rows = box.unread_view("wu")
         assert count == 1 and rows[0].id == old["id"]
     elif operation == "unread_selected":
+        # Named IDs are exact receipt reads, never the whole unread listing.
         assert box.unread_selected("wu", [old["id"]])[0].id == old["id"]
+        assert tracker.show_calls == [old["id"]] and not calls
+        return
     else:
         # A named acknowledgment reads the exact receipt (`sd msg show
         # --all-windows`), so an old live window is still acknowledgeable.

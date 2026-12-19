@@ -12978,7 +12978,7 @@ def _inbox_read(a, me: str) -> int:
             src = f" from {m.frm}" if m.frm else ""
             print(f"  {m.id}{src}  {m.body}")
         if total > len(unread):
-            print(f"\n  showing {len(unread)} of {total} observed unread messages (newest window).")
+            print(f"\n  showing {len(unread)} of {total} observed unread messages (bounded page; `st inbox --read` drains oldest first).")
         print(f"\n  {total} unread. `st inbox --read` to ack up to 15, or "
               "`st inbox --read-id <id>` to ack selectively.")
     print()
