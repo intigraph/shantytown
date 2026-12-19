@@ -38,6 +38,7 @@ jobs:
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      release_sha: ${{ steps.release.outputs.sha }}
     steps:
       - name: Check release PR merge queue
         id: release_queue
@@ -115,6 +116,8 @@ jobs:
       # two-worlds failure the CI drift check exists to prevent, one layer up.
       # Cheap to assert, and the only moment it can be caught.
       - name: Tag matches the declared version
+        env:
+          RELEASE_SHA: ${{ needs.release-please.outputs.release_sha }}
         run: |
           python - <<'PY'
           import os, pathlib, subprocess, sys, tomllib
@@ -127,9 +130,15 @@ jobs:
                   f"Bump the version, or tag the version that is declared."
               )
           tagged = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-          if tagged != os.environ["GITHUB_SHA"]:
+          trigger = os.environ["GITHUB_SHA"]
+          if os.environ.get("GITHUB_REF") == "refs/heads/main":
+              # A later push can pick up a release merged before that push.
+              if tagged != os.environ["RELEASE_SHA"]:
+                  sys.exit("release tag differs from the Release Please commit")
+              subprocess.run(["git", "merge-base", "--is-ancestor", tagged, trigger], check=True)
+          elif tagged != trigger:
               sys.exit("release tag differs from the triggering commit")
-          print(f"tag {tag} matches declared version {declared} and triggering SHA")
+          print(f"tag {tag} matches declared version {declared} and verified release commit")
           PY
 
       - name: Build sdist and wheel

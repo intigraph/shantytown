@@ -54,7 +54,8 @@ def test_automated_publication_requires_confirmed_draft(tmp_path, draft, expecte
 @pytest.mark.parametrize("tag,sha,ok", [("v0.4.1", "HEAD", True),
                                         ("v0.4.2", "HEAD", False),
                                         ("v0.4.1", "wrong-sha", False)])
-def test_tag_and_trigger_identity_gate(tmp_path, tag, sha, ok):
+@pytest.mark.parametrize("automated", [False, True])
+def test_tag_and_trigger_identity_gate(tmp_path, tag, sha, ok, automated):
     fixture = tmp_path / "bin"
     fixture.mkdir()
     # Keep the selected interpreter's stdlib binding; copying its binary alone
@@ -68,11 +69,42 @@ def test_tag_and_trigger_identity_gate(tmp_path, tag, sha, ok):
     subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=Fixture",
                     "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True)
     head = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
-    result = subprocess.run(["bash", "-euo", "pipefail", "-c",
-                             step_script("Tag matches the declared version")],
-                            cwd=tmp_path, env=dict(os.environ, PATH=f"{fixture}:{os.environ['PATH']}", RELEASE_TAG=tag,
-                            GITHUB_SHA=head if sha == "HEAD" else sha), capture_output=True)
-    assert (result.returncode == 0) == ok
+    env = dict(os.environ, PATH=f"{fixture}:{os.environ['PATH']}", RELEASE_TAG=tag,
+               GITHUB_REF=f"refs/tags/{tag}", GITHUB_SHA=head if sha == "HEAD" else sha,
+               RELEASE_SHA=head)
+
+    def accepts():
+        result = subprocess.run(["bash", "-euo", "pipefail", "-c",
+                                 step_script("Tag matches the declared version")],
+                                cwd=tmp_path, env=env, capture_output=True)
+        return result.returncode == 0
+
+    if automated:
+        env.update(GITHUB_REF="refs/heads/main", RELEASE_SHA=env["GITHUB_SHA"], GITHUB_SHA=head)
+    assert accepts() == ok
+    if ok:
+        # Keep the checkout on the tag while simulating a subsequent main push.
+        later = subprocess.check_output(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "commit-tree", "HEAD^{tree}", "-p", head, "-m", "later push"],
+            cwd=tmp_path, text=True).strip()
+        env["GITHUB_SHA"] = later
+        assert accepts() == automated
+        if automated:
+            env["RELEASE_SHA"] = ""
+            assert not accepts()
+            env.update(RELEASE_SHA=head, GITHUB_SHA="missing")
+            assert not accepts()
+
+
+def test_release_commit_is_forwarded_to_tag_check():
+    import yaml
+
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    assert jobs["release-please"]["outputs"]["release_sha"] == "${{ steps.release.outputs.sha }}"
+    gate = next(step for step in jobs["release"]["steps"]
+                if step.get("name") == "Tag matches the declared version")
+    assert gate["env"]["RELEASE_SHA"] == "${{ needs.release-please.outputs.release_sha }}"
 
 
 def job_block(name):
