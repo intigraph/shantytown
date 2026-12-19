@@ -1,4 +1,5 @@
 """A queued self-cycle must never undo an operator's deliberate stop."""
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -78,13 +79,31 @@ def test_stop_then_real_tend_pass_never_serves_cycle(tmp_path, monkeypatch, afte
     settings = tmp_path / 'settings.json'
     settings.write_text('{}')
     cli._launches(a).record('sibling', settings)
+    monkeypatch.setenv('HOME', str(tmp_path))
     # Reinsert a legacy request to exercise tend's guard, not only cancellation.
     cycle.Requests(tmp_path).request('worker', 'checkpoint')
     launch = Mock(side_effect=AssertionError('must stay stopped'))
     monkeypatch.setattr(cli, '_launch', launch)
     preflight = Mock(side_effect=AssertionError('must not serve stopped cycle'))
     monkeypatch.setattr(cli, '_agent_trees', preflight)
+    serve = Mock(wraps=cli._serve_cycle_request)
+    monkeypatch.setattr(cli, '_serve_cycle_request', serve)
+    requests = cycle.Requests(tmp_path)
+    original = requests.pending()['worker']
     cli._tend_once(_Args(tmp_path, backend='files'))
+    if after_turn:
+        assert requests.pending()['worker'] == original
+    else:
+        assert not requests.pending()
+        history = tmp_path / 'notify/cycle-refusals.jsonl'
+        event = json.loads(history.read_text())
+        assert event['request']['requested_at'] == original['requested_at']
+        assert 'deliberately stopped' in event['request']['refused']['reason']
+        assert list(requests.refusal_notifications().values()) == [
+            {'agent': 'worker', 'request': event['request']}]
+        cli._tend_once(_Args(tmp_path, backend='files'))
+        serve.assert_called_once()
+        assert cli._stops(a).get('worker')
     launch.assert_not_called()
     preflight.assert_not_called()
     assert panes.exists('crew-worker') == after_turn
@@ -166,3 +185,29 @@ def test_refused_cycle_stop_new_does_not_report_old_context_blocked(
     output = capsys.readouterr().out
     assert 'ellie' in output
     assert 'cycle-blocked' not in output
+
+
+@pytest.mark.parametrize('change', ['none', 'replace', 'cancel', 'account'])
+def test_locked_stop_refuses_only_the_served_request(tmp_path, monkeypatch, change):
+    _, panes = world(tmp_path, monkeypatch)
+    requests = cycle.Requests(tmp_path)
+    requests.request('worker', 'checkpoint')
+    served = requests.pending()['worker']
+    a = args(tmp_path, _automatic_cycle=True, _served_cycle_request=served)
+    assert not cli._cycle_stop_refusal(a, 'worker')
+    cli._stops(a).record('worker', 1, reason='budget stop')
+    if change == 'replace':
+        requests.request('worker', 'new checkpoint')
+    elif change == 'cancel':
+        requests.clear('worker')
+    elif change == 'account':
+        a._account_request_id = 'switch'
+    before = requests.pending()
+    chosen = cycle.Plan(cycle.RELAUNCH, 'test')
+    assert cli._perform_cycle(a, None, 'worker', 'crew-worker', panes,
+                              None, chosen, None)[0] == cli.REFUSED
+    if change == 'none':
+        assert 'deliberately stopped' in requests.withdraw_refused()['worker']['refused']['reason']
+    else:
+        assert requests.pending() == before
+        assert requests.withdraw_refused() == {}
