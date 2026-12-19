@@ -19,8 +19,8 @@ SHACL defaults are annotations, not automatic insertion. Shares are decimals
 between zero and one. Bands are `milestone`, `normal` or `never-starved`;
 executors are `ephemeral-codex` or `crew`. Lead, epic and directive source are
 IRIs; leads must resolve to `CrewMember` and epics to `WorkItem` in the
-validation graph. Epic IRIs use the existing ontology namespace
-`http://aegis.gastown.local/ontology/`. Names and selector labels are nonempty
+validation graph. Epic IRIs use the deployment's configured ontology namespace,
+`SHANTY_ONTO_NS` (for example `http://shantytown.example/ontology/`). Names and selector labels are nonempty
 strings; selectors start `lane:`.
 
 The R5-ruled dataset in `knowledge/crew-lanes-proposed.ttl` records:
