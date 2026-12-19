@@ -7661,7 +7661,15 @@ def _drain_serial(a):
         verified = cfg.ephemeral.require_verified_identity
         eph.authority(_spawn_actor(require_verified=verified), lambda name: registry.get(name).role,
                       require_verified=verified, admit=eph.JOB_MANAGERS)
-        return _spawn_auto_merge(a, repo, row["pr"], row["head"], serial_selected=selected)
+        state, receipt = _spawn_auto_merge(a, repo, row["pr"], row["head"], serial_selected=selected)
+        if state in {"auto-merge", "enqueued", "merged"}:
+            from . import pr_events as pe
+            # The ranked pass can run many ticks after the original decision.
+            for event in pe.settled(a.root).values():
+                if (event["outcome"] == "approved-waiting"
+                        and pe.scope(event) == (repo, row["pr"]) and event["head"] == row["head"]):
+                    pe.settle(a.root, event, "admitted", time.time(), receipt)
+        return state, receipt
 
     serial.drain(a.root, arm=arm,
                  machine=lambda witness: serial.machine_read(gh=_gh_json, run=subprocess.run,
@@ -7923,8 +7931,30 @@ def _drain_events(a, discovery=None) -> int:
         from . import pr_triage
         pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
                    and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
+        serial_first = False
+        order = {}
+        if discovery:
+            from . import serial_landing
+            from .pr_drain_budget import next_tick
+            tick = next_tick(pe.ledger_path(a.root).with_suffix(".tick"), preview=a.dry_run)
+            if serial_landing.automatic():
+                tick, serial_first = divmod(tick, 2)
+                if serial_first:
+                    _drain_serial(a)
+        settled = pe.settled(a.root)
+        if discovery:
+            discovery.plan(pr_only, settled, tick)
+            order = {scope: i for i, scope in enumerate(discovery.selected)}
+            if discovery.deferred:
+                print("  drain deferred: rotating PR inventory under REST limit", file=sys.stderr)
+                rc = CANNOT_TELL
+            selected_repos = {repo for repo, _ in order}
+            github_ids = {e["event_id"] for e in pr_only}
+            events = [e for e in events if e["event_id"] not in github_ids or pe.scope(e) in order]
+            pr_only = [e for e in pr_only if e["repo"] in selected_repos]
         repairs, discovery_problems = pr_triage.discover(
-            pr_only, gh=discovery.read if discovery else _gh_json, now=time.time())
+            pr_only, gh=discovery.read if discovery else _gh_json, now=time.time(),
+            **({"selected": order} if discovery else {}))
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
@@ -7937,7 +7967,6 @@ def _drain_events(a, discovery=None) -> int:
         terminal_heads = {(j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
                           if j.get("job") == "triage" and pe.terminal_triage(j)}
         capped_heads = pe.blocked_triage_caps(jobs) | terminal_heads
-        settled = pe.settled(a.root)
         for repair in repairs:
             if (repair["repo"], repair["pr"], repair["head"]) not in capped_heads:
                 continue
@@ -8013,6 +8042,11 @@ def _drain_events(a, discovery=None) -> int:
             # Discovery and head selection must see the original chronology.
             # Once selected, red events needn't wait behind unrelated launches.
             ordered = sorted(events, key=lambda e: e.get("reason") != "ci-red") if notify else events
+            if discovery:
+                # Native Forgejo actions consume no GitHub allowance. A busy
+                # earlier PR must not take every fresh tick from the next one.
+                ordered = sorted(ordered, key=lambda e: -1 if e.get("forge") == "forgejo"
+                                 else order.get(pe.scope(e), len(order)) if e.get("pr") else len(order))
             for event in ordered:
                 event_id = event["event_id"]
                 if event_id in seen:
@@ -8034,7 +8068,7 @@ def _drain_events(a, discovery=None) -> int:
                     continue
                 del done[eid]
             if eid in done:
-                if ev["job"] != "auto-merge" or done[eid].get("outcome") != "admitted":
+                if ev.get("forge") == "forgejo" or ev["job"] != "auto-merge" or done[eid].get("outcome") != "admitted":
                     continue
                 try:
                     from .pr_auto_merge import dropped_arm
@@ -8356,7 +8390,8 @@ def _drain_events(a, discovery=None) -> int:
                 if made and _drain_event_launch_failed(a, pe, ev, label, made, why, counts):
                     continue
                 _drain_event_pending(a, pe, ev, label, refused, counts, why)
-        _drain_serial(a)
+        if not serial_first:
+            _drain_serial(a)
         if notify and not _drain_ci_red_notices(a, None):
             rc = CANNOT_TELL
     verb = "would admit" if a.dry_run else "admitted"

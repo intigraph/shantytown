@@ -70,7 +70,7 @@ def reason(info, now):
     return None
 
 
-def discover(events, *, gh, now):
+def discover(events, *, gh, now, selected=None):
     """Scan open PRs in repositories named by the event stream, including PRs
     with no actionable lifecycle event. Bounded pages are explicit UNKNOWN,
     never an absence claim. Return synthetic events and diagnostic problems.
@@ -86,6 +86,8 @@ def discover(events, *, gh, now):
                 for row in rows:
                     # List responses already carry ownership and hold fields;
                     # avoid CI reads for contributions we must never repair.
+                    if selected is not None and (repo, row["number"]) not in selected:
+                        continue
                     if not eligible(row, repo):
                         continue
                     pr = row["number"]

@@ -1052,6 +1052,11 @@ before any retry.
 - A `merge` event whose reason is not `green-and-approved` is refused as an
   emitter bug, except `ci-green` on a Forgejo PR (a GitHub `ci-green` merge is
   refused the same way). `--dry-run` prints the spawns and settles nothing.
+- Forgejo `review-satisfied` and `green-and-approved` events use native
+  `pr-risk merge` with the expected head. After success or timeout the
+  drain reads back the exact PR and head once. An unproved merge settles
+  `landing-unknown` and requires reconciliation. Settled Forgejo events
+  never enter GitHub arm reconciliation.
 - **Forgejo `ci-green` landing** (no agent): the drain fetches the PR's base
   and head into the repository's shared checkout, runs `pr-risk.py classify
   --author $SHANTY_LANDING_AUTHOR` into `<ledger>/pr-risk-records/`, then `pr-risk.py
@@ -3510,7 +3515,16 @@ itself and GraphQL are outside this core allowance. Concurrent callers
 can still spend shared quota between the check and dispatch.
 
 Budgeted drains use the existing open PR listing to skip historical arms
-and share discovery details for the same PR. Incomplete coverage cannot
+and share discovery details for the same PR. They rotate the first repository
+across ticks. When all repositories fit, PRs rotate globally on every logical
+tick. When only a subset fits, its rotation advances each time it returns.
+Open PRs with pending events get four turns at the front of the slice, other
+open PRs get one for triage and reconciliation, and pending PRs missing from
+the listing get one for follow-up. Empty groups yield their turns. Detailed
+triage and admission use the same slice.
+A deferred slice stays pending (exit 2). Only a tick counter persists across
+runs for scheduling. With automatic serial landing enabled, alternating ticks
+give retained heads first access to the allowance. Incomplete coverage cannot
 settle an event. Fresh checks before acting still run. Keep conditional
 GET support enabled on the configured gh transport for cross-run reuse.
 
