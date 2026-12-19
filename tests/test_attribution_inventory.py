@@ -52,6 +52,10 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         ATTRIBUTED_UPSTREAM,
         "sling.prepare signs the pointer with attribute() after its receipt marker. "
         "test_sling_multihost verifies the source identity at the receiving inbox."),
+    ("quiet_notice.py", "_settle_ephemeral"): (
+        ATTRIBUTED_HERE,
+        "quiet-time hold/lift notice to a live ephemeral job whose card is gone, "
+        "typed into its launch pane; sender is `st fleet tend`."),
     ("notify.py", "wake_recipient"): (
         ATTRIBUTED_HERE,
         "blocked-worker push into a coordinator's pane; sender is `st fleet tend`."),
