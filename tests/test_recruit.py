@@ -316,16 +316,20 @@ def test_kick_drain_with_an_empty_queue_starts_a_drain_only_when_recruiting(tmp_
     monkeypatch.delenv("SHANTY_AGENT", raising=False)
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 2\nrecruit = false\n")
     assert eph.kick_drain(tmp_path) is False and started == []
-    # Unset means on (aegis-dj67): the off switch above is the rollback.
+    # Unset means off: Chaski's ready-work condition is the ready-item recruiter.
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 2\n")
+    assert eph.kick_drain(tmp_path) is False and started == []
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 2\nrecruit = true\n")
     assert eph.kick_drain(tmp_path) is True
     assert started and started[0][-1] == "--drain"
 
 
-def test_the_pool_recruits_by_default_and_false_switches_it_off(tmp_path):
+def test_the_pool_does_not_recruit_by_default_and_true_opts_in(tmp_path):
     from shantytown import config
-    assert config.Ephemeral().recruit is True
+    assert config.Ephemeral().recruit is False
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 2\n")
+    assert config.load(tmp_path).ephemeral.recruit is False
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nrecruit = true\n")
     assert config.load(tmp_path).ephemeral.recruit is True
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\nrecruit = false\n")
     assert config.load(tmp_path).ephemeral.recruit is False
@@ -389,6 +393,24 @@ def test_a_drain_with_an_empty_queue_recruits_and_launches_as_the_administrator(
     # The pool is now full: the next drain reads nothing and launches nothing.
     assert _st(root, "--drain") == cli.OK
     assert len(launched) == 2
+
+
+def test_a_drain_with_no_recruit_key_recruits_nothing_from_ranked_ready_work(recruiting, monkeypatch,
+                                                                            capsys):
+    # The drain was a second recruiter beside Chaski while it defaulted on. With
+    # the key absent it must not even read the ready list.
+    root, _panes, launched = recruiting
+    toml = root / "shantytown.toml"
+    toml.write_text(toml.read_text().replace("recruit = true\n", ""))
+    assert "recruit" not in toml.read_text().replace("require_verified_identity", "")
+    from shantytown import feed_check
+    monkeypatch.setattr(feed_check, "backend_adapter",
+                        lambda *a, **kw: pytest.fail("the drain read the ready list"))
+    assert _st(root, "--drain") == cli.OK
+    assert launched == [] and eph.live(root) == [] and eph.tickets(root) == []
+    assert _st(root, "--recruit") == cli.OK
+    assert "recruit: off" in capsys.readouterr().out
+    assert eph.tickets(root) == []
 
 
 def test_a_job_cannot_recruit(recruiting, monkeypatch):

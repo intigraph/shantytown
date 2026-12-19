@@ -1776,6 +1776,27 @@ def test_ready_work_ticket_launch_keeps_the_event_id(store, tmp_path, monkeypatc
     assert jobs[0]["recruit"] == {"requester": "chaski", "source": "chaski:ready-work"}
 
 
+def test_ready_work_still_launches_under_the_default_with_no_recruit_key(store, tmp_path, monkeypatch):
+    # Chaski is the only ready-item recruiter once the drain recruiter is off by
+    # default: its ticket must still queue and launch with no recruit key set.
+    root, panes, launched = store
+    toml = root / "shantytown.toml"
+    toml.write_text(toml.read_text().replace("recruit = false\n", ""))
+    from shantytown import config
+    assert config.load(root).ephemeral.recruit is False
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    kicks = []
+    monkeypatch.setattr(eph, "kick_drain", lambda r: kicks.append(r))
+    _ready_ctx(monkeypatch, root, [_row(item="it-1")])
+    path = _write(tmp_path / "ready.jsonl", _ready(item="it-1"))
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert [t["item"] for t in eph.tickets(root)] == ["it-1"] and kicks == [root]
+    assert _st(root, "--drain") == cli.OK
+    jobs = [r for r in eph.records(root) if r.get("item") == "it-1"]
+    assert len(launched) == 1 and jobs
+    assert jobs[0]["recruit"] == {"requester": "chaski", "source": "chaski:ready-work"}
+
+
 def test_ready_context_reads_a_pr_list_for_every_named_repo(store, monkeypatch):
     root, panes, launched = store
     from types import SimpleNamespace
