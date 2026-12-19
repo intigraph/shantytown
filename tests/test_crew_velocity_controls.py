@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from shantytown import cli, config
+from shantytown.answer import Answer
 from shantytown import crew_velocity as cv
 
 SHA = "c" * 40
@@ -138,9 +139,10 @@ def _raise(error):
     _raise(TimeoutError("children read timed out")),
     _raise(OSError("connection reset")),
     _raise(ValueError("plate query did not prove completeness")),
-    lambda ids: {},                              # partial: the parent missing
-    lambda ids: {i: None for i in ids},          # explicit UNKNOWN
-], ids=["timeout", "transport", "incomplete", "partial", "unknown"])
+    lambda ids: Answer.complete_read({}, how="fixture"),  # missing parent
+    lambda ids: Answer.complete_read(dict.fromkeys(ids), how="fixture"),  # explicit UNKNOWN
+    lambda ids: Answer.capped(dict.fromkeys(ids, 0), how="fixture", caveat="partial"),
+], ids=["timeout", "transport", "incomplete", "partial", "unknown", "capped-zero"])
 def test_tend_binding_unreadable_children_count_unverified_never_zero(
         tmp_path, monkeypatch, children):
     tracker = Tracker(children)
@@ -221,11 +223,11 @@ def test_configured_tend_pass_does_emit(tmp_path, monkeypatch):
 
 
 def test_census_without_closure_opt_in_writes_nothing_to_the_board(tmp_path, monkeypatch):
-    tracker = Tracker(lambda ids: {i: 0 for i in ids})
+    tracker = Tracker(lambda ids: Answer.complete_read(dict.fromkeys(ids, 0), how="fixture"))
     census, ledger = _binding(tmp_path, monkeypatch, tracker)
     assert census["complete"] is True and census["merged_on_main"] == 1
     assert tracker.writes == []
-    assert ledger["w-1"]["state"] != "closed"
+    assert ledger["w-1"]["state"] == "observed"
 
 
 # ---------------------------------------------------------------- (d) Quipu reads
@@ -278,7 +280,8 @@ def test_velocity_binding_issues_a_bounded_labelled_quipu_read(tmp_path, monkeyp
     proof = SimpleNamespace(graph="https://seeds.local/project/test",
                             quipu_url="https://example.invalid")
     monkeypatch.setattr(seeds_plate, "_query", seeds_plate._query_wire)
-    tracker = Tracker(lambda ids: seeds_plate.open_children(proof, ids))
+    tracker = Tracker(lambda ids: Answer.complete_read(
+        seeds_plate.open_children(proof, ids), how="fixture"))
     _binding(tmp_path, monkeypatch, tracker)
     assert len(seen) == 1
     assert unbounded_or_unlabelled(seen) == []

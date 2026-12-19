@@ -1002,7 +1002,8 @@ per repository. If it cannot cover the six-hour window, the census is incomplete
 Seeds checks the full item’s child inventory against open-child counts in
 the shared and ephemeral graphs, in batches of 25 exact parent IDs. A timeout,
 partial response, 500-row cap, missing or shadowed parent, ambiguous child
-status or disagreement with the item read leaves the candidate unverified.
+status or other incomplete count leaves all candidates in that lookup unverified.
+A count that disagrees with the full item read leaves that candidate unverified.
 
 A stale-ready candidate is a ready item with a PR recorded by one of its jobs.
 Every linked PR must have merged into `main` with an exact merge commit.

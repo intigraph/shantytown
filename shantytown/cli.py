@@ -20785,7 +20785,7 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
         counts = None
         if callable(lookup) and candidates:
             try:
-                counts = lookup(candidates) or {}
+                counts = lookup(candidates).exact()
             except Exception:  # An unavailable projection proves no child counts.
                 counts = {}
 

@@ -918,5 +918,20 @@ def test_sd_open_children_without_remote_projection_is_unknown():
     from shantytown.sd import SdTracker
     tracker = SdTracker.__new__(SdTracker)
     tracker._use_remote_projection = lambda: False
-    assert tracker.open_children(["a", "b"]) == {"a": None, "b": None}
-    assert tracker.open_children([]) == {}
+    assert not tracker.open_children(["a", "b"]).complete
+    assert tracker.open_children([]).exact() == {}
+
+
+def test_sd_open_children_requires_every_parent_for_exact_counts(monkeypatch):
+    from shantytown.answer import PartialAnswer
+    from shantytown.sd import SdTracker
+    tracker = SdTracker.__new__(SdTracker)
+    tracker._use_remote_projection = lambda: True
+    tracker.prove_store = _Proof
+    tracker.timeout = 5
+    _children(monkeypatch, [_parent("e-1")])
+    assert tracker.open_children(["e-1", "e-1"]).exact() == {"e-1": 0}
+    partial = tracker.open_children(["e-1", "e-2"])
+    assert partial.at_least() == {"e-1": 0}
+    with pytest.raises(PartialAnswer):
+        partial.exact()

@@ -1031,16 +1031,20 @@ class SdTracker(BrTracker):
             return Answer.capped(list(rows.values()), how=how,
                                  caveat=f"deferral candidates unreadable: {error}")
 
-    def open_children(self, parents) -> dict[str, int | None]:
-        """Open-child counts per exact parent; every value None without a
-        remote projection, because a local store offers no bounded read."""
+    def open_children(self, parents) -> Answer[dict[str, int]]:
+        """Only a complete projection can corroborate the closure candidates."""
         parents = list(dict.fromkeys(parents))
+        how = "bounded Seeds open-child counts"
         if not parents:
-            return {}
+            return Answer.complete_read({}, how=how)
         if not self._use_remote_projection():
-            return dict.fromkeys(parents)
+            return Answer.capped({}, how=how, caveat="no remote projection")
         from .seeds_plate import open_children
-        return open_children(self.prove_store(), parents, timeout=self.timeout)
+        counts = open_children(self.prove_store(), parents, timeout=self.timeout)
+        known = {key: count for key, count in counts.items() if count is not None}
+        if len(known) != len(parents):
+            return Answer.capped(known, how=how, caveat="incomplete child inventory")
+        return Answer.complete_read(known, how=how)
 
     def _use_remote_projection(self) -> bool:
         if not self.quipu or not self.prove_store().graph:
