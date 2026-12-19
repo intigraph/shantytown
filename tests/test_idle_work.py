@@ -281,3 +281,25 @@ def test_checkpoint_recipe_does_not_hide_other_blockers(tmp_path, item, paths):
                                           gate.render(), paths)
     assert gate.render() in message
     assert ('st repo push' if paths else '--dry-run') in message
+
+
+def test_coverage_follows_rotating_crew_and_excludes_long_gaps(tmp_path):
+    def tick(now, *names):
+        idle_work.observe(tmp_path, dict.fromkeys(names, 'work'), None, None,
+                          push=lambda *_: None, log=lambda _: None, now=now)
+        return dict(line.split() for line in idle_work.metrics(tmp_path, now=now).splitlines())
+
+    prefix = 'shantytown_crew_idle_ready_'
+    tick(0, 'one', 'two')
+    tick(300, 'three')
+    tick(600)
+    tick(900, 'one')
+    sample = tick(1801, 'one')
+    assert sample[prefix + 'over_15m'] == '0'
+    assert float(sample[prefix + 'crew_seconds_24h']) == 900
+    assert float(sample[prefix + 'coverage_seconds_24h']) == 900
+    sample = tick(86500)
+    assert float(sample[prefix + 'crew_seconds_24h']) == 700
+    assert float(sample[prefix + 'coverage_seconds_24h']) == 800
+    sample = tick(10)
+    assert float(sample[prefix + 'coverage_seconds_24h']) == 0

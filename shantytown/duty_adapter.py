@@ -85,7 +85,6 @@ def sweep(root, cards, panes, inbox, tracker, host, registry, *, now, release, d
         validate(inventory)
         hooks = bindings(root, cards, panes, inbox, tracker, host, registry)
         return duties.preview(observe=hooks['observe'], now=now, inventory=inventory, host=host)
-    from .duty_metrics import publish
     if not duties.path.exists():
         # Missing installation is explicitly UNKNOWN, not a zero-duty census.
         duties.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -93,7 +92,6 @@ def sweep(root, cards, panes, inbox, tracker, host, registry, *, now, release, d
             checked_at=now, complete=False, orphaned={}, unknown=1))
         if census_only:
             raise ValueError("duty inventory missing")
-        publish(root, now=now)
         return []  # Existing item findings retain their established vocabulary.
     try:
         from .duty_discovery import refresh
@@ -105,9 +103,6 @@ def sweep(root, cards, panes, inbox, tracker, host, registry, *, now, release, d
         write_json_atomic(duties.root / 'report.json', dict(
             checked_at=now, complete=False, orphaned={}, unknown=1))
         raise
-    finally:
-        if not census_only:
-            publish(root, now=now)
     return result
 
 
