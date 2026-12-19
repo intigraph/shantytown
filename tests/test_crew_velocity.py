@@ -732,6 +732,10 @@ def test_shared_close_compares_exact_children_once(tmp_path, monkeypatch, change
         return subprocess.CompletedProcess(args, 0, "", "")
 
     tracker._bd_for = run
+    tracker._native_projection = True
+    tracker.prove_store = lambda: _Proof()
+    _children(monkeypatch, lambda _: [_parent("w-1")] + [
+        _child("w-1", c["id"], c["status"]) for c in children])
     for cycle in range(2):
         result = _bind(tmp_path, monkeypatch, tracker, close_stale=True, accepted=("w-2", "w-3"))
         assert result["unverified"] == int(change != "stable" and (change != "lost" or cycle == 0))
@@ -901,6 +905,14 @@ def test_open_children_batches_fail_independently(monkeypatch):
     assert len(seen) == 2
     assert all(found[f"p-{n}"] is None for n in range(25))
     assert all(found[f"p-{n}"] == 0 for n in range(25, 30))
+
+
+@pytest.mark.parametrize("flag", [{"partial": True}, {"complete": False}, {"has_more": True}])
+def test_partial_child_response_never_proves_zero(monkeypatch, flag):
+    from shantytown import seeds_plate
+    monkeypatch.setattr(seeds_plate, "_query", lambda *_: {"rows": [_parent("e-1")], **flag})
+    assert seeds_plate.open_children(_Proof(), ["e-1"]) == {"e-1": None}
+
 
 def test_sd_open_children_without_remote_projection_is_unknown():
     from shantytown.sd import SdTracker

@@ -272,12 +272,15 @@ def _recorded_reads(monkeypatch):
     return seen
 
 
-@pytest.mark.parametrize("children", [None, lambda ids: {i: 0 for i in ids}],
-                         ids=["no-children-reader", "children-reader"])
-def test_velocity_binding_issues_no_unbounded_or_unlabelled_quipu_read(
-        tmp_path, monkeypatch, children):
+def test_velocity_binding_issues_a_bounded_labelled_quipu_read(tmp_path, monkeypatch):
+    from shantytown import seeds_plate
     seen = _recorded_reads(monkeypatch)
-    _binding(tmp_path, monkeypatch, Tracker(children))
+    proof = SimpleNamespace(graph="https://seeds.local/project/test",
+                            quipu_url="https://example.invalid")
+    monkeypatch.setattr(seeds_plate, "_query", seeds_plate._query_wire)
+    tracker = Tracker(lambda ids: seeds_plate.open_children(proof, ids))
+    _binding(tmp_path, monkeypatch, tracker)
+    assert len(seen) == 1
     assert unbounded_or_unlabelled(seen) == []
 
 
