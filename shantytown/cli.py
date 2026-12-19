@@ -2219,6 +2219,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--drain-events", type=Path, default=None, metavar="JSONL",
                          help="spawn one job per unseen chaski pr-lifecycle event in JSONL "
                               "(idempotent on event_id; a refused spawn stays pending)")
+    sp_mode.add_argument("--draft-jobs", type=Path, default=None, metavar="JSON",
+                         help="atomically write chaski's stale-draft draft_jobs snapshot for "
+                              "one forge; needs --draft-jobs-forge and --draft-jobs-outbox")
+    sp.add_argument("--draft-jobs-forge", choices=("github", "forgejo"), default=None,
+                    help="with --draft-jobs: the forge the snapshot describes")
+    sp.add_argument("--draft-jobs-outbox", type=Path, default=None, metavar="JSONL",
+                    help="with --draft-jobs: the pr-lifecycle JSONL outbox the drain reads")
     sp_mode.add_argument("--pool", nargs="+", metavar="ACTION",
                          help="manage the ephemeral pool: status | size N|config | pause | "
                               "drain | resume")
@@ -5848,7 +5855,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if getattr(a, "drain_events", None) is not None:
             a._drain_churn = lambda ev: _drain_churn(a, ev, policy, role_of)
             a._drain_alerts = lambda events: _drain_alerts(a, events, policy, role_of)
+            a._drain_stale_drafts = lambda events: _drain_stale_drafts(a, events, policy, role_of)
             return _spawn_drain_events(a)
+        if getattr(a, "draft_jobs", None) is not None:
+            return _spawn_draft_jobs(a)
         if getattr(a, "approve_workflow", None):
             from . import workflow_approval
             from .actor_identity import authenticated_actor, IdentityError
@@ -7517,6 +7527,165 @@ def _drain_churn(a, ev, policy, role_of):
     return OK if result in ("delivered", "ineligible", "would notify") else CANNOT_TELL
 
 
+def _spawn_draft_jobs(a) -> int:
+    """`st agent spawn --draft-jobs FILE`: chaski's `draft_jobs` snapshot.
+
+    Read-only over st's own ledgers; the only write is the atomic replacement
+    of FILE. A failed read publishes `complete: false`, so the producer offers
+    no draft that tick instead of trusting an older file."""
+    from . import ephemeral as eph, pr_events as pe, stale_draft as sd
+    forge, outbox_path = a.draft_jobs_forge, a.draft_jobs_outbox
+    if forge is None or outbox_path is None:
+        raise eph.Refused("--draft-jobs needs --draft-jobs-forge and --draft-jobs-outbox")
+    now = time.time()
+    try:
+        try:
+            outbox, _problems = pe.read(outbox_path)
+        except FileNotFoundError:
+            outbox = []         # nothing emitted yet; the ledger still counts
+        with eph.lock(a.root):
+            live, tickets = eph.live(a.root), eph.tickets(a.root)
+        ended = eph.records(a.root, include_archive=True,
+                            where=lambda row: row.get("job") == "task" and row.get("state") == eph.DONE
+                            and row.get("forge", "github") == forge)
+        doc = sd.snapshot(forge=forge, now=now, live=live, tickets=tickets, ended=ended,
+                          ledger=pe._ledger(a.root), outbox=outbox)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        why = f"draft jobs UNKNOWN ({type(error).__name__})"
+        if not a.dry_run:
+            sd.write_atomic(a.draft_jobs, sd.incomplete(now, why))
+        print(f"  {why}; published complete=false", file=sys.stderr)
+        return CANNOT_TELL
+    if a.dry_run:
+        print(json.dumps(doc, sort_keys=True))
+        return OK
+    sd.write_atomic(a.draft_jobs, doc)
+    print(f"  draft_jobs {forge}: {len(doc['jobs'])} job(s), {doc['recruits_last_hour']} "
+          f"recruit(s) in the last hour, {len(doc['offered'])} offered")
+    return OK
+
+
+def _drain_stale_drafts(a, events, policy, role_of) -> int:
+    """Chaski stale-draft finisher events: one task per abandoned draft, at most.
+
+    The producer's snapshot is advisory and up to five minutes old, so each
+    event is re-proved here, under the event lock that serializes drains:
+    exact open draft head, trust, holds, the item, no job on the PR or item,
+    and the shared caps. Unknown leaves the event pending, and the ordinary
+    pending window expires it; nothing launches on a guess."""
+    from . import ephemeral as eph, pr_events as pe, stale_draft as sd
+    from .pr_drain_budget import Exhausted
+    try:
+        verified = policy.require_verified_identity
+        eph.authority(_spawn_actor(require_verified=verified), role_of,
+                      require_verified=verified, admit=eph.JOB_MANAGERS)
+        config = json.loads(_deployment_default(a, "SHANTY_STALE_DRAFT") or "{}")
+        rules = {forge: sd.policy(config, forge) for forge in sd.FORGES}
+    except (eph.Refused, ValueError, TypeError) as error:
+        print(f"  holding {len(events)} stale-draft event(s): {error}", file=sys.stderr)
+        return CANNOT_TELL
+    rc = OK
+    counts = {"admitted": 0, "superseded": 0, "pending": 0, "expired": 0}
+    done, refused = pe.settled(a.root), pe.first_refused(a.root)
+    heads = {pe.scope(e): e["head"] for e in events}
+    hourly = sd.recent_admissions(pe._ledger(a.root), time.time())
+    admitted, seen = 0, set()
+    for ev in events:
+        eid = ev["event_id"]
+        if eid in seen or eid in done:
+            continue
+        seen.add(eid)
+        forge = ev.get("forge", "github")
+        label = f"stale-draft {forge} {ev['repo']}#{ev['pr']}@{ev['head'][:12]}"
+
+        def pending(why):
+            nonlocal rc
+            rc = CANNOT_TELL
+            _drain_event_pending(a, pe, ev, label, refused, counts, why)
+
+        def settle(outcome, why):
+            if not a.dry_run:
+                pe.settle(a.root, ev, outcome, time.time(), why)
+            counts[outcome] += 1
+            print(f"  {outcome} {label}: {why}")
+
+        if heads[pe.scope(ev)] != ev["head"]:
+            settle("superseded", "newer head observed")
+            continue
+        mine = eph.records(a.root, include_archive=True,
+                           where=lambda row: row.get("job") == "task" and row.get("repo") == ev["repo"])
+        if name := sd.recruited(ev, [*mine, *eph.tickets(a.root)]):
+            settle("admitted", f"already recruited as {name}")
+            continue
+        try:
+            info = _lifecycle_api(ev)(f"repos/{ev['repo']}/pulls/{ev['pr']}")
+        except Exhausted:
+            raise
+        except Exception as error:  # noqa: BLE001 - an unread PR never launches
+            pending(f"PR read UNKNOWN ({type(error).__name__})")
+            continue
+        kind, why = sd.forge_state(ev, info)
+        if kind == "superseded":
+            settle("superseded", why)
+            continue
+        if kind != "ok" or (why := sd.trust_hold(ev, info, rules[forge])):
+            pending(why)
+            continue
+        if ev["item"] is None and (item := _drain_event_job_item(a.root, ev)):
+            ev = {**ev, "item": item}
+        if ev["item"] is None:
+            pending(pe.ITEMLESS)
+            continue
+        try:
+            why = _drain_event_held(a, pe, ev, info)
+        except _HoldUnknown as error:
+            pending(f"hold check UNKNOWN: {error}")
+            continue
+        if why:
+            pending(why)
+            continue
+        if name := sd.busy(ev, eph.live(a.root), eph.tickets(a.root)):
+            pending(f"{name} already holds the PR or item")
+            continue
+        if admitted >= sd.MAX_PER_TICK or hourly + admitted >= sd.MAX_PER_HOUR:
+            pending(f"stale-draft cap ({sd.MAX_PER_TICK}/drain, {sd.MAX_PER_HOUR}/hour) reached")
+            continue
+        spawn = pe.argv(ev)
+        if a.dry_run:
+            admitted += 1
+            counts["admitted"] += 1
+            print(f"  would spawn {' '.join(spawn)}  ({ev['reason']})")
+            continue
+        pe.settle(a.root, ev, "spawning", time.time())
+        detail = ""
+        try:
+            ns = _parse_args(["--root", str(a.root), "agent", "spawn", *spawn])
+            ns.root, ns.registry = a.root, getattr(a, "registry", None)
+            ns.repo = getattr(a, "repo", None)
+            ns._event_forge = forge
+            ns._automatic_pr = True
+            ns._event_recruit = {"recruit": {"requester": "chaski", "source": sd.SOURCE},
+                                 "request_id": eid}
+            out = _cmd_spawn(ns)
+        except Exhausted:
+            raise
+        except (Exception, SystemExit) as error:  # noqa: BLE001 - one event never ends the drain
+            out, detail = CANNOT_TELL, f"launch crashed: {type(error).__name__}"
+        # Settle on what exists, not on the exit code: a job or ticket made by a
+        # failed launch still holds the slot, and a second finisher must not follow.
+        name = sd.recruited(ev, [*eph.records(a.root), *eph.tickets(a.root)])
+        if name:
+            admitted += 1
+            settle("admitted", f"{ev['reason']} recruited as {name}")
+            if out != OK:
+                rc = CANNOT_TELL
+        else:
+            pending(detail or f"spawn refused (exit {out})")
+    print(f"  stale-draft: {counts['admitted']} admitted, {counts['superseded']} superseded, "
+          f"{counts['pending']} pending, {counts['expired']} expired")
+    return rc
+
+
 def _drain_events(a, discovery=None) -> int:
     """`st agent spawn --drain-events <jsonl>` (aegis-za4f.21): chaski's
     pr-lifecycle emitter writes one line per PR step needed; each unseen
@@ -7573,6 +7742,15 @@ def _drain_events(a, discovery=None) -> int:
             if result != OK:
                 rc = result
             events = [e for e in events if not pe.is_alert(e)]
+            if not events:
+                return rc
+        # Stale-draft finishers have their own rechecks and caps; the ordinary
+        # task path would launch one on any head the file names.
+        drafts = [e for e in events if pe.is_stale_draft(e)]
+        if drafts:
+            if a._drain_stale_drafts(drafts) != OK:
+                rc = CANNOT_TELL
+            events = [e for e in events if not pe.is_stale_draft(e)]
             if not events:
                 return rc
         from . import pr_triage

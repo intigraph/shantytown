@@ -1142,6 +1142,74 @@ repository from both producer maps, reconcile outstanding notices and
 archive pending lead lines before removing consumer configuration or code.
 Retain the delivery records when restoring support.
 
+### Stale draft finishers
+
+Chaski's lifecycle adapter can offer one `task` per abandoned draft, with
+reason `stale-draft` and a fixed finisher instruction. It does so only while
+st publishes a fresh `draft_jobs` snapshot for that forge. st supplies both
+halves: the snapshot command and the drain that admits these lines.
+
+**Snapshot.** Run this command before each lifecycle tick, once per forge, as
+the same identity that runs the drain:
+
+```bash
+st agent spawn --draft-jobs /run/chaski/draft-jobs.json \
+  --draft-jobs-forge github --draft-jobs-outbox /var/lib/chaski/pr-lifecycle.jsonl
+st agent spawn --draft-jobs /run/chaski/draft-jobs-forgejo.json \
+  --draft-jobs-forge forgejo --draft-jobs-outbox /var/lib/chaski/pr-lifecycle-forgejo.jsonl
+```
+
+Each run atomically replaces the file. It lists every live and queued job.
+The forge's PR is included only for jobs on that forge, while an item always
+counts. It also lists ended task jobs at the head they verifiably published
+(`author-ended`), and the stale-draft admissions of the rolling hour. That
+count is shared by both forges. Finally it lists every draft event ID already
+offered, from the drain ledger and the outbox. A failed read publishes
+`complete: false`, which turns draft offers off for that tick. A missing
+outbox file counts as no offers yet. `--dry-run` prints the document instead
+of writing it. Point the forge's `draft_jobs` setting at its file, and enable
+`stale_drafts` only after this command and the drain are installed.
+
+**Drain.** `--drain-events` handles stale-draft lines before ordinary PR
+admission, under the same event lock. The producer's text never reaches the
+job: a line with any other instruction, an unknown field or an ID other than
+`sha256(repo|pr|head|stale-draft)` is malformed. On Forgejo the ID uses
+`forgejo:repo`. Before a launch the drain re-reads the PR and requires all of
+the following:
+
+* an open draft at exactly the offered head; a closed, merged, ready or moved
+  PR settles the event as superseded;
+* a trusted author who is not a bot or a skipped author, on a
+  non-skipped branch of the same repository;
+* no hold label, and labels readable in full (20 at most);
+* a work item, from the line or the job ledger;
+* no approval at the head, armed auto-merge or crew claim;
+* no live job or queued ticket on the PR or its item, of any kind;
+* room in the caps: two finishers per drain and six per rolling hour.
+
+Any other result leaves the event pending. It is offered again, and expires
+after the ordinary pending window, so a lifted hold admits the same head.
+Unread state is UNKNOWN and never launches. A job or ticket already carrying
+the event's request ID settles it as admitted, even after that job ends, so
+a crash between the spawn and the ledger write cannot produce a second
+finisher. The task job gets the fixed instruction. It cannot mark the PR
+ready or close it. It reports done with the finished head, or blocked with
+the one-line close reason.
+
+Trust and holds come from `SHANTY_STALE_DRAFT`, a JSON object keyed by forge
+with `trusted_logins`, `trusted_associations`, `hold_labels`, `skip_authors`
+and `skip_branch_prefixes`. GitHub defaults to the OWNER, MEMBER and
+COLLABORATOR associations, `hold` and `release-please--`. Forgejo reports no
+associations, so a Forgejo author must be listed in `trusted_logins`.
+Mirror the emitter's lists. A malformed value holds every stale-draft line.
+
+The independent PR-state backstop must not finish the same drafts. Its
+`pr-state-draft-or-stale` lines are refused as malformed, so only the
+lifecycle action can recruit a finisher. Any job the backstop starts by
+another route still makes the PR busy here. To roll back, set
+`stale_drafts: false` in each emitter and let pending lines expire. Keep the
+ledger, which holds the replay keys and the hourly count.
+
 ### Routing by harness and track
 
 aegis-fye. Slice 1 drained into ANY free slot. Two routing rules now apply at
