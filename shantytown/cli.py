@@ -20700,8 +20700,8 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
 
     Stale-ready closure is off unless `[velocity] close_stale` is set, and even
     then a close is sent only through a backend's atomic fenced close whose
-    fence also covers children. Seeds' does not, so on seeds every proven
-    candidate is left unverified for manual review and nothing is written.
+    fence also covers children. Seeds requires a shared server that supports
+    both checks in the same transaction.
     """
     from . import crew_velocity as cv, ephemeral as eph
     root = Path(a.root)
@@ -20744,7 +20744,7 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
     tracker = _tracker(a)
     full_read = getattr(tracker, "stranded_read", None)
 
-    def read(item_id):
+    def read_item(item_id):
         if callable(full_read):
             # The exact full read: revision, blockers, parent-child dependents
             # and every comment, which the close read-back needs.
@@ -20780,6 +20780,25 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
     closer = getattr(tracker, "fenced_close", None) if cfg.velocity_close_stale else None
 
     def stale(rows):
+        candidates = [r["id"] for r in rows if r.get("id") in links]
+        lookup = getattr(tracker, "open_children", None)
+        counts = None
+        if callable(lookup) and candidates:
+            try:
+                counts = lookup(candidates).exact()
+            except Exception:  # An unavailable projection proves no child counts.
+                counts = {}
+
+        def read(item_id):
+            item = read_item(item_id)
+            # A partial graph read must never corroborate an empty show row.
+            # The transaction still checks exact membership at write time.
+            if counts is not None:
+                count = counts.get(item_id)
+                if type(count) is not int or count != item.open_children:
+                    return dataclasses.replace(item, open_children=None, closed_children=None)
+            return item
+
         checker = cv.StaleReady(
             root / "velocity" / "stale-ready.json", read, proof,
             scope_accepted=scope_accepted,
@@ -20788,7 +20807,7 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
             if callable(closer) else None,
             fences_children=getattr(tracker, "close_fence_covers_children", False) is True,
             log=lambda msg: print(f"  {msg}", file=sys.stderr))
-        return checker.sweep(r["id"] for r in rows if r.get("id") in links)
+        return checker.sweep(candidates)
 
     sources = cv.Sources(lanes=lanes, ready_rows=ready_rows, leads=leads,
                          repo_events=lambda repo, cutoff: cv.gh_repo_events(repo, cutoff),

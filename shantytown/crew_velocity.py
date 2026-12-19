@@ -22,9 +22,7 @@ Two rules govern every function in this module:
   The close is read back, and every uncertain step leaves the candidate in
   `unverified`, which the census exports for manual review.
 
-Comment churn counts PR conversation comments and review submissions. Inline
-review comments are not listed by the forge CLI read used here, so a review
-with many inline comments counts once: that coverage is partial.
+Comment churn counts conversation comments, reviews and inline comments.
 """
 from __future__ import annotations
 
@@ -179,6 +177,49 @@ def _iso(stamp: int) -> str:
     return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# The repository review-comment listing pages at most 100 rows.
+INLINE_PAGE = 100
+INLINE_PAGES = 5
+
+
+def gh_inline_comments(repo: str, cutoff: int, *, run=subprocess.run,
+                       timeout: float = 30) -> list[tuple[str, int]]:
+    """Inline (diff) review comments created in the six-hour comment window.
+
+    `gh pr list` returns reviews and conversation comments but not the comments
+    left on diff lines, so a review of twenty inline remarks counted once and
+    review churn read as calm. This reads the repository-wide listing newest
+    first, at most INLINE_PAGES pages; it stops at the first page that ends
+    before the window. Every page full and still inside the window is UNKNOWN,
+    never a capped count. Source IDs are GraphQL node IDs, the same namespace
+    as the other comment kinds, so repo_row's deduplication holds across them.
+    """
+    start = cutoff - COMMENT_COVERAGE_S
+    out = []
+    for page in range(1, INLINE_PAGES + 1):
+        try:
+            proc = run(["gh", "api", "--method", "GET", f"repos/{repo}/pulls/comments",
+                        "-f", "sort=created", "-f", "direction=desc",
+                        "-f", f"since={_iso(start)}", "-f", f"per_page={INLINE_PAGE}",
+                        "-f", f"page={page}"],
+                       capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Unknown(f"{repo}: inline comment read failed ({type(exc).__name__})") from None
+        if proc.returncode != 0:
+            raise Unknown(f"{repo}: inline comment read exited {proc.returncode}")
+        try:
+            rows = json.loads(proc.stdout)
+        except ValueError:
+            raise Unknown(f"{repo}: inline comment read returned non-JSON") from None
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise Unknown(f"{repo}: inline comment read returned a non-list")
+        stamps = [(row.get("node_id"), _stamp(row.get("created_at"))) for row in rows]
+        out.extend(stamps)
+        if len(rows) < INLINE_PAGE or min(stamp for _, stamp in stamps) <= start:
+            return out
+    raise Unknown(f"{repo}: inline comments exceed {INLINE_PAGES} pages")
+
+
 def gh_repo_events(repo: str, cutoff: int, *, run=subprocess.run, timeout: float = 30) -> dict:
     """Merged PRs over the baseline window and PR comments over six hours.
 
@@ -217,7 +258,8 @@ def gh_repo_events(repo: str, cutoff: int, *, run=subprocess.run, timeout: float
             comments.append((row.get("id") or row.get("url"), _stamp(row.get("createdAt"))))
         for row in pr.get("reviews") or []:
             comments.append((row.get("id"), _stamp(row.get("submittedAt"))))
-    if any(source is None for source, _ in comments):
+    comments.extend(gh_inline_comments(repo, cutoff, run=run, timeout=timeout))
+    if any(not isinstance(source, str) or not source for source, _ in comments):
         raise Unknown(f"{repo}: comment without a source ID")
     return repo_row(since, [_stamp(pr.get("mergedAt")) for pr in merged], comments, cutoff)
 

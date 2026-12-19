@@ -995,9 +995,15 @@ failed read writes `complete: false` instead, so the consumer drops the sample
 rather than alerting on a number nobody could read. The idle clock only
 advances on complete passes.
 
-PR comments are conversation comments and review submissions. The forge CLI
-read does not list inline review comments, so a review with many inline
-comments counts once: comment coverage is partial.
+PR comments include conversation comments, review submissions and inline
+review comments. The census reads up to five pages of 100 inline comments
+per repository. If it cannot cover the six-hour window, the census is incomplete.
+
+Seeds checks the full item’s child inventory against open-child counts in
+the shared and ephemeral graphs, in batches of 25 exact parent IDs. A timeout,
+partial response, 500-row cap, missing or shadowed parent, ambiguous child
+status or other incomplete count leaves all candidates in that lookup unverified.
+A count that disagrees with the full item read leaves that candidate unverified.
 
 A stale-ready candidate is a ready item with a PR recorded by one of its jobs.
 Every linked PR must have merged into `main` with an exact merge commit.

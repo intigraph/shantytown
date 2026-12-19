@@ -120,17 +120,24 @@ def test_gh_repo_events_reads_merges_reviews_and_comments():
     active = [{"number": 1, "comments": [{"id": "IC_1", "createdAt": _iso(NOW - 30)}],
                "reviews": [{"id": "PRR_1", "submittedAt": _iso(NOW - 20)},
                            {"id": "PRR_old", "submittedAt": _iso(NOW - 86400)}]}]
-    run = Run((0, json.dumps(merged)), (0, json.dumps(active)))
+    inline = [{"node_id": "PRRC_1", "created_at": _iso(NOW - 10)},
+              {"node_id": "PRRC_old", "created_at": _iso(NOW - 86400)}]
+    run = Run((0, json.dumps(merged)), (0, json.dumps(active)), (0, json.dumps(inline)))
     row = cv.gh_repo_events("o/r", NOW, run=run)
-    assert row["merges"] == [NOW - 60] and row["comments"] == [NOW - 20, NOW - 30]
-    assert all(call[:3] == ["gh", "pr", "list"] for call in run.calls)
+    assert row["merges"] == [NOW - 60] and row["comments"] == [NOW - 10, NOW - 20, NOW - 30]
+    assert all(call[:3] == ["gh", "pr", "list"] for call in run.calls[:2])
+    assert run.calls[2][:5] == ["gh", "api", "--method", "GET", "repos/o/r/pulls/comments"]
 
 
 @pytest.mark.parametrize("outputs", [
     [(1, "")],
     [(0, "not json")],
     [(0, json.dumps([{"number": n, "mergedAt": _iso(NOW)} for n in range(cv.PAGE_LIMIT)]))],
-    [(0, "[]"), (0, json.dumps([{"comments": [{"createdAt": _iso(NOW)}]}]))],
+    [(0, "[]"), (0, json.dumps([{"comments": [{"createdAt": _iso(NOW)}]}])), (0, "[]")],
+    [(0, "[]"), (0, "[]"), (1, "")],
+    [(0, "[]"), (0, "[]"), (0, "not json")],
+    [(0, "[]"), (0, "[]"), (0, json.dumps([{"created_at": _iso(NOW)}]))],
+    [(0, "[]"), (0, "[]"), (0, json.dumps([{"node_id": "PRRC_1", "created_at": "later"}]))],
 ])
 def test_gh_repo_events_partial_reads_are_unknown(outputs):
     with pytest.raises(cv.Unknown):
@@ -725,6 +732,10 @@ def test_shared_close_compares_exact_children_once(tmp_path, monkeypatch, change
         return subprocess.CompletedProcess(args, 0, "", "")
 
     tracker._bd_for = run
+    tracker._native_projection = True
+    tracker.prove_store = lambda: _Proof()
+    _children(monkeypatch, lambda _: [_parent("w-1")] + [
+        _child("w-1", c["id"], c["status"]) for c in children])
     for cycle in range(2):
         result = _bind(tmp_path, monkeypatch, tracker, close_stale=True, accepted=("w-2", "w-3"))
         assert result["unverified"] == int(change != "stable" and (change != "lost" or cycle == 0))
@@ -761,3 +772,166 @@ def test_matching_merge_alone_does_not_prove_scope(tmp_path, monkeypatch, accept
 def test_scope_acceptance_requires_an_exact_revision(tmp_path):
     with pytest.raises(config.ConfigError):
         _load(tmp_path, '[velocity]\naccepted_scope.x = { revision = true, proof = "x", children = [] }')
+
+
+# ---------------------------------------------------------------- inline comments
+
+def _inline_page(start, count, step=1):
+    return [{"node_id": f"PRRC_{start + i}", "created_at": _iso(NOW - start - i * step)}
+            for i in range(count)]
+
+
+def test_inline_comments_stop_at_the_first_page_that_leaves_the_window():
+    run = Run((0, json.dumps(_inline_page(0, cv.INLINE_PAGE))),
+              (0, json.dumps(_inline_page(100, cv.INLINE_PAGE, step=600))))
+    rows = cv.gh_inline_comments("o/r", NOW, run=run)
+    assert len(run.calls) == 2 and len(rows) == 2 * cv.INLINE_PAGE
+    assert [c[-1] for c in run.calls] == ["page=1", "page=2"]
+    assert f"since={_iso(NOW - cv.COMMENT_COVERAGE_S)}" in run.calls[0]
+    # Only the ones inside the window survive into the census row.
+    row = cv.repo_row(NOW - cv.MERGE_COVERAGE_S - 1, [], rows, NOW)
+    assert all(NOW - cv.COMMENT_COVERAGE_S < t <= NOW for t in row["comments"])
+
+
+def test_inline_comments_every_page_full_inside_the_window_is_unknown():
+    pages = [(0, json.dumps(_inline_page(n * 100, cv.INLINE_PAGE)))
+             for n in range(cv.INLINE_PAGES)]
+    run = Run(*pages)
+    with pytest.raises(cv.Unknown, match="pages"):
+        cv.gh_inline_comments("o/r", NOW, run=run)
+    assert len(run.calls) == cv.INLINE_PAGES
+
+
+def test_inline_comment_counted_once_across_listings():
+    comments = [("PRRC_1", NOW - 5), ("PRRC_1", NOW - 5), ("PRR_1", NOW - 5)]
+    row = cv.repo_row(NOW - cv.MERGE_COVERAGE_S - 1, [], comments, NOW)
+    assert row["comments"] == [NOW - 5, NOW - 5]
+
+
+# ---------------------------------------------------------------- open children
+
+class _Proof:
+    quipu_url = "http://quipu.invalid"
+    graph = "https://seeds.local/project/board"
+
+
+ITEM = "https://seeds.local/item/"
+G = _Proof.graph
+
+
+def _children(monkeypatch, rows=None, error=None):
+    from shantytown import seeds_plate
+    from shantytown.query_identity import read_headers
+    seen = []
+
+    def query(proof, text, timeout, **_kw):
+        seen.append((text, read_headers().get("X-Quipu-Operation")))
+        if error is not None:
+            raise error
+        return {"rows": rows(text) if callable(rows) else rows}
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    return seeds_plate, seen
+
+
+def _parent(ident, graph=G):
+    return {"kind": "parent", "parent": ITEM + ident, "graph": graph}
+
+
+def _child(ident, child, status, graph=G):
+    row = {"kind": "child", "parent": ITEM + ident, "graph": graph, "child": ITEM + child}
+    if status is not None:
+        row["status"] = status
+    return row
+
+
+def test_open_children_counts_exact_open_children_with_a_labelled_bounded_query(monkeypatch):
+    plate, seen = _children(monkeypatch, [
+        _parent("e-1"), _child("e-1", "c-1", "open"), _child("e-1", "c-2", "closed"),
+        _child("e-1", "c-3", "in_progress", graph=G + "#seeds-ephemeral"),
+        _parent("e-2"), _child("e-2", "c-4", "closed")])
+    assert plate.open_children(_Proof(), ["e-1", "e-2", "e-1"]) == {"e-1": 2, "e-2": 0}
+    (text, operation), = seen
+    assert operation == "velocity-open-children"
+    assert f"<{ITEM}e-1> <{ITEM}e-2>" in text
+    assert f"GRAPH <{G}>" in text and f"GRAPH <{G}#seeds-ephemeral>" in text
+    assert text.rstrip().endswith(f"LIMIT {plate.CHILD_ROW_LIMIT}")
+
+
+@pytest.mark.parametrize("rows", [
+    pytest.param([], id="parent-absent"),
+    pytest.param([_parent("e-1"), _parent("e-1", G + "#seeds-ephemeral")], id="parent-shadowed"),
+    pytest.param([_parent("e-1"), _child("e-1", "c-1", None)], id="child-without-status"),
+    pytest.param([_parent("e-1"), _child("e-1", "c-1", "in_pr")], id="child-status-unknown"),
+    pytest.param([_parent("e-1"), _child("e-1", "c-1", "open"), _child("e-1", "c-1", "closed")],
+                 id="child-status-ambiguous"),
+])
+def test_open_children_unknown_shapes_are_none_never_zero(monkeypatch, rows):
+    plate, _ = _children(monkeypatch, rows)
+    assert plate.open_children(_Proof(), ["e-1"]) == {"e-1": None}
+
+
+@pytest.mark.parametrize("rows", [
+    pytest.param([_parent("x-1")], id="unrequested-parent"),
+    pytest.param([_parent("e-1", "https://seeds.local/project/other")], id="foreign-graph"),
+    pytest.param([{"kind": "sibling", "parent": ITEM + "e-1", "graph": G}], id="unknown-row"),
+])
+def test_open_children_unexpected_rows_make_the_batch_unknown(monkeypatch, rows):
+    plate, _ = _children(monkeypatch, [_parent("e-2"), *rows])
+    assert plate.open_children(_Proof(), ["e-1", "e-2"]) == {"e-1": None, "e-2": None}
+
+
+@pytest.mark.parametrize("error", [TimeoutError("timed out"), OSError("reset"),
+                                   ValueError("plate query did not prove completeness")],
+                         ids=["timeout", "transport", "partial"])
+def test_open_children_failed_or_partial_reads_are_unknown(monkeypatch, error):
+    plate, _ = _children(monkeypatch, error=error)
+    assert plate.open_children(_Proof(), ["e-1"]) == {"e-1": None}
+
+
+def test_open_children_row_limit_is_unknown(monkeypatch):
+    rows = [_parent("e-1")] + [_child("e-1", f"c-{n}", "closed") for n in range(3)]
+    plate, _ = _children(monkeypatch, rows)
+    assert plate.open_children(_Proof(), ["e-1"], limit=4) == {"e-1": None}
+    assert plate.open_children(_Proof(), ["e-1"], limit=5) == {"e-1": 0}
+
+
+def test_open_children_batches_fail_independently(monkeypatch):
+    def rows(text):
+        if f"<{ITEM}p-0>" in text:
+            raise TimeoutError("first batch timed out")
+        return [_parent(f"p-{n}") for n in range(25, 30)]
+    plate, seen = _children(monkeypatch, rows)
+    found = plate.open_children(_Proof(), [f"p-{n}" for n in range(30)])
+    assert len(seen) == 2
+    assert all(found[f"p-{n}"] is None for n in range(25))
+    assert all(found[f"p-{n}"] == 0 for n in range(25, 30))
+
+
+@pytest.mark.parametrize("flag", [{"partial": True}, {"complete": False}, {"has_more": True}])
+def test_partial_child_response_never_proves_zero(monkeypatch, flag):
+    from shantytown import seeds_plate
+    monkeypatch.setattr(seeds_plate, "_query", lambda *_: {"rows": [_parent("e-1")], **flag})
+    assert seeds_plate.open_children(_Proof(), ["e-1"]) == {"e-1": None}
+
+
+def test_sd_open_children_without_remote_projection_is_unknown():
+    from shantytown.sd import SdTracker
+    tracker = SdTracker.__new__(SdTracker)
+    tracker._use_remote_projection = lambda: False
+    assert not tracker.open_children(["a", "b"]).complete
+    assert tracker.open_children([]).exact() == {}
+
+
+def test_sd_open_children_requires_every_parent_for_exact_counts(monkeypatch):
+    from shantytown.answer import PartialAnswer
+    from shantytown.sd import SdTracker
+    tracker = SdTracker.__new__(SdTracker)
+    tracker._use_remote_projection = lambda: True
+    tracker.prove_store = _Proof
+    tracker.timeout = 5
+    _children(monkeypatch, [_parent("e-1")])
+    assert tracker.open_children(["e-1", "e-1"]).exact() == {"e-1": 0}
+    partial = tracker.open_children(["e-1", "e-2"])
+    assert partial.at_least() == {"e-1": 0}
+    with pytest.raises(PartialAnswer):
+        partial.exact()
