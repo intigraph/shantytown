@@ -7960,6 +7960,9 @@ def _drain_events(a, discovery=None) -> int:
             rc = CANNOT_TELL
         observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)
                                            and not pe.is_ready_work(e)] + repairs)
+        landing_repairs = pe.landing_repairs(settled, observed_heads)
+        repairs.extend(landing_repairs.values())
+        refused_heads = set(landing_repairs)
         # Triage caps and terminal refusals are per head, for the PR's life: read
         # archived triage records too (aegis-wye3.2).
         jobs = eph.records(a.root, include_archive=True,
@@ -8111,6 +8114,8 @@ def _drain_events(a, discovery=None) -> int:
                 print(f"  superseded {label}: the PR has a newer head")
                 continue
             if ev["job"] in ("merge", "auto-merge"):
+                if (pe.scope(ev), ev["head"]) in refused_heads:
+                    continue
                 stale = _drain_event_pr_stale(ev, root=a.root if not a.dry_run else None)
                 if stale:
                     if not a.dry_run:
@@ -8183,7 +8188,10 @@ def _drain_events(a, discovery=None) -> int:
                         # Tier 3, not ready, or a lost execute reply: recorded
                         # with what was read back and never offered again.
                         if not a.dry_run:
-                            pe.settle(a.root, ev, error.outcome, time.time(), str(error))
+                            pe.settle(a.root, ev, error.outcome, time.time(), str(error),
+                                      triage=error.triage)
+                            if error.triage:
+                                refused_heads.add((pe.scope(ev), ev["head"]))
                         counts["landing"] += 1
                         print(f"  {error.outcome} {label}: {error}", file=sys.stderr)
                         continue
