@@ -759,7 +759,7 @@ class Requests:
             self._save(data)
             return True
 
-    def mark_refused(self, agent: str, reason: str, risks=()) -> bool:
+    def mark_refused(self, agent: str, reason: str, risks=(), *, expected: dict | None = None) -> bool:
         """Record WHY a pending cycle did not happen (aegis-7xptd5).
 
         Until this existed, a refused request and a cycle in flight were the same
@@ -775,6 +775,11 @@ class Requests:
         """
         with self._locked():
             data = self._load()
+            # A stop can cancel a request while its server is in preflight.
+            # Compare under the writer lock so a replacement cannot inherit it.
+            if expected is not None and (
+                    agent not in data or self._normalized(data[agent]) != expected):
+                return False
             record = data.get(agent)
             if not isinstance(record, dict):
                 # Bare-string records predate the dict form. Upgrade in place rather
@@ -808,25 +813,26 @@ class Requests:
         except OSError:
             return None
 
+    @staticmethod
+    def _normalized(value) -> dict:
+        # Records predating the quipu_nodes field, and the even older bare
+        # strings, must both keep reading. A handoff record is the LAST thing
+        # that may break on an upgrade: it is read exactly when an agent has
+        # already shed the context needed to reconstruct it.
+        d = (value if isinstance(value, dict)
+             else {"checkpoint": str(value), "checkpoint_bead": ""})
+        d.setdefault("checkpoint_bead", "")
+        d.setdefault("quipu_nodes", [])
+        # False, never absent: a record from before the field meant in-place.
+        d.setdefault("no_in_place", False)
+        d.setdefault("auto", False)
+        # None, never absent — so every reader tests one thing (is there a
+        # refusal?) and none of them has to branch on the record's vintage.
+        d.setdefault("refused", None)
+        return d
+
     def pending(self) -> dict:
-        # Old string entries remain readable after the record upgrade.
-        def norm(value):
-            # Records predating the quipu_nodes field, and the even older bare
-            # strings, must both keep reading. A handoff record is the LAST thing
-            # that may break on an upgrade: it is read exactly when an agent has
-            # already shed the context needed to reconstruct it.
-            d = (value if isinstance(value, dict)
-                 else {"checkpoint": str(value), "checkpoint_bead": ""})
-            d.setdefault("checkpoint_bead", "")
-            d.setdefault("quipu_nodes", [])
-            # False, never absent: a record from before the field meant in-place.
-            d.setdefault("no_in_place", False)
-            d.setdefault("auto", False)
-            # None, never absent — so every reader tests one thing (is there a
-            # refusal?) and none of them has to branch on the record's vintage.
-            d.setdefault("refused", None)
-            return d
-        return {agent: norm(value) for agent, value in self._load().items()}
+        return {agent: self._normalized(value) for agent, value in self._load().items()}
 
     def settle_fresh_session(self, agent: str, started_at: float) -> bool:
         """A NEW process for this agent serves a request made before it began.

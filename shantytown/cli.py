@@ -17202,7 +17202,11 @@ def _cycle_stop_refusal(a, agent_name) -> str:
     if getattr(a, "_automatic_cycle", False):
         stop = _stops(a).get(agent_name)
         if stop and not stop.reason.startswith(cycle_mod.CYCLE_REASON + ":"):
-            return "deliberately stopped; use `st agent new` to restart"
+            reason = "deliberately stopped; use `st agent new` to restart"
+            served = getattr(a, "_served_cycle_request", None)
+            if served is not None and not getattr(a, "_account_request_id", None):
+                _record_cycle_refusal(a.root, agent_name, reason, [], expected=served)
+            return reason
         if request_id := getattr(a, '_account_request_id', None):
             from .account_switch import Requests
             request = Requests(a.root).get(agent_name)
@@ -17215,11 +17219,11 @@ def _cycle_stop_refusal(a, agent_name) -> str:
     return ""
 
 
-def _record_cycle_refusal(root, agent, reason, risks):
+def _record_cycle_refusal(root, agent, reason, risks, *, expected=None):
     """A receipt failure must not hide or replace the already printed refusal."""
     from .cycle import Requests
     try:
-        Requests(root).mark_refused(agent, reason, risks)
+        Requests(root).mark_refused(agent, reason, risks, expected=expected)
     except OSError as error:
         print(f"  warning: could not save refusal receipt ({error}); "
               "cycle remains refused", file=sys.stderr)
@@ -17807,6 +17811,7 @@ def _serve_cycle_request(a, who: str, request: dict) -> int:
         **vars(a), "cmd": "cycle", "agent": who,
         "reason": request.get("checkpoint", ""), "self_": False,
         "serve_request": False, "_automatic_cycle": True,
+        "_served_cycle_request": request,
         "_runtime_update": bool(request.get("runtime_update")),
         "_runtime_update_key": (request.get("runtime_update") or {}).get("key"),
         "checkpoint_bead": request.get("checkpoint_bead", ""),

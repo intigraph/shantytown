@@ -320,8 +320,10 @@ Stop advice and self-feed stay silent so the pane can reach idle. A timeout,
 transport failure or indeterminate preflight is recorded as `unknown`; the
 original request stays pending for the next natural tend tick. The detached
 waiter returns rather than retrying an unknown preflight in a loop. No new
-retry map is created. Genuine refusals (including policy/governor refusals)
-are recorded as `refused` and remain terminal: tend archives the request in
+retry map is created. A deliberate stop before or during preflight refuses
+only the cycle request being served. The agent stays stopped and any replacement
+request remains pending. Tend records terminal refusals (including policy and
+governor refusals) as `refused`, archives the request in
 `notify/cycle-refusals.jsonl`, then withdraws it within one tick. The separate
 `notify/cycle-refusal-outbox.json` retains worker notification evidence until
 the pane accepts the refusal reason, blocking paths, and instructions to fix
