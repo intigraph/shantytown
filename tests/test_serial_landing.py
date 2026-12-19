@@ -411,7 +411,8 @@ def test_rank_by_priority_then_age_then_number_or_abort(tmp_path, monkeypatch, c
         assert capsys.readouterr().out.count("inspect PR #8: TimeoutError") == 2
 
 
-def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("mode", ["none", "non-author"])
+def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatch, capsys, mode):
     import subprocess
     from types import SimpleNamespace
     from shantytown import cli, work_item
@@ -419,15 +420,17 @@ def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatc
 
     root, _, launched = store
     forge = RankedForge()
+    if mode == "none":
+        forge.issue_comments = []
     stream = tmp_path / "events.jsonl"
     stream.write_text("")
     serial.admit(root, REPO, 7, HEAD, read=None, perform=lambda: pytest.fail("no proof"))
     monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
     monkeypatch.setattr(serial, "machine_read", lambda **kw: snapshot())
     monkeypatch.setattr(cli, "_gh_json", forge.gh)
-    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **kw: "non-author")
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **kw: mode)
     monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda _: (SimpleNamespace(verdict_graph="graph"), None))
-    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **kw: {"approved": True})
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **kw: {"approved": mode != "none"})
     monkeypatch.setattr(cli, "_drain_event_job_item", lambda *_: "it-1")
     monkeypatch.setattr(work_item, "exact", lambda *_: SimpleNamespace(priority=1))
     original = subprocess.run
