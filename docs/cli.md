@@ -350,6 +350,9 @@ retains the episode and count idle for more than 15 minutes. The duty metrics
 exporter publishes `shantytown_crew_idle_ready_over_15m` and its observation
 timestamp; continuously idle ready work also pages after 45 minutes (the 15
 minute threshold plus 30 minutes). Busy observations reset the episode.
+Tend checks Codex rollouts for the launched card before recovery and once after
+delivery, without waiting. Only a matching worker and serve marker in a user
+message on the same started turn confirms a start.
 A Codex serve without a matching turn-start receipt after 30 seconds becomes
 `START_UNACKNOWLEDGED`. On the next tend tick, if that crew pane remains idle
 with the same admitted work, tend re-serves that item through the normal input
