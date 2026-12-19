@@ -675,20 +675,6 @@ def refusal_notice(ev: dict, label: str, why: str) -> tuple[str, str]:
     return "spawn-refused:" + digest[:40], text
 
 
-def title_fixed_notice(ev: dict, label: str) -> tuple[str, str]:
-    """(delivery key, text) of the one notice for a head that failed only on
-    a title the PR has since fixed. One per (PR, head): a re-run of the job
-    replays the old title and fails under a new job id, so neither the key nor
-    the text (which the key binds) may carry job ids."""
-    digest = hashlib.sha256(json.dumps(
-        [ev.get("forge") or "github", ev["repo"], ev["pr"], ev["head"]]).encode()).hexdigest()
-    text = (f"{label} on {ev['item']}: CI failed only on the PR title, and the title "
-            "now passes; the next edited/synchronize event re-runs CI. Rerunning the "
-            "failed job replays the old title, so no job was rerun and no repair was "
-            "recruited. A later run that fails outside the title step is repaired as usual.")
-    return "title-fixed:" + digest[:40], text
-
-
 def first_refused(root) -> dict[str, float]:
     """event_id -> when it was first left pending, the clock PENDING_TTL_S runs on."""
     out: dict[str, float] = {}

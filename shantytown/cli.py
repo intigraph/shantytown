@@ -4942,8 +4942,9 @@ def _spawn_review_mode(a, repo, *, reader=None, pr=None, head=None, gh=None, det
     return mode
 
 
-def _spawn_record_landing(root, name, outcome):
-    """Keep the APPROVE's arm outcome in the job record. Never raises.
+def _spawn_record_landing(root, name, outcome, *, field="landing"):
+    """Keep the APPROVE's arm outcome (or a refused fix round, under `field`)
+    in the job record. Never raises.
 
     It lived only in the result summary, so when the item comment failed the
     record could not say whether the arm ran or why it refused.
@@ -4953,7 +4954,7 @@ def _spawn_record_landing(root, name, outcome):
         with eph.lock(root):
             current = eph.read(root, name)
             if current is not None:
-                current["landing"] = outcome
+                current[field] = outcome
                 eph.write(root, current)
     except Exception:  # noqa: BLE001 - recording never costs the job its report
         pass
@@ -6000,6 +6001,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else [])]).strip()
                 if refused:
                     problem = "; ".join(p for p in (problem, refused) if p)
+                    # A refused fix round needs a decision, so this result
+                    # still reaches a lead (eph.lifecycle_route).
+                    _spawn_record_landing(a.root, me, refused[:300], field="lifecycle_refusal")
             if job.get("job") == "review" and a.verdict == "approve":
                 cleared, uncleared = _spawn_clear_own_changes(job, a.head)
                 if cleared or uncleared:
@@ -8660,8 +8664,8 @@ def _drain_event_title_fixed(a, pe, ev, label, info) -> bool | None:
 
     None: not that case (or not provably), so the caller recruits as usual;
     a title that still fails the rule gets the usual repair (a retitle).
-    True: settled pe.TITLE_FIXED after the owner was told once per (PR, head).
-    False: the notice is UNKNOWN; the event stays pending and is offered again.
+    True: settled pe.TITLE_FIXED, with no notice to anyone: nothing needs a
+    decision, and a lead told "CI will re-run" spent its turns watching CI.
 
     No job is rerun: a rerun replays the original event payload, title
     included, and fails again under a new job id (#1419, run 49976197149)."""
@@ -8681,10 +8685,6 @@ def _drain_event_title_fixed(a, pe, ev, label, info) -> bool | None:
     if a.dry_run:
         print(f"  would settle {label}: {detail}")
         return True
-    key, text = pe.title_fixed_notice(ev, label)
-    if not _drain_event_lead_notice(a, ev, label, key, text, "title-fixed notice"):
-        print(f"  pending {label}: {detail}; notice UNKNOWN, offered again", file=sys.stderr)
-        return False
     pe.settle(a.root, ev, pe.TITLE_FIXED, time.time(), detail)
     print(f"  settled {label} {pe.TITLE_FIXED}: {detail}")
     return True
@@ -9147,6 +9147,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                                   *([refused] if refused else [])]).strip()
                             if refused:
                                 problems.append(f"{rec['name']}: {refused}")
+                                _spawn_record_landing(a.root, rec['name'], refused[:300],
+                                                      field="lifecycle_refusal")
                         if verified and verdict == 'approve':
                             cleared, uncleared = _spawn_clear_own_changes(
                                 rec, result['review']['head'])
@@ -9161,6 +9163,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                 detail = f"auto-merge unproved ({type(error).__name__}: {str(error)[:240]})"
                                 summary += "\n\n" + detail
                                 problems.append(f"{rec['name']}: {detail}")
+                                # A refused landing needs a lead's decision.
+                                _spawn_record_landing(a.root, rec['name'], {
+                                    "state": "unproved", "head": result["review"]["head"],
+                                    "error": detail})
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary

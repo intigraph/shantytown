@@ -4536,6 +4536,39 @@ def result_recipient(rec: dict, *, card_of=None, is_up=None,
     return admin, f"spawner {spawner} is down; routed to the administrator"
 
 
+#: Jobs the PR lifecycle drives: a review verdict, a landing and a CI repair.
+#: Their results already act on the PR in code (an APPROVE arms the merge, a
+#: REQUEST-CHANGES dispatches the fix round, the drain recruits the next job).
+#: Leads were woken for every one of them anyway and spent turns re-verifying
+#: approvals, re-reading heads and waiting on CI that nothing asked them to do.
+LIFECYCLE_JOBS = ("review", "merge", "triage")
+#: Where a lifecycle result goes: nowhere but its record, the lead, or the
+#: administrator.
+LIFECYCLE, TO_LEAD, TO_ADMINISTRATOR = "lifecycle", "lead", "administrator"
+
+
+def lifecycle_route(rec: dict) -> str | None:
+    """How a PR-lifecycle job's result is routed; None for every other job.
+
+    A lead hears only what needs its decision: the review cap is exhausted, the
+    job ended BLOCKED, the landing was refused, or the fix round was refused. A
+    job that FAILED (crashed, timed out, never reported) is a fleet-health fact
+    for the administrator, not a PR decision for a lead. Everything else is
+    consumed by the lifecycle and kept on the item and in the job ledger."""
+    if rec.get("job") not in LIFECYCLE_JOBS:
+        return None
+    if rec.get("review_capped") or rec.get("lifecycle_refusal"):
+        return TO_LEAD
+    if (rec.get("landing") or {}).get("state") == "unproved":
+        return TO_LEAD
+    verdict = (rec.get("result") or {}).get("verdict")
+    if verdict == "blocked":
+        return TO_LEAD
+    if verdict == "failed":
+        return TO_ADMINISTRATOR
+    return LIFECYCLE
+
+
 def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
            wake=None, assignee_of=None) -> list[str]:
     """Tell whoever is waiting on the job (result_recipient) and the item. Each
@@ -4569,8 +4602,33 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     from .job_evidence import AUTHOR_WARNING, authorship_failure
     if authorship_failure(rec) and AUTHOR_WARNING not in text[:600]:
         text = AUTHOR_WARNING + " " + text
-    to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
-                               assignee_of=assignee_of)
+    route = lifecycle_route(rec)
+    if route == LIFECYCLE:
+        # The item comment (or the posted evidence item) and the ledger are the
+        # record; no stop event and no wake. Only when that record could not be
+        # written does the administrator get the result, so it is never lost.
+        recorded = receipt.get("state") == "posted"
+        if not recorded and not alert and not receipt:
+            try:
+                comment(rec["item"], text)
+                recorded = True
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"item comment NOT written ({type(exc).__name__}: {str(exc)[:120]})")
+        if recorded:
+            return problems
+        to, why = rec["administrator"], "PR lifecycle result with no item record"
+        try:
+            persist_event(to=to, frm=rec["name"], reason=RESULT_REASON, rose=True,
+                          item=rec["item"], item_status=None, detail=f"({why}) {text}"[:600],
+                          key=f"ephemeral:{rec['name']}:result")
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"result event for {to} NOT written ({type(exc).__name__})")
+        return problems
+    if route == TO_ADMINISTRATOR:
+        to, why = rec["administrator"], ""
+    else:
+        to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
+                                   assignee_of=assignee_of)
     if rec.get("review_capped"):
         # A worker can request the review but cannot restart the automatic loop.
         try:
