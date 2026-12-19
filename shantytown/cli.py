@@ -6077,15 +6077,25 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             body_file = getattr(a, "pr_body_file", None)
             if not result.get("pr"):
                 # aegis-b3d9: unfinished work is a pushed branch, not a PR. The
-                # PR opens when the job ends DONE, titled from its own commit.
+                # PR opens when the job ends DONE, with the title and body
+                # declared here, else titled from its own commits.
                 if title is not None or body_file is not None:
-                    result["metadata_deferred"] = "no PR yet; it opens when this job reports done"
+                    from .task_checkpoint import declare_metadata
+                    body = None
+                    if body_file is not None:
+                        body = (sys.stdin.read(70000) if str(body_file) == "-"
+                                else body_file.read_text(encoding="utf-8")[:70000])
+                    try:
+                        declare_metadata(rec, title, body)
+                        result["metadata_deferred"] = ("no PR yet; it opens with this title and "
+                                                       "body when this job reports done")
+                    except eph.Refused as error:
+                        result["metadata_refused"] = str(error)[:300]
                 # Leave a job-bound branch receipt for the supervisor, so the
                 # ending comment and a respawn name this pushed head even if the
                 # ending's own checkpoint is later refused.
-                from .publication_receipt import submit
-                receipt = {k: result[k] for k in ("repo", "pr", "branch", "head", "verified", "branch_only")}
-                result["publication_record"] = submit(a.root, me, receipt, rec["workspace"])
+                from .publication_receipt import receipt_of, submit
+                result["publication_record"] = submit(a.root, me, receipt_of(result), rec["workspace"])
                 print(json.dumps(result))
                 return OK
             if title is not None or body_file is not None:
@@ -6102,9 +6112,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     result = {**result, "metadata_refused": str(error)[:300]}
             # The controller ledger is read-only inside source-job sandboxes.
             # Leave acknowledgement and refusal cleanup to the supervisor.
-            from .publication_receipt import submit
-            receipt = {k: v for k, v in result.items() if k not in ("metadata", "metadata_refused", "redacted")}
-            result["publication_record"] = submit(a.root, me, receipt, rec["workspace"])
+            from .publication_receipt import receipt_of, submit
+            result["publication_record"] = submit(a.root, me, receipt_of(result), rec["workspace"])
             print(json.dumps(result))
             return OK
         if a.merge:

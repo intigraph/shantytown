@@ -181,28 +181,97 @@ def final_metadata(rec, head, summary):
 
     DONE jobs whose own --publish never landed ended as WIP drafts that no title
     check accepts, so CI never ran and each PR needed a hand retitle. Refuse
-    rather than invent a title: the most release-significant conventional
-    subject the job committed is the one that describes the PR (pr_title). The
-    automatic snapshot commit on top of a finished change must not hide it and
-    strand the WIP draft.
+    rather than invent a title. A title and body the job declared with
+    --publish --pr-title/--pr-body-file come first: two safety and quota fixes
+    opened titled after an incidental test-fixture commit, because the newest
+    subject of equal significance won. Without a declaration, the most
+    release-significant conventional subject the job committed describes the
+    PR (pr_title). The automatic snapshot commit on top of a finished change
+    must not hide it and strand the WIP draft.
     """
     ws = rec.get('workspace')
     if not ws or preflight.git(ws, 'rev-parse', 'HEAD') != head:
         raise eph.Refused('checkpoint HEAD differs from tested commit')
-    base = rec.get('worktree_base_sha')
-    span = f'{base}..{head}' if base else head
-    subjects = preflight.git(ws, 'log', '--format=%s', '-n', '50', span).splitlines()
-    title = pr_title(subjects)
+    declared_title, declared_body = declared_metadata(rec)
+    title = declared_title
+    if not title:
+        base = rec.get('worktree_base_sha')
+        span = f'{base}..{head}' if base else head
+        subjects = preflight.git(ws, 'log', '--format=%s', '-n', '50', span).splitlines()
+        title = pr_title(subjects)
     if not CONVENTIONAL.fullmatch(title):
         raise eph.Refused('DONE publication refused: head commit subject is not a conventional '
                           'type(scope): summary title; commit the finished change with one')
-    body = (summary or '').strip()
+    body = (declared_body or summary or '').strip()
     if not body:
         raise eph.Refused('DONE publication refused: the result summary is empty')
     return title, body
 
 
 METADATA_BODY_MAX = 60000
+DECLARED_FILE = '.work/pr-metadata.json'
+_DECLARED_MAX = 70000
+
+
+def declare_metadata(rec, title, body):
+    """Keep the title/body a job declared before its PR exists, for the DONE ending.
+
+    --publish before the PR opens used to answer "metadata_deferred" and then
+    drop the title and body, so the PR opened titled from a commit subject.
+    The ledger is read-only inside the sandbox; like the publication receipt,
+    the declaration lives in the job's own .work. A later declaration replaces
+    only the fields it names."""
+    import json
+    import os
+    import tempfile
+    if title is not None and not CONVENTIONAL.fullmatch(title):
+        raise eph.Refused('PR title must be a conventional type(scope): summary title')
+    if body is not None and (not body.strip() or len(body.encode()) > METADATA_BODY_MAX):
+        raise eph.Refused('PR body must be nonempty and at most 60000 bytes')
+    old_title, old_body = declared_metadata(rec)
+    doc = {'job': rec['name'], 'title': title if title is not None else old_title,
+           'body': body if body is not None else old_body}
+    path = Path(rec['workspace']) / DECLARED_FILE
+    path.parent.mkdir(exist_ok=True)
+    if path.parent.is_symlink():
+        raise eph.Refused('PR metadata directory is a symlink')
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.pr-metadata-')
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(doc, stream)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return str(path)
+
+
+def declared_metadata(rec):
+    """The (title, body) this job declared, each None when absent or unusable.
+
+    The supervisor reads this from a job-writable tree: no symlinks, a size
+    bound, this job's name, and a conventional title, or it is ignored. The
+    sanitizer still scans whatever is used before any forge write."""
+    import json
+    import os
+    ws = rec.get('workspace')
+    if not ws:
+        return None, None
+    path = Path(ws) / DECLARED_FILE
+    try:
+        if path.parent.is_symlink():
+            return None, None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as stream:
+            raw = stream.read(_DECLARED_MAX + 1)
+        doc = json.loads(raw) if len(raw) <= _DECLARED_MAX else None
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(doc, dict) or doc.get('job') != rec.get('name'):
+        return None, None
+    title, body = doc.get('title'), doc.get('body')
+    title = title.strip() if isinstance(title, str) and CONVENTIONAL.fullmatch(title.strip()) else None
+    body = body if isinstance(body, str) and body.strip() else None
+    return title, body
 
 
 def _sanitize(api, repo, forge, fields):

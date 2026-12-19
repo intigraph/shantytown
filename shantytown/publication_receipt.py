@@ -11,6 +11,17 @@ import tempfile
 from . import ephemeral as eph
 
 FILE = '.work/publication-receipt.json'
+KEYS = frozenset({'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only',
+                  'authorship'})
+
+
+def receipt_of(result):
+    """The publication fields of a --publish result, without its diagnostics.
+
+    The result also reports metadata outcomes (title_kept, redacted, ...). Two
+    corrected --publish calls in a row were refused as an invalid receipt,
+    though the push succeeded, because a kept-title note rode into the receipt."""
+    return {key: value for key, value in result.items() if key in KEYS}
 
 
 def _bound_api(rec):
@@ -87,7 +98,7 @@ def submit(root, name, receipt, workspace):
     rec = eph.read(root, name)
     _bound(rec, name, workspace)
     if (not isinstance(receipt, dict)
-            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only', 'authorship'}
+            or set(receipt) - KEYS
             or not isinstance(receipt.get('authorship', ''), str)
             or receipt.get('verified') is not True
             or not isinstance(receipt.get('head'), str)
@@ -145,7 +156,7 @@ def merge(root, name, *, api=None):
     if isinstance(receipt, dict) and _branch_only(receipt, name):
         return _merge_branch(root, name, rec, receipt, api=api)
     if (not isinstance(receipt, dict)
-            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only', 'authorship'}
+            or set(receipt) - KEYS
             or not isinstance(receipt.get('authorship', ''), str)
             or receipt.get('repo') != rec.get('repo') or not rec.get('repo')
             or type(receipt.get('pr')) is not int or receipt['pr'] < 1
