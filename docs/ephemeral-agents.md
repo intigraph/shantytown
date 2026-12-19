@@ -626,6 +626,16 @@ item claimed. Each requeue increments `attempts` and updates `last_reason`
 on the same ticket. It leaves no job record, evidence or result notification
 and starts no six-hour recruitment backoff.
 
+A requeued launch keeps every admission override the caller gave, with its
+reason: `--despite-landed`, `--despite-governor`, `--despite-credential`,
+`--despite-publication`, `--despite-red-base`, `--despite-blocker` and
+`--despite-live`. The drain re-evaluates the retry with them. Both the requeue
+line and the drain's launch line name the original reasons. Without the
+overrides, a launch requeued for busy admission was then refused on the gate
+the caller had overridden. A queued launch that never carried an override is
+still refused. A closed item's ticket is dropped unless it carries
+`--despite-blocker`.
+
 A requeued launch that already cut its worktree keeps its name held in
 `ephemeral/held-names/` until that tree and its `wt/<name>` branch are both
 gone. Without the hold, the next launch could take the name and reuse the
@@ -2633,6 +2643,14 @@ the shared controller ledger lock. At report handling or the next tend pass, the
 supervisor checks the job, repository, PR, branch, local HEAD and fresh remote
 head against its ledger before recording the publication under the ledger lock.
 A mismatched receipt is retained for inspection without changing the ledger.
+The supervisor binds the remote head it re-reads, not the job's cached receipt
+head. A job may push again after its tested head, for example a docs commit
+after the fix. When the remote head fast-forwards from the receipt head and is
+in the job's checkout, the supervisor records the remote head. It also records
+`tested_head` and a `delta` that lists the commits, the files and whether the
+change is docs-only. The note names both heads and says `docs-only delta` or
+`UNTESTED code delta`. Any other remote head is refused, and the refusal names
+both SHAs.
 The supervisor clears any earlier publication refusal only when it records the
 verified receipt; the publishing job does not mutate the controller ledger after
 a successful push. Pending receipt delivery alone does not make a verified

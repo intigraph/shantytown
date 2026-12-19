@@ -1673,3 +1673,94 @@ def test_declared_scope_change_may_retitle_with_an_equal_type(source, monkeypatc
     writes.clear()
     got = checkpoint.update_metadata(rec, receipt, FEAT.replace('measure', 'time'), None, api=api)
     assert writes == [] and 'title_kept' in got
+
+
+def _fix_then_push(source, monkeypatch, later):
+    """Focused fix A is pushed and its receipt submitted; the job then commits
+    `later` and pushes that head B to its own branch."""
+    from shantytown import publication_receipt
+    root, ws, rec = source
+    remote = _github_origin(ws, rec['repo'], monkeypatch)
+    (ws / 'module.py').write_text('fixed\n')
+    git(ws, 'commit', '-qam', 'fix(module): tested change')
+    a = git(ws, 'rev-parse', 'HEAD')
+    git(ws, 'push', '-q', 'origin', f"{a}:refs/heads/wt/{rec['name']}")
+    publication_receipt.submit(root, rec['name'], {
+        'repo': rec['repo'], 'pr': None, 'branch': f"wt/{rec['name']}", 'head': a,
+        'verified': True, 'branch_only': True}, ws)
+    (ws / later).write_text('later\n')
+    git(ws, 'add', later)
+    git(ws, 'commit', '-qm', 'docs: note the change')
+    b = git(ws, 'rev-parse', 'HEAD')
+    git(ws, 'push', '-q', 'origin', f"{b}:refs/heads/wt/{rec['name']}")
+    return root, ws, rec, remote, a, b
+
+
+@pytest.mark.parametrize('later,docs_only', [('NOTES.md', True), ('extra.py', False)])
+def test_receipt_binds_the_pushed_remote_head_and_states_the_delta(source, monkeypatch, later, docs_only):
+    """A docs push after the tested fix: the ending binds the remote head, never
+    the cached tested one, and records tested vs published and the delta kind."""
+    from shantytown import publication_receipt
+    root, ws, rec, _, a, b = _fix_then_push(source, monkeypatch, later)
+    note = publication_receipt.merge(root, rec['name'])
+    assert note.startswith(f"branch checkpoint recorded: wt/{rec['name']} at {b}")
+    assert f'tested head {a}, published head {b}: 1 commit(s) after the tested head' in note
+    assert ('docs-only delta: NOTES.md' if docs_only else 'UNTESTED code delta: extra.py') in note
+    saved = eph.read(root, rec['name'])['branch_checkpoint']
+    assert saved['head'] == b and saved['tested_head'] == a
+    assert saved['delta'] == {'delta_commits': 1, 'delta_files': [later], 'docs_only': docs_only}
+    assert publication_receipt.merge(root, rec['name']) is None
+
+
+@pytest.mark.parametrize('remote_state', ['older', 'diverged'])
+def test_stale_cached_receipt_head_is_refused_naming_both_heads(source, monkeypatch, remote_state):
+    """The receipt names a head the remote branch does not fast-forward from."""
+    import json
+    from shantytown import publication_receipt
+    root, ws, rec, remote, a, b = _fix_then_push(source, monkeypatch, 'NOTES.md')
+    path = ws / publication_receipt.FILE
+    doc = json.loads(path.read_text())
+    if remote_state == 'older':
+        # The cached receipt is newer than what the branch actually holds.
+        doc['publication']['head'] = b
+        git(ws, 'push', '-q', '--force', 'origin', f"{a}:refs/heads/wt/{rec['name']}")
+        published, cached = a, b
+    else:
+        git(ws, 'checkout', '-q', '--detach', rec['worktree_base_sha'])
+        (ws / 'other.py').write_text('elsewhere\n')
+        git(ws, 'add', 'other.py')
+        git(ws, 'commit', '-qm', 'chore: unrelated')
+        published = git(ws, 'rev-parse', 'HEAD')
+        git(ws, 'checkout', '-q', f"wt/{rec['name']}")
+        git(ws, 'push', '-q', '--force', 'origin', f"{published}:refs/heads/wt/{rec['name']}")
+        cached = a
+    path.write_text(json.dumps(doc))
+    with pytest.raises(eph.Refused, match='remote head read-back differs') as refused:
+        publication_receipt.merge(root, rec['name'])
+    assert cached in str(refused.value) and published in str(refused.value)
+    assert not eph.read(root, rec['name']).get('branch_checkpoint')
+
+
+def test_pr_receipt_binds_the_forge_head_after_a_docs_push(source, monkeypatch):
+    """An existing-PR receipt at the tested head; the PR branch then gained a
+    docs commit. The recorded publication is the forge head, delta stated."""
+    from shantytown import publication_receipt
+    root, ws, rec, _, a, b = _fix_then_push(source, monkeypatch, 'NOTES.md')
+    branch = f"wt/{rec['name']}"
+    publication_receipt.submit(root, rec['name'], {
+        'repo': rec['repo'], 'pr': 7, 'branch': branch, 'head': a, 'verified': True}, ws)
+    monkeypatch.setattr('shantytown.code_change.opened', lambda *a, **k: None)
+    pr = {'number': 7, 'head': {'sha': b, 'ref': branch, 'repo': {'full_name': rec['repo']}}}
+    note = publication_receipt.merge(root, rec['name'], api=lambda path: pr)
+    assert note.startswith('publication recorded; ')
+    assert f'tested head {a}, published head {b}' in note and 'docs-only delta' in note
+    pub = eph.read(root, rec['name'])['publication']
+    assert pub['head'] == b and pub['tested_head'] == a and pub['delta']['docs_only'] is True
+    # A forge head that is not a fast-forward of the tested head is refused.
+    pr['head']['sha'] = rec['worktree_base_sha']
+    current = eph.read(root, rec['name'])
+    current.pop('publication')
+    eph.write(root, current)
+    with pytest.raises(eph.Refused, match='remote head read-back differs') as refused:
+        publication_receipt.merge(root, rec['name'], api=lambda path: pr)
+    assert a in str(refused.value) and rec['worktree_base_sha'] in str(refused.value)
