@@ -168,6 +168,10 @@ def admit(root, repo, pr, head, *, read, perform, dry_run=False, machine=None, s
                         machine(state.get("serving")) if callable(machine) else None)
             if callable(machine) and isinstance(snapshot, dict):
                 state["serving"] = snapshot.get("witness")
+        except EvidenceUnknown as exc:
+            if not dry_run:
+                _save(path, state)
+            return "approved-waiting", f"approved-waiting: machine UNKNOWN ({exc})"
         except Exception:
             snapshot = None
         why = (decision(repo, None, None, snapshot) if selected is not None
@@ -215,6 +219,15 @@ _QUEUE = '''query { repository(owner:"intigraph",name:"quipu") {
  } } } }'''
 
 
+class EvidenceUnknown(ValueError):
+    """A bounded diagnostic from local checks. Never include external values."""
+
+
+def _diagnostic(exc):
+    # Arbitrary reader exceptions can include URLs, credentials or response bodies.
+    return str(exc) if isinstance(exc, EvidenceUnknown) else type(exc).__name__
+
+
 def _http_json(url, *, authorization=None):
     headers = {"Accept": "application/json, text/plain", "Cache-Control": "no-cache"}
     if authorization:
@@ -224,10 +237,10 @@ def _http_json(url, *, authorization=None):
         if urllib.parse.urlsplit(url).path == '/metrics':
             body = response.read(1024 * 1024 + 1)
             if len(body) > 1024 * 1024:
-                raise ValueError('current process metrics coverage UNKNOWN')
+                raise EvidenceUnknown('current process metrics coverage UNKNOWN')
             rows = re.findall(rb'^process_start_time_seconds ([0-9.eE+-]+)$', body, re.MULTILINE)
             if len(rows) != 1:
-                raise ValueError('current process identity UNKNOWN')
+                raise EvidenceUnknown('current process identity UNKNOWN')
             return {'process_start_time_seconds': float(rows[0])}
         return json.load(response)
 
@@ -243,11 +256,16 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
     metrics_url = os.environ.get('SHANTY_SERIAL_METRICS_URL', '').rstrip('/')
     password_file = os.environ.get('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE', '')
     hold_file = os.environ.get('SHANTY_SERIAL_HOLD_FILE', '')
-    if not all((serving_url, metrics_url, password_file, hold_file)):
-        raise ValueError('serial machine reader coordinates UNKNOWN')
+    missing = [key for key, value in (
+        ('QUIPU_SERVER', serving_url), ('SHANTY_SERIAL_METRICS_URL', metrics_url),
+        ('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE', password_file),
+        ('SHANTY_SERIAL_HOLD_FILE', hold_file),
+    ) if not value]
+    if missing:
+        raise EvidenceUnknown('missing reader coordinates: ' + ', '.join(missing))
     if any(urllib.parse.urlsplit(url).scheme not in ('http', 'https')
            or not urllib.parse.urlsplit(url).hostname for url in (serving_url, metrics_url)):
-        raise ValueError('invalid machine reader coordinates')
+        raise EvidenceUnknown('invalid machine reader coordinates')
     hold_path = Path(hold_file).expanduser()
     # lstat preserves dangling holds and propagates permission errors as UNKNOWN.
     try:
@@ -260,19 +278,17 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
         row = gh(f'repos/{REPO}/commits/main')
         sha = row.get('sha')
         if not isinstance(sha, str) or not SHA.fullmatch(sha):
-            raise ValueError('main SHA UNKNOWN')
+            raise EvidenceUnknown('main SHA UNKNOWN')
         prs = gh(f'repos/{REPO}/commits/{sha}/pulls?per_page=100')
-        if (not isinstance(prs, list) or len(prs) >= 100
-                or not any(p.get('merged_at') and p.get('merge_commit_sha') == sha
-                           and (p.get('base') or {}).get('ref') == 'main'
-                           and ((p.get('base') or {}).get('repo') or {}).get('full_name') == REPO
-                           for p in prs)):
-            raise ValueError('last main merge UNKNOWN')
+        if not isinstance(prs, list) or len(prs) >= 100:
+            raise EvidenceUnknown('incomplete main PR coverage')
         matching = [p for p in prs if p.get('merged_at') and p.get('merge_commit_sha') == sha
                     and (p.get('base') or {}).get('ref') == 'main'
                     and ((p.get('base') or {}).get('repo') or {}).get('full_name') == REPO]
+        if not matching:
+            raise EvidenceUnknown('no matching merged PR for main')
         if len(matching) != 1:
-            raise ValueError('last merge PR ambiguous')
+            raise EvidenceUnknown('last merge PR ambiguous')
         merged_pr.update(matching[0])
         return sha
     merge = main()
@@ -284,7 +300,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
     live_start = current_process()
     credential = Path(password_file).expanduser().read_text().strip()
     if not credential:
-        raise ValueError('metrics credential UNKNOWN')
+        raise EvidenceUnknown('metrics credential UNKNOWN')
     authorization = 'Basic ' + base64.b64encode(('aegis:' + credential).encode()).decode()
     def sample(query, at):
         payload = get(metrics_url + '/api/v1/query?' + urllib.parse.urlencode(
@@ -294,10 +310,10 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
         if (payload.get('status') != 'success' or payload.get('warnings')
                 or data.get('resultType') != 'vector' or not isinstance(rows, list) or len(rows) != 1
                 or (rows[0].get('metric') or {}).get('job') != 'quipu'):
-            raise ValueError('serving process UNKNOWN')
+            raise EvidenceUnknown('serving process UNKNOWN')
         stamp, value = rows[0]['value']
         if not math.isfinite(float(stamp)) or not -1 <= at-float(stamp) <= 90:
-            raise ValueError('metrics query stale')
+            raise EvidenceUnknown('metrics query stale')
         return float(value)
     def process():
         at = now()
@@ -306,7 +322,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
         # Instant-vector timestamps are evaluation time, not scrape time.
         scraped = sample('timestamp(' + query + ')', at)
         if not all(math.isfinite(v) for v in (at, start, scraped)) or not -1 <= at-scraped <= 90:
-            raise ValueError('serving process sample stale')
+            raise EvidenceUnknown('serving process sample stale')
         return at, start, scraped
     at, start, scraped = process()
     # A stable process cannot change its compiled git SHA. Re-read serving and
@@ -322,7 +338,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
     answer = run(['gh', 'api', 'graphql', '-f', 'query=' + query],
                  capture_output=True, text=True, timeout=60)
     if answer.returncode:
-        raise ValueError('queue UNKNOWN')
+        raise EvidenceUnknown('queue UNKNOWN')
     result = json.loads(answer.stdout)
     repository = (result.get('data') or {}).get('repository') or {}
     entries = ((repository.get('mergeQueue') or {}).get('entries') or {})
@@ -331,7 +347,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
             or not isinstance(nodes, list) or len(nodes) >= 100
             or entries.get('totalCount') != len(nodes)
             or (entries.get('pageInfo') or {}).get('hasNextPage') is not False):
-        raise ValueError('complete queue UNKNOWN')
+        raise EvidenceUnknown('complete queue UNKNOWN')
     queued = [dict(pr=n['pullRequest']['number'], head=n['pullRequest']['headRefOid']) for n in nodes]
     armed = []
     if automatic():
@@ -340,19 +356,19 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
         if (not isinstance(rows, list) or pulls.get("totalCount") != len(rows)
                 or (pulls.get("pageInfo") or {}).get("hasNextPage") is not False
                 or len({row["number"] for row in rows}) != len(rows)):
-            raise ValueError("complete arm coverage UNKNOWN")
+            raise EvidenceUnknown("complete arm coverage UNKNOWN")
         armed = [dict(pr=row["number"], head=row["headRefOid"]) for row in rows
                  if row["autoMergeRequest"] is not None]
     after_at, after_start, after_scraped = process()
     if after_start != start or after_at-at > 90:
-        raise ValueError('serving process changed or observation expired')
+        raise EvidenceUnknown('serving process changed or observation expired')
     live_after_start = current_process()
     after = get(serving_url + '/version')
     if before.get('git_sha') != after.get('git_sha') or main() != merge:
-        raise ValueError('serving or main SHA moved')
+        raise EvidenceUnknown('serving or main SHA moved')
     served = after.get('git_sha')
     if not isinstance(served, str) or not SHA.fullmatch(served):
-        raise ValueError('served SHA UNKNOWN')
+        raise EvidenceUnknown('served SHA UNKNOWN')
     # A recent scrape can still belong to the previous process. The first
     # observed SHA/start pair starts a durable 35-minute witness; neither age
     # nor two immediate version reads can substitute for that observation.
@@ -382,19 +398,19 @@ def candidate(row, base, *, gh, run, verdict, priority):
     path = f"repos/{REPO}/pulls/{pr}"
     info = gh(path)
     if info["number"] != pr or not SHA.fullmatch(info["head"]["sha"]):
-        raise ValueError("PR identity UNKNOWN")
+        raise EvidenceUnknown("PR identity UNKNOWN")
     if info["head"]["sha"] != head:
         return "head changed after approval"
     if info["state"] == "closed":
         return "closed"
     if info["state"] != "open" or type(info["draft"]) is not bool:
-        raise ValueError("PR state UNKNOWN")
+        raise EvidenceUnknown("PR state UNKNOWN")
     if info["draft"]:
         return "draft"
     if info["base"]["ref"] != "main" or info["base"]["sha"] != base:
-        raise ValueError("base changed")
+        raise EvidenceUnknown("base changed")
     if not info["head"]["ref"] or not isinstance(info["labels"], list):
-        raise ValueError("branch or labels UNKNOWN")
+        raise EvidenceUnknown("branch or labels UNKNOWN")
     if release_branch(info):
         return "release PR"
     if {label["name"].casefold() for label in info["labels"]} & {"hold", "do-not-merge"}:
@@ -402,12 +418,12 @@ def candidate(row, base, *, gh, run, verdict, priority):
     if info["auto_merge"] is not None:
         return "already armed"
     if info["mergeable_state"] in (None, "unknown"):
-        raise ValueError("merge state UNKNOWN")
+        raise EvidenceUnknown("merge state UNKNOWN")
     if info["mergeable_state"] != "clean":
         return "merge state not CLEAN"
     files = gh(path + "/files?per_page=100")
     if not isinstance(files, list) or not 0 < len(files) == info["changed_files"] < 100:
-        raise ValueError("file coverage UNKNOWN")
+        raise EvidenceUnknown("file coverage UNKNOWN")
     for file in files:
         names = [file["filename"]]
         if file["status"] == "renamed" or "previous_filename" in file:
@@ -416,25 +432,25 @@ def candidate(row, base, *, gh, run, verdict, priority):
             return ".github requires attended landing"
     events = gh(f"repos/{REPO}/issues/{pr}/events?per_page=100")
     if not isinstance(events, list) or len(events) >= 100:
-        raise ValueError("queue history UNKNOWN")
+        raise EvidenceUnknown("queue history UNKNOWN")
     if any(e["event"] == "removed_from_merge_queue" and e.get("commit_id") in (None, head)
            for e in events):
         return "dequeued head requires manual go"
     reviews = gh(path + "/reviews?per_page=100")
     if not isinstance(reviews, list) or len(reviews) >= 100:
-        raise ValueError("reviews UNKNOWN")
+        raise EvidenceUnknown("reviews UNKNOWN")
     signed = verdict(pr, info["node_id"], head)
     comments = eph.pr_comments(gh, REPO, pr)
     for comment in comments:
         first = comment["body"].split("\n", 1)[0].strip()
         if eph._VERDICT_COMMENT.fullmatch(first) and (
                 not comment.get("author_association") or not comment.get("created_at")):
-            raise ValueError("verdict comment UNKNOWN")
+            raise EvidenceUnknown("verdict comment UNKNOWN")
     rows = eph.review_verdicts(reviews, comments, signed)
     for entry in rows:
         stamp = datetime.fromisoformat(entry["at"])
         if stamp.tzinfo is None:
-            raise ValueError("approval time UNKNOWN")
+            raise EvidenceUnknown("approval time UNKNOWN")
         entry["at"] = stamp.astimezone(timezone.utc).isoformat(timespec="microseconds")
     if signed.get("blocking") or eph.outstanding_change_request(head, rows):
         return "outstanding REQUEST CHANGES"
@@ -449,14 +465,14 @@ def candidate(row, base, *, gh, run, verdict, priority):
                  capture_output=True, text=True, timeout=60)
     buckets = json.loads(checks.stdout)
     if not isinstance(buckets, list) or not buckets:
-        raise ValueError("required checks UNKNOWN")
+        raise EvidenceUnknown("required checks UNKNOWN")
     if any(check["bucket"] != "pass" for check in buckets):
         return "required checks not green"
     if checks.returncode:
-        raise ValueError("required checks UNKNOWN")
+        raise EvidenceUnknown("required checks UNKNOWN")
     rank = priority(pr)
     if type(rank) is not int or rank < 0:
-        raise ValueError("item priority UNKNOWN")
+        raise EvidenceUnknown("item priority UNKNOWN")
     return rank, latest, pr
 
 
@@ -468,6 +484,7 @@ def drain(root, *, machine, inspect, arm, log=print):
 
     rows = []
     reported = set()
+    stage = "state"
 
     def report(row, reason):
         reported.add(row["pr"])
@@ -479,10 +496,12 @@ def drain(root, *, machine, inspect, arm, log=print):
             rows = list(state["waiting"].values())
             if not rows:
                 return
+            stage = "machine"
             proof = machine(state["serving"])
             why = decision(REPO, None, None, proof)
             if isinstance(proof, dict) and proof.get("witness"):
                 state["serving"] = proof["witness"]
+                stage = "save witness"
                 _save(path, state)
             if why:
                 for row in rows:
@@ -491,6 +510,7 @@ def drain(root, *, machine, inspect, arm, log=print):
         ranked = []
         obsolete = []
         for row in rows:
+            stage = f"inspect PR #{row['pr']}"
             key = inspect(row, proof["merge_sha"])
             if isinstance(key, str):
                 report(row, "skipped: " + key)
@@ -498,6 +518,7 @@ def drain(root, *, machine, inspect, arm, log=print):
                     obsolete.append(row)
             else:
                 ranked.append((key, row))
+        stage = "ranking"
         if obsolete:
             with _locked(root) as path:
                 state = _read(path)
@@ -521,6 +542,7 @@ def drain(root, *, machine, inspect, arm, log=print):
                 return "selection changed"
 
         rows = [winner]
+        stage = "admission"
         outcome, line = arm(winner, selected)
         report(winner, outcome if outcome in {"merged", "enqueued", "auto-merge"}
                else "skipped: " + line)
@@ -529,6 +551,6 @@ def drain(root, *, machine, inspect, arm, log=print):
             log(f"serial-landing state UNKNOWN ({type(exc).__name__})")
         for row in rows:
             if row["pr"] not in reported:
-                report(row, f"skipped: UNKNOWN ({type(exc).__name__})")
+                report(row, f"skipped: UNKNOWN ({stage}: {_diagnostic(exc)})")
         if isinstance(exc, Exhausted):
             raise

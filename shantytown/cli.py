@@ -7511,7 +7511,7 @@ def _drain_serial(a):
     def priority(pr):
         item = _drain_event_job_item(a.root, dict(repo=repo, pr=pr, forge="github"))
         if not item:
-            raise ValueError("serial item UNKNOWN")
+            raise serial.EvidenceUnknown("serial item UNKNOWN")
         return exact(_tracker(a), item).priority
 
     def verdict(pr, node_id, head):
@@ -7519,7 +7519,7 @@ def _drain_serial(a):
             return {}
         proof = _spawn_verdict_approval(a, repo, pr, node_id, head)
         if proof is None:
-            raise ValueError("signed verdict UNKNOWN")
+            raise serial.EvidenceUnknown("signed verdict UNKNOWN")
         return proof
 
     def arm(row, selected):

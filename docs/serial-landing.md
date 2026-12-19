@@ -43,7 +43,12 @@ first), then oldest latest approval, then lowest PR number. The latest ephemeral
 verdict must approve the current head, with no outstanding change request.
 The PR must be clean with green required checks. Holds, release branches,
 changes under `.github/` and dequeued heads require separate handling.
-An unknown read stops selection. The drain logs decisions with PR and head,
+An unknown read stops selection. Skip messages identify the failed stage.
+A machine failure affects all waiting heads. Check any named missing settings
+in the drain environment. If no merged PR matches main, verify that GitHub
+associates the exact main commit with a merged PR targeting this repository's
+main branch. An inspection failure names the PR that interrupted ranking.
+The drain retains the waiting heads for a later retry. The drain logs decisions with PR and head,
 rechecks the winner under the serial lock and requests at most one admission
 with `--match-head-commit`. Other repositories are unchanged.
 

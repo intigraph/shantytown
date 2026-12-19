@@ -391,7 +391,7 @@ def test_ranked_pass_uses_shared_exact_head_arm(tmp_path, monkeypatch, fault, re
 
 
 @pytest.mark.parametrize("second,expected", [((0, 3), 8), ((1, 1), 8), ((1, 2), 7), (None, None)])
-def test_rank_by_priority_then_age_then_number_or_abort(tmp_path, monkeypatch, second, expected):
+def test_rank_by_priority_then_age_then_number_or_abort(tmp_path, monkeypatch, capsys, second, expected):
     monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
     calls = []
     for pr in (8, 7):
@@ -407,6 +407,8 @@ def test_rank_by_priority_then_age_then_number_or_abort(tmp_path, monkeypatch, s
     serial.drain(tmp_path, machine=lambda _: snapshot(), inspect=inspect,
                  arm=lambda row, _: calls.append(row["pr"]) or ("enqueued", "ok"))
     assert calls == ([] if expected is None else [expected])
+    if second is None:
+        assert capsys.readouterr().out.count("inspect PR #8: TimeoutError") == 2
 
 
 def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatch, capsys):
@@ -434,3 +436,41 @@ def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatc
     assert _st(root, "--drain-events", str(stream)) == cli.OK
     assert f"serial-landing {REPO}#7@{HEAD} enqueued" in capsys.readouterr().out
     assert len(forge.calls) == 1 and not launched
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("missing", "missing reader coordinates: SHANTY_SERIAL_HOLD_FILE"),
+    ("unmatched", "no matching merged PR for main"),
+    ("external", "ValueError"),
+])
+def test_drain_machine_failure_is_bounded_and_retains_heads(tmp_path, monkeypatch, capsys, fault, reason):
+    from shantytown import cli
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
+    monkeypatch.setenv("QUIPU_SERVER", "https://service.example")
+    monkeypatch.setenv("SHANTY_SERIAL_METRICS_URL", "https://metrics.example")
+    monkeypatch.setenv("ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE", "private-path")
+    if fault != "missing":
+        monkeypatch.setenv("SHANTY_SERIAL_HOLD_FILE", str(tmp_path / "hold"))
+    for pr in (7, 8):
+        serial.admit(tmp_path, REPO, pr, HEAD, read=None, perform=lambda: pytest.fail("arm"))
+    waiting = serial.pending(tmp_path)
+
+    def gh(path):
+        if fault == "missing":
+            pytest.fail("unexpected forge read")
+        if fault == "external":
+            raise ValueError("private-path\n" + "secret" * 1000)
+        if path.endswith("/commits/main"):
+            return dict(sha=MERGE)
+        assert path.endswith(f"/commits/{MERGE}/pulls?per_page=100")
+        return []
+
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    cli._drain_serial(SimpleNamespace(root=tmp_path, dry_run=False))
+    assert capsys.readouterr().out.splitlines() == [
+        f"serial-landing {REPO}#{pr}@{HEAD} skipped: UNKNOWN (machine: {reason})"
+        for pr in (7, 8)
+    ]
+    assert serial.pending(tmp_path) == waiting
