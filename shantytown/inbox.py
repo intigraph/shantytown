@@ -902,6 +902,10 @@ class TrackerInbox:
         return marked
 
 
+# sd msg inbox rejects larger requests even for an empty recipient.
+NATIVE_INBOX_LIMIT = 50
+
+
 class MessageGraphInbox:
     """`[inbox] store = "message-graph"`: NEW mail goes through
     `sd msg` into the per-week message windows, never into the board graph.
@@ -916,6 +920,7 @@ class MessageGraphInbox:
     """
 
     def __init__(self, legacy: "TrackerInbox", tracker, *, legacy_read: bool = True):
+        self.view_limit = NATIVE_INBOX_LIMIT if callable(getattr(tracker, "message_inbox", None)) else 100
         self._legacy_read = legacy_read
         self._legacy = legacy
         self._tracker = tracker
@@ -1049,6 +1054,7 @@ class MessageGraphInbox:
         return total + count
 
     def unread_view(self, me: str, *, limit=100, oldest_first=False):
+        limit = min(limit, self.view_limit)
         # Legacy metadata has a whole-queue field budget; a page must keep
         # using its counted bounded reader even when native rows are cached.
         total, legacy = (self._legacy.unread_view(

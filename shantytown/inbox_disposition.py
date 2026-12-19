@@ -163,18 +163,20 @@ class ControlledInbox:
             visible = self._visible(me, rows)
             return max(len(rows), len(visible)), visible[:limit]
         # Retained processing-ACK rows must not pin every ordinary read to
-        # the same hidden prefix. Expand only within the backend's 100-row
+        # the same hidden prefix. Expand only within the backend's
         # window budget; beyond it we cannot claim a complete eligible batch.
+        budget = getattr(self.raw, "view_limit", 100)
+        limit = min(limit, budget)
         bound = limit
         while True:
             total, rows = view(me, limit=bound, oldest_first=oldest_first)
             visible = self._visible(me, rows)
             if len(visible) >= limit or len(rows) >= total:
                 return max(total, len(visible)), visible[:limit]
-            if bound >= 100 or len(rows) < min(bound, total):
+            if bound >= budget or len(rows) < min(bound, total):
                 raise ValueError('inbox eligible selection UNKNOWN; retained processing '
                                  'decisions exceed bounded view; use exact receipt IDs')
-            bound = min(100, bound * 2)
+            bound = min(budget, bound * 2)
 
     def unread_selected(self, me, ids):
         select = getattr(self.raw, 'unread_selected', None)
