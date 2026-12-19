@@ -1,6 +1,7 @@
 """Read metadata and caller identity preserve tend's uncertainty contract."""
 import json
 import os
+import subprocess
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -272,7 +273,17 @@ def test_blocked_sweeps_batch_native_dependencies_and_recheck(monkeypatch, tmp_p
     tracker = SdTracker(quipu=PROOF.quipu_url, prefix="test")
     monkeypatch.setattr(tracker, "prove_store", lambda: PROOF)
     tracker._native_projection = True
-    monkeypatch.setattr(tracker, "_bd", lambda *args: pytest.fail(str(args)))
+    gate_reads = []
+
+    def sdk(*args):
+        # The only per-item SDK read allowed is the exact gate ledger, and only
+        # for an item that no open dependency already holds.
+        if args[0] != "show" or args[2:] != ("--comments-limit", "0", "--json"):
+            pytest.fail(str(args))
+        gate_reads.append(args[1])
+        return subprocess.CompletedProcess(args, 0, json.dumps(
+            [{"id": args[1], "gates": {"status": "exact", "gates": []}}]), "")
+    monkeypatch.setattr(tracker, "_bd", sdk)
     monkeypatch.setattr(feed_check, "_br_tracker", lambda *args: tracker)
     monkeypatch.setattr(feed_check, "bd_cwd", lambda reg: None)
     queries = []
@@ -292,8 +303,9 @@ def test_blocked_sweeps_batch_native_dependencies_and_recheck(monkeypatch, tmp_p
     assert len(queries) == 4 and all("BLOCKED-ON-WORK" in msg for msg in notices)
     assert queries[0].index('ontology/status> "blocked"') < queries[0].index("schema.org/Action")
     shared.set((items.c, status, rdf.Literal("closed")))
+    assert gate_reads == []
     assert misstatus.sweep() == ["a"], logs
-    assert len(queries) == 8
+    assert len(queries) == 8 and gate_reads == ["a"]
     before = json.loads(misstatus.path.read_text())
     shared.remove((items.c, status, None))
     # An unrelated mis-statused item must still alert while a's blocker is UNKNOWN.

@@ -1996,12 +1996,25 @@ def _blocked_kind(detail: dict) -> tuple[str, list[str]]:
     work the tracker can watch; with no open issue blocker, only a human can
     clear/correct the blocked status. Closed dependencies deliberately count as
     no blocker — dependency_count was refuted because it includes them.
+
+    An ACTIVE Seeds gate holds the item too ("gate"): four gated items were
+    paged as having no blocker every day until their recheck date. A lapsed
+    gate no longer holds. A gate ledger that is not exact makes the blocker
+    set "unknown", which must never be reported as "no blocker".
     """
+    from . import seeds_gates
     deps = [d for d in (detail.get("dependencies") or [])
             if d.get("dependency_type") == "blocks"]
     open_ids = [d.get("id", "?") for d in deps
                 if (d.get("status") or "").lower() != "closed"]
-    return ("work", open_ids) if open_ids else ("human", [])
+    if open_ids:
+        return "work", open_ids
+    status, active = seeds_gates.classify(detail)
+    if status == seeds_gates.UNKNOWN:
+        return "unknown", []
+    if active:
+        return "gate", [seeds_gates.describe(g) for g in active]
+    return "human", []
 
 
 
@@ -2669,6 +2682,15 @@ class BlockedStaleAlerter:
                 self._log(f"blocked-stale: could not inspect {bid} ({e!r})")
                 continue
             kind, blockers = _blocked_kind(detail)
+            if kind == "unknown":
+                # Not "no blocker": the gate ledger could not be read exactly.
+                self._log(f"blocked-stale: {bid} blocker set UNKNOWN (gate "
+                          f"ledger not exact); not paged as unblocked")
+                continue
+            if kind == "gate":
+                # An active gate names who holds it and when it is rechecked;
+                # it lapses on its own and this alarm sees it again then.
+                continue
             due.append((bid, r, age, kind, blockers))
 
         # Re-arm: a bead that is no longer blocked-on-human is forgotten, so if it
@@ -2813,6 +2835,13 @@ class BlockedMisstatusAlerter:
             if not deps or not all((d.get("status") or "") == "closed" for d in deps):
                 continue
             live.add(bid)
+            gate_kind, _ = _blocked_kind(detail)
+            if gate_kind == "unknown":
+                self._log(f"blocked-misstatus: {bid} blocker set UNKNOWN (gate "
+                          f"ledger not exact); not reported as unblocked")
+                continue
+            if gate_kind == "gate":
+                continue    # an active gate holds it; the status is correct
             last = ledger.get(bid)
             if not isinstance(last, (int, float)) or now - last >= 86400:
                 due.append((bid, row, [d.get("id", "?") for d in deps]))

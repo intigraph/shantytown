@@ -974,8 +974,29 @@ class SdTracker(BrTracker):
             # Raising sends only this item down the sweeps' per-item UNKNOWN path.
             if details[ident] is None:
                 raise ValueError(f"dependency state UNKNOWN for {ident}")
-            return details[ident]
+            detail = details[ident]
+            if "gates" not in detail and all(
+                    d["status"] == "closed" for d in detail["dependencies"]):
+                # The projection carries no gates. Without them an item held
+                # only by an active gate was paged as having no blocker. Read
+                # them only where no open dependency already holds the item.
+                detail["gates"] = self.gate_ledger(ident)
+            return detail
         return rows, show
+
+    def gate_ledger(self, item_id):
+        """The item's `gates` object from one exact show; unreadable is UNKNOWN."""
+        try:
+            result = self._bd_for(item_id, "show", item_id, "--comments-limit", "0", "--json")
+            if result.returncode:
+                return {"status": "unknown"}
+            row, = json.loads(result.stdout)
+            if row.get("id") != item_id or not isinstance(row.get("gates"), dict):
+                return {"status": "unknown"}
+            return row["gates"]
+        except (OSError, ValueError, TypeError, AttributeError,
+                subprocess.TimeoutExpired):
+            return {"status": "unknown"}
 
     def due_rows(self):
         if self._use_remote_projection():

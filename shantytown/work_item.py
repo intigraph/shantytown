@@ -201,6 +201,24 @@ def command(args, tracker):
     return result
 
 
+def _show_gates(result, ledger):
+    """Count active Seeds gates as open blockers and show each one.
+
+    A blocked item held only by an active gate read back open_blockers=[],
+    so a reader could not tell it from an item nothing holds. An inexact
+    ledger leaves the blocker set UNKNOWN rather than claiming none.
+    """
+    from . import seeds_gates
+    status, active = seeds_gates.classify({"gates": ledger})
+    result["gates"] = [
+        {key: gate.get(key) for key in ("who", "reason", "recheck_at", "state")}
+        for gate in (ledger.get("gates") or [] if isinstance(ledger, dict) else [])
+        if isinstance(gate, dict)]
+    result["open_blockers"] = list(result.get("open_blockers") or ()) + [
+        "gate:" + str(gate.get("who") or "?") for gate in active]
+    result["blockers_status"] = "UNKNOWN" if status == seeds_gates.UNKNOWN else "exact"
+
+
 def _command(args, tracker):
     add = getattr(args, "add_label", None) or ()
     remove = getattr(args, "remove_label", None) or ()
@@ -279,6 +297,8 @@ def _command(args, tracker):
             item = replace(item, blocker_kind=tracker.external_blocker_kind(item))
         result = asdict(item)
         result.pop("assignee_missing", None)
+        if isinstance(tracker, SdTracker) and item.status == "blocked":
+            _show_gates(result, tracker.gate_ledger(item.id))
         return result
     # Mutation preconditions and read-backs retain the full SDK read.
     item = exact(tracker, args.item)
