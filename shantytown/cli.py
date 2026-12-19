@@ -7997,9 +7997,10 @@ def _drain_events(a, discovery=None) -> int:
         repairs = [r for r in repairs if r["reason"] != "pr-old" or
                    (r["repo"], r["pr"]) not in triaged or r["event_id"] in settled]
         repairing = {(r["repo"], r["pr"]) for r in repairs
-                     if r["event_id"] not in settled or any(
-                         j.get("job") == "triage" and (j.get("repo"), j.get("pr")) ==
-                         (r["repo"], r["pr"]) for j in active)}
+                     if r.get("forge") != "forgejo" and (
+                         r["event_id"] not in settled or any(
+                             j.get("job") == "triage" and (j.get("repo"), j.get("pr")) ==
+                             (r["repo"], r["pr"]) for j in active))}
         repairing |= {(j.get("repo"), j.get("pr")) for j in active
                       if j.get("job") == "triage" and j.get("pr")}
         # Repair before review or auto-merge; never launch both on the same PR.
@@ -8732,9 +8733,12 @@ def _drain_event_held(a, pe, ev, info) -> str:
         # reach the drain before it records a hold or a launch attempt.
         total = info.get("comments")
         try:
+            api = _lifecycle_api(ev)
             comments = pr_preflight.pages(
-                _lifecycle_api(ev), f"repos/{ev['repo']}/issues/{ev['pr']}/comments",
+                api, f"repos/{ev['repo']}/issues/{ev['pr']}/comments",
                 maximum=max(3200, total + 1) if isinstance(total, int) else 3200)
+            if isinstance(api, pr_preflight.ForgejoAPI) and type(total) is int and len(comments) < total:
+                raise pr_preflight.Refused("fewer distinct comments than advertised")
         except pr_preflight.Refused as error:
             raise _HoldUnknown(f"verdict comments incomplete: {error}") from error
         except (RuntimeError, ValueError, OSError) as error:

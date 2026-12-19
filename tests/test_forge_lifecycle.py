@@ -782,3 +782,5 @@ def test_native_405_blocks_both_merge_jobs_and_offers_one_triage(store, monkeypa
     assert _st(root, *args) == cli.OK
     assert _st(root, *args) == cli.OK
     assert len(calls) == 1 and jobs == [('triage', SHA, 'forgejo')]
+    scope = pe.scope(auto)
+    assert not pe.landing_repairs(pe.settled(root), {scope: 'b' * 40})

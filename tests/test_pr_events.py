@@ -2407,8 +2407,8 @@ def test_merge_gate_review_respects_reported_changes(store, tmp_path, monkeypatc
     assert raised == ["capped"] and not launched and not eph.tickets(root)
 
 
-@pytest.mark.parametrize("persistent", [False, True])
-def test_forgejo_repeated_comments_only_defer_one_pr(store, tmp_path, monkeypatch, persistent):
+@pytest.mark.parametrize("case", ["transient", "persistent", "short"])
+def test_forgejo_repeated_comments_only_defer_one_pr(store, tmp_path, monkeypatch, case):
     from shantytown.pr_preflight import ForgejoAPI
 
     root, _, launched = store
@@ -2419,12 +2419,13 @@ def test_forgejo_repeated_comments_only_defer_one_pr(store, tmp_path, monkeypatc
     class Forge(ForgejoAPI):
         def __call__(self, path):
             if "/pulls/" in path:
-                return {"state": "open", "head": {"sha": HEAD}}
+                return {"state": "open", "head": {"sha": HEAD},
+                        "comments": 3 if case == "short" and path.endswith("/7") else 1}
             page = int(path.split("&page=")[1])
             if "/issues/8/" in path:
                 return [approval] if page == 1 else []
             calls.append(page)
-            if page == 1 or page == 2 and (persistent or calls.count(2) == 1):
+            if page == 1 or page == 2 and (case == "persistent" or calls.count(2) == 1):
                 return [{"id": 1, "updated_at": len(calls)}]
             return [{"id": 1}, approval] if page == 2 else []
 
@@ -2432,8 +2433,8 @@ def test_forgejo_repeated_comments_only_defer_one_pr(store, tmp_path, monkeypatc
     monkeypatch.setattr(cli, "_tracker", lambda a: SimpleNamespace(
         get=lambda item: SimpleNamespace(status="open", assignee=None)))
     path = _write(tmp_path / "events", _ev(forge="forgejo"), _ev(pr=8, forge="forgejo"))
-    assert _st(root, "--drain-events", str(path)) == (cli.CANNOT_TELL if persistent else cli.OK)
-    assert calls == ([1, 2, 2, 2] if persistent else [1, 2, 2, 3])
+    assert _st(root, "--drain-events", str(path)) == (cli.CANNOT_TELL if case != "transient" else cli.OK)
+    assert calls == ([1, 2, 2, 2] if case == "persistent" else [1, 2, 2, 3])
     assert not launched and not pe.attempted(root)
     assert {r["pr"] for r in pe.settled(root).values() if r["outcome"] == "held"} == (
-        {8} if persistent else {7, 8})
+        {8} if case != "transient" else {7, 8})
