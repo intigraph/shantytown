@@ -26,6 +26,57 @@ def _bound(rec, name, workspace):
         raise eph.Refused('publication receipt is not bound to a live source-job checkout')
 
 
+_DOC_SUFFIXES = ('.md', '.rst', '.txt', '.adoc')
+
+
+def _docs_path(path):
+    return path.startswith('docs/') or path.lower().endswith(_DOC_SUFFIXES)
+
+
+def _git_out(workspace, *args):
+    result = subprocess.run(['git', '-C', str(workspace), *args], capture_output=True,
+                            text=True, timeout=60)
+    return None if result.returncode else result.stdout
+
+
+def head_delta(workspace, tested, published):
+    """What the branch gained after the job's tested head, or None if unproved.
+
+    A job pushed a docs commit after its tested fix; the ending kept the tested
+    head from the job's cached receipt and refused the real branch head. The
+    published head is bindable only as a fast-forward of the tested head that
+    the job's own checkout holds; the delta is stated, never silently accepted.
+    """
+    if not (eph._SHA.fullmatch(tested or '') and eph._SHA.fullmatch(published or '')):
+        return None
+    for ancestor, descendant in ((tested, published), (published, 'HEAD')):
+        if _git_out(workspace, 'merge-base', '--is-ancestor', ancestor, descendant) is None:
+            return None
+    commits = _git_out(workspace, 'rev-list', '--count', f'{tested}..{published}')
+    files = _git_out(workspace, 'diff', '--name-only', '-z', tested, published)
+    if commits is None or files is None:
+        return None
+    paths = sorted(p for p in files.split('\0') if p)
+    return {'tested_head': tested, 'published_head': published,
+            'delta_commits': int(commits.strip() or 0), 'delta_files': paths[:50],
+            'docs_only': all(_docs_path(p) for p in paths)}
+
+
+def _stale(what, tested, published):
+    return eph.Refused(f'{what} remote head read-back differs: the receipt binds tested head '
+                       f'{tested}, the remote branch head is {published or "unreadable"}; '
+                       'not a fast-forward of the tested head in this checkout')
+
+
+def _delta_note(delta):
+    if not delta:
+        return ''
+    files = ', '.join(delta['delta_files'][:5]) or '(no file changes)'
+    kind = 'docs-only delta' if delta['docs_only'] else 'UNTESTED code delta'
+    return (f"; tested head {delta['tested_head']}, published head {delta['published_head']}: "
+            f"{delta['delta_commits']} commit(s) after the tested head, {kind}: {files}")
+
+
 def _branch_only(receipt, name):
     """A job-bound branch checkpoint (aegis-b3d9): no PR, only the job's own branch."""
     return (receipt.get('branch_only') is True and receipt.get('pr') is None
@@ -124,18 +175,29 @@ def merge(root, name, *, api=None):
     if not isinstance(info, dict) or not isinstance(info.get('head'), dict):
         raise eph.Refused('publication remote head unreadable')
     head = info['head']
-    if (info.get('number') != receipt['pr'] or head.get('sha') != receipt['head']
-            or head.get('ref') != branch or (head.get('repo') or {}).get('full_name') != rec['repo']
-            or (preflight.git(workspace, 'rev-parse', 'HEAD') != receipt['head']
-                and subprocess.run(['git', '-C', workspace, 'merge-base', '--is-ancestor',
-                                    receipt['head'], 'HEAD'], capture_output=True, timeout=60).returncode)):
+    if (info.get('number') != receipt['pr']
+            or head.get('ref') != branch or (head.get('repo') or {}).get('full_name') != rec['repo']):
+        raise eph.Refused('publication receipt remote head read-back differs')
+    delta = None
+    if head.get('sha') != receipt['head']:
+        # Bind the PR's actual pushed head, never the cached tested one.
+        delta = head_delta(workspace, receipt['head'], head.get('sha'))
+        if delta is None:
+            raise _stale('publication receipt', receipt['head'], head.get('sha'))
+        receipt = {**receipt, 'head': delta['published_head'], 'tested_head': receipt['head'],
+                   'delta': {k: delta[k] for k in ('delta_commits', 'delta_files', 'docs_only')}}
+        if rec.get('publication') == receipt:
+            return None
+    elif (preflight.git(workspace, 'rev-parse', 'HEAD') != receipt['head']
+            and subprocess.run(['git', '-C', workspace, 'merge-base', '--is-ancestor',
+                                receipt['head'], 'HEAD'], capture_output=True, timeout=60).returncode):
         raise eph.Refused('publication receipt remote head read-back differs')
     eph.record_publication(root, name, receipt, workspace)
     # Only a read-back-verified publication starts (or joins) the PR's run:
     # the job's own receipt is a claim, the forge read above is the evidence.
     from . import code_change
     code_change.opened(root, {**rec, 'pr': receipt['pr'], 'head': receipt['head']})
-    return 'publication recorded'
+    return 'publication recorded' + _delta_note(delta)
 
 
 def _merge_branch(root, name, rec, receipt, *, api=None):
@@ -165,12 +227,25 @@ def _merge_branch(root, name, rec, receipt, *, api=None):
         preflight.verify_origin(workspace, rec['repo'], api)
     except preflight.Refused as error:
         raise eph.Refused(f'branch checkpoint origin differs: {error}'[:300]) from None
-    remote = preflight.git(workspace, 'ls-remote', '--heads', 'origin', f"refs/heads/{receipt['branch']}")
-    if remote.split() != [receipt['head'], f"refs/heads/{receipt['branch']}"]:
-        raise eph.Refused('branch checkpoint remote head read-back differs')
-    if (preflight.git(workspace, 'rev-parse', 'HEAD') != receipt['head']
+    ref = f"refs/heads/{receipt['branch']}"
+    remote = preflight.git(workspace, 'ls-remote', '--heads', 'origin', ref).split()
+    delta = None
+    if remote != [receipt['head'], ref]:
+        # The job pushed again after its receipt (a docs commit after the tested
+        # fix): bind the re-read remote head and state the delta, or refuse
+        # naming both heads.
+        published = remote[0] if len(remote) == 2 and remote[1] == ref else None
+        delta = head_delta(workspace, receipt['head'], published)
+        if delta is None:
+            raise _stale('branch checkpoint', receipt['head'], published)
+        checkpoint = {**checkpoint, 'head': delta['published_head'],
+                      'tested_head': receipt['head'],
+                      'delta': {k: delta[k] for k in ('delta_commits', 'delta_files', 'docs_only')}}
+        if rec.get('branch_checkpoint') == checkpoint:
+            return None
+    elif (preflight.git(workspace, 'rev-parse', 'HEAD') != receipt['head']
             and subprocess.run(['git', '-C', workspace, 'merge-base', '--is-ancestor',
                                 receipt['head'], 'HEAD'], capture_output=True, timeout=60).returncode):
         raise eph.Refused('branch checkpoint is not in the job checkout history')
     eph.record_branch_checkpoint(root, name, checkpoint, workspace)
-    return f"branch checkpoint recorded: {receipt['branch']} at {receipt['head']}"
+    return f"branch checkpoint recorded: {receipt['branch']} at {checkpoint['head']}" + _delta_note(delta)

@@ -3846,6 +3846,21 @@ def test_queue_expiry_drops_even_without_pool_capacity(tmp_path):
     assert eph.dropped(tmp_path, NOW + 86400)[0]['id'] == t['id']
 
 
+def test_closed_item_ticket_with_despite_blocker_is_claimed_not_dropped(tmp_path):
+    """A requeued launch keeps the caller's --despite-blocker reason; without it
+    a closed item's ticket is still dropped."""
+    kept = _ticket(tmp_path, 'it-closed', 0, NOW, '000000000001')
+    kept['despite_blocker'] = 'docs slice after close'
+    eph.enqueue(tmp_path, kept)
+    _ticket(tmp_path, 'it-closed', 0, NOW + 1, '000000000002')
+    claimed, notes = eph.claim_next(tmp_path, cap=5, now=NOW + 2, item_state=lambda i: 'closed')
+    assert claimed['id'] == kept['id'] and claimed['despite_blocker'] == 'docs slice after close'
+    assert len(notes) == 0
+    claimed, notes = eph.claim_next(tmp_path, cap=5, now=NOW + 2, item_state=lambda i: 'closed',
+                                    skip={kept['id']})
+    assert claimed is None and 'is closed' in notes[0]
+
+
 def test_queue_drop_notice_is_once(store, monkeypatch):
     root, panes, launched = store
     _ticket(root, 'it-closed', 0, NOW, '000000000001')

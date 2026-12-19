@@ -6602,7 +6602,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     for r in sorted(findings, key=lambda r: r.get("ended_at") or 0)]
             if preflight_overrides:
                 rec["preflight_overrides"] = dict(preflight_overrides)
-                rec["preflight_override_by"] = actor or "operator"
+                rec["preflight_override_by"] = ((ticket or {}).get("preflight_override_by")
+                                                or actor or "operator")
             if workflow is not None:
                 rec.update(workflow.ledger())
                 if workflow_supersedes:
@@ -7040,6 +7041,20 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         return rc
 
 
+def _spawn_carried_overrides(ticket) -> str:
+    """The admission overrides a queued launch carries, as the audit names them."""
+    parts = [f"--despite-{gate} {reason!r}"
+             for gate, reason in sorted((ticket.get("preflight_overrides") or {}).items())]
+    if ticket.get("despite_blocker"):
+        parts.append(f"--despite-blocker {ticket['despite_blocker']!r}")
+    if ticket.get("despite_live"):
+        parts.append(f"--despite-live {ticket['despite_live']!r}")
+    if not parts:
+        return ""
+    by = ticket.get("preflight_override_by") or ticket.get("requester") or "operator"
+    return "original override(s) " + ", ".join(parts) + f" (by {by})"
+
+
 def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified):
     from . import ephemeral as eph
     panes = _panes(a)
@@ -7066,6 +7081,20 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
             replacement[key] = getattr(a, attr)
             replacement["request_id"] = req.request_id
     replacement["despite_live"] = (rec.get("despite_live") or {}).get("reason")
+    # A launch requeued for busy admission lost its --despite-* reasons, and
+    # the retry was refused on the very gate the caller had overridden.
+    overrides = dict(replacement.get("preflight_overrides") or {})
+    overrides.update(rec.get("preflight_overrides")
+                     or getattr(a, "_spawn_preflight_overrides", None) or {})
+    if overrides:
+        replacement["preflight_overrides"] = overrides
+        replacement["preflight_override_by"] = (rec.get("preflight_override_by")
+                                                or replacement.get("preflight_override_by")
+                                                or actor or "operator")
+    blocker = ((rec.get("despite_blocker") or {}).get("reason")
+               or replacement.get("despite_blocker"))
+    if blocker:
+        replacement["despite_blocker"] = blocker
     if rec.get("no_pr"):
         replacement["no_pr"] = True
     if unverified:
@@ -7074,6 +7103,8 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
                  requeue=replacement, session_exists=panes.exists)
     a._ticket_requeued = True
     print(f"  requeued {replacement['id']}: {req.job} on {req.item} ({why})")
+    if carried := _spawn_carried_overrides(replacement):
+        print(f"  requeued {replacement['id']} keeps {carried}")
     eph.account_slot_released(a.root)
     return OK
 
@@ -7208,7 +7239,8 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
         except Exception:  # noqa: BLE001 — no priority sorts it last, by age
             priority = None
     despite = (getattr(a, "despite_live", None) or "").strip() or None
-    if _spawn_item_state(a, req.item) == "closed":
+    if (_spawn_item_state(a, req.item) == "closed"
+            and not (getattr(a, "despite_blocker", None) or "").strip()):
         # The drain would only drop it (aegis-1jtb, sattler: seven tickets were
         # queued for a CLOSED item); refuse now, where the requester sees it.
         # Missing and unknown keep the drain's existing handling.
@@ -7220,6 +7252,9 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
         ticket["automatic_pr"] = True
     if getattr(a, "_spawn_preflight_overrides", None):
         ticket["preflight_overrides"] = dict(a._spawn_preflight_overrides)
+        ticket["preflight_override_by"] = actor or "operator"
+    if blocker := (getattr(a, "despite_blocker", None) or "").strip():
+        ticket["despite_blocker"] = blocker   # replayed by the drain as --despite-blocker
     if getattr(a, "no_pr", False):
         ticket["no_pr"] = True          # replayed by the drain as --no-pr
     if req.recruit is not None:
@@ -8772,11 +8807,15 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
                 "--job", ticket["job"], "--item", ticket["item"]]
         for flag, key in (("--repo", "repo"), ("--pr", "pr"), ("--checkout", "checkout"),
                           ("--harness", "harness"), ("--head", "head"), ("--track", "track"),
-                          ("--despite-live", "despite_live")):
+                          ("--despite-live", "despite_live"),
+                          ("--despite-blocker", "despite_blocker")):
             if ticket.get(key) is not None:
                 argv += [flag, str(ticket[key])]
         if ticket.get("no_pr"):
             argv.append("--no-pr")
+        if carried := _spawn_carried_overrides(ticket):
+            # The retry is re-evaluated with the caller's reasons, and says so.
+            print(f"  queue: {ticket['id']}: launching with {carried}", file=sys.stderr)
         ns, crash = None, None
         try:
             ns = _parse_args(argv)

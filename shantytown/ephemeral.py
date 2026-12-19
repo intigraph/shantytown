@@ -1487,7 +1487,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     a slot is free. Caller holds lock().
 
     item_state(item) answers "open", "closed", "missing" or "unknown". Closed and
-    missing tickets are dropped, never launched; unknown ones stay queued and are
+    missing tickets are dropped, never launched, except a closed one carrying the
+    requester's --despite-blocker reason; unknown ones stay queued and are
     skipped this pass, so a tracker hiccup does not lose work."""
     from .investigate_alert import alert_ticket
     def selected(ticket):
@@ -1543,6 +1544,10 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         if t["id"] in skip or (t.get("not_before") or 0) > now:
             continue
         state = item_state(t["item"])
+        if state == "closed" and (t.get("despite_blocker") or "").strip():
+            # The requester overrode the item's state with a recorded reason;
+            # the launch re-evaluates it with that reason (--despite-blocker).
+            state = "open"
         if state in ("closed", "missing"):
             lines.append(drop(root, t["id"], f"item {t['item']} is {state}", now))
             continue

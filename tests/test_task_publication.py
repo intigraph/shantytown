@@ -1106,3 +1106,60 @@ def test_a_pr_recorded_by_an_earlier_job_for_the_item_still_binds(store, repair,
                '--despite-live', 'test') == cli.OK
     rec = next(r for r in eph.records(root) if r['name'] != 'eph-task-old111')
     assert rec['pr'] == 7 and len(launched) == 1
+
+
+@pytest.mark.parametrize("carried", [True, False])
+def test_requeued_launch_keeps_its_despite_landed_reason(store, repair, monkeypatch, capsys, carried):
+    """A launch requeued for busy admission is retried with the caller's
+    --despite-landed reason; a queued launch without it is still refused."""
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, panes, launched = store
+    info = repair[2]
+    head = info['head']['sha']
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', repair[5], head).returncode == 0
+    _linked_item(monkeypatch, info, [], link='Earlier work: o/n#7')
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
+    read = cli._gh_json
+
+    def gh(path):
+        if '/comments?' in path:
+            return []
+        if '/reviews?' in path:
+            return [dict(user=dict(login='reviewer'), state='APPROVED', commit_id=head)]
+        return read(path)
+
+    monkeypatch.setattr(cli, '_gh_json', gh)
+
+    def busy(a):
+        a._admission_busy = True
+        a._startup_failure = 'account admission busy'
+
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False, during=busy)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1',
+               '--pr', '7', '--despite-landed', 'next slice',
+               '--despite-blocker', 'independent slice') == cli.OK
+    ticket, = eph.tickets(root)
+    out = capsys.readouterr().out
+    assert "keeps original override(s) --despite-landed 'next slice'" in out
+    assert ticket['preflight_overrides'] == {'landed': 'next slice'}
+    assert ticket['despite_blocker'] == 'independent slice'
+    if not carried:
+        # The defect: a queue entry without the caller's reasons.
+        path = eph.queue_dir(root) / f"{ticket['id']}.json"
+        raw = json.loads(path.read_text())
+        raw.pop('preflight_overrides')
+        path.write_text(json.dumps(raw))
+    panes.behaviour.update(rc=cli.OK, delivered=True, during=None)
+    _st(root, '--drain')
+    err = capsys.readouterr().err
+    if carried:
+        assert "launching with original override(s) --despite-landed 'next slice'" in err
+        rec, = eph.records(root)
+        assert rec['preflight_overrides'] == {'landed': 'next slice'}
+        assert rec['despite_blocker']['reason'] == 'independent slice'
+        assert rec['ticket'] == ticket['id'] and rec.get('pr') == 7
+    else:
+        assert not eph.records(root) and not eph.tickets(root)
+        assert 'has an approved head' in err and '--despite-landed REASON' in err
