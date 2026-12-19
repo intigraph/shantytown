@@ -322,3 +322,88 @@ def test_unreadable_ledger_is_still_pending_and_ages(tmp_path):
     assert 'aegis_quiet_time_notice_pending 1\n' in metric
     assert 'aegis_quiet_time_notice_pending_oldest_seconds 300\n' in metric
     assert 'pending_by_reason{reason="unreadable"} 1\n' in metric
+
+
+def _job_ledger(root, name, state):
+    folder = root / 'ephemeral'
+    folder.mkdir(exist_ok=True)
+    (folder / f'{name}.json').write_text(json.dumps({'name': name, 'state': state}))
+
+
+def _eph_run(tmp_path, *, ledger_state, pane_live=False, card_names=('sattler',)):
+    """A transition journaled while job and crew had cards; the job's card goes
+    before delivery, as teardown removes it."""
+    from shantytown.tmux import PaneNotAgent
+    job = 'eph-task-spino-71'
+    names = ['sattler', 'worker', job]
+    cards = {n: SimpleNamespace(name=n, pane='%' + n) for n in names}
+    crew = SimpleNamespace(all=lambda: SimpleNamespace(exact=lambda: list(cards.values())),
+                           get=lambda n: cards[n])
+    typed, logged = [], []
+    def send(pane, text):
+        if pane in ('%worker', '%' + job):
+            raise PaneNotAgent(f'pane {pane} is a shell')
+        typed.append(pane)
+    panes = SimpleNamespace(exists=lambda p: p != f'st-{job}' or pane_live, send=send)
+    held = quiet.Status((('media', quiet.Observation('active')),))
+    _job_ledger(tmp_path, job, 'live')
+    quiet_notice.sweep(tmp_path, held, crew, panes, now=1000, page=lambda *a: None,
+                       log=lambda line: None)
+    assert job in json.loads((tmp_path / 'notify/quiet_time_delivery.json').read_text())['pending']
+    for name in list(cards):
+        if name not in card_names and name != 'worker':
+            del cards[name]
+    if ledger_state is None:
+        (tmp_path / 'ephemeral' / f'{job}.json').unlink()
+    else:
+        _job_ledger(tmp_path, job, ledger_state)
+    quiet_notice.sweep(tmp_path, held, crew, panes, now=1030, page=lambda *a: None,
+                       log=logged.append)
+    data = json.loads((tmp_path / 'notify/quiet_time_delivery.json').read_text())
+    return job, data, typed, logged
+
+
+@pytest.mark.parametrize('ledger_state', ['done', None])
+def test_an_ended_job_is_dropped_with_a_receipt_and_crew_stays_pending(tmp_path, ledger_state):
+    # Three notices to ended jobs stayed no-card on every tick and held the
+    # pending alert up; a job that has ended will never read one.
+    job, data, typed, logged = _eph_run(tmp_path, ledger_state=ledger_state)
+    assert job not in data['pending']
+    assert data['receipts'][job] == {'reason': 'recipient-ended', 'at': 1030}
+    assert f'quiet-time transition dropped: {job} (recipient-ended)' in logged
+    # The crew deferral is untouched: only the gone job is settled.
+    assert data['pending'] == ['worker']
+    metric = quiet_notice.metrics(tmp_path, now=1030)
+    assert 'aegis_quiet_time_notice_pending 1\n' in metric
+    assert 'reason="no-card"' not in metric
+
+
+def test_a_live_cardless_job_gets_its_pane_notice(tmp_path):
+    job, data, typed, logged = _eph_run(tmp_path, ledger_state='live', pane_live=True)
+    assert job not in data['pending']
+    assert data['receipts'][job]['reason'] == 'delivered-pane'
+    assert typed[-1] == f'st-{job}'
+
+
+def test_a_live_cardless_job_without_a_pane_is_skipped_with_a_receipt(tmp_path):
+    job, data, typed, logged = _eph_run(tmp_path, ledger_state='live', pane_live=False)
+    assert job not in data['pending']
+    assert data['receipts'][job]['reason'] == 'skipped-no-card'
+    assert f'st-{job}' not in typed
+    assert 'reason="no-card"' not in quiet_notice.metrics(tmp_path, now=1030)
+
+
+def test_a_crew_member_without_a_card_still_stays_pending(tmp_path):
+    # The settlement is for ephemeral jobs only; it must not silently swallow
+    # crew deliveries, so this is the case that keeps it able to say no.
+    crew = _crew()
+    real = crew.get
+    crew.get = lambda name: (_ for _ in ()).throw(LookupError(name)) if name == 'worker' else real(name)
+    panes = SimpleNamespace(exists=lambda p: True, send=lambda pane, text: None)
+    held = quiet.Status((('media', quiet.Observation('active')),))
+    quiet_notice.sweep(tmp_path, held, crew, panes, now=1000, page=lambda *a: None,
+                       log=lambda line: None)
+    data = json.loads((tmp_path / 'notify/quiet_time_delivery.json').read_text())
+    assert data['pending'] == ['worker']
+    assert data.get('receipts') == {}
+    assert 'pending_by_reason{reason="no-card"} 1\n' in quiet_notice.metrics(tmp_path, now=1000)

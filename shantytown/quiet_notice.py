@@ -1,6 +1,7 @@
 """Operational quiet-time transitions, separate from routine budget advice.
 
-No detector, hold, quota or lifecycle mutation. Delivery failures remain pending.
+No detector, hold, quota or lifecycle mutation. Delivery failures remain pending,
+except for ephemeral jobs, which settle with a receipt (see _settle_ephemeral).
 """
 from __future__ import annotations
 
@@ -86,6 +87,39 @@ def metrics(root, *, now=None):
     return '\n'.join(lines) + '\n'
 
 
+def _settle_ephemeral(root, panes, name, message, reason):
+    """A receipt that ends an ephemeral job's owed notice, or None to keep it pending.
+
+    Jobs were journaled from their cards, and teardown removes the card, so an
+    ended job's notice was deferred as no-card on every tick, forever: three of
+    them held QuietTimeTransitionDeliveryPending up for over half an hour.
+    Crew keep the retry; a job that is gone will never read its notice."""
+    from . import ephemeral
+    if not ephemeral.is_ephemeral_name(name):
+        return None
+    try:
+        rec = ephemeral.read(root, name)
+    except (OSError, ValueError):
+        return None  # an unreadable ledger is not evidence the job ended
+    if not isinstance(rec, dict) or rec.get('state') not in (
+            ephemeral.LAUNCHING, ephemeral.LIVE, ephemeral.ENDING):
+        return 'recipient-ended'
+    if reason != 'no-card':
+        return None  # a live job's pane is retried like crew
+    # A live job without its card still reads the pane its launch named. One
+    # try: a cardless job has no later path that would make a retry succeed.
+    from .attribution import ST_TEND, attribute
+    from .tmux import PaneNotAgent
+    pane = f'st-{name}'
+    try:
+        if panes.exists(pane):
+            panes.send(pane, attribute(message, ST_TEND))
+            return 'delivered-pane'
+    except PaneNotAgent:
+        pass
+    return 'skipped-no-card'
+
+
 def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
           push=None, page=None, log=print):
     from . import notify
@@ -153,6 +187,7 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
                 data['pending'] = []
             # A new notice owes a new delivery; an old deferral is not its age.
             data['deferred'] = {}
+            data['receipts'] = {}
             data['page_pending'] = unknown
             data['page_kind'] = 'unknown'
             data['page_message'] = 'quiet-time observation UNKNOWN; inspect scheduled probe and current hold status.'
@@ -192,10 +227,21 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
                 write_json_atomic(path, data)
                 sent.append(name)
                 continue
+            reason = why[-1] if why else 'not-delivered'
+            settled = _settle_ephemeral(root, panes, name, data['message'], reason)
+            if settled is not None:
+                data['pending'].remove(name)
+                deferred.pop(name, None)
+                data.setdefault('receipts', {})[name] = {'reason': settled, 'at': now}
+                write_json_atomic(path, data)
+                if settled == 'delivered-pane':
+                    sent.append(name)
+                else:
+                    log(f'quiet-time transition dropped: {name} ({settled})')
+                continue
             # A slow busy-Codex confirmation kept this pending, and the pending
             # alert fired twice with nothing saying why: record when and why,
             # and say so on every retry.
-            reason = why[-1] if why else 'not-delivered'
             entry = deferred.setdefault(name, {'first_deferred': now})
             entry['reason'] = reason
             write_json_atomic(path, data)
