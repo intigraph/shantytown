@@ -39,10 +39,8 @@ reservations and holds remain in force.
 With this setting, new approvals join the waiting list even when the gate is
 open. Each non-preview event drain considers the retained heads, including on
 an empty event stream. It orders eligible heads by item priority (lowest number
-first), then oldest latest approval, then lowest PR number. When review is required, the latest
-ephemeral verdict must approve the current head. Under review mode `none`,
-heads without a current approval sort after approved heads of equal priority,
-then by PR number. Outstanding change requests still block both modes.
+first), then oldest latest approval, then lowest PR number. The latest ephemeral
+verdict must approve the current head, with no outstanding change request.
 The PR must be clean with green required checks. Holds, release branches,
 changes under `.github/` and dequeued heads require separate handling.
 An unknown read stops selection. Skip messages identify the failed stage.

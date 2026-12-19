@@ -411,8 +411,8 @@ def test_rank_by_priority_then_age_then_number_or_abort(tmp_path, monkeypatch, c
         assert capsys.readouterr().out.count("inspect PR #8: TimeoutError") == 2
 
 
-@pytest.mark.parametrize("mode", ["none", "non-author"])
-def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatch, capsys, mode):
+@pytest.mark.parametrize("exhaust_first", [False, True])
+def test_retained_approval_receipt(store, tmp_path, monkeypatch, capsys, exhaust_first):
     import subprocess
     from types import SimpleNamespace
     from shantytown import cli, work_item, pr_events as pe
@@ -420,8 +420,6 @@ def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatc
 
     root, _, launched = store
     forge = RankedForge()
-    if mode == "none":
-        forge.issue_comments = []
     stream = tmp_path / "events.jsonl"
     stream.write_text("")
     for head in (HEAD, "d" * 40):
@@ -432,15 +430,32 @@ def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatc
     monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
     monkeypatch.setattr(serial, "machine_read", lambda **kw: snapshot())
     monkeypatch.setattr(cli, "_gh_json", forge.gh)
-    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **kw: mode)
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **kw: "non-author")
     monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda _: (SimpleNamespace(verdict_graph="graph"), None))
-    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **kw: {"approved": mode != "none"})
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **kw: {"approved": True})
     monkeypatch.setattr(cli, "_drain_event_job_item", lambda *_: "it-1")
     monkeypatch.setattr(work_item, "exact", lambda *_: SimpleNamespace(priority=1))
     original = subprocess.run
     monkeypatch.setattr(subprocess, "run", lambda argv, **kw: forge.run(argv, **kw)
                         if argv[0] == "gh" else original(argv, **kw))
-    assert _st(root, "--drain-events", str(stream)) == cli.OK
+    args = ["--drain-events", str(stream)]
+    if exhaust_first:
+        from test_pr_auto_merge import _budgeted_gh
+
+        def request(path):
+            if "pulls?" in path:
+                return []
+            if path == "rate_limit":
+                return {"resources": {"core": {"remaining": 5000}}}
+            return forge.gh(path)
+
+        monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+        monkeypatch.setattr(cli, "_gh_request", request)
+        stream.write_text(json.dumps(event) + "\n")
+        assert _st(root, *args, "--github-rest-budget", "1", "1000") == cli.CANNOT_TELL
+        assert not forge.calls and serial.pending(root)
+        args.extend(["--github-rest-budget", "100", "1000"])
+    assert _st(root, *args) == cli.OK
     assert f"serial-landing {REPO}#7@{HEAD} enqueued" in capsys.readouterr().out
     assert len(forge.calls) == 1 and not launched
     settled = pe.settled(root)
@@ -485,19 +500,3 @@ def test_drain_machine_failure_is_bounded_and_retains_heads(tmp_path, monkeypatc
         for pr in (7, 8)
     ]
     assert serial.pending(tmp_path) == waiting
-
-
-@pytest.mark.parametrize("mode,blocked", [("none", False), ("non-author", True), ("unknown", True)])
-def test_serial_review_waiver_never_clears_a_veto(mode, blocked):
-    forge = RankedForge()
-    forge.issue_comments = []
-
-    def inspect():
-        return serial.candidate(dict(pr=7, head=HEAD), snapshot()["merge_sha"], gh=forge.gh,
-                                run=forge.run, priority=lambda _: 1, verdict=lambda *_: {},
-                                review_mode=lambda: mode)
-
-    assert (inspect() == "no ephemeral approval") == blocked
-    forge.issue_comments.append(dict(body="REQUEST CHANGES at head " + "d" * 40,
-                                     author_association="MEMBER", created_at="2026-01-02T00:00:00Z"))
-    assert inspect() == "outstanding REQUEST CHANGES"

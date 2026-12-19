@@ -389,7 +389,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
                               state='merged', merge_sha=merge))
 
 
-def candidate(row, base, *, gh, run, verdict, priority, review_mode=lambda: "non-author"):
+def candidate(row, base, *, gh, run, verdict, priority):
     """Return a sort key or a known exclusion. Unreadable evidence aborts ranking."""
     from . import ephemeral as eph
     from .release_author import release_branch
@@ -455,15 +455,12 @@ def candidate(row, base, *, gh, run, verdict, priority, review_mode=lambda: "non
     if signed.get("blocking") or eph.outstanding_change_request(head, rows):
         return "outstanding REQUEST CHANGES"
     agents = [v for v in rows if not v["source"].startswith("review by ")]
-    latest = max((v["at"] for v in agents), default=None)
-    if not latest or any(v["at"] == latest and (v["head"] != head or v["verdict"] != "approve")
-                         for v in agents):
-        if review_mode() != "none":
-            return ("latest ephemeral verdict is not APPROVE at current head" if agents
-                    else "no ephemeral approval")
-        # No approval timestamp exists for this head. Sort after approvals
-        # at equal priority without treating a previous head as evidence.
-        latest = "~"
+    if not agents:
+        return "no ephemeral approval"
+    latest = max(v["at"] for v in agents)
+    if any(v["at"] == latest and (v["head"] != head or v["verdict"] != "approve")
+           for v in agents):
+        return "latest ephemeral verdict is not APPROVE at current head"
     checks = run(["gh", "pr", "checks", str(pr), "--repo", REPO, "--required", "--json", "bucket"],
                  capture_output=True, text=True, timeout=60)
     buckets = json.loads(checks.stdout)

@@ -1384,15 +1384,16 @@ def test_budget_defers_policy_without_expiring_old_refusal(store, tmp_path, monk
         assert len(calls) == 1 and not launched
 
 
-def test_budget_rotates_past_busy_inventory_and_pending_heads(store, tmp_path, monkeypatch):
+@pytest.mark.parametrize("count,budget", [(8, 12), (40, 100)])
+def test_budget_rotates_past_busy_inventory_and_pending_heads(store, tmp_path, monkeypatch, count, budget):
     from test_ephemeral import _st
     root, _, launched = store
     events = [dict(event_id=pe.event_id("o/n", n, HEAD, "auto-merge"), repo="o/n", pr=n,
                    head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
-              for n in range(1, 9)]
+              for n in range(1, count + 1)]
     path = tmp_path / "events.jsonl"
     path.write_text("".join(json.dumps(e) + "\n" for e in events))
-    rows = [dict(Forge().info, number=e["pr"]) for e in events]
+    rows = [dict(Forge().info, number=e["pr"], mergeable_state="clean") for e in events]
     calls = []
 
     def request(endpoint):
@@ -1410,17 +1411,17 @@ def test_budget_rotates_past_busy_inventory_and_pending_heads(store, tmp_path, m
     def arm(a, repo, pr, head):
         assert head == HEAD
         calls.append(pr)
-        if pr != 8:
+        if pr != count:
             raise eph.Refused("held")
         return "enqueued", "verified queue entry"
 
     monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
     monkeypatch.setattr(cli, "_gh_request", request)
     monkeypatch.setattr(cli, "_spawn_auto_merge", arm)
-    for _ in range(9):
-        _st(root, "--drain-events", str(path), "--github-rest-budget", "12", "1000")
-    assert set(calls) == set(range(1, 9))
-    assert calls.count(8) == 1 and not launched
+    for _ in range(count + 1):
+        _st(root, "--drain-events", str(path), "--github-rest-budget", str(budget), "1000")
+    assert set(calls) == set(range(1, count + 1))
+    assert calls.count(count) == 1 and not launched
     assert pe.settled(root)[events[-1]["event_id"]]["outcome"] == "admitted"
 
 
