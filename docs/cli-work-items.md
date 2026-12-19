@@ -43,6 +43,15 @@ it deliberately, read back the item, preserve its evidence and use
 `--description-file`; it is refused without a text file. It affects only the
 explicit update and does not weaken ordinary tracker or deferral writes.
 
+For a blocked item on Seeds, `st work item show ITEM` also lists every gate
+(`who`, `reason`, `recheck_at`, `state`) under `gates` and counts each ACTIVE
+gate in `open_blockers` as `gate:<who>`. A lapsed gate is shown but does not
+hold. When the gate ledger is not exact, `blockers_status` is `UNKNOWN`: an
+empty `open_blockers` then means "none known", not "nothing holds it". The
+tend blocked-item alarms apply the same rule. An item held by an active gate
+is not paged as having no blocker. An unknown ledger is logged as UNKNOWN,
+never paged as unblocked.
+
 On Seeds, `st work item show ITEM` includes its `revision` (unknown backends
 report null). The native exact-item display reads the typed version in its
 existing bounded observation, without a second request. Malformed or contradictory

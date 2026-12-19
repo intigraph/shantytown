@@ -255,3 +255,66 @@ def test_an_unparseable_priority_sorts_LAST_not_first(tmp_path):
     bad = _row("bad", 40, prio=None); bad["priority"] = "not-a-number"
     rows = [bad, _row("degd", 17, prio=1)]
     assert _alerter(tmp_path, rows, push).sweep()[0] == "degd"
+
+
+# Seeds gates: an ACTIVE gate holds a blocked item. Four gated items were paged
+# daily as having no blocker until their recheck date.
+
+def _gated(*states, status="exact", deps=()):
+    detail = _detail(*deps)
+    detail["gates"] = {"status": status, "gates": [
+        {"who": "vendor", "reason": "awaiting reply", "recheck_at": "2026-12-26",
+         "state": state} for state in states]}
+    return detail
+
+
+def test_an_active_gate_is_a_blocker_and_is_NOT_alarmed(tmp_path):
+    push = _Push()
+    rows = [_row("held", 40, labels=())]
+    got = _alerter(tmp_path, rows, push, details={"held": _gated("active")}).sweep()
+    assert got == [] and push.msgs == []
+    kind, blockers = _blocked_kind(_gated("active", "lapsed"))
+    assert kind == "gate" and len(blockers) == 1
+    assert "vendor" in blockers[0] and "2026-12-26" in blockers[0]
+
+
+def test_only_lapsed_gates_still_alarm_as_no_blocker(tmp_path):
+    push = _Push()
+    rows = [_row("lapsed", 40, labels=())]
+    got = _alerter(tmp_path, rows, push, details={"lapsed": _gated("lapsed")}).sweep()
+    assert got == ["lapsed"] and "BLOCKED-ON-HUMAN" in push.msgs[0]
+
+
+def test_unknown_gate_ledger_is_never_paged_as_no_blocker(tmp_path):
+    push = _Push(); logs = []
+    rows = [_row("murky", 40, labels=())]
+    alerter = _alerter(tmp_path, rows, push, details={"murky": _gated(status="unknown")})
+    alerter._log = logs.append
+    assert alerter.sweep() == [] and push.msgs == []
+    assert any("murky" in line and "UNKNOWN" in line for line in logs)
+    assert _blocked_kind(_gated("pending"))[0] == "unknown"
+
+
+def test_dependency_only_classification_is_unchanged_by_gate_support():
+    assert _blocked_kind(_detail(("dep", "open"))) == ("work", ["dep"])
+    assert _blocked_kind(_detail(("dep", "closed"))) == ("human", [])
+    assert _blocked_kind(_gated("active", deps=[("dep", "open")])) == ("work", ["dep"])
+    assert _blocked_kind(_gated()) == ("human", [])
+
+
+def test_an_active_gate_with_all_deps_closed_is_NOT_misstatused(tmp_path):
+    push = _Push()
+    rows = [_row("gated", 40)]
+    details = {"gated": _gated("active", deps=[("old", "closed")])}
+    assert _misstatus(tmp_path, rows, details, push).sweep() == [] and push.msgs == []
+    details = {"gated": _gated("lapsed", deps=[("old", "closed")])}
+    assert _misstatus(tmp_path, rows, details, push).sweep() == ["gated"]
+
+
+def test_the_four_gated_items_produce_no_false_pages_and_a_free_one_still_pages(tmp_path):
+    push = _Push()
+    held = ["held-1", "held-2", "held-3", "held-4"]
+    rows = [_row(bid, 30, labels=()) for bid in held] + [_row("free", 30, labels=())]
+    details = {bid: _gated("active") for bid in held}
+    details["free"] = _gated("lapsed")
+    assert _alerter(tmp_path, rows, push, details=details).sweep() == ["free"]
