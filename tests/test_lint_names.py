@@ -119,3 +119,22 @@ def test_baseline_preserves_unconfigured_skip(repo):
     result = run(repo, ST_NAME_LINT_BASELINE='5')
     assert result.returncode == 0
     assert 'SKIP:' in result.stdout
+
+
+ALLOWLIST = SCRIPT.parents[1] / '.github' / 'name-lint-allowlist.txt'
+
+
+def test_ci_allowlist_never_exempts_product_source(repo):
+    # CI passes this allowlist; a glob broad enough to cover the package
+    # would let an environment-specific name into st source silently.
+    (repo / 'shantytown').mkdir()
+    (repo / 'docs').mkdir()
+    track(repo, 'docs/quoted.md', 'FAKE_CREW_HOST quoted\n')
+    assert run(repo, ST_NAME_DENYLIST='FAKE_CREW_HOST',
+               ST_NAME_ALLOWLIST_FILE=str(ALLOWLIST)).returncode == 0
+    track(repo, 'shantytown/settings.py', 'HOST = "FAKE_CREW_HOST.internal"\n')
+    result = run(repo, ST_NAME_DENYLIST='FAKE_CREW_HOST',
+                 ST_NAME_ALLOWLIST_FILE=str(ALLOWLIST))
+    assert result.returncode == 1
+    assert "'shantytown/settings.py':1: matches denylist" in result.stdout
+    assert '1 allowlisted, 1 matches' in result.stdout

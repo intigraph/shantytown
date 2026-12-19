@@ -28,7 +28,7 @@ import sys
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-# The deployment's ontology namespace (aegis-oo2). At import this is the
+# The deployment's ontology namespace. At import this is the
 # ambient SHANTY_ONTO_NS or the example default; main() rebinds it to the
 # deployment's for the duration of one command, and refuses the example.
 NS = os.environ.get("SHANTY_ONTO_NS") or "http://shantytown.example/ontology/"
