@@ -38,7 +38,7 @@ from . import operator_policy
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
 from .protocols import ExternalGateConflict, WorkItem
-from .inbox import MESSAGE_PREFIXES, is_message, is_board_message, is_unworkable
+from .inbox import MESSAGE_PREFIXES, NATIVE_INBOX_LIMIT, is_message, is_board_message, is_unworkable
 
 #: Backends served by a br-compatible CLI. A site that asks "is this a tracker
 #: with plates, comments and hauls" asks THIS, so a new name cannot be missed in
@@ -486,12 +486,13 @@ class SdTracker(BrTracker):
         return read(proof.quipu_url, proof.graph, recipient, legacy_read,
                     self.timeout, fetch, counted=True)
 
-    def message_inbox(self, to: str, *, limit: int = 100):
+    def message_inbox(self, to: str, *, limit: int = NATIVE_INBOX_LIMIT):
         """Counted live page, or None when the compatibility reader is needed.
 
-        The page matches the 100-row budget of the bounded inbox view, so a
-        plain `st inbox` listing is served by this one read and never widens.
+        Smaller pages still carry the full unread count.
         """
+        if type(limit) is not int or not 1 <= limit <= NATIVE_INBOX_LIMIT:
+            raise ValueError(f'inbox limit must be 1..{NATIVE_INBOX_LIMIT}')
         if getattr(self, '_message_inbox_supported', None) is None:
             probe = self._bd('msg', 'inbox', '--help')
             reason = _failure_reason(probe)

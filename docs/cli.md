@@ -1026,7 +1026,9 @@ priority; no setting is added to crew panes or shell profiles.
   snapshot keyed by server, graph, recipient, legacy-read setting and the store's
   watermark. Each list first reads a fresh watermark; an unchanged snapshot costs
   exactly one remote request when legacy reads are disabled, independent of message
-  count. With legacy reads enabled, page listings retain a separate counted, bounded
+  count. The native page covers up to 50 messages. Both the listing and
+  `--count` use the full reported unread total. Use `--read-id` to acknowledge
+  a known receipt outside that page. With legacy reads enabled, page listings retain a separate counted, bounded
   legacy read so large legacy queues do not exceed the metadata budget. Counts
   likewise use the bounded legacy counter plus the cached native message count. Snapshots
   expire after 60 seconds so time-based message expiry is revisited even without a write.
