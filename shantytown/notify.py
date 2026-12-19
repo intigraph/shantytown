@@ -914,12 +914,7 @@ class IdleFleetAlerter:
         self._log = log or (lambda msg: None)
         from .feed_audit import FeedAudit
         self._audit = audit or FeedAudit(Path(root))
-        if turn_receipts is None:
-            from .feed_audit import codex_turn_starts
-            self._turn_receipts = lambda: codex_turn_starts(
-                Path.home() / ".codex" / "sessions")
-        else:
-            self._turn_receipts = turn_receipts
+        self._turn_receipts = turn_receipts
         self._input_preflight = input_preflight or self._pane_input_preflight
 
     def _balance_line(self) -> str:
@@ -1026,16 +1021,26 @@ class IdleFleetAlerter:
         # Only Codex supplies matching turn receipts. Other harnesses must not
         # accumulate false failures or pages from their legitimate deliveries.
         receipt_workers = set()
+
+        def reconcile(workers):
+            from .feed_audit import card_turn_starts
+            def read(names):
+                if self._turn_receipts is not None:
+                    return self._turn_receipts()
+                return card_turn_starts(self._shanty_root, (self._reg.get(n) for n in names))
+            try:
+                for serve_id in self._audit.reconcile_turn_starts(read, receipt_workers=workers):
+                    self._log(f"haul: serve {serve_id} is START_UNACKNOWLEDGED — "
+                              "no matching Codex turn observed")
+            except Exception as exc:
+                self._log(f"haul: turn receipt reconciliation unavailable ({exc!r})")
+
         try:
             receipt_workers = {card.name for card in self._reg.all().exact()
                                if harness_mod.name_for(card, root=self._shanty_root) == 'codex'}
-            unacked = self._audit.reconcile_turn_starts(
-                self._turn_receipts(), receipt_workers=receipt_workers)
-            for serve_id in unacked:
-                self._log(f"haul: serve {serve_id} is START_UNACKNOWLEDGED — "
-                          "input was sent but no matching Codex turn began")
-        except Exception as exc:  # evidence loss must not stop the feed
-            self._log(f"haul: turn receipt reconciliation unavailable ({exc!r})")
+            reconcile(receipt_workers)
+        except Exception as exc:
+            self._log(f"haul: turn receipt roster unavailable ({exc!r})")
         if _stood_down(self._shanty_root):
             self._log("idle-fleet: fleet stood down — correctly not alerting")
             return []
@@ -1444,6 +1449,11 @@ class IdleFleetAlerter:
             self._log(f"haul: fed {worker} its next item ({feedable[0]}; "
                       f"{len(feedable) - 1} more queued) — coordinator "
                       f"deliberately not pinged")
+
+        # One read after the batch catches immediate starts without waiting or
+        # entering delivery again. Later evidence belongs to the next pass.
+        if sent := receipt_workers.intersection(nudged):
+            reconcile(sent)
 
         # THE GOVERNOR MUST BE ASKED HERE TOO (aegis-yc864, second consumer).
         # `dispatchable()` means open-and-unassigned; it does NOT mean "clears

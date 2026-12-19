@@ -171,3 +171,50 @@ def test_obsolete_items_do_not_count_and_page_is_compact(tmp_path):
     assert 'latest item owned (serve current-36)' in pages[0]
     assert 'current-0' not in pages[0] and 'closed-' not in pages[0]
     assert len(pages[0]) < 200 and '\n' not in pages[0]
+
+
+def test_first_seen_after_deadline_is_not_an_on_time_start(tmp_path, monkeypatch):
+    audit = FeedAudit(tmp_path)
+    monkeypatch.setattr("shantytown.feed_audit.time.time", lambda: 10.0)
+    audit.record("w", leg="delivery", worker="worker", item="work",
+                 serve_id="s1", state="input_sent")
+    audit.reconcile_turn_starts({("s1", "worker")}, now=41)
+    assert [r["state"] for r in audit.rows()] == [
+        "input_sent", START_UNACKNOWLEDGED, "late_turn_started"]
+
+
+def test_receipts_are_scoped_to_launched_card(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown.feed_audit import card_turn_starts
+    from shantytown.launched import FilesLaunches
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    card = SimpleNamespace(name='worker', role='worker')
+    role = tmp_path / 'settings/codex/worker'
+    agent = tmp_path / 'settings/codex/agent-worker'
+    for home in (role, agent):
+        (home / 'sessions').mkdir(parents=True)
+        (home / 'config.toml').touch()
+    FilesLaunches(tmp_path / 'launched').record(card.name, role / 'config.toml')
+    rollout = agent / 'sessions/rollout.jsonl'
+    _codex_event(rollout, dict(type='task_started', turn_id='turn'))
+    _codex_event(rollout, dict(type='item_completed', turn_id='turn',
+        item=dict(type='UserMessage', content=[dict(text='[st serve:s1 worker:worker] '
+                                                         '[st serve:s2 worker:other]')])))
+    assert card_turn_starts(tmp_path, [card]) == set()
+    link = role / 'sessions/rollout.jsonl'
+    link.symlink_to(rollout)
+    assert card_turn_starts(tmp_path, [card]) == set()
+    link.unlink()
+    rollout.rename(link)
+    assert card_turn_starts(tmp_path, [card]) == {('s1', 'worker')}
+    card.name = '../worker'
+    assert card_turn_starts(tmp_path, [card]) == set()
+
+
+def test_remote_sessions_use_card_state_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown.feed_audit import card_sessions
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
+    (tmp_path / 'shantytown.toml').write_text('[env]\nSHANTY_REMOTE_CONTROL="true"\n')
+    card = SimpleNamespace(name='worker', role='worker')
+    assert card_sessions(tmp_path, card) == tmp_path / 'state/shantytown/codex/worker/sessions'

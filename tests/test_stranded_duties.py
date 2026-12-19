@@ -843,12 +843,16 @@ def test_busy_admission_census_publishes_without_repairs(setup, monkeypatch):
     pushes = []
     monkeypatch.setattr(duty_metrics, "_push", lambda *args: pushes.append(args[-1]))
     before = Duties(world.root).path.read_bytes()
+    from shantytown import idle_work
+    idle_work.observe(world.root, {}, None, None, push=None, log=None, now=1800)
     for now in (1801, 3602):
         sweep(world.root, world.registry, world.tracker, world.panes, None,
               now=now, census_only=True)
         for kind in ("duty", "item"):
             assert f"shantytown_{kind}_census_timestamp_seconds {now}" in pushes[-1]
             assert f"shantytown_{kind}_census_complete 1" in pushes[-1]
+    assert 'shantytown_crew_idle_ready_timestamp_seconds 1800' in pushes[0]
+    assert 'shantytown_crew_idle_ready_' not in pushes[1]
     assert len(pushes) == 2
     assert 'shantytown_orphaned_duties{kind="merge-queue"} 2' in pushes[-1]
     assert not world.attempts and not world.resolutions

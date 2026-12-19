@@ -66,12 +66,23 @@ def test_tmux_feedback_rechecks_before_sending(monkeypatch):
     assert run.call_args.args[0][-1] == '0'
 
 
-def test_refused_request_is_withdrawn_and_worker_fed_in_one_tend_tick(tmp_path, monkeypatch):
+@pytest.mark.parametrize("receipt", ["matching", "unrelated", "missing"])
+def test_refused_request_is_withdrawn_and_worker_fed_in_one_tend_tick(tmp_path, monkeypatch, receipt):
     from shantytown import cli, feed_check, input_box, notify
     from tests.test_cycle_refusal_backoff import _tend_world
     from tests.test_tend import _Args
     from types import SimpleNamespace
+    from shantytown.feed_audit import FeedAudit
+    from tests.test_feed_receipts import _codex_event
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     _tend_world(tmp_path, monkeypatch)
+    (tmp_path / 'crew/worker.json').write_text(json.dumps(
+        dict(role='worker', pane='p-worker', harness='codex')))
+    home = tmp_path / 'settings/codex/agent-worker'
+    sessions = home / 'sessions/2026/01/01'
+    sessions.mkdir(parents=True)
+    (home / 'config.toml').touch()
     requests = cycle.Requests(tmp_path)
     requests.request('worker', 'checkpoint')
     requests.mark_refused('worker', 'custody refused')
@@ -83,16 +94,23 @@ def test_refused_request_is_withdrawn_and_worker_fed_in_one_tend_tick(tmp_path, 
         assert 'worker' not in requests.pending()
         def deliver(reg, panes, who, message):
             seen.append((who, message))
+            if receipt != "missing":
+                rollout = sessions / 'rollout.jsonl'
+                _codex_event(rollout, dict(type='task_started', turn_id='turn'))
+                _codex_event(rollout, dict(type='item_completed',
+                    turn_id='turn' if receipt == 'matching' else 'other',
+                    item=dict(type='UserMessage', content=[dict(text=message)])))
             return who
         monkeypatch.setattr(notify, 'push_to_own_pane', deliver)
         return real(root, reg, panes, runtime,
                     bd_ready=lambda: [dict(id='work', assignee='worker')],
                     bd_in_progress=lambda _: [], context_k=lambda _: None,
-                    input_preflight=lambda _: SimpleNamespace(verdict=input_box.EMPTY, detail=''),
-                    turn_receipts=lambda: set())
+                    input_preflight=lambda _: SimpleNamespace(verdict=input_box.EMPTY, detail=''))
     monkeypatch.setattr(notify, 'IdleFleetAlerter', alerter)
     cli._tend_once(_Args(tmp_path, backend='files'))
-    assert any(who == 'worker' and 'HAUL' in message for who, message in seen)
+    assert len(seen) == 1 and seen[0][0] == 'worker' and 'HAUL' in seen[0][1]
+    states = [r['state'] for r in FeedAudit(tmp_path).rows() if r['leg'] in ('delivery', 'receipt')]
+    assert states == (['input_sent', 'turn_started'] if receipt == 'matching' else ['input_sent'])
     assert 'worker' not in requests.pending()
 
 
@@ -263,3 +281,25 @@ def test_checkpoint_recipe_does_not_hide_other_blockers(tmp_path, item, paths):
                                           gate.render(), paths)
     assert gate.render() in message
     assert ('st repo push' if paths else '--dry-run') in message
+
+
+def test_coverage_follows_rotating_crew_and_excludes_long_gaps(tmp_path):
+    def tick(now, *names):
+        idle_work.observe(tmp_path, dict.fromkeys(names, 'work'), None, None,
+                          push=lambda *_: None, log=lambda _: None, now=now)
+        return dict(line.split() for line in idle_work.metrics(tmp_path, now=now).splitlines())
+
+    prefix = 'shantytown_crew_idle_ready_'
+    tick(0, 'one', 'two')
+    tick(300, 'three')
+    tick(600)
+    tick(900, 'one')
+    sample = tick(1801, 'one')
+    assert sample[prefix + 'over_15m'] == '0'
+    assert float(sample[prefix + 'crew_seconds_24h']) == 900
+    assert float(sample[prefix + 'coverage_seconds_24h']) == 900
+    sample = tick(86500)
+    assert float(sample[prefix + 'crew_seconds_24h']) == 700
+    assert float(sample[prefix + 'coverage_seconds_24h']) == 800
+    sample = tick(10)
+    assert float(sample[prefix + 'coverage_seconds_24h']) == 0

@@ -21768,10 +21768,14 @@ def _tend_once(a, quiet: bool = False) -> int:
         # Keep its existing bounded inventories, repair-action cap and backend
         # read bounds; never interrupt a mutation. Charge best-effort work its
         # own budget only after this mandatory fleet observation completes.
+        publish_census = False
         def _stranded_owner_work():
+            nonlocal publish_census
             from .stranded_adapter import mode, sweep
             if mode() == 'off':
                 return []
+            # Even a failed item projection can leave a valid duty census.
+            publish_census = True
             findings = sweep(a.root, reg, _tracker(a), panes, _inbox(a))
             for identity, finding in findings:
                 _log(f'stranded-owner {identity}: {finding}')
@@ -22033,6 +22037,11 @@ def _tend_once(a, quiet: bool = False) -> int:
             Path(a.root), _registry(a), panes, runtime, log=_log,
             balance=lambda: _fleet_balance(a),
             verdict_for=_card_verdict).sweep(agents), must_run=True)
+        # The gateway replaces the entire group. Publish once after idle
+        # observation and receipt reconciliation, preserving each source stamp.
+        if publish_census:
+            from .duty_metrics import publish
+            _fleet_sweep("duty-metrics", lambda: publish(a.root), must_run=True)
         if idle:
             print(f"  ⚠ alerted the coordinator — {len(idle)} newly-idle feedable "
                   f"worker(s) with work ready: {', '.join(idle)}", file=sys.stderr)

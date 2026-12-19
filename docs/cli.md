@@ -350,7 +350,23 @@ retains the episode and count idle for more than 15 minutes. The duty metrics
 exporter publishes `shantytown_crew_idle_ready_over_15m` and its observation
 timestamp; continuously idle ready work also pages after 45 minutes (the 15
 minute threshold plus 30 minutes). Busy observations reset the episode.
-A Codex serve without a matching turn-start receipt after 30 seconds becomes
+The normal fleet tick publishes after idle observation. A tick blocked on
+launch admission can republish only the original idle timestamp. Idle metrics
+expire after 900 seconds. A longer gap also restarts consecutive observations.
+
+Two gauges cover the 24 hours ending at the idle observation timestamp.
+`shantytown_crew_idle_ready_crew_seconds_24h` sums the earlier idle-ready
+headcount times elapsed seconds between adjacent observations at most 900
+seconds apart, clipping at the window boundary. This includes rotating agents
+and short episodes. Divide by 60 for observed crew-minutes.
+`shantytown_crew_idle_ready_coverage_seconds_24h` sums those same elapsed
+seconds once per fleet, including intervals with zero idle crew. Divide by
+86400 for coverage. Missing time is unknown. Zero coverage gives no estimate.
+
+Tend checks Codex rollouts for the launched card before recovery and once after
+delivery, without waiting. Only a matching worker and serve marker in a user
+message on the same started turn confirms a start.
+A Codex serve without a matching receipt observed within 30 seconds becomes
 `START_UNACKNOWLEDGED`. On the next tend tick, if that crew pane remains idle
 with the same admitted work, tend re-serves that item through the normal input
 and budget gates. Each failed serve gets at most one linked retry; a failed

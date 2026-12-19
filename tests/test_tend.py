@@ -1447,6 +1447,15 @@ def test_census_advances_every_pass_despite_rotation_and_spent_budget(tmp_path, 
                            now=observed[-1], release=False)
         return []
     monkeypatch.setattr(stranded_adapter, "sweep", census)
+    from shantytown import duty_metrics, idle_work, notify
+    published = []
+    def idle_sweep(self, agents):
+        idle_work.observe(tmp_path, {}, None, None, push=None, log=None, now=clock["t"])
+        return []
+    def publish(root):
+        published.append(idle_work.metrics(root, now=clock["t"]))
+    monkeypatch.setattr(notify.IdleFleetAlerter, "sweep", idle_sweep)
+    monkeypatch.setattr(duty_metrics, "publish", publish)
     rotation = tmp_path / "notify" / "tend-sweep-rotation.json"
     rotation.parent.mkdir()
     rotation.write_text(json.dumps({"version": 1, "next": "cycle-requests"}))
@@ -1456,6 +1465,8 @@ def test_census_advances_every_pass_despite_rotation_and_spent_budget(tmp_path, 
     for _ in range(3):
         clock["t"] += 900  # elapsed time between scheduled passes
         cli._tend_once(args)
+        assert len(published) == len(timestamps) + 1
+        assert f"shantytown_crew_idle_ready_timestamp_seconds {clock['t']}" in published[-1]
         report = json.loads((tmp_path / "duties" / "report.json").read_text())
         timestamps.append(report["checked_at"])
         assert report["complete"] is False
