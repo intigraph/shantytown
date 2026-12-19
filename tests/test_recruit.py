@@ -903,3 +903,22 @@ def test_recruit_checks_each_priority(store, monkeypatch):
                      balance=gb.Balance(gb.PREFER, "codex"))
     assert [(t["item"], t["harness"]) for t in result.queued] == [
         ("top", "codex"), ("high", "claude")]
+
+
+def test_drain_keeps_same_ticket_when_alternative_account_is_busy(store, monkeypatch):
+    from shantytown.fleet_governor import CapacityWait
+    root, _, launched = store
+    priority_lanes(monkeypatch, {"codex": 0, "claude": 1})
+    monkeypatch.setattr(cli, "_account_launch_refusal",
+                        lambda a, card: CapacityWait("busy") if card.harness == "claude" else "")
+    ticket = eph.ticket_for(eph.Request("task", "it-1", repo="o/n"), harness="codex",
+                            priority=1, requester="pool", now=recruit.time.time())
+    ticket["auto_harness"] = True
+    eph.enqueue(root, ticket)
+    assert _st(root, "--drain") == cli.OK
+    assert not launched and not eph.live(root)
+    assert eph.tickets(root) == [dict(ticket, recoveries=0)]
+    monkeypatch.setattr(cli, "_account_launch_refusal", lambda a, card: "")
+    assert _st(root, "--drain") == cli.OK
+    assert [card.harness for card in launched] == ["claude"]
+    assert not eph.tickets(root)

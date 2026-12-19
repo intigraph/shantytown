@@ -5342,7 +5342,7 @@ def _spawn_balance(a, cfg):
     return replace(balance, prefer=account.harness) if account.default else None
 
 
-def _spawn_admits(a, cfg, admin, job="task"):
+def _spawn_admits(a, cfg, admin, job="task", *, waiting=None):
     """Probe lanes outside the ledger lock. The reserved job gets its own final check."""
     from .protocols import Agent
 
@@ -5353,7 +5353,10 @@ def _spawn_admits(a, cfg, admin, job="task"):
         context = copy(a)
         context._spawn_candidate_record = None
         context._routing_verdict = None
-        if _spawn_governor_refusal(context, probe):
+        if refusal := _spawn_governor_refusal(context, probe):
+            from .fleet_governor import CapacityWait
+            if waiting is not None and isinstance(refusal, CapacityWait):
+                waiting.add(harness)
             return False
         verdict = context._routing_verdict
         if verdict is None or job != "task":
@@ -6418,6 +6421,42 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if unattended and getattr(policy, "jobs", {}).get(req.job) is not None:
             raise eph.Refused("JobSpec tool profiles need a qualified protected-UID projection; "
                               "the operator-staged kit was left unchanged")
+        despite = getattr(a, "despite_live", None)
+        if despite is not None:
+            despite = despite.strip()
+            if not despite:
+                raise eph.Refused("--despite-live needs a nonempty REASON; it is recorded on the job")
+            if req.job != "task":
+                raise eph.Refused("--despite-live applies to task jobs only; "
+                                  f"{req.job} jobs keep their own rules")
+        elif a.retry:
+            # A retried parallel slice is still that slice: the operator's
+            # recorded reason carries over rather than the retry being refused
+            # by the sibling it was deliberately launched beside.
+            despite = ((old.get("despite_live") or {}).get("reason") or "").strip() or None
+        if a.retry and old.get("no_pr"):
+            # A retried main-only job stays main-only.
+            a.no_pr = True
+
+        def check_holders():
+            """Caller holds the ledger lock. A drain excludes its own ticket."""
+            held = (eph.task_holders(a.root, req.item,
+                                     ticket=ticket["id"] if ticket is not None else None,
+                                     superseded=retry_of)
+                    if req.job == "task" or req.job == "triage" and req.pr else [])
+            if held and not despite:
+                detail = (f"{a.retry} was left running and nothing was launched." if a.retry
+                          else "nothing was launched or queued. Wait for it to end, or")
+                raise eph.Refused(
+                    f"{req.item} already has a task job: {', '.join(held)}; {detail} "
+                    "pass --despite-live REASON for a deliberate parallel slice")
+            return held
+
+        # Avoid a tracker read for duplicates and preserve the original lane
+        # when a sibling prevents retry. Admission repeats this under lock.
+        if (req.job == "task" or req.job == "triage" and req.pr) and not despite:
+            with eph.lock(a.root):
+                check_holders()
         item_ctx = _spawn_item_context(a, req.item)
         # Signed requests are rechecked byte-for-byte. Ordinary spawns pin
         # the selection before UID binding, or at reservation for attended jobs.
@@ -6429,12 +6468,20 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             auto = eph.harness_for(req, policy, profile=profile) in eph.BALANCE_HARNESSES
             if auto:
                 balance = _spawn_balance(a, cfg)
+                waiting = set()
                 admitted = recruit.admitted_harnesses(
-                    _spawn_admits(a, cfg, admin, req.job), getattr(a, "_spawn_item_snapshot", None))
+                    _spawn_admits(a, cfg, admin, req.job, waiting=waiting),
+                    getattr(a, "_spawn_item_snapshot", None))
+                # Prefer a transient capacity wait over a terminal refusal.
+                # The reserved job still has to clear every launch gate.
+                enabled = {h for h in eph.BALANCE_HARNESSES if eph.harness_cap(policy, h) > 0}
+                admitted = (admitted & enabled) or (waiting & enabled)
         a._auto_harness = auto and req.job == "task"
 
         def routed(request):
-            queued = [t for t in eph.tickets(a.root) if not ticket or t["id"] != ticket["id"]]
+            # A claimed ticket precedes pending tickets in the drain order.
+            # Counting them here can hide the only free live slot.
+            queued = [] if ticket else eph.tickets(a.root)
             rooms = eph.harness_rooms(policy, eph.live(a.root), queued)
             if ticket and not admitted:
                 return replace(request, harness=ticket["harness"])
@@ -6469,42 +6516,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # is qualified, live replacement refuses; completed retries can use
             # a fresh protected slot. Attended compatibility behavior is intact.
             raise eph.Refused("isolated retry requires a finished original job; old lane preserved")
-        despite = getattr(a, "despite_live", None)
-        if despite is not None:
-            despite = despite.strip()
-            if not despite:
-                raise eph.Refused("--despite-live needs a nonempty REASON; it is recorded on the job")
-            if req.job != "task":
-                raise eph.Refused("--despite-live applies to task jobs only; "
-                                  f"{req.job} jobs keep their own rules")
-        elif a.retry:
-            # A retried parallel slice is still that slice: the operator's
-            # recorded reason carries over rather than the retry being refused
-            # by the sibling it was deliberately launched beside.
-            despite = ((old.get("despite_live") or {}).get("reason") or "").strip() or None
-        if a.retry and old.get("no_pr"):
-            # A retried main-only job stays main-only (aegis-prt).
-            a.no_pr = True
-
-        def check_holders():
-            """Caller holds the ledger lock. A drain excludes its own ticket."""
-            held = (eph.task_holders(a.root, req.item,
-                                     ticket=ticket["id"] if ticket is not None else None,
-                                     superseded=retry_of)
-                    if req.job == "task" or req.job == "triage" and req.pr else [])
-            if held and not despite:
-                detail = (f"{a.retry} was left running and nothing was launched." if a.retry
-                          else "nothing was launched or queued. Wait for it to end, or")
-                raise eph.Refused(
-                    f"{req.item} already has a task job: {', '.join(held)}; {detail} "
-                    "pass --despite-live REASON for a deliberate parallel slice")
-            return held
-
-        # Avoid a tracker read for duplicates and preserve the original lane
-        # when a sibling prevents retry. Admission repeats this under lock.
-        if (req.job == "task" or req.job == "triage" and req.pr) and not despite:
-            with eph.lock(a.root):
-                check_holders()
         if a.retry and old.get("state") != eph.DONE and not a.dry_run:
             # drain=False: this slot is the retry's, not the queue's.
             _spawn_end(a, a.retry, "failed", f"superseded by a retry ({actor})",
