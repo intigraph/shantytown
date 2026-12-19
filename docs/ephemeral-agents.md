@@ -1064,12 +1064,18 @@ before any retry.
   --author $SHANTY_LANDING_AUTHOR` into `<ledger>/pr-risk-records/`, then `pr-risk.py
   merge <record> --diff-bound` as a dry run, and `--execute` only when that
   dry run says `ready: true` at the event's head. Tier 3 or a dry run that is
-  not ready settles `landing-refused`. An execute that is refused (HTTP 405),
-  times out or replies unreadably is never retried: the PR is read back once,
-  and the event settles `admitted` when it merged at the head, else
-  `landing-unknown` with the state read. Both settle once and exit 2. A missing
+  not ready settles `landing-refused`. A failed execute gets one read-back.
+  A verified merge at the pinned head settles `admitted`. In either Forgejo
+  landing path, HTTP 405 with the same PR still open and explicitly unmerged
+  at that head settles `landing-refused`. The next drain offers one
+  `pr-blocked` triage event under the usual caps. Neither merge path retries
+  that head. Ambiguous read-back settles `landing-unknown`. A missing
   checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
   fetch or classify stays pending.
+
+Forgejo verdict reads deduplicate overlapping comments by ID and retry a
+repeated page twice at the same offset. Incomplete comments leave that PR
+pending while the drain continues. REST budget exhaustion still stops the tick.
 
 **Bad checkout refused at admission.** An explicit `--checkout` that does not
 exist, is not a git checkout, or has no remote naming `--repo` (owner/name, any
