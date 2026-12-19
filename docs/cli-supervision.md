@@ -295,7 +295,12 @@ remains visible independently of automatic enablement. Existing gaming metrics
 still describe gaming only.
 
 Scheduled probes deliver operational hold/lift transitions to live crew panes,
-separately from routine budget advice. Failed pane deliveries remain pending.
+separately from routine budget advice. Failed pane deliveries to crew remain
+pending. An ephemeral job's notice settles instead, with a receipt in the
+delivery ledger. If the job has ended, the notice is dropped (`recipient-ended`).
+If the job is live but has no card, it gets one try at its `st-<name>` pane
+(`delivered-pane`); when that fails, the notice is skipped (`skipped-no-card`).
+Teardown removes a job's card, so these notices could otherwise never deliver.
 An unknown detector or failed slowdown verification warns the administrator;
 a continuous hold lasting 30 minutes warns once and never clears automatically.
 Before honouring a hold copied from notes, run `st fleet hold all --status`.
