@@ -84,6 +84,8 @@ MAX_REVIEW_ROUNDS = 3
 # Without a source, automated triage looks like a manual launch in the ledger.
 RECRUIT_SOURCES = {
     ("task", "ci-red"): "chaski:pr-ci-red",
+    # The source also selects the fixed finisher instruction at prompt time.
+    ("task", "stale-draft"): "chaski:pr-stale-draft",
     **{
         ("triage", reason): f"chaski:pr-{reason.removeprefix('pr-')}"
         for reason in JOB_REASONS["triage"]
@@ -348,6 +350,10 @@ def thread_prompt(rec: dict) -> str:
             "st agent spawn --report --verdict <done|blocked> --summary '<draft and evidence>'")
 
 
+def is_stale_draft(ev: dict) -> bool:
+    return ev.get("reason") == "stale-draft"
+
+
 def is_alert(ev: dict) -> bool:
     from .investigate_alert import REASON
     return ev.get("reason") == REASON
@@ -376,6 +382,9 @@ def parse(line: str) -> dict:
         return _parse_thread(ev)
     if is_ready_work(ev):
         return _parse_ready_work(ev)
+    if is_stale_draft(ev):
+        from . import stale_draft
+        return stale_draft.parse(ev)
     forge = ev.get("forge", "github")
     if forge not in ("github", "forgejo"):
         raise ValueError("unknown forge")
@@ -920,6 +929,9 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
             rec.update(reason=ev["reason"], dependent=ev["dependent"], request_id=ev["producer_event_id"])
     if ev.get("failing"):
         rec["failing"] = ev["failing"]
+    if is_stale_draft(ev):
+        # The draft_jobs snapshot reads both back: `offered` and the shared hourly count.
+        rec.update(reason=ev["reason"], request_id=ev["producer_event_id"])
     if detail:
         rec["detail"] = detail[:300]
     with open(p, "a") as fh:

@@ -88,6 +88,8 @@ st agent                      one agent
                               · --report (by the agent) · --reap (tend) · --drain
                               · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)
                               · --drain-events FILE (chaski pr-lifecycle events and old/conflicted/red PR triage, idempotent).
+                              · --draft-jobs FILE --draft-jobs-forge github|forgejo --draft-jobs-outbox JSONL
+                              (atomic draft_jobs snapshot for chaski stale-draft finishers).
                               Add --investigate-alerts to admit non-PR triage from a protected
                               investigate-alert.json in the controller root. The poller must
                               atomically replace this root- or controller-owned file without
