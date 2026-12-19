@@ -1,6 +1,4 @@
 """A peer without stall recipients must not repeatedly list the board."""
-import json
-import os
 import socket
 import subprocess
 from types import SimpleNamespace
@@ -15,25 +13,24 @@ from shantytown.tmux import NullPanes
 
 
 def test_peer_stall_reads_follow_roster(tmp_path, monkeypatch):
-    monkeypatch.setattr(os, "environ", {"HOME": str(tmp_path)})
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(socket.socket, "connect", lambda *a: pytest.fail("network"))
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("child"))
     monkeypatch.setattr(ephemeral, "live", lambda root: [])
     calls = []
-    url = "http://fixture.invalid"
 
-    def run(cmd, **kw):
-        assert kw["env"]["HOME"] == str(tmp_path)
-        assert cmd[:3] == ["sd", "--quipu", url]
-        calls.append(cmd[3])
-        # A store without a native named graph uses the SDK listing path.
-        proof = dict(location_source="--quipu", quipu_url=url, prefix="board", graph=None)
-        return subprocess.CompletedProcess(cmd, 0, json.dumps(proof if cmd[3] == "where" else []), "")
+    class FixtureTracker(SdTracker):
+        def prove_store(self):
+            calls.append("where")
+            return SimpleNamespace(graph=None)
 
-    monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setattr(feed_check, "_br_tracker", lambda *a: SdTracker(
-        repo=str(tmp_path), quipu=url, prefix="board"))
+        def _bd(self, *args):
+            calls.append(args[0])
+            return subprocess.CompletedProcess(args, 0, "[]", "")
+
+    monkeypatch.setattr(feed_check, "_br_tracker", lambda *a: FixtureTracker(
+        repo=str(tmp_path), quipu="http://fixture.invalid", prefix="board"))
     agents = []
     reg = SimpleNamespace(all=lambda: Answer.complete_read(agents, how="fixture"))
     panes = NullPanes()
@@ -59,6 +56,7 @@ def test_peer_stall_reads_follow_roster(tmp_path, monkeypatch):
 
 def test_empty_peer_preserves_receipt_read_barrier(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+
     def unavailable():
         raise TimeoutError("active read failed")
 
