@@ -13,7 +13,11 @@ belong to the previous process, so age alone never admits. The gate persists its
 first observed SHA/start pair under the existing lock, requires that pair to
 remain witnessed for 35 minutes, and requires the actual scrape timestamp to be
 later than that observation. The process-start value must also equal fresh direct `/metrics` reads from the
-same serving origin, bracketed by `/version`. This prevents a mature witness
+same serving origin, bracketed by `/version`. The direct read streams the
+exposition line by line and stops at the unlabelled `process_start_time_seconds`
+series, so a large body (live Quipu serves well over 1 MiB) is not refused. It
+stops at a hard 8 MiB bound; a body that exceeds it, an unparseable value or a
+duplicate sample is UNKNOWN. This prevents a mature witness
 from accepting an old cached scrape after a same-SHA restart. Missing or
 mismatched direct evidence waits; a witness alone is insufficient. A changed
 SHA or start resets the witness. Initial
@@ -41,6 +45,10 @@ open. Each non-preview event drain considers the retained heads, including on
 an empty event stream. It orders eligible heads by item priority (lowest number
 first), then oldest latest approval, then lowest PR number. The latest ephemeral
 verdict must approve the current head, with no outstanding change request.
+When Quipu's `repo_review_mode` for the repository is `none`, no approval is
+required: the drain applies the same `none` rule the arming gate uses. The
+outside-author, change-request and hold refusals, and every check below, still
+apply. Any other or unreadable mode requires the approval.
 The PR must be clean with green required checks. Holds, release branches,
 changes under `.github/` and dequeued heads require separate handling.
 An unknown read stops selection. Skip messages identify the failed stage.
