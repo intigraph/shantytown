@@ -6455,12 +6455,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     "pass --despite-live REASON for a deliberate parallel slice")
             return held
 
-        # Avoid a tracker read for duplicates and preserve the original lane
-        # when a sibling prevents retry. Admission repeats this under lock.
-        if (req.job == "task" or req.job == "triage" and req.pr) and not despite:
-            with eph.lock(a.root):
-                check_holders()
-        item_ctx = _spawn_item_context(a, req.item)
+        def read_spawn_item():
+            # Avoid a tracker read for duplicates and preserve the original lane
+            # when a sibling prevents retry. Admission repeats this under lock.
+            if (req.job == "task" or req.job == "triage" and req.pr) and not despite:
+                with eph.lock(a.root):
+                    check_holders()
+            return _spawn_item_context(a, req.item)
+
         # Signed requests are rechecked byte-for-byte. Ordinary spawns pin
         # the selection before UID binding, or at reservation for attended jobs.
         balance = admitted = None
@@ -6470,6 +6472,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             profile = eph.harness_profile(req.job)
             auto = eph.harness_for(req, policy, profile=profile) in eph.BALANCE_HARNESSES
             if auto:
+                item_ctx = read_spawn_item()
                 balance = _spawn_balance(a, cfg)
                 waiting = set()
                 admitted = recruit.admitted_harnesses(
@@ -6519,6 +6522,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # is qualified, live replacement refuses; completed retries can use
             # a fresh protected slot. Attended compatibility behavior is intact.
             raise eph.Refused("isolated retry requires a finished original job; old lane preserved")
+        if not auto:
+            # A pinned retry can prove its UID before even creating a ledger lock.
+            item_ctx = read_spawn_item()
         if a.retry and old.get("state") != eph.DONE and not a.dry_run:
             # drain=False: this slot is the retry's, not the queue's.
             _spawn_end(a, a.retry, "failed", f"superseded by a retry ({actor})",
