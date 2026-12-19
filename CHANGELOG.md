@@ -36,6 +36,44 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.56.0](https://github.com/intigraph/shantytown/compare/v0.55.0...v0.56.0) (2026-12-19)
+
+
+### Features
+
+* **capture:** route restricted operator messages to the private spool ([#1476](https://github.com/intigraph/shantytown/issues/1476)) ([685196d](https://github.com/intigraph/shantytown/commit/685196d7a6f8547036d8b6e26f7c178dddf3bc24))
+* **ci-red:** add an offline acceptance check for owner notice latency ([#1465](https://github.com/intigraph/shantytown/issues/1465)) ([d13e7db](https://github.com/intigraph/shantytown/commit/d13e7dbbb4d0e14002d15e5c455f419300d636e9))
+* **pr-events:** admit stale-draft finishers and publish draft_jobs snapshots ([#1480](https://github.com/intigraph/shantytown/issues/1480)) ([2598dff](https://github.com/intigraph/shantytown/commit/2598dff7eaeeb1e3d5b90e80084f3536235c0332))
+* **stats:** weekly stack tool outcomes joined to the job ledger ([#1461](https://github.com/intigraph/shantytown/issues/1461)) ([0308572](https://github.com/intigraph/shantytown/commit/0308572f23f758972f6498ab482260273c0565a9))
+* **tend:** emit the crew velocity census and fence stale-ready closure ([#1463](https://github.com/intigraph/shantytown/issues/1463)) ([09c48d4](https://github.com/intigraph/shantytown/commit/09c48d4b8c556f1cc11da4d312f46f2e20ebc434))
+* **velocity:** exact children read, fenced closure ports and inline comments ([#1466](https://github.com/intigraph/shantytown/issues/1466)) ([62aa6b9](https://github.com/intigraph/shantytown/commit/62aa6b958199a89a5b4c16768a9d742a6526223e))
+
+
+### Bug Fixes
+
+* **auto-merge:** preserve verified queue admission across drain passes ([#1468](https://github.com/intigraph/shantytown/issues/1468)) ([72311d7](https://github.com/intigraph/shantytown/commit/72311d769c6a12b20bf400be97f63788e73c9f06))
+* **cleanup:** check ignored instructions and handle empty kit receipts ([#1470](https://github.com/intigraph/shantytown/issues/1470)) ([4ae36a2](https://github.com/intigraph/shantytown/commit/4ae36a2ae278dab32ba413345e8532a360498c8b))
+* **handoffs:** bind scoped apply notices to one item ([#1467](https://github.com/intigraph/shantytown/issues/1467)) ([de02d41](https://github.com/intigraph/shantytown/commit/de02d41907f5b27d1ae4fe62e1438e278df5450b))
+* **publication:** distinguish repository read failures from unreadable visibility ([#1469](https://github.com/intigraph/shantytown/issues/1469)) ([3ece82c](https://github.com/intigraph/shantytown/commit/3ece82c6943b2dc9d430445d593e6af4fc27f8e5))
+* **quiet-time:** settle notices to ephemeral jobs instead of deferring them forever ([#1478](https://github.com/intigraph/shantytown/issues/1478)) ([fb482a3](https://github.com/intigraph/shantytown/commit/fb482a3d703796304fcb36a04559c15a0d309760))
+* **ranking:** keep directive boosts within priority bands in Now and Next ([#1475](https://github.com/intigraph/shantytown/issues/1475)) ([cdefcd8](https://github.com/intigraph/shantytown/commit/cdefcd8967de65547bf6f0ed0d4b84586f707858))
+* **recruit:** reject icebox blockers during chase revalidation ([#1460](https://github.com/intigraph/shantytown/issues/1460)) ([955d27c](https://github.com/intigraph/shantytown/commit/955d27c0408932833714c4acd36432a4b0711f4a))
+* **spawn:** keep override reasons on requeue and bind the pushed head in receipts ([#1479](https://github.com/intigraph/shantytown/issues/1479)) ([1398e5b](https://github.com/intigraph/shantytown/commit/1398e5bf9ded8b3d4b0341a38eff056d683cfa46))
+* **spawn:** scope the early pane check to task jobs ([#1464](https://github.com/intigraph/shantytown/issues/1464)) ([d0c4f7d](https://github.com/intigraph/shantytown/commit/d0c4f7d6b07629b2dd3620c85c8425d7bd3c323b))
+* **storage:** start pressure cleanup before the free space reserve is breached ([#1455](https://github.com/intigraph/shantytown/issues/1455)) ([38d5f7d](https://github.com/intigraph/shantytown/commit/38d5f7d0e819ec8c48716675bbc40f838089b54a))
+* **tend:** send due seed batches and ranking reminders together ([#1471](https://github.com/intigraph/shantytown/issues/1471)) ([91d9aa7](https://github.com/intigraph/shantytown/commit/91d9aa7394c4f7be13720a90035e007131ce433b))
+* **velocity:** guard stale closure with exact closed children and scope evidence ([#1474](https://github.com/intigraph/shantytown/issues/1474)) ([b8e685c](https://github.com/intigraph/shantytown/commit/b8e685cb71f44cd52f5dbe39aa7bcc834424529d))
+
+
+### Performance Improvements
+
+* **plate:** share subject bindings across owner field projections ([#1477](https://github.com/intigraph/shantytown/issues/1477)) ([63f8dbc](https://github.com/intigraph/shantytown/commit/63f8dbc3c1ea0dcc86002bf7d8abf5fa249dcb17))
+
+
+### Tests
+
+* **job-runs:** export a job run and pass the real shuttle verify ([#1473](https://github.com/intigraph/shantytown/issues/1473)) ([b4c6584](https://github.com/intigraph/shantytown/commit/b4c658404e66463b750782187b641bc2e74ae42e))
+
 ## [0.55.0](https://github.com/intigraph/shantytown/compare/v0.54.1...v0.55.0) (2026-12-18)
 
 
