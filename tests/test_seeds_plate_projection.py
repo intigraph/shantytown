@@ -1343,3 +1343,54 @@ def test_hook_read_past_the_repair_allowance_is_a_consistency_move_not_a_restart
     # exhausts them. No restart of the whole read inside a hook.
     assert len(calls) == 3
     assert not owner_display_cache._shared_refusal(owner_display_cache._Incomplete(result))
+
+
+def test_hundred_owned_items_share_bindings_and_keep_legacy_order(monkeypatch):
+    from rdflib import Dataset, Literal, RDF, URIRef
+
+    plate = seeds_plate
+    dataset = Dataset()
+    graph = dataset.graph(URIRef(G))
+    owner = URIRef(plate.SEEDS + "principal/worker")
+    for i in range(101):
+        # Sparse fields before identifier in FIELDS affect first-seen order.
+        extra = {"spec_version": "v1"} if i % 4 == 1 else {}
+        for row in fields(f"test-{i:03}", **extra):
+            subject = URIRef(row["subject"])
+            value = Literal(row["value"])
+            if row["value"] == "worker":
+                value = owner if i < 100 else Literal("other")
+            graph.add((subject, URIRef(row["predicate"]), value))
+        graph.add((subject, RDF.type, URIRef(plate.SCHEMA + "Action")))
+
+    queries = []
+
+    def execute(proof, query, timeout):
+        queries.append(query)
+        return answer([{k: v.toPython() for k, v in row.asdict().items()}
+                       for row in dataset.query(query)])
+
+    monkeypatch.setattr(plate.seeds_read_cache, "certify_projection", lambda *a: None)
+    monkeypatch.setattr(plate, "_query", execute)
+    actual = plate.owner_rows(PROOF, "worker").exact()
+    candidate, projection = queries
+    assert f"VALUES ?o {{ \"worker\" <{owner}> }}" in candidate
+    assert all(q.endswith("LIMIT 10000") for q in queries)
+    assert projection.count("VALUES ?s") == 1
+    assert projection.count(plate.SEEDS + "item/") == 100
+
+    def legacy(proof, query, timeout):
+        if "?predicate" in query:
+            bindings = query.split("VALUES ?s {", 1)[1].split("}", 1)[0]
+            arms = [
+                f"{{ VALUES ?s {{ {bindings} }} GRAPH <{G}> {{ ?s <{p}> ?value }} "
+                f'BIND("{G}" AS ?graph) BIND("{p}" AS ?predicate) }}'
+                for p in plate.FIELDS
+            ]
+            query = ("SELECT (STR(?s) AS ?subject) ?graph ?predicate ?value WHERE { "
+                     + " UNION ".join(arms) + " } LIMIT 10000")
+        return execute(proof, query, timeout)
+
+    monkeypatch.setattr(plate, "_query", legacy)
+    assert len(actual) == 100
+    assert actual == plate.owner_rows(PROOF, "worker").exact()
