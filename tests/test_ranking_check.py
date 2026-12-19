@@ -252,3 +252,12 @@ def test_ready_witnesses_use_snapshot_links_after_priority_and_exact_rank():
     text, _ = ranking.digest(ready, rows, [], set(), counts='counts')
     assert 'urgent P0, first P1, z P1, a P1, last P2' in text
     assert all('directive_links' not in r for r in ready)
+
+
+@pytest.mark.parametrize("lane", ["now", "next"])
+def test_digest_recognizes_ordinary_p0_ahead_of_linked_p1(lane):
+    owned = [work("linked", 1, lane=lane, assignee="a", directive_links=["operator"]),
+             work("urgent", 0, lane=lane, assignee="a", directive_links=[])]
+    ready = owned + [work("waiting", 0)]
+    text, _ = ranking.digest(ready, ready, [Agent(name="a")], {"a"}, counts="counts")
+    assert "no proven live-agent priority mismatch" in text

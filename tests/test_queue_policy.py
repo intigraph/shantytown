@@ -44,9 +44,11 @@ def test_dispatch_refuses_next_even_when_high_priority_and_quote_is_not_a_bypass
     assert 'not in Now' in refusal(item(lane='next', priority=0), 'ellie', [])
 
 
-def test_dispatch_rank_not_severity_orders_now_and_preserves_active_custody():
+def test_dispatch_orders_now_by_priority_then_rank_and_preserves_active_custody():
     target = item(priority=0, rank='2')
-    assert 'out of order' in refusal(target, 'ellie', [row('x-2', lane='now', rank='1', priority=4)])
+    earlier = row('x-2', lane='now', rank='1', priority=1, directive_links=['operator'])
+    assert not refusal(target, 'ellie', [earlier])
+    assert 'out of order' in refusal(target, 'ellie', [dict(earlier, priority=0)])
     assert 'out of order' in refusal(replace(target, rank='0'), 'ellie',
         [row('x-2', lane='now', rank='9', status='in_progress')])
     assert not refusal(target, 'ellie', [row('x-2', lane='now', rank='3')])

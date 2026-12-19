@@ -45,7 +45,7 @@ def test_query_has_flat_links_and_sentinel_without_ancestry_join():
 
 def test_live_reader_filters_names_and_maps_exact_target_identities(monkeypatch):
     import json
-    from shantytown import _deadline_http, operator_policy, quipu
+    from shantytown import _deadline_http, quipu
     from shantytown.directive_rank import read_links
     onto = 'https://example.invalid/ontology/'
     monkeypatch.setattr(quipu, 'resolve_onto', lambda **kw: onto)
@@ -93,7 +93,7 @@ def test_plate_signal_preserves_explicit_rank_priority_lifecycle_and_lanes():
     assert key('a', rank='1') < key('z', True, rank='2')
     assert key('a', status='in_progress') < key('z', True)
     assert key('a', lane='now') < key('z', True, lane='next')
-    assert key('z', True, lane='next', priority=4) < key('a', lane='next', priority=0)
+    assert key('a', lane='now', priority=4) < key('z', True, lane='next', priority=0)
 
 
 def test_no_signal_preserves_relative_order_and_input_rows_are_unchanged():

@@ -1,8 +1,4 @@
-"""aegis-6vto.4: plates are served from Now, then Next by rank (the operator 2026-11-11).
-
-P0-P4 stays severity. Later and unlaned items keep the previous order, so a
-board without lanes plates exactly as before.
-"""
+"""Plate lanes precede priority, exact rank and directive evidence."""
 import json
 import subprocess
 
@@ -34,11 +30,11 @@ def test_now_then_next_by_rank_then_previous_order():
                            "p0-later", "p0-unlaned", "p2-unlaned"]
 
 
-def test_priority_does_not_order_inside_a_lane_but_rank_then_age_does():
+def test_priority_then_rank_then_age_inside_a_lane():
     rows = [r("p0-new", 0, "now", created="2026-11-03T00:00:00Z"),
-            r("p3-old", 3, "now", created="2026-11-01T00:00:00Z"),
+            r("p0-old", 0, "now", created="2026-11-01T00:00:00Z"),
             r("p4-ranked", 4, "now", "5", created="2026-11-05T00:00:00Z")]
-    assert order(rows) == ["p4-ranked", "p3-old", "p0-new"]
+    assert order(rows) == ["p0-old", "p0-new", "p4-ranked"]
 
 
 def test_no_lanes_orders_exactly_as_the_previous_key():
@@ -76,7 +72,7 @@ def test_seeds_cli_backend_serves_now_then_next_by_rank(monkeypatch):
         "--quipu", None, "https://example.test", "test"))
     monkeypatch.setattr(SdTracker, "_use_remote_projection", lambda self: False, raising=False)
     rows = [r("p0-unlaned", 0, created="2026-10-01T00:00:00Z"),
-            r("next-r2", 3, "next", "2"), r("next-r1", 4, "next", "1")]
+            r("next-r2", 3, "next", "2"), r("next-r1", 3, "next", "1")]
     t = SdTracker(quipu="https://example.test", prefix="test")
 
     def run(*args):
@@ -94,3 +90,32 @@ def test_seeds_cli_backend_serves_now_then_next_by_rank(monkeypatch):
 def test_seeds_projection_reads_the_lane_predicate():
     from shantytown import seeds_plate
     assert seeds_plate.FIELDS[seeds_plate.SEEDS + "ontology/lane"] == "lane"
+
+
+@pytest.mark.parametrize("lane", ["now", "next", "later"])
+@pytest.mark.parametrize("target", ["linked", "epic"])
+def test_directive_only_breaks_ties_within_priority(lane, target):
+    from shantytown.directive_rank import annotate
+
+    rows = [r("ordinary", 0, lane), dict(r("linked", 1, lane), parent="epic"),
+            {"id": "epic", "issue_type": "epic"}]
+    ordinary, linked, _ = annotate(rows, {target: {"om-test"}})
+    assert linked["directive_links"] and not ordinary["directive_links"]
+
+    def key(row):
+        return plate_key(row["status"], row["priority"], row["id"], lane=row["lane"],
+                         rank=row["rank"], directive=bool(row["directive_links"]))
+
+    assert key(ordinary) < key(linked)
+    assert key(ordinary) < key(dict(linked, rank="1"))
+    assert key(linked) < key(dict(ordinary, priority=1, id="a"))
+
+
+def test_tend_haul_preserves_priority_before_linked_work():
+    from shantytown.feed_check import hauls
+
+    ready = SdTracker._tend_order([
+        dict(r("linked", 1, "next", "1"), directive_links=["operator"]),
+        r("urgent", 0, "next", "2"),
+    ])
+    assert hauls(ready) == {"worker": ["urgent", "linked"]}
