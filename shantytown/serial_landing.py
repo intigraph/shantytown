@@ -235,14 +235,43 @@ def _http_json(url, *, authorization=None):
     request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=15) as response:
         if urllib.parse.urlsplit(url).path == '/metrics':
-            body = response.read(1024 * 1024 + 1)
-            if len(body) > 1024 * 1024:
-                raise EvidenceUnknown('current process metrics coverage UNKNOWN')
-            rows = re.findall(rb'^process_start_time_seconds ([0-9.eE+-]+)$', body, re.MULTILINE)
-            if len(rows) != 1:
-                raise EvidenceUnknown('current process identity UNKNOWN')
-            return {'process_start_time_seconds': float(rows[0])}
+            return _process_start(response)
         return json.load(response)
+
+
+#: Live Quipu /metrics outgrew a flat 1 MiB read (1.46 MB, mostly per-client
+#: request counters), which refused every serial landing at the machine stage.
+#: The bound stays hard: past it, the process identity is UNKNOWN.
+METRICS_LIMIT = 8 * 1024 * 1024
+_PROCESS_START = re.compile(rb'process_start_time_seconds ([0-9.eE+-]+)')
+
+
+def _process_start(response):
+    """Stream the exposition line by line and stop at the unlabelled series."""
+    seen = 0
+    while True:
+        line = response.readline(METRICS_LIMIT - seen + 1)
+        seen += len(line)
+        if seen > METRICS_LIMIT:
+            raise EvidenceUnknown('current process metrics coverage UNKNOWN')
+        if not line:
+            raise EvidenceUnknown('current process identity UNKNOWN')
+        match = _PROCESS_START.fullmatch(line.rstrip(b'\r\n'))
+        if match:
+            break
+    try:
+        value = float(match[1])
+    except ValueError:
+        raise EvidenceUnknown('current process identity UNKNOWN') from None
+    # A duplicate sample later in the same family is ambiguous identity.
+    while seen <= METRICS_LIMIT:
+        line = response.readline(METRICS_LIMIT - seen + 1)
+        seen += len(line)
+        if not line.startswith(b'process_start_time_seconds'):
+            break
+        if _PROCESS_START.fullmatch(line.rstrip(b'\r\n')):
+            raise EvidenceUnknown('current process identity UNKNOWN')
+    return {'process_start_time_seconds': value}
 
 
 def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=None):
@@ -389,8 +418,12 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
                               state='merged', merge_sha=merge))
 
 
-def candidate(row, base, *, gh, run, verdict, priority):
-    """Return a sort key or a known exclusion. Unreadable evidence aborts ranking."""
+def candidate(row, base, *, gh, run, verdict, priority, review_mode="non-author"):
+    """Return a sort key or a known exclusion. Unreadable evidence aborts ranking.
+
+    `review_mode` is the repo's Quipu policy (ephemeral.review_mode_from_rows).
+    "none" waives only the APPROVE, through the same auto_merge_gate the arm
+    uses; holds, outside authors, change requests, .github and CI still gate."""
     from . import ephemeral as eph
     from .release_author import release_branch
 
@@ -455,12 +488,20 @@ def candidate(row, base, *, gh, run, verdict, priority):
     if signed.get("blocking") or eph.outstanding_change_request(head, rows):
         return "outstanding REQUEST CHANGES"
     agents = [v for v in rows if not v["source"].startswith("review by ")]
-    if not agents:
-        return "no ephemeral approval"
-    latest = max(v["at"] for v in agents)
-    if any(v["at"] == latest and (v["head"] != head or v["verdict"] != "approve")
-           for v in agents):
-        return "latest ephemeral verdict is not APPROVE at current head"
+    if review_mode == "none":
+        # Under "none" the serial pass demanded an APPROVE nobody posts, so no
+        # Quipu PR ever ranked. Age falls back to the latest verdict, if any.
+        if why := eph.auto_merge_gate(head, info, reviews, signed, "none",
+                                      repo=REPO, comments=comments):
+            return why
+        latest = max((v["at"] for v in agents), default="")
+    else:
+        if not agents:
+            return "no ephemeral approval"
+        latest = max(v["at"] for v in agents)
+        if any(v["at"] == latest and (v["head"] != head or v["verdict"] != "approve")
+               for v in agents):
+            return "latest ephemeral verdict is not APPROVE at current head"
     checks = run(["gh", "pr", "checks", str(pr), "--repo", REPO, "--required", "--json", "bucket"],
                  capture_output=True, text=True, timeout=60)
     buckets = json.loads(checks.stdout)

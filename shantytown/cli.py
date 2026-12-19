@@ -7594,7 +7594,8 @@ def _drain_serial(a):
                  machine=lambda witness: serial.machine_read(gh=_gh_json, run=subprocess.run,
                                                              witness=witness),
                  inspect=lambda row, base: serial.candidate(row, base, gh=_gh_json,
-                     run=subprocess.run, verdict=verdict, priority=priority))
+                     run=subprocess.run, verdict=verdict, priority=priority,
+                     review_mode=_spawn_review_mode(a, repo, pr=row["pr"], head=row["head"])))
 
 
 def _drain_churn(a, ev, policy, role_of):

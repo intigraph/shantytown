@@ -474,3 +474,108 @@ def test_drain_machine_failure_is_bounded_and_retains_heads(tmp_path, monkeypatc
         for pr in (7, 8)
     ]
     assert serial.pending(tmp_path) == waiting
+
+
+def _metrics_body(size, *, start=b'7000'):
+    # Live Quipu /metrics is ~1.46 MB, mostly per-client request counters; the
+    # process start sits late in the body, after more than 1 MiB of other series.
+    filler = b'quipu_http_client_requests_total{peer="p%06d"} 1\n'
+    lines, total = [], 0
+    while total < size:
+        line = filler % len(lines)
+        lines.append(line)
+        total += len(line)
+    return b''.join(lines) + b'process_start_time_seconds ' + start + b'\n'
+
+
+@pytest.mark.parametrize('body, expected', [
+    (_metrics_body(1024*1024 + 4096), 7000),
+    (_metrics_body(1_461_894), 7000),
+    (_metrics_body(8*1024*1024 + 1), None),
+    (_metrics_body(1024*1024 + 4096, start=b'1e'), None),
+    (b'x' * (8*1024*1024 + 1), None),
+], ids=['late-after-1mib', 'live-size', 'over-8mib', 'unparseable', 'one-unbounded-line'])
+def test_process_start_read_past_one_mib_within_hard_bound(monkeypatch, body, expected):
+    import io
+    monkeypatch.setattr(serial.urllib.request, 'urlopen', lambda request, **kw: io.BytesIO(body))
+    if expected is None:
+        with pytest.raises(serial.EvidenceUnknown):
+            serial._http_json('http://service.example/metrics')
+    else:
+        assert serial._http_json('http://service.example/metrics') == {
+            'process_start_time_seconds': expected}
+
+
+def _ranked_none(tmp_path, monkeypatch, *, mode, approved=False, outside=False,
+                 workflow=False, bucket='pass'):
+    monkeypatch.setenv('SHANTY_SERIAL_AUTO_ENQUEUE', '1')
+    forge = RankedForge()
+    forge.issue_comments = []
+    if approved:
+        forge.issue_comments = [dict(body='APPROVE at head ' + HEAD, author_association='MEMBER',
+                                     created_at='2026-01-01T00:00:00Z')]
+    if outside:
+        forge.info['author_association'] = 'CONTRIBUTOR'
+    if workflow:
+        forge.changed[0].update(filename='.github/workflows/ci.yml')
+    forge.bucket = bucket
+    serial.admit(tmp_path, REPO, 7, HEAD, read=None, perform=lambda: pytest.fail('early arm'))
+    return serial.candidate(dict(pr=7, head=HEAD), MERGE, gh=forge.gh, run=forge.run,
+                            priority=lambda _: 1, verdict=lambda *_: {}, review_mode=mode)
+
+
+def test_review_mode_none_ranks_green_head_without_approve(tmp_path, monkeypatch):
+    key = _ranked_none(tmp_path, monkeypatch, mode='none')
+    assert not isinstance(key, str), key
+    assert key[0] == 1 and key[-1] == 7
+
+
+def test_review_mode_none_still_ranks_an_approved_head(tmp_path, monkeypatch):
+    assert not isinstance(_ranked_none(tmp_path, monkeypatch, mode='none', approved=True), str)
+
+
+@pytest.mark.parametrize('mode', ['non-author', 'unknown-mode'])
+def test_review_mode_other_than_none_still_requires_approve(tmp_path, monkeypatch, mode):
+    assert _ranked_none(tmp_path, monkeypatch, mode=mode) == 'no ephemeral approval'
+
+
+@pytest.mark.parametrize('fault, reason', [
+    ('outside', 'outside contribution'), ('workflow', '.github requires attended landing'),
+    ('red', 'required checks not green'), ('pending', 'required checks not green'),
+])
+def test_review_mode_none_keeps_every_other_gate(tmp_path, monkeypatch, fault, reason):
+    key = _ranked_none(tmp_path, monkeypatch, mode='none', outside=fault == 'outside',
+                       workflow=fault == 'workflow',
+                       bucket={'red': 'fail', 'pending': 'pending'}.get(fault, 'pass'))
+    assert isinstance(key, str) and reason in key, key
+
+
+def test_review_mode_none_keeps_standing_request_changes(tmp_path, monkeypatch):
+    monkeypatch.setenv('SHANTY_SERIAL_AUTO_ENQUEUE', '1')
+    forge = RankedForge()
+    forge.issue_comments = [dict(body='REQUEST CHANGES at head ' + HEAD, author_association='MEMBER',
+                                 created_at='2026-01-02T00:00:00Z')]
+    key = serial.candidate(dict(pr=7, head=HEAD), MERGE, gh=forge.gh, run=forge.run,
+                           priority=lambda _: 1, verdict=lambda *_: {}, review_mode='none')
+    assert key == 'outstanding REQUEST CHANGES'
+
+
+def test_review_mode_none_drain_arms_green_head_without_approve(tmp_path, monkeypatch):
+    monkeypatch.setenv('SHANTY_SERIAL_AUTO_ENQUEUE', '1')
+    forge = RankedForge()
+    forge.issue_comments = []
+    proof = snapshot()
+    logs = []
+
+    def arm(row, selected=None):
+        return auto.arm(REPO, row['pr'], row['head'], root=tmp_path, gh=forge.gh, run=forge.run,
+                        review_mode='none', serial_read=lambda _: proof, serial_selected=selected)
+
+    def inspect(row, base):
+        return serial.candidate(row, base, gh=forge.gh, run=forge.run, priority=lambda _: 1,
+                                verdict=lambda *_: {}, review_mode='none')
+
+    assert arm(dict(pr=7, head=HEAD))[0] == 'approved-waiting'
+    serial.drain(tmp_path, machine=lambda _: proof, inspect=inspect, arm=arm, log=logs.append)
+    assert len(forge.calls) == 1, logs
+    assert any('enqueued' in line for line in logs), logs
