@@ -908,7 +908,20 @@ def capped(ev: dict, reviewed: set[str]) -> bool:
     return ev["job"] in ("task", "triage") or (ev["job"] == "review" and ev["head"] not in reviewed)
 
 
-def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
+def landing_repairs(settled, heads):
+    """Replay confirmed merge refusals through the normal per-head triage ledger."""
+    repairs = {}
+    for rec in settled.values():
+        if (rec.get("forge") != "forgejo" or rec.get("outcome") != LANDING_REFUSED
+                or not rec.get("triage") or heads.get(scope(rec)) != rec["head"]):
+            continue
+        eid = event_id("forgejo:" + rec["repo"], rec["pr"], rec["head"], "triage")
+        repairs[scope(rec), rec["head"]] = parse(json.dumps(dict(
+            rec, job="triage", reason="pr-blocked", event_id=eid)))
+    return repairs
+
+
+def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage=False) -> None:
     """Append-only, one line per settled event: a crash mid-drain loses at most
     the line being written, and the event is offered again next drain."""
     p = ledger_path(root)
@@ -932,6 +945,9 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
     if is_stale_draft(ev):
         # The draft_jobs snapshot reads both back: `offered` and the shared hourly count.
         rec.update(reason=ev["reason"], request_id=ev["producer_event_id"])
+    if triage:
+        # Persist the repair request with the refusal so a crash cannot lose it.
+        rec["triage"] = True
     if detail:
         rec["detail"] = detail[:300]
     with open(p, "a") as fh:
