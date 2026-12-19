@@ -1,8 +1,8 @@
 """Tick-local limits and discovery hints for GitHub PR drains."""
 from collections import deque
-from itertools import cycle
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from itertools import cycle
 from pathlib import Path
 import re
 import subprocess
@@ -65,14 +65,14 @@ class Discovery:
         repos = sorted(pending)
         if not repos:
             return
-        cycle, start = divmod(tick, len(repos))
+        repo_cycle, start = divmod(tick, len(repos))
         budget = active.get()
         pages = max(1, budget.remaining // 4)
         live, inventory, history = [], [], []
         for repo in rotate(repos, start):
             if len(self.listings) >= pages:
                 # This subset repeats once per repository cycle.
-                tick = cycle
+                tick = repo_cycle
                 self.deferred = True
                 break
             try:

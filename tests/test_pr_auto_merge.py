@@ -1384,15 +1384,17 @@ def test_budget_defers_policy_without_expiring_old_refusal(store, tmp_path, monk
         assert len(calls) == 1 and not launched
 
 
-@pytest.mark.parametrize("count,budget", [(8, 12), (40, 100)])
-def test_budget_rotates_past_busy_inventory_and_pending_heads(store, tmp_path, monkeypatch, count, budget):
+@pytest.mark.parametrize("count,budget,repos", [(8, 12, 1), (40, 100, 1), (40, 100, 13)])
+def test_budget_rotates_past_busy_inventory_and_pending_heads(store, tmp_path, monkeypatch, count, budget, repos):
     from test_ephemeral import _st
     root, _, launched = store
     events = [dict(event_id=pe.event_id("o/n", n, HEAD, "auto-merge"), repo="o/n", pr=n,
                    head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
               for n in range(1, count + 1)]
+    history = [dict(events[0], repo=f"o/r{i}", event_id=pe.event_id(f"o/r{i}", 1, HEAD, "auto-merge"))
+               for i in range(1, repos)]
     path = tmp_path / "events.jsonl"
-    path.write_text("".join(json.dumps(e) + "\n" for e in events))
+    path.write_text("".join(json.dumps(e) + "\n" for e in history + events))
     rows = [dict(Forge().info, number=e["pr"], mergeable_state="clean") for e in events]
     calls = []
 
@@ -1400,8 +1402,10 @@ def test_budget_rotates_past_busy_inventory_and_pending_heads(store, tmp_path, m
         if endpoint == "rate_limit":
             return {"resources": {"core": {"remaining": 5000}}}
         if "pulls?" in endpoint:
-            return rows
+            return rows if endpoint.startswith("repos/o/n/") else []
         if "/pulls/" in endpoint:
+            if not endpoint.startswith("repos/o/n/"):
+                return {"state": "closed", "merged": False}
             return rows[int(endpoint.split("/")[-1]) - 1]
         if endpoint.endswith("/status"):
             return {"state": "success"}
@@ -1412,13 +1416,18 @@ def test_budget_rotates_past_busy_inventory_and_pending_heads(store, tmp_path, m
         assert head == HEAD
         calls.append(pr)
         if pr != count:
+            if repos > 1:
+                # A costly hold can prevent every later action on this tick.
+                from shantytown.pr_drain_budget import active
+                while active.get().remaining:
+                    cli._gh_json(f"repos/o/n/pulls/{pr}")
             raise eph.Refused("held")
         return "enqueued", "verified queue entry"
 
     monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
     monkeypatch.setattr(cli, "_gh_request", request)
     monkeypatch.setattr(cli, "_spawn_auto_merge", arm)
-    for _ in range(count + 1):
+    for _ in range(count + repos):
         _st(root, "--drain-events", str(path), "--github-rest-budget", str(budget), "1000")
     assert set(calls) == set(range(1, count + 1))
     assert calls.count(count) == 1 and not launched
