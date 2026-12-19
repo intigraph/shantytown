@@ -5349,7 +5349,25 @@ def _spawn_admits(a, cfg, admin, job="task"):
     def admits(harness):
         probe = Agent(name=f"eph-{job}-pool", role="worker", roles=("worker", "first"),
                       harness=harness, host=cfg.host_name, reports_to=admin)
-        return _spawn_governor_refusal(a, probe) == ""
+        from copy import copy
+        context = copy(a)
+        context._spawn_candidate_record = None
+        context._routing_verdict = None
+        if _spawn_governor_refusal(context, probe):
+            return False
+        verdict = context._routing_verdict
+        if verdict is None or job != "task":
+            return True
+
+        def eligible(item):
+            from . import dream_admission
+            # Dream admission accounts for a real reservation only.
+            if item is None or (getattr(cfg, "dream", None)
+                                and dream_admission.candidate(item, cfg.dream.class_label)):
+                return True
+            return not verdict.admits(item, probe.name)
+
+        return eligible
 
     return admits
 
@@ -5384,6 +5402,9 @@ def _spawn_governor_refusal(a, card) -> str:
             if live.get(key, 0) >= cap:
                 from .fleet_governor import CapacityWait
                 return CapacityWait(f"account cap {key} {live.get(key, 0)}/{cap}")
+        if rec is None:
+            a._routing_verdict = verdict
+            return ""
         if dreaming:
             if rec.get("job") != "task" or any(rec.get(k) for k in ("repo", "pr", "checkout")):
                 return "governor.dream: dream jobs require a scratch workspace without repository authority"
@@ -6397,6 +6418,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if unattended and getattr(policy, "jobs", {}).get(req.job) is not None:
             raise eph.Refused("JobSpec tool profiles need a qualified protected-UID projection; "
                               "the operator-staged kit was left unchanged")
+        item_ctx = _spawn_item_context(a, req.item)
         # Signed requests are rechecked byte-for-byte. Ordinary spawns pin
         # the selection before UID binding, or at reservation for attended jobs.
         balance = admitted = None
@@ -6407,10 +6429,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             auto = eph.harness_for(req, policy, profile=profile) in eph.BALANCE_HARNESSES
             if auto:
                 balance = _spawn_balance(a, cfg)
-                admitted = recruit.admitted_harnesses(_spawn_admits(a, cfg, admin, req.job))
+                admitted = recruit.admitted_harnesses(
+                    _spawn_admits(a, cfg, admin, req.job), getattr(a, "_spawn_item_snapshot", None))
+        a._auto_harness = auto and req.job == "task"
 
         def routed(request):
-            rooms = eph.harness_rooms(policy, eph.live(a.root), eph.tickets(a.root))
+            queued = [t for t in eph.tickets(a.root) if not ticket or t["id"] != ticket["id"]]
+            rooms = eph.harness_rooms(policy, eph.live(a.root), queued)
+            if ticket and not admitted:
+                return replace(request, harness=ticket["harness"])
             harness = eph.harness_for(request, policy, profile=profile, room=rooms,
                                       admitted=admitted, balance=balance)
             return replace(request, harness=harness)
@@ -6482,8 +6509,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # drain=False: this slot is the retry's, not the queue's.
             _spawn_end(a, a.retry, "failed", f"superseded by a retry ({actor})",
                        "retried", detached=False, drain=False)
-        # Read once, outside the ledger lock: a job's sandbox has no network.
-        item_ctx = _spawn_item_context(a, req.item)
         snapshot = getattr(a, "_spawn_item_snapshot", None)
         fresh_task = req.job == "task" and not a.retry and ticket is None
         despite_blocker = (getattr(a, "despite_blocker", None) or "").strip() or None
@@ -7078,6 +7103,8 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
             priority = None
     replacement = eph.ticket_for(req, harness=rec["harness"], priority=priority,
                                  requester=actor, now=time.time())
+    if getattr(a, "_auto_harness", False):
+        replacement["auto_harness"] = True
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
                             if k not in ("state", "claimed_by", "claimed_at")})
@@ -7258,6 +7285,8 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
     ticket = eph.ticket_for(req, harness=eph.harness_for(req, policy), priority=priority,
                             requester=actor, now=time.time(), despite_live=despite,
                             not_before=getattr(over, "not_before", None))
+    if getattr(a, "_auto_harness", False):
+        ticket["auto_harness"] = True
     if getattr(a, "_automatic_pr", False):
         ticket["automatic_pr"] = True
     if getattr(a, "_spawn_preflight_overrides", None):
@@ -8987,6 +9016,8 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
                           ("--harness", "harness"), ("--head", "head"), ("--track", "track"),
                           ("--despite-live", "despite_live"),
                           ("--despite-blocker", "despite_blocker")):
+            if key == "harness" and eph.automatic_task(ticket):
+                continue
             if ticket.get(key) is not None:
                 argv += [flag, str(ticket[key])]
         if ticket.get("no_pr"):

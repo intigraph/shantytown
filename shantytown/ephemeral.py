@@ -1434,11 +1434,15 @@ def track_deficits(running: list[dict], shares: dict) -> dict:
             for t in TRACKS}
 
 
+def automatic_task(ticket):
+    return (ticket.get("auto_harness") is True and ticket.get("job") == "task"
+            and ticket.get("harness") in BALANCE_HARNESSES)
+
+
 def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
           shares: dict, job_caps: dict | None = None) -> list[dict]:
     """Queued tickets that could launch NOW, best first. Pure: the caller reads
-    the queue and the live jobs. A ticket whose harness is at its own cap is
-    not a candidate however free the host is."""
+    the queue and the live jobs. Automatic tasks can use either enabled lane."""
     if cap <= 0 or len(running) >= cap:
         return []
     by_harness = {}
@@ -1450,7 +1454,8 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
     job_caps = job_caps or {}
     deficit = track_deficits(running, shares)
     ready = [t for t in ts if t.get("state") == QUEUED
-             and by_harness.get(t.get("harness"), 0) < harness_caps.get(t.get("harness"), cap)
+             and any(by_harness.get(h, 0) < harness_caps.get(h, cap)
+                     for h in (BALANCE_HARNESSES if automatic_task(t) else (t.get("harness"),)))
              and by_job.get(t.get("job"), 0) < job_caps.get(t.get("job"), cap)]
     return sorted(ready, key=lambda t: (-deficit.get(track_of(t), 0.0),) + _order(t))
 

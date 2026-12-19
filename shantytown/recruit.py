@@ -196,11 +196,13 @@ def skipped(items, state: State) -> dict:
     return counts
 
 
-def admitted_harnesses(admits):
+def admitted_harnesses(admits, item=None):
+    """A lane probe can return a blanket decision or an item predicate."""
     admitted = set()
     for harness in eph.BALANCE_HARNESSES:
         try:
-            if admits(harness):
+            check = admits(harness)
+            if (check(item) if callable(check) else check):
                 admitted.add(harness)
         except Exception:  # UNKNOWN admission closes this lane for the fill.
             continue
@@ -465,9 +467,14 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     result.skipped = skipped(rows, state)
     # Governor probes inspect registry and panes; never hold up queue writers
     # while those external reads run. The drain rechecks admission at launch.
-    admitted = admitted_harnesses(admits) if picks else set()
+    from functools import cache
+    from types import SimpleNamespace
+    probe = cache(admits)
+    by_id = {r["id"]: r for r in rows if r.get("id")}
+    admitted = {pick["item"]: admitted_harnesses(probe, SimpleNamespace(**by_id[pick["item"]]))
+                for pick in picks}
     # A job profile may require a remote read. Resolve it once per fill.
-    default = eph.harness_for(eph.Request("task", picks[0]["item"]), policy) if admitted else None
+    default = eph.harness_for(eph.Request("task", picks[0]["item"]), policy) if any(admitted.values()) else None
     refused = set()
     with eph.lock(root):
         # Recount under the lock that enqueues: the read above took time. One
@@ -481,14 +488,15 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
                 break
             if pick["item"] in taken:
                 continue
-            harness = harness_for(policy, rooms, admitted, balance, default)
+            harness = harness_for(policy, rooms, admitted[pick["item"]], balance, default)
             if harness is None:
                 refused.update(eph.BALANCE_HARNESSES)
-                break
+                continue
             req = eph.Request(job="task", item=pick["item"], repo=pick["repo"], harness=harness,
                               forge="forgejo" if pick["repo"] in forgejo else "github")
             ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
                                     requester=REQUESTER, now=now)
+            ticket["auto_harness"] = True
             ticket["recruit"] = {"source": source, "tier": pick["tier"]}
             eph.enqueue(root, ticket)
             taken.add(pick["item"])
@@ -577,7 +585,8 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
     pick = {"item": ev["item"], "repo": repo, "priority": priority(row)}
     chase = ev.get("reason") == "stale-blocker"
     request_id = ev["producer_event_id"] if chase else ev["event_id"]
-    admitted = admitted_harnesses(admits)
+    from types import SimpleNamespace
+    admitted = admitted_harnesses(admits, SimpleNamespace(**row))
     default = eph.harness_for(eph.Request("task", ev["item"]), policy) if admitted else None
     with eph.lock(root):
         live_now, queued_now = eph.live(root), eph.tickets(root)
@@ -595,6 +604,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
                           forge="forgejo" if repo in forgejo else "github")
         ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
                                 requester=REQUESTER, now=now)
+        ticket["auto_harness"] = True
         ticket["request_id"] = request_id
         ticket["recruit"] = {"requester": "chaski", "source": READY_WORK_SOURCE,
                              "tier": "focus", "revision": ev["revision"]}

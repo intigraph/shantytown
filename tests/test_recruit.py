@@ -852,3 +852,54 @@ def test_the_job_forge_credential_counts_as_a_forge_token(monkeypatch):
     assert cli._recruit_forge_token(policy(), Cfg()) is True
     Cfg.credentials = []
     assert cli._recruit_forge_token(policy(), Cfg()) is False
+
+
+def priority_lanes(monkeypatch, floors):
+    from shantytown import governor
+    from shantytown.protocols import WorkItem
+
+    def lane(cfg, governors, card, root):
+        tier = governor.Tier(50, min_priority=floors[card.harness])
+        return card.harness, None, governor.Verdict(governor.Reading(source="test"), pct=60, tier=tier, engaged=(tier,))
+
+    def context(a, item):
+        a._spawn_item_snapshot = WorkItem(item, priority=1)
+        return ""
+
+    monkeypatch.setattr(cli, "_spawn_item_context", context)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(cli, "_account_launch_refusal", lambda a, card: "")
+    monkeypatch.setattr(cli, "_governors", lambda a: (cli.config.load(a.root), {"base": object()}))
+    monkeypatch.setattr(cli, "_governor_for", lane)
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "codex"))
+    monkeypatch.setattr(eph, "kick_drain", lambda *args, **kwargs: None)
+
+
+@pytest.mark.parametrize("pin,other,expected", [(False, 1, ["claude"]), (True, 1, []), (False, 0, [])])
+def test_drain_rechecks_priority_before_reservation(store, monkeypatch, pin, other, expected):
+    root, _, launched = store
+    floors = {"codex": 1, "claude": 1}
+    priority_lanes(monkeypatch, floors)
+    args = ["--ephemeral", "--job", "task", "--repo", "o/n", "--item"]
+    assert _st(root, *args, "it-1", "--harness", "claude") == cli.OK
+    assert _st(root, *args, "it-2", *(["--harness", "codex"] if pin else [])) == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket["harness"] == "codex"
+    assert _st(root, "--stop", launched[0].name) == cli.OK
+    floors.update(codex=0, claude=other)
+    assert _st(root, "--drain") == (cli.OK if expected else cli.REFUSED)
+    assert _st(root, "--drain") == cli.OK
+    assert [card.harness for card in launched[1:]] == expected
+    assert not eph.tickets(root)
+
+
+def test_recruit_checks_each_priority(store, monkeypatch):
+    from types import SimpleNamespace
+    root, _, _ = store
+    priority_lanes(monkeypatch, {"codex": 0, "claude": 1})
+    admits = cli._spawn_admits(SimpleNamespace(root=root), cli.config.load(root), "boss")
+    result, _ = fill(root, [row("low", priority=2, lane="now"), row("high", priority=1),
+                            row("top", priority=0)], admits=admits,
+                     balance=gb.Balance(gb.PREFER, "codex"))
+    assert [(t["item"], t["harness"]) for t in result.queued] == [
+        ("top", "codex"), ("high", "claude")]
