@@ -1404,7 +1404,7 @@ def _pid_alive(pid) -> bool:
 # Slice 1 drained priority-then-age into ANY free slot, so a codex ticket could
 # take the slot a claude cap had left and a burst of backlog tickets could fill
 # the host ahead of ops work. Two rules, both OFF unless configured:
-#   harness : a ticket only launches into its own harness's capacity
+#   harness : pinned tickets only launch into their own harness’s capacity
 #             ([ephemeral.max_agents_by_harness], default the single cap).
 #   track   : the track furthest below its configured share of live slots
 #             drains first ([ephemeral.track_shares]); then priority, then age.
@@ -1434,11 +1434,15 @@ def track_deficits(running: list[dict], shares: dict) -> dict:
             for t in TRACKS}
 
 
+def automatic_task(ticket):
+    return (ticket.get("auto_harness") is True and ticket.get("job") == "task"
+            and ticket.get("harness") in BALANCE_HARNESSES)
+
+
 def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
           shares: dict, job_caps: dict | None = None) -> list[dict]:
     """Queued tickets that could launch NOW, best first. Pure: the caller reads
-    the queue and the live jobs. A ticket whose harness is at its own cap is
-    not a candidate however free the host is."""
+    the queue and the live jobs. Automatic tasks can use either enabled lane."""
     if cap <= 0 or len(running) >= cap:
         return []
     by_harness = {}
@@ -1450,7 +1454,8 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
     job_caps = job_caps or {}
     deficit = track_deficits(running, shares)
     ready = [t for t in ts if t.get("state") == QUEUED
-             and by_harness.get(t.get("harness"), 0) < harness_caps.get(t.get("harness"), cap)
+             and any(by_harness.get(h, 0) < harness_caps.get(h, cap)
+                     for h in (BALANCE_HARNESSES if automatic_task(t) else (t.get("harness"),)))
              and by_job.get(t.get("job"), 0) < job_caps.get(t.get("job"), cap)]
     return sorted(ready, key=lambda t: (-deficit.get(track_of(t), 0.0),) + _order(t))
 
@@ -1460,9 +1465,15 @@ def drain_plan(ts: list[dict], running: list[dict], **routing) -> list[dict]:
     For --dry-run; item states are not consulted."""
     running, ts, out = list(running), list(ts), []
     while (ready := route(ts, running, **routing)):
-        out.append(ready[0])
-        running.append(ready[0])
-        ts.remove(ready[0])
+        ticket = ready[0]
+        ts.remove(ticket)
+        if automatic_task(ticket):
+            lane = ticket["harness"]
+            used = sum(r.get("harness") == lane for r in running)
+            if used >= routing["harness_caps"].get(lane, routing["cap"]):
+                ticket = dict(ticket, harness=next(h for h in BALANCE_HARNESSES if h != lane))
+        out.append(ticket)
+        running.append(ticket)
     return out
 
 

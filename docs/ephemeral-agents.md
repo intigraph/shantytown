@@ -552,8 +552,11 @@ has room. With no usable preference (balanced, stale or unrated readings),
 they choose the smaller fraction of occupied slots, counting live jobs and
 queued tickets against each harness cap. `[ephemeral.harness_by_job]` breaks
 ties, defaulting to Codex. A direct spawn configured for a harness outside
-the Claude and Codex pair stays on that harness. Retries and queued jobs keep
-their recorded harness.
+the Claude and Codex pair stays on that harness. Recruitment checks the
+priority of each ready item against each lane’s governor. At drain time an
+automatically routed task checks the current item and governor tiers again
+before reserving a slot. Explicit pins, retries and older tickets without an
+automatic selection marker keep their recorded harness.
 
 `[ephemeral.model_by_harness]` names the model a job runs on each harness
 (aegis-jsp0). Spawn copies it onto the job card, so the launch passes `--model`
@@ -1226,11 +1229,11 @@ aegis-fye. Slice 1 drained into ANY free slot. Two routing rules now apply at
 drain and at admission; both are OFF unless configured, and with neither
 configured the drain order is slice 1's exactly (priority, then age).
 
-- **Harness.** A ticket only launches into capacity for its own harness.
+- **Harness.** An automatic task can use either enabled harness with room.
   `[ephemeral.max_agents_by_harness]` caps each harness; a harness with no
   entry is capped by `max_agents` alone, and `max_agents` still bounds the
   host total. A spawn over its harness's cap queues like any over-cap spawn,
-  so a codex ticket waits while claude capacity is free (and is not taken by
+  so a pinned codex ticket waits while claude capacity is free (and is not taken by
   a claude ticket's slot either). A harness capped at `0` is off: its spawns
   are refused, never queued, because nothing could ever drain them.
 - **Track.** Every ticket and job carries a track (`--track`, default
