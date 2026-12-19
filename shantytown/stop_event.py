@@ -1240,6 +1240,37 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
     return "\n".join(lines)
 
 
+def pending_for_stop(root, events, me, role):
+    """Retire recorded lifecycle results before they can force a block.
+
+    A queued event can outlive the writer that routed it to the lead. Use
+    the job ledger, never the truncated message, and keep ambiguous events.
+    """
+    batch = list(events.pending(me))
+    if role != "lead" or not batch:
+        return batch
+    from . import ephemeral as eph
+
+    retired = set()
+    for event in batch:
+        if event.reason != eph.RESULT_REASON or not event.item:
+            continue
+        try:
+            rec = eph.read(root, event.frm)
+            if (rec and rec["name"] == event.frm and rec["item"] == event.item
+                    and rec["administrator"] != me
+                    and rec["result"]["verdict"] in eph.VERDICTS
+                    and rec["report_evidence"]["state"] == "posted"
+                    and rec["report_evidence"]["item"]
+                    and eph.lifecycle_route(rec) == eph.LIFECYCLE):
+                retired.add(event.id)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, eph.Refused):
+            continue
+    if retired:
+        events.drain(me, lambda e: e.id in retired)
+    return [event for event in batch if event.id not in retired]
+
+
 def discard_busy(events, me: str, busy: set, candidates=None) -> list:
     """Consume obsolete turn-boundary notices, preserving urgent events.
 
@@ -1507,15 +1538,18 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
     # default) unless SHANTY_RANKER=policy asks for Yupana/Quipu weighting.
     # Share one exact roster across event display and admin workflow. A failed
     # roster discovery stays UNKNOWN; it must not fan out into per-owner reads.
-    event_ids = frozenset()
+    event_ids = None
     try:
-        batch = tuple(events.pending(me))
+        role = reg.get(me).role
+        batch = pending_for_stop(root, events, me, role)
         event_ids = frozenset(event.id for event in batch)
         owners = {me, *(event.frm for event in batch)}
-        if reg.get(me).role == "administrator":
+        if role == "administrator":
             owners.update(agent.name for agent in reg.all().exact())
         plate = _plate_reader(root, require_complete=True, owners=sorted(owners))
     except (LookupError, OSError, PartialAnswer) as error:
+        if event_ids is None:
+            event_ids = frozenset(e.id for e in events.pending(me))
         failure = f"stop roster unreadable: {type(error).__name__}"
         print(failure, file=sys.stderr)
 

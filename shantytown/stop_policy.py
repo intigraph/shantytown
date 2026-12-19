@@ -577,7 +577,7 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
               f"{me!r} as a worker, so Rule Zero and hibernate are OFF this stop",
               file=sys.stderr)
 
-    pending = list(events.pending(me))
+    pending = stop_event.pending_for_stop(root, events, me, role)
     # WHO IS MID-FLIGHT — measured once, here, in the same sweep as every other
     # rank, so the block decision and the drain that follows it cannot disagree
     # about who is busy. A failure to measure leaves the sender OUT of the set,
