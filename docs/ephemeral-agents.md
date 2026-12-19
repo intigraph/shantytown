@@ -1640,6 +1640,19 @@ operations hold a per-job run lock (`.run-<name>.lock`) from the read through
 the store, so a claim racing a timeout's ending cannot drop a signed step. Teardown removes the lock file.
 The host ledger lock is never held across a shuttle call.
 
+**Verification reads the exported graph, not the local log.** st records the
+run in Shuttle's local log; `shuttle export` drains that log into Quipu's
+window graphs, and `shuttle verify <job-name>` checks the start and every
+transition from the graph alone. st does not export. A run that was recorded
+but never exported fails verify with "needs exactly one exported start time",
+so that error means the host's drain has not reached the run, not that the run
+is unsigned. Measured 2026-12-18: one host's drain had stopped at an unsigned
+start record written before Shuttle signed starts, and no later run had been
+exported. `tests/test_job_run_export.py` runs the real `shuttle export` and
+`shuttle verify` on a job run against a localhost Quipu stand-in
+(`tests/offline_quipu.py`), shows it verifying, and shows a run that was never
+exported, or whose signer key is not the one registered, failing.
+
 `SHANTY_JOB_RUNS=none` turns runs off. It is the negative control, and the
 test suite runs with it so that no test appends to the operator's shuttle log.
 
