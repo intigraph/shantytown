@@ -345,3 +345,38 @@ def test_hostless_local_card_can_use_separately_attributed_peer_evidence():
     peers=[dict(host='other',error=None,agents=[dict(name='remote',host='other',live=False,state='down')])]
     assert rank.owner_states(reg,NS(exists=forbidden),host='here',peers=peers)=={'remote':'down'}
     assert rank.owner_states(reg,NS(exists=forbidden),host=None,peers=[])=={}
+
+
+def test_guide_dry_run_samples_parse_and_read_deferred_scope_without_writes(tmp_path, monkeypatch):
+    # docs/board-rank.md promises these exact command lines are read-only and keep
+    # deferred P0/P1 items in scope; a drifted flag or a dropped --deferred fails here.
+    import shlex, subprocess
+    from pathlib import Path
+    from shantytown.sd import SdTracker
+    guide = (Path(__file__).resolve().parents[1] / 'docs' / 'board-rank.md').read_text()
+    samples = [shlex.split(line)[1:] for line in guide.splitlines() if line.startswith('st work triage --rank-proposals')]
+    assert len(samples) == 2
+    parked = dict(row('parked'), status='deferred')
+    calls = []
+
+    class Board(SdTracker):
+        def __init__(self): pass
+        def _bd(self, *argv):
+            calls.append(argv)
+            body = dict(issues=[dict(parked)], total=1, has_more=False)
+            return subprocess.CompletedProcess(argv, 0, json.dumps(body), '')
+    monkeypatch.setattr(rank, 'rules', lambda registry, bindings, now: POLICIES)
+    monkeypatch.setattr(rank, 'dependencies', lambda tracker, rows: rows)
+    (tmp_path / 'reviewed-rules.json').write_text('[]')
+    monkeypatch.chdir(tmp_path)
+    registry = NS(all=lambda: Answer.complete_read([], how='fixture'))
+    for argv in samples:
+        args = cli._canonical(cli.build_parser().parse_args(argv))
+        assert (args.cmd, args.rank_proposals, args.dry_run) == ('triage', True, True)
+        assert args.rank_json is ('--rank-json' in argv)
+        calls.clear()
+        out = rank.run(args, Board(), registry, NS(exists=lambda _: False), host='here', peers=[])
+        assert calls == [('list', '--priority-max', '1', '--deferred', '--json', '--limit', '0')]
+        assert [p['item'] for p in out['proposals']] == ['parked']
+        assert out['changes_applied'] is False and out['undefer_proposed'] is False
+        assert parked['status'] == 'deferred'
