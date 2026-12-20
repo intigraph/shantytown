@@ -747,7 +747,30 @@ empty until a qualified TUI session establishes them. Fresh isolated TUI profile
 can require interactive Terms/Data Use setup; st never accepts it automatically.
 
 The opt-in governor source is `agy_usage`. It invokes the zero-model-turn
-`agy -p /usage --output-format json` command and requires an exact group name:
+`agy -p /usage --output-format json` command and requires an exact group name.
+Only the successful zero-turn `usage` envelope is supported. The separate
+`agy usage --json` command has no verified response contract here.
+
+For weekly telemetry in a fleet with an active base governor, keep the
+existing harness cap (shown as 2) and add the source and group to that
+same table. Leave the harness without tiers to keep admission unchanged.
+
+```toml
+[governor.by_harness.agy]
+max_agents = 2
+source = "agy_usage"
+limit_id = "Gemini Models"
+```
+
+Use `Gemini Models` for the qualified Gemini 3.x Flash and Pro models.
+For Gemini 4 Argon set `limit_id = "Gemini 4 Argon"` instead. Confirm the
+model and exact group before enabling the reader. There is no default.
+On the `agy ok` line from `st crew --governor`, the second triplet is
+`seven_day`. A weekly `remaining_fraction` of 0.75 gives `25/-/…` and
+1 gives `0/-/…`. A failed sign-in, missing or duplicate weekly bucket,
+expired reset or malformed response leaves weekly usage unknown (`?/?/?`).
+
+To also enforce a weekly drain and freeze on signal loss, use this policy:
 
 ```toml
 [governor.by_harness.agy]
