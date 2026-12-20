@@ -95,7 +95,9 @@ def test_restricted_checkpoint_transport(admin, monkeypatch, view):
     monkeypatch.setattr(cli, "_tracker", lambda _: tracker)
     monkeypatch.setattr(cli, "_backend", lambda *a: "seeds")
     monkeypatch.setattr(cli, "_spawn_self_cycle_server", lambda *a: "")
-    monkeypatch.setattr(cli, "_checkpoint_quality_gate", lambda *a: (True, ""))
+    judged = []
+    monkeypatch.setattr(cli, "_checkpoint_quality_gate",
+                        lambda a, who, text, session: judged.append(text) or (True, ""))
     args = _args(root, checkpoint_file=str(notes), checkpoint_bead="task")
     assert cli._cmd_cycle(args) == cli.OK
     path, = (root / "checkpoints").glob("*/*.json")
@@ -106,7 +108,9 @@ def test_restricted_checkpoint_transport(admin, monkeypatch, view):
     pointer = f"checkpoint held at level quiet on {row['host']}, {row['utc']}, sha256 {digest}"
     assert posted == ([pointer] if view == "pointer" else [])
     assert "confidential" not in str(cycle.Requests(root).pending())
-    monkeypatch.setattr(br, "comments", lambda *_: [])
+    assert len(judged) == 1 and "confidential" not in judged[0]
+    monkeypatch.setattr(br, "comments", lambda *_: [
+        dict(author="hammond", created_at=row["utc"], text=text) for text in posted])
     monkeypatch.setattr(cli, "_cycle_session_start", lambda *_: "2020-01-01T00:00:00Z")
     assert cli._durable_checkpoint_gate(args, "hammond").ok
     path.unlink()

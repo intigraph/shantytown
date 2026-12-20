@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 from datetime import datetime, timezone
@@ -11,14 +12,14 @@ from tempfile import NamedTemporaryFile
 from . import capture_router, config
 
 
-def _context(root, agent, channel, item_id="", tracker=None):
+def _context(root, agent, channel, item_id="", read_item=None):
     cfg = config.load(root)
     if cfg.source_warning:
         raise ValueError("capture policy unavailable")
     if cfg.capture is None:
         return None
     if item_id:
-        if tracker is None:
+        if read_item is None:
             from .deployment import deployment_default
             if (deployment_default(root, "SHANTY_BACKEND") or "files") == "files":
                 from .files import FilesTracker
@@ -26,7 +27,8 @@ def _context(root, agent, channel, item_id="", tracker=None):
             else:
                 from .precompact import _tracker
                 tracker = _tracker(Path(root))
-        item = tracker.get(item_id)
+            read_item = tracker.get
+        item = read_item(item_id)
         if item.id != item_id:
             raise ValueError("capture item mismatch")
     else:
@@ -60,10 +62,10 @@ def _directory(root, item):
     return Path(root) / "checkpoints" / hashlib.sha256(item.encode()).hexdigest()
 
 
-def retain(root, agent, channel, tracker, item, body):
+def retain(root, agent, channel, read_item, item, body):
     """Return (local receipt, optional shared comment). Persist before disclosure."""
     try:
-        ctx = _context(root, agent, channel, item, tracker)
+        ctx = _context(root, agent, channel, item, read_item)
         if ctx is None or capture_router.resolve(ctx) == "quipu":
             return None, body
         name = capture_router.level(ctx)
@@ -102,3 +104,15 @@ def receipts(root, agent, item, *, runtime=False):
                            text=_receipt(row))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
+
+
+def is_pointer(text):
+    return isinstance(text, str) and bool(re.fullmatch(
+        r"checkpoint held at level .+ on [^,]+, [^,]+, sha256 [0-9a-f]{64}", text))
+
+
+def evidence(root, agent, item, comments, *, runtime=False):
+    # A shared pointer can outlive the local file. Only the file proves custody.
+    shared = [c for c in comments or []
+              if not isinstance(c, dict) or not is_pointer(c.get("text"))]
+    return [*shared, *receipts(root, agent, item, runtime=runtime)]

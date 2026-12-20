@@ -16987,8 +16987,8 @@ def _durable_checkpoint_gate(a, agent_name: str):
             from .br import comments
             got = comments(_tracker(a), item) if item else []
             if item:
-                from .checkpoint_capture import receipts
-                got = [*got, *receipts(a.root, agent_name, item, runtime=True)]
+                from .checkpoint_capture import evidence
+                got = evidence(a.root, agent_name, item, got, runtime=True)
             return runtime_roll.checkpoint_gate(a.root, agent_name, pending, got)
         except Exception:
             return cycle_mod.DurableGate(agent_name, item, "automatic runtime checkpoint",
@@ -17013,9 +17013,9 @@ def _durable_checkpoint_gate(a, agent_name: str):
     except Exception as e:
         return cycle_mod.durable_gate(agent_name, bead, since, [],
                                       error=f"comments unreadable on {bead} ({e})")
-    from .checkpoint_capture import receipts
+    from .checkpoint_capture import evidence
     return cycle_mod.durable_gate(agent_name, bead, since,
-                                  [*got, *receipts(a.root, agent_name, bead)])
+                                  evidence(a.root, agent_name, bead, got))
 
 
 def _cycle_bundle_custody(a, agent):
@@ -17046,7 +17046,10 @@ def _cycle_bundle_custody(a, agent):
 
 def _checkpoint_quality_gate(a, agent_name, checkpoint, session=""):
     """Optional Jev advice uses only the handoff, never the conversation."""
-    from . import checkpoint_quality
+    from . import checkpoint_quality, checkpoint_capture
+    if checkpoint_capture.is_pointer(checkpoint):
+        # An external evaluator cannot assess a private body from its receipt.
+        return True, ""
     command = (_deployment_default(a, "SHANTY_CHECKPOINT_JEV_COMMAND")
                or _deployment_default(a, "SHANTY_CREATE_JEV_COMMAND"))
     depth = None
@@ -17463,8 +17466,8 @@ def _cmd_cycle(a) -> int:
             target = checkpoint_bead or _cycle_anchor_bead(a, agent_name)
             from .checkpoint_capture import retain
             try:
-                trk = _tracker(a) if target else None
-                local, comment = retain(a.root, agent_name, "cycle", trk, target, ckpt_body)
+                local, comment = retain(a.root, agent_name, "cycle",
+                                        lambda key: _tracker(a).get(key), target, ckpt_body)
             except Exception as exc:
                 print(f"  refused: cannot store checkpoint locally ({exc})", file=sys.stderr)
                 return REFUSED
@@ -17484,16 +17487,16 @@ def _cmd_cycle(a) -> int:
                             f"backend {_backend(a, 'files')!r} cannot append a "
                             f"comment; checkpoint kept as the reason line")
                     from .br import append_comment as br_append_comment
-                    br_append_comment(trk, target, comment)
+                    br_append_comment(_tracker(a), target, comment)
                     posted_to = target
                 except Exception as e:
                     if local:
                         print(f"  ⚠ checkpoint pointer NOT posted to {target} ({e}).", file=sys.stderr)
                     else:
                         print(f"  ⚠ checkpoint file NOT posted to {target} ({e}). "
-                          f"Cycle still requested; the reason line carries the gist, "
-                          f"but re-post the file when the tracker is reachable.",
-                          file=sys.stderr)
+                              f"Cycle still requested; the reason line carries the gist, "
+                              f"but re-post the file when the tracker is reachable.",
+                              file=sys.stderr)
             elif not local:
                 print("  ⚠ no checkpoint item and no active anchor to post to — "
                       "the file's first line is recorded as the reason only.",
@@ -17516,7 +17519,7 @@ def _cmd_cycle(a) -> int:
             # The file just read is the requested handoff. Re-reading plate and
             # comments here only feeds inferred quality advice; the executor
             # independently enforces the durable checkpoint before any cycle.
-            quality_text = ckpt_body
+            quality_text = local or ckpt_body
             try:
                 quality_session = _cycle_session_start(a.root, agent_name)
             except OSError:
@@ -17799,7 +17802,7 @@ def _runtime_checkpoint(a, card, evidence, headline=None):
     nodes = sorted(set(re.findall(r"https?://[^\s<>\"']+/ontology/[A-Za-z0-9_.-]+", text)))
     if item:
         from .checkpoint_capture import retain, receipts
-        local, comment = retain(a.root, card.name, "runtime", trk, item, text)
+        local, comment = retain(a.root, card.name, "runtime", lambda key: detail, item, text)
         if local:
             text, nodes = local, []
             if not any(c["text"] == text for c in receipts(a.root, card.name, item, runtime=True)):
