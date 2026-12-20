@@ -11,6 +11,7 @@ import sys
 from datetime import datetime, timedelta
 from urllib.parse import quote, unquote
 
+from .item_status import KNOWN_STATUSES
 from . import query_terms
 from .beads import _is_placeholder_dep
 from .protocols import WorkItem, blocker_kind, rank_order
@@ -317,7 +318,7 @@ def read_item(tracker, identifier, *, display=False):
             or _one(facts, SCHEMA + "identifier") != identifier):
         raise LookupError("exact native item absent or identity unsupported")
     status = _one(facts, SEEDS + "ontology/status")
-    if status not in ("open", "hooked", "in_progress", "blocked", "deferred", "closed", "tombstone"):
+    if status not in KNOWN_STATUSES:
         raise ValueError("item status unreadable")
     priority = _one(facts, SEEDS + "ontology/priority")
     if priority not in ("0", "1", "2", "3", "4"):

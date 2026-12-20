@@ -33,6 +33,7 @@ import os
 import subprocess
 from dataclasses import dataclass
 
+from .item_status import PLATE_STATUSES
 from .br import BrTracker, _failure_reason
 from . import operator_policy
 from .query_identity import sdk_subprocess_options, declared_read_operation
@@ -1181,7 +1182,7 @@ class SdTracker(BrTracker):
             owners = {agent, agent.split("/")[-1]}
             own = [row for row in rows if row.get("assignee") in owners]
             self._roster_capacity[agent] = Answer.complete_read(own, how=answer.how)
-            plate = [row for row in own if row["status"] != "blocked"]
+            plate = [row for row in own if row["status"] in PLATE_STATUSES]
             self._roster_answers[agent] = Answer.complete_read(plate, how=answer.how)
             self._plate_projection_candidates[agent] = plate
         candidates = [row for row in drop_parked(rows) if row["status"] == "open"]
@@ -1225,7 +1226,7 @@ class SdTracker(BrTracker):
             full = owner_rows(self.prove_store(), agent, timeout=self.timeout, decision=True)
             self._decision_candidates[agent] = full
             answer = (Answer.complete_read([row for row in full.exact()
-                      if row["status"] in ("hooked", "in_progress", "open")], how=full.how)
+                      if row["status"] in PLATE_STATUSES], how=full.how)
                       if full.complete else full)
             if answer.complete:
                 self._plate_projection_candidates[agent] = answer.exact()

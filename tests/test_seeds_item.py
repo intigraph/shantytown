@@ -418,3 +418,9 @@ def test_display_detects_legacy_elsewhere_on_board_in_one_query(monkeypatch, gra
     monkeypatch.setattr(seeds_item, "_query", query)
     assert seeds_item.read_item(value, "test-one", display=True) is expected
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("status", ["in_review", "awaiting_acceptance"])
+def test_review_wait_status_preserved(monkeypatch, status):
+    value, _ = tracker(monkeypatch, rows(**{seeds_item.SEEDS + "ontology/status": status}))
+    assert seeds_item.read_item(value, "test-one").status == status

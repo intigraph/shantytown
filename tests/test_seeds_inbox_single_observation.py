@@ -193,3 +193,13 @@ def test_nonliteral_owned_status_is_not_a_known_status(wire):
     g, subject = add(data, 'demo-nonliteral', title='ordinary work', status=None)
     g.add((subject, URIRef(sp.SEEDS+'ontology/status'), URIRef('https://example.test/open')))
     assert not si.read(PROOF, 'worker').complete
+
+
+def test_review_waits_preserve_mixed_inbox(wire):
+    data, _ = wire
+    add(data)
+    add(data, 'demo-review', status='in_review')
+    add(data, 'demo-accept', status='awaiting_acceptance')
+    add(data, 'demo-work', title='ordinary work', status='in_review')
+    assert {r['id']: r['status'] for r in si.read(PROOF, 'worker').exact()} == {
+        'demo-message': 'open', 'demo-review': 'in_review', 'demo-accept': 'awaiting_acceptance'}

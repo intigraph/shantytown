@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone, timedelta
 import re
 
+from .item_status import KNOWN_STATUSES, REVIEW_WAITS
 from .inbox import is_anchor, is_decision, is_board_message
 from .plate_capacity import owner_name
 
@@ -79,8 +80,7 @@ def from_rows(values, owners, *, now=None, minutes=SHORT_GATE_MINUTES):
         if owner not in owners:
             raise ValueError("waiting-work owner scope mismatch")
         status = row.get("status")
-        if status not in {"open", "hooked", "in_progress", "blocked", "deferred",
-                          "closed", "tombstone"}:
+        if status not in KNOWN_STATUSES:
             raise ValueError("waiting-work status UNKNOWN")
         title = row.get("title")
         if not isinstance(title, str):
@@ -91,6 +91,9 @@ def from_rows(values, owners, *, now=None, minutes=SHORT_GATE_MINUTES):
         labels = row.get("labels") or []
         if not isinstance(labels, list) or any(not isinstance(label, str) for label in labels):
             raise ValueError("waiting-work labels UNKNOWN")
+        if status in REVIEW_WAITS:
+            waiting.add(owner)
+            continue
         date = row.get("defer_until")
         try:
             until = None if date in (None, "") else _instant(date)

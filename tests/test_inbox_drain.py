@@ -15,9 +15,9 @@ def test_empty_drain_has_control_and_all_status_graph_pairs():
     result = inspect(PROOF, "test-old", query=query)
     assert result["active_legacy"] == result["migration_writes"] == 0
     assert result["recipient_counts"] == {}
-    assert len(result["probes"]) == 10
-    assert len({(p["graph"], p["status"]) for p in result["probes"]}) == 10
-    assert len(queries) == 11 and all("LIMIT" in q for q in queries)
+    assert len(result["probes"]) == 14
+    assert len({(p["graph"], p["status"]) for p in result["probes"]}) == 14
+    assert len(queries) == 15 and all("LIMIT" in q for q in queries)
     assert all("INSERT" not in q and "DELETE" not in q for q in queries)
 
 

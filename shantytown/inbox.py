@@ -51,6 +51,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
+from .item_status import ITEM_STATUSES, REVIEW_WAITS
 from .protocols import WorkItem
 from . import operator_policy
 
@@ -437,7 +438,8 @@ def is_unworkable(status) -> bool:
     that mean blocked SPECIFICALLY (notify's blocked-stale sweep, dispatch's
     refusal) and must not silently start meaning deferred too.
     """
-    return is_blocked(status) or is_deferred(status)
+    state = status.get("status") if isinstance(status, dict) else status
+    return state in REVIEW_WAITS or is_blocked(status) or is_deferred(status)
 
 
 def _body_of(title: str) -> str:
@@ -688,7 +690,7 @@ class TrackerInbox:
             raise ValueError('exact receipt ambiguous')
         item = rows[0]
         if (item.id != receipt_id or item.assignee != me or not is_message(item.title)
-                or item.status not in ('open', 'hooked', 'in_progress', 'blocked', 'deferred', 'closed')):
+                or item.status not in ITEM_STATUSES):
             raise ValueError('receipt recipient, identity or status differs')
         return Message(item.id, me, _body_of(item.title), read=item.status == 'closed')
 
@@ -706,7 +708,7 @@ class TrackerInbox:
             raise RuntimeError("exact receipt answer ambiguous")
         item = items[0]
         if (item.id != receipt_id or item.assignee not in (me, me.split('/')[-1])
-                or item.status not in ('open', 'hooked', 'in_progress', 'blocked', 'deferred', 'closed')
+                or item.status not in ITEM_STATUSES
                 or not is_message(item.title) or not _body_of(item.title).startswith(marker + " ")):
             raise RuntimeError("receipt identity, recipient, status or marker differs")
         return Message(id=item.id, to=me, body=_body_of(item.title), read=item.status == 'closed')
