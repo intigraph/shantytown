@@ -268,7 +268,10 @@ archive for drafts and work because one signed proposal covers one member.
 In the protected Quipu owner file selected by `QUIPU_MINI_OWNERS`, bind
 `lead-one` to the native owner and `lead-one-remote` to the remote promotion
 owner with the same graph and private mini directory. Pin main as the remote
-home. Only allow draft classes locally. Governed writes continue to use home.
+home. Set `"promotion": {"owner": "lead-one-remote", "signer": "one"}`
+on the local owner, using the lead's principal as signer. Promotion requires
+a remote-enabled Quipu build with authenticated archive lookup and promoted
+retirement support. Only allow draft classes locally. Governed writes continue to use home.
 
 1. Run `st ops provision one --lead-mini provision --json` with the writer
    stopped. Repetition checks the same registration. The local crew card
@@ -288,10 +291,14 @@ home. Only allow draft classes locally. Governed writes continue to use home.
    Run again with `--lead-mini promote --mini-head TX` or explicitly choose
    `--lead-mini discard --mini-head TX` using the returned transaction.
    The journal preserves the checked remote receipt or the explicit discard
-   decision before closing the registration. Remote promotion creates no
-   native local merge receipt, so both paths relinquish the local registration
-   with Quipu's abandoned reason. Verify native retirement and the database
-   write fence by status. A lost retirement reply permits status checks only.
+   decision before closing the registration.
+   Keep the signed proposal in the mini directory. The controller saves the
+   full accepted reply beside it as `lead-one.db.receipt.json` (0600) before
+   requesting native retirement with reason `promoted`. Quipu verifies the
+   archive evidence. Only explicit discard uses `abandoned`. On completion
+   and retry the controller checks native status for retirement, the write
+   fence, exact head and reason. Promotion also requires the saved receipt
+   and both changeset lists to match the native ledger. A lost retirement reply permits status checks only.
    An uncertain promotion requires reconciliation before further action.
 
 Keep the database, descriptor and journal under the configured retention

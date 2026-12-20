@@ -13,7 +13,8 @@ from test_mini_dispatch import identity, native_descriptor
 class Owner:
     def __init__(self):
         self.calls = []
-        self.retired = set()
+        self.retired = {}
+        self.accepted = {}
         self.tx = 4
         self.fault = None
 
@@ -22,6 +23,8 @@ class Owner:
         verb = args[2]
         name = args[args.index("--name") + 1]
         self.calls.append(verb)
+        assert args[args.index("--mini") + 1] == name + ".db"
+        assert args[args.index("--owner") + 1] == (name + "-remote" if verb == "promote" else name)
         lead = name.removeprefix("lead-")
         descriptor = native_descriptor(name)
         descriptor.update(owner=name, mini=identity(name), mini_head=dict(identity(name), tx=self.tx),
@@ -35,13 +38,13 @@ class Owner:
             if self.fault == "register":
                 result["owner"] = "other"
         elif verb == "promote":
-            assert args[args.index("--owner") + 1] == name + "-remote"
             receipt = dict(identity("home"), operation_id="op", signer=lead, accepted_tx=8,
                            fingerprint="example", post_state_hash="example", accepted_at="now",
                            public_key="example", key_id="example", verdict="accepted")
             result.update(owner=name + "-remote", outcome="ACCEPTED", receipt=receipt, merge_id="op",
                           mini_head=dict(name=name, log_epoch=name + "-epoch", tx=self.tx),
-                          readback=dict(inserted=[], deleted=[]))
+                          readback=dict(inserted=["new"], deleted=["old"]))
+            self.accepted[name] = result
             if self.fault == "signer":
                 receipt["signer"] = "other"
             if self.fault == "head":
@@ -51,15 +54,26 @@ class Owner:
             if self.fault == "missing":
                 result.pop("receipt")
         elif verb == "retire":
-            assert "abandoned" in args
-            self.retired.add(name)
+            reason = args[args.index("--reason") + 1]
+            promotion = None
+            if name in self.accepted:
+                assert reason == "promoted"
+                accepted = self.accepted[name]
+                path = self.root / lead / (name + ".db.receipt.json")
+                assert path.stat().st_mode & 0o777 == 0o600
+                assert json.loads(path.read_text()) == accepted
+                promotion = dict(receipt=accepted["receipt"], **accepted["readback"])
+            else:
+                assert reason == "abandoned"
+            self.retired[name] = (reason, promotion)
             if self.fault == "lost":
                 raise TimeoutError
         else:
             assert verb == "status"
         if name in self.retired:
-            result.update(state=dict(registry="retired", mini_fenced=self.fault != "fence"),
-                          retirement=dict(name=name, store_id=name, last_merge="abandoned",
+            reason, promotion = self.retired[name]
+            result.update(promotion=promotion, state=dict(registry="retired", mini_fenced=self.fault != "fence"),
+                          retirement=dict(name=name, store_id=name, last_merge=reason,
                                           fenced_head=self.tx))
         return SimpleNamespace(stdout=json.dumps(result), returncode=0)
 
@@ -73,7 +87,9 @@ def configure(root, monkeypatch):
         graph = "urn:archive:" + name
         leads[name] = dict(port=port, principal=name, graph=graph, actions={"urn:Draft": "local"})
         owner = dict(graph=graph, mini_directory=str(root / name))
-        owners["lead-" + name] = owner
+        owners["lead-" + name] = dict(owner, promotion=dict(owner="lead-" + name + "-remote", signer=name))
+        (root / name).mkdir()
+        (root / name / ("lead-" + name + ".db.promotion.json")).write_text("signed proposal")
         owners["lead-" + name + "-remote"] = dict(owner, home=main, public_key="example")
     path = root / "owners.json"
     path.write_text(json.dumps(dict(version=1, owners=owners)))
@@ -86,7 +102,9 @@ def configure(root, monkeypatch):
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
     configure(tmp_path, monkeypatch)
-    return tmp_path, Agent("one", role="lead"), Owner()
+    owner = Owner()
+    owner.root = tmp_path
+    return tmp_path, Agent("one", role="lead"), owner
 
 
 def test_isolated_provision_and_rollback(rig, monkeypatch):
@@ -188,3 +206,45 @@ def test_restart_rechecks_decision_before_retiring(rig, decision):
     with pytest.raises(ValueError):
         lifecycle.manage(root, card, decision, 4, run=owner)
     assert "retire" not in owner.calls
+
+
+@pytest.mark.parametrize("field", ["owner", "signer"])
+def test_local_promotion_binding_required(rig, field):
+    root, card, owner = rig
+    path = root / "owners.json"
+    config = json.loads(path.read_text())
+    config["owners"]["lead-one"]["promotion"][field] = "other"
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError):
+        lifecycle.manage(root, card, "provision", run=owner)
+    assert not owner.calls
+
+
+@pytest.mark.parametrize("fault", ["receipt", "inserted", "deleted", "reason", "head", "file", "mode"])
+def test_restart_rechecks_promoted_status_and_evidence(rig, fault):
+    root, card, owner = rig
+    for action in ("provision", "fence", "promote"):
+        lifecycle.manage(root, card, action, 4, run=owner)
+    path = root / "one/lead-one.db.receipt.json"
+    assert (root / "one/lead-one.db.promotion.json").read_text() == "signed proposal"
+    restarted = Owner()
+    restarted.retired = owner.retired
+    assert lifecycle.manage(root, card, "promote", 4, run=restarted)["phase"] == "retired"
+    assert restarted.calls == ["status"]
+    reason, promotion = restarted.retired["lead-one"]
+    assert reason == "promoted"
+    if fault == "reason":
+        restarted.retired["lead-one"] = ("abandoned", promotion)
+    elif fault == "head":
+        restarted.tx += 1
+    elif fault == "file":
+        path.write_text("{}")
+    elif fault == "mode":
+        path.chmod(0o644)
+    elif fault == "receipt":
+        promotion["receipt"]["operation_id"] = "other"
+    else:
+        promotion[fault] = []
+    with pytest.raises(ValueError):
+        lifecycle.manage(root, card, "promote", 4, run=restarted)
+    assert set(restarted.calls) == {"status"}
