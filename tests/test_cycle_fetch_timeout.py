@@ -34,8 +34,6 @@ def world(tmp_path, monkeypatch):
     card = root / "crew" / "worker.json"
     card.write_text(json.dumps({"role": "worker", "workspace": str(clone),
                                 "pane": "fixture-worker"}))
-    (root / "shantytown.toml").write_text(
-        "[keep_current]\nfetch_timeout_seconds = 0.3\n")
     requests = Requests(root)
     requests.request("worker", "fixture checkpoint")
     monkeypatch.setattr(cli, "_registry", lambda a: FilesRegistry(root / "crew"))
@@ -58,6 +56,9 @@ def world(tmp_path, monkeypatch):
 def test_hanging_fetch_refuses_without_mutating_state(tmp_path, monkeypatch, capsys,
                                                      already_refused):
     args, _, clone, card, requests, actions = world(tmp_path, monkeypatch)
+    # Shared callers run real local fetches that can exceed 0.3s under CI load.
+    (args.root / "shantytown.toml").write_text(
+        "[keep_current]\nfetch_timeout_seconds = 0.3\n")
     if already_refused:
         requests.mark_unknown("worker", "prior indeterminate observation")
     card_before, request_before = card.read_bytes(), requests.path.read_bytes()
