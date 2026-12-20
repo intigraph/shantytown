@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 
 from . import mini_dispatch as native
@@ -87,6 +88,7 @@ def _settings(root, name):
     owners = json.loads(Path(os.environ["QUIPU_MINI_OWNERS"]).read_text())["owners"]
     owner, remote = owners[fork], owners[fork + "-remote"]
     _require(owner["graph"] == remote["graph"] == spec["graph"]
+             and owner["promotion"] == dict(owner=fork + "-remote", signer=spec["principal"])
              and owner["mini_directory"] == remote["mini_directory"]
              and isinstance(remote["public_key"], str) and remote["public_key"]
              and remote["home"] == cfg["main"], "owner or archive mismatch")
@@ -148,9 +150,23 @@ def _verify_promotion(journal, spec, response):
              "promotion receipt unproven")
 
 
+def _retain_promotion(journal):
+    path = Path(journal["file"] + ".receipt.json")
+    # A crash can leave a decided journal on either side of the atomic save.
+    # Never replace conflicting evidence or recreate it after retirement.
+    if journal["phase"] == "decided" and not os.path.lexists(path):
+        native._save(path, journal["receipt"])
+    _require(os.path.lexists(path) and path.lstat().st_mode == stat.S_IFREG | 0o600
+             and json.loads(path.read_text()) == journal["receipt"],
+             "missing or conflicting promotion evidence")
+
+
 def _close(path, journal, spec, action, tx, run):
     head = journal["selected_head"]
     _require(type(tx) is int and head["tx"] == tx, "explicit fenced transaction required")
+    reason = "promoted" if action == "promote" else "abandoned"
+    if action == "promote":
+        _require(Path(journal["file"] + ".promotion.json").is_file(), "missing signed proposal")
     discard = dict(decision="discard", principal=spec["principal"], head=head, fork=spec["fork"])
     if journal["phase"] == "fenced":
         _require(_status(journal, run)["mini_head"] == head, "head moved after fence")
@@ -168,24 +184,33 @@ def _close(path, journal, spec, action, tx, run):
              "decision differs or acknowledgement unknown")
     if action == "promote":
         _verify_promotion(journal, spec, journal["receipt"])
+        _retain_promotion(journal)
     else:
         _require(journal["receipt"] == discard, "discard receipt mismatch")
     if journal["phase"] == "decided":
         _require(_status(journal, run)["mini_head"] == head, "head moved before retirement")
         journal.update(phase="retiring", timestamp=datetime.now(timezone.utc).isoformat())
         native._save(path, journal)
-        # Remote signed promotion creates no local merge ledger entry. A
-        # final-merge retirement would require a second, different home write.
-        code, result = native._call(journal, "retire", "--reason", "abandoned",
+        code, result = native._call(journal, "retire", "--reason", reason,
                                     "--timestamp", journal["timestamp"], run=run)
         journal["retire_reply"] = result
         native._save(path, journal)
         _require(not code and result.get("outcome") == "OK", "retirement unknown")
-    if journal["phase"] == "retiring":
+    if journal["phase"] in ("retiring", "retired"):
         status = _status(journal, run, retired=True)
         _require(status["retirement"] == dict(name=spec["fork"], store_id=head["store_id"],
-                                              fenced_head=tx, last_merge="abandoned")
+                                              fenced_head=tx, last_merge=reason)
                  and status["mini_head"] == head, "retirement receipt mismatch")
+        if action == "promote":
+            accepted = journal["receipt"]
+            promotion = status["promotion"]
+            _require(promotion["receipt"] == accepted["receipt"]
+                     and all(promotion[k] == accepted["readback"][k] for k in ("inserted", "deleted")),
+                     "native promotion evidence mismatch")
+        else:
+            _require(status.get("promotion") is None, "unexpected promotion on discard")
+        if journal["phase"] == "retired":
+            return
         journal.update(phase="retired", retirement=status)
         native._save(path, journal)
     _require(journal["phase"] == "retired", "unresolved retirement")
