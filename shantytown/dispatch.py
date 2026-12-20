@@ -24,6 +24,7 @@ import re
 import time
 from dataclasses import dataclass, field
 
+from .item_status import REVIEW_WAITS
 from . import stores
 from .attribution import attribute
 from .protocols import (BLOCKER_KIND_LABELS, ExternalGateConflict, Panes, Registry,
@@ -285,6 +286,12 @@ class Blocked(Exception):
             f"(`st work item update {item_id} --status open`), then dispatch. If it is not, "
             f"the item's own comment says what it is waiting for."
         )
+
+
+class ReviewWait(Blocked):
+    def __init__(self, item_id: str, requested: str, status: str):
+        self.item_id, self.requested = item_id, requested
+        Exception.__init__(self, f"{item_id} is {status}. Dispatch to {requested} would overwrite that wait.")
 
 
 class DeploymentOperation(Blocked):
@@ -626,6 +633,8 @@ class Dispatcher:
         # never a dispatch side effect; --reassign does not raise the dead.
         if item.status == "closed":
             raise Closed(item_id, agent_name)
+        if item.status in REVIEW_WAITS:
+            raise ReviewWait(item_id, agent_name, item.status)
         # BLOCKED IS A DECISION, AND SERVING IT OVERWRITES THE DECISION
         # (internal-ref). Same position and same argument as CLOSED directly
         # above: plan() writes status=in_progress, so a dispatch silently turns
@@ -973,6 +982,8 @@ class Dispatcher:
                 f"{item_id} is closed — closed is terminal and there is nothing "
                 f"to hand back. Reopening is a deliberate act "
                 f"(`st work item update {item_id} --status open`), never a repool side effect.")
+        if item.status in REVIEW_WAITS:
+            raise RepoolRefused(f"{item_id} is {item.status} and must retain its owner.")
         if item.status == "blocked":
             raise RepoolRefused(
                 f"{item_id} is blocked — blocked is a decision, and repooling it "

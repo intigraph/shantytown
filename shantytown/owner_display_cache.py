@@ -5,6 +5,7 @@ from functools import wraps
 import inspect
 import os
 
+from .item_status import OWNER_STATUSES
 from .answer import Answer
 from . import seeds_read_cache as cache
 from .seeds_read_flight import coalesce, SharedReadFailed
@@ -66,13 +67,12 @@ class _Incomplete(Exception):
 # the same agent (roster capacity, agent decision, haul feed), so the shared
 # cache never matched and every stop paid 2-3 projections. Inside hook_reads()
 # those single-owner shapes are served from ONE canonical projection (roster
-# statuses hooked/in_progress/open/blocked with revision and notes), shared
+# owner statuses including review waits with revision and notes), shared
 # across the hook processes for HOOK_SHARE_TTL seconds per agent and harness
 # session. An incomplete canonical read is returned incomplete (UNKNOWN),
 # never as a narrower answer.
 HOOK_SHARE_TTL = 5.0
 _CANONICAL = ContextVar('owner_hook_canonical', default=None)
-_ROSTER_STATUSES = ('hooked', 'in_progress', 'open', 'blocked')
 _DEFAULTS = dict(feed_owners=None, active_only=False, capacity=False, include_waits=False,
                  include_deferred=False, plate_owners=None, include_messages=False,
                  shape_reads=None, decision=False, messages_only=False,
@@ -97,13 +97,13 @@ def _hook_shape(agent, options, shape_type):
     plain_guard = shape is None or (type(shape) is shape_type and shape.inline_roster)
     if isinstance(agent, str) and agent and (options.get('decision') or options.get('capacity')):
         if only(decision=options.get('decision'), capacity=options.get('capacity')):
-            return agent, _ROSTER_STATUSES, {'revision'} if options.get('decision') else set()
+            return agent, OWNER_STATUSES, {'revision'} if options.get('decision') else set()
     owners = options.get('plate_owners')
     if (agent is None and isinstance(owners, tuple) and len(owners) == 1 and owners[0]
             and plain_guard and (options.get('decision') or options.get('capacity'))
             and only(plate_owners=owners, decision=options.get('decision'),
                      capacity=options.get('capacity'), shape_reads=shape)):
-        return owners[0], _ROSTER_STATUSES, {'revision'}
+        return owners[0], OWNER_STATUSES, {'revision'}
     feed = options.get('feed_owners')
     if (agent is None and isinstance(feed, tuple) and len(feed) == 1 and feed[0]
             and options.get('active_only')

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 
+from .item_status import NONTERMINAL, REVIEW_WAITS
 from .protocols import plate_key, rank_order
 from .priority_advisory import workable
 from .inbox import drop_parked
@@ -48,7 +49,7 @@ def validate(rows):
         if (not isinstance(row, dict) or not isinstance(row.get('id'), str)
                 or not row['id'] or row['id'] in seen
                 or row.get('lane') not in ('now', 'next')
-                or row.get('status') not in ('open', 'in_progress', 'hooked', 'blocked', 'deferred')):
+                or row.get('status') not in NONTERMINAL):
             raise ValueError('queue identity, lane or lifecycle UNKNOWN')
         rank_order(row.get('rank'), row.get('due_at'), row.get('created_at'))
         seen.add(row['id'])
@@ -105,7 +106,7 @@ def refusal(item, owner, rows):
     # rows are the complete target-owner projection, not the global backlog.
     candidates = [r for r in drop_parked(rows) if workable(r)
                   and (r.get('assignee') or '').split('/')[-1] == owner.split('/')[-1]
-                  and r.get('status') != 'closed']
+                  and r.get('status') not in ('closed', *REVIEW_WAITS)]
     candidate = dict(vars(item))
     prior = next((r for r in rows if r.get('id') == item.id), {})
     candidate['directive_links'] = prior.get('directive_links')

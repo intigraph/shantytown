@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from urllib.parse import quote, unquote
 
+from .item_status import ITEM_STATUSES as STATUSES, NONTERMINAL
 from .answer import Answer
 from .inbox import is_message
 from . import seeds_plate as sp
@@ -15,7 +16,6 @@ from . import seeds_plate as sp
 FIELDS = {sp.SCHEMA + "identifier": "id", sp.SCHEMA + "name": "title",
           sp.SCHEMA + "agent": "assignee", sp.SEEDS + "ontology/status": "status",
           sp.SEEDS + "ontology/priority": "priority", sp.SCHEMA + "dateCreated": "created_at"}
-STATUSES = ("open", "hooked", "in_progress", "blocked", "deferred", "closed")
 
 
 class LegacyInboxSchema(RuntimeError):
@@ -78,7 +78,7 @@ def _owned_query(graphs, owners, include_closed):
     # Avoid subquery/OPTIONAL joins and anti-joins over the whole board.
     # Each branch starts at one constant recipient and graph.
     branches = []
-    wanted = ', '.join(json.dumps(v) for v in (STATUSES if include_closed else STATUSES[:-1]))
+    wanted = ', '.join(json.dumps(v) for v in (STATUSES if include_closed else NONTERMINAL))
     fields = ' '.join(f'OPTIONAL {{ ?s {sp._iri(p)} ?{key} }}' for p, key in FIELDS.items())
     for graph in graphs:
         g = sp._iri(graph)

@@ -484,7 +484,9 @@ share one candidate observation, and capacity reuses the same render. Missing,
 unknown-only or nonplain-only statuses keep assignments and capacity UNKNOWN;
 a failed read never means an empty roster.
 
-The ten-item plate cap counts actionable assignments. Explicit `parked:*`,
+The ten-item plate cap counts actionable assignments. Seeds items in
+`in_review` or `awaiting_acceptance` retain their owner and appear as waiting.
+They cannot be dispatched or repooled while in either state. Explicit `parked:*`,
 `blocked:external` and `waiting-on:human` waits, and items with a known open
 blocking dependency held elsewhere, do not consume a slot. `st crew` still
 lists their IDs as `waiting` (`plate_waiting` in JSON). An unreadable dependency

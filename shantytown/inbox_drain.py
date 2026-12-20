@@ -11,9 +11,9 @@ import json
 from pathlib import Path
 from urllib.parse import quote
 
+from .item_status import NONTERMINAL
 from . import seeds_plate as sp
 
-ACTIVE = ("open", "hooked", "in_progress", "blocked", "deferred")
 
 
 def inspect(proof, control: str, *, query=None):
@@ -29,7 +29,7 @@ def inspect(proof, control: str, *, query=None):
         raise ValueError("retained closed legacy control is UNKNOWN")
     probes = []
     for graph in (proof.graph, proof.graph + "#seeds-ephemeral"):
-        for status in ACTIVE:
+        for status in NONTERMINAL:
             rows = query(proof, f'SELECT ?item WHERE {{ GRAPH {sp._iri(graph)} {{ '
                          f'?item <{sp.SEEDS}ontology/status> {json.dumps(status)} ; '
                          f'<{sp.SCHEMA}name> ?title . '

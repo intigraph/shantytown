@@ -211,3 +211,16 @@ MALFORMED_DECISION_LABELS = [
     {'alarm': False}, 42, True, [42], [None], [{'desk': False}],
     ['technical', {}], ['technical', []], [{'name': ['desk']}],
 ]
+
+
+def test_review_waits_retain_ownership_without_taking_active_slots(tmp_path):
+    from shantytown.plate_capacity import capacity_partition
+
+    _, tracker = world(tmp_path, 1)
+    for status in ('in_review', 'awaiting_acceptance'):
+        tracker.create('Pending change', assignee='worker', status=status)
+    counted, waiting = capacity_partition(tracker, 'worker')
+    assert [row['status'] for row in counted] == ['open']
+    assert {row['status'] for row in waiting} == {'in_review', 'awaiting_acceptance'}
+    from shantytown.files import plate
+    assert plate(tracker, 'worker').status == 'open'
