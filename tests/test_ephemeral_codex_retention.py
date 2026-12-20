@@ -202,8 +202,44 @@ def arg0_links(path, target):
     return directory
 
 
+def linux_arg0_link(path, target):
+    leaf = path / 'tmp/arg0-linux/codex-arg0fixture/apply_patch'
+    leaf.parent.mkdir(parents=True)
+    leaf.symlink_to(target)
+    return leaf
+
+
+@pytest.mark.parametrize('fault', ['alias', 'foreign', 'directory', 'regular', 'nested', 'live'])
+def test_linux_arg0_holds_keep_home(tmp_path, codex_process_namespace, fault):
+    path = home(tmp_path)
+    target = path.parent / 'worker/packages/standalone/releases/v/bin/codex'
+    leaf = linux_arg0_link(path, target)
+    job = record()
+    if fault == 'alias':
+        leaf.rename(leaf.with_name('applypatch'))
+    elif fault == 'foreign':
+        leaf.unlink()
+        leaf.symlink_to(tmp_path / 'foreign/bin/codex')
+    elif fault == 'directory':
+        leaf.unlink()
+        leaf.mkdir()
+    elif fault == 'regular':
+        leaf.unlink()
+        leaf.touch()
+    elif fault == 'nested':
+        extra = leaf.parent / 'nested'
+        extra.mkdir()
+        (extra / 'data').touch()
+    else:
+        job['state'] = eph.LIVE
+    assert eph.retire_settings(tmp_path, job).startswith('kept')
+    assert (path / 'auth.json').exists()
+    assert not (tmp_path / 'history').exists()
+
+
 @pytest.mark.parametrize('profile', ['worker', 'lead'])
-def test_sdk_arg0_links_retire_without_touching_target(tmp_path, profile):
+@pytest.mark.parametrize('layout', ['arg0', 'arg0-linux'])
+def test_sdk_arg0_links_retire_without_touching_target(tmp_path, profile, layout):
     from shantytown import ephemeral_codex_retention as retention
 
     path = home(tmp_path)
@@ -211,7 +247,10 @@ def test_sdk_arg0_links_retire_without_touching_target(tmp_path, profile):
     target.parent.mkdir(parents=True)
     target.write_text('shared SDK executable')
     before = target.stat()
-    arg0_links(path, target)
+    if layout == 'arg0-linux':
+        linux_arg0_link(path, target)
+    else:
+        arg0_links(path, target)
     assert retention.retire(tmp_path, record()['name'], observe=lambda: set()) == 'retired'
     assert not path.exists()
     assert target.stat() == before

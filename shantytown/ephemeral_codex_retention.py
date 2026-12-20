@@ -69,15 +69,21 @@ def held(path, observed):
     return False
 
 
+ARG0_LEAVES = {
+    'arg0': ('apply_patch', 'applypatch', 'codex-linux-sandbox', 'codex-execve-wrapper'),
+    'arg0-linux': ('apply_patch',),
+}
+
+
 def sdk_arg0_link(path, entry, info):
     """Admit SDK dispatch links by metadata/text, never inspecting the binary."""
     if not stat.S_ISLNK(info.st_mode):
         return False
     parts = entry.relative_to(path).parts
-    if (len(parts) != 4 or parts[:2] != ('tmp', 'arg0')
-            or not parts[2].startswith('codex-arg0') or parts[2] == 'codex-arg0'
-            or parts[3] not in ('apply_patch', 'applypatch', 'codex-linux-sandbox',
-                                'codex-execve-wrapper')):
+    if (len(parts) != 4 or parts[0] != 'tmp'
+            or not parts[2].startswith('codex-arg0') or parts[2] == 'codex-arg0'):
+        return False
+    if parts[3] not in ARG0_LEAVES.get(parts[1], ()):
         return False
     # Path normalizes dot components, so reject them in the original link text.
     text = os.readlink(entry)
@@ -106,6 +112,12 @@ def snapshot(path):
     while pending:
         entry = pending.pop()
         info = owned(entry)
+        # Generic files and directories would otherwise pass even in place
+        # of the Linux dispatch link or as an unexpected subtree beside it.
+        parts = entry.relative_to(path).parts
+        if (parts[:2] == ('tmp', 'arg0-linux') and len(parts) >= 4
+                and not stat.S_ISLNK(info.st_mode)):
+            raise Refused('unexpected Linux SDK dispatch entry')
         # Provisioning shares operator auth by link; rmtree unlinks this
         # leaf, while the archive and byte census must never follow it.
         auth_link = entry == path / 'auth.json' and stat.S_ISLNK(info.st_mode)
