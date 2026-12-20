@@ -4627,21 +4627,36 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
     return note, ""
 
 
-def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
-    """st posts an attended review's ONE verdict comment (aegis-e579 B).
+def _public_review_body(rec, verdict, head, summary):
+    """Only reviewer findings can cross from the private report to the forge."""
+    from . import publication_text
+    findings = summary.strip()
+    # The bound job and item are private even without a deployment denylist.
+    for key in ("name", "item"):
+        if value := rec.get(key):
+            findings = re.sub(re.escape(value), publication_text.REDACTED, findings, flags=re.I)
+    try:
+        cleaned, _ = publication_text.redact([("findings", findings)])
+        findings = cleaned[0][1]
+    except publication_text.Refused:
+        # An unavailable scrub must neither leak text nor prevent a blocking review.
+        findings = publication_text.REDACTED
+    if verdict == "request-changes":
+        findings = findings[:20000]
+    heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
+    return f"{heading} at head {head}\n\n{findings}\n\nIndependent review by st.\n"
 
-    The job has no write channel of its own; st fixes the repo, PR and argv,
-    and the body comes only from the job's stdin summary. Returns
-    (comment_url_or_empty, note_for_summary)."""
+
+def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
+    """Post the attended verdict and return its URL and private report note."""
     import subprocess
     run = run or subprocess.run
-    heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
-    body = (f"{heading} at head {head}\n\n{summary.strip()}\n\n"
-            f"Independent review by ephemeral job {rec['name']} for {rec.get('item')}.\n")
+    body = _public_review_body(rec, verdict, head, summary)
     if rec.get("forge") == "forgejo":
         try:
             result = _lifecycle_api(rec)(f"repos/{rec['repo']}/issues/{int(rec['pr'])}/comments", {"body": body})
-            return result.get("html_url", ""), "forge verdict comment posted"
+            url = result.get("html_url", "")
+            return url, f"forge verdict comment posted {url}".rstrip()
         except (ValueError, OSError) as error:
             return "", "forge verdict comment acknowledgement UNKNOWN: " + type(error).__name__
     try:
@@ -4695,8 +4710,8 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
     run = run or subprocess.run
     repo, pr = rec["repo"], int(rec["pr"])
     notes, problems = [], []
-    body = (f"{_CHANGES_REVIEW_MARK}\nREQUEST CHANGES at head {head}\n\n"
-            f"{summary.strip()[:20000]}\n")
+    body = _CHANGES_REVIEW_MARK + "\n" + _public_review_body(
+        rec, "request-changes", head, summary)
     review, error = _spawn_gh_write(
         ["-X", "POST", f"repos/{repo}/pulls/{pr}/reviews"],
         {"event": "REQUEST_CHANGES", "commit_id": head, "body": body}, run)
@@ -6044,7 +6059,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             summary = _spawn_summary(a)
             if not summary.strip():
                 raise eph.Refused("--report needs a nonempty summary; use --summary '<summary>' directly")
+            # Signing receipts and transport errors belong only on the item.
+            findings = summary
             evidence = a.evidence
+            if evidence and job.get("job") == "review" and a.verdict in ("approve", "request-changes"):
+                summary = summary.rstrip() + f"\n\nverdict comment {evidence}"
             if attended and a.verdict in ("approve", "request-changes") and not evidence:
                 evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
                 if posted:
@@ -6065,7 +6084,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     value for value in (note, problem) if value)).strip()
             landing = None
             if job.get("job") == "review" and a.verdict == "request-changes":
-                notes, refused = _spawn_request_changes(job, a.head, summary)
+                notes, refused = _spawn_request_changes(job, a.head, findings)
                 summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else [])]).strip()
                 if refused:
                     problem = "; ".join(p for p in (problem, refused) if p)

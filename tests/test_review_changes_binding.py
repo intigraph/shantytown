@@ -369,3 +369,70 @@ def test_reap_unverified_changes_disarms_without_posting(tmp_path, monkeypatch, 
         assert "disarm unproved" in ending[3] and "disarmed" not in ending[3]
     else:
         assert f.node["autoMergeRequest"] is None and "disarmed" in ending[3]
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+@pytest.mark.parametrize("verdict,heading", [("approve", "APPROVE"), ("request-changes", "REQUEST CHANGES")])
+def test_review_comment_keeps_public_link_private(store, monkeypatch, forge, verdict, heading):
+    from test_ephemeral import _attended_review, _st
+    from shantytown import publication_text
+
+    root, rec = _attended_review(store, monkeypatch)
+    rec["forge"] = forge
+    eph.write(root, rec)
+    url = "https://example.test/o/n/pull/3#issuecomment-7"
+    comments, items, signed = [], [], []
+    monkeypatch.setattr(publication_text, "policy", lambda: SimpleNamespace(
+        publication_item_prefix="", publication_denylist={"tracker-id": r"fixture-\d+"}))
+
+    def run(argv, **kw):
+        comments.append(kw["input"])
+        return CompletedProcess(argv, 0, url, "")
+
+    def post(path, payload):
+        comments.append(payload["body"])
+        return {"html_url": url}
+
+    real = cli._spawn_post_review_comment
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a: real(*a, run=run))
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda job: post)
+    monkeypatch.setattr(cli, "_spawn_write_verdict", lambda *a:
+                        signed.append(a[-1]) or ("private signing receipt", "private diagnostic"))
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda *a, **kw:
+                        lambda item, body: items.append((item, body)))
+    monkeypatch.setattr(cli, "_spawn_clear_own_changes", lambda *a: ([], ""))
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **kw: ("armed", "test"))
+    monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a: ("merged", "test"))
+    f = ReviewForge()
+    f.node["number"] = 3
+    changes = cli._spawn_request_changes
+    monkeypatch.setattr(cli, "_spawn_request_changes", lambda job, head, summary:
+                        changes(job, head, summary, gh=f.gh, run=f.run))
+    monkeypatch.setattr(cli, "_spawn_gh_write", lambda argv, payload, run:
+                        f.posted.append(payload) or (None, "refused"))
+    findings = f"Check the guard. {rec['item']} {rec['name']} fixture-123"
+    assert _st(root, "--report", "--verdict", verdict, "--head", HEAD,
+               "--summary", findings) in (cli.OK, cli.CANNOT_TELL)
+    expected = (f"{heading} at head {HEAD}\n\nCheck the guard. [redacted] [redacted] [redacted]"
+                "\n\nIndependent review by st.\n")
+    assert comments == [expected]
+    assert signed == [url]
+    assert any(item == rec["item"] and url in body and "private signing receipt" in body
+               and "private diagnostic" in body for item, body in items)
+    if forge == "github" and verdict == "request-changes":
+        assert [p["body"] for p in f.posted] == [cli._CHANGES_REVIEW_MARK + "\n" + expected]
+    else:
+        assert not f.posted
+
+
+def test_unproved_scrub_withholds_findings_and_still_blocks(monkeypatch):
+    from shantytown import publication_text
+
+    def unavailable(*args):
+        raise publication_text.Refused("private error")
+
+    monkeypatch.setattr(publication_text, "redact", unavailable)
+    f = ReviewForge()
+    _, problem = cli._spawn_request_changes(JOB, HEAD, "private findings", gh=f.gh, run=f.run)
+    assert not problem and f.disarms
+    assert "[redacted]" in f.posted[0]["body"] and "private" not in f.posted[0]["body"]
