@@ -381,7 +381,7 @@ def test_review_comment_keeps_public_link_private(store, monkeypatch, forge, ver
     rec["forge"] = forge
     eph.write(root, rec)
     url = "https://example.test/o/n/pull/3#issuecomment-7"
-    comments, items, signed = [], [], []
+    comments, items, signed, pointers = [], [], [], []
     monkeypatch.setattr(publication_text, "policy", lambda: SimpleNamespace(
         publication_item_prefix="", publication_denylist={"tracker-id": r"fixture-\d+"}))
 
@@ -398,18 +398,17 @@ def test_review_comment_keeps_public_link_private(store, monkeypatch, forge, ver
     monkeypatch.setattr(cli, "_lifecycle_api", lambda job: post)
     monkeypatch.setattr(cli, "_spawn_write_verdict", lambda *a:
                         signed.append(a[-1]) or ("private signing receipt", "private diagnostic"))
+    monkeypatch.setattr(cli, "_spawn_result_evidence", lambda a:
+                        lambda job, body: items.append((job["item"], body)) or "fixture-456")
     monkeypatch.setattr(cli, "_spawn_item_comment", lambda *a, **kw:
-                        lambda item, body: items.append((item, body)))
+                        lambda item, body: pointers.append((item, body)))
     monkeypatch.setattr(cli, "_spawn_clear_own_changes", lambda *a: ([], ""))
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **kw: ("armed", "test"))
     monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a: ("merged", "test"))
-    f = ReviewForge()
-    f.node["number"] = 3
-    changes = cli._spawn_request_changes
-    monkeypatch.setattr(cli, "_spawn_request_changes", lambda job, head, summary:
-                        changes(job, head, summary, gh=f.gh, run=f.run))
+    posted = []
+    monkeypatch.setattr(cli, "_spawn_disarm_changes", lambda *a, **kw: ([], ""))
     monkeypatch.setattr(cli, "_spawn_gh_write", lambda argv, payload, run:
-                        f.posted.append(payload) or (None, "refused"))
+                        posted.append(payload) or (None, "refused"))
     findings = f"Check the guard. {rec['item']} {rec['name']} fixture-123"
     assert _st(root, "--report", "--verdict", verdict, "--head", HEAD,
                "--summary", findings) in (cli.OK, cli.CANNOT_TELL)
@@ -417,12 +416,13 @@ def test_review_comment_keeps_public_link_private(store, monkeypatch, forge, ver
                 "\n\nIndependent review by st.\n")
     assert comments == [expected]
     assert signed == [url]
+    assert any(item == rec["item"] and "fixture-456" in body for item, body in pointers)
     assert any(item == rec["item"] and url in body and "private signing receipt" in body
                and "private diagnostic" in body for item, body in items)
     if forge == "github" and verdict == "request-changes":
-        assert [p["body"] for p in f.posted] == [cli._CHANGES_REVIEW_MARK + "\n" + expected]
+        assert [p["body"] for p in posted] == [cli._CHANGES_REVIEW_MARK + "\n" + expected]
     else:
-        assert not f.posted
+        assert not posted
 
 
 def test_unproved_scrub_withholds_findings_and_still_blocks(monkeypatch):
