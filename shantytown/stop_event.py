@@ -649,7 +649,8 @@ def _bd_json(args: list[str], cwd: str | None, root=None, reg=None) -> list[dict
     return json.loads(r.stdout)
 
 
-def _haul_active(me: str, cwd: str | None, root=None, reg=None, *, held_asks=None, tracker=None) -> list[dict]:
+def _haul_active(me: str, cwd: str | None, root=None, reg=None, *, held_asks=None,
+                 tracker=None, resume=False) -> list[dict]:
     if root is not None:
         from .feed_check import _br_tracker
         tracker = tracker if tracker is not None else _br_tracker(root, reg)
@@ -660,7 +661,19 @@ def _haul_active(me: str, cwd: str | None, root=None, reg=None, *, held_asks=Non
                 values = rows.exact()
                 if held_asks is not None:
                     held_asks.extend(_owned_asks(me, values))
-                return _assigned_to(me, values)
+                active = _assigned_to(me, values)
+                if resume and active and callable(getattr(tracker, "plate_rows", None)):
+                    # Read the complete owner plate outside the display cache.
+                    # Dependency filtering can remove the true anchor, and haul
+                    # order alone must never promote a sibling in its place.
+                    from .br import plate_reader
+                    anchor = plate_reader(tracker, require_complete=True, owners=[me])(me)
+                    if anchor is None or anchor.status != "in_progress":
+                        return []
+                    active = [row for row in active if row["id"] == anchor.id]
+                    if active and active[0].get("revision") != anchor.revision:
+                        raise RuntimeError("anchor revision changed during haul")
+                return active
     # Only a backend without the native projection keeps the old CLI path.
     args = ["list", "--status", "in_progress", "--limit", "0"]
     values = _bd_json(args, cwd, root=root, reg=reg)
@@ -844,7 +857,7 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         if harness_name == "codex" and _haul_resume_waiting(root, me, tracker):
             return 0
         active = _haul_active(me, cwd, root=root, reg=reg, held_asks=held_asks,
-                              tracker=tracker)
+                              tracker=tracker, resume=harness_name == "codex")
         from .frozen import eligible
         active = eligible(active, root=root)
         from .feed_check import haul_filter
