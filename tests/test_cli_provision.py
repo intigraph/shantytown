@@ -212,3 +212,26 @@ def test_failure_hook_refresh_preserves_module_mentions_and_refuses_bad_settings
         with pytest.raises(provision.ProvisionError, match="StopFailure"):
             provision._refresh_failure_hook(Agent(name="ada", harness="claude"), tmp_path, path)
         assert path.read_text() == invalid
+
+
+def test_lead_read_route_survives_normal_provision_and_rolls_back(rig, monkeypatch, capsys):
+    from test_lead_mini import Owner, configure
+    from shantytown import lead_mini
+    root, ws, _ = rig
+    configure(root, monkeypatch)
+    FilesRegistry(root / "crew").set(Agent("one", role="lead", workspace=str(ws), harness="codex"))
+    manage = lead_mini.manage
+    owner = Owner()
+    monkeypatch.setattr(lead_mini, "manage", lambda *args: manage(*args, run=owner))
+    assert run(root, "--lead-mini", "provision") != 0
+    assert run(root, "one", "--lead-mini", "discard") != 0
+    assert not owner.calls
+    for args in (["--lead-mini", "provision"], [], ["--lead-mini", "main"]):
+        assert run(root, "one", *args) == 0
+        config = tomllib.loads((root / "settings/codex/agent-one/config.toml").read_text())
+        headers = config["mcp_servers"]["homelab"]["http_headers"]
+        route = json.loads(headers["X-Quipu-Read-Route"])
+        assert route["primary"] == ("https://main.example" if "main" in args else "http://127.0.0.1:8001")
+        assert route["visible"] and route["always_main"] == ["semantic", "hybrid"]
+        assert "unknown_staleness" in route["fallback"]
+    assert "private-fixture-value" not in capsys.readouterr().out

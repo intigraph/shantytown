@@ -231,3 +231,70 @@ never retires a mini as abandoned. Only the lead's explicit decision does that.
 Worktree cleanup keeps a workspace when the job's mini file or descriptor is
 inside it and its journal does not prove retirement. An unreadable journal
 counts as unmerged.
+
+## Lead minis on a shared relay
+
+This opt-in adapter uses the same native registration, descriptor checks and
+journal as ephemeral minis, in a separate controller directory. It never starts
+a daemon. A supervisor must hold a shared flock on
+`<root>/lead-minis/<name>/writer.lock` from **before** loading `endpoint.json`
+until the last writer exits. Deployments without that interlock must stay off.
+Keep the controller directory private. Provisioning creates a principal and
+its grants in the endpoint manifest. Authentication, supervisor configuration,
+relay bootstrap, archive grants and signing belong to the deployment.
+
+An example `<root>/provision/lead-minis.json` follows.
+
+```json
+{
+  "main": "https://main.example",
+  "server": "knowledge",
+  "relay": {
+    "path": "/srv/data/relay.db", "store_id": "relay", "log_epoch": "r1",
+    "upstream_store_id": "home", "upstream_log_epoch": "h1",
+    "policy": "read", "members": ["urn:example:board"]
+  },
+  "leads": {
+    "one": {
+      "principal": "one", "port": 8001, "graph": "urn:example:one:archive",
+      "actions": {"urn:example:Draft": "local"}
+    }
+  }
+}
+```
+
+Each lead needs a unique port, principal and writable graph. Use one private
+archive for drafts and work because one signed proposal covers one member.
+In the protected Quipu owner file selected by `QUIPU_MINI_OWNERS`, bind
+`lead-one` to the native owner and `lead-one-remote` to the remote promotion
+owner with the same graph and private mini directory. Pin main as the remote
+home. Only allow draft classes locally. Governed writes continue to use home.
+
+1. Run `st ops provision one --lead-mini provision --json` with the writer
+   stopped. Repetition checks the same registration. The local crew card
+   extension `lead-minis/one/card.json` pins identity, principal, graph,
+   endpoint and read route. Normal kit rendering preserves the route.
+2. The selected MCP server receives JSON in `X-Quipu-Read-Route` (HTTP) or
+   `QUIPU_READ_ROUTE` (stdio). The proxy must authenticate independently,
+   allowlist destinations and show the actual source. Keyword, query and ask
+   prefer the endpoint. Hybrid, semantic, unknown coverage or lag, out-of-slice
+   requests, 503 and minimum-transaction misses go visibly to main. This is
+   a configuration contract. Proxy support is required before activation.
+   Use `--lead-mini main` to switch reads back without touching the fork.
+   Existing sessions must reconnect.
+3. Stop the writer externally. Run `st ops provision one --lead-mini fence --json`.
+   This removes the write grant and selects the head. For promotion the signer
+   must supply Quipu's immutable `lead-one.db.promotion.json` for that head.
+   Run again with `--lead-mini promote --mini-head TX` or explicitly choose
+   `--lead-mini discard --mini-head TX` using the returned transaction.
+   The journal preserves the checked remote receipt or the explicit discard
+   decision before closing the registration. Remote promotion creates no
+   native local merge receipt, so both paths relinquish the local registration
+   with Quipu's abandoned reason. Verify native retirement and the database
+   write fence by status. A lost retirement reply permits status checks only.
+   An uncertain promotion requires reconciliation before further action.
+
+Keep the database, descriptor and journal under the configured retention
+policy. Repeating the same completed decision returns its evidence. A retired
+identity cannot be reopened. A failed kit render can be retried from the
+persisted binding without another registration.

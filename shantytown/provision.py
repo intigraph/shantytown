@@ -523,10 +523,10 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
         return ["job tool profile unresolved"]
     template = json.dumps({"mcpServers": manifest.mcp})
     try:
-        from . import mcp_limits
-        rendered = mcp_limits.project(
+        from . import lead_mini, mcp_limits
+        rendered = mcp_limits.project(lead_mini.project(
             _render_manifest(manifest, secrets if secrets is not None else load_secrets(root, template, agent=card.name)),
-            root, card.name)
+            root, card), root, card.name)
         from .crew_credentials import project as project_credentials
         rendered["mcpServers"] = project_credentials(
             rendered["mcpServers"], root, card.name, card.harness, materialize=False)
@@ -1485,7 +1485,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
     from . import mcp_limits
     try:
         from .job_tools import filter_servers
-        selected_kit = json.loads(rendered)
+        from . import lead_mini
+        selected_kit = lead_mini.project(json.loads(rendered), root, card)
         selected_kit["mcpServers"] = filter_servers(selected_kit.get("mcpServers", {}), profile)
         rendered = json.dumps(mcp_limits.project(selected_kit, root, card.name), indent=2)
         from .crew_credentials import project as project_credentials

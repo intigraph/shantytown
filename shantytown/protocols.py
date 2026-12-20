@@ -200,6 +200,11 @@ class Agent:
 
     harness_options: dict | None = None  # saved per-program launch preferences; appended for positional compatibility
 
+    def lead_mini(self, root):
+        """Read this card's host-local binding without copying it to other hosts."""
+        from .lead_mini import binding
+        return binding(root, self)
+
     def effective_roles(self) -> tuple[str, ...]:
         """The role set to ACT on: the declared stack, or the tree position alone.
 
