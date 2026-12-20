@@ -36,6 +36,26 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.57.0](https://github.com/intigraph/shantytown/compare/v0.56.3...v0.57.0) (2026-12-20)
+
+
+### Features
+
+* **lifecycle:** record automatic merge execution evidence on scheduled receipts ([#1508](https://github.com/intigraph/shantytown/issues/1508)) ([e4c4610](https://github.com/intigraph/shantytown/commit/e4c46108e9dc838e34fddb7db3641c44bb6ece26))
+
+
+### Bug Fixes
+
+* **haul:** verify Codex resumes against the current owner plate ([#1511](https://github.com/intigraph/shantytown/issues/1511)) ([3bd7466](https://github.com/intigraph/shantytown/commit/3bd7466d699a882025f556155bfc50ae11ee4cf3))
+* **metrics:** count ephemeral Codex homes independently of retirement eligibility ([#1510](https://github.com/intigraph/shantytown/issues/1510)) ([bb55472](https://github.com/intigraph/shantytown/commit/bb55472673c7f5ca403a82e1cd9a4e030a0cb89e))
+* **release:** verify the tagged release commit on later main pushes ([#1504](https://github.com/intigraph/shantytown/issues/1504)) ([9f6a23e](https://github.com/intigraph/shantytown/commit/9f6a23ec9f52b259f375c802082fedc4e22a3ea8))
+* **reminders:** route Seeds lapses when the overdue read fails ([#1472](https://github.com/intigraph/shantytown/issues/1472)) ([8680928](https://github.com/intigraph/shantytown/commit/8680928ce9ea69fcc581575c46bd31b7914e55cf))
+* **review:** keep private report details out of public verdicts ([#1505](https://github.com/intigraph/shantytown/issues/1505)) ([b30a5b6](https://github.com/intigraph/shantytown/commit/b30a5b680438cc8a895771c1afa550ef915fee6b))
+* **seeds:** retain review and acceptance waits in owner reads ([#1507](https://github.com/intigraph/shantytown/issues/1507)) ([6c03f93](https://github.com/intigraph/shantytown/commit/6c03f93e28acf741089fe8dd9082400dabc50e88))
+* **stop:** retire queued routine PR results before blocking leads ([#1502](https://github.com/intigraph/shantytown/issues/1502)) ([d47cb2b](https://github.com/intigraph/shantytown/commit/d47cb2b311f884bf5934856223bd130fbf66987a))
+* **tend:** bound native inbox reads during delivery supervision ([#1509](https://github.com/intigraph/shantytown/issues/1509)) ([14e079d](https://github.com/intigraph/shantytown/commit/14e079db10441fa88ab12bf01ce68dfe7bc5aed9))
+* **tend:** observe idle work while launch admission is busy ([#1506](https://github.com/intigraph/shantytown/issues/1506)) ([e10ecd2](https://github.com/intigraph/shantytown/commit/e10ecd2620a74be1c84cd21b3d9638aef507393c))
+
 ## [0.56.3](https://github.com/intigraph/shantytown/compare/v0.56.2...v0.56.3) (2026-12-19)
 
 
