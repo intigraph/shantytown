@@ -48,7 +48,10 @@ Native metadata and the target receipt remain limited to 2 MiB each. Unrelated
 preceding events are skipped in bounded chunks, preserving physical line numbers;
 the archive and traversal remain limited to 256 MiB.
 
-The receipt is a JSON object with exactly these fields:
+Copy the reservation's `item` and use its `at` value for `pending_at`.
+Include the served `lane` (`now`, `next` or `later`) exactly as recorded.
+Omit `lane` only for a legacy reservation without one. Reconcile refuses a
+missing, extra or different lane and leaves the reservation in place.
 
 ```json
 {
@@ -56,6 +59,7 @@ The receipt is a JSON object with exactly these fields:
   "worker": "worker",
   "item": "work-1",
   "pending_at": 1000,
+  "lane": "next",
   "custody": "send-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "history": "rollout-session-id.jsonl",
   "line": 2,
@@ -71,13 +75,6 @@ session ID, exact dispatch item and serve footer, reservation/send/receive times
 and the complete accepted **user** message. A quotation, compaction summary,
 assistant message, wrong hash, conflicting audit or changed reservation refuses.
 Other harnesses have no implicit compatibility fallback.
-
-The receipt has no `lane` field: qualification compares the live reservation
-with exactly `{"item": ..., "at": pending_at}`. Refill records the served
-`lane` in every reservation it writes, so this module currently refuses such a
-reservation as changed and leaves it in place. It can qualify only a
-reservation without a lane until that gap is fixed. The terminal operation
-below copies the complete reservation, including its lane.
 
 Apply takes the existing refill lock followed by the normal composer-custody
 lock. Only custody still in its uncertain `unknown` or `queued` state qualifies.

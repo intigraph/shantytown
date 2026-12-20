@@ -287,14 +287,43 @@ def test_oversized_target_receipt_still_refuses_without_writes(packet):
     assert snapshot(root) == before
 
 
-def test_laned_reservation_refuses_until_the_receipt_can_bind_its_lane(packet):
-    # docs/automatic-refill.md states this gap: refill writes a lane into every
-    # reservation, but the receipt binds only item and pending_at. Fixing the
-    # gap must flip this test and the guide together.
-    root, request, state, *_ = packet
-    state['pending']['worker']['lane'] = 'next'
+def laned(root, state, lane='next'):
+    # Refill records the served lane in every reservation it writes.
+    state['pending']['worker'] = dict(item='work-1', at=1000, lane=lane)
     put(root / 'refill/state.json', state)
+    return state
+
+
+def test_laned_reservation_reconciles_with_a_receipt_binding_its_lane(packet):
+    root, request, state, *_ = packet
+    original = deepcopy(laned(root, state))
+    request['lane'] = 'next'
+    assert rr.reconcile(root, request, now=1100)['state'] == 'qualified'
+    assert rr.reconcile(root, request, apply=True, now=1100)['state'] == 'reconciled'
+    assert 'worker' not in rr.read(root / 'refill/state.json')['pending']
+    audit = rr.audit_rows(root / 'refill/reconciliations.jsonl')
+    assert audit[0]['original_pending'] == original['pending']['worker']
     before = snapshot(root)
-    with pytest.raises(ValueError, match='reservation differs'):
+    assert rr.reconcile(root, request, apply=True, now=1100)['state'] == 'already-reconciled'
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize('reserved,receipt,reason', [
+    ('next', 'now', 'reservation differs'),
+    ('later', None, 'reservation differs'),
+    (None, 'next', 'reservation differs'),
+    ('next', 'someday', 'invalid reservation lane'),
+    ('next', ['next'], 'invalid reservation lane'),
+])
+def test_receipt_lane_must_equal_the_reservation_lane(packet, reserved, receipt, reason):
+    root, request, state, *_ = packet
+    if reserved is not None:
+        laned(root, state, reserved)
+    if receipt is not None:
+        request['lane'] = receipt
+    before = snapshot(root)
+    with pytest.raises(ValueError, match=reason):
+        rr.reconcile(root, request, now=1100)
+    with pytest.raises(ValueError, match=reason):
         rr.reconcile(root, request, apply=True, now=1100)
     assert snapshot(root) == before

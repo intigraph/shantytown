@@ -28,6 +28,10 @@ ITEM = re.compile(r"[a-z][a-z0-9-]{1,79}(?:\.[0-9]+)*")
 HISTORY = re.compile(r"[A-Za-z0-9_.-]+\.jsonl")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 FIELDS = {"version", "worker", "item", "pending_at", "custody", "history", "line", "event_sha256"}
+# Refill writes the served lane into every reservation. A receipt without a lane
+# could never equal such a reservation, so every laned refill refused as
+# "reservation differs". The lane is optional only for reservations that lack one.
+LANES = ('now', 'next', 'later')
 
 
 def require(ok, message):
@@ -80,7 +84,9 @@ def number(value):
 
 
 def validate_request(request):
-    require(isinstance(request, dict) and set(request) == FIELDS, "unsupported receipt fields")
+    require(isinstance(request, dict) and set(request) in (FIELDS, FIELDS | {'lane'}),
+            "unsupported receipt fields")
+    require('lane' not in request or request['lane'] in LANES, "invalid reservation lane")
     require(type(request['version']) is int and request['version'] == 1, "unsupported receipt version")
     for key, pattern in [('worker', NAME), ('item', ITEM), ('history', HISTORY),
                          ('event_sha256', DIGEST)]:
@@ -263,6 +269,8 @@ def qualified(root, request, now):
     previous = [row for row in entries if row.get('receipt_id') == ident]
     prepared = [row for row in previous if row.get('event') == 'prepared']
     expected = dict(item=request['item'], at=request['pending_at'])
+    if 'lane' in request:
+        expected['lane'] = request['lane']
     require(not previous or (len(prepared) == 1 and prepared[0].get('request') == request
             and prepared[0].get('original_pending') == expected
             and [row.get('event') for row in previous] in
