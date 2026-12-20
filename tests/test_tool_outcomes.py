@@ -135,7 +135,10 @@ def test_weekly_totals_reconcile_to_job_records(emit, tmp_path):
     idle = job("eph-task-idle")
     data = report(tmp_path, now=NOW, ledger=([job("eph-task-a"), idle], {}))
     rec = data["reconciliation"]
-    assert rec == {"ledger_jobs_spawned_in_week": 2, "ledger_jobs_with_calls": 1,
+    assert rec == {"ledger_window_start": MONDAY - 2 * 86400, "ledger_coverage": "complete",
+                   "ledger_jobs": 2, "ledger_jobs_carried_in": 0, "ambiguous_job_calls": 0,
+                   "fully_reconciled": False,
+                   "ledger_jobs_spawned_in_week": 2, "ledger_jobs_with_calls": 1,
                    "ledger_jobs_without_calls": 1, "job_agents_without_record": 1,
                    "ledger_read_errors": {}, "store_rows": 4, "balanced": True}
     den = data["denominators"]
@@ -200,3 +203,87 @@ def test_cli_prints_the_report(emit, tmp_path, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["week"] == "2026-W51" and data["calls"]["total"] == 1
     assert cli.main(["--root", str(tmp_path), "agent", "stats", "--week", "2026-W51"]) == 2
+
+
+def test_multi_family_calls_count_once_per_group(emit, tmp_path):
+    for agent in ("eph-task-one", "eph-task-lost", "crew", "unknown"):
+        emit(agent, "Bash", {"command": "cy recall && sd list"}, call=agent, response={})
+    data = report(tmp_path, now=NOW, ledger=([job("eph-task-one")], {}))
+    groups = data["jobs"] + data["crew"]
+    assert data["calls"]["total"] == sum(g["calls"] for g in groups) == 4
+    for family in ("camayoc", "seeds"):
+        assert data["families"][family]["calls"] == 4
+        assert all(g["families"][family]["success"] == g["calls"] == 1 for g in groups)
+    assert data["reconciliation"]["balanced"]
+
+
+def test_concurrent_insert_does_not_change_snapshot(tmp_path, monkeypatch):
+    with sqlite3.connect(tmp_path / "stats.sqlite") as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        payload = dict(hook_event_name="PreToolUse", session_id="s", tool_name="Edit")
+        tool_outcomes.capture(writer, dict(payload, tool_use_id="first"), NOW, "crew")
+        writer.commit()
+        count = tool_outcomes._count
+
+        def concurrent_count(*args):
+            tool_outcomes.capture(writer, dict(payload, tool_use_id="second"), NOW, "crew")
+            writer.commit()
+            return count(*args)
+
+        monkeypatch.setattr(tool_outcomes, "_count", concurrent_count)
+        data = report(tmp_path, now=NOW, ledger=([], {}))
+        assert writer.execute("SELECT COUNT(*) FROM tool_outcomes").fetchone()[0] == 2
+        assert data["calls"]["total"] == data["reconciliation"]["store_rows"] == 1
+        assert data["reconciliation"]["fully_reconciled"]
+
+
+def test_reused_name_and_week_boundaries(tmp_path):
+    end = MONDAY + 7 * 86400
+    agent = "eph-task-repeat"
+    with sqlite3.connect(tmp_path / "stats.sqlite") as conn:
+        for i, at in enumerate((MONDAY - 1, MONDAY, MONDAY + 60, end - 1, end)):
+            payload = dict(session_id="s", tool_name="Edit", tool_use_id=str(i),
+                           hook_event_name="PostToolUse" if i == 2 else "PreToolUse")
+            tool_outcomes.capture(conn, payload, at, agent)
+    prior = job(agent, ended_at=MONDAY + 60) | {"spawned_at": MONDAY - 1}
+    current = job(agent, ended_at=end)
+    future = job(agent) | {"spawned_at": end}
+    data = report(tmp_path, now=NOW, ledger=([current, future, prior], {}))
+    assert [r["calls"] for r in data["jobs"]] == [1, 2]
+    rec = data["reconciliation"]
+    assert rec["ledger_jobs"] == rec["ledger_jobs_with_calls"] == 2
+    assert rec["ledger_jobs_carried_in"] == rec["ledger_jobs_spawned_in_week"] == 1
+    assert rec["fully_reconciled"]
+    assert data["calls"]["total"] == data["denominators"]["calls_joined_to_job"] == 3
+    prior.pop("ended_at")
+    data = report(tmp_path, now=NOW, ledger=([prior, current], {}))
+    assert data["reconciliation"]["ambiguous_job_calls"] == 2
+    assert data["denominators"]["calls_job_without_record"] == 2
+    assert not data["reconciliation"]["fully_reconciled"]
+
+
+def test_bounded_ledger_cannot_prove_complete_attribution(emit, tmp_path, monkeypatch):
+    from shantytown import job_economics
+    directory = tmp_path / "ephemeral"
+    directory.mkdir()
+    agent = "eph-task-one"
+    (directory / (agent + ".json")).write_text(json.dumps(job(agent)))
+    emit(agent, *CALLS["quipu"], call="one", response={})
+    assert report(tmp_path, now=NOW)["reconciliation"]["fully_reconciled"]
+    monkeypatch.setattr(job_economics, "MAX_TOTAL", 1)
+    data = report(tmp_path, now=NOW)
+    rec = data["reconciliation"]
+    assert rec["ledger_read_errors"] == {"byte bound reached": 1}
+    assert rec["ledger_coverage"] == "partial"
+    assert rec["balanced"] and not rec["fully_reconciled"]
+    assert data["denominators"]["calls_job_without_record"] == 1
+    assert data["crew"][0]["agent"] == "UNMATCHED-JOB"
+
+
+def test_missing_or_unreadable_store_is_not_a_balanced_week(tmp_path):
+    for state in ("absent", "table absent", "unreadable"):
+        rec = report(tmp_path, now=NOW, ledger=([], {}))
+        assert rec["store"] == state
+        assert rec["reconciliation"]["store_rows"] is None
+        assert not rec["reconciliation"]["balanced"]
+        (tmp_path / "stats.sqlite").write_bytes(b"" if state == "absent" else b"invalid")

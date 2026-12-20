@@ -595,11 +595,24 @@ wrappers and `a && sd ...` lists count. A call with no end hook is `open`, an
 end hook without a readable response is `unknown`, and a call with no start
 hook has no latency; each is a counted denominator, never a success. Calls are
 grouped per ephemeral job, joined to the job ledger's role, harness, item,
-verdict and usage receipt, and per crew agent; job-named agents without a
-ledger record are counted as `UNMATCHED-JOB`. Spawn-time Seeds and Quipu
-context st injected into a job is counted from the ledger in its own section,
-never as calls. `reconciliation.balanced` is false when the joined buckets do
-not equal an independent store count.
+verdict and usage receipt, and per crew agent. The start time selects the week
+and job, falling back to the end time for a missing start. Both intervals
+include their start and exclude their end. Jobs include all observed spawns
+in the week plus jobs from the preceding two days with calls in the week.
+Spawn-time Seeds and Quipu context is counted separately for those jobs.
+
+Each call counts once in its job or crew row and once in each family it
+touches. The crew array includes separate `UNKNOWN` and `UNMATCHED-JOB`
+buckets. The latter counts job calls without a unique matching name and
+time interval in the observed records, including `ambiguous_job_calls`.
+It does not establish that the ledger lacks a record.
+
+`reconciliation.balanced` checks arithmetic against an independent count in
+the same SQLite snapshot. Check `fully_reconciled` for attribution as well.
+It requires balance, a complete bounded ledger read and no unmatched or
+unknown agents. Ledger errors or scan limits make `ledger_coverage` partial.
+Job counts then describe only the observed records. An unavailable store
+has a null `store_rows` and cannot establish a zero-call week.
 
 Fifty-four. Eight verbs at the top level and forty-six grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
