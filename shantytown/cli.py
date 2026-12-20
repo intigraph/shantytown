@@ -7684,14 +7684,17 @@ def _drain_serial(a):
         verified = cfg.ephemeral.require_verified_identity
         eph.authority(_spawn_actor(require_verified=verified), lambda name: registry.get(name).role,
                       require_verified=verified, admit=eph.JOB_MANAGERS)
-        state, receipt = _spawn_auto_merge(a, repo, row["pr"], row["head"], serial_selected=selected)
+        from .pr_auto_merge import capture_execution
+        with capture_execution() as execution:
+            state, receipt = _spawn_auto_merge(a, repo, row["pr"], row["head"], serial_selected=selected)
         if state in {"auto-merge", "enqueued", "merged"}:
             from . import pr_events as pe
             # The ranked pass can run many ticks after the original decision.
             for event in pe.settled(a.root).values():
                 if (event["outcome"] == "approved-waiting"
                         and pe.scope(event) == (repo, row["pr"]) and event["head"] == row["head"]):
-                    pe.settle(a.root, event, "admitted", time.time(), receipt)
+                    pe.settle(a.root, event, "admitted", time.time(), receipt,
+                              execution=execution.receipt(state))
         return state, receipt
 
     serial.drain(a.root, arm=arm,
@@ -8151,7 +8154,8 @@ def _drain_events(a, discovery=None) -> int:
             # before review-round caps, with no LLM job or respawn path.
             review_detail = {}
             from .forge_lifecycle import api as lifecycle_api
-            from .pr_auto_merge import ReviewRequired
+            from .pr_auto_merge import ReviewRequired, capture_execution
+            execution = None
             if (ev["job"] in ("merge", "auto-merge") or ev["job"] == "review" and
                     _spawn_review_mode(a, ev["repo"], pr=ev["pr"], head=ev["head"],
                                        gh=lambda path: lifecycle_api(ev, _gh_json)(path),
@@ -8175,7 +8179,8 @@ def _drain_events(a, discovery=None) -> int:
                         from .forge_lifecycle import land
                         _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
                     else:
-                        _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
+                        with capture_execution() as execution:
+                            _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
                     if review_detail.get("docs_only_exempt") and not receipt.startswith("docs_only_exempt="):
                         receipt = (f"docs_only_exempt=true file_count={review_detail['file_count']}; "
                                    + receipt)
@@ -8188,7 +8193,8 @@ def _drain_events(a, discovery=None) -> int:
                     if _state not in {"auto-merge", "enqueued", "merged", "dry-run"}:
                         raise eph.Refused(f"arm unverified: {_state} at {ev['head']}")
                     if not a.dry_run:
-                        pe.settle(a.root, ev, "admitted", time.time(), receipt)
+                        pe.settle(a.root, ev, "admitted", time.time(), receipt,
+                                  execution=execution.receipt(_state) if execution else None)
                     counts["admitted"] += 1
                     continue
                 except ReviewRequired as error:
@@ -8219,7 +8225,8 @@ def _drain_events(a, discovery=None) -> int:
                         counts["landing"] += 1
                         print(f"  {error.outcome} {label}: {error}", file=sys.stderr)
                         continue
-                    _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
+                    _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300],
+                                         execution=execution.receipt() if execution else None)
                     continue
             if ev["job"] == "review" and ev.get("forge", "github") == "github":
                 try:
@@ -8976,7 +8983,7 @@ def _drain_event_raise(a, ev, outcome, text, key) -> bool:
     return True
 
 
-def _drain_event_pending(a, pe, ev, label, refused, counts, why) -> None:
+def _drain_event_pending(a, pe, ev, label, refused, counts, why, *, execution=None) -> None:
     """Leave an event pending, or expire it once it has been pending for
     pe.PENDING_TTL_S. The first refusal is dated in the ledger so the clock
     survives across drains; the expiry is printed and recorded, never silent."""
@@ -8987,10 +8994,11 @@ def _drain_event_pending(a, pe, ev, label, refused, counts, why) -> None:
         print(f"  pending {label}: {why}", file=sys.stderr)
         return
     if first is None:
-        pe.settle(a.root, ev, "refused", now, why)
+        pe.settle(a.root, ev, "refused", now, why, execution=execution)
         first = refused[ev["event_id"]] = now
     if now - first >= pe.PENDING_TTL_S:
-        pe.settle(a.root, ev, "expired", now, f"pending since {first:.0f}: {why}")
+        pe.settle(a.root, ev, "expired", now, f"pending since {first:.0f}: {why}",
+                  execution=execution)
         counts["expired"] += 1
         print(f"  expired {label}: pending {(now - first) / 3600:.0f}h, last: {why}; "
               "not offered again (a new head re-arms the step)", file=sys.stderr)

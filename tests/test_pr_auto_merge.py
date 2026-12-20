@@ -1031,6 +1031,62 @@ def test_settled_event_rearms_dropped_arm_once(store, tmp_path, monkeypatch, cas
         assert len(f.calls) == 1
 
 
+@pytest.mark.parametrize("case,kind,before,command,after", [
+    ("existing", "observed-existing", "merged", "not-run", "merged"),
+    ("queued", "observed-existing", "enqueued", "not-run", "enqueued"),
+    ("merged", "fresh", "unarmed", "zero", "merged"),
+    ("auto", "fresh", "unarmed", "zero", "auto-merge"),
+    ("queue", "fresh", "unarmed", "zero", "enqueued"),
+    ("race", "reconciled", "unarmed", "nonzero", "merged"),
+    ("moved", "unknown", "unarmed", "zero", "unknown"),
+    ("unarmed", "unknown", "unarmed", "zero", "unknown"),
+    ("refused", "unknown", "unarmed", "nonzero", "unknown"),
+    ("lost", "unknown", "unarmed", "unknown", "unknown"),
+])
+def test_scheduled_execution_receipt(store, tmp_path, monkeypatch, capsys,
+                                     case, kind, before, command, after):
+    from test_ephemeral import _st
+    root, _, launched = store
+    f = Forge()
+    f.after = "merged" if case == "race" else case
+    if case == "existing":
+        f.info["merged"] = True
+        f.node.update(state="MERGED", merged=True, mergeCommit={"oid": "b"*40})
+    if case == "queued":
+        f.node.update(isInMergeQueue=True, mergeQueueEntry={"id": "MQ_1"})
+
+    def run(argv, **kw):
+        result = f.run(argv, **kw)
+        if argv[1:3] == ["pr", "merge"]:
+            f.info["merged"] = f.node["merged"]
+            result.stdout = result.stderr = "secret-command-output"
+            if case == "race":
+                result.returncode = 1
+        return result
+
+    monkeypatch.setattr(cli, "_gh_json", no_open_prs)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **k: None)
+    shared = cli._spawn_auto_merge
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda a, *args: shared(
+        a, *args, gh=f.gh, run=run, review_reader=lambda *a, **k: [{"mode": "none"}]))
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+                 head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(event) + "\n")
+    failed = kind == "unknown"
+    assert _st(root, "--drain-events", str(path)) == (cli.CANNOT_TELL if failed else cli.OK)
+    assert not launched and len(f.calls) == (0 if command == "not-run" else 1)
+    row = pe._ledger(root)[-1]
+    for key in ("event_id", "repo", "pr", "head"):
+        assert row[key] == event[key]
+    assert row["outcome"] == ("refused" if failed else "admitted")
+    assert row["auto_merge_execution"] == dict(kind=kind, before=before, command=command, after=after)
+    if after == "merged":
+        assert "as merge commit " + "b"*40 in row["detail"]
+    assert "secret-command-output" not in pe.ledger_path(root).read_text() + str(capsys.readouterr())
+
+
 def test_drain_absent_receipt_stays_pending_and_is_reoffered(store, tmp_path, monkeypatch):
     from test_ephemeral import _st
     root, panes, launched = store
@@ -1047,9 +1103,11 @@ def test_drain_absent_receipt_stays_pending_and_is_reoffered(store, tmp_path, mo
     assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
     assert event["event_id"] not in pe.settled(root)
     assert "auto_merge absent" in pe._ledger(root)[-1]["detail"]
+    assert pe._ledger(root)[-1]["auto_merge_execution"]["kind"] == "unknown"
     f.info.pop("auto_merge")
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert pe.settled(root)[event["event_id"]]["outcome"] == "admitted"
+    assert pe._ledger(root)[-1]["auto_merge_execution"]["kind"] == "observed-existing"
     assert len(f.calls) == 1  # The later read proves the first arm; no second mutation.
 
 

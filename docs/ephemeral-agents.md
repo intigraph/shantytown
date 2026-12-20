@@ -2776,6 +2776,17 @@ The Chaski scheduled producer has no head-seen cache: a draft emits no event,
 and the next ready observation at the same head emits its first auto-merge action.
 
 
+Scheduled GitHub admissions in `pr-events.jsonl` carry `auto_merge_execution`
+alongside the event ID, repository, PR number, full head and existing detail.
+Its `kind` is `observed-existing` when the controller found an existing admission,
+`fresh` when it read `unarmed`, ran the pinned command with exit zero and verified
+admission, or `reconciled` when a nonzero exit was followed by verified admission.
+The `before`, `command` and `after` fields record the evidence without command
+output. A fresh request can leave the PR armed or queued. Only `after=merged`
+confirms a merge, and the receipt cannot establish which actor caused it.
+Treat `unknown` (including an unverified result or a queue jump) and missing
+evidence in older rows as insufficient for attribution.
+
 Same-head redispatch is intentional (aegis-cx2, Dearing c38): a lost reply may
 be followed by another exact-head request if the native read still says unarmed.
 Every request retains the identical `--match-head-commit` pin. GitHub treats a
