@@ -36,6 +36,14 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.57.1](https://github.com/intigraph/shantytown/compare/v0.57.0...v0.57.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **governor:** reject expired agy quota and verify weekly status ([#1513](https://github.com/intigraph/shantytown/issues/1513)) ([9e8febc](https://github.com/intigraph/shantytown/commit/9e8febc602e6e9a4bc60ac06af8c121b6b784444))
+* **retention:** recognize the complete Linux Codex dispatch directory ([#1514](https://github.com/intigraph/shantytown/issues/1514)) ([8822307](https://github.com/intigraph/shantytown/commit/882230756b0e00277cc6e4e3ab8d0ec178e31ced))
+
 ## [0.57.0](https://github.com/intigraph/shantytown/compare/v0.56.3...v0.57.0) (2026-12-20)
 
 
