@@ -352,8 +352,10 @@ retains the episode and count idle for more than 15 minutes. The duty metrics
 exporter publishes `shantytown_crew_idle_ready_over_15m` and its observation
 timestamp; continuously idle ready work also pages after 45 minutes (the 15
 minute threshold plus 30 minutes). Busy observations reset the episode.
-The normal fleet tick publishes after idle observation. A tick blocked on
-launch admission can republish only the original idle timestamp. Idle metrics
+The normal fleet tick publishes after idle observation. When launch admission is busy,
+the fleet owner observes idle work before publishing the duty census, without
+claiming work, waking agents, dismissing panels or paging. Unreadable inputs
+leave the previous idle timestamp unchanged. Idle metrics
 expire after 900 seconds. A longer gap also restarts consecutive observations.
 
 Two gauges cover the 24 hours ending at the idle observation timestamp.

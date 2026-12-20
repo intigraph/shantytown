@@ -104,7 +104,7 @@ def observe(root, heads, reg, panes, *, push, log, now=None):
     page = [name for name, row in agents.items()
             if ((not row['paged'] and row['ticks'] >= 3)
                 or (not row['duration_paged'] and now - row['since'] >= 2700))]
-    if page:
+    if page and push is not None:
         target = push(reg, panes, 'IDLE WITH READY WORK: ' + ', '.join(page)
                       + '; repeated automatic wakes have not started work. Inspect these panes.')
         if target is not None:
