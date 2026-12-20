@@ -2396,7 +2396,10 @@ The provisioned top-level `auth.json` symlink is removed as a leaf;
 its target is never read, archived, counted or removed, even if the link is broken.
 Codex SDK dispatch symlinks are also removed as leaves, only at
 `tmp/arg0/codex-arg0<suffix>/` with the names `apply_patch`, `applypatch`,
-`codex-linux-sandbox` or `codex-execve-wrapper`. Their absolute link text must
+`codex-linux-sandbox` or `codex-execve-wrapper`. Under
+`tmp/arg0-linux/codex-arg0<suffix>/`, only the `apply_patch` symlink is
+accepted. Extra files or subdirectories there keep the home.
+In both layouts the absolute link text must
 name either `worker/packages/standalone/releases/<release>/bin/codex` or
 `lead/packages/standalone/releases/<release>/bin/codex` under the same Codex
 settings root, with one release component and no `.` or `..` segments.
