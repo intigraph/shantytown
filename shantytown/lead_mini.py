@@ -23,7 +23,7 @@ def _directory(root, name):
 
 def binding(root, card):
     """Host-local crew card extension, shared by all registry backends."""
-    if card.role != "lead" or card.retired or not (Path(root) / "lead-minis").exists():
+    if not (Path(root) / "lead-minis").exists() or card.role != "lead" or card.retired:
         return None
     path = _directory(root, card.name) / "card.json"
     if not path.exists():
@@ -62,9 +62,12 @@ def _settings(root, name):
     relay = cfg["relay"]
     _require(set(cfg) == {"main", "server", "relay", "leads"}
              and re.fullmatch(r"https://[a-z0-9.-]+(:[0-9]+)?", cfg["main"])
-             and cfg["server"] and set(relay) == {"path", "store_id", "log_epoch", "policy",
+             and isinstance(cfg["server"], str) and cfg["server"] and set(relay) == {"path", "store_id", "log_epoch", "policy",
                                                   "members", "upstream_store_id", "upstream_log_epoch"}
-             and all(relay.values()) and Path(relay["path"]).is_absolute(), "invalid relay or main")
+             and all(isinstance(v, str) and v.strip() for k, v in relay.items() if k != "members")
+             and isinstance(relay["members"], list) and relay["members"]
+             and "urn:quipu:graph:root" not in relay["members"]
+             and Path(relay["path"]).is_absolute(), "invalid relay or main")
     for lead, spec in leads.items():
         _directory(root, lead)
         _require(set(spec) == {"port", "principal", "graph", "actions"}
@@ -72,6 +75,10 @@ def _settings(root, name):
                  and isinstance(spec["principal"], str) and spec["principal"].strip()
                  and isinstance(spec["actions"], dict) and spec["actions"]
                  and set(spec["actions"].values()) <= {"local", "home_required"}
+                 and all(k == "untyped" or re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*:[^\s]+", k)
+                         for k in spec["actions"])
+                 and lead + "-remote" not in leads
+                 and spec["graph"] != "urn:quipu:graph:root"
                  and spec["graph"] not in relay["members"], "invalid lead settings")
     for key in ("port", "principal", "graph"):
         _require(len({v[key] for v in leads.values()}) == len(leads), "shared " + key)
@@ -81,12 +88,14 @@ def _settings(root, name):
     owner, remote = owners[fork], owners[fork + "-remote"]
     _require(owner["graph"] == remote["graph"] == spec["graph"]
              and owner["mini_directory"] == remote["mini_directory"]
+             and isinstance(remote["public_key"], str) and remote["public_key"]
              and remote["home"] == cfg["main"], "owner or archive mismatch")
     policy = native.configuration(dict(enabled=True, owner=fork, directory=owner["mini_directory"],
                                        writable=[spec["graph"]], references=relay["members"]))
     # Relay membership belongs to the endpoint, not the fork's pinned home cut.
     policy["references"] = []
     return dict(spec, lead=name, fork=fork, main=cfg["main"], server=cfg["server"],
+                public_key=remote["public_key"],
                 endpoint=f"http://127.0.0.1:{spec['port']}", relay=relay), policy
 
 
@@ -114,18 +123,19 @@ def _status(journal, run, retired=False):
     return result
 
 
-def _promote(journal, spec, run):
+def _verify_promotion(journal, spec, response):
     remote = spec["fork"] + "-remote"
-    code, response = native._call(dict(journal, owner=remote), "promote", run=run)
     head = journal["selected_head"]
-    _require(not code and response.get("schema") == "quipu-mini-result/v1"
+    _require(isinstance(response, dict) and response.get("schema") == "quipu-mini-result/v1"
              and response["verb"] == "promote" and response["owner"] == remote
              and response["fork_name"] == spec["fork"] and response["outcome"] == "ACCEPTED"
+             and type(response["mini_head"]["tx"]) is int
              and response["mini_head"] == dict(name=spec["fork"], log_epoch=head["log_epoch"], tx=head["tx"])
              and not response.get("holds") and response.get("remainder") is None
              and response.get("error") is None, "promotion refused or foreign")
     receipt = response["receipt"]
-    _require(receipt["verdict"] == "accepted" and receipt["signer"] == spec["principal"]
+    _require(receipt["public_key"] == spec["public_key"]
+             and receipt["verdict"] == "accepted" and receipt["signer"] == spec["principal"]
              and all(isinstance(receipt.get(k), str) and receipt[k] for k in
                      ("operation_id", "fingerprint", "post_state_hash", "key_id", "public_key", "accepted_at"))
              and receipt["operation_id"] == response["merge_id"]
@@ -136,22 +146,30 @@ def _promote(journal, spec, run):
                      and all(isinstance(row, str) for row in response["readback"][k])
                      for k in ("inserted", "deleted")),
              "promotion receipt unproven")
-    return response
 
 
 def _close(path, journal, spec, action, tx, run):
     head = journal["selected_head"]
     _require(type(tx) is int and head["tx"] == tx, "explicit fenced transaction required")
+    discard = dict(decision="discard", principal=spec["principal"], head=head, fork=spec["fork"])
     if journal["phase"] == "fenced":
         _require(_status(journal, run)["mini_head"] == head, "head moved after fence")
         journal.update(phase="deciding", decision=action)
         native._save(path, journal)
-        receipt = (_promote(journal, spec, run) if action == "promote" else
-                   dict(decision="discard", principal=spec["principal"], head=head, fork=spec["fork"]))
+        receipt = discard
+        if action == "promote":
+            remote = dict(journal, owner=spec["fork"] + "-remote")
+            code, receipt = native._call(remote, "promote", run=run)
+            _require(not code, "promotion refused or uncertain")
+            _verify_promotion(journal, spec, receipt)
         journal.update(phase="decided", receipt=receipt)
         native._save(path, journal)
     _require(journal.get("decision") == action and journal.get("receipt"),
              "decision differs or acknowledgement unknown")
+    if action == "promote":
+        _verify_promotion(journal, spec, journal["receipt"])
+    else:
+        _require(journal["receipt"] == discard, "discard receipt mismatch")
     if journal["phase"] == "decided":
         _require(_status(journal, run)["mini_head"] == head, "head moved before retirement")
         journal.update(phase="retiring", timestamp=datetime.now(timezone.utc).isoformat())
@@ -180,7 +198,7 @@ def manage(root, card, action, tx=None, *, run=None):
     directory = _directory(root, card.name)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        with (directory / "control.lock").open("a") as control, (directory / "writer.lock").open("a") as lock:
+        with (directory.parent / "control.lock").open("a") as control, (directory / "writer.lock").open("a") as lock:
             fcntl.flock(control, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if action == "main":
                 data = binding(root, card)
@@ -200,6 +218,12 @@ def _manage(root, card, directory, action, tx, run):
     path = directory / "minis" / fork / "journal.json"
     if not path.exists():
         _require(action == "provision", "no registration")
+        # A removed config row does not revoke the previous principal or
+        # release its endpoint. Retained bindings still reserve both.
+        for other in directory.parent.glob("*/card.json"):
+            saved = json.loads(other.read_text())
+            _require(all(saved[k] != spec[k] for k in ("principal", "graph", "endpoint")),
+                     "binding already in use")
         rec = dict(name=fork, item=card.name)
         enrolled = native.enroll(directory, rec, policy, run=run)
         journal = json.loads(path.read_text())
@@ -207,6 +231,7 @@ def _manage(root, card, directory, action, tx, run):
         native._save(path, journal)
     journal = json.loads(path.read_text())
     _require(journal.get("spec") == spec and journal["name"] == journal["owner"] == fork
+             and journal["filename"] == fork + ".db"
              and journal["file"] == str(Path(policy["directory"]) / (fork + ".db"))
              and journal["writable"] == policy["writable"], "binding changed or registration uncertain")
     card_path = directory / "card.json"
@@ -217,6 +242,8 @@ def _manage(root, card, directory, action, tx, run):
     if action == "provision":
         _require(journal["phase"] == "active", "cannot reopen a fenced mini")
         _status(journal, run)
+        _require(journal["identity"]["store_id"] != spec["relay"]["store_id"]
+                 and journal["file"] != spec["relay"]["path"], "relay aliases writable mini")
         (directory / "state").mkdir(mode=0o700, exist_ok=True)
         native._save(manifest, _manifest(directory, spec, journal, False))
         data["primary"] = spec["endpoint"]

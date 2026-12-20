@@ -74,7 +74,7 @@ def configure(root, monkeypatch):
         leads[name] = dict(port=port, principal=name, graph=graph, actions={"urn:Draft": "local"})
         owner = dict(graph=graph, mini_directory=str(root / name))
         owners["lead-" + name] = owner
-        owners["lead-" + name + "-remote"] = dict(owner, home=main)
+        owners["lead-" + name + "-remote"] = dict(owner, home=main, public_key="example")
     path = root / "owners.json"
     path.write_text(json.dumps(dict(version=1, owners=owners)))
     monkeypatch.setenv("QUIPU_MINI_OWNERS", str(path))
@@ -161,3 +161,30 @@ def test_uncertain_registration_is_retained(rig):
             lifecycle.manage(root, card, "provision", run=owner)
     assert card.lead_mini(root) is None
     assert owner.calls == ["register"]
+
+
+@pytest.mark.parametrize("field", ["principal", "graph", "port"])
+def test_removed_configuration_cannot_transfer_a_live_binding(rig, field):
+    root, card, owner = rig
+    lifecycle.manage(root, card, "provision", run=owner)
+    path = root / "provision/lead-minis.json"
+    config = json.loads(path.read_text())
+    config["leads"]["two"][field] = config["leads"].pop("one")[field]
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError):
+        lifecycle.manage(root, Agent("two", role="lead"), "provision", run=owner)
+    assert owner.calls.count("register") == 1
+
+
+@pytest.mark.parametrize("decision", ["promote", "discard"])
+def test_restart_rechecks_decision_before_retiring(rig, decision):
+    root, card, owner = rig
+    for action in ("provision", "fence"):
+        lifecycle.manage(root, card, action, run=owner)
+    path = root / "lead-minis/one/minis/lead-one/journal.json"
+    journal = json.loads(path.read_text())
+    journal.update(phase="decided", decision=decision, receipt={"decision": decision})
+    path.write_text(json.dumps(journal))
+    with pytest.raises(ValueError):
+        lifecycle.manage(root, card, decision, 4, run=owner)
+    assert "retire" not in owner.calls
