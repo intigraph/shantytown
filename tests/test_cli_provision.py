@@ -219,6 +219,9 @@ def test_lead_read_route_survives_normal_provision_and_rolls_back(rig, monkeypat
     from shantytown import lead_mini
     root, ws, _ = rig
     configure(root, monkeypatch)
+    config_path = root / "settings/codex/agent-one/config.toml"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text('model = "chosen-model"\n')
     FilesRegistry(root / "crew").set(Agent("one", role="lead", workspace=str(ws), harness="codex"))
     manage = lead_mini.manage
     owner = Owner()
@@ -228,7 +231,7 @@ def test_lead_read_route_survives_normal_provision_and_rolls_back(rig, monkeypat
     assert not owner.calls
     for args in (["--lead-mini", "provision"], [], ["--lead-mini", "main"]):
         assert run(root, "one", *args) == 0
-        config = tomllib.loads((root / "settings/codex/agent-one/config.toml").read_text())
+        config = tomllib.loads(config_path.read_text())
         headers = config["mcp_servers"]["homelab"]["http_headers"]
         route = json.loads(headers["X-Quipu-Read-Route"])
         assert route["primary"] == ("https://main.example" if "main" in args else "http://127.0.0.1:8001")
