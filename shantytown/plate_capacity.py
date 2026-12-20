@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 import json
 import sys
 
+from .item_status import KNOWN_STATUSES, NONTERMINAL, REVIEW_WAITS
 from .inbox import legacy_inbox_enabled, is_anchor, is_board_message, is_ops_record, _deferred_until_is_future
 from .ask_visibility import is_ask, label_names
 
@@ -143,7 +144,7 @@ def _external_dependencies(tracker, seen, owner, *, admission=False):
                 blocker = tracker.get(identifier)
             except Exception:  # UNKNOWN cannot free capacity
                 continue
-            if (blocker.status in ACTIVE | {'deferred'}
+            if (blocker.status in NONTERMINAL
                     and owner_name(blocker.assignee) != owner_name(owner)):
                 waiting.add(row['id'])
                 break
@@ -194,7 +195,7 @@ def capacity_partition(tracker, owner, *, admission=False):
             if owner_name(row.get('assignee')) == owner_name(owner):
                 if (not isinstance(row.get('id'), str) or not row['id']
                         or not isinstance(row.get('title'), str)
-                        or row.get('status') not in ACTIVE | {'closed', 'tombstone', 'deferred'}):
+                        or row.get('status') not in KNOWN_STATUSES):
                     raise ValueError('owner assignment fields incomplete or unsupported')
         candidates = [row for row in seen if active(row, owner)]
         external = (_external_dependencies(tracker, candidates, owner, admission=admission)
@@ -202,8 +203,9 @@ def capacity_partition(tracker, owner, *, admission=False):
         counted = [row for row in candidates if row['id'] not in external]
         waiting = [row for row in seen if real_work(row)
                    and owner_name(row.get('assignee')) == owner_name(owner)
-                   and row.get('status') in ACTIVE
-                   and (waiting_label(row) or row['id'] in external)]
+                   and (row.get('status') in REVIEW_WAITS
+                        or (row.get('status') in ACTIVE
+                            and (waiting_label(row) or row['id'] in external)))]
     except Exception as error:
         if admission:
             _record_outcome('unknown_busy' if source.get('busy') else 'unknown_other', owner)

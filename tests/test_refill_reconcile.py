@@ -308,22 +308,22 @@ def test_laned_reservation_reconciles_with_a_receipt_binding_its_lane(packet):
     assert snapshot(root) == before
 
 
-@pytest.mark.parametrize('reserved,receipt', [
-    ('next', 'now'),        # Lane mismatch.
-    ('later', None),        # Laned reservation, receipt omits the lane.
-    (None, 'next'),         # Receipt claims a lane the reservation never had.
-    ('next', 'someday'),    # Not a refill lane.
-    ('next', ['next']),     # Wrong type.
+@pytest.mark.parametrize('reserved,receipt,reason', [
+    ('next', 'now', 'reservation differs'),
+    ('later', None, 'reservation differs'),
+    (None, 'next', 'reservation differs'),
+    ('next', 'someday', 'invalid reservation lane'),
+    ('next', ['next'], 'invalid reservation lane'),
 ])
-def test_receipt_lane_must_equal_the_reservation_lane(packet, reserved, receipt):
+def test_receipt_lane_must_equal_the_reservation_lane(packet, reserved, receipt, reason):
     root, request, state, *_ = packet
     if reserved is not None:
         laned(root, state, reserved)
     if receipt is not None:
         request['lane'] = receipt
     before = snapshot(root)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=reason):
         rr.reconcile(root, request, now=1100)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=reason):
         rr.reconcile(root, request, apply=True, now=1100)
     assert snapshot(root) == before

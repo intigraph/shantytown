@@ -914,12 +914,7 @@ class IdleFleetAlerter:
         self._log = log or (lambda msg: None)
         from .feed_audit import FeedAudit
         self._audit = audit or FeedAudit(Path(root))
-        if turn_receipts is None:
-            from .feed_audit import codex_turn_starts
-            self._turn_receipts = lambda: codex_turn_starts(
-                Path.home() / ".codex" / "sessions")
-        else:
-            self._turn_receipts = turn_receipts
+        self._turn_receipts = turn_receipts
         self._input_preflight = input_preflight or self._pane_input_preflight
 
     def _balance_line(self) -> str:
@@ -1004,21 +999,7 @@ class IdleFleetAlerter:
         except Exception:
             return None
 
-    def sweep(self, agents) -> list[str]:
-        """One pass. Idle workers split by WHO their next work belongs to
-        (aegis-wjgt groundwork):
-
-        - UNHAULING idle + UNASSIGNED ready work -> ONE idle-fleet alert to the
-          coordinator (unchanged nk0e behavior, minus the workers below).
-        - HAULING idle (ready beads already ASSIGNED to them) -> the COORDINATOR
-          HEARS NOTHING on the first wakes; the WORKER gets a self-feed nudge
-          every idle tick, with repeated failures paged to the administrator. This is the haul design's core ask ("without notifying the
-          coordinator") and, until the stop-hook advance lands, the BELT that
-          keeps an excluded worker from stalling silently — no coordinator ping
-          may ever mean nobody-pings. It survives as the fallback layer under
-          the advance hook (tend catches what a missed stop event would drop).
-
-        Returns the newly-idle names alerted/nudged this pass. Fully fail-open."""
+    def _prepare_delivery(self):
         from . import feed_check
         from .stop_event import _stood_down
         window_id = self._audit.begin()
@@ -1026,19 +1007,29 @@ class IdleFleetAlerter:
         # Only Codex supplies matching turn receipts. Other harnesses must not
         # accumulate false failures or pages from their legitimate deliveries.
         receipt_workers = set()
+
+        def reconcile(workers):
+            from .feed_audit import card_turn_starts
+            def read(names):
+                if self._turn_receipts is not None:
+                    return self._turn_receipts()
+                return card_turn_starts(self._shanty_root, (self._reg.get(n) for n in names))
+            try:
+                for serve_id in self._audit.reconcile_turn_starts(read, receipt_workers=workers):
+                    self._log(f"haul: serve {serve_id} is START_UNACKNOWLEDGED — "
+                              "no matching Codex turn observed")
+            except Exception as exc:
+                self._log(f"haul: turn receipt reconciliation unavailable ({exc!r})")
+
         try:
             receipt_workers = {card.name for card in self._reg.all().exact()
                                if harness_mod.name_for(card, root=self._shanty_root) == 'codex'}
-            unacked = self._audit.reconcile_turn_starts(
-                self._turn_receipts(), receipt_workers=receipt_workers)
-            for serve_id in unacked:
-                self._log(f"haul: serve {serve_id} is START_UNACKNOWLEDGED — "
-                          "input was sent but no matching Codex turn began")
-        except Exception as exc:  # evidence loss must not stop the feed
-            self._log(f"haul: turn receipt reconciliation unavailable ({exc!r})")
+            reconcile(receipt_workers)
+        except Exception as exc:
+            self._log(f"haul: turn receipt roster unavailable ({exc!r})")
         if _stood_down(self._shanty_root):
             self._log("idle-fleet: fleet stood down — correctly not alerting")
-            return []
+            return None
         current_items = {}
 
         def item_current(worker, item):
@@ -1066,10 +1057,33 @@ class IdleFleetAlerter:
             recoveries = {}
         from .idle_work import clear_panels
         clear_panels(self._root, self._reg, self._panes, self._log)
+        return window_id, backend, recoveries, receipt_workers, reconcile
+
+    def sweep(self, agents, *, census_only=False) -> list[str]:
+        """Wake idle owners and alert the coordinator about unassigned work.
+
+        A census-only pass records eligible heads without delivery or audit
+        changes. Propagate failed reads so the publisher retains the last sample.
+        """
+        from . import feed_check
+        if census_only:
+            from .stop_event import _stood_down
+            if _stood_down(self._shanty_root):
+                return []
+            recoveries = {}
+            strict = {"strict": True}
+        else:
+            delivery = self._prepare_delivery()
+            if delivery is None:
+                return []
+            window_id, backend, recoveries, receipt_workers, reconcile = delivery
+            strict = {}
         try:
             free = feed_check.free_feedable_workers(self._reg, self._panes, self._runtime,
-                                                    root=self._shanty_root)
+                                                    root=self._shanty_root, **strict)
         except Exception:
+            if census_only:
+                raise
             return []                              # detector broke -> stay quiet
         # Read anchors before the idle ledger: an idle Codex continuation is
         # deliberately absent from free_feedable_workers (it already owns
@@ -1077,20 +1091,23 @@ class IdleFleetAlerter:
         try:
             cwd = feed_check.bd_cwd(self._reg)
             active = self._bd_in_progress(cwd)
-            self._audit.record(window_id, leg="anchor", backend=backend,
-                               attempted=True, acted_on=True,
-                               reason=f"read {len(active)} active item(s)")
+            if not census_only:
+                self._audit.record(window_id, leg="anchor", backend=backend,
+                                   attempted=True, acted_on=True,
+                                   reason=f"read {len(active)} active item(s)")
             from .frozen import eligible
             active = eligible(active, root=self._shanty_root, log=self._log)
             active = [row for row in active if not is_ask(row)]
         except Exception as exc:      # noqa: BLE001
+            if census_only:
+                raise
             self._audit.record(window_id, leg="anchor", backend=backend,
                                attempted=True, refused=True,
                                reason=f"{type(exc).__name__}: {exc}")
             active = []
         resumable = feed_check.idle_resumable_codex(
             self._reg, self._panes, self._runtime, active,
-            root=self._shanty_root)
+            root=self._shanty_root, **strict)
         # IDLE LEADS ARE HAUL-FEEDABLE, ON EVERY HARNESS (aegis-n9f2pc).
         #
         # A THIRD input, not a widening of `free`, and the distinction is the
@@ -1107,8 +1124,10 @@ class IdleFleetAlerter:
         # and assigned, tend "acted on 0", bead OPEN until a hand-typed `st go`.
         try:
             lead_haulers = feed_check.idle_haulable_leads(
-                self._reg, self._panes, self._runtime, root=self._shanty_root)
+                self._reg, self._panes, self._runtime, root=self._shanty_root, **strict)
         except Exception:                 # noqa: BLE001 — fail-open like `free`
+            if census_only:
+                raise
             lead_haulers = []
         from .ephemeral import is_ephemeral_name
         observed_idle = sorted(w for w in set(free) | set(resumable) | set(lead_haulers)
@@ -1128,9 +1147,10 @@ class IdleFleetAlerter:
 
         if not observed_idle:
             from .idle_work import observe
-            observe(self._root, {}, self._reg, self._panes, push=self._push,
+            observe(self._root, {}, self._reg, self._panes, push=None if census_only else self._push,
                     log=self._log)
-            self._save([], heads={})
+            if not census_only:
+                self._save([], heads={})
             return []
 
         # bd is the one external call; a hiccup FAILS OPEN (no push, no record —
@@ -1139,10 +1159,13 @@ class IdleFleetAlerter:
             self._ready_scope = observed_idle
             from .frozen import eligible
             ready_beads = eligible(self._bd_ready(), root=self._shanty_root, log=self._log)
-            self._audit.record(window_id, leg="feed", backend=backend,
-                               attempted=True, acted_on=True,
-                               reason=f"read {len(ready_beads)} ready item(s)")
+            if not census_only:
+                self._audit.record(window_id, leg="feed", backend=backend,
+                                   attempted=True, acted_on=True,
+                                   reason=f"read {len(ready_beads)} ready item(s)")
         except Exception as exc:
+            if census_only:
+                raise
             self._audit.record(window_id, leg="feed", backend=backend,
                                attempted=True, refused=True,
                                reason=f"{type(exc).__name__}: {exc}")
@@ -1202,6 +1225,10 @@ class IdleFleetAlerter:
                 candidates = [recovery['item']]
             if candidates:
                 heads[worker] = candidates[0]
+        if census_only:
+            from .idle_work import observe
+            observe(self._root, heads, self._reg, self._panes, push=None, log=self._log)
+            return []
         already -= {w for w, item in heads.items() if previous.get(w) != item}
         # Delivery is not proof a turn started. Retry owned work on every
         # observed idle tick; the per-window audit still fences replay.
@@ -1445,6 +1472,11 @@ class IdleFleetAlerter:
                       f"{len(feedable) - 1} more queued) — coordinator "
                       f"deliberately not pinged")
 
+        # One read after the batch catches immediate starts without waiting or
+        # entering delivery again. Later evidence belongs to the next pass.
+        if sent := receipt_workers.intersection(nudged):
+            reconcile(sent)
+
         # THE GOVERNOR MUST BE ASKED HERE TOO (aegis-yc864, second consumer).
         # `dispatchable()` means open-and-unassigned; it does NOT mean "clears
         # the priority floor". `gate_inputs` wraps this exact call in
@@ -1619,6 +1651,9 @@ class StalledAlerter:
         import hashlib
         from .runtime import asks_a_question, auth_expired
 
+        agents = [ag for ag in agents if ag.role == "worker" and ag.pane]
+        if not agents:
+            return {"nudged": [], "escalated": []}
         try:
             held: dict[str, list[dict]] = {}
             for b in self._bd_in_progress():
@@ -1632,8 +1667,6 @@ class StalledAlerter:
         nudged, escalated = [], []
         try:
             for ag in agents:
-                if ag.role != "worker" or not ag.pane:
-                    continue
                 beads = held.get(ag.name, [])
                 items = sorted(b.get("id", "?") for b in beads)
                 if not items or not self._panes.exists(ag.pane):
@@ -1823,10 +1856,15 @@ class LeadStallAlerter:
 
     def sweep(self, agents) -> list[str]:
         """Returns the leads a notice was raised for on this pass."""
+        leads = [ag for ag in agents if ag.role == "lead"]
+        candidates = [ag for ag in leads if ag.pane]
         try:
-            active = list(self._in_progress())
-            ready = list(self._ready())
-            waiting_on_job = {(r.get("spawned_by") or "") for r in self._live_jobs()}
+            # Even an empty owner filter can fetch every unassigned ready
+            # item. Only roster pruning is needed without a lead pane.
+            if candidates:
+                active = list(self._in_progress())
+                ready = list(self._ready())
+                waiting_on_job = {(r.get("spawned_by") or "") for r in self._live_jobs()}
         except Exception as exc:
             # Nothing is raised on a failed read, and nothing is recorded either, so
             # the next good pass resumes every episode. Say so: a silent [] reads
@@ -1841,11 +1879,9 @@ class LeadStallAlerter:
         raised = []
         # A lead that left the roster keeps no episode: unpruned entries
         # outlive the agent and a returning name would inherit a stale one.
-        for name in set(store) - {ag.name for ag in agents if ag.role == "lead"}:
+        for name in set(store) - {ag.name for ag in leads}:
             store.pop(name, None)
-        for ag in agents:
-            if ag.role != "lead" or not ag.pane:
-                continue
+        for ag in candidates:
             # ONE TRY PER LEAD, and the store is saved whatever happens. With a
             # single try around the loop, lead A noticed (push delivered) and
             # lead B then raising returned before _save, so A's `noticed` was

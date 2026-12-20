@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -68,15 +69,21 @@ def held(path, observed):
     return False
 
 
+ARG0_LEAVES = {
+    'arg0': ('apply_patch', 'applypatch', 'codex-linux-sandbox', 'codex-execve-wrapper'),
+    'arg0-linux': ('apply_patch', 'applypatch', 'codex-linux-sandbox'),
+}
+
+
 def sdk_arg0_link(path, entry, info):
     """Admit SDK dispatch links by metadata/text, never inspecting the binary."""
     if not stat.S_ISLNK(info.st_mode):
         return False
     parts = entry.relative_to(path).parts
-    if (len(parts) != 4 or parts[:2] != ('tmp', 'arg0')
-            or not parts[2].startswith('codex-arg0') or parts[2] == 'codex-arg0'
-            or parts[3] not in ('apply_patch', 'applypatch', 'codex-linux-sandbox',
-                                'codex-execve-wrapper')):
+    if (len(parts) != 4 or parts[0] != 'tmp'
+            or not parts[2].startswith('codex-arg0') or parts[2] == 'codex-arg0'):
+        return False
+    if parts[3] not in ARG0_LEAVES.get(parts[1], ()):
         return False
     # Path normalizes dot components, so reject them in the original link text.
     text = os.readlink(entry)
@@ -105,6 +112,18 @@ def snapshot(path):
     while pending:
         entry = pending.pop()
         info = owned(entry)
+        parts = entry.relative_to(path).parts
+        linux = parts[:2] == ('tmp', 'arg0-linux')
+        if linux and len(parts) == 3 and not stat.S_ISDIR(info.st_mode):
+            raise Refused('unexpected Linux SDK dispatch directory')
+        if linux and len(parts) >= 4:
+            # Generic home files would otherwise pass in place of dispatch
+            # links. The existing home-wide holder scans cover the lock too.
+            if entry.name == '.lock':
+                if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
+                    raise Refused('invalid Linux SDK dispatch lock')
+            elif not stat.S_ISLNK(info.st_mode):
+                raise Refused('unexpected Linux SDK dispatch entry')
         # Provisioning shares operator auth by link; rmtree unlinks this
         # leaf, while the archive and byte census must never follow it.
         auth_link = entry == path / 'auth.json' and stat.S_ISLNK(info.st_mode)
@@ -121,7 +140,12 @@ def snapshot(path):
         # os.walk classifies links by following them to discover directories.
         # Only lstat-proven directories enter this inventory traversal.
         if stat.S_ISDIR(info.st_mode):
-            pending.extend(entry.iterdir())
+            children = list(entry.iterdir())
+            if linux and len(parts) == 3:
+                expected = {*ARG0_LEAVES['arg0-linux'], '.lock'}
+                if {child.name for child in children} != expected:
+                    raise Refused('unexpected Linux SDK dispatch entry')
+            pending.extend(children)
     return sorted(set(rows))
 
 
@@ -300,27 +324,79 @@ def retire(root, name, *, dry_run=False, observe=None):
         return f'kept (Codex home custody uncertain: {reason})'
 
 
+def _metadata(parent, name):
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if info.st_uid != os.getuid():
+        raise Refused('unowned census entry')
+    return info
+
+
+@contextmanager
+def _directory(parent, name, info):
+    # Pin every descent. A directory replaced after inspection must never
+    # redirect the scan, even if the replacement is another owned directory.
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused('expected census directory')
+    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
+    try:
+        if not os.path.samestat(info, os.fstat(fd)):
+            raise Refused('directory replaced before census')
+        yield fd
+        after = _metadata(parent, name)
+        if not os.path.samestat(info, after) or info.st_ctime_ns != after.st_ctime_ns:
+            raise Refused('directory changed during census')
+    finally:
+        os.close(fd)
+
+
+def _allocated(directory):
+    total = 0
+    for name in os.listdir(directory):
+        info = _metadata(directory, name)
+        if stat.S_ISDIR(info.st_mode):
+            with _directory(directory, name, info) as child:
+                total += _allocated(child)
+        elif stat.S_ISREG(info.st_mode):
+            if info.st_nlink != 1:
+                raise Refused('hard-linked home entry')
+            total += info.st_blocks * 512
+        # Links and special files have no regular-file bytes. Only retirement
+        # needs to decide whether it is safe to dispose of them.
+    return total
+
+
+def _census(root):
+    from .ephemeral import is_ephemeral_name
+
+    root_info = owned(root, directory=True)
+    if root.resolve(strict=True) != root:
+        raise Refused('non-canonical store root')
+    count = allocated = 0
+    with ExitStack() as stack:
+        parent = stack.enter_context(_directory(None, root, root_info))
+        for component in ('settings', 'codex'):
+            try:
+                info = _metadata(parent, component)
+            except FileNotFoundError:
+                # Only a missing optional component means an empty store.
+                return 0, 0
+            parent = stack.enter_context(_directory(parent, component, info))
+        for entry in os.listdir(parent):
+            name = entry.removeprefix('.retiring-')
+            if not name.startswith('agent-') or not is_ephemeral_name(name[6:]):
+                continue
+            with _directory(parent, entry, _metadata(parent, entry)) as home:
+                allocated += _allocated(home)
+                count += 1
+    return count, allocated
+
+
 def metrics(root):
     """All remaining eph homes, including unknown/live ones; no false zero on IO failure."""
-    parent = Path(root).absolute() / 'settings/codex'
-    count = allocated = 0
     try:
-        settings = parent.parent
-        if settings.exists() or settings.is_symlink():
-            physical(Path(root).absolute(), settings)
-        if parent.exists() or parent.is_symlink():
-            physical(Path(root).absolute(), parent)
-            for path in parent.iterdir():
-                from .ephemeral import is_ephemeral_name
-                name = path.name.removeprefix('.retiring-')
-                if not name.startswith('agent-') or not is_ephemeral_name(name[6:]):
-                    continue
-                count += 1
-                rows = snapshot(path)
-                allocated += sum((path / row[0]).lstat().st_blocks * 512
-                                 for row in rows if stat.S_ISREG(row[3]))
+        count, allocated = _census(Path(root).absolute())
         return ('shantytown_ephemeral_codex_census_complete 1\n'
                 f'shantytown_ephemeral_codex_unreaped_trees {count}\n'
                 f'shantytown_ephemeral_codex_unreaped_bytes {allocated}\n')
-    except (OSError, ValueError, Refused):
+    except (OSError, ValueError, Refused, RecursionError):
         return 'shantytown_ephemeral_codex_census_complete 0\n'

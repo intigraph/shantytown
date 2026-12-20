@@ -603,7 +603,8 @@ def test_ci_green_lane_reads_back_a_failed_execute_once(tmp_path, case):
     else:
         with pytest.raises(lifecycle.LandingSettled, match='read back state=open merged=False') as error:
             lane.land()
-        assert error.value.outcome == pe.LANDING_UNKNOWN
+        assert error.value.outcome == (pe.LANDING_REFUSED if case == '405' else pe.LANDING_UNKNOWN)
+        assert error.value.triage == (case == '405')
     assert sum('--execute' in c for c in lane.calls) == 1
 
 
@@ -683,3 +684,103 @@ def test_ci_green_lane_refuses_an_unconfigured_author_before_any_read(tmp_path, 
                                 request=lambda path: pytest.fail('forge read'),
                                 run=lambda *a, **k: pytest.fail('helper ran'), environ=environ)
     assert not isinstance(error.value, lifecycle.LandingSettled)  # pending until configured
+
+
+@pytest.mark.parametrize("reply", ["merged", "timeout-merged", "timeout-moved", "unreadable"])
+def test_native_auto_merge_exact_head_replay(store, monkeypatch, tmp_path, reply):
+    from test_ephemeral import _st
+    root, _, launched = store
+    stream = tmp_path / "events.jsonl"
+    wire = json.dumps(dict(event(job="auto-merge"), reason="review-satisfied"))
+    stream.write_text(wire + "\n")
+    calls = []
+
+    def request(path):
+        if path.endswith("/status"):
+            return dict(sha=SHA, state="success", statuses=[{"status": "success"}])
+        if history(path):
+            return []
+        info = pull()
+        if calls:
+            if reply == "unreadable":
+                raise RuntimeError("lost readback")
+            info["merged"] = True
+            if reply == "timeout-moved":
+                info["head"]["sha"] = "b" * 40
+        return info
+
+    def run(argv, **kwargs):
+        assert argv[-3:] == ["--expected-head", SHA, "--execute"]
+        calls.append(argv)
+        if reply.startswith("timeout"):
+            raise subprocess.TimeoutExpired(argv, 120)
+        return SimpleNamespace(returncode=0)
+
+    land = lifecycle.land
+    monkeypatch.setattr(lifecycle, "land", lambda *a, **kw: land(*a, request=request, run=run, **kw))
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda rec: request)
+    monkeypatch.setattr(cli, "_gh_json", lambda *a: pytest.fail("GitHub reconciliation"))
+    success = reply in ("merged", "timeout-merged")
+    args = ("--drain-events", str(stream), "--github-rest-budget", "0", "1000")
+    assert _st(root, *args) == (cli.OK if success else cli.CANNOT_TELL)
+    assert _st(root, *args) == cli.OK
+    assert len(calls) == 1 and not launched
+    result = pe.settled(root)[pe.parse(wire)["event_id"]]
+    assert result["outcome"] == ("admitted" if success else pe.LANDING_UNKNOWN)
+    assert result["head"] == SHA
+
+
+@pytest.mark.parametrize('fault', ['moved', 'closed', 'missing', 'foreign'])
+def test_405_requires_bound_open_unmerged_readback(fault):
+    info = dict(pull(), merged=False)
+    if fault == 'moved':
+        info['head']['sha'] = 'b' * 40
+    elif fault == 'closed':
+        info['state'] = 'closed'
+    elif fault == 'missing':
+        del info['merged']
+    else:
+        info['base']['repo']['full_name'] = 'other/repo'
+    with pytest.raises(lifecycle.LandingSettled) as error:
+        lifecycle._read_back('owner/repo', 7, SHA, lambda path: info, 'HTTP 405', refused=True)
+    assert error.value.outcome == pe.LANDING_UNKNOWN and not error.value.triage
+
+
+def test_native_405_blocks_both_merge_jobs_and_offers_one_triage(store, monkeypatch, tmp_path):
+    from test_ephemeral import _st
+    root, _, _ = store
+    stream = tmp_path / 'events.jsonl'
+    auto = dict(event(job='auto-merge'), reason='review-satisfied')
+    stream.write_text(json.dumps(auto) + '\n' + json.dumps(ci_green_event()) + '\n')
+    calls, jobs = [], []
+
+    def request(path):
+        if history(path):
+            return []
+        if path.endswith('/status'):
+            return dict(sha=SHA, state='success', statuses=[{'status': 'success'}])
+        return dict(pull(), merged=False)
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=2, stderr='REFUSED: HTTPError HTTP 405')
+
+    land, spawn = lifecycle.land, cli._cmd_spawn
+    def capture(ns):
+        if ns.drain_events:
+            return spawn(ns)
+        jobs.append((ns.job, ns.head, ns._event_forge))
+        return cli.OK
+
+    monkeypatch.setattr(cli, '_cmd_spawn', capture)
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: request)
+    monkeypatch.setattr(lifecycle, 'land', lambda *a, **kw: land(*a, request=request, run=run, **kw))
+    monkeypatch.setattr(lifecycle, 'land_ci_green', lambda *a, **kw: pytest.fail('second merge'))
+    args = ('--drain-events', str(stream))
+    assert _st(root, *args) == cli.CANNOT_TELL
+    assert pe.settled(root)[pe.parse(json.dumps(auto))['event_id']]['outcome'] == pe.LANDING_REFUSED
+    assert _st(root, *args) == cli.OK
+    assert _st(root, *args) == cli.OK
+    assert len(calls) == 1 and jobs == [('triage', SHA, 'forgejo')]
+    scope = pe.scope(auto)
+    assert not pe.landing_repairs(pe.settled(root), {scope: 'b' * 40})

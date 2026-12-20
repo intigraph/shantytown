@@ -42,13 +42,51 @@ def clear_panels(root, reg, panes, log):
             log(f'idle-work: feedback recovery unavailable for {card.name} ({type(exc).__name__})')
 
 
+MAX_GAP = 900
+DAY = 86400
+
+
+def _history(report, now):
+    """Keep one sample before the cutoff so a crossing interval can be clipped."""
+    samples = report.get('samples', [])
+    if not isinstance(samples, list):
+        return []
+    retained = []
+    for sample in samples:
+        if not isinstance(sample, list) or len(sample) != 2:
+            return []
+        stamp, count = sample
+        if (type(stamp) not in (int, float) or not 0 <= stamp <= now
+                or type(count) is not int or count < 0
+                or (retained and stamp <= retained[-1][0])):
+            return []
+        if stamp >= now - DAY - MAX_GAP:
+            retained.append(sample)
+    return retained
+
+
+def _coverage(samples, now):
+    crew = covered = 0
+    for (start, count), (end, _) in zip(samples, samples[1:]):
+        if end - start <= MAX_GAP:
+            seconds = max(0, end - max(start, now - DAY))
+            covered += seconds
+            crew += count * seconds
+    return crew, covered
+
+
 def observe(root, heads, reg, panes, *, push, log, now=None):
     now = time.time() if now is None else now
     path = Path(root) / 'notify/idle-work.json'
     try:
-        previous = json.loads(path.read_text()).get('agents', {})
-    except (OSError, ValueError, AttributeError):
-        previous = {}
+        report = json.loads(path.read_text())
+        samples = _history(report, now)
+        previous = report['agents'] if 0 <= now - report['checked_at'] <= MAX_GAP else {}
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        previous, samples = {}, []
+    if samples and samples[-1][0] == now:
+        samples.pop()
+    samples.append([now, len(heads)])
     agents = {}
     for name, item in heads.items():
         old = previous.get(name, {})
@@ -66,7 +104,7 @@ def observe(root, heads, reg, panes, *, push, log, now=None):
     page = [name for name, row in agents.items()
             if ((not row['paged'] and row['ticks'] >= 3)
                 or (not row['duration_paged'] and now - row['since'] >= 2700))]
-    if page:
+    if page and push is not None:
         target = push(reg, panes, 'IDLE WITH READY WORK: ' + ', '.join(page)
                       + '; repeated automatic wakes have not started work. Inspect these panes.')
         if target is not None:
@@ -76,17 +114,21 @@ def observe(root, heads, reg, panes, *, push, log, now=None):
                     agents[name]['duration_paged'] = True
             log('idle-work: paged administrator for ' + ', '.join(page))
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(path, dict(checked_at=now, agents=agents, over_15m=len(overdue)))
+    write_json_atomic(path, dict(checked_at=now, agents=agents, over_15m=len(overdue),
+                                 samples=samples))
 
 
 def metrics(root, *, now):
     try:
         report = json.loads((Path(root) / 'notify/idle-work.json').read_text())
         stamp = report['checked_at']
-        if not 0 <= now - stamp <= 900:
+        if not 0 <= now - stamp <= MAX_GAP:
             raise ValueError('stale census')
         count = report['over_15m']
+        crew, covered = _coverage(_history(report, stamp), stamp)
         return (f'shantytown_crew_idle_ready_timestamp_seconds {stamp}\n'
-                f'shantytown_crew_idle_ready_over_15m {count}\n')
+                f'shantytown_crew_idle_ready_over_15m {count}\n'
+                f'shantytown_crew_idle_ready_crew_seconds_24h {crew}\n'
+                f'shantytown_crew_idle_ready_coverage_seconds_24h {covered}\n')
     except (OSError, ValueError, KeyError, TypeError):
         return ''

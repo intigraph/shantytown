@@ -235,6 +235,4 @@ def _sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False, ce
                             else 'confirmed process absence; stranded work'))
     item_orphan_metrics.record(root, rows, findings, item_findings,
                               observe=observe, cards=cards, now=measured)
-    from .duty_metrics import publish
-    publish(root, now=measured)
     return result

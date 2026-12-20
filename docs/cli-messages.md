@@ -239,6 +239,12 @@ resent. An explicit inbox acknowledgment is distinct from terminal delivery.
 Legacy inbox rows without custody may trigger an alert but never authorize
 editing somebody's composer.
 
+With native counted inbox support, supervision checks one page of up to 50
+unread messages per recipient. If more remain, it can still verify known native
+receipts by ID. It defers decisions that require a complete inbox until the
+backlog drains. A timeout leaves unread state unknown and keeps the backlog
+watch armed. Neither case triggers a full message listing.
+
 Accepted Codex queued input remains pending while a turn is busy; it is not a
 failed submission, and pointers stay retained. Both the older “Messages to be
 submitted after next tool call” and newer “Queued follow-up inputs” chrome are

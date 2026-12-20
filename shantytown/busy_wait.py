@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone, timedelta
 import re
 
+from .item_status import KNOWN_STATUSES, REVIEW_WAITS
 from .inbox import is_anchor, is_decision, is_board_message
 from .plate_capacity import owner_name
 
@@ -62,7 +63,7 @@ def rows(root, reg, owners):
     return list(found.values())
 
 
-def from_rows(values, owners, *, now=None, minutes=SHORT_GATE_MINUTES):
+def from_rows(values, owners, *, now=None, minutes=SHORT_GATE_MINUTES, strict=False):
     now = utc_now() if now is None else now
     if now.tzinfo is None or minutes <= 0:
         raise ValueError("waiting-work observation requires a UTC clock and positive window")
@@ -79,8 +80,7 @@ def from_rows(values, owners, *, now=None, minutes=SHORT_GATE_MINUTES):
         if owner not in owners:
             raise ValueError("waiting-work owner scope mismatch")
         status = row.get("status")
-        if status not in {"open", "hooked", "in_progress", "blocked", "deferred",
-                          "closed", "tombstone"}:
+        if status not in KNOWN_STATUSES:
             raise ValueError("waiting-work status UNKNOWN")
         title = row.get("title")
         if not isinstance(title, str):
@@ -91,6 +91,9 @@ def from_rows(values, owners, *, now=None, minutes=SHORT_GATE_MINUTES):
         labels = row.get("labels") or []
         if not isinstance(labels, list) or any(not isinstance(label, str) for label in labels):
             raise ValueError("waiting-work labels UNKNOWN")
+        if status in REVIEW_WAITS:
+            waiting.add(owner)
+            continue
         date = row.get("defer_until")
         try:
             until = None if date in (None, "") else _instant(date)
@@ -115,10 +118,13 @@ def from_rows(values, owners, *, now=None, minutes=SHORT_GATE_MINUTES):
             immediate.add(owner)
         elif until is not None and -window <= until - now <= window:
             waiting.add(owner)
+    # Excluding an uncertain owner is safe for dispatch but understates a census.
+    if strict and unknown - immediate:
+        raise ValueError("waiting-work occupancy UNKNOWN")
     return (waiting | unknown) - immediate
 
 
-def workers(root, reg, owners):
+def workers(root, reg, owners, *, strict=False):
     if root is None or not owners:
         return set()
-    return from_rows(rows(root, reg, owners), owners)
+    return from_rows(rows(root, reg, owners), owners, strict=strict)

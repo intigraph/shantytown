@@ -51,6 +51,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
+from .item_status import ITEM_STATUSES, REVIEW_WAITS
 from .protocols import WorkItem
 from . import operator_policy
 
@@ -437,7 +438,8 @@ def is_unworkable(status) -> bool:
     that mean blocked SPECIFICALLY (notify's blocked-stale sweep, dispatch's
     refusal) and must not silently start meaning deferred too.
     """
-    return is_blocked(status) or is_deferred(status)
+    state = status.get("status") if isinstance(status, dict) else status
+    return state in REVIEW_WAITS or is_blocked(status) or is_deferred(status)
 
 
 def _body_of(title: str) -> str:
@@ -688,7 +690,7 @@ class TrackerInbox:
             raise ValueError('exact receipt ambiguous')
         item = rows[0]
         if (item.id != receipt_id or item.assignee != me or not is_message(item.title)
-                or item.status not in ('open', 'hooked', 'in_progress', 'blocked', 'deferred', 'closed')):
+                or item.status not in ITEM_STATUSES):
             raise ValueError('receipt recipient, identity or status differs')
         return Message(item.id, me, _body_of(item.title), read=item.status == 'closed')
 
@@ -706,7 +708,7 @@ class TrackerInbox:
             raise RuntimeError("exact receipt answer ambiguous")
         item = items[0]
         if (item.id != receipt_id or item.assignee not in (me, me.split('/')[-1])
-                or item.status not in ('open', 'hooked', 'in_progress', 'blocked', 'deferred', 'closed')
+                or item.status not in ITEM_STATUSES
                 or not is_message(item.title) or not _body_of(item.title).startswith(marker + " ")):
             raise RuntimeError("receipt identity, recipient, status or marker differs")
         return Message(id=item.id, to=me, body=_body_of(item.title), read=item.status == 'closed')
@@ -902,6 +904,10 @@ class TrackerInbox:
         return marked
 
 
+# sd msg inbox rejects larger requests even for an empty recipient.
+NATIVE_INBOX_LIMIT = 50
+
+
 class MessageGraphInbox:
     """`[inbox] store = "message-graph"`: NEW mail goes through
     `sd msg` into the per-week message windows, never into the board graph.
@@ -916,6 +922,7 @@ class MessageGraphInbox:
     """
 
     def __init__(self, legacy: "TrackerInbox", tracker, *, legacy_read: bool = True):
+        self.view_limit = NATIVE_INBOX_LIMIT if callable(getattr(tracker, "message_inbox", None)) else 100
         self._legacy_read = legacy_read
         self._legacy = legacy
         self._tracker = tracker
@@ -1042,6 +1049,14 @@ class MessageGraphInbox:
         legacy, window = self._unread_parts(me)
         return legacy + window
 
+    def supervision_unread(self, me: str) -> list[Message] | None:
+        """Only a complete page proves a pointer absent or unique."""
+        supports = getattr(self._tracker, "supports_message_inbox", None)
+        if callable(supports) and not supports():
+            return self.unread(me)
+        legacy, window, _, more = self._unread_parts(me, counted=True)
+        return None if more else legacy + window
+
     def unread_count(self, me: str) -> int:
         # Counting legacy mail must not hydrate its field-budgeted metadata.
         total = self._legacy.unread_count(me) if self._legacy_read else 0
@@ -1049,6 +1064,7 @@ class MessageGraphInbox:
         return total + count
 
     def unread_view(self, me: str, *, limit=100, oldest_first=False):
+        limit = min(limit, self.view_limit)
         # Legacy metadata has a whole-queue field budget; a page must keep
         # using its counted bounded reader even when native rows are cached.
         total, legacy = (self._legacy.unread_view(

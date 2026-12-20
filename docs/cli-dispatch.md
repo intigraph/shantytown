@@ -451,8 +451,12 @@ work behind the same next item does not resend it. Input preflight, session ceil
 and delivery receipts still apply; a tracker claim alone is not proof a turn began.
 
 For a native Seeds board, the Stop hook reads only the current owner's active
-anchors across the shared and ephemeral graphs. It retains priority/creation/id
-order and future-dated active work. An incomplete or unproven native read allows
+anchors across the shared and ephemeral graphs. For a Codex resume it checks
+the complete owner plate using the same ranking as `st anchor`, without the
+display cache. A blocked or waiting anchor cannot promote another in-progress
+item to anchor. Separate ready assignments remain eligible. A revision mismatch
+allows the stop without a claim. Only structured wake markers such as
+`resume_when: ci-terminal:…` register a CI wait. Free-form notes do not. An incomplete or unproven native read allows
 the stop without claiming new work; it does not retry through a global issue
 listing. Proven legacy boards retain the existing CLI path. The global ready-work
 priority advisory is unchanged.

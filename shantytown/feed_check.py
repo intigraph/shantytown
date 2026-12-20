@@ -132,7 +132,7 @@ def haul_hold_reason(root, agent: str) -> str:
     return gaming.read(Path(root)).refusal
 
 
-def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",)) -> list[str]:
+def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, strict=False) -> list[str]:
     """IDLE workers st can actually dispatch to — the same idle verdict `st crew`
     shows, gated on the `send` wiring so a dark worker is never counted as free.
     When `root` is given, additionally gated on the launch stamp: agents st did
@@ -211,6 +211,8 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",)) -> 
             awaiting=asks_a_question(runtime, plain),
             auth_dead=auth_expired(runtime, plain),
             limited=limit_reached(runtime, plain))
+        if strict and state == triage_mod.UNSURE:
+            raise ValueError("pane state UNKNOWN")
         if state != triage_mod.IDLE:
             continue
         # AT ITS SESSION CEILING IS NOT FREE (aegis-qviejh). `st crew` already
@@ -224,22 +226,26 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",)) -> 
         if root is not None and _sb.at_ceiling(root, ag.name) is not None:
             continue
         wiring = live_wiring(ag.pane, panes.cmdline)
+        if strict and wiring is None:
+            raise ValueError("pane wiring UNKNOWN")
         if wiring is None or "send" not in wiring.directions:
             continue                     # dark or unreadable -> not feedable
         out.append(ag.name)
     from . import busy_wait
     try:
-        waiting = busy_wait.workers(root, reg, out)
+        waiting = busy_wait.workers(root, reg, out, strict=strict)
     except Exception as exc:
         # UNKNOWN occupancy cannot prove spare capacity. Stop-policy callers
         # fail open by allowing the administrator's stop, not by feeding WIP.
+        if strict:
+            raise
         print(f"automatic-feed occupancy UNKNOWN ({type(exc).__name__}); "
               "no candidate is proven free", file=sys.stderr)
         return []
     return sorted(name for name in out if name not in waiting)
 
 
-def idle_haulable_leads(reg, panes, runtime, root=None) -> list[str]:
+def idle_haulable_leads(reg, panes, runtime, root=None, *, strict=False) -> list[str]:
     """IDLE LEADS, for the HAUL feed only — never for the Rule Zero alert.
 
     THE HOLE THIS CLOSES (aegis-n9f2pc). tend's haul advance considers exactly
@@ -281,10 +287,10 @@ def idle_haulable_leads(reg, panes, runtime, root=None) -> list[str]:
     assigned beads are not a haul, and feeding them would put the person who
     dispatches work head-down in a bead.
     """
-    return free_feedable_workers(reg, panes, runtime, root=root, roles=("lead",))
+    return free_feedable_workers(reg, panes, runtime, root=root, roles=("lead",), strict=strict)
 
 
-def idle_resumable_codex(reg, panes, runtime, active_beads, root=None) -> list[str]:
+def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict=False) -> list[str]:
     """Idle Codex workers/leads that still own an active anchor.
 
     This is the belt under the Stop-hook fast path.  A blocked Codex Stop can
@@ -327,7 +333,12 @@ def idle_resumable_codex(reg, panes, runtime, active_beads, root=None) -> list[s
                 limited=limit_reached(runtime, plain))
             wiring = live_wiring(card.pane, panes.cmdline)
         except Exception:
+            if strict:
+                raise
             continue
+        if strict and (state == triage_mod.UNSURE or
+                       (state == triage_mod.IDLE and wiring is None)):
+            raise ValueError("continuation pane UNKNOWN")
         if (state == triage_mod.IDLE and wiring is not None
                 and "haul" in wiring.directions):
             out.append(name)

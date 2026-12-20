@@ -36,8 +36,8 @@ def test_feature_probe_is_cached_but_pages_are_fresh():
     assert trk.message_inbox('reader')['total'] == 1
     trk.message_inbox('reader')
     assert calls == [('msg', 'inbox', '--help'),
-                     ('msg', 'inbox', '--to', 'reader', '--limit', '100', '--json')] * 1 + [
-                     ('msg', 'inbox', '--to', 'reader', '--limit', '100', '--json')]
+                     ('msg', 'inbox', '--to', 'reader', '--limit', '50', '--json')] * 1 + [
+                     ('msg', 'inbox', '--to', 'reader', '--limit', '50', '--json')]
 
 
 @pytest.mark.parametrize('reason', ["error: unrecognized subcommand 'inbox'",
@@ -303,7 +303,7 @@ def test_a_busy_read_leaves_the_status_bar_count_unknown_not_zero(tmp_path, monk
 
 # --- st inbox reads only the bounded `sd msg inbox` page --------------------
 
-def backlog_page(total, limit=100):
+def backlog_page(total, limit=50):
     rows = [dict(id=f'msg-{i}', to='lead', text=f'm{i}', read_at=None, window='window')
             for i in range(min(total, limit))]
     return dict(messages=rows, total=total, returned=len(rows), has_more=total > len(rows),
@@ -322,16 +322,16 @@ def test_plain_view_of_a_large_backlog_never_lists_the_whole_mailbox(oldest_firs
     box = MessageGraphInbox(FakeLegacy([]), trk, legacy_read=False)
     total, rows = box.unread_view('lead', limit=100, oldest_first=oldest_first)
     assert calls == ['inbox']
-    assert total == 944 and len(rows) == 100
-    assert rows[0].id == ('msg-0' if oldest_first else 'msg-99')
+    assert total == 944 and len(rows) == 50
+    assert rows[0].id == ('msg-0' if oldest_first else 'msg-49')
 
 
 def test_the_native_page_fills_the_bounded_view_budget():
     """The disposition-filtered view refuses a page shorter than it asked for
-    while more exist; the native page therefore carries the view's 100 rows."""
+    while more exist; the native page therefore carries the view's 50 rows."""
     trk, calls = tracker([ok({}), ok(backlog_page(944))])
-    assert len(trk.message_inbox('lead')['messages']) == 100
-    assert calls[-1] == ('msg', 'inbox', '--to', 'lead', '--limit', '100', '--json')
+    assert len(trk.message_inbox('lead')['messages']) == 50
+    assert calls[-1] == ('msg', 'inbox', '--to', 'lead', '--limit', '50', '--json')
 
 
 def test_cli_plain_listing_reads_one_bounded_page(monkeypatch, capsys, tmp_path):
@@ -348,7 +348,7 @@ def test_cli_plain_listing_reads_one_bounded_page(monkeypatch, capsys, tmp_path)
     assert cli._inbox_read(a, 'lead') == cli.OK
     out = capsys.readouterr().out
     assert calls == ['inbox']
-    assert 'showing 100 of 944' in out and '944 unread' in out
+    assert 'showing 50 of 944' in out and '944 unread' in out
 
 
 def test_read_id_selection_is_exact_never_the_unread_listing():
@@ -381,3 +381,88 @@ def test_read_id_selection_failure_is_unknown_not_absent():
     box = MessageGraphInbox(FakeLegacy([]), SimpleNamespace(get_message=show), legacy_read=False)
     with pytest.raises(RuntimeError, match='UNKNOWN'):
         box.unread_selected('lead', ['msg-7'])
+
+
+@pytest.fixture
+def guarded_inbox(tmp_path, monkeypatch):
+    from shantytown import cli
+    from shantytown.inbox_disposition import ControlledInbox, Dispositions
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    monkeypatch.setenv('ST_INBOX_COUNT_TTL', '0')
+    state = SimpleNamespace(total=51, error=None, calls=[])
+
+    def sd(*args):
+        state.calls.append(args)
+        if args == ('msg', 'inbox', '--help'):
+            return ok({})
+        if args[:2] == ('msg', 'inbox'):
+            assert args[2:5] == ('--to', 'lead', '--limit')
+            limit = int(args[5])
+            if not 1 <= limit <= 50 or state.error:
+                return SimpleNamespace(returncode=1, stdout='', stderr=state.error or 'limit 1..50')
+            return ok(backlog_page(state.total, limit))
+        if args[:2] == ('msg', 'show'):
+            return ok(dict(id=args[2], to='other' if args[2] == 'msg-foreign' else 'lead',
+                           text='outside page', read_at=None))
+        if args == ('msg', 'read', 'msg-50', '--all-windows', '--json'):
+            return ok([dict(id='msg-50', marked=True)])
+        pytest.fail(f'unexpected sd call {args}')
+
+    trk = object.__new__(SdTracker)
+    trk._bd = sd
+    trk.prove_store = lambda: SimpleNamespace(quipu_url=None)
+    box = ControlledInbox(MessageGraphInbox(FakeLegacy([]), trk, legacy_read=False),
+                          Dispositions(tmp_path, 'beads'))
+    monkeypatch.setattr(cli, '_inbox', lambda *a, **kw: box)
+    return state, box, SimpleNamespace(count=False, read=False, read_id=[], dry_run=False,
+                                       root=str(tmp_path))
+
+
+@pytest.mark.parametrize('total', [0, 1, 50, 51, 355, 470])
+def test_native_listing_and_count_agree(guarded_inbox, capsys, total):
+    from shantytown import cli
+
+    state, _, args = guarded_inbox
+    state.total = total
+    assert cli._inbox_read(args, 'lead') == cli.OK
+    out = capsys.readouterr().out
+    assert out.count('  msg-') == min(50, total)
+    assert (f'{total} unread.' if total else 'no unread messages') in out
+    assert (f'showing 50 of {total}' in out) == (total > 50)
+    args.count = True
+    assert cli._inbox_read(args, 'lead') == cli.OK
+    assert capsys.readouterr().out == f'{total}\n'
+    assert state.calls[1:] == [('msg', 'inbox', '--to', 'lead', '--limit', '50', '--json')] * 2
+
+
+@pytest.mark.parametrize('count', [False, True])
+def test_native_failure_never_reports_empty(guarded_inbox, capsys, count):
+    from shantytown import cli
+
+    state, _, args = guarded_inbox
+    state.error = 'HTTP 503'
+    args.count = count
+    assert cli._inbox_read(args, 'lead') == cli.CANNOT_TELL
+    out = capsys.readouterr()
+    assert not out.out and '503' in out.err
+    assert len(state.calls) == 2
+
+
+def test_native_ack_outside_page_checks_recipient_before_writing(guarded_inbox):
+    state, box, _ = guarded_inbox
+    assert box.unread_view('lead')[0] == 51
+    with pytest.raises(RuntimeError, match='no such message to this recipient'):
+        box.mark_read('lead', ['msg-50', 'msg-foreign'])
+    assert all(call[1] != 'read' for call in state.calls)
+    assert [m.id for m in box.mark_read('lead', ['msg-50'])] == ['msg-50']
+    assert [call[1] for call in state.calls] == ['inbox', 'inbox', 'show', 'show', 'show', 'read']
+
+
+@pytest.mark.parametrize('limit', [0, 51, True])
+def test_invalid_native_limits_never_reach_sd(limit):
+    trk, calls = tracker([])
+    with pytest.raises(ValueError, match='1..50'):
+        trk.message_inbox('lead', limit=limit)
+    assert not calls

@@ -670,8 +670,8 @@ def test_roster_response_cannot_escape_named_owner_scope(monkeypatch, owner):
 
 
 @pytest.mark.parametrize("agent, options, expected", [
-    ("worker", {"decision": True}, {"open", "blocked"}),
-    (None, {"plate_owners": ("worker",), "capacity": True}, {"open", "blocked"}),
+    ("worker", {"decision": True}, {"open", "blocked", "in_review", "awaiting_acceptance"}),
+    (None, {"plate_owners": ("worker",), "capacity": True}, {"open", "blocked", "in_review", "awaiting_acceptance"}),
     (None, {"plate_owners": ("worker",)}, {"open"}),
 ])
 def test_decision_and_roster_capacity_preserve_blocked_scope_in_actual_rdf(
@@ -681,7 +681,7 @@ def test_decision_and_roster_capacity_preserve_blocked_scope_in_actual_rdf(
 
     data = Dataset()
     graph = data.graph(URIRef(G))
-    for status in ("open", "blocked"):
+    for status in ("open", "blocked", "in_review", "awaiting_acceptance"):
         subject = URIRef(seeds_plate.SEEDS + "item/test-" + status)
         graph.add((subject, RDF.type, URIRef(seeds_plate.SCHEMA + "Action")))
         for predicate, value in (

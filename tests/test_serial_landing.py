@@ -411,16 +411,21 @@ def test_rank_by_priority_then_age_then_number_or_abort(tmp_path, monkeypatch, c
         assert capsys.readouterr().out.count("inspect PR #8: TimeoutError") == 2
 
 
-def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("exhaust_first", [False, True])
+def test_retained_approval_receipt(store, tmp_path, monkeypatch, capsys, exhaust_first):
     import subprocess
     from types import SimpleNamespace
-    from shantytown import cli, work_item
+    from shantytown import cli, work_item, pr_events as pe
     from test_ephemeral import _st
 
     root, _, launched = store
     forge = RankedForge()
     stream = tmp_path / "events.jsonl"
     stream.write_text("")
+    for head in (HEAD, "d" * 40):
+        event = dict(event_id=pe.event_id(REPO, 7, head, "auto-merge"), repo=REPO, pr=7,
+                     head=head, job="auto-merge", item="it-1", reason="review-satisfied")
+        pe.settle(root, event, "approved-waiting", 1)
     serial.admit(root, REPO, 7, HEAD, read=None, perform=lambda: pytest.fail("no proof"))
     monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
     monkeypatch.setattr(serial, "machine_read", lambda **kw: snapshot())
@@ -433,9 +438,30 @@ def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatc
     original = subprocess.run
     monkeypatch.setattr(subprocess, "run", lambda argv, **kw: forge.run(argv, **kw)
                         if argv[0] == "gh" else original(argv, **kw))
-    assert _st(root, "--drain-events", str(stream)) == cli.OK
+    args = ["--drain-events", str(stream)]
+    if exhaust_first:
+        from test_pr_auto_merge import _budgeted_gh
+
+        def request(path):
+            if "pulls?" in path:
+                return []
+            if path == "rate_limit":
+                return {"resources": {"core": {"remaining": 5000}}}
+            return forge.gh(path)
+
+        monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+        monkeypatch.setattr(cli, "_gh_request", request)
+        stream.write_text(json.dumps(event) + "\n")
+        assert _st(root, *args, "--github-rest-budget", "1", "1000") == cli.CANNOT_TELL
+        assert not forge.calls and serial.pending(root)
+        args.extend(["--github-rest-budget", "100", "1000"])
+    assert _st(root, *args) == cli.OK
     assert f"serial-landing {REPO}#7@{HEAD} enqueued" in capsys.readouterr().out
     assert len(forge.calls) == 1 and not launched
+    settled = pe.settled(root)
+    current = settled[pe.event_id(REPO, 7, HEAD, "auto-merge")]
+    assert current["outcome"] == "admitted" and "MQ_1" in current["detail"]
+    assert settled[event["event_id"]]["outcome"] == "approved-waiting"
 
 
 @pytest.mark.parametrize("fault,reason", [

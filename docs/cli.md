@@ -197,9 +197,9 @@ class (the refusal text with its numbers collapsed, so a count or a time in it
 does not notify on every drain); an expired refusal is not offered again. A failure whose only failed
 steps are PR-metadata steps (`Conventional squash title`) that the PR's
 current title now passes is settled `title-fixed-awaiting-event`: no job is
-rerun (a rerun replays the old title) and none is recruited, and the lead of
-the item's owner gets one notice per PR and head that the next
-edited/synchronize event re-runs CI. A title that still fails gets the usual
+rerun (a rerun replays the old title) and none is recruited. No lead is
+notified: the next edited/synchronize event re-runs CI, and nothing needs a
+decision. A title that still fails gets the usual
 repair. Every drain re-reads that head's latest runs: the title step runs
 first, so the tests behind it never ran, and a later run that fails outside
 metadata steps (or a title that fails again) reopens the event and recruits
@@ -320,8 +320,10 @@ Stop advice and self-feed stay silent so the pane can reach idle. A timeout,
 transport failure or indeterminate preflight is recorded as `unknown`; the
 original request stays pending for the next natural tend tick. The detached
 waiter returns rather than retrying an unknown preflight in a loop. No new
-retry map is created. Genuine refusals (including policy/governor refusals)
-are recorded as `refused` and remain terminal: tend archives the request in
+retry map is created. A deliberate stop before or during preflight refuses
+only the cycle request being served. The agent stays stopped and any replacement
+request remains pending. Tend records terminal refusals (including policy and
+governor refusals) as `refused`, archives the request in
 `notify/cycle-refusals.jsonl`, then withdraws it within one tick. The separate
 `notify/cycle-refusal-outbox.json` retains worker notification evidence until
 the pane accepts the refusal reason, blocking paths, and instructions to fix
@@ -350,7 +352,25 @@ retains the episode and count idle for more than 15 minutes. The duty metrics
 exporter publishes `shantytown_crew_idle_ready_over_15m` and its observation
 timestamp; continuously idle ready work also pages after 45 minutes (the 15
 minute threshold plus 30 minutes). Busy observations reset the episode.
-A Codex serve without a matching turn-start receipt after 30 seconds becomes
+The normal fleet tick publishes after idle observation. When launch admission is busy,
+the fleet owner observes idle work before publishing the duty census, without
+claiming work, waking agents, dismissing panels or paging. Unreadable inputs
+leave the previous idle timestamp unchanged. Idle metrics
+expire after 900 seconds. A longer gap also restarts consecutive observations.
+
+Two gauges cover the 24 hours ending at the idle observation timestamp.
+`shantytown_crew_idle_ready_crew_seconds_24h` sums the earlier idle-ready
+headcount times elapsed seconds between adjacent observations at most 900
+seconds apart, clipping at the window boundary. This includes rotating agents
+and short episodes. Divide by 60 for observed crew-minutes.
+`shantytown_crew_idle_ready_coverage_seconds_24h` sums those same elapsed
+seconds once per fleet, including intervals with zero idle crew. Divide by
+86400 for coverage. Missing time is unknown. Zero coverage gives no estimate.
+
+Tend checks Codex rollouts for the launched card before recovery and once after
+delivery, without waiting. Only a matching worker and serve marker in a user
+message on the same started turn confirms a start.
+A Codex serve without a matching receipt observed within 30 seconds becomes
 `START_UNACKNOWLEDGED`. On the next tend tick, if that crew pane remains idle
 with the same admitted work, tend re-serves that item through the normal input
 and budget gates. Each failed serve gets at most one linked retry; a failed
@@ -464,7 +484,9 @@ share one candidate observation, and capacity reuses the same render. Missing,
 unknown-only or nonplain-only statuses keep assignments and capacity UNKNOWN;
 a failed read never means an empty roster.
 
-The ten-item plate cap counts actionable assignments. Explicit `parked:*`,
+The ten-item plate cap counts actionable assignments. Seeds items in
+`in_review` or `awaiting_acceptance` retain their owner and appear as waiting.
+They cannot be dispatched or repooled while in either state. Explicit `parked:*`,
 `blocked:external` and `waiting-on:human` waits, and items with a known open
 blocking dependency held elsewhere, do not consume a slot. `st crew` still
 lists their IDs as `waiting` (`plate_waiting` in JSON). An unreadable dependency
@@ -1026,7 +1048,9 @@ priority; no setting is added to crew panes or shell profiles.
   snapshot keyed by server, graph, recipient, legacy-read setting and the store's
   watermark. Each list first reads a fresh watermark; an unchanged snapshot costs
   exactly one remote request when legacy reads are disabled, independent of message
-  count. With legacy reads enabled, page listings retain a separate counted, bounded
+  count. The native page covers up to 50 messages. Both the listing and
+  `--count` use the full reported unread total. Use `--read-id` to acknowledge
+  a known receipt outside that page. With legacy reads enabled, page listings retain a separate counted, bounded
   legacy read so large legacy queues do not exceed the metadata budget. Counts
   likewise use the bounded legacy counter plus the cached native message count. Snapshots
   expire after 60 seconds so time-based message expiry is revisited even without a write.

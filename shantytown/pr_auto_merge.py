@@ -4,11 +4,51 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from urllib.parse import quote
 
 from . import ephemeral as eph
 from . import operator_policy
 from .pr_drain_budget import Exhausted
+
+
+@dataclass
+class Execution:
+    before: str = "unknown"
+    command: str = "not-run"
+
+    def receipt(self, state=None):
+        # Only the caller knows whether the final REST cross-check passed.
+        kind = "unknown"
+        if state in {"merged", "auto-merge", "enqueued"}:
+            if self.command == "not-run" and self.before == state:
+                kind = "observed-existing"
+            elif self.before == "unarmed":
+                if self.command == "zero":
+                    kind = "fresh"
+                elif self.command == "nonzero":
+                    kind = "reconciled"
+        else:
+            state = "unknown"
+        return dict(kind=kind, before=self.before, command=self.command, after=state)
+
+
+# Keep evidence scoped to one scheduled call, including exceptions, without
+# changing the (state, text) contract shared with attended callers.
+_execution = ContextVar("auto_merge_execution", default=None)
+
+
+@contextmanager
+def capture_execution():
+    execution = Execution()
+    token = _execution.set(execution)
+    try:
+        yield execution
+    finally:
+        _execution.reset(token)
+
 
 class ReviewRequired(eph.Refused):
     """Admission needs a review job for the pinned head."""
@@ -24,12 +64,20 @@ _QUERY = """query($owner: String!, $name: String!, $number: Int!) {
 
 
 def observe(repo, pr, head, *, run, node_id, branch):
+    state, line = _observe(repo, pr, head, run=run, node_id=node_id, branch=branch)
+    execution = _execution.get()
+    if execution and execution.command == "not-run":
+        execution.before = state
+    return state, line
+
+
+def _observe(repo, pr, head, *, run, node_id, branch):
     owner, name = repo.split("/", 1)
     r = run(["gh", "api", "graphql", "-f", f"query={_QUERY}",
              "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr}"],
             capture_output=True, text=True, timeout=60)
     if r.returncode:
-        raise eph.Refused("auto-merge read-back unavailable: " + (r.stderr or "")[:200])
+        raise eph.Refused("auto-merge read-back unavailable")
     answer = json.loads(r.stdout)
     repository = (answer.get("data") or {}).get("repository") or {}
     node = repository.get("pullRequest")
@@ -327,6 +375,8 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
                          and isinstance(status, dict) and status.get("state") == "success")
                 # Pending CI still belongs to GitHub's ordinary auto-merge wait.
                 if green:
+                    if execution := _execution.get():
+                        execution.command = "queue-jump"
                     jumped, note = queue_jump.attempt(repo, head, info, run=run)
                     if jumped or note == "jump refused; normal enqueue":
                         state, line = read_back()
@@ -372,15 +422,21 @@ def _enable(repo, pr, head, *, read_back, run, dry_run, veto=None):
     _vetoed(veto)
     # --auto lets GitHub wait for required checks and select its merge queue.
     # --match-head-commit prevents a race between our read and this request.
+    execution = _execution.get()
+    if execution:
+        execution.before = state
+        execution.command = "unknown"
     r = run(["gh", "pr", "merge", str(pr), "--repo", repo, "--auto", "--squash",
              "--match-head-commit", head], capture_output=True, text=True, timeout=120)
+    if execution:
+        execution.command = "nonzero" if r.returncode else "zero"
     if r.returncode:
         # A repeated request may lose the race to an earlier accepted request.
         # Reconcile by the same strict observer; error text is not admission.
         state, line = read_back()
         if state != "unarmed":
             return state, line + "; reconciled after nonzero command result"
-        raise eph.Refused("forge refused auto-merge: " + (r.stderr or r.stdout or "")[:200])
+        raise eph.Refused("forge refused auto-merge")
     state, line = read_back()
     if state == "unarmed":
         raise eph.Refused(line + "; exit 0 alone does not prove admission")

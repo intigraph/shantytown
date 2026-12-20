@@ -263,7 +263,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
-| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
+| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, or the fix round was refused. A lifecycle job that FAILED goes to the administrator, and so does any lifecycle result whose item record could not be written. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
@@ -441,6 +441,7 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
       ─► `st agent spawn --report --verdict V --summary S`
             (or deadline / budget / dead pane / --stop)
       ─► result: ledger + item comment + stop event (and live wake) to the spawner, else the item assignee, else the administrator
+            (a review/merge/triage result stops at ledger + item comment unless it needs a lead's decision)
       ─► teardown: card removed, tmux session killed, worktree removed iff unchanged
 ```
 
@@ -594,6 +595,12 @@ permission and leave the ledger read-only. An empty summary is refused before
 publishing a verdict or ending the job. Existing stdin reports remain supported
 for callers that can supply stdin without wrapping the command.
 
+For attended reviews, st posts the verdict, full head SHA, scrubbed findings
+and generic attribution. The item report keeps the comment URL and signing
+diagnostics. A binding GitHub change request uses the same public format.
+If publication checks cannot verify the findings, st replaces them with
+`[redacted]` and still posts the verdict.
+
 For Quipu stack repositories, every review round checks the diff against the
 target repository’s ownership (`stackBoundaryOwns`) and allowed dependencies
 (`stackMayDependOn`) in Quipu. A repository can have an ownership row with
@@ -741,8 +748,10 @@ A retry's superseded job does not drain: that slot is the retry's.
 
 Before this, nothing turned ready work into jobs. A slot that freed with an
 empty queue stayed idle until an administrator or lead spawned into it by hand.
-The pool fills itself (`shantytown/recruit.py`). This is on by default;
-`[ephemeral] recruit = false` switches it off. Set `recruit_max_priority = 0` in
+The pool can fill itself (`shantytown/recruit.py`). This is off by default:
+Chaski's ready-work condition is the ready-item recruiter, and its tickets
+launch with the key off. `[ephemeral] recruit = true` switches the drain
+recruiter on; on by default it was a second recruiter beside Chaski. Set `recruit_max_priority = 0` in
 `[ephemeral.pool]` to limit new recruits to P0 while allowing explicit
 launches at any priority. The default allows all priorities.
 
@@ -1052,17 +1061,28 @@ before any retry.
 - A `merge` event whose reason is not `green-and-approved` is refused as an
   emitter bug, except `ci-green` on a Forgejo PR (a GitHub `ci-green` merge is
   refused the same way). `--dry-run` prints the spawns and settles nothing.
+- Forgejo `review-satisfied` and `green-and-approved` events use native
+  `pr-risk merge` with the expected head. After success or timeout the
+  drain reads back the exact PR and head once. An unproved merge settles
+  `landing-unknown` and requires reconciliation. Settled Forgejo events
+  never enter GitHub arm reconciliation.
 - **Forgejo `ci-green` landing** (no agent): the drain fetches the PR's base
   and head into the repository's shared checkout, runs `pr-risk.py classify
   --author $SHANTY_LANDING_AUTHOR` into `<ledger>/pr-risk-records/`, then `pr-risk.py
   merge <record> --diff-bound` as a dry run, and `--execute` only when that
   dry run says `ready: true` at the event's head. Tier 3 or a dry run that is
-  not ready settles `landing-refused`. An execute that is refused (HTTP 405),
-  times out or replies unreadably is never retried: the PR is read back once,
-  and the event settles `admitted` when it merged at the head, else
-  `landing-unknown` with the state read. Both settle once and exit 2. A missing
+  not ready settles `landing-refused`. A failed execute gets one read-back.
+  A verified merge at the pinned head settles `admitted`. In either Forgejo
+  landing path, HTTP 405 with the same PR still open and explicitly unmerged
+  at that head settles `landing-refused`. The next drain offers one
+  `pr-blocked` triage event under the usual caps. Neither merge path retries
+  that head. Ambiguous read-back settles `landing-unknown`. A missing
   checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
   fetch or classify stays pending.
+
+Forgejo verdict reads deduplicate overlapping comments by ID and retry a
+repeated page twice at the same offset. Incomplete comments leave that PR
+pending while the drain continues. REST budget exhaustion still stops the tick.
 
 **Bad checkout refused at admission.** An explicit `--checkout` that does not
 exist, is not a git checkout, or has no remote naming `--repo` (owner/name, any
@@ -2376,7 +2396,11 @@ The provisioned top-level `auth.json` symlink is removed as a leaf;
 its target is never read, archived, counted or removed, even if the link is broken.
 Codex SDK dispatch symlinks are also removed as leaves, only at
 `tmp/arg0/codex-arg0<suffix>/` with the names `apply_patch`, `applypatch`,
-`codex-linux-sandbox` or `codex-execve-wrapper`. Their absolute link text must
+`codex-linux-sandbox` or `codex-execve-wrapper`. Under
+`tmp/arg0-linux/codex-arg0<suffix>/`, the directory must contain exactly
+three symlinks (`apply_patch`, `applypatch`, `codex-linux-sandbox`) and an empty
+regular `.lock` file. A process holding the lock file keeps the home.
+In both layouts the absolute link text must
 name either `worker/packages/standalone/releases/<release>/bin/codex` or
 `lead/packages/standalone/releases/<release>/bin/codex` under the same Codex
 settings root, with one release component and no `.` or `..` segments.
@@ -2389,7 +2413,11 @@ Dry run never creates archives or removes files.
 The existing duty metrics publisher exports
 `shantytown_ephemeral_codex_unreaped_trees` and
 `shantytown_ephemeral_codex_unreaped_bytes` (allocated regular-file bytes) for all
-remaining ephemeral homes, including live and unknown jobs.
+remaining ephemeral homes, including live and unknown jobs and homes detached
+for retirement. The census skips symlinks and special files inside homes without
+opening them. Retirement still applies its separate custody checks. An unowned
+entry, a hard-linked regular file, a directory change during traversal or an
+unreadable directory makes the census incomplete.
 `shantytown_ephemeral_codex_census_complete` is zero on an incomplete census,
 and count/byte samples are omitted. These metrics use the existing configured
 governor Pushgateway; without it they are not published.
@@ -2755,6 +2783,17 @@ queue repositories use the queue's configured method. This is intentional.
 The Chaski scheduled producer has no head-seen cache: a draft emits no event,
 and the next ready observation at the same head emits its first auto-merge action.
 
+
+Scheduled GitHub admissions in `pr-events.jsonl` carry `auto_merge_execution`
+alongside the event ID, repository, PR number, full head and existing detail.
+Its `kind` is `observed-existing` when the controller found an existing admission,
+`fresh` when it read `unarmed`, ran the pinned command with exit zero and verified
+admission, or `reconciled` when a nonzero exit was followed by verified admission.
+The `before`, `command` and `after` fields record the evidence without command
+output. A fresh request can leave the PR armed or queued. Only `after=merged`
+confirms a merge, and the receipt cannot establish which actor caused it.
+Treat `unknown` (including an unverified result or a queue jump) and missing
+evidence in older rows as insufficient for attribution.
 
 Same-head redispatch is intentional (aegis-cx2, Dearing c38): a lost reply may
 be followed by another exact-head request if the native read still says unarmed.
@@ -3510,7 +3549,16 @@ itself and GraphQL are outside this core allowance. Concurrent callers
 can still spend shared quota between the check and dispatch.
 
 Budgeted drains use the existing open PR listing to skip historical arms
-and share discovery details for the same PR. Incomplete coverage cannot
+and share discovery details for the same PR. They rotate the first repository
+across ticks. When all repositories fit, PRs rotate globally on every logical
+tick. When only a subset fits, its rotation advances each time it returns.
+Open PRs with pending events get four turns at the front of the slice, other
+open PRs get one for triage and reconciliation, and pending PRs missing from
+the listing get one for follow-up. Empty groups yield their turns. Detailed
+triage and admission use the same slice.
+A deferred slice stays pending (exit 2). Only a tick counter persists across
+runs for scheduling. With automatic serial landing enabled, alternating ticks
+give retained heads first access to the allowance. Incomplete coverage cannot
 settle an event. Fresh checks before acting still run. Keep conditional
 GET support enabled on the configured gh transport for cross-run reuse.
 

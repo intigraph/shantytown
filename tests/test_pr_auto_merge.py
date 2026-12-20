@@ -1031,6 +1031,62 @@ def test_settled_event_rearms_dropped_arm_once(store, tmp_path, monkeypatch, cas
         assert len(f.calls) == 1
 
 
+@pytest.mark.parametrize("case,kind,before,command,after", [
+    ("existing", "observed-existing", "merged", "not-run", "merged"),
+    ("queued", "observed-existing", "enqueued", "not-run", "enqueued"),
+    ("merged", "fresh", "unarmed", "zero", "merged"),
+    ("auto", "fresh", "unarmed", "zero", "auto-merge"),
+    ("queue", "fresh", "unarmed", "zero", "enqueued"),
+    ("race", "reconciled", "unarmed", "nonzero", "merged"),
+    ("moved", "unknown", "unarmed", "zero", "unknown"),
+    ("unarmed", "unknown", "unarmed", "zero", "unknown"),
+    ("refused", "unknown", "unarmed", "nonzero", "unknown"),
+    ("lost", "unknown", "unarmed", "unknown", "unknown"),
+])
+def test_scheduled_execution_receipt(store, tmp_path, monkeypatch, capsys,
+                                     case, kind, before, command, after):
+    from test_ephemeral import _st
+    root, _, launched = store
+    f = Forge()
+    f.after = "merged" if case == "race" else case
+    if case == "existing":
+        f.info["merged"] = True
+        f.node.update(state="MERGED", merged=True, mergeCommit={"oid": "b"*40})
+    if case == "queued":
+        f.node.update(isInMergeQueue=True, mergeQueueEntry={"id": "MQ_1"})
+
+    def run(argv, **kw):
+        result = f.run(argv, **kw)
+        if argv[1:3] == ["pr", "merge"]:
+            f.info["merged"] = f.node["merged"]
+            result.stdout = result.stderr = "secret-command-output"
+            if case == "race":
+                result.returncode = 1
+        return result
+
+    monkeypatch.setattr(cli, "_gh_json", no_open_prs)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **k: None)
+    shared = cli._spawn_auto_merge
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda a, *args: shared(
+        a, *args, gh=f.gh, run=run, review_reader=lambda *a, **k: [{"mode": "none"}]))
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+                 head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(event) + "\n")
+    failed = kind == "unknown"
+    assert _st(root, "--drain-events", str(path)) == (cli.CANNOT_TELL if failed else cli.OK)
+    assert not launched and len(f.calls) == (0 if command == "not-run" else 1)
+    row = pe._ledger(root)[-1]
+    for key in ("event_id", "repo", "pr", "head"):
+        assert row[key] == event[key]
+    assert row["outcome"] == ("refused" if failed else "admitted")
+    assert row["auto_merge_execution"] == dict(kind=kind, before=before, command=command, after=after)
+    if after == "merged":
+        assert "as merge commit " + "b"*40 in row["detail"]
+    assert "secret-command-output" not in pe.ledger_path(root).read_text() + str(capsys.readouterr())
+
+
 def test_drain_absent_receipt_stays_pending_and_is_reoffered(store, tmp_path, monkeypatch):
     from test_ephemeral import _st
     root, panes, launched = store
@@ -1047,9 +1103,11 @@ def test_drain_absent_receipt_stays_pending_and_is_reoffered(store, tmp_path, mo
     assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
     assert event["event_id"] not in pe.settled(root)
     assert "auto_merge absent" in pe._ledger(root)[-1]["detail"]
+    assert pe._ledger(root)[-1]["auto_merge_execution"]["kind"] == "unknown"
     f.info.pop("auto_merge")
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert pe.settled(root)[event["event_id"]]["outcome"] == "admitted"
+    assert pe._ledger(root)[-1]["auto_merge_execution"]["kind"] == "observed-existing"
     assert len(f.calls) == 1  # The later read proves the first arm; no second mutation.
 
 
@@ -1382,3 +1440,116 @@ def test_budget_defers_policy_without_expiring_old_refusal(store, tmp_path, monk
     for _ in range(2):
         assert _st(root, *args) == cli.OK
         assert len(calls) == 1 and not launched
+
+
+@pytest.mark.parametrize("count,budget,repos", [(8, 12, 1), (40, 100, 1), (40, 100, 13)])
+def test_budget_rotates_past_busy_inventory_and_pending_heads(store, tmp_path, monkeypatch, count, budget, repos):
+    from test_ephemeral import _st
+    root, _, launched = store
+    events = [dict(event_id=pe.event_id("o/n", n, HEAD, "auto-merge"), repo="o/n", pr=n,
+                   head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+              for n in range(1, count + 1)]
+    history = [dict(events[0], repo=f"o/r{i}", event_id=pe.event_id(f"o/r{i}", 1, HEAD, "auto-merge"))
+               for i in range(1, repos)]
+    path = tmp_path / "events.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in history + events))
+    rows = [dict(Forge().info, number=e["pr"], mergeable_state="clean") for e in events]
+    calls = []
+
+    def request(endpoint):
+        if endpoint == "rate_limit":
+            return {"resources": {"core": {"remaining": 5000}}}
+        if "pulls?" in endpoint:
+            return rows if endpoint.startswith("repos/o/n/") else []
+        if "/pulls/" in endpoint:
+            if not endpoint.startswith("repos/o/n/"):
+                return {"state": "closed", "merged": False}
+            return rows[int(endpoint.split("/")[-1]) - 1]
+        if endpoint.endswith("/status"):
+            return {"state": "success"}
+        assert "/check-runs?" in endpoint
+        return {"check_runs": [], "total_count": 0}
+
+    def arm(a, repo, pr, head):
+        assert head == HEAD
+        calls.append(pr)
+        if pr != count:
+            if repos > 1:
+                # A costly hold can prevent every later action on this tick.
+                from shantytown.pr_drain_budget import active
+                while active.get().remaining:
+                    cli._gh_json(f"repos/o/n/pulls/{pr}")
+            raise eph.Refused("held")
+        return "enqueued", "verified queue entry"
+
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", request)
+    monkeypatch.setattr(cli, "_spawn_auto_merge", arm)
+    for _ in range(count + repos):
+        _st(root, "--drain-events", str(path), "--github-rest-budget", str(budget), "1000")
+    assert set(calls) == set(range(1, count + 1))
+    assert calls.count(count) == 1 and not launched
+    assert pe.settled(root)[events[-1]["event_id"]]["outcome"] == "admitted"
+
+
+def test_budget_gives_serial_pass_a_fresh_tick_after_exhaustion(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    from shantytown.pr_drain_budget import active
+    root, _, _ = store
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"),
+                                    repo="o/n", pr=7, head=HEAD, job="auto-merge", item="it-1",
+                                    reason="review-satisfied")) + "\n")
+    budgets = []
+    monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
+    monkeypatch.setattr(cli, "_drain_serial", lambda a: budgets.append(active.get().remaining))
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", lambda path:
+                        {"resources": {"core": {"remaining": 5000}}} if path == "rate_limit" else [])
+    for _ in range(2):
+        assert _st(root, "--drain-events", str(path), "--github-rest-budget", "1", "1000") == cli.CANNOT_TELL
+    assert budgets == [1] and not pe.settled(root)
+
+
+def test_multi_repo_budget_bounds_live_wait_even_when_first_action_exhausts_quota():
+    from shantytown.pr_drain_budget import Budget, Discovery, Exhausted, active
+
+    live = set(range(1713, 1753))
+    history = set(range(1, 202))
+    events = [dict(repo=f"o/{i:02}", pr=1, event_id=f"other-{i}") for i in range(12)]
+    events.extend(dict(repo="o/n", pr=n, event_id=str(n)) for n in history | live | {1753})
+    settled = {"1753": {"outcome": "admitted"}}
+    rows = [dict(Forge().info, number=n, mergeable_state="clean") for n in live | {1753, 1754}]
+    first_selection, first_action = {}, {}
+
+    def read(path):
+        budget.debit(lambda: {"resources": {"core": {"remaining": 5000}}})
+        return rows if path.startswith("repos/o/n/pulls?") else []
+
+    for tick in range(60):
+        budget = Budget(100, 1000)
+        token = active.set(budget)
+        try:
+            scan = Discovery(read)
+            scan.plan(events, settled, tick)
+            assert budget.remaining == 87 and scan.deferred
+            assert len(set(scan.selected)) == len(scan.selected) == 14
+            for repo, n in scan.selected:
+                first_selection.setdefault((repo, n), tick)
+                if repo == "o/n" and n not in history:
+                    for _ in range(3):
+                        read("detail")
+            # Even a held candidate that consumes every action read cannot
+            # deny another candidate its own first turn.
+            first_action.setdefault(scan.selected[0], tick)
+            with pytest.raises(Exhausted):
+                for _ in range(101):
+                    read("action")
+            assert budget.remaining == 0
+        finally:
+            active.reset(token)
+
+    assert max(first_selection["o/n", n] for n in live) < 50
+    assert max(first_action["o/n", n] for n in live) < 60
+    assert ("o/n", 1753) in first_action and ("o/n", 1754) in first_action
+    assert ("o/00", 1) in first_action

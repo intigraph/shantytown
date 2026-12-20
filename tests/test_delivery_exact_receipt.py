@@ -49,10 +49,13 @@ def receipt_seam(tmp_path, monkeypatch, request):
                 return CompletedProcess(cmd, 1, '', "error: unrecognized subcommand 'inbox'")
             if '--help' in args:
                 return CompletedProcess(cmd, 0, 'counted inbox', '')
+            if fault.get('timeout'):
+                return CompletedProcess(cmd, 1, '', 'HTTP 408 query timeout')
             values = [] if fault.get('hide_unread') else [
                 v for v in rows.values() if v.get('read_at') is None]
-            page = dict(messages=values, total=len(values), returned=len(values),
-                        has_more=False, to='worker', since='2026-01-01T00:00:00Z',
+            limit = int(args[args.index('--limit') + 1])
+            page = dict(messages=values[:limit], total=len(values), returned=min(limit, len(values)),
+                        has_more=len(values) > limit, to='worker', since='2026-01-01T00:00:00Z',
                         windows=[None])
             return CompletedProcess(cmd, 0, json.dumps(page), '')
         if args[1] == 'show':
@@ -146,3 +149,27 @@ def test_uncertain_exact_receipt_never_scans_or_acknowledges(receipt_seam, tmp_p
     assert records(tmp_path)[0]['pointer'] == 'msg-pointer-0'
     assert not any('list' in c and '--unread' not in c for c in commands)
     assert len([c for c in commands if 'show' in c]) == 1
+
+
+@pytest.mark.parametrize('receipt_seam', ['native'], indirect=True)
+@pytest.mark.parametrize('controlled', [False, True])
+@pytest.mark.parametrize('timeout', [False, True])
+def test_supervision_never_widens_a_partial_or_failed_page(receipt_seam, tmp_path, timeout, controlled):
+    rows, commands, fault, retain, observe = receipt_seam
+    fault.update(controlled=controlled, timeout=timeout)
+    for i in range(1200):
+        ident = f'msg-backlog-{i}'
+        rows[ident] = dict(id=ident, to='worker', text='unrelated')
+    retain()
+    with delivery.Custody(tmp_path, 'worker') as custody:
+        custody.begin('pending', 17.0)
+        custody.finish('queued')
+        rows['msg-tail'] = dict(id='msg-tail', to='worker', text='pending')
+    observe(QUEUED)
+    assert not any('list' in c for c in commands)
+    pages = [c for c in commands if 'inbox' in c and '--help' not in c]
+    assert len(pages) == 1 and pages[0][pages[0].index('--limit') + 1] == '50'
+    pending = next(r for r in records(tmp_path) if r['text'] == 'pending')
+    assert pending['state'] == 'queued' and not pending.get('pointer_state')
+    known = next(r for r in records(tmp_path) if r.get('pointer'))
+    assert known['state'] == ('queued' if timeout else 'acknowledged')

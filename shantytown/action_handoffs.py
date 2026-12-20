@@ -325,6 +325,13 @@ def observe(root, tracker, actor, body, **kwargs):
 def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox):
     from . import ephemeral, inbox_count_cache
     from .notify import agent_states
+    handoffs = Handoffs(root)
+    if not agents:
+        # No owner can match. Existing digests still need the normal read
+        # barrier before retrying delivery or retiring a receipt.
+        with handoffs.state() as data:
+            if not data.get('digest'):
+                return []
     projection = getattr(tracker, 'active_rows', None)
     answer = projection([a.name for a in agents]) if callable(projection) else None
     active = answer.exact() if answer is not None else fallback_active()
@@ -358,7 +365,7 @@ def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox):
             return None
         return not receipt.read
 
-    return Handoffs(root).sweep(agents, agent_states(agents, panes, runtime),
+    return handoffs.sweep(agents, agent_states(agents, panes, runtime),
                                 active, ephemeral.live(root), deliver, unread=unread, retire=retire)
 
 

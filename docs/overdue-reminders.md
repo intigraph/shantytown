@@ -55,7 +55,11 @@ projection, using an approved overdue control item.
 With `external_unlocks=true`, the same admitted sweep reconciles the selected
 Seeds producer before reading persistent pending events. An uncertain reconcile
 write leaves a retained fence and does not repeat the write automatically.
-Known overdue work can still notify when unlock evaluation is unknown. No
+Known overdue work can still notify when unlock evaluation is unknown.
+If the due read fails or is incomplete, the sweep processes only pending unlock
+events. It preserves overdue receipts and leaves mixed delivery attempts for
+reconciliation after recovery. A confirmed lapse appears in the owner's anchor
+or in administrator ranking when the owner is down. No
 legacy/foreign backend is substituted.
 
 The sender extracts the actual inbox receipt ID and verifies that exact item,

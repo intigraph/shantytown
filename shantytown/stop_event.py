@@ -649,7 +649,8 @@ def _bd_json(args: list[str], cwd: str | None, root=None, reg=None) -> list[dict
     return json.loads(r.stdout)
 
 
-def _haul_active(me: str, cwd: str | None, root=None, reg=None, *, held_asks=None, tracker=None) -> list[dict]:
+def _haul_active(me: str, cwd: str | None, root=None, reg=None, *, held_asks=None,
+                 tracker=None, resume=False) -> list[dict]:
     if root is not None:
         from .feed_check import _br_tracker
         tracker = tracker if tracker is not None else _br_tracker(root, reg)
@@ -660,7 +661,19 @@ def _haul_active(me: str, cwd: str | None, root=None, reg=None, *, held_asks=Non
                 values = rows.exact()
                 if held_asks is not None:
                     held_asks.extend(_owned_asks(me, values))
-                return _assigned_to(me, values)
+                active = _assigned_to(me, values)
+                if resume and active and callable(getattr(tracker, "plate_rows", None)):
+                    # Read the complete owner plate outside the display cache.
+                    # Dependency filtering can remove the true anchor, and haul
+                    # order alone must never promote a sibling in its place.
+                    from .br import plate_reader
+                    anchor = plate_reader(tracker, require_complete=True, owners=[me])(me)
+                    if anchor is None or anchor.status != "in_progress":
+                        return []
+                    active = [row for row in active if row["id"] == anchor.id]
+                    if active and active[0].get("revision") != anchor.revision:
+                        raise RuntimeError("anchor revision changed during haul")
+                return active
     # Only a backend without the native projection keeps the old CLI path.
     args = ["list", "--status", "in_progress", "--limit", "0"]
     values = _bd_json(args, cwd, root=root, reg=reg)
@@ -844,7 +857,7 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         if harness_name == "codex" and _haul_resume_waiting(root, me, tracker):
             return 0
         active = _haul_active(me, cwd, root=root, reg=reg, held_asks=held_asks,
-                              tracker=tracker)
+                              tracker=tracker, resume=harness_name == "codex")
         from .frozen import eligible
         active = eligible(active, root=root)
         from .feed_check import haul_filter
@@ -1240,6 +1253,37 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
     return "\n".join(lines)
 
 
+def pending_for_stop(root, events, me, role):
+    """Retire recorded lifecycle results before they can force a block.
+
+    A queued event can outlive the writer that routed it to the lead. Use
+    the job ledger, never the truncated message, and keep ambiguous events.
+    """
+    batch = list(events.pending(me))
+    if role != "lead" or not batch:
+        return batch
+    from . import ephemeral as eph
+
+    retired = set()
+    for event in batch:
+        if event.reason != eph.RESULT_REASON or not event.item:
+            continue
+        try:
+            rec = eph.read(root, event.frm)
+            if (rec and rec["name"] == event.frm and rec["item"] == event.item
+                    and rec["administrator"] != me
+                    and rec["result"]["verdict"] in eph.VERDICTS
+                    and rec["report_evidence"]["state"] == "posted"
+                    and rec["report_evidence"]["item"]
+                    and eph.lifecycle_route(rec) == eph.LIFECYCLE):
+                retired.add(event.id)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, eph.Refused):
+            continue
+    if retired:
+        events.drain(me, lambda e: e.id in retired)
+    return [event for event in batch if event.id not in retired]
+
+
 def discard_busy(events, me: str, busy: set, candidates=None) -> list:
     """Consume obsolete turn-boundary notices, preserving urgent events.
 
@@ -1507,15 +1551,18 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
     # default) unless SHANTY_RANKER=policy asks for Yupana/Quipu weighting.
     # Share one exact roster across event display and admin workflow. A failed
     # roster discovery stays UNKNOWN; it must not fan out into per-owner reads.
-    event_ids = frozenset()
+    event_ids = None
     try:
-        batch = tuple(events.pending(me))
+        role = reg.get(me).role
+        batch = pending_for_stop(root, events, me, role)
         event_ids = frozenset(event.id for event in batch)
         owners = {me, *(event.frm for event in batch)}
-        if reg.get(me).role == "administrator":
+        if role == "administrator":
             owners.update(agent.name for agent in reg.all().exact())
         plate = _plate_reader(root, require_complete=True, owners=sorted(owners))
     except (LookupError, OSError, PartialAnswer) as error:
+        if event_ids is None:
+            event_ids = frozenset(e.id for e in events.pending(me))
         failure = f"stop roster unreadable: {type(error).__name__}"
         print(failure, file=sys.stderr)
 

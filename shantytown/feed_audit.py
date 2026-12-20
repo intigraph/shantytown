@@ -9,12 +9,61 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import stat
 import time
 import uuid
 from pathlib import Path
 
 
 START_UNACKNOWLEDGED = "START_UNACKNOWLEDGED"
+
+
+def card_sessions(root, card):
+    """Mirror the launch home without rendering settings or touching login state."""
+    from .harness import CodexHarness
+    from .launched import FilesLaunches
+    from .session_storage import configured
+
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", card.name):
+        raise ValueError("invalid card name")
+    program = CodexHarness()
+    if program._remote_control(root):
+        storage = configured(root)
+        state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+        base = storage.root if storage else state / "shantytown/codex"
+        return base / card.name / "sessions"
+    base = root / "settings"
+    agent = base / program.agent_settings_name(card.name)
+    stamp = FilesLaunches(root / "launched").get(card.name)
+    # A role launch may still be running after per-agent settings appeared.
+    candidates = [agent]
+    if re.fullmatch(r"[A-Za-z0-9_-]+", card.role):
+        candidates.append(base / program.settings_name(card.role))
+    if stamp:
+        if card.role == "worker":
+            candidates.append(base / program.settings_name("lead"))
+        candidates = [p for p in candidates if p.absolute() == Path(stamp.settings).absolute()]
+    for path in candidates:
+        if path.is_file() or (path.parent / "sessions").is_dir():
+            return path.parent / "sessions"
+    return None
+
+
+def card_turn_starts(root, cards):
+    from .ephemeral import is_ephemeral_name
+    found = set()
+    for card in cards:
+        if is_ephemeral_name(card.name):
+            continue
+        try:
+            sessions = card_sessions(root, card)
+            if sessions is None or sessions.resolve() != sessions.absolute():
+                continue
+            found.update(pair for pair in codex_turn_starts(sessions) if pair[1] == card.name)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+    return found
 
 
 def codex_turn_starts(session_root: Path, *, max_age_s: float = 3600,
@@ -25,15 +74,23 @@ def codex_turn_starts(session_root: Path, *, max_age_s: float = 3600,
     task_started event and a UserMessage carrying the marker.
     """
     found: set[tuple[str, str]] = set()
+    # A busy session store must not turn a single look into a wait loop.
+    deadline = time.monotonic() + 0.25
     for path in Path(session_root).glob("**/*.jsonl"):
+        if time.monotonic() >= deadline:
+            break
         turns: set[str] = set()
         messages: list[tuple[str, str]] = []
         try:
-            if time.time() - path.stat().st_mtime > max_age_s:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or time.time() - info.st_mtime > max_age_s:
                 continue
-            with path.open("rb") as f:
-                f.seek(max(0, path.stat().st_size - tail_bytes))
-                data = f.read().decode("utf-8", errors="ignore")
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as f:
+                if not os.path.samestat(info, os.fstat(fd)):
+                    continue
+                f.seek(max(0, info.st_size - tail_bytes))
+                data = f.read(tail_bytes).decode("utf-8", errors="replace")
             lines = data.splitlines()
         except OSError:
             continue
@@ -42,20 +99,25 @@ def codex_turn_starts(session_root: Path, *, max_age_s: float = 3600,
                 row = json.loads(line)
             except (TypeError, ValueError):
                 continue
-            payload = row.get("payload") or {}
+            if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
+                continue
+            payload = row["payload"]
+            if not isinstance(payload.get("turn_id"), str):
+                continue
             if row.get("type") == "event_msg" and payload.get("type") == "task_started":
                 if payload.get("turn_id"):
                     turns.add(payload["turn_id"])
             item = payload.get("item") or {}
             if (row.get("type") == "event_msg"
                     and payload.get("type") == "item_completed"
-                    and item.get("type") == "UserMessage"):
-                text = "\n".join(str(c.get("text", "")) for c in item.get("content", []))
+                    and isinstance(item, dict) and item.get("type") == "UserMessage"
+                    and isinstance(item.get("content"), list)):
+                text = "\n".join(c["text"] for c in item["content"]
+                                 if isinstance(c, dict) and isinstance(c.get("text"), str))
                 messages.append((payload.get("turn_id", ""), text))
         for turn_id, text in messages:
             if turn_id not in turns:
                 continue
-            import re
             for serve_id, worker in re.findall(
                     r"\[st serve:([0-9A-Za-z_.-]+) worker:([0-9A-Za-z_.-]+)\]", text):
                 found.add((serve_id, worker))
@@ -126,37 +188,33 @@ class FeedAudit:
         except FileNotFoundError:
             return True
 
-    def reconcile_turn_starts(self, receipts: set[tuple[str, str]], *, now=None,
+    def reconcile_turn_starts(self, receipts, *, now=None,
                               timeout_s: float = 30.0, receipt_workers=None) -> list[str]:
         """Advance input_sent serves from Codex evidence; name timed-out serves."""
         now = time.time() if now is None else now
-        latest: dict[str, dict] = {}
-        try:
-            for line in self.path.read_text(encoding="utf-8").splitlines():
-                try:
-                    row = json.loads(line)
-                except (TypeError, ValueError):
-                    continue
-                if row.get("serve_id"):
-                    latest[row["serve_id"]] = row
-        except OSError:
+        latest = {row["serve_id"]: row for row in self.rows() if row.get("serve_id")}
+        pending = [row for row in latest.values()
+                   if row.get("state") in ("input_sent", START_UNACKNOWLEDGED)
+                   and (receipt_workers is None or row.get("worker") in receipt_workers)
+                   and self._current_lifecycle(row)]
+        if not pending:
             return []
+        if callable(receipts):
+            receipts = receipts({row["worker"] for row in pending})
         unacked = []
-        for serve_id, row in latest.items():
+        for row in pending:
+            serve_id = row["serve_id"]
             state = row.get("state")
             worker = row.get("worker", "")
-            if not self._current_lifecycle(row):
-                continue
-            if receipt_workers is not None and worker not in receipt_workers:
-                continue
-            if state == "input_sent" and (serve_id, worker) in receipts:
+            expired = now - float(row.get("at", now)) >= timeout_s
+            if state == "input_sent" and not expired and (serve_id, worker) in receipts:
                 self.record(row.get("window_id", ""), leg="receipt",
                             backend=row.get("backend", ""), worker=worker,
                             item=row.get("item", ""), acted_on=True,
                             serve_id=serve_id, state="turn_started",
                             retry_of=row.get("retry_of", ""),
                             reason="Codex task_started + matching UserMessage marker")
-            elif state == "input_sent" and now - float(row.get("at", now)) >= timeout_s:
+            elif state == "input_sent" and expired:
                 self.record(row.get("window_id", ""), leg="receipt",
                             backend=row.get("backend", ""), worker=worker,
                             item=row.get("item", ""), refused=True,
@@ -164,7 +222,8 @@ class FeedAudit:
                             retry_of=row.get("retry_of", ""),
                             reason="no matching Codex task_started receipt before deadline")
                 unacked.append(serve_id)
-            elif state == START_UNACKNOWLEDGED and (serve_id, worker) in receipts:
+                state = START_UNACKNOWLEDGED
+            if state == START_UNACKNOWLEDGED and (serve_id, worker) in receipts:
                 self.record(row.get("window_id", ""), leg="receipt",
                             backend=row.get("backend", ""), worker=worker,
                             item=row.get("item", ""), refused=True,

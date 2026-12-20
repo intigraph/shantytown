@@ -1447,6 +1447,15 @@ def test_census_advances_every_pass_despite_rotation_and_spent_budget(tmp_path, 
                            now=observed[-1], release=False)
         return []
     monkeypatch.setattr(stranded_adapter, "sweep", census)
+    from shantytown import duty_metrics, idle_work, notify
+    published = []
+    def idle_sweep(self, agents):
+        idle_work.observe(tmp_path, {}, None, None, push=None, log=None, now=clock["t"])
+        return []
+    def publish(root):
+        published.append(idle_work.metrics(root, now=clock["t"]))
+    monkeypatch.setattr(notify.IdleFleetAlerter, "sweep", idle_sweep)
+    monkeypatch.setattr(duty_metrics, "publish", publish)
     rotation = tmp_path / "notify" / "tend-sweep-rotation.json"
     rotation.parent.mkdir()
     rotation.write_text(json.dumps({"version": 1, "next": "cycle-requests"}))
@@ -1456,6 +1465,8 @@ def test_census_advances_every_pass_despite_rotation_and_spent_budget(tmp_path, 
     for _ in range(3):
         clock["t"] += 900  # elapsed time between scheduled passes
         cli._tend_once(args)
+        assert len(published) == len(timestamps) + 1
+        assert f"shantytown_crew_idle_ready_timestamp_seconds {clock['t']}" in published[-1]
         report = json.loads((tmp_path / "duties" / "report.json").read_text())
         timestamps.append(report["checked_at"])
         assert report["complete"] is False
@@ -1505,3 +1516,66 @@ def test_busy_admission_census_only(tmp_path, monkeypatch, role, result):
     assert len(locks) == 1
     assert calls == ([] if result in {"dry-run", "non-owner", "off"} else [root])
     assert rc == (cli.REFUSED if result == "failed" else cli.CANNOT_TELL)
+
+
+def test_busy_admission_observes_idle_before_publication(tmp_path, monkeypatch, settings):
+    from shantytown import busy_wait, feed_check, fleet_governor, idle_work, stranded_adapter
+
+    root = _roster(tmp_path, {"w": {"role": "worker", "pane": "p-w"}})
+    panes = _Panes({"p-w": IDLE}, {"p-w": _wired(settings)})
+    monkeypatch.setattr(cli, "Tmux", lambda *a, **k: panes)
+    monkeypatch.setattr(cli, "_spawn_reap", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_runtime", lambda *a: _Runtime())
+    monkeypatch.setattr(cli, "runs_fleet_sweeps", lambda cfg: True)
+    monkeypatch.setenv("SHANTY_STRANDED_WORK", "release")
+    monkeypatch.setattr(tend_mod.Tender, "pass_over", lambda *a, **k: pytest.fail("launch"))
+    monkeypatch.setattr(idle_work, "clear_panels", lambda *a: pytest.fail("panel recovery"))
+    monkeypatch.setattr(feed_check, "bd_claim", lambda *a, **k: pytest.fail("claim"))
+
+    def busy(*args, **kwargs):
+        raise fleet_governor.AdmissionUnavailable("busy")
+
+    def read(source, rows):
+        if source == unavailable:
+            raise ValueError("unavailable")
+        return rows
+
+    monkeypatch.setattr(fleet_governor, "admission_lock", busy)
+    monkeypatch.setattr(busy_wait, "rows", lambda *a: read("occupancy", []))
+    monkeypatch.setattr(feed_check, "tend_active", lambda *a: read("active", []))
+    ready = [dict(id="work", assignee="w", status="open", priority=2)]
+    monkeypatch.setattr(feed_check, "tend_ready", lambda *a: read("ready", ready))
+    published = []
+
+    def census(root, registry, tracker, panes, inbox, *, census_only):
+        assert census_only and inbox is None
+        published.append(idle_work.metrics(root, now=now))
+
+    monkeypatch.setattr(stranded_adapter, "sweep", census)
+    monkeypatch.setattr(cli.time, "time", lambda: now)
+    args = _Args(root, backend="files")
+    path = root / "notify/idle-work.json"
+    unavailable = None
+    for now in (1000, 1720, 2620):
+        assert cli._tend_once(args) == cli.CANNOT_TELL
+        assert f"idle_ready_timestamp_seconds {now}\n" in published[-1]
+    assert "idle_ready_crew_seconds_24h 1620\n" in published[-1]
+    assert "idle_ready_coverage_seconds_24h 1620\n" in published[-1]
+    assert json.loads(path.read_text())["agents"]["w"]["paged"] is False
+    assert not (root / "notify/idle_fleet.json").exists()
+    assert not (root / "logs/feed-audit.jsonl").exists()
+
+    previous = path.read_bytes()
+    for now, unavailable in ((2900, "pane"), (3000, "active"), (3520, "ready"),
+                             (3521, "occupancy")):
+        panes._screens["p-w"] = "" if unavailable == "pane" else IDLE
+        assert cli._tend_once(args) == cli.CANNOT_TELL
+        assert path.read_bytes() == previous
+    assert published[-2] == published[-3] and published[-1] == ""
+
+    unavailable = None
+    ready.clear()
+    now = 3600
+    assert cli._tend_once(args) == cli.CANNOT_TELL
+    assert json.loads(path.read_text())["samples"][-1] == [3600, 0]
+    assert "idle_ready_coverage_seconds_24h 1620\n" in published[-1]

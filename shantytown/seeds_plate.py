@@ -15,6 +15,7 @@ from urllib.parse import quote, urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from .item_status import ITEM_STATUSES, KNOWN_STATUSES, NONTERMINAL, OWNER_STATUSES, PLATE_STATUSES, REVIEW_WAITS
 from .answer import Answer
 from . import operator_policy
 from .owner_display_cache import shared_owner_display
@@ -268,8 +269,7 @@ def closed_status(proof, identifier: str, *, timeout: int = 30) -> Answer[bool]:
         if len(rows) != 1 or rows[0].get("graph") not in graphs:
             raise ValueError("condition status absent or ambiguous")
         row = rows[0]
-        if row.get("id") != identifier or row.get("status") not in (
-                "open", "hooked", "in_progress", "blocked", "deferred", "closed"):
+        if row.get("id") != identifier or row.get("status") not in ITEM_STATUSES:
             raise ValueError("condition identity or status unsupported")
         return Answer.complete_read(row["status"] == "closed", how=how)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
@@ -355,8 +355,7 @@ def closed_statuses(proof, identifiers, *, timeout: int = 30) -> dict[str, bool 
                 if len(found) != 1:
                     continue
                 row = found[0]
-                if row.get("id") == identifier and row.get("status") in (
-                        "open", "hooked", "in_progress", "blocked", "deferred", "closed"):
+                if row.get("id") == identifier and row.get("status") in ITEM_STATUSES:
                     verdicts[identifier] = row["status"] == "closed"
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             pass  # This batch stays UNKNOWN; the other batches remain independent.
@@ -367,7 +366,6 @@ def closed_statuses(proof, identifiers, *, timeout: int = 30) -> dict[str, bool 
 #: been cut short, so every parent in it is UNKNOWN rather than undercounted.
 CHILD_ROW_LIMIT = 500
 CHILD_BATCH = 25
-_ITEM_STATUSES = ("open", "hooked", "in_progress", "blocked", "deferred", "closed")
 
 
 @declared_read_operation("velocity-open-children")
@@ -428,7 +426,7 @@ def open_children(proof, parents, *, limit: int = CHILD_ROW_LIMIT,
             for identifier in batch:
                 children = statuses[identifier].values()
                 if present[identifier] != 1 or any(
-                        len(found) != 1 or next(iter(found)) not in _ITEM_STATUSES
+                        len(found) != 1 or next(iter(found)) not in ITEM_STATUSES
                         for found in children):
                     continue
                 verdicts[identifier] = sum(1 for found in children if found != {"closed"})
@@ -481,7 +479,7 @@ def _unsupported_owner_branches(proof, agent):
                    for term in _owner_terms(agent)]
     if not clauses:
         return []
-    known = '("open", "hooked", "in_progress", "blocked", "deferred", "closed", "tombstone")'
+    known = "(" + ", ".join(map(json.dumps, KNOWN_STATUSES)) + ")"
     if not isinstance(agent, tuple):
         # aegis-ygz F1: one arm per graph. The owner spellings bind through
         # VALUES, and the two refusal conditions (an unknown status with no
@@ -696,19 +694,18 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
         branches = []
         for g in graphs:
             statuses = (
-                ("open", "hooked", "in_progress", "blocked", "deferred")
-                + (("closed",) if include_closed else ()) if messages_only else
-                ("hooked", "in_progress", "open", "blocked")
+                (ITEM_STATUSES if include_closed else NONTERMINAL) if messages_only else
+                OWNER_STATUSES
                 if decision or (plate_owners is not None and capacity) else
-                ("hooked", "in_progress", "open") if plate_owners is not None else
+                PLATE_STATUSES if plate_owners is not None else
                 ("in_progress",) if active_only else
                 ("open", "in_progress")
                 if agent is None
-                else ("hooked", "in_progress", "open", "blocked") if capacity
-                else ("hooked", "in_progress", "open")
+                else OWNER_STATUSES if capacity
+                else PLATE_STATUSES
             )
-            if include_deferred:
-                statuses = (*statuses, "deferred")
+            if include_deferred and not active_only:
+                statuses = tuple(dict.fromkeys((*statuses, *REVIEW_WAITS, "deferred")))
             terms = (
                 [None]
                 if agent is None and feed_owners is None
@@ -874,16 +871,7 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
                 or (feed_owners is not None and plate_owners is None and not active_only
                     and (not isinstance(row.get("issue_type"), str)
                          or not row["issue_type"]))
-                or row["status"]
-                not in (
-                    "open",
-                    "hooked",
-                    "in_progress",
-                    "blocked",
-                    "deferred",
-                    "closed",
-                    "tombstone",
-                )
+                or row["status"] not in KNOWN_STATUSES
                 or subject != SEEDS + "item/" + quote(row["id"], safe="")
             ):
                 raise ValueError("incomplete or unsupported plate candidate")
@@ -1507,7 +1495,7 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
             proof.quipu_url, graphs, set(selected), DEFERRED_MEMBERSHIP,
             left("certification"), urlopen)
         finish("certify", "validate")
-        statuses = (("closed", "tombstone", "deferred", "open", "blocked", "in_progress")
+        statuses = (("closed", "tombstone", "deferred", "open", "blocked", "in_progress", *REVIEW_WAITS)
                     if target_ids is not None else
                     ("deferred", "open", "blocked", "in_progress") if include_asks else
                     ("deferred", "open"))
@@ -1695,7 +1683,7 @@ def external_blocked_ids(proof, owner: str | None, rows: list[dict], *, timeout:
                 f'?s a <{SCHEMA}Action> ; <{SCHEMA}identifier> ?id . '
                 + blocked_on_pattern('?s', '?blocker')
                 + f'?blocker a <{SCHEMA}Action> ; <{SEEDS}ontology/status> ?bs . '
-                + 'FILTER(?bs IN ("open","hooked","in_progress","blocked","deferred")) '
+                + f'FILTER(?bs IN ({",".join(map(json.dumps, NONTERMINAL))})) '
                 + 'FILTER NOT EXISTS { '
                 + f'?blocker <{SEEDS}ontology/status> ?otherStatus . FILTER(?otherStatus != ?bs) '
                 + '} '

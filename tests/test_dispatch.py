@@ -697,3 +697,17 @@ def test_send_interruption_retains_pending_attempt_before_any_assignment(world, 
         d.go('item-1', 'ellie')
     assert tracker.updates == 0
     assert tracker.get('item-1').assignee is None
+
+
+@pytest.mark.parametrize("status", ["in_review", "awaiting_acceptance"])
+def test_review_wait_refuses_dispatch_and_repool(world, status):
+    from shantytown.dispatch import Blocked, RepoolRefused
+
+    dispatcher, tracker, panes = world
+    tracker.update("item-1", assignee="kelly", status=status)
+    tracker.updates = 0
+    with pytest.raises(Blocked, match=status):
+        dispatcher.go("item-1", "ellie", reassign=True)
+    with pytest.raises(RepoolRefused, match=status):
+        dispatcher.repool("item-1")
+    assert not panes.sent and tracker.updates == 0

@@ -63,3 +63,55 @@ def test_native_active_projection_observes_blocker_closure_each_pass(monkeypatch
     import pytest
     with pytest.raises(ValueError, match="dependency proof"):
         t.haul_active_rows("worker")
+
+
+@pytest.mark.parametrize("case", ["blocked", "next", "live", "wake", "stale", "partial", "prose"])
+def test_codex_resume_requires_current_owner_plate(case, tmp_path, monkeypatch, capsys):
+    from shantytown import ephemeral, quiet_waits
+    from shantytown.protocols import Agent
+    from test_haul import _Reg, _Panes, _bd
+
+    card = Agent(name="worker", role="worker", pane="p", harness="codex")
+    other = dict(id="older", title="other", assignee="worker", status="in_progress",
+                 priority=2, revision=1, notes="CI/review wait until completion")
+    top = dict(other, id="top", title="current", priority=0, revision=4)
+    if case == "wake":
+        top["notes"] = "resume_when: ci-terminal:github/example/project@" + "a" * 40
+        monkeypatch.setattr(quiet_waits, "evaluate", lambda *a, **kw: [])
+    if case == "live":
+        ephemeral.write(tmp_path, dict(name="eph-task-123456", item="top", job="task",
+                                       state="live"))
+    active = [other]
+    if case not in ("blocked", "next"):
+        active.append(dict(top, revision=3 if case == "stale" else 4))
+
+    def plate(owner):
+        assert owner == "worker"
+        if case == "partial":
+            return Answer.capped([other], how="fixture", caveat="incomplete")
+        return Answer.complete_read([other, top], how="fixture")
+
+    tracker = SimpleNamespace(plate_rows=plate, haul_active_rows=lambda owner:
+                              Answer.complete_read(active, how="fixture"))
+    monkeypatch.setattr(feed_check, "_br_tracker", lambda *a: tracker)
+    claims = []
+    ready = [dict(other, id="next", status="open")] if case in ("next", "partial", "stale") else []
+    _bd(monkeypatch, ready=ready, claims=claims)
+
+    def stop():
+        stop_event._haul(_Reg([card]), _Panes(), "worker", tmp_path)
+        return capsys.readouterr().out
+
+    result = stop()
+    assert claims == (["next"] if case == "next" else [])
+    if case == "next":
+        assert "next" in result and "HAUL RESUME" not in result
+    elif case == "prose":
+        assert "HAUL RESUME: top" in result
+    else:
+        assert not result
+    if case == "wake":
+        monkeypatch.setattr(quiet_waits, "evaluate", lambda *a, **kw: [
+            SimpleNamespace(bead="top", met=True, read_error=False, untestable="")])
+        assert "HAUL RESUME: top" in stop()
+        assert not stop()

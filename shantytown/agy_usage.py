@@ -6,7 +6,6 @@ be exhausted while the general Gemini bucket still reports 100% remaining.
 from __future__ import annotations
 
 import json
-import math
 import subprocess
 import time
 from datetime import datetime
@@ -25,7 +24,8 @@ class AgyUsageReader:
         if result.returncode != 0:
             raise ValueError('agy quota command failed')
         data = json.loads(result.stdout)
-        if data.get('status') != 'SUCCESS' or data.get('num_turns') != 0:
+        turns = data.get('num_turns')
+        if data.get('status') != 'SUCCESS' or type(turns) is not int or turns != 0:
             raise ValueError('agy quota response is not a zero-turn success')
         command = data.get('command') or {}
         if command.get('name') != 'usage':
@@ -33,19 +33,23 @@ class AgyUsageReader:
         groups = [g for g in command['data']['groups'] if g.get('name') == self.limit_id]
         if len(groups) != 1:
             raise ValueError('agy quota group absent or ambiguous')
+        now = self.now()
         readings = {}
         for b in groups[0]['buckets']:
             window = {'5h': FIVE_HOUR, 'weekly': SEVEN_DAY}.get(b.get('window'))
             if window is None or window in readings:
                 raise ValueError('agy quota window unsupported or duplicated')
             fraction = b.get('remaining_fraction')
-            if type(fraction) not in (float, int) or not math.isfinite(fraction) or not 0 <= fraction <= 1:
+            if type(fraction) not in (float, int) or not 0 <= fraction <= 1:
                 raise ValueError('agy remaining quota malformed')
             stamp = b.get('reset_time')
             if not isinstance(stamp, str) or not stamp.endswith('Z'):
                 raise ValueError('agy reset timestamp malformed')
             reset = datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
-            readings[window] = Reading(pct=(1-fraction)*100, at=self.now(), ok=True,
+            # A fresh invocation can return a bucket from the previous period.
+            if reset <= now:
+                raise ValueError('agy quota window expired')
+            readings[window] = Reading(pct=(1-fraction)*100, at=now, ok=True,
                                       reset_at=reset, source='agy_usage', limit_id=self.limit_id)
         if not readings:
             raise ValueError('agy quota has no usable windows')
@@ -55,7 +59,7 @@ class AgyUsageReader:
         from .governor import Reading
         try:
             return self._read()
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        except (OSError, OverflowError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
             return {self.window: Reading(ok=False, source='agy_usage',
                                         error='agy quota could not be verified', limit_id=self.limit_id)}
 

@@ -48,10 +48,10 @@ Native metadata and the target receipt remain limited to 2 MiB each. Unrelated
 preceding events are skipped in bounded chunks, preserving physical line numbers;
 the archive and traversal remain limited to 256 MiB.
 
-The receipt is a JSON object with exactly these fields. Include `lane` only
-when the original reservation includes it, copying its value; refill records the
-served lane in every reservation it writes. Reconcile compares the reservation's
-item, time and lane exactly, so a missing, extra or different lane refuses.
+Copy the reservation's `item` and use its `at` value for `pending_at`.
+Include the served `lane` (`now`, `next` or `later`) exactly as recorded.
+Omit `lane` only for a legacy reservation without one. Reconcile refuses a
+missing, extra or different lane and leaves the reservation in place.
 
 ```json
 {
@@ -77,7 +77,8 @@ assistant message, wrong hash, conflicting audit or changed reservation refuses.
 Other harnesses have no implicit compatibility fallback.
 
 Apply takes the existing refill lock followed by the normal composer-custody
-lock. It durably appends a prepared audit with the original UNKNOWN custody and
+lock. Only custody still in its uncertain `unknown` or `queued` state qualifies.
+Apply durably appends a prepared audit with that original custody and
 reservation before recording the proven delivery and removing only its matching
 reservation. `refill/reconciliations.jsonl` remains append-only. The original
 observation journal and other workers' reservations remain unchanged. Repeating

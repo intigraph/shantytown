@@ -48,7 +48,10 @@ def test_closed_messages_anchors_and_decisions_do_not_occupy_capacity(change):
 
 @pytest.mark.parametrize('value', [True,'not-a-date','2026-10-15T17:45:00'])
 def test_ambiguous_dates_are_unknown_not_spare_capacity(value):
-    assert busy_wait.from_rows([row(defer_until=value)], ['worker'], now=NOW) == {'worker'}
+    values = [row(defer_until=value)]
+    assert busy_wait.from_rows(values, ['worker'], now=NOW) == {'worker'}
+    with pytest.raises(ValueError, match="occupancy UNKNOWN"):
+        busy_wait.from_rows(values, ['worker'], now=NOW, strict=True)
 
 
 @pytest.mark.parametrize('stamp', [None, '2026-11-06', 'not-a-date'])

@@ -33,12 +33,13 @@ import os
 import subprocess
 from dataclasses import dataclass
 
+from .item_status import PLATE_STATUSES
 from .br import BrTracker, _failure_reason
 from . import operator_policy
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
 from .protocols import ExternalGateConflict, WorkItem
-from .inbox import MESSAGE_PREFIXES, is_message, is_board_message, is_unworkable
+from .inbox import MESSAGE_PREFIXES, NATIVE_INBOX_LIMIT, is_message, is_board_message, is_unworkable
 
 #: Backends served by a br-compatible CLI. A site that asks "is this a tracker
 #: with plates, comments and hauls" asks THIS, so a new name cannot be missed in
@@ -486,19 +487,23 @@ class SdTracker(BrTracker):
         return read(proof.quipu_url, proof.graph, recipient, legacy_read,
                     self.timeout, fetch, counted=True)
 
-    def message_inbox(self, to: str, *, limit: int = 100):
-        """Counted live page, or None when the compatibility reader is needed.
-
-        The page matches the 100-row budget of the bounded inbox view, so a
-        plain `st inbox` listing is served by this one read and never widens.
-        """
+    def supports_message_inbox(self) -> bool:
         if getattr(self, '_message_inbox_supported', None) is None:
             probe = self._bd('msg', 'inbox', '--help')
             reason = _failure_reason(probe)
             if probe.returncode and "unrecognized subcommand 'inbox'" not in reason:
                 raise RuntimeError(f'sd msg inbox probe UNKNOWN: {reason}')
             self._message_inbox_supported = probe.returncode == 0
-        if not self._message_inbox_supported:
+        return self._message_inbox_supported
+
+    def message_inbox(self, to: str, *, limit: int = NATIVE_INBOX_LIMIT):
+        """Counted live page, or None when the compatibility reader is needed.
+
+        Smaller pages still carry the full unread count.
+        """
+        if type(limit) is not int or not 1 <= limit <= NATIVE_INBOX_LIMIT:
+            raise ValueError(f'inbox limit must be 1..{NATIVE_INBOX_LIMIT}')
+        if not self.supports_message_inbox():
             return None
         result = self._bd('msg', 'inbox', '--to', to, '--limit', str(limit), '--json')
         if result.returncode:
@@ -1180,7 +1185,7 @@ class SdTracker(BrTracker):
             owners = {agent, agent.split("/")[-1]}
             own = [row for row in rows if row.get("assignee") in owners]
             self._roster_capacity[agent] = Answer.complete_read(own, how=answer.how)
-            plate = [row for row in own if row["status"] != "blocked"]
+            plate = [row for row in own if row["status"] in PLATE_STATUSES]
             self._roster_answers[agent] = Answer.complete_read(plate, how=answer.how)
             self._plate_projection_candidates[agent] = plate
         candidates = [row for row in drop_parked(rows) if row["status"] == "open"]
@@ -1224,7 +1229,7 @@ class SdTracker(BrTracker):
             full = owner_rows(self.prove_store(), agent, timeout=self.timeout, decision=True)
             self._decision_candidates[agent] = full
             answer = (Answer.complete_read([row for row in full.exact()
-                      if row["status"] in ("hooked", "in_progress", "open")], how=full.how)
+                      if row["status"] in PLATE_STATUSES], how=full.how)
                       if full.complete else full)
             if answer.complete:
                 self._plate_projection_candidates[agent] = answer.exact()

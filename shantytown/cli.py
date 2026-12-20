@@ -4627,21 +4627,36 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
     return note, ""
 
 
-def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
-    """st posts an attended review's ONE verdict comment (aegis-e579 B).
+def _public_review_body(rec, verdict, head, summary):
+    """Only reviewer findings can cross from the private report to the forge."""
+    from . import publication_text
+    findings = summary.strip()
+    # The bound job and item are private even without a deployment denylist.
+    for key in ("name", "item"):
+        if value := rec.get(key):
+            findings = re.sub(re.escape(value), publication_text.REDACTED, findings, flags=re.I)
+    try:
+        cleaned, _ = publication_text.redact([("findings", findings)])
+        findings = cleaned[0][1]
+    except publication_text.Refused:
+        # An unavailable scrub must neither leak text nor prevent a blocking review.
+        findings = publication_text.REDACTED
+    if verdict == "request-changes":
+        findings = findings[:20000]
+    heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
+    return f"{heading} at head {head}\n\n{findings}\n\nIndependent review by st.\n"
 
-    The job has no write channel of its own; st fixes the repo, PR and argv,
-    and the body comes only from the job's stdin summary. Returns
-    (comment_url_or_empty, note_for_summary)."""
+
+def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
+    """Post the attended verdict and return its URL and private report note."""
     import subprocess
     run = run or subprocess.run
-    heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
-    body = (f"{heading} at head {head}\n\n{summary.strip()}\n\n"
-            f"Independent review by ephemeral job {rec['name']} for {rec.get('item')}.\n")
+    body = _public_review_body(rec, verdict, head, summary)
     if rec.get("forge") == "forgejo":
         try:
             result = _lifecycle_api(rec)(f"repos/{rec['repo']}/issues/{int(rec['pr'])}/comments", {"body": body})
-            return result.get("html_url", ""), "forge verdict comment posted"
+            url = result.get("html_url", "")
+            return url, f"forge verdict comment posted {url}".rstrip()
         except (ValueError, OSError) as error:
             return "", "forge verdict comment acknowledgement UNKNOWN: " + type(error).__name__
     try:
@@ -4695,8 +4710,8 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
     run = run or subprocess.run
     repo, pr = rec["repo"], int(rec["pr"])
     notes, problems = [], []
-    body = (f"{_CHANGES_REVIEW_MARK}\nREQUEST CHANGES at head {head}\n\n"
-            f"{summary.strip()[:20000]}\n")
+    body = _CHANGES_REVIEW_MARK + "\n" + _public_review_body(
+        rec, "request-changes", head, summary)
     review, error = _spawn_gh_write(
         ["-X", "POST", f"repos/{repo}/pulls/{pr}/reviews"],
         {"event": "REQUEST_CHANGES", "commit_id": head, "body": body}, run)
@@ -5010,8 +5025,9 @@ def _spawn_review_mode(a, repo, *, reader=None, pr=None, head=None, gh=None, det
     return mode
 
 
-def _spawn_record_landing(root, name, outcome):
-    """Keep the APPROVE's arm outcome in the job record. Never raises.
+def _spawn_record_landing(root, name, outcome, *, field="landing"):
+    """Keep the APPROVE's arm outcome (or a refused fix round, under `field`)
+    in the job record. Never raises.
 
     It lived only in the result summary, so when the item comment failed the
     record could not say whether the arm ran or why it refused.
@@ -5021,7 +5037,7 @@ def _spawn_record_landing(root, name, outcome):
         with eph.lock(root):
             current = eph.read(root, name)
             if current is not None:
-                current["landing"] = outcome
+                current[field] = outcome
                 eph.write(root, current)
     except Exception:  # noqa: BLE001 - recording never costs the job its report
         pass
@@ -6043,7 +6059,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             summary = _spawn_summary(a)
             if not summary.strip():
                 raise eph.Refused("--report needs a nonempty summary; use --summary '<summary>' directly")
+            # Signing receipts and transport errors belong only on the item.
+            findings = summary
             evidence = a.evidence
+            if evidence and job.get("job") == "review" and a.verdict in ("approve", "request-changes"):
+                summary = summary.rstrip() + f"\n\nverdict comment {evidence}"
             if attended and a.verdict in ("approve", "request-changes") and not evidence:
                 evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
                 if posted:
@@ -6064,10 +6084,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     value for value in (note, problem) if value)).strip()
             landing = None
             if job.get("job") == "review" and a.verdict == "request-changes":
-                notes, refused = _spawn_request_changes(job, a.head, summary)
+                notes, refused = _spawn_request_changes(job, a.head, findings)
                 summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else [])]).strip()
                 if refused:
                     problem = "; ".join(p for p in (problem, refused) if p)
+                    # A refused fix round needs a decision, so this result
+                    # still reaches a lead (eph.lifecycle_route).
+                    _spawn_record_landing(a.root, me, refused[:300], field="lifecycle_refusal")
             if job.get("job") == "review" and a.verdict == "approve":
                 cleared, uncleared = _spawn_clear_own_changes(job, a.head)
                 if cleared or uncleared:
@@ -7661,7 +7684,18 @@ def _drain_serial(a):
         verified = cfg.ephemeral.require_verified_identity
         eph.authority(_spawn_actor(require_verified=verified), lambda name: registry.get(name).role,
                       require_verified=verified, admit=eph.JOB_MANAGERS)
-        return _spawn_auto_merge(a, repo, row["pr"], row["head"], serial_selected=selected)
+        from .pr_auto_merge import capture_execution
+        with capture_execution() as execution:
+            state, receipt = _spawn_auto_merge(a, repo, row["pr"], row["head"], serial_selected=selected)
+        if state in {"auto-merge", "enqueued", "merged"}:
+            from . import pr_events as pe
+            # The ranked pass can run many ticks after the original decision.
+            for event in pe.settled(a.root).values():
+                if (event["outcome"] == "approved-waiting"
+                        and pe.scope(event) == (repo, row["pr"]) and event["head"] == row["head"]):
+                    pe.settle(a.root, event, "admitted", time.time(), receipt,
+                              execution=execution.receipt(state))
+        return state, receipt
 
     serial.drain(a.root, arm=arm,
                  machine=lambda witness: serial.machine_read(gh=_gh_json, run=subprocess.run,
@@ -7923,13 +7957,38 @@ def _drain_events(a, discovery=None) -> int:
         from . import pr_triage
         pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
                    and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
+        serial_first = False
+        order = {}
+        if discovery:
+            from . import serial_landing
+            from .pr_drain_budget import next_tick
+            tick = next_tick(pe.ledger_path(a.root).with_suffix(".tick"), preview=a.dry_run)
+            if serial_landing.automatic():
+                tick, serial_first = divmod(tick, 2)
+                if serial_first:
+                    _drain_serial(a)
+        settled = pe.settled(a.root)
+        if discovery:
+            discovery.plan(pr_only, settled, tick)
+            order = {scope: i for i, scope in enumerate(discovery.selected)}
+            if discovery.deferred:
+                print("  drain deferred: rotating PR inventory under REST limit", file=sys.stderr)
+                rc = CANNOT_TELL
+            selected_repos = {repo for repo, _ in order}
+            github_ids = {e["event_id"] for e in pr_only}
+            events = [e for e in events if e["event_id"] not in github_ids or pe.scope(e) in order]
+            pr_only = [e for e in pr_only if e["repo"] in selected_repos]
         repairs, discovery_problems = pr_triage.discover(
-            pr_only, gh=discovery.read if discovery else _gh_json, now=time.time())
+            pr_only, gh=discovery.read if discovery else _gh_json, now=time.time(),
+            **({"selected": order} if discovery else {}))
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
         observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)
                                            and not pe.is_ready_work(e)] + repairs)
+        landing_repairs = pe.landing_repairs(settled, observed_heads)
+        repairs.extend(landing_repairs.values())
+        refused_heads = set(landing_repairs)
         # Triage caps and terminal refusals are per head, for the PR's life: read
         # archived triage records too (aegis-wye3.2).
         jobs = eph.records(a.root, include_archive=True,
@@ -7937,7 +7996,6 @@ def _drain_events(a, discovery=None) -> int:
         terminal_heads = {(j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
                           if j.get("job") == "triage" and pe.terminal_triage(j)}
         capped_heads = pe.blocked_triage_caps(jobs) | terminal_heads
-        settled = pe.settled(a.root)
         for repair in repairs:
             if (repair["repo"], repair["pr"], repair["head"]) not in capped_heads:
                 continue
@@ -7965,9 +8023,10 @@ def _drain_events(a, discovery=None) -> int:
         repairs = [r for r in repairs if r["reason"] != "pr-old" or
                    (r["repo"], r["pr"]) not in triaged or r["event_id"] in settled]
         repairing = {(r["repo"], r["pr"]) for r in repairs
-                     if r["event_id"] not in settled or any(
-                         j.get("job") == "triage" and (j.get("repo"), j.get("pr")) ==
-                         (r["repo"], r["pr"]) for j in active)}
+                     if r.get("forge") != "forgejo" and (
+                         r["event_id"] not in settled or any(
+                             j.get("job") == "triage" and (j.get("repo"), j.get("pr")) ==
+                             (r["repo"], r["pr"]) for j in active))}
         repairing |= {(j.get("repo"), j.get("pr")) for j in active
                       if j.get("job") == "triage" and j.get("pr")}
         # Repair before review or auto-merge; never launch both on the same PR.
@@ -8013,6 +8072,11 @@ def _drain_events(a, discovery=None) -> int:
             # Discovery and head selection must see the original chronology.
             # Once selected, red events needn't wait behind unrelated launches.
             ordered = sorted(events, key=lambda e: e.get("reason") != "ci-red") if notify else events
+            if discovery:
+                # Native Forgejo actions consume no GitHub allowance. A busy
+                # earlier PR must not take every fresh tick from the next one.
+                ordered = sorted(ordered, key=lambda e: -1 if e.get("forge") == "forgejo"
+                                 else order.get(pe.scope(e), len(order)) if e.get("pr") else len(order))
             for event in ordered:
                 event_id = event["event_id"]
                 if event_id in seen:
@@ -8034,7 +8098,7 @@ def _drain_events(a, discovery=None) -> int:
                     continue
                 del done[eid]
             if eid in done:
-                if ev["job"] != "auto-merge" or done[eid].get("outcome") != "admitted":
+                if ev.get("forge") == "forgejo" or ev["job"] != "auto-merge" or done[eid].get("outcome") != "admitted":
                     continue
                 try:
                     from .pr_auto_merge import dropped_arm
@@ -8077,6 +8141,8 @@ def _drain_events(a, discovery=None) -> int:
                 print(f"  superseded {label}: the PR has a newer head")
                 continue
             if ev["job"] in ("merge", "auto-merge"):
+                if (pe.scope(ev), ev["head"]) in refused_heads:
+                    continue
                 stale = _drain_event_pr_stale(ev, root=a.root if not a.dry_run else None)
                 if stale:
                     if not a.dry_run:
@@ -8088,7 +8154,8 @@ def _drain_events(a, discovery=None) -> int:
             # before review-round caps, with no LLM job or respawn path.
             review_detail = {}
             from .forge_lifecycle import api as lifecycle_api
-            from .pr_auto_merge import ReviewRequired
+            from .pr_auto_merge import ReviewRequired, capture_execution
+            execution = None
             if (ev["job"] in ("merge", "auto-merge") or ev["job"] == "review" and
                     _spawn_review_mode(a, ev["repo"], pr=ev["pr"], head=ev["head"],
                                        gh=lambda path: lifecycle_api(ev, _gh_json)(path),
@@ -8112,7 +8179,8 @@ def _drain_events(a, discovery=None) -> int:
                         from .forge_lifecycle import land
                         _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
                     else:
-                        _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
+                        with capture_execution() as execution:
+                            _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
                     if review_detail.get("docs_only_exempt") and not receipt.startswith("docs_only_exempt="):
                         receipt = (f"docs_only_exempt=true file_count={review_detail['file_count']}; "
                                    + receipt)
@@ -8125,7 +8193,8 @@ def _drain_events(a, discovery=None) -> int:
                     if _state not in {"auto-merge", "enqueued", "merged", "dry-run"}:
                         raise eph.Refused(f"arm unverified: {_state} at {ev['head']}")
                     if not a.dry_run:
-                        pe.settle(a.root, ev, "admitted", time.time(), receipt)
+                        pe.settle(a.root, ev, "admitted", time.time(), receipt,
+                                  execution=execution.receipt(_state) if execution else None)
                     counts["admitted"] += 1
                     continue
                 except ReviewRequired as error:
@@ -8149,11 +8218,15 @@ def _drain_events(a, discovery=None) -> int:
                         # Tier 3, not ready, or a lost execute reply: recorded
                         # with what was read back and never offered again.
                         if not a.dry_run:
-                            pe.settle(a.root, ev, error.outcome, time.time(), str(error))
+                            pe.settle(a.root, ev, error.outcome, time.time(), str(error),
+                                      triage=error.triage)
+                            if error.triage:
+                                refused_heads.add((pe.scope(ev), ev["head"]))
                         counts["landing"] += 1
                         print(f"  {error.outcome} {label}: {error}", file=sys.stderr)
                         continue
-                    _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
+                    _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300],
+                                         execution=execution.receipt() if execution else None)
                     continue
             if ev["job"] == "review" and ev.get("forge", "github") == "github":
                 try:
@@ -8356,7 +8429,8 @@ def _drain_events(a, discovery=None) -> int:
                 if made and _drain_event_launch_failed(a, pe, ev, label, made, why, counts):
                     continue
                 _drain_event_pending(a, pe, ev, label, refused, counts, why)
-        _drain_serial(a)
+        if not serial_first:
+            _drain_serial(a)
         if notify and not _drain_ci_red_notices(a, None):
             rc = CANNOT_TELL
     verb = "would admit" if a.dry_run else "admitted"
@@ -8672,8 +8746,8 @@ def _drain_event_held(a, pe, ev, info) -> str:
 
     Unreadable verdict comments raise _HoldUnknown: the caller leaves this one
     event pending (re-offered next drain, expired after PENDING_TTL_S) rather
-    than launch onto a head that may be approved (aegis-z1p). An incomplete
-    read raises Exhausted and defers the drain. An unreadable item only skips
+    than launch onto a head that may be approved. Only REST
+    budget exhaustion defers the drain. An unreadable item only skips
     the crew-claim part, noted on stderr. The live-job check is local."""
     from . import ephemeral as eph
     red = _drain_event_red_required(ev, info) if info.get("auto_merge") else []
@@ -8685,16 +8759,18 @@ def _drain_event_held(a, pe, ev, info) -> str:
     comments = []
     if info:                       # the PR itself was readable
         from . import pr_preflight
-        from .pr_drain_budget import Exhausted
         # A later page can grant or withdraw approval. Let REST exhaustion
         # reach the drain before it records a hold or a launch attempt.
         total = info.get("comments")
         try:
+            api = _lifecycle_api(ev)
             comments = pr_preflight.pages(
-                _lifecycle_api(ev), f"repos/{ev['repo']}/issues/{ev['pr']}/comments",
+                api, f"repos/{ev['repo']}/issues/{ev['pr']}/comments",
                 maximum=max(3200, total + 1) if isinstance(total, int) else 3200)
+            if isinstance(api, pr_preflight.ForgejoAPI) and type(total) is int and len(comments) < total:
+                raise pr_preflight.Refused("fewer distinct comments than advertised")
         except pr_preflight.Refused as error:
-            raise Exhausted(f"verdict comments incomplete: {error}") from error
+            raise _HoldUnknown(f"verdict comments incomplete: {error}") from error
         except (RuntimeError, ValueError, OSError) as error:
             raise _HoldUnknown(f"verdict comments unreadable ({error})") from error
     claim = None
@@ -8743,8 +8819,8 @@ def _drain_event_title_fixed(a, pe, ev, label, info) -> bool | None:
 
     None: not that case (or not provably), so the caller recruits as usual;
     a title that still fails the rule gets the usual repair (a retitle).
-    True: settled pe.TITLE_FIXED after the owner was told once per (PR, head).
-    False: the notice is UNKNOWN; the event stays pending and is offered again.
+    True: settled pe.TITLE_FIXED, with no notice to anyone: nothing needs a
+    decision, and a lead told "CI will re-run" spent its turns watching CI.
 
     No job is rerun: a rerun replays the original event payload, title
     included, and fails again under a new job id (#1419, run 49976197149)."""
@@ -8764,10 +8840,6 @@ def _drain_event_title_fixed(a, pe, ev, label, info) -> bool | None:
     if a.dry_run:
         print(f"  would settle {label}: {detail}")
         return True
-    key, text = pe.title_fixed_notice(ev, label)
-    if not _drain_event_lead_notice(a, ev, label, key, text, "title-fixed notice"):
-        print(f"  pending {label}: {detail}; notice UNKNOWN, offered again", file=sys.stderr)
-        return False
     pe.settle(a.root, ev, pe.TITLE_FIXED, time.time(), detail)
     print(f"  settled {label} {pe.TITLE_FIXED}: {detail}")
     return True
@@ -8911,7 +8983,7 @@ def _drain_event_raise(a, ev, outcome, text, key) -> bool:
     return True
 
 
-def _drain_event_pending(a, pe, ev, label, refused, counts, why) -> None:
+def _drain_event_pending(a, pe, ev, label, refused, counts, why, *, execution=None) -> None:
     """Leave an event pending, or expire it once it has been pending for
     pe.PENDING_TTL_S. The first refusal is dated in the ledger so the clock
     survives across drains; the expiry is printed and recorded, never silent."""
@@ -8922,10 +8994,11 @@ def _drain_event_pending(a, pe, ev, label, refused, counts, why) -> None:
         print(f"  pending {label}: {why}", file=sys.stderr)
         return
     if first is None:
-        pe.settle(a.root, ev, "refused", now, why)
+        pe.settle(a.root, ev, "refused", now, why, execution=execution)
         first = refused[ev["event_id"]] = now
     if now - first >= pe.PENDING_TTL_S:
-        pe.settle(a.root, ev, "expired", now, f"pending since {first:.0f}: {why}")
+        pe.settle(a.root, ev, "expired", now, f"pending since {first:.0f}: {why}",
+                  execution=execution)
         counts["expired"] += 1
         print(f"  expired {label}: pending {(now - first) / 3600:.0f}h, last: {why}; "
               "not offered again (a new head re-arms the step)", file=sys.stderr)
@@ -9230,6 +9303,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                                   *([refused] if refused else [])]).strip()
                             if refused:
                                 problems.append(f"{rec['name']}: {refused}")
+                                _spawn_record_landing(a.root, rec['name'], refused[:300],
+                                                      field="lifecycle_refusal")
                         if verified and verdict == 'approve':
                             cleared, uncleared = _spawn_clear_own_changes(
                                 rec, result['review']['head'])
@@ -9244,6 +9319,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                 detail = f"auto-merge unproved ({type(error).__name__}: {str(error)[:240]})"
                                 summary += "\n\n" + detail
                                 problems.append(f"{rec['name']}: {detail}")
+                                # A refused landing needs a lead's decision.
+                                _spawn_record_landing(a.root, rec['name'], {
+                                    "state": "unproved", "head": result["review"]["head"],
+                                    "error": detail})
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary
@@ -17150,7 +17229,11 @@ def _cycle_stop_refusal(a, agent_name) -> str:
     if getattr(a, "_automatic_cycle", False):
         stop = _stops(a).get(agent_name)
         if stop and not stop.reason.startswith(cycle_mod.CYCLE_REASON + ":"):
-            return "deliberately stopped; use `st agent new` to restart"
+            reason = "deliberately stopped; use `st agent new` to restart"
+            served = getattr(a, "_served_cycle_request", None)
+            if served is not None and not getattr(a, "_account_request_id", None):
+                _record_cycle_refusal(a.root, agent_name, reason, [], expected=served)
+            return reason
         if request_id := getattr(a, '_account_request_id', None):
             from .account_switch import Requests
             request = Requests(a.root).get(agent_name)
@@ -17163,11 +17246,11 @@ def _cycle_stop_refusal(a, agent_name) -> str:
     return ""
 
 
-def _record_cycle_refusal(root, agent, reason, risks):
+def _record_cycle_refusal(root, agent, reason, risks, *, expected=None):
     """A receipt failure must not hide or replace the already printed refusal."""
     from .cycle import Requests
     try:
-        Requests(root).mark_refused(agent, reason, risks)
+        Requests(root).mark_refused(agent, reason, risks, expected=expected)
     except OSError as error:
         print(f"  warning: could not save refusal receipt ({error}); "
               "cycle remains refused", file=sys.stderr)
@@ -17755,6 +17838,7 @@ def _serve_cycle_request(a, who: str, request: dict) -> int:
         **vars(a), "cmd": "cycle", "agent": who,
         "reason": request.get("checkpoint", ""), "self_": False,
         "serve_request": False, "_automatic_cycle": True,
+        "_served_cycle_request": request,
         "_runtime_update": bool(request.get("runtime_update")),
         "_runtime_update_key": (request.get("runtime_update") or {}).get("key"),
         "checkpoint_bead": request.get("checkpoint_bead", ""),
@@ -21187,7 +21271,7 @@ from .tend_read_reuse import scoped_pass as _tend_read_scope
 from .sweep_rotation import measure as _measure_sweep
 
 
-def _admission_denied_census(a, cfg, reg, panes):
+def _admission_denied_census(a, cfg, reg, panes, runtime, verdict_for):
     """A busy launch lock must not also block the fleet owner's observations."""
     if a.dry_run or not runs_fleet_sweeps(cfg):
         return CANNOT_TELL
@@ -21195,6 +21279,15 @@ def _admission_denied_census(a, cfg, reg, panes):
     try:
         if mode() == 'off':
             return CANNOT_TELL
+        # The duty publisher replaces the whole group. An unreadable idle
+        # census must leave its original timestamp intact and duties publishable.
+        try:
+            from .notify import IdleFleetAlerter
+            IdleFleetAlerter(Path(a.root), reg, panes, runtime,
+                             verdict_for=verdict_for).sweep([], census_only=True)
+        except Exception as exc:
+            print(f'  admission held, idle census UNKNOWN ({type(exc).__name__})',
+                  file=sys.stderr)
         with _measure_sweep('stranded-owner-census', enabled=True):
             sweep(a.root, reg, _tracker(a), panes, None, census_only=True)
     except Exception as exc:
@@ -21573,7 +21666,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                                                 budget_agents=agents)
         except fg.AdmissionUnavailable as exc:
             print('  held: administrator launch serialization: ' + str(exc), file=sys.stderr)
-            return _admission_denied_census(a, cfg, reg, panes)
+            return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict)
     # EPHEMERAL CARDS ARE NEVER RESPAWNED (aegis-c01c.2). A dead or expired
     # ephemeral agent is REAPED instead: its result is reported to the
     # administrator and it is torn down. Respawning one is exactly how a spawned
@@ -21602,7 +21695,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         print('  held: ' + str(exc), file=sys.stderr)
         if admin_report is not None:
             print(admin_report.render())
-        return _admission_denied_census(a, cfg, reg, panes)
+        return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict)
     if admin_report is not None:
         rep.findings = admin_report.findings + rep.findings
     if a.dry_run:
@@ -21716,10 +21809,14 @@ def _tend_once(a, quiet: bool = False) -> int:
         # Keep its existing bounded inventories, repair-action cap and backend
         # read bounds; never interrupt a mutation. Charge best-effort work its
         # own budget only after this mandatory fleet observation completes.
+        publish_census = False
         def _stranded_owner_work():
+            nonlocal publish_census
             from .stranded_adapter import mode, sweep
             if mode() == 'off':
                 return []
+            # Even a failed item projection can leave a valid duty census.
+            publish_census = True
             findings = sweep(a.root, reg, _tracker(a), panes, _inbox(a))
             for identity, finding in findings:
                 _log(f'stranded-owner {identity}: {finding}')
@@ -21777,7 +21874,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                     unlock_reader = UnlockReader(selected, Path(a.root), registry=_registry(a), panes=panes, log=_log)
                 return OverdueAlerter(
                     Path(a.root), _registry(a),
-                    read=backend_adapter(Path(a.root), _registry(a)).due_rows,
+                    read=lambda: backend_adapter(Path(a.root), _registry(a)).due_rows(),
                     deliver=deliver_due,
                     receipt=find_due_receipt,
                     events=unlock_reader.events if unlock_reader is not None else None,
@@ -21981,6 +22078,11 @@ def _tend_once(a, quiet: bool = False) -> int:
             Path(a.root), _registry(a), panes, runtime, log=_log,
             balance=lambda: _fleet_balance(a),
             verdict_for=_card_verdict).sweep(agents), must_run=True)
+        # The gateway replaces the entire group. Publish once after idle
+        # observation and receipt reconciliation, preserving each source stamp.
+        if publish_census:
+            from .duty_metrics import publish
+            _fleet_sweep("duty-metrics", lambda: publish(a.root), must_run=True)
         if idle:
             print(f"  ⚠ alerted the coordinator — {len(idle)} newly-idle feedable "
                   f"worker(s) with work ready: {', '.join(idle)}", file=sys.stderr)

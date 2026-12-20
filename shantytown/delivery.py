@@ -468,14 +468,17 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
     from .tmux import _codex_owned_input, _codex_submission_busy
     now = time.time() if now is None else now
     try:
-        messages = box.unread(card.name)
-        readable = True
+        read = getattr(box, 'supervision_unread', box.unread)
+        rows = read(card.name)
+        partial = rows is None
+        messages, readable = rows or [], not partial
     except Exception:
         # A failed inbox read must not disable the independent local alert.
         # The empty working list below is NOT an empty-inbox observation.
-        messages, readable = [], False
+        messages, readable, partial = [], False, False
     socket = getattr(panes, 'socket', None)
     pending = []
+    complete = readable
     unknown_receipts = set()
     with Custody(root, card.pane, socket) as custody:
         observed = list(custody.records())
@@ -498,7 +501,7 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
                                             else record['text'].rsplit(' ', 1)[0])
                 record['pointer_state'] = 'recorded'
                 custody.save(record)
-            elif (readable and record.get('pointer_state') == 'recorded'
+            elif ((readable or partial) and record.get('pointer_state') == 'recorded'
                   and not matches):
                 # Disappearance from unread is not acknowledgement: the row
                 # may have been deleted. Use the existing optional receipt
@@ -506,6 +509,11 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
                 from .inbox import MessageGraphInbox
                 native = (isinstance(getattr(box, 'raw', box), MessageGraphInbox)
                           and MessageGraphInbox._is_window(record['pointer']))
+                # A partial page still permits exact native receipts, never
+                # a history search or recovery based on an unseen tail.
+                if partial and not native:
+                    pending.append(record)
+                    continue
                 reader = getattr(box, 'find_delivery', None)
                 try:
                     if native:
@@ -548,7 +556,7 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
             pending.append(record)
         # After receipts: a queue the idle pane no longer shows ends custody.
         # An idle composer cannot discharge an unreadable native receipt.
-        _end_custody(custody, [r for r in pending if r['id'] not in unknown_receipts],
+        _end_custody(custody, [r for r in pending if complete and r['id'] not in unknown_receipts],
                      panes, card.pane, screen, phase='dequeue')
         pending = [r for r in pending if r['state'] not in TERMINAL]
 
