@@ -595,6 +595,12 @@ permission and leave the ledger read-only. An empty summary is refused before
 publishing a verdict or ending the job. Existing stdin reports remain supported
 for callers that can supply stdin without wrapping the command.
 
+For attended reviews, st posts the verdict, full head SHA, scrubbed findings
+and generic attribution. The item report keeps the comment URL and signing
+diagnostics. A binding GitHub change request uses the same public format.
+If publication checks cannot verify the findings, st replaces them with
+`[redacted]` and still posts the verdict.
+
 For Quipu stack repositories, every review round checks the diff against the
 target repository’s ownership (`stackBoundaryOwns`) and allowed dependencies
 (`stackMayDependOn`) in Quipu. A repository can have an ownership row with
