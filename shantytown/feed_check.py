@@ -211,6 +211,8 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
             awaiting=asks_a_question(runtime, plain),
             auth_dead=auth_expired(runtime, plain),
             limited=limit_reached(runtime, plain))
+        if strict and state == triage_mod.UNSURE:
+            raise ValueError("pane state UNKNOWN")
         if state != triage_mod.IDLE:
             continue
         # AT ITS SESSION CEILING IS NOT FREE (aegis-qviejh). `st crew` already
@@ -224,12 +226,14 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
         if root is not None and _sb.at_ceiling(root, ag.name) is not None:
             continue
         wiring = live_wiring(ag.pane, panes.cmdline)
+        if strict and wiring is None:
+            raise ValueError("pane wiring UNKNOWN")
         if wiring is None or "send" not in wiring.directions:
             continue                     # dark or unreadable -> not feedable
         out.append(ag.name)
     from . import busy_wait
     try:
-        waiting = busy_wait.workers(root, reg, out)
+        waiting = busy_wait.workers(root, reg, out, strict=strict)
     except Exception as exc:
         # UNKNOWN occupancy cannot prove spare capacity. Stop-policy callers
         # fail open by allowing the administrator's stop, not by feeding WIP.
@@ -332,6 +336,9 @@ def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict
             if strict:
                 raise
             continue
+        if strict and (state == triage_mod.UNSURE or
+                       (state == triage_mod.IDLE and wiring is None)):
+            raise ValueError("continuation pane UNKNOWN")
         if (state == triage_mod.IDLE and wiring is not None
                 and "haul" in wiring.directions):
             out.append(name)

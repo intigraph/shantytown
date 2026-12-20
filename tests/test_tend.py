@@ -1541,7 +1541,7 @@ def test_busy_admission_observes_idle_before_publication(tmp_path, monkeypatch, 
         return rows
 
     monkeypatch.setattr(fleet_governor, "admission_lock", busy)
-    monkeypatch.setattr(busy_wait, "workers", lambda *a: read("occupancy", set()))
+    monkeypatch.setattr(busy_wait, "rows", lambda *a: read("occupancy", []))
     monkeypatch.setattr(feed_check, "tend_active", lambda *a: read("active", []))
     ready = [dict(id="work", assignee="w", status="open", priority=2)]
     monkeypatch.setattr(feed_check, "tend_ready", lambda *a: read("ready", ready))
@@ -1566,7 +1566,9 @@ def test_busy_admission_observes_idle_before_publication(tmp_path, monkeypatch, 
     assert not (root / "logs/feed-audit.jsonl").exists()
 
     previous = path.read_bytes()
-    for now, unavailable in ((3000, "active"), (3520, "ready"), (3521, "occupancy")):
+    for now, unavailable in ((2900, "pane"), (3000, "active"), (3520, "ready"),
+                             (3521, "occupancy")):
+        panes._screens["p-w"] = "" if unavailable == "pane" else IDLE
         assert cli._tend_once(args) == cli.CANNOT_TELL
         assert path.read_bytes() == previous
     assert published[-2] == published[-3] and published[-1] == ""
