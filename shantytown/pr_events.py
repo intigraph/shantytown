@@ -907,7 +907,7 @@ def landing_repairs(settled, heads):
     return repairs
 
 
-def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage=False) -> None:
+def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage=False, execution=None) -> None:
     """Append-only, one line per settled event: a crash mid-drain loses at most
     the line being written, and the event is offered again next drain."""
     p = ledger_path(root)
@@ -934,6 +934,8 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage
     if triage:
         # Persist the repair request with the refusal so a crash cannot lose it.
         rec["triage"] = True
+    if execution is not None:
+        rec["auto_merge_execution"] = execution
     if detail:
         rec["detail"] = detail[:300]
     with open(p, "a") as fh:
