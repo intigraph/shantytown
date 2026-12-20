@@ -999,21 +999,7 @@ class IdleFleetAlerter:
         except Exception:
             return None
 
-    def sweep(self, agents) -> list[str]:
-        """One pass. Idle workers split by WHO their next work belongs to
-        (aegis-wjgt groundwork):
-
-        - UNHAULING idle + UNASSIGNED ready work -> ONE idle-fleet alert to the
-          coordinator (unchanged nk0e behavior, minus the workers below).
-        - HAULING idle (ready beads already ASSIGNED to them) -> the COORDINATOR
-          HEARS NOTHING on the first wakes; the WORKER gets a self-feed nudge
-          every idle tick, with repeated failures paged to the administrator. This is the haul design's core ask ("without notifying the
-          coordinator") and, until the stop-hook advance lands, the BELT that
-          keeps an excluded worker from stalling silently — no coordinator ping
-          may ever mean nobody-pings. It survives as the fallback layer under
-          the advance hook (tend catches what a missed stop event would drop).
-
-        Returns the newly-idle names alerted/nudged this pass. Fully fail-open."""
+    def _prepare_delivery(self):
         from . import feed_check
         from .stop_event import _stood_down
         window_id = self._audit.begin()
@@ -1043,7 +1029,7 @@ class IdleFleetAlerter:
             self._log(f"haul: turn receipt roster unavailable ({exc!r})")
         if _stood_down(self._shanty_root):
             self._log("idle-fleet: fleet stood down — correctly not alerting")
-            return []
+            return None
         current_items = {}
 
         def item_current(worker, item):
@@ -1071,10 +1057,33 @@ class IdleFleetAlerter:
             recoveries = {}
         from .idle_work import clear_panels
         clear_panels(self._root, self._reg, self._panes, self._log)
+        return window_id, backend, recoveries, receipt_workers, reconcile
+
+    def sweep(self, agents, *, census_only=False) -> list[str]:
+        """Wake idle owners and alert the coordinator about unassigned work.
+
+        A census-only pass records eligible heads without delivery or audit
+        changes. Propagate failed reads so the publisher retains the last sample.
+        """
+        from . import feed_check
+        if census_only:
+            from .stop_event import _stood_down
+            if _stood_down(self._shanty_root):
+                return []
+            recoveries = {}
+            strict = {"strict": True}
+        else:
+            delivery = self._prepare_delivery()
+            if delivery is None:
+                return []
+            window_id, backend, recoveries, receipt_workers, reconcile = delivery
+            strict = {}
         try:
             free = feed_check.free_feedable_workers(self._reg, self._panes, self._runtime,
-                                                    root=self._shanty_root)
+                                                    root=self._shanty_root, **strict)
         except Exception:
+            if census_only:
+                raise
             return []                              # detector broke -> stay quiet
         # Read anchors before the idle ledger: an idle Codex continuation is
         # deliberately absent from free_feedable_workers (it already owns
@@ -1082,20 +1091,23 @@ class IdleFleetAlerter:
         try:
             cwd = feed_check.bd_cwd(self._reg)
             active = self._bd_in_progress(cwd)
-            self._audit.record(window_id, leg="anchor", backend=backend,
-                               attempted=True, acted_on=True,
-                               reason=f"read {len(active)} active item(s)")
+            if not census_only:
+                self._audit.record(window_id, leg="anchor", backend=backend,
+                                   attempted=True, acted_on=True,
+                                   reason=f"read {len(active)} active item(s)")
             from .frozen import eligible
             active = eligible(active, root=self._shanty_root, log=self._log)
             active = [row for row in active if not is_ask(row)]
         except Exception as exc:      # noqa: BLE001
+            if census_only:
+                raise
             self._audit.record(window_id, leg="anchor", backend=backend,
                                attempted=True, refused=True,
                                reason=f"{type(exc).__name__}: {exc}")
             active = []
         resumable = feed_check.idle_resumable_codex(
             self._reg, self._panes, self._runtime, active,
-            root=self._shanty_root)
+            root=self._shanty_root, **strict)
         # IDLE LEADS ARE HAUL-FEEDABLE, ON EVERY HARNESS (aegis-n9f2pc).
         #
         # A THIRD input, not a widening of `free`, and the distinction is the
@@ -1112,8 +1124,10 @@ class IdleFleetAlerter:
         # and assigned, tend "acted on 0", bead OPEN until a hand-typed `st go`.
         try:
             lead_haulers = feed_check.idle_haulable_leads(
-                self._reg, self._panes, self._runtime, root=self._shanty_root)
+                self._reg, self._panes, self._runtime, root=self._shanty_root, **strict)
         except Exception:                 # noqa: BLE001 — fail-open like `free`
+            if census_only:
+                raise
             lead_haulers = []
         from .ephemeral import is_ephemeral_name
         observed_idle = sorted(w for w in set(free) | set(resumable) | set(lead_haulers)
@@ -1133,9 +1147,10 @@ class IdleFleetAlerter:
 
         if not observed_idle:
             from .idle_work import observe
-            observe(self._root, {}, self._reg, self._panes, push=self._push,
+            observe(self._root, {}, self._reg, self._panes, push=None if census_only else self._push,
                     log=self._log)
-            self._save([], heads={})
+            if not census_only:
+                self._save([], heads={})
             return []
 
         # bd is the one external call; a hiccup FAILS OPEN (no push, no record —
@@ -1144,10 +1159,13 @@ class IdleFleetAlerter:
             self._ready_scope = observed_idle
             from .frozen import eligible
             ready_beads = eligible(self._bd_ready(), root=self._shanty_root, log=self._log)
-            self._audit.record(window_id, leg="feed", backend=backend,
-                               attempted=True, acted_on=True,
-                               reason=f"read {len(ready_beads)} ready item(s)")
+            if not census_only:
+                self._audit.record(window_id, leg="feed", backend=backend,
+                                   attempted=True, acted_on=True,
+                                   reason=f"read {len(ready_beads)} ready item(s)")
         except Exception as exc:
+            if census_only:
+                raise
             self._audit.record(window_id, leg="feed", backend=backend,
                                attempted=True, refused=True,
                                reason=f"{type(exc).__name__}: {exc}")
@@ -1207,6 +1225,10 @@ class IdleFleetAlerter:
                 candidates = [recovery['item']]
             if candidates:
                 heads[worker] = candidates[0]
+        if census_only:
+            from .idle_work import observe
+            observe(self._root, heads, self._reg, self._panes, push=None, log=self._log)
+            return []
         already -= {w for w, item in heads.items() if previous.get(w) != item}
         # Delivery is not proof a turn started. Retry owned work on every
         # observed idle tick; the per-window audit still fences replay.

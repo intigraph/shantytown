@@ -62,7 +62,7 @@ def rows(root, reg, owners):
     return list(found.values())
 
 
-def from_rows(values, owners, *, now=None, minutes=SHORT_GATE_MINUTES):
+def from_rows(values, owners, *, now=None, minutes=SHORT_GATE_MINUTES, strict=False):
     now = utc_now() if now is None else now
     if now.tzinfo is None or minutes <= 0:
         raise ValueError("waiting-work observation requires a UTC clock and positive window")
@@ -115,10 +115,13 @@ def from_rows(values, owners, *, now=None, minutes=SHORT_GATE_MINUTES):
             immediate.add(owner)
         elif until is not None and -window <= until - now <= window:
             waiting.add(owner)
+    # Excluding an uncertain owner is safe for dispatch but understates a census.
+    if strict and unknown - immediate:
+        raise ValueError("waiting-work occupancy UNKNOWN")
     return (waiting | unknown) - immediate
 
 
-def workers(root, reg, owners):
+def workers(root, reg, owners, *, strict=False):
     if root is None or not owners:
         return set()
-    return from_rows(rows(root, reg, owners), owners)
+    return from_rows(rows(root, reg, owners), owners, strict=strict)

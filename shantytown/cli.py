@@ -21263,7 +21263,7 @@ from .tend_read_reuse import scoped_pass as _tend_read_scope
 from .sweep_rotation import measure as _measure_sweep
 
 
-def _admission_denied_census(a, cfg, reg, panes):
+def _admission_denied_census(a, cfg, reg, panes, runtime, verdict_for):
     """A busy launch lock must not also block the fleet owner's observations."""
     if a.dry_run or not runs_fleet_sweeps(cfg):
         return CANNOT_TELL
@@ -21271,6 +21271,15 @@ def _admission_denied_census(a, cfg, reg, panes):
     try:
         if mode() == 'off':
             return CANNOT_TELL
+        # The duty publisher replaces the whole group. An unreadable idle
+        # census must leave its original timestamp intact and duties publishable.
+        try:
+            from .notify import IdleFleetAlerter
+            IdleFleetAlerter(Path(a.root), reg, panes, runtime,
+                             verdict_for=verdict_for).sweep([], census_only=True)
+        except Exception as exc:
+            print(f'  admission held, idle census UNKNOWN ({type(exc).__name__})',
+                  file=sys.stderr)
         with _measure_sweep('stranded-owner-census', enabled=True):
             sweep(a.root, reg, _tracker(a), panes, None, census_only=True)
     except Exception as exc:
@@ -21649,7 +21658,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                                                 budget_agents=agents)
         except fg.AdmissionUnavailable as exc:
             print('  held: administrator launch serialization: ' + str(exc), file=sys.stderr)
-            return _admission_denied_census(a, cfg, reg, panes)
+            return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict)
     # EPHEMERAL CARDS ARE NEVER RESPAWNED (aegis-c01c.2). A dead or expired
     # ephemeral agent is REAPED instead: its result is reported to the
     # administrator and it is torn down. Respawning one is exactly how a spawned
@@ -21678,7 +21687,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         print('  held: ' + str(exc), file=sys.stderr)
         if admin_report is not None:
             print(admin_report.render())
-        return _admission_denied_census(a, cfg, reg, panes)
+        return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict)
     if admin_report is not None:
         rep.findings = admin_report.findings + rep.findings
     if a.dry_run:
