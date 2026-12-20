@@ -1049,6 +1049,14 @@ class MessageGraphInbox:
         legacy, window = self._unread_parts(me)
         return legacy + window
 
+    def supervision_unread(self, me: str) -> list[Message] | None:
+        """Only a complete page proves a pointer absent or unique."""
+        supports = getattr(self._tracker, "supports_message_inbox", None)
+        if callable(supports) and not supports():
+            return self.unread(me)
+        legacy, window, _, more = self._unread_parts(me, counted=True)
+        return None if more else legacy + window
+
     def unread_count(self, me: str) -> int:
         # Counting legacy mail must not hydrate its field-budgeted metadata.
         total = self._legacy.unread_count(me) if self._legacy_read else 0

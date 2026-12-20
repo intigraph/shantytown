@@ -487,6 +487,15 @@ class SdTracker(BrTracker):
         return read(proof.quipu_url, proof.graph, recipient, legacy_read,
                     self.timeout, fetch, counted=True)
 
+    def supports_message_inbox(self) -> bool:
+        if getattr(self, '_message_inbox_supported', None) is None:
+            probe = self._bd('msg', 'inbox', '--help')
+            reason = _failure_reason(probe)
+            if probe.returncode and "unrecognized subcommand 'inbox'" not in reason:
+                raise RuntimeError(f'sd msg inbox probe UNKNOWN: {reason}')
+            self._message_inbox_supported = probe.returncode == 0
+        return self._message_inbox_supported
+
     def message_inbox(self, to: str, *, limit: int = NATIVE_INBOX_LIMIT):
         """Counted live page, or None when the compatibility reader is needed.
 
@@ -494,13 +503,7 @@ class SdTracker(BrTracker):
         """
         if type(limit) is not int or not 1 <= limit <= NATIVE_INBOX_LIMIT:
             raise ValueError(f'inbox limit must be 1..{NATIVE_INBOX_LIMIT}')
-        if getattr(self, '_message_inbox_supported', None) is None:
-            probe = self._bd('msg', 'inbox', '--help')
-            reason = _failure_reason(probe)
-            if probe.returncode and "unrecognized subcommand 'inbox'" not in reason:
-                raise RuntimeError(f'sd msg inbox probe UNKNOWN: {reason}')
-            self._message_inbox_supported = probe.returncode == 0
-        if not self._message_inbox_supported:
+        if not self.supports_message_inbox():
             return None
         result = self._bd('msg', 'inbox', '--to', to, '--limit', str(limit), '--json')
         if result.returncode:
