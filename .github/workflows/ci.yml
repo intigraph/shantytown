@@ -137,6 +137,8 @@ jobs:
   # the consuming hosts actually run.
   # Keep the complete serial baseline and every isolated file; run the two
   # modes on separate runners so the serial baseline does not serialize A.
+  # Retrying only failed jobs reuses both producers' artifacts. A next-day
+  # comparison downloaded nothing when these expired after 24 hours.
   order-whole:
     runs-on: ubuntu-22.04
     # The serial run exhausted 20 minutes before producing comparison evidence.
@@ -158,7 +160,7 @@ jobs:
         with:
           name: order-whole
           path: ${{ runner.temp }}/order-results/
-          retention-days: 1
+          retention-days: 3
 
   order-alone:
     runs-on: ubuntu-22.04
@@ -186,7 +188,7 @@ jobs:
         with:
           name: order-alone-${{ matrix.shard }}
           path: ${{ runner.temp }}/order-results/
-          retention-days: 1
+          retention-days: 3
 
   order-independence:
     needs: [order-whole, order-alone]

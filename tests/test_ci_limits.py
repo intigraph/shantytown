@@ -117,6 +117,14 @@ def test_split_results_require_every_file_exactly_once(tmp_path):
     assert 'incomplete or duplicated' in duplicate.stdout
 
 
+@pytest.mark.parametrize('producer', ['order-whole', 'order-alone'])
+def test_order_results_survive_next_day_retry(producer):
+    jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
+    upload = next(step for step in jobs[producer]['steps']
+                  if step.get('uses', '').startswith('actions/upload-artifact@'))
+    assert upload['with']['retention-days'] > 1
+
+
 def test_required_comparison_rejects_failed_producers():
     jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
     compare = jobs['order-independence']
