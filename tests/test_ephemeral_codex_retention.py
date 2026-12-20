@@ -202,24 +202,42 @@ def arg0_links(path, target):
     return directory
 
 
-def linux_arg0_link(path, target):
+def linux_arg0_links(path, target):
     leaf = path / 'tmp/arg0-linux/codex-arg0fixture/apply_patch'
     leaf.parent.mkdir(parents=True)
-    leaf.symlink_to(target)
+    for name in ('apply_patch', 'applypatch', 'codex-linux-sandbox'):
+        (leaf.parent / name).symlink_to(target)
+    (leaf.parent / '.lock').touch()
     return leaf
 
 
-@pytest.mark.parametrize('fault', ['alias', 'foreign', 'directory', 'regular', 'nested', 'live'])
+@pytest.mark.parametrize('fault', [
+    'missing-link', 'missing-lock', 'foreign', 'directory', 'regular', 'nested',
+    'nonempty-lock', 'linked-lock', 'extra', 'extra-link', 'live',
+])
 def test_linux_arg0_holds_keep_home(tmp_path, codex_process_namespace, fault):
     path = home(tmp_path)
     target = path.parent / 'worker/packages/standalone/releases/v/bin/codex'
-    leaf = linux_arg0_link(path, target)
+    leaf = linux_arg0_links(path, target)
     job = record()
-    if fault == 'alias':
-        leaf.rename(leaf.with_name('applypatch'))
-    elif fault == 'foreign':
+    lock = leaf.parent / '.lock'
+    if fault == 'missing-link':
         leaf.unlink()
-        leaf.symlink_to(tmp_path / 'foreign/bin/codex')
+    elif fault == 'missing-lock':
+        lock.unlink()
+    elif fault == 'nonempty-lock':
+        lock.write_bytes(b'x')
+    elif fault == 'linked-lock':
+        lock.unlink()
+        lock.symlink_to(target)
+    elif fault == 'extra':
+        (leaf.parent / 'extra').touch()
+    elif fault == 'extra-link':
+        (leaf.parent / 'codex-execve-wrapper').symlink_to(target)
+    elif fault == 'foreign':
+        alias = leaf.parent / 'applypatch'
+        alias.unlink()
+        alias.symlink_to(tmp_path / 'foreign/bin/codex')
     elif fault == 'directory':
         leaf.unlink()
         leaf.mkdir()
@@ -237,6 +255,18 @@ def test_linux_arg0_holds_keep_home(tmp_path, codex_process_namespace, fault):
     assert not (tmp_path / 'history').exists()
 
 
+def test_linux_arg0_open_lock_keeps_home(tmp_path):
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    target = path.parent / 'worker/packages/standalone/releases/v/bin/codex'
+    lock = linux_arg0_links(path, target).parent / '.lock'
+    result = retention.retire(tmp_path, record()['name'], observe=lambda: {str(lock)})
+    assert 'live holder' in result
+    assert lock.exists()
+    assert not (tmp_path / 'history').exists()
+
+
 @pytest.mark.parametrize('profile', ['worker', 'lead'])
 @pytest.mark.parametrize('layout', ['arg0', 'arg0-linux'])
 def test_sdk_arg0_links_retire_without_touching_target(tmp_path, profile, layout):
@@ -248,7 +278,7 @@ def test_sdk_arg0_links_retire_without_touching_target(tmp_path, profile, layout
     target.write_text('shared SDK executable')
     before = target.stat()
     if layout == 'arg0-linux':
-        linux_arg0_link(path, target)
+        linux_arg0_links(path, target)
     else:
         arg0_links(path, target)
     assert retention.retire(tmp_path, record()['name'], observe=lambda: set()) == 'retired'

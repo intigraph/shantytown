@@ -71,7 +71,7 @@ def held(path, observed):
 
 ARG0_LEAVES = {
     'arg0': ('apply_patch', 'applypatch', 'codex-linux-sandbox', 'codex-execve-wrapper'),
-    'arg0-linux': ('apply_patch',),
+    'arg0-linux': ('apply_patch', 'applypatch', 'codex-linux-sandbox'),
 }
 
 
@@ -112,12 +112,18 @@ def snapshot(path):
     while pending:
         entry = pending.pop()
         info = owned(entry)
-        # Generic files and directories would otherwise pass even in place
-        # of the Linux dispatch link or as an unexpected subtree beside it.
         parts = entry.relative_to(path).parts
-        if (parts[:2] == ('tmp', 'arg0-linux') and len(parts) >= 4
-                and not stat.S_ISLNK(info.st_mode)):
-            raise Refused('unexpected Linux SDK dispatch entry')
+        linux = parts[:2] == ('tmp', 'arg0-linux')
+        if linux and len(parts) == 3 and not stat.S_ISDIR(info.st_mode):
+            raise Refused('unexpected Linux SDK dispatch directory')
+        if linux and len(parts) >= 4:
+            # Generic home files would otherwise pass in place of dispatch
+            # links. The existing home-wide holder scans cover the lock too.
+            if entry.name == '.lock':
+                if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
+                    raise Refused('invalid Linux SDK dispatch lock')
+            elif not stat.S_ISLNK(info.st_mode):
+                raise Refused('unexpected Linux SDK dispatch entry')
         # Provisioning shares operator auth by link; rmtree unlinks this
         # leaf, while the archive and byte census must never follow it.
         auth_link = entry == path / 'auth.json' and stat.S_ISLNK(info.st_mode)
@@ -134,7 +140,12 @@ def snapshot(path):
         # os.walk classifies links by following them to discover directories.
         # Only lstat-proven directories enter this inventory traversal.
         if stat.S_ISDIR(info.st_mode):
-            pending.extend(entry.iterdir())
+            children = list(entry.iterdir())
+            if linux and len(parts) == 3:
+                expected = {*ARG0_LEAVES['arg0-linux'], '.lock'}
+                if {child.name for child in children} != expected:
+                    raise Refused('unexpected Linux SDK dispatch entry')
+            pending.extend(children)
     return sorted(set(rows))
 
 
