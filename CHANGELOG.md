@@ -36,6 +36,21 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.58.0](https://github.com/intigraph/shantytown/compare/v0.57.1...v0.58.0) (2026-12-20)
+
+
+### Features
+
+* **capture:** route restricted checkpoints to local storage ([#1520](https://github.com/intigraph/shantytown/issues/1520)) ([4a8ebe9](https://github.com/intigraph/shantytown/commit/4a8ebe9f48c13868adf9b67389779c760c0edac8))
+* **provision:** manage isolated lead minis and verify fenced retirement ([#1516](https://github.com/intigraph/shantytown/issues/1516)) ([fcc86f0](https://github.com/intigraph/shantytown/commit/fcc86f06176f1ca3f483d76d444adf3868dcc02f))
+
+
+### Bug Fixes
+
+* **provision:** verify promoted lead mini retirement against retained evidence ([#1518](https://github.com/intigraph/shantytown/issues/1518)) ([932133b](https://github.com/intigraph/shantytown/commit/932133b1059ee6886e47be29432fee6f9a92b1dd))
+* **refill-reconcile:** bind the reservation lane in the receipt ([#1496](https://github.com/intigraph/shantytown/issues/1496)) ([6f395fd](https://github.com/intigraph/shantytown/commit/6f395fdb6a1a0669e1b61f306201a418620467a0))
+* **stats:** reconcile weekly tool calls from one SQLite snapshot ([#1519](https://github.com/intigraph/shantytown/issues/1519)) ([61f1dae](https://github.com/intigraph/shantytown/commit/61f1dae78a90ae4a8e8b03e3e12327feb84ae8ae))
+
 ## [0.57.1](https://github.com/intigraph/shantytown/compare/v0.57.0...v0.57.1) (2026-12-20)
 
 
