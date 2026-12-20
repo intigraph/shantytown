@@ -185,7 +185,7 @@ def test_session_symlink_still_refuses_archive_and_removal(tmp_path):
     outside.write_text('external session')
     (path / 'sessions/linked.jsonl').symlink_to(outside)
     assert retention.retire(tmp_path, record()['name'], observe=lambda: set()).startswith('kept')
-    assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+    assert 'unreaped_trees 1\n' in retention.metrics(tmp_path)
     assert not (tmp_path / 'history').exists()
     assert outside.read_text() == 'external session'
     assert path.exists()
@@ -423,6 +423,8 @@ def test_unknown_home_entry_reports_type_without_private_path(tmp_path, monkeypa
     import socket
     from shantytown import ephemeral_codex_retention as retention
     path = home(tmp_path)
+    before = retention.metrics(tmp_path)
+    assert 'unreaped_trees 1\n' in before
     entry = path / 'PRIVATE-entry'
     sock = socket.socket(socket.AF_UNIX)
     try:
@@ -437,7 +439,7 @@ def test_unknown_home_entry_reports_type_without_private_path(tmp_path, monkeypa
         assert f'non-regular home entry: type={kind}' in result
         assert 'PRIVATE' not in result
         assert (path / 'auth.json').exists()
-        assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+        assert retention.metrics(tmp_path) == before
     finally:
         sock.close()
 
@@ -596,3 +598,73 @@ def test_a_zombie_holds_nothing_but_a_vanishing_live_process_still_refuses(tmp_p
     (zombie / "stat").write_text((zombie / "stat").read_text().replace(" Z ", " S "))
     with pytest.raises(codex_retention.Refused, match="incomplete"):
         codex_retention.process_paths(proc)
+
+
+def test_census_counts_live_and_detached_without_opening_leaves(tmp_path, monkeypatch):
+    import os
+    from shantytown import ephemeral_codex_retention as retention
+
+    live = home(tmp_path)
+    eph.write(tmp_path, dict(record(), state=eph.LIVE))
+    detached = live.parent / '.retiring-agent-eph-task-raptor-2'
+    detached.mkdir()
+    sparse = detached / 'sparse'
+    with sparse.open('wb') as stream:
+        stream.truncate(1 << 24)
+    expected = sum(p.stat().st_blocks * 512 for p in live.rglob('*') if p.is_file())
+    expected += sparse.stat().st_blocks * 512
+    (detached / 'alias').symlink_to(live)
+    (live / 'loop').symlink_to(live)
+    os.mkfifo(live / 'pipe')
+    (live.parent / 'worker').symlink_to(live)
+    real_open = os.open
+
+    def directories_only(name, flags, **kwargs):
+        assert flags & os.O_DIRECTORY and flags & os.O_NOFOLLOW
+        return real_open(name, flags, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'open', directories_only)
+        assert retention.metrics(tmp_path) == (
+            'shantytown_ephemeral_codex_census_complete 1\n'
+            'shantytown_ephemeral_codex_unreaped_trees 2\n'
+            f'shantytown_ephemeral_codex_unreaped_bytes {expected}\n')
+
+
+@pytest.mark.parametrize('failure', ['replacement', 'denied', 'home_alias', 'alias', 'hardlink', 'owner'])
+def test_census_omits_partial_totals(tmp_path, monkeypatch, failure):
+    import os
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    real_open = os.open
+
+    def race(name, flags, **kwargs):
+        if name == 'sessions':
+            (path / name).rename(path / 'old')
+            (path / name).mkdir()
+        return real_open(name, flags, **kwargs)
+
+    real_stat = os.stat
+
+    def denied(name, **kwargs):
+        if name == 'codex':
+            raise PermissionError
+        return real_stat(name, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if failure == 'replacement':
+            patch.setattr(os, 'open', race)
+        elif failure == 'denied':
+            patch.setattr(os, 'stat', denied)
+        elif failure == 'home_alias':
+            path.rename(path.with_name('old'))
+            path.symlink_to(path.with_name('old'))
+        elif failure == 'alias':
+            path.parent.rename(tmp_path / 'old')
+            path.parent.symlink_to(tmp_path / 'old')
+        elif failure == 'hardlink':
+            (path / 'copy').hardlink_to(path / 'config.toml')
+        else:
+            patch.setattr(os, 'getuid', lambda: -1)
+        assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
