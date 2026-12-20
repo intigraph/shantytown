@@ -1,5 +1,5 @@
 """Resolve capture visibility using only the deployment's ordered policy."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 Destination = Literal["quipu", "spool"]
@@ -11,6 +11,7 @@ class Policy:
     order: tuple[str, ...]
     destinations: dict[str, Destination]
     by_agent: dict[str, str]
+    pointer_levels: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -21,7 +22,7 @@ class Context:
     labels: tuple[str, ...] = ()
 
 
-def resolve(ctx: Context) -> Destination:
+def level(ctx: Context) -> str | None:
     policy = ctx.policy
     candidates = {policy.default_level}
     if ctx.agent in policy.by_agent:
@@ -30,5 +31,10 @@ def resolve(ctx: Context) -> Destination:
                       if label.startswith("capture:"))
     # Labels can change independently of validated configuration.
     if not candidates.issubset(policy.order):
-        return "spool"
-    return policy.destinations[max(candidates, key=policy.order.index)]
+        return None
+    return max(candidates, key=policy.order.index)
+
+
+def resolve(ctx: Context) -> Destination:
+    name = level(ctx)
+    return ctx.policy.destinations[name] if name is not None else "spool"

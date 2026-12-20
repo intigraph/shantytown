@@ -80,3 +80,14 @@ def test_sd_request_carries_job_task(tmp_path):
     assert all(h.get('x-quipu-client') == 'seeds/show' for h in headers)
     assert all(h.get('x-quipu-task') == 'eph-task-sample-1' for h in headers)
     assert all(h.get('x-quipu-agent') == name for h in headers)
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "opencode", "agy"])
+def test_launch_exports_capture_policy(tmp_path, program):
+    from tests.test_capture_router import configure, item
+    configure(tmp_path)
+    item(tmp_path, "quiet")
+    card = Agent("demo", role="worker", harness=program, workspace=str(tmp_path))
+    launch = get(program).launch(card, str(tmp_path / "settings.json"), root=tmp_path)
+    assert "SHANTY_CAPTURE_LEVEL=quiet" in shlex.split(launch)
+    assert "SHANTY_CAPTURE_DESTINATION=spool" in shlex.split(launch)

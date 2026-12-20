@@ -16986,6 +16986,9 @@ def _durable_checkpoint_gate(a, agent_name: str):
         try:
             from .br import comments
             got = comments(_tracker(a), item) if item else []
+            if item:
+                from .checkpoint_capture import evidence
+                got = evidence(a.root, agent_name, item, got, runtime=True)
             return runtime_roll.checkpoint_gate(a.root, agent_name, pending, got)
         except Exception:
             return cycle_mod.DurableGate(agent_name, item, "automatic runtime checkpoint",
@@ -17010,7 +17013,9 @@ def _durable_checkpoint_gate(a, agent_name: str):
     except Exception as e:
         return cycle_mod.durable_gate(agent_name, bead, since, [],
                                       error=f"comments unreadable on {bead} ({e})")
-    return cycle_mod.durable_gate(agent_name, bead, since, got)
+    from .checkpoint_capture import evidence
+    return cycle_mod.durable_gate(agent_name, bead, since,
+                                  evidence(a.root, agent_name, bead, got))
 
 
 def _cycle_bundle_custody(a, agent):
@@ -17041,7 +17046,10 @@ def _cycle_bundle_custody(a, agent):
 
 def _checkpoint_quality_gate(a, agent_name, checkpoint, session=""):
     """Optional Jev advice uses only the handoff, never the conversation."""
-    from . import checkpoint_quality
+    from . import checkpoint_quality, checkpoint_capture
+    if checkpoint_capture.is_pointer(checkpoint):
+        # An external evaluator cannot assess a private body from its receipt.
+        return True, ""
     command = (_deployment_default(a, "SHANTY_CHECKPOINT_JEV_COMMAND")
                or _deployment_default(a, "SHANTY_CREATE_JEV_COMMAND"))
     depth = None
@@ -17382,6 +17390,7 @@ def _cmd_cycle(a) -> int:
         # reason is derived rather than hand-composed under context pressure.
         ckpt_file = getattr(a, "checkpoint_file", "").strip()
         ckpt_body = ""
+        derived_reason = not a.reason.strip()
         if ckpt_file:
             try:
                 ckpt_body = Path(ckpt_file).read_text().strip()
@@ -17451,9 +17460,22 @@ def _cmd_cycle(a) -> int:
         # off because Dolt is flapping is strictly worse off than one whose notes
         # live only in the request record.
         posted_to = ""
+        local = None
+        target = ""
         if ckpt_body:
             target = checkpoint_bead or _cycle_anchor_bead(a, agent_name)
-            if target:
+            from .checkpoint_capture import retain
+            try:
+                local, comment = retain(a.root, agent_name, "cycle",
+                                        lambda key: _tracker(a).get(key), target, ckpt_body)
+            except Exception as exc:
+                print(f"  refused: cannot store checkpoint locally ({exc})", file=sys.stderr)
+                return REFUSED
+            if local:
+                if derived_reason:
+                    a.reason = local
+                print("  checkpoint file retained locally.")
+            if target and comment:
                 try:
                     # Beads-specific by construction: appending a checkpoint
                     # comment is not part of the three-verb tracker contract
@@ -17464,16 +17486,18 @@ def _cmd_cycle(a) -> int:
                         raise RuntimeError(
                             f"backend {_backend(a, 'files')!r} cannot append a "
                             f"comment; checkpoint kept as the reason line")
-                    trk = _tracker(a)
                     from .br import append_comment as br_append_comment
-                    br_append_comment(trk, target, ckpt_body)
+                    br_append_comment(_tracker(a), target, comment)
                     posted_to = target
                 except Exception as e:
-                    print(f"  ⚠ checkpoint file NOT posted to {target} ({e}). "
-                          f"Cycle still requested; the reason line carries the gist, "
-                          f"but re-post the file when the tracker is reachable.",
-                          file=sys.stderr)
-            else:
+                    if local:
+                        print(f"  ⚠ checkpoint pointer NOT posted to {target} ({e}).", file=sys.stderr)
+                    else:
+                        print(f"  ⚠ checkpoint file NOT posted to {target} ({e}). "
+                              f"Cycle still requested; the reason line carries the gist, "
+                              f"but re-post the file when the tracker is reachable.",
+                              file=sys.stderr)
+            elif not local:
                 print("  ⚠ no checkpoint item and no active anchor to post to — "
                       "the file's first line is recorded as the reason only.",
                       file=sys.stderr)
@@ -17495,7 +17519,7 @@ def _cmd_cycle(a) -> int:
             # The file just read is the requested handoff. Re-reading plate and
             # comments here only feeds inferred quality advice; the executor
             # independently enforces the durable checkpoint before any cycle.
-            quality_text = ckpt_body
+            quality_text = local or ckpt_body
             try:
                 quality_session = _cycle_session_start(a.root, agent_name)
             except OSError:
@@ -17512,7 +17536,7 @@ def _cmd_cycle(a) -> int:
             return REFUSED
         no_in_place = bool(getattr(a, "no_in_place", False))
         cycle_mod.Requests(a.root).request(agent_name, a.reason.strip(),
-                                           checkpoint_bead or posted_to,
+                                           checkpoint_bead or posted_to or (target if local else ""),
                                            quipu_nodes, no_in_place=no_in_place,
                                            allow_loss=bool(getattr(a, "allow_loss", False)),
                                            bundle_custody_items=getattr(a, 'bundle_custody_item', None))
@@ -17521,7 +17545,8 @@ def _cmd_cycle(a) -> int:
         print(f"  {agent_name}: cycle REQUESTED — checkpoint recorded"
               f"{'; the process will be REPLACED (--no-in-place)' if no_in_place else ''}.")
         if posted_to:
-            print(f"  checkpoint file posted to {posted_to}.")
+            kind = "pointer" if local else "file"
+            print(f"  checkpoint {kind} posted to {posted_to}.")
         if quipu_nodes:
             print(f"  graph context recorded: {', '.join(quipu_nodes)} "
                   f"— named in your resume dispatch.")
@@ -17776,8 +17801,15 @@ def _runtime_checkpoint(a, card, evidence, headline=None):
     import re
     nodes = sorted(set(re.findall(r"https?://[^\s<>\"']+/ontology/[A-Za-z0-9_.-]+", text)))
     if item:
-        append_comment(trk, item, text)
-        if not any(c.get("text") == text for c in comments(trk, item)):
+        from .checkpoint_capture import retain, receipts
+        local, comment = retain(a.root, card.name, "runtime", lambda key: detail, item, text)
+        if local:
+            text, nodes = local, []
+            if not any(c["text"] == text for c in receipts(a.root, card.name, item, runtime=True)):
+                raise ValueError("local automatic checkpoint did not read back")
+        if comment:
+            append_comment(trk, item, comment)
+        if comment and not any(c.get("text") == comment for c in comments(trk, item)):
             raise ValueError("automatic checkpoint comment did not read back")
     return dict(text=text, item=item, nodes=nodes)
 

@@ -113,3 +113,47 @@ def test_router_has_only_protocol_literals():
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.lineno != 1:
             assert node.value in {"capture:", "spool", "quipu"}
+
+
+def test_capture_environment_uses_current_item(tmp_path):
+    from shantytown import task_attribution
+    card = Mock(role="worker")
+    card.name = "demo"
+    assert "SHANTY_CAPTURE_LEVEL" not in task_attribution.environment(card, tmp_path)
+    configure(tmp_path)
+    item(tmp_path, "quiet")
+    env = task_attribution.environment(card, tmp_path)
+    assert env["SHANTY_CAPTURE_LEVEL"] == "quiet"
+    assert env["SHANTY_CAPTURE_DESTINATION"] == "spool"
+    item(tmp_path, "shared")
+    assert task_attribution.environment(card, tmp_path)["SHANTY_CAPTURE_DESTINATION"] == "quipu"
+
+
+def test_invalid_remote_view(tmp_path):
+    configure(tmp_path, POLICY + 'remote_view = "full"')
+    with pytest.raises(config.ConfigError, match="remote_view"):
+        config.load(tmp_path)
+
+
+@pytest.mark.parametrize("view", ["pointer", "none"])
+def test_runtime_snapshot_stays_local(tmp_path, monkeypatch, view):
+    from shantytown import br, cli, checkpoint_capture
+    configure(tmp_path, POLICY + f'remote_view = "{view}"')
+    detail = Mock(id="task", title="private title", labels=["capture:quiet"],
+                  notes="https://example.org/ontology/Private")
+    tracker = Mock()
+    tracker.get.return_value = detail
+    monkeypatch.setattr(cli, "_tracker", lambda _: tracker)
+    monkeypatch.setattr(cli, "_tracker_plate", lambda *_: detail)
+    posted = []
+    monkeypatch.setattr(br, "comments", lambda *_: posted)
+    monkeypatch.setattr(br, "append_comment", lambda t, i, body: posted.append(dict(text=body)))
+    card = Mock()
+    card.name = "demo"
+    snapshot = cli._runtime_checkpoint(Mock(root=tmp_path), card, None, headline="update")
+    assert posted == ([dict(text=snapshot["text"])] if view == "pointer" else [])
+    assert not snapshot["nodes"] and "private title" not in snapshot["text"]
+    path, = (tmp_path / "checkpoints").glob("*/*.json")
+    assert detail.notes in json.loads(path.read_text())["body"]
+    path.write_text("{}")
+    assert not list(checkpoint_capture.receipts(tmp_path, "demo", "task", runtime=True))

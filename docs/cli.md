@@ -297,7 +297,9 @@ record. Usage outside that bound stays UNKNOWN until a fresh record arrives.
 Live acceptance requires both the installed capture hook and a fresh usage event;
 source tests alone do not prove delivery to a running administrator.
 The [compact checkpoint template](guides/context-cycle.md) gives one request command;
-`--checkpoint-file` posts the handoff, so a separate comment is unnecessary.
+`--checkpoint-file` saves the handoff, so a separate comment is unnecessary.
+With [capture levels](configuration.md), restricted handoffs stay local and
+the item receives at most a pointer.
 Explicit checkpoint and graph pointers avoid repeated discovery/refusals.
 The resume hook emits the saved brief in the `SessionStart` JSON
 `hookSpecificOutput.additionalContext` field, like the anchor hook, and consumes

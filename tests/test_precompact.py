@@ -534,3 +534,15 @@ def test_the_staleness_of_a_suppressing_comment_is_recorded():
           {"author": "b", "created_at": "2026-09-08T11:59:00Z"}]
     assert P._own_comment_age_s(cs, "a", now=now) == 3600
     assert P._own_comment_age_s(cs, "nobody", now=now) is None
+
+
+def test_private_tail_never_reaches_comment(hooked, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tests.test_capture_router import configure, POLICY
+    configure(tmp_path, POLICY + 'remote_view = "pointer"')
+    hooked.get = lambda key: SimpleNamespace(id=key, labels=["capture:quiet"])
+    assert _drive(monkeypatch, tmp_path, []) == 0
+    (_, pointer), = hooked.written
+    assert "checkpoint held at level quiet" in pointer and "mid-refactor" not in pointer
+    path, = (tmp_path / "checkpoints").glob("*/*.json")
+    assert "mid-refactor" in json.loads(path.read_text())["body"]
