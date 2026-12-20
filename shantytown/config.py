@@ -749,10 +749,16 @@ def _capture_policy(path, data, by_agent):
             or len(set(order)) != len(order)):
         raise ConfigError(f"{path}: capture.order requires a nonempty list of distinct levels")
     destinations = {}
+    pointers = set()
     levels = _table(path, table, "levels")
     for name in levels:
         spec = _table(path, levels, name)
-        _refuse_unknown(path, f"capture.levels.{name}", spec, {"destination"})
+        _refuse_unknown(path, f"capture.levels.{name}", spec, {"destination", "remote_view"})
+        view = spec.get("remote_view", "none")
+        if view not in ("pointer", "none"):
+            raise ConfigError(f"{path}: capture.levels.{name}.remote_view must be pointer or none")
+        if view == "pointer":
+            pointers.add(name)
         destination = spec.get("destination")
         if destination not in ("quipu", "spool"):
             raise ConfigError(f"{path}: capture.levels.{name}.destination must be quipu or spool")
@@ -766,7 +772,7 @@ def _capture_policy(path, data, by_agent):
             (f"agents.{agent}.capture_level", level) for agent, level in by_agent.items())]:
         if not isinstance(name, str) or name not in destinations:
             raise ConfigError(f"{path}: {key}: unknown capture level {name!r}")
-    return CapturePolicy(default, tuple(order), destinations, by_agent)
+    return CapturePolicy(default, tuple(order), destinations, by_agent, frozenset(pointers))
 
 
 def _resolve(data: dict, path: Path) -> Config:

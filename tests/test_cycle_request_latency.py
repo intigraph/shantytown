@@ -68,3 +68,46 @@ def test_builtin_help_includes_template_and_requires_idle_after_acceptance():
     assert 'END YOUR TURN' in text and 'do not poll or reissue' in text
     assert 'only once your pane is idle' in text
     assert 'Do not separately' in text
+
+
+@pytest.mark.parametrize("view", ["pointer", "none", "unknown"])
+def test_restricted_checkpoint_transport(admin, monkeypatch, view):
+    import hashlib
+    from pathlib import Path
+    import json
+    from tests.test_capture_router import configure, POLICY
+
+    root, plate = admin
+    plate["bead"] = "task"
+    configure(root, POLICY + ('remote_view = "pointer"' if view != "none" else ''))
+    notes = root / "notes"
+    notes.write_text("confidential headline\nprivate notes")
+    posted = []
+
+    def send(item, *args):
+        assert args[:3] == ("comments", "add", "task")
+        posted.append(Path(args[4]).read_text())
+        return SimpleNamespace(returncode=0, stdout="{}")
+
+    label = "unknown" if view == "unknown" else "quiet"
+    tracker = SimpleNamespace(_tool="sd", _bd_for=send,
+                              get=lambda key: SimpleNamespace(id=key, labels=["capture:" + label]))
+    monkeypatch.setattr(cli, "_tracker", lambda _: tracker)
+    monkeypatch.setattr(cli, "_backend", lambda *a: "seeds")
+    monkeypatch.setattr(cli, "_spawn_self_cycle_server", lambda *a: "")
+    monkeypatch.setattr(cli, "_checkpoint_quality_gate", lambda *a: (True, ""))
+    args = _args(root, checkpoint_file=str(notes), checkpoint_bead="task")
+    assert cli._cmd_cycle(args) == cli.OK
+    path, = (root / "checkpoints").glob("*/*.json")
+    row = json.loads(path.read_text())
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert row["body"] == notes.read_text()
+    digest = hashlib.sha256(notes.read_bytes()).hexdigest()
+    pointer = f"checkpoint held at level quiet on {row['host']}, {row['utc']}, sha256 {digest}"
+    assert posted == ([pointer] if view == "pointer" else [])
+    assert "confidential" not in str(cycle.Requests(root).pending())
+    monkeypatch.setattr(br, "comments", lambda *_: [])
+    monkeypatch.setattr(cli, "_cycle_session_start", lambda *_: "2020-01-01T00:00:00Z")
+    assert cli._durable_checkpoint_gate(args, "hammond").ok
+    path.unlink()
+    assert not cli._durable_checkpoint_gate(args, "hammond").ok

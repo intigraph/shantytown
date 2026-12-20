@@ -520,8 +520,12 @@ def main(argv: list[str] | None = None) -> int:
     body = checkpoint_body(me, bead, depth, trigger, transcript_tail(records))
     try:
         from .br import append_comment
-        append_comment(trk, bead, body)
-        print(f"precompact: checkpoint written to {bead}", file=sys.stderr)
+        from .checkpoint_capture import retain
+        local, comment = retain(root, me, "precompact", trk, bead, body)
+        if comment:
+            append_comment(trk, bead, comment)
+        where = f"locally for {bead}" if local else f"to {bead}"
+        print(f"precompact: checkpoint written {where}", file=sys.stderr)
         _outcome(log, session_id, me, bead, OUTCOME_WRITTEN)
     except Exception as e:
         print(f"precompact: checkpoint NOT written to {bead} ({e})", file=sys.stderr)

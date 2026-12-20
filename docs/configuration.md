@@ -178,6 +178,8 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | variable | what it carries |
 |---|---|
 | `SHANTY_AGENT` | its own name |
+| `SHANTY_CAPTURE_LEVEL` | resolved capture level at launch when configured, or `unknown` on lookup failure |
+| `SHANTY_CAPTURE_DESTINATION` | `quipu` or `spool` at launch when configured, with failures routed to `spool` |
 | `BOBBIN_ROLE` / `BEADS_ACTOR` | its tree position, and who its tracker writes are attributed to |
 | `ST_ROLES` | its **stacked role set**, comma-separated — the trait-presets it holds, which a single tree position cannot express. Carried **opaquely**: `st` passes the set through and draws no conclusion from it. Emitted for every agent, including one whose set is just its tree position, so an agent's view of itself does not depend on whether its card has been migrated. |
 | `ST_ROLE_DOMAIN` | which domain a domain-scoped role owns — a per-member parameter, so `keeper` stays reusable and the member supplies what it keeps. Omitted when absent, never emitted empty. |
@@ -266,6 +268,7 @@ destination = "quipu"
 
 [capture.levels.private]
 destination = "spool"
+remote_view = "pointer"
 
 [agents.example]
 capture_level = "private"
@@ -281,8 +284,16 @@ A spool decision, unknown label or unreadable routing context keeps the
 record in the local 0600 spool. An attention line appears in
 `st work directive list` and administrator notices. Flush rechecks the
 original item before delivery. Removing a restriction does not release
-previously held records. This setting covers operator messages and directive
-links only.
+previously held records.
+
+Pre-compaction transcript tails, automatic runtime checkpoints and
+`cycle --checkpoint-file` use the same policy. Restricted checkpoints stay
+in 0600 JSON files under `<root>/checkpoints/<SHA-256 of item ID>/`.
+Set `remote_view = "pointer"` on a spool level to post only the level,
+host, UTC timestamp and SHA-256 of the checkpoint body to the item.
+The default `"none"` posts nothing. Unknown routing context also suppresses
+pointers. Ordinary item comments are unchanged. Launch variables reflect
+the item at startup. Checkpoint writes resolve the policy again.
 
 ## The operator (`[operator]`)
 
