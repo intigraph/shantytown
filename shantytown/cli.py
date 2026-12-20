@@ -2684,6 +2684,9 @@ def build_parser() -> argparse.ArgumentParser:
     pv = leaf("provision", help="register canonical tooling for local crew without launching agents")
     pv.add_argument("agent", nargs="?", help="one local crew card; all local cards if omitted")
     pv.add_argument("--json", action="store_true", help="versioned registration receipt; no credentials")
+    pv.add_argument("--lead-mini", choices=("provision", "main", "fence", "promote", "discard"),
+                    help="manage one local lead's mini without starting its endpoint")
+    pv.add_argument("--mini-head", type=int, help="fenced transaction for promote or discard")
     pv.add_argument("--instruction-report", action="store_true",
                     help="compare instruction bytes and report winning config sources; no provisioning")
 
@@ -11531,6 +11534,12 @@ def _cmd_provision(a) -> int:
             cards = [card for card in cards if card.name == a.agent]
             if not cards:
                 raise ValueError("requested agent is not in this rig's local crew")
+        action = getattr(a, "lead_mini", None)
+        head = getattr(a, "mini_head", None)
+        if action and (not a.agent or len(cards) != 1 or a.instruction_report):
+            raise ValueError("lead mini requires one named agent and no instruction report")
+        if (action in ("promote", "discard")) != (head is not None):
+            raise ValueError("--mini-head is required only for promote or discard")
         # Refuse the whole selection before changing any workspace when the
         # roster lacks a target. Never quietly report an empty registration.
         for card in cards:
@@ -11558,10 +11567,14 @@ def _cmd_provision(a) -> int:
                               "warning": cfg.source_warning, "agents": results}))
             return OK
         for card in sorted(cards, key=lambda card: card.name):
+            extra = {}
+            if action:
+                from . import lead_mini
+                extra["mini"] = lead_mini.manage(a.root, card, action, head)
             servers = provision_ws(card, a.root, settings_path=settings(card),
                                    require_manifest=True)
             results.append({"name": card.name, "harness": card.harness,
-                            "servers": servers})
+                            "servers": servers, **extra})
     except (ValueError, OSError, LookupError, ProvisionError, CouldNotLook,
             PartialAnswer, QuipuQueryRejected) as e:
         print(f"registration refused: {e}", file=sys.stderr)
@@ -11571,6 +11584,8 @@ def _cmd_provision(a) -> int:
     else:
         for result in results:
             print(f"  {result['name']}: registered " + ", ".join(result["servers"]))
+            if "mini" in result:
+                print("  Lead mini", json.dumps(result["mini"]))
         print("  Existing sessions read this configuration on their next start.")
     return OK
 

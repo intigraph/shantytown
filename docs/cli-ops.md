@@ -151,3 +151,11 @@ a new session. `st ops doctor` reports a disabled session without resetting it;
 its existing empty-episode probe tests authorization, not storage commits.
 Transcript redaction covers canonical, explicit and former credential files,
 including values shadowed by an environment override.
+
+### Lead mini lifecycle
+
+For one local lead, `st ops provision <agent> --lead-mini` accepts
+`provision`, `main`, `fence`, `promote` or `discard`. The two terminal decisions
+also require `--mini-head TX` from the fence receipt. See
+[lead minis](per-agent-minis.md#lead-minis-on-a-shared-relay) for prerequisites,
+the supervisor interlock and rollback.
