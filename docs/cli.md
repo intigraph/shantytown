@@ -612,7 +612,8 @@ the same SQLite snapshot. Check `fully_reconciled` for attribution as well.
 It requires balance, a complete bounded ledger read and no unmatched or
 unknown agents. Ledger errors or scan limits make `ledger_coverage` partial.
 Job counts then describe only the observed records. An unavailable store
-has a null `store_rows` and cannot establish a zero-call week.
+has a null `store_rows` and cannot establish a zero-call week. The command
+refuses weeks over 250,000 calls to bound memory for latency samples.
 
 Fifty-four. Eight verbs at the top level and forty-six grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no

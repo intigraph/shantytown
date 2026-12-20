@@ -287,3 +287,12 @@ def test_missing_or_unreadable_store_is_not_a_balanced_week(tmp_path):
         assert rec["reconciliation"]["store_rows"] is None
         assert not rec["reconciliation"]["balanced"]
         (tmp_path / "stats.sqlite").write_bytes(b"" if state == "absent" else b"invalid")
+
+
+def test_store_bound_refuses_partial_week(emit, tmp_path, monkeypatch):
+    monkeypatch.setattr(tool_outcomes, "MAX_WEEKLY_CALLS", 1)
+    emit("crew", *CALLS["quipu"], call="one", response={})
+    assert report(tmp_path, now=NOW, ledger=([], {}))["reconciliation"]["balanced"]
+    emit("crew", *CALLS["quipu"], call="two", response={})
+    with pytest.raises(ValueError, match="weekly tool call limit exceeded"):
+        report(tmp_path, now=NOW, ledger=([], {}))

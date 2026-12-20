@@ -247,6 +247,9 @@ def _close(bucket):
     return bucket
 
 
+# Latency percentiles retain samples per family and group. Refuse an
+# oversized week before a partial prefix can be mistaken for a report.
+MAX_WEEKLY_CALLS = 250_000
 _WINDOW = " WHERE COALESCE(started, ended) >= ? AND COALESCE(started, ended) < ?"
 
 
@@ -267,8 +270,10 @@ def _snapshot(root, start, end):
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='tool_outcomes'").fetchone():
                 return "table absent", [], None
             rows = conn.execute(
-                "SELECT agent, families, task, started, ended, state FROM tool_outcomes" + _WINDOW,
-                (start, end)).fetchall()
+                "SELECT agent, families, task, started, ended, state FROM tool_outcomes" + _WINDOW +
+                " LIMIT ?", (start, end, MAX_WEEKLY_CALLS + 1)).fetchall()
+            if len(rows) > MAX_WEEKLY_CALLS:
+                raise ValueError(f"weekly tool call limit exceeded ({MAX_WEEKLY_CALLS})")
             return "read", rows, _count(conn, start, end)
         finally:
             conn.close()
@@ -297,6 +302,10 @@ def _usage(rec):
              and isinstance(tokens, (int, float)) and not isinstance(tokens, bool))
     return {"state": "known" if known else str(usage.get("state") or "UNKNOWN"),
             "total_tokens": tokens if known else None}
+
+
+def _group():
+    return {"families": defaultdict(_bucket), "declared_tasks": set(), "calls": 0}
 
 
 def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
@@ -341,8 +350,9 @@ def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
 
     totals = {s: 0 for s in STATES}
     fam = {f: _bucket() for f in (*FAMILIES, OTHER)}
-    jobs: dict[int, dict] = {}
-    crew: dict[str, dict] = {}
+    jobs = defaultdict(_group)
+    crew = defaultdict(_group)
+    unmatched_agents = set()
     den = Counter()
     for agent, fams, task, started, ended, state in rows:
         state = state if state in STATES else "unknown"
@@ -360,19 +370,17 @@ def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
                    if records[i]["spawned_at"] <= at and
                    (records[i].get("ended_at") is None or at < records[i]["ended_at"])]
         if len(matches) == 1:
-            group = jobs.setdefault(matches[0], {"families": defaultdict(_bucket),
-                                                "declared_tasks": set(), "calls": 0})
+            group = jobs[matches[0]]
             den["calls_joined_to_job"] += 1
         elif is_ephemeral_name(agent) or agent in by_name:
             if matches:
                 den["ambiguous_job_calls"] += 1
-            group = crew.setdefault("UNMATCHED-JOB", {"families": defaultdict(_bucket),
-                                                       "declared_tasks": set(), "agents": set(), "calls": 0})
-            group["agents"].add(agent)
+            group = crew["UNMATCHED-JOB"]
+            unmatched_agents.add(agent)
             den["calls_job_without_record"] += 1
         else:
             key = agent if agent and agent != "unknown" else "UNKNOWN"
-            group = crew.setdefault(key, {"families": defaultdict(_bucket), "declared_tasks": set(), "calls": 0})
+            group = crew[key]
             den["calls_crew" if key != "UNKNOWN" else "calls_agent_unknown"] += 1
         group["calls"] += 1
         den["task_declared" if task else "task_undeclared"] += 1
@@ -402,7 +410,7 @@ def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
     crew_rows = [{"agent": k, "role": "UNKNOWN", "harness": "UNKNOWN",
                   "declared_tasks": sorted(g["declared_tasks"]),
                   "calls": g["calls"],
-                  **({"agents": len(g["agents"])} if "agents" in g else {}),
+                  **({"agents": len(unmatched_agents)} if k == "UNMATCHED-JOB" else {}),
                   "families": families_of(g)} for k, g in sorted(crew.items())]
 
     injected = {f: Counter() for f in ("quipu", "seeds")}
@@ -411,8 +419,14 @@ def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
             injected[f][state] += 1
     total = len(rows)
     crew_total = den["calls_crew"] + den["calls_job_without_record"] + den["calls_agent_unknown"]
+    # Family counts overlap, so compare each family with its own groups.
+    grouped_families = Counter()
+    for row in job_rows + crew_rows:
+        for family, bucket in row["families"].items():
+            grouped_families[family] += bucket["calls"]
     balanced = (
-        counted == total == sum(totals.values()) == den["calls_joined_to_job"] + crew_total
+        all(grouped_families[f] == bucket["calls"] for f, bucket in fam.items())
+        and counted == total == sum(totals.values()) == den["calls_joined_to_job"] + crew_total
         and sum(row["calls"] for row in job_rows) == den["calls_joined_to_job"]
         and sum(row["calls"] for row in crew_rows) == crew_total
         and total == den["state_known"] + den["state_unknown"]
@@ -439,7 +453,7 @@ def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
             "ledger_jobs_spawned_in_week": len(in_window),
             "ledger_jobs_with_calls": len(jobs),
             "ledger_jobs_without_calls": len(in_window - set(jobs)),
-            "job_agents_without_record": len(crew.get("UNMATCHED-JOB", {}).get("agents", ())),
+            "job_agents_without_record": len(unmatched_agents),
             "ledger_read_errors": dict(errors),
             "store_rows": counted,
             "balanced": balanced,
