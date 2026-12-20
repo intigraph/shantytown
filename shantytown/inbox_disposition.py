@@ -152,6 +152,11 @@ class ControlledInbox:
     def unread(self, me):
         return self._visible(me, self.raw.unread(me))
 
+    def supervision_unread(self, me):
+        read = getattr(self.raw, 'supervision_unread', self.raw.unread)
+        rows = read(me)
+        return None if rows is None else self._visible(me, rows)
+
     def unread_count(self, me):
         counter = getattr(self.raw, 'unread_count', None)
         return counter(me) if callable(counter) else len(self.raw.unread(me))
