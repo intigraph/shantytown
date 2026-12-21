@@ -844,7 +844,11 @@ refusal reason and the drain stops. Remaining tickets wait for the next drain.
 
 **Pool metrics.** The governor exporter samples `st_eph_pool_live` from the
 ledger and `st_eph_pool_target` from the current size and reserve.
-`st_eph_pool_enabled` is zero when paused, draining or recruitment is disabled.
+`st_eph_pool_enabled` is one when the pool is open and zero when paused,
+draining or held by a fleet halt. It does not measure free slots or governor
+admission. `st_eph_pool_recruit_enabled` reports the configured
+`ephemeral.recruit` switch for ranked fills. Ready-work events can still
+use an open pool when that switch is off.
 The last ranked fill supplies `st_eph_pool_ready_candidates` before the pick
 limit and admission, `st_eph_pool_ready_timestamp_seconds` and
 `st_eph_pool_skipped{reason}`. A full queue or disk hold preserves these

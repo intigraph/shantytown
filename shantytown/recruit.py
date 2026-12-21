@@ -267,10 +267,12 @@ def metrics(root):
         policy = eph.pooled(load(root).ephemeral, pool)
         if policy.max_agents <= 0:
             return ""
-        enabled = policy.recruit and not (pool["paused"] or pool["draining"])
+        # Ready-work events can use an open pool even when ranked fills are off.
+        enabled = not eph.pool_refusal(pool)
         lines = [f"st_eph_pool_live {len(eph.live(root))}",
                  f"st_eph_pool_target {target(policy)}",
-                 f"st_eph_pool_enabled {int(enabled)}"]
+                 f"st_eph_pool_enabled {int(enabled)}",
+                 f"st_eph_pool_recruit_enabled {int(policy.recruit)}"]
     except (OSError, ValueError, TypeError, AttributeError):
         return "# ephemeral pool UNKNOWN\n"
     try:
