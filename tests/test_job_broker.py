@@ -124,7 +124,7 @@ def test_cli_reaps_dead_pane_and_failed_launch(store, broker, delivered):
         assert status == cli.OK
         assert rec["shuttle_run"]["state"] == "claimed"
         assert job_runs.run_signer(root, rec).verify(name)
-        panes.live.clear()
+        panes.kill_session("st-" + name)
         _st(root, "--reap")
     else:
         assert status == cli.CANNOT_TELL
