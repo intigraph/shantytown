@@ -297,3 +297,26 @@ def test_conflicting_root_and_window_firing_refuses():
     replies[-1] = [{'firing': 'urn:firing:2'}]
     with pytest.raises(eph.Refused, match='firing missing or ambiguous'):
         wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info)
+
+
+def test_selected_store_controls_scopes(tmp_path, monkeypatch):
+    monkeypatch.setenv('SHUTTLE_OPEN_DATASET', 'urn:wrong')
+    (tmp_path / 'shantytown.toml').write_text(
+        '[env]\nSHUTTLE_OPEN_DATASET = "urn:windows"\n'
+        'SHUTTLE_DEFINITIONS_GRAPH = "urn:definitions"\n'
+        'CAMAYOC_PLANE_NS = "https://example.org/plane/"\n'
+        'SHANTY_ONTO_NS = "urn:custom:"\n')
+    quipu, info, _ = fixture()
+    read = quipu.query
+    scopes = []
+
+    def scoped(text, *, graph):
+        scopes.append(graph)
+        if 'GitHubPullRequest' in text:
+            assert '<urn:custom:GitHubPullRequest>' in text
+        return read(text, graph=graph)
+
+    quipu.query = scoped
+    wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info, root=tmp_path)
+    assert set(scopes) == {'urn:windows', 'urn:definitions', wr.ROOT,
+                           'https://example.org/operational/github'}

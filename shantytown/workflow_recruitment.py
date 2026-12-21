@@ -104,19 +104,19 @@ class Binding:
                     wasInformedBy=self.workflow_run)
 
 
-def resolve(run, *, quipu, gh):
+def resolve(run, *, quipu, gh, root=None):
     """Read exported start/event records and the immutable definition digest.
 
     currentState is append-only convenience in Shuttle, so fold event records
     instead of choosing an arbitrary currentState triple.
     """
     subject = iri(run)
-    root = os.environ.get('SHANTY_ROOT')
+    root = root or os.environ.get('SHANTY_ROOT')
     windows = deployment_default(root, 'SHUTTLE_OPEN_DATASET') or OPEN_DATASET
     definitions = deployment_default(root, 'SHUTTLE_DEFINITIONS_GRAPH') or 'urn:shuttle:definitions'
     plane = deployment_default(root, 'CAMAYOC_PLANE_NS') or 'https://camayoc.local/plane/'
     github = plane.replace('/plane/', '/operational/') + 'github'
-    ns = ontology_base()
+    ns = ontology_base(root)
     rows = select(quipu, windows, '?record', f'{subject} <{RDF}value> ?record')
     start = json.loads(one(rows, 'record'))
     if start.get('type') != 'start' or not run.endswith(':run:' + start.get('run', '')):
