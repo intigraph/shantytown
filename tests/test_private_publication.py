@@ -184,3 +184,25 @@ def test_failed_repair_never_advances_binding(tmp_path, publish, fault):
     note = publish('eph-task-bird-2', 'demo-other', 'b' * 40)
     assert 'binding UNKNOWN' in note
     assert path.read_bytes() == before
+
+
+def test_foreign_directory_is_not_chmodded(tmp_path, monkeypatch):
+    ledger = eph.ledger_dir(tmp_path)
+    ledger.mkdir()
+    ledger.chmod(0o775)
+    foreign = ledger.stat().st_uid + 1
+    monkeypatch.setattr(os, 'geteuid', lambda: foreign)
+    with pytest.raises(eph.Refused, match='foreign'):
+        eph.write(tmp_path, dict(name=OWNER))
+    assert stat.S_IMODE(ledger.stat().st_mode) == 0o775
+    assert not list(ledger.iterdir())
+
+
+def test_symlink_month_cannot_redirect_archived_write(tmp_path):
+    target = tmp_path / 'target'
+    target.mkdir()
+    archive.archive_dir(tmp_path).mkdir(parents=True)
+    (archive.archive_dir(tmp_path) / '2026-01').symlink_to(target)
+    with pytest.raises(OSError):
+        eph.write(tmp_path, dict(name=OWNER))
+    assert not list(target.iterdir())

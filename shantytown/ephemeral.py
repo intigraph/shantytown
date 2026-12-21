@@ -310,10 +310,15 @@ def _write_record(root, path, data):
 
 @contextmanager
 def _lock_file(root, filename):
+    if Path(filename).name != filename:
+        raise Refused("invalid ledger lock name")
     with _ledger_directory(root, ledger_dir(root), create=True) as directory:
         fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
                      0o600, dir_fd=directory)
         with os.fdopen(fd, "w") as stream:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1:
+                raise Refused("unsafe ledger lock")
             yield stream
 
 
@@ -378,9 +383,8 @@ def ledger_entries(directory, *, since: float | None = None, on_error=None,
     try:
         with os.scandir(fd) as entries:
             for entry in entries:
-                if entry.name.endswith(BINDING_SUFFIX):
-                    continue
-                yield fd, entry.name if _depth != 1 else None
+                # Count sidecars toward the scan bound without exposing them as jobs.
+                yield fd, None if _depth == 1 or entry.name.endswith(BINDING_SUFFIX) else entry.name
                 deeper = ((_depth == 0 and entry.name == ARCHIVE_DIR)
                           or (_depth == 1 and _MONTH.fullmatch(entry.name)
                               and (first is None or entry.name >= first)))
@@ -546,7 +550,7 @@ def haul_holds(root) -> tuple[dict, dict, list[str]]:
             if not ticket and p.name.endswith(BINDING_SUFFIX):
                 continue
             try:
-                rec = json.loads(p.read_text())
+                rec = _read_record(root, p)
             except FileNotFoundError:
                 continue  # torn down or settled between listing and reading
             except (OSError, ValueError):

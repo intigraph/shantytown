@@ -682,6 +682,8 @@ def test_done_ending_updates_existing_wip_draft(source, monkeypatch, forge):
     assert len(writes) == (2 if forge == 'github' else 1)
     saved = eph.read(root, rec['name'])
     assert saved['end_publication']['final'] is True
+    path = eph.ledger_dir(root) / (rec['name'] + eph.BINDING_SUFFIX)
+    assert path.exists() == (forge == 'github')
 
 
 @pytest.mark.parametrize('forge', ['github', 'forgejo'])
@@ -849,10 +851,14 @@ def test_checkpoint_placeholder_title_passes_the_pr_title_lint():
 @pytest.mark.parametrize('readback', [{'draft': True}, {'title': checkpoint.WIP_TITLE}, {'body': 'other'},
                                       {'head': {'ref': 'elsewhere', 'sha': 'c' * 40, 'repo': {'full_name': 'owner/repo'}}}])
 def test_done_finalization_read_back_must_match(source, monkeypatch, readback):
-    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', readback=readback)
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', readback=readback)
     with pytest.raises(eph.Refused, match='read-back UNKNOWN|binding moved'):
         checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
     assert writes
+    eph.write(root, rec)
+    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
+    assert 'unpublished' in note
+    assert not (eph.ledger_dir(root) / (rec['name'] + eph.BINDING_SUFFIX)).exists()
 
 
 @pytest.mark.parametrize('forge', ['github', 'forgejo'])
