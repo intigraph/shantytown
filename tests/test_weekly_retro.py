@@ -395,14 +395,44 @@ def test_manual_guard_and_concurrent_deadline(tmp_path, fleet, reverse):
 
     sprint_boundary._save(tmp_path / sprint_boundary.STATE_FILE,
                           {"last_start": NOW, "due": NOW + WEEK})
-    usage = {"codex": 97, "base": 70}
-    fleet.tick(WEEK - 1, **usage)
+    fleet.tick(WEEK - 1, codex=84, base=70)
     assert not fleet.state().get("items")
-    usage["base"] = 85
+    # Independent passes compete for the same due fallback.
+    passes = [{"codex": 85}, {"base": 85}]
     if reverse:
-        usage = dict(reversed(usage.items()))
+        passes.reverse()
     with ThreadPoolExecutor(2) as pool:
-        assert list(pool.map(lambda _: fleet.tick(WEEK, **usage), range(2))) == [[], []]
+        assert list(pool.map(lambda usage: fleet.tick(WEEK, **usage), passes)) == [[], []]
+    fleet.tick(WEEK, codex=85, base=85)
     fleet.tick(WEEK + 1, codex=98, base=90)
     assert list(fleet.state()["items"]) == [f"weekly:{NOW + WEEK}"]
     assert len(fleet.box.unread("editor")) == 1
+
+
+def test_simultaneous_crossings_and_fallback_after_manual_start(tmp_path, fleet):
+    sprint_boundary._save(tmp_path / sprint_boundary.STATE_FILE,
+                          {"last_start": NOW, "due": NOW + WEEK})
+    fleet.tick(WEEK - 1, codex=97, base=70)
+    assert not fleet.state().get("items")
+    for _ in range(2):
+        fleet.tick(WEEK, codex=98, base=85)
+    assert len(fleet.state()["items"]) == len(fleet.box.unread("editor")) == 1
+
+
+def test_unreachable_route_and_failed_alert_recover_without_new_start(fleet, monkeypatch):
+    fleet.reg.all().exact().pop(1)
+    fleet.tick(codex=85)
+    ident = _finish(fleet)
+
+    def unavailable(*args):
+        raise OSError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fleet.box, "deliver_once", unavailable)
+        alerts = fleet.tick(1, codex=85, remote=unavailable)
+        assert "podcast delivery" in alerts[0] and "alert delivery failed" in alerts[1]
+    assert ident in fleet.state()["reports"]
+    assert not fleet.box.unread("audio")
+    assert "podcast delivery" in fleet.tick(2, codex=85, remote=unavailable)[0]
+    assert any("podcast delivery" in message.body for message in fleet.box.unread("ops"))
+    assert len(fleet.state()["items"]) == 1
