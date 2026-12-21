@@ -122,3 +122,44 @@ def test_weekly_policy_and_no_duplicate_stop(tmp_path, fleet):
         path.write_text(CONFIG + bad)
         with pytest.raises(config.ConfigError):
             config.load(tmp_path)
+
+
+def test_only_live_owner_tend_starts_retro(tmp_path, monkeypatch):
+    from shantytown import cli, governor
+    from test_tend import _Args, _Panes, _roster
+
+    _roster(tmp_path, {name: {"role": role, "pane": name}
+                       for name, role in (("editor", "worker"), ("audio", "worker"),
+                                          ("team", "lead"))})
+    (tmp_path / "shantytown.toml").write_text(CONFIG + """
+[governor]
+source = "stub"
+stub_pct = 10
+[[governor.tier]]
+at = 95
+min_priority = 1
+""")
+    panes = _Panes(live={"editor", "audio", "team"})
+    monkeypatch.setattr(cli, "Tmux", lambda *args, **kwargs: panes)
+    monkeypatch.setattr(governor, "reader_for", lambda policy: governor.StubReader(
+        pct={"five_hour": 10, "seven_day": 85}))
+    path = tmp_path / sprint_boundary.STATE_FILE
+    cli._tend_once(_Args(tmp_path, dry_run=True, backend="files"))
+    assert not path.exists()
+    with monkeypatch.context() as other:
+        other.setattr(cli, "runs_fleet_sweeps", lambda *args, **kwargs: False)
+        cli._tend_once(_Args(tmp_path, backend="files"))
+        assert not path.exists()
+    cli._tend_once(_Args(tmp_path, backend="files"))
+    assert len(sprint_boundary._read(path)["reports"]) == 1
+
+
+def test_missed_pass_alert_and_named_account(tmp_path, fleet):
+    fleet.tick(codex=5)
+    alerts = fleet.tick(WEEK + 1, codex=0)
+    assert any("missed" in message for message in alerts)
+    assert len(fleet.state()["reports"]) == 1
+    cfg = SimpleNamespace(accounts={"office": SimpleNamespace(harness="codex")})
+    reader = SimpleNamespace(read_all=lambda: {"seven_day": Reading(at=NOW, pct=88)})
+    gov = SimpleNamespace(reader=reader, policy=SimpleNamespace(max_age_seconds=60))
+    assert weekly_retro._readings(cfg, {"office": gov}, NOW, pytest.fail)["office"][0] == "codex"

@@ -3902,7 +3902,7 @@ def _record_launch_unretirement(a, card) -> bool:
 # fleet owner host only (aegis-1g55ji); everything else in a tend pass is host-local.
 FLEET_SWEEPS = ("idle-fleet", "governor-setpoint", "governor-utilization",
                 "blocked-stale", "deferral-sweep", "unblocked-events",
-                "new-seeds", "blocked-misstatus")
+                "new-seeds", "blocked-misstatus", "weekly-retro")
 
 
 def runs_fleet_sweeps(cfg, owner_unreachable: bool = False) -> bool:

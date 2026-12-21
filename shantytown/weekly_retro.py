@@ -137,8 +137,19 @@ def sweep(root, cfg, reg, governors, tracker, inbox, panes, log, *, now=None):
             _follow_up(state, tracker, inbox, cards, panes, now, alert, save)
         except Exception as error:
             alert(f"check failed ({type(error).__name__}), inspect sprint receipts")
+        # A stable key protects an interrupted send. Keep acknowledged keys
+        # locally too so a persistent fault costs one write per day.
+        receipts = path.with_name("weekly-retro-alerts.json")
+        day = int(now // 86400)
+        delivered = sprint._read(receipts) if alerts else {}
+        if delivered.get("day") != day:
+            delivered = {"day": day, "keys": []}
         for message in dict.fromkeys(alerts):
             key = hashlib.sha256(message.encode()).hexdigest()
+            if key in delivered["keys"]:
+                continue
             inbox.deliver_once(admin, f"Weekly retro ALERT: {message}",
-                               f"retro-alert:{int(now // 86400)}:{key}")
+                               f"retro-alert:{day}:{key}")
+            delivered["keys"].append(key)
+            sprint._save(receipts, delivered)
         return alerts
