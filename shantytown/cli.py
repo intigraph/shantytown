@@ -3902,7 +3902,7 @@ def _record_launch_unretirement(a, card) -> bool:
 # fleet owner host only (aegis-1g55ji); everything else in a tend pass is host-local.
 FLEET_SWEEPS = ("idle-fleet", "governor-setpoint", "governor-utilization",
                 "blocked-stale", "deferral-sweep", "unblocked-events",
-                "new-seeds", "blocked-misstatus")
+                "new-seeds", "blocked-misstatus", "weekly-retro")
 
 
 def runs_fleet_sweeps(cfg, owner_unreachable: bool = False) -> bool:
@@ -21850,6 +21850,15 @@ def _tend_once(a, quiet: bool = False) -> int:
                 skipped_fleet.append(label)
                 return []
             return _sweep(label, fn, must_run=must_run)
+
+        # The receipt lives on the owner host. A failover sweep cannot
+        # establish whether that host has already issued this week's report.
+        sprint = getattr(getattr(cfg, "dream", None), "sprint", None)
+        if (getattr(sprint, "weekly", False) and sprint.enabled and runs_fleet_sweeps(cfg)):
+            from . import weekly_retro
+            _fleet_sweep("weekly-retro", lambda: weekly_retro.sweep(
+                a.root, cfg, reg, governors, _tracker(a), _inbox(a), panes, _log),
+                must_run=True)
 
         def _withdraw_refused_cycles():
             records = cycle_mod.Requests(a.root).withdraw_refused()

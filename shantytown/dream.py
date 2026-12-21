@@ -35,6 +35,10 @@ class SprintPolicy:
     length_hours: int = 168
     lanes: tuple[str, ...] = ()
     administrator: str = ""
+    weekly: bool = False
+    codex_pct: float = 85.0
+    claude_pct: float = 85.0
+    podcast_to: str = ""
 
 
 @dataclass(frozen=True)

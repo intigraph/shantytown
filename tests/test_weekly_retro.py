@@ -1,0 +1,302 @@
+from types import SimpleNamespace
+
+import pytest
+
+from shantytown import config, sprint_boundary, weekly_retro
+from shantytown.files import FilesTracker
+from shantytown.governor import Reading
+from shantytown.inbox import FilesInbox
+from shantytown.weekly_retro import WEEK
+
+NOW = 1_800_000_000
+CONFIG = """[dream.sprint]
+enabled = true
+weekly = true
+administrator = "editor"
+podcast_to = "audio"
+"""
+
+
+@pytest.fixture
+def fleet(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(CONFIG)
+    cfg = config.load(tmp_path)
+    cards = [SimpleNamespace(name=name, role=role, pane=name)
+             for name, role in (("editor", "worker"), ("audio", "worker"),
+                                ("ops", "administrator"), ("team", "lead"))]
+    reg = SimpleNamespace(all=lambda: SimpleNamespace(exact=lambda: cards))
+    box = FilesInbox(tmp_path / "inbox")
+    tracker = FilesTracker(tmp_path / "items")
+    panes = SimpleNamespace(exists=lambda name: True)
+
+    def tick(t=0, **usage):
+        now = NOW + t
+
+        def governor(pct):
+            reading = pct if isinstance(pct, Reading) else Reading(pct=pct, at=now)
+            return SimpleNamespace(policy=SimpleNamespace(max_age_seconds=300),
+                                   reader=SimpleNamespace(read_all=lambda: {"seven_day": reading}))
+
+        governors = {name: governor(value) for name, value in usage.items()}
+        return weekly_retro.sweep(tmp_path, cfg, reg, governors, tracker, box, panes,
+                                  lambda message: None, now=now)
+
+    return SimpleNamespace(tick=tick, box=box, tracker=tracker, panes=panes, reg=reg,
+                           state=lambda: sprint_boundary._read(tmp_path / sprint_boundary.STATE_FILE))
+
+
+@pytest.mark.parametrize("name", ["codex", "base", "claude"])
+def test_either_threshold_and_shared_cooldown(fleet, name):
+    assert not fleet.tick(**{name: 84.99})
+    assert not fleet.state().get("reports")
+    assert not fleet.tick(1, **{name: 85})
+    assert len(fleet.box.unread("editor")) == 1
+    fleet.tick(WEEK, codex=99, base=99)
+    assert len(fleet.state()["items"]) == 1
+    fleet.tick(WEEK + 1, codex=0, base=0)
+    assert len(fleet.state()["items"]) == 2
+
+
+def test_spend_survives_reset_but_flat_balance_does_not_repeat(fleet):
+    fleet.tick(codex=0)
+    fleet.tick(WEEK, codex=0)
+    assert not fleet.state().get("items")
+    fleet.tick(WEEK + 10, codex=2)
+    fleet.tick(2 * WEEK, codex=0)
+    assert len(fleet.state()["items"]) == 1
+    fleet.tick(3 * WEEK, codex=0)
+    assert len(fleet.state()["items"]) == 1
+    fleet.tick(4 * WEEK, base=89)
+    fleet.tick(5 * WEEK, base=89)
+    assert len(fleet.state()["items"]) == 2
+
+
+@pytest.mark.parametrize("pct", [85, 5])
+def test_reset_survives_missing_metadata_during_cooldown(fleet, pct):
+    fleet.tick(codex=Reading(pct=90, at=NOW, reset_at=NOW + 100))
+    fleet.tick(50, codex=90)
+    assert len(fleet.state()["items"]) == 1
+    reading = Reading(pct=pct, at=NOW + 200, reset_at=NOW + WEEK + 100)
+    fleet.tick(200, codex=reading)
+    assert ("crossing" in fleet.state()) == (pct >= 85)
+    fleet.tick(WEEK, codex=pct)
+    assert len(fleet.state()["items"]) == 2
+
+
+@pytest.mark.parametrize("pct", [85, 5])
+def test_sample_after_reset_counts_even_if_metadata_stays_missing(fleet, pct):
+    fleet.tick(codex=Reading(pct=90, at=NOW, reset_at=NOW + 100))
+    fleet.tick(150, codex=Reading(pct=90, at=NOW + 99))
+    assert not fleet.state().get("spent")
+    fleet.tick(200, codex=pct)
+    assert fleet.state()["spent"]
+    assert ("crossing" in fleet.state()) == (pct >= 85)
+    fleet.tick(WEEK, codex=pct)
+    assert len(fleet.state()["items"]) == 2
+
+
+def test_restored_reset_after_launch_does_not_repeat_spend(fleet):
+    fleet.tick(codex=Reading(pct=0, at=NOW, reset_at=NOW + 100))
+    fleet.tick(200, codex=85)
+    assert len(fleet.state()["items"]) == 1
+    fleet.tick(201, codex=Reading(pct=85, at=NOW + 201, reset_at=NOW + WEEK + 100))
+    assert not fleet.state().get("spent")
+    assert not fleet.state().get("crossing")
+    fleet.tick(WEEK + 200, codex=0)
+    assert len(fleet.state()["items"]) == 1
+
+
+def test_stale_usage_alert_does_not_veto_healthy_sibling(fleet):
+    stale = Reading(pct=100, at=NOW - 3600)
+    assert fleet.tick(codex=stale)
+    assert not fleet.state().get("items")
+    assert fleet.box.unread("ops")
+    fleet.tick(codex=stale, base=85)
+    assert len(fleet.state()["items"]) == 1
+
+
+def test_down_overdue_and_unverified_completion_alert_then_handoff(fleet):
+    fleet.panes.exists = lambda pane: False
+    assert "down" in fleet.tick(codex=85)[0]
+    ident, report = next(iter(fleet.state()["reports"].items()))
+    item = fleet.tracker.get(ident)
+    assert item.assignee == "editor"
+    assert all(term in item.description for term in
+               ("Grafana", "worklane", "ephemeral", "Quipu", "podcast"))
+    assert any("unfinished" in a for a in fleet.tick(86400, codex=85))
+    fleet.tracker.update(ident, status="closed")
+    assert "without report" in fleet.tick(86401, codex=85)[0]
+    assert not fleet.box.unread("audio")
+    fleet.tracker.update(ident, notes="Dashboard: https://graphs.example/week")
+    fleet.tracker.update(report["lanes"]["team"], status="closed")
+    assert "without report" in fleet.tick(86402, codex=85)[0]
+    assert ident in fleet.state()["reports"]
+    assert not fleet.box.unread("audio")
+    fleet.tracker.update(ident, notes="Actions ranked\nReport URL: https://reports.example/week")
+    assert not fleet.tick(86403, codex=85)
+    assert not fleet.tick(86404, codex=85)
+    message, = fleet.box.unread("audio")
+    assert "https://reports.example/week" in message.body
+    assert not fleet.state()["reports"]
+
+
+def test_failed_create_alerts_and_never_replays(fleet, monkeypatch):
+    def uncertain(*args, **kwargs):
+        raise RuntimeError("transport")
+
+    monkeypatch.setattr(fleet.tracker, "create", uncertain)
+    assert "failed" in fleet.tick(codex=85)[0]
+    assert "pending" in fleet.tick(1, codex=86)[0]
+    assert fleet.box.unread("ops")
+
+
+def test_weekly_policy_and_no_duplicate_stop(tmp_path, fleet):
+    path = tmp_path / "shantytown.toml"
+    path.write_text(CONFIG + "codex_pct = 90\nclaude_pct = 75\n")
+    policy = config.load(tmp_path).dream.sprint
+    assert sprint_boundary.run(tmp_path, fleet.reg) == {}
+    state = {}
+    assert weekly_retro.observe(state, {"a": ("codex", Reading(pct=85))}, policy, NOW) is None
+    assert weekly_retro.observe(state, {"b": ("claude", Reading(pct=75))}, policy, NOW)
+    for bad in ("codex_pct = false", "claude_pct = 101", "pct = 60", "length_hours = 1"):
+        path.write_text(CONFIG + bad)
+        with pytest.raises(config.ConfigError):
+            config.load(tmp_path)
+
+
+def test_fleet_tend_admits_down_retro_owner(tmp_path, monkeypatch):
+    from shantytown import cli, governor
+    from test_tend import _Args, _Panes, _Runtime, _roster
+
+    _roster(tmp_path, {
+        "editor": {"role": "worker", "pane": "editor", "harness": "codex", "model": "test-model"},
+        "audio": {"role": "worker", "pane": "audio"},
+        "team": {"role": "lead", "pane": "team"},
+    })
+    (tmp_path / "shantytown.toml").write_text(CONFIG + """
+[governor]
+source = "stub"
+stub_pct = 10
+[[governor.tier]]
+at = 95
+min_priority = 1
+""")
+    panes = _Panes(live={"audio", "team"})
+    starts = []
+    runtime = _Runtime()
+    runtime.start = lambda card, pane: starts.append((pane, card.harness, card.model))
+    monkeypatch.setattr(cli, "_runtime", lambda *args: runtime)
+    args = _Args(tmp_path, backend="files", target=2)
+    cli._launches(args).record("editor", tmp_path / "shantytown.toml")
+    monkeypatch.setattr(cli, "Tmux", lambda *args, **kwargs: panes)
+    monkeypatch.setattr(governor, "reader_for", lambda policy: governor.StubReader(
+        pct={"five_hour": 10, "seven_day": 85}))
+    path = tmp_path / sprint_boundary.STATE_FILE
+    cli._tend_once(_Args(tmp_path, dry_run=True, backend="files"))
+    assert not path.exists()
+    with monkeypatch.context() as other:
+        other.setattr(cli, "runs_fleet_sweeps", lambda *args, **kwargs: False)
+        cli._tend_once(args)
+        assert not path.exists()
+    cli._tend_once(args)
+    reports = sprint_boundary._read(path)["reports"]
+    assert len(reports) == 1
+    assert not starts and not panes.exists("editor")
+    assert any("owner editor down" in msg.body for msg in cli._inbox(args).unread("audio"))
+    args.target = 3
+    cli._tend_once(args)
+    assert starts == [("editor", "codex", "test-model")]
+    assert panes.exists("editor")
+    cli._tend_once(args)
+    assert len(starts) == 1
+    assert sprint_boundary._read(path)["reports"] == reports
+
+
+def test_missed_pass_alert_and_named_account(tmp_path, fleet):
+    fleet.tick(codex=5)
+    alerts = fleet.tick(WEEK + 1, codex=0)
+    assert any("missed" in message for message in alerts)
+    assert len(fleet.state()["reports"]) == 1
+    cfg = SimpleNamespace(accounts={"office": SimpleNamespace(harness="codex")})
+    reader = SimpleNamespace(read_all=lambda: {"seven_day": Reading(at=NOW, pct=88)})
+    gov = SimpleNamespace(reader=reader, policy=SimpleNamespace(max_age_seconds=60))
+    assert weekly_retro._readings(cfg, {"office": gov}, NOW, pytest.fail)["office"][0] == "codex"
+
+
+def test_overdue_fallback_survives_partial_coverage_and_restart(fleet):
+    fleet.tick(codex=0, base=0)
+    stale = Reading(pct=0, at=NOW)
+    assert fleet.tick(WEEK, codex=stale, base=0)
+    assert fleet.state()["due"] == NOW + WEEK
+    cached = Reading(pct=5, at=NOW + WEEK - 1)
+    fleet.tick(WEEK + 60, codex=cached, base=stale)
+    fleet.tick(WEEK + 61, codex=cached, base=0)
+    assert len(fleet.state()["items"]) == 1
+    assert fleet.state()["last_start"] == NOW + WEEK + 60
+    assert not fleet.state()["spent"]
+
+
+@pytest.mark.parametrize("cached", [
+    Reading(pct=0, at=NOW + WEEK - 1),
+    Reading(pct=0, at=NOW + WEEK, cache_age=10),
+])
+def test_quiet_rollover_requires_post_deadline_samples(fleet, cached):
+    fleet.tick(codex=0, base=0)
+    fleet.tick(WEEK, codex=cached, base=0)
+    fleet.tick(WEEK + 1, codex=cached, base=0)
+    assert fleet.state()["due"] == NOW + WEEK
+    fleet.tick(WEEK + 2, codex=0, base=0)
+    assert fleet.state()["due"] == NOW + 2 * WEEK + 2
+    fleet.tick(WEEK + 3, codex=1, base=0)
+    assert not fleet.state().get("items")
+
+
+def test_replayed_sample_cannot_restore_consumed_reset_or_lower_balance(fleet):
+    fleet.tick(codex=Reading(pct=0, at=NOW, reset_at=NOW + 100))
+    fleet.tick(200, codex=85)
+    fleet.tick(201, codex=Reading(pct=0, at=NOW + 99))
+    fleet.tick(202, codex=Reading(pct=85, at=NOW + 202, reset_at=NOW + WEEK + 100))
+    assert not fleet.state()["spent"]
+    fleet.tick(WEEK + 200, codex=0)
+    assert len(fleet.state()["items"]) == 1
+
+
+@pytest.mark.parametrize("bad", [
+    "https://...", "https://:443", "https://bad..host", "https://-bad.example",
+    "https://[broken", "https://reports.example:abc", "https://reports.example:65536",
+    "https://reports.example:", "https://[::1]junk", "https://999.1.1.1",
+])
+def test_invalid_report_preserves_receipt_until_corrected(fleet, bad):
+    fleet.tick(codex=85)
+    ident, report = next(iter(fleet.state()["reports"].items()))
+    fleet.tracker.update(report["lanes"]["team"], status="closed")
+    fleet.tracker.update(ident, status="closed", notes=f"Report URL: {bad}")
+    for t in (1, 2):
+        assert "without report" in fleet.tick(t, codex=85)[0]
+        assert ident in fleet.state()["reports"]
+        assert not fleet.box.unread("audio")
+    url = "https://reports.example:8443/week"
+    fleet.tracker.update(ident, notes=f"Report URL: {url}")
+    assert not fleet.tick(3, codex=85)
+    assert not fleet.tick(4, codex=85)
+    message, = fleet.box.unread("audio")
+    assert url in message.body
+    assert not fleet.state()["reports"]
+
+
+def test_missing_configured_reader_blocks_only_idle_rollover():
+    cfg = SimpleNamespace(
+        accounts={"office": SimpleNamespace(harness="claude", default=True)},
+        governor=SimpleNamespace(active=True, by_harness={"codex": object()}),
+    )
+    policy = SimpleNamespace(claude_pct=85)
+    state = {"due": NOW}
+    alerts = []
+    for pct in (0, 85):
+        reader = SimpleNamespace(read_all=lambda: {"seven_day": Reading(at=NOW + pct, pct=pct)})
+        gov = SimpleNamespace(reader=reader, policy=SimpleNamespace(max_age_seconds=60))
+        readings = weekly_retro._readings(cfg, {"office": gov}, NOW + pct, alerts.append)
+        event = weekly_retro.observe(state, readings, policy, NOW + pct)
+        assert state["due"] == NOW
+        assert bool(event) == (pct == 85)
+    assert alerts == ["codex seven_day usage UNKNOWN"] * 2
