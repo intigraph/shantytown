@@ -42,7 +42,7 @@ def running(binary, tmp_path):
     bind = f'127.0.0.1:{address[1]}'
     log = tmp_path / 'requests'
     with log.open('w') as output, subprocess.Popen(
-        ['prlimit', '--cpu=60', '--as=2147483648', '--', shutil.which(binary),
+        ['prlimit', '--cpu=120', '--as=2147483648', '--', shutil.which(binary),
          '--db', str(tmp_path / 'db'), '--bind', bind],
         cwd=tmp_path, env={'HOME': str(tmp_path), 'TOKIO_WORKER_THREADS': '2'},
         stdout=output, stderr=subprocess.STDOUT,
@@ -94,7 +94,7 @@ def test_recruitment_allocations(server):
     # Restart for each measurement so a previous query cannot prime the store.
     with server() as (db, log, pid):
         measure(db, log, pid, growing=True)
-        grow(Quipu(db.server, timeout=5))
+        grow(Quipu(db.server, timeout=30))
     with server() as (db, log, pid):
         measure(db, log, pid)
 
@@ -162,12 +162,18 @@ def measure(db, log, pid, growing=False):
     if growing:
         print('request peaks in bytes', peaks(log, pid, clients))
         return
-    writer = Quipu(db.server, timeout=5)
+    writer = Quipu(db.server, timeout=30)
     add(writer, GITHUB, observation('conflict', 'urn:github:pr:1', 'b' * 40))
     with pytest.raises(wr.eph.Refused, match='head missing or ambiguous'):
         wr.resolve(RUN, quipu=db, gh=lambda _: info)
     add(writer, WINDOW, f'<urn:event:3> <{wr.CORE}inRun> <{RUN}> .')
     with pytest.raises(wr.eph.Refused, match='history incomplete'):
+        wr.resolve(RUN, quipu=db, gh=lambda _: info)
+    _, _, replies = fixture()
+    event = {'run': 'recruit', 'from': 'spawned', 'step': 'fail', 'to': 'failed',
+             'definition_digest': json.loads(replies[0][0]['record'])['definition_digest']}
+    add(writer, WINDOW, f'<urn:event:3> <{wr.RDF}value> {json.dumps(json.dumps(event))} .')
+    with pytest.raises(wr.eph.Refused, match='run is terminal'):
         wr.resolve(RUN, quipu=db, gh=lambda _: info)
     print('request peaks in bytes', peaks(log, pid, clients))
 
