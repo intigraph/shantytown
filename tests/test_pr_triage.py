@@ -195,16 +195,19 @@ def test_repaired_clean_new_head_returns_to_review(store, tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize('fault', [None, 'outside', 'hold', 'unmerged', 'uncontained', 'moved', 'readback'])
-def test_supersession_proves_replacement_and_records_reason(fault):
+def test_supersession_proves_replacement_and_records_reason(fault, store):
     rec = dict(job='triage', state=eph.LIVE, repo='o/n', pr=7, head=HEAD)
     pr = info()
-    replacement = dict(merged=True, merge_commit_sha=NEWER, base=pr['base'])
+    replacement = dict(number=8, state='closed', merged=True, merge_commit_sha=NEWER, base=pr['base'])
     if fault == 'outside': pr['author_association'] = 'NONE'
     if fault == 'hold': pr['labels'] = [dict(name='hold')]
     if fault == 'unmerged': replacement['merged'] = False
     calls, reads = [], [0]
     def gh(path, *args):
+        assert args[-2:] == ('--hostname', 'github.com')
+        args = args[:-2]
         calls.append((path, args))
+        if path == 'repos/o/n': return dict(id=1, full_name='o/n')
         if path.endswith('/pulls/8'): return replacement
         if '/compare/' in path:
             return dict(status='ahead', merge_base_commit=dict(sha=NEWER if fault == 'uncontained' else HEAD))
@@ -217,10 +220,12 @@ def test_supersession_proves_replacement_and_records_reason(fault):
         return pr
     if fault:
         with pytest.raises(eph.Refused):
-            pt.close_superseded(rec, HEAD, 8, 'covered by replacement', gh=gh)
+            pt.close_superseded(rec, HEAD, 8, 'covered by replacement', gh=gh,
+                                checkout=cli._spawn_checkout, forge_by_repo={})
         if fault != 'readback': assert not any(args for _, args in calls)
     else:
-        assert pt.close_superseded(rec, HEAD, 8, 'covered by replacement', gh=gh)['verified']
+        assert pt.close_superseded(rec, HEAD, 8, 'covered by replacement', gh=gh,
+                                checkout=cli._spawn_checkout, forge_by_repo={})['verified']
         assert any('body=Superseded by #8: covered by replacement' in args for _, args in calls)
 
 
@@ -228,6 +233,7 @@ def test_protected_triage_cannot_close_any_pr():
     with pytest.raises(eph.Refused, match='live attended'):
         pt.close_superseded(dict(job='triage', repo='o/n', pr=7, state=eph.LIVE,
                                 uid_binding={'uid': 123}), HEAD, 8, 'reason',
+                            checkout=cli._spawn_checkout, forge_by_repo={},
                             gh=lambda *a: pytest.fail('protected job reached forge'))
 
 
@@ -944,3 +950,93 @@ def test_second_page_verdict_controls_triage(store, tmp_path, monkeypatch, withd
     assert _st(root, *args, "200", "1000") == cli.OK
     assert len(launched) == int(withdraw)
     assert any(r["outcome"] == "held" for r in pe.settled(root).values()) == (not withdraw)
+
+
+@pytest.mark.parametrize('kind', ['forgejo', 'github'])
+@pytest.mark.parametrize('fault', [None, 'unmerged', 'missing-sha', 'uncontained', 'hold',
+                                   'moved', 'config', 'identity', 'base', 'unknown',
+                                   'retarget', 'job', 'no-origin', 'missing-labels'])
+def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
+    import subprocess
+    from shantytown import pr_preflight
+
+    root, panes, _ = store
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
+    host = 'forge.example' if kind == 'forgejo' else 'github.com'
+    subprocess.run(['git', '-C', str(cli._resolve_repo('n')), 'remote', 'set-url',
+                    'origin', f'https://{host}/o/n.git'], check=True)
+    if fault == 'no-origin':
+        subprocess.run(['git', '-C', str(cli._resolve_repo('n')), 'remote', 'remove', 'origin'],
+                       check=True)
+    with (root / 'shantytown.toml').open('a') as config:
+        configured = ('github' if kind == 'forgejo' else 'forgejo') if fault == 'config' else kind
+        config.write(f'[ephemeral.forge_by_repo]\n"o/n" = "{configured}"\n')
+    panes.verified_actor = 'eph-triage-abc123'
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **kw: panes.verified_actor)
+    rec = dict(job='triage', state=eph.LIVE, repo='o/n', pr=7, head=HEAD, forge=kind)
+    if fault == 'job':
+        rec['forge'] = 'github' if kind == 'forgejo' else 'forgejo'
+    monkeypatch.setattr(eph, 'read', lambda *a: rec)
+    pr = info()
+    if fault == 'missing-labels':
+        del pr['labels']
+    if kind == 'forgejo':
+        del pr['author_association']
+    if fault == 'hold':
+        pr['labels'] = [{'name': 'hold'}]
+    writes = []
+    reads = []
+
+    def request(path, method, body):
+        assert fault not in ('config', 'job', 'no-origin')
+        if method != 'GET':
+            writes.append((path, method, body))
+            return {'id': 1}
+        reads.append(path)
+        if path == 'repos/o/n':
+            return dict(id=1, full_name='other/n' if fault == 'identity' else 'o/n')
+        if path == 'repos/o/n/pulls/7':
+            if fault == 'retarget' and reads.count(path) == 2:
+                return dict(pr, base=dict(pr['base'], ref='dev'))
+            if fault == 'moved' and reads.count(path) == 2:
+                return dict(pr, head=dict(pr['head'], sha=NEWER))
+            return dict(pr, state='closed') if writes else pr
+        if path == 'repos/o/n/pulls/8':
+            return dict(number=8, state='closed', merged=fault != 'unmerged',
+                        merge_commit_sha=None if fault == 'missing-sha' else NEWER,
+                        base=dict(pr['base'], ref='dev') if fault == 'base' else pr['base'])
+        if fault == 'unknown':
+            raise RuntimeError('offline')
+        if kind == 'github':
+            assert path == f'repos/o/n/compare/{HEAD}...{NEWER}'
+            return dict(status='ahead', merge_base_commit=dict(
+                sha=NEWER if fault == 'uncontained' else HEAD))
+        middle = 'd' * 40
+        if path == f'repos/o/n/git/commits/{NEWER}':
+            return dict(sha=NEWER, parents=[dict(sha=middle)])
+        assert path == f'repos/o/n/git/commits/{middle}'
+        return dict(sha=middle, parents=[] if fault == 'uncontained' else [dict(sha=HEAD)])
+
+    def github(path, *args):
+        assert kind == 'github', 'wrong forge'
+        assert args[-2:] == ('--hostname', 'github.com')
+        args = args[:-2]
+        return request(path, args[1] if args else 'GET',
+                       dict([args[3].split('=', 1)]) if args else None)
+
+    def forgejo(api, path, body=None, *, method=None):
+        assert kind == 'forgejo' and api.base == 'https://forge.example'
+        return request(path, method or ('POST' if body else 'GET'), body)
+
+    monkeypatch.setattr(cli, '_gh_json', github)
+    monkeypatch.setattr(pr_preflight.ForgejoAPI, '__call__', forgejo)
+    result = _st(root, '--close-superseded', '8', '--head', HEAD, '--summary', 'covered')
+    if fault:
+        assert result != cli.OK
+        assert writes == []
+    else:
+        assert result == cli.OK
+        assert writes == [('repos/o/n/issues/7/comments', 'POST', {'body': 'Superseded by #8: covered'}),
+                          ('repos/o/n/pulls/7', 'PATCH', {'state': 'closed'})]
+        assert reads.count('repos/o/n/pulls/7') == 3
