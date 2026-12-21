@@ -1,5 +1,6 @@
 """Discover repair work during the existing PR event drain, never in a new loop."""
 import json
+import subprocess
 import sys
 
 from datetime import datetime, timezone
@@ -148,44 +149,119 @@ def discover(events, *, gh, now, selected=None):
     return found, problems
 
 
-def close_superseded(rec, head, replacement, summary, *, gh):
+def _supersession_api(rec, checkout, forge_by_repo, gh):
+    from . import forge_lifecycle, pr_preflight
+    from .forgejo import parse_remote
+
+    repo = rec['repo']
+    source = checkout(rec)
+    origin = parse_remote(pr_preflight.git(source, 'remote', 'get-url', 'origin')) if source else None
+    if not origin or '/'.join(origin[1:]) != repo:
+        raise eph.Refused('supersession repository origin unproved')
+    forge = 'github' if origin[0].lower() in ('github.com', 'www.github.com') else 'forgejo'
+    if rec.get('forge', forge) != forge or forge_by_repo.get(repo, forge) != forge:
+        raise eph.Refused('supersession forge disagrees with repository origin')
+    # A process-wide GH_HOST must not redirect a github.com lease.
+    def github(path, *args):
+        return gh(path, *args, '--hostname', 'github.com')
+
+    api = forge_lifecycle.api(dict(rec, forge=forge), github)
+    if forge == 'forgejo' and origin[0].lower() not in api.origin_hosts:
+        raise eph.Refused('supersession forge host disagrees with repository origin')
+    pr_preflight.canonical_identity(api, repo)
+    return forge, api
+
+
+def _contains_head(api, forge, repo, head, merged):
+    if forge == 'github':
+        compare = api(f'repos/{repo}/compare/{head}...{merged}')
+        return (compare.get('status') in ('ahead', 'identical')
+                and (compare.get('merge_base_commit') or {}).get('sha') == head)
+
+    # Forgejo comparisons need not expose a merge base. Follow only parent
+    # links rooted at the landed commit, bounding work on unrelated histories.
+    from collections import deque
+    pending = deque([merged])
+    seen = set()
+    while pending and len(seen) < 50:
+        sha = pending.popleft()
+        if sha in seen:
+            continue
+        seen.add(sha)
+        commit = api(f'repos/{repo}/git/commits/{sha}')
+        parents = commit.get('parents')
+        if commit.get('sha') != sha or not isinstance(parents, list):
+            return False
+        if sha == head:
+            return True
+        for parent in parents:
+            value = parent.get('sha')
+            if not eph._SHA.fullmatch(value or ''):
+                return False
+            if value == head:
+                return True
+            pending.append(value)
+    return False
+
+
+def close_superseded(rec, head, replacement, summary, *, gh, checkout, forge_by_repo):
     """Close only a live attended PR-triage job's own exact head, with forge
     proof that a merged replacement contains it. No retry after a write.
     """
     if (not rec or rec.get('job') != 'triage' or not eph.source_job(rec)
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)):
         raise eph.Refused('supersession requires a live attended PR triage job')
-    if (head != rec.get('head') or not eph._SHA.fullmatch(head or '')
-            or type(replacement) is not int or replacement < 1 or replacement == rec['pr']
+    repo, pr = rec['repo'], rec['pr']
+    if (not eph._REPO.fullmatch(repo) or type(pr) is not int or pr < 1
+            or head != rec.get('head') or not eph._SHA.fullmatch(head or '')
+            or type(replacement) is not int or replacement < 1 or replacement == pr
             or not isinstance(summary, str) or not summary.strip() or len(summary) > 1500):
         raise eph.Refused('supersession needs the observed head, another PR and a bounded reason')
-    repo, pr = rec['repo'], rec['pr']
     path = f'repos/{repo}/pulls/{pr}'
 
     def original():
-        info = gh(path)
-        if not eligible(info, repo) or info['head']['sha'] != head:
+        info = api(path)
+        if (info.get('number') != pr or info.get('merged') is not False
+                or info.get('draft') is not False or not isinstance(info.get('labels'), list)
+                or any(not label.get('name') for label in info['labels'])
+                or not eligible(info, repo, forge=forge) or info['head']['sha'] != head
+                or not info['base'].get('ref')):
             raise eph.Refused('supersession PR ownership, holds or head changed')
-        return info
+        return info['base']['ref']
 
-    info = original()
-    other = gh(f'repos/{repo}/pulls/{replacement}')
-    merged = other.get('merge_commit_sha')
-    if (not other.get('merged') or not eph._SHA.fullmatch(merged or '')
-            or (other.get('base', {}).get('repo') or {}).get('full_name') != repo
-            or other.get('base', {}).get('ref') != info['base']['ref']):
-        raise eph.Refused('replacement is not proved merged into the same repository/base')
-    compare = gh(f'repos/{repo}/compare/{head}...{merged}')
-    if compare.get('status') not in ('ahead', 'identical') or (compare.get('merge_base_commit') or {}).get('sha') != head:
-        raise eph.Refused('merged replacement does not prove it contains this PR head')
-    original()
+    errors = (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired,
+              TypeError, KeyError, AttributeError)
     try:
-        gh(f'repos/{repo}/issues/{pr}/comments', '-X', 'POST', '-f',
-           f'body=Superseded by #{replacement}: {summary.strip()}')
-        gh(path, '-X', 'PATCH', '-f', 'state=closed')
-        closed = gh(path)
-    except (RuntimeError, ValueError, OSError) as exc:
+        forge, api = _supersession_api(rec, checkout, forge_by_repo, gh)
+        base = original()
+        other = api(f'repos/{repo}/pulls/{replacement}')
+        merged = other.get('merge_commit_sha')
+        if (other.get('number') != replacement or other.get('merged') is not True
+                or other.get('state') != 'closed' or not eph._SHA.fullmatch(merged or '')
+                or (other.get('base', {}).get('repo') or {}).get('full_name') != repo
+                or other.get('base', {}).get('ref') != base):
+            raise eph.Refused('replacement is not proved merged into the same repository/base')
+        if not _contains_head(api, forge, repo, head, merged):
+            raise eph.Refused('merged replacement does not prove it contains this PR head')
+        if original() != base:
+            raise eph.Refused('supersession PR base changed')
+    except errors as exc:
+        raise eph.Refused('supersession proof UNKNOWN; no mutation attempted') from exc
+
+    reason = f'Superseded by #{replacement}: {summary.strip()}'
+    comments = f'repos/{repo}/issues/{pr}/comments'
+    try:
+        if forge == 'forgejo':
+            api(comments, {'body': reason}, method='POST')
+            api(path, {'state': 'closed'}, method='PATCH')
+        else:
+            api(comments, '-X', 'POST', '-f', f'body={reason}')
+            api(path, '-X', 'PATCH', '-f', 'state=closed')
+        closed = api(path)
+        if (closed.get('number') != pr or closed.get('state') != 'closed'
+                or closed.get('merged') is not False or closed['head']['sha'] != head
+                or closed['base']['repo']['full_name'] != repo or closed['base']['ref'] != base):
+            raise eph.Refused('supersession read-back UNKNOWN; inspect before any retry')
+    except errors as exc:
         raise eph.Refused('supersession acknowledgement UNKNOWN; inspect before any retry') from exc
-    if closed.get('state') != 'closed' or closed.get('merged') or closed.get('head', {}).get('sha') != head:
-        raise eph.Refused('supersession read-back UNKNOWN; inspect before any retry')
     return dict(repo=repo, pr=pr, replacement=replacement, closed=True, verified=True)

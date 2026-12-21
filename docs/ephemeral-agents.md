@@ -970,6 +970,14 @@ merged into the same repo/base and contains the original head, posts the reason,
 closes the original, and verifies closure. Uncertain replies require inspection
 before any retry.
 
+The checkout origin selects GitHub or Forgejo. The job and any configured
+repository mapping must agree with that origin. Forgejo also requires a
+configured API URL matching the origin host or a declared alias. The guard
+checks the canonical repository on that forge and never retries on another
+forge. GitHub proves containment by comparison. On Forgejo the guard follows
+parents from the merged commit for up to 50 commit reads. If the evidence is
+incomplete, the original stays open.
+
 - **Idempotent on event_id.** Settled events are appended to
   `<root>/ephemeral/pr-events.jsonl` and never offered again. An `event_id`
   must match `sha256(repo|pr|head|job)` for GitHub or

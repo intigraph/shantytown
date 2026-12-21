@@ -6134,7 +6134,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if a.dry_run:
                 raise eph.Refused("supersession has no dry-run mutation")
             result = pr_triage.close_superseded(eph.read(a.root, inside), a.head,
-                        a.close_superseded, a.summary, gh=_gh_json)
+                        a.close_superseded, a.summary, gh=_gh_json, checkout=_spawn_checkout,
+                        forge_by_repo=policy.forge_by_repo)
             print(json.dumps(result))
             return OK
         if getattr(a, "read", None):
