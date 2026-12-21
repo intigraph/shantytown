@@ -736,6 +736,7 @@ def publish(root, lanes, *, agents=None, now=None, url=None, instance=None,
     is the "configured but not live" class this repo names on every surface.
     Ambient environment is the fallback, so a one-off run still works.
     """
+    supplied_time = now
     now = time.time() if now is None else now
     env = dict(os.environ) if env is None else {**os.environ, **env}
     url = env.get(PUSHGATEWAY_ENV, "").strip() if url is None else url
@@ -766,6 +767,8 @@ def publish(root, lanes, *, agents=None, now=None, url=None, instance=None,
         body += pool_metrics(root)
         from .feed_check import haul_metrics
         body += haul_metrics(root)
+        from .owner_plate_metrics import metrics as owner_metrics
+        body += owner_metrics(supplied_time)
         if not body.strip():
             status = NOTHING_TO_SAY
     except Exception as exc:                     # noqa: BLE001 — see docstring

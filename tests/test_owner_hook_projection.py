@@ -103,14 +103,18 @@ def forget():
             entry.unlink()
 
 
-def test_the_three_hook_shapes_of_one_stop_cost_one_projection(owner_wire):
+def test_the_three_hook_shapes_of_one_stop_cost_one_projection(owner_wire, monkeypatch):
+    recorded = []
+    monkeypatch.setattr(plate.owner_plate_metrics, "_record", lambda *args: recorded.append(args))
     per_projection = one_projection(owner_wire)
+    recorded.clear()
     answers = []
     for shape in (roster, decision, haul):     # one hook process each
         with hook_reads():
             answers.append(shape())
     assert all(a.complete for a in answers)
     assert owner_wire['queries'] == per_projection
+    assert recorded == [('ok', False)] * 3
 
 
 def test_each_shape_keeps_its_own_statuses(owner_wire):
