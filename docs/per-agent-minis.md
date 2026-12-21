@@ -292,13 +292,16 @@ retirement support. Only allow draft classes locally. Governed writes continue t
    `--lead-mini discard --mini-head TX` using the returned transaction.
    The journal preserves the checked remote receipt or the explicit discard
    decision before closing the registration.
-   Keep the signed proposal in the mini directory. The controller saves the
+   Keep the original signed proposal in the mini directory. The controller
+   records its checksum before promotion and checks it on retry. Older
+   promotion journals without a checksum require reconciliation. It saves the
    full accepted reply beside it as `lead-one.db.receipt.json` (0600) before
    requesting native retirement with reason `promoted`. Quipu verifies the
    archive evidence. Only explicit discard uses `abandoned`. On completion
    and retry the controller checks native status for retirement, the write
-   fence, exact head and reason. Promotion also requires the saved receipt
-   and both changeset lists to match the native ledger. A lost retirement reply permits status checks only.
+   fence, exact head and reason. Promotion also requires an accepted ledger outcome
+   with the exact saved receipt and both changeset lists. A lost retirement
+   reply permits status checks only.
    An uncertain promotion requires reconciliation before further action.
 
 Keep the database, descriptor and journal under the configured retention

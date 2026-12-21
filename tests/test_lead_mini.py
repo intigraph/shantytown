@@ -62,7 +62,7 @@ class Owner:
                 path = self.root / lead / (name + ".db.receipt.json")
                 assert path.stat().st_mode & 0o777 == 0o600
                 assert json.loads(path.read_text()) == accepted
-                promotion = dict(receipt=accepted["receipt"], **accepted["readback"])
+                promotion = dict(outcome="accepted", receipt=accepted["receipt"], **accepted["readback"])
             else:
                 assert reason == "abandoned"
             self.retired[name] = (reason, promotion)
@@ -75,6 +75,10 @@ class Owner:
             result.update(promotion=promotion, state=dict(registry="retired", mini_fenced=self.fault != "fence"),
                           retirement=dict(name=name, store_id=name, last_merge=reason,
                                           fenced_head=self.tx))
+            if self.fault == "status_tx":
+                result["mini_head"] = dict(result["mini_head"], tx=float(self.tx))
+            if self.fault == "fenced_tx":
+                result["retirement"]["fenced_head"] = float(self.tx)
         return SimpleNamespace(stdout=json.dumps(result), returncode=0)
 
 
@@ -220,7 +224,10 @@ def test_local_promotion_binding_required(rig, field):
     assert not owner.calls
 
 
-@pytest.mark.parametrize("fault", ["receipt", "inserted", "deleted", "reason", "head", "file", "mode"])
+@pytest.mark.parametrize("fault", [
+    "receipt", "inserted", "deleted", "reason", "head", "file", "mode",
+    "outcome", "proposal", "file_tx", "receipt_tx", "status_tx", "fenced_tx",
+])
 def test_restart_rechecks_promoted_status_and_evidence(rig, fault):
     root, card, owner = rig
     for action in ("provision", "fence", "promote"):
@@ -237,6 +244,18 @@ def test_restart_rechecks_promoted_status_and_evidence(rig, fault):
         restarted.retired["lead-one"] = ("abandoned", promotion)
     elif fault == "head":
         restarted.tx += 1
+    elif fault == "proposal":
+        (root / "one/lead-one.db.promotion.json").write_text("different proposal")
+    elif fault == "outcome":
+        promotion["outcome"] = "conflict"
+    elif fault == "file_tx":
+        saved = json.loads(path.read_text())
+        saved["receipt"]["accepted_tx"] = 8.0
+        path.write_text(json.dumps(saved))
+    elif fault == "receipt_tx":
+        promotion["receipt"]["accepted_tx"] = 8.0
+    elif fault in ("status_tx", "fenced_tx"):
+        restarted.fault = fault
     elif fault == "file":
         path.write_text("{}")
     elif fault == "mode":
