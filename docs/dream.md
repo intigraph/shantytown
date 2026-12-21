@@ -162,8 +162,10 @@ Tend starts the owner under normal card, model, stop and admission rules.
 The owner receives a durable pointer to the compile item. The item requests
 process and epic coverage, archived Grafana graphs and data, and assigned
 gap items ranked by worklane for ordinary dispatch. Close the lane reports
-and put the report URL in the compile item's notes before closing it. Tend
-then sends the podcast recipient a durable pointer to the compile item.
+and add a separate line such as `Report URL: https://reports.example/week`
+to the compile item's notes before closing it. A dashboard link alone
+leaves the alert active. Tend sends the podcast recipient the report URL
+and compile item ID.
 The crew verifies report content and ranked work.
 
 The administrator gets daily deduplicated inbox alerts for missing readings,

@@ -71,6 +71,18 @@ def test_spend_survives_reset_but_flat_balance_does_not_repeat(fleet):
     assert len(fleet.state()["items"]) == 2
 
 
+@pytest.mark.parametrize("pct", [85, 5])
+def test_reset_survives_missing_metadata_during_cooldown(fleet, pct):
+    fleet.tick(codex=Reading(pct=90, at=NOW, reset_at=NOW + 100))
+    fleet.tick(50, codex=90)
+    assert len(fleet.state()["items"]) == 1
+    reading = Reading(pct=pct, at=NOW + 200, reset_at=NOW + WEEK + 100)
+    fleet.tick(200, codex=reading)
+    assert ("crossing" in fleet.state()) == (pct >= 85)
+    fleet.tick(WEEK, codex=pct)
+    assert len(fleet.state()["items"]) == 2
+
+
 def test_stale_usage_alert_does_not_veto_healthy_sibling(fleet):
     stale = Reading(pct=100, at=NOW - 3600)
     assert fleet.tick(codex=stale)
@@ -92,11 +104,16 @@ def test_down_overdue_and_unverified_completion_alert_then_handoff(fleet):
     fleet.tracker.update(ident, status="closed")
     assert "without report" in fleet.tick(86401, codex=85)[0]
     assert not fleet.box.unread("audio")
-    fleet.tracker.update(ident, notes="https://reports.example/week")
+    fleet.tracker.update(ident, notes="Dashboard: https://graphs.example/week")
     fleet.tracker.update(report["lanes"]["team"], status="closed")
-    assert not fleet.tick(86402, codex=85)
+    assert "without report" in fleet.tick(86402, codex=85)[0]
+    assert ident in fleet.state()["reports"]
+    assert not fleet.box.unread("audio")
+    fleet.tracker.update(ident, notes="Actions ranked\nReport URL: https://reports.example/week")
     assert not fleet.tick(86403, codex=85)
-    assert len(fleet.box.unread("audio")) == 1
+    assert not fleet.tick(86404, codex=85)
+    message, = fleet.box.unread("audio")
+    assert "https://reports.example/week" in message.body
     assert not fleet.state()["reports"]
 
 
@@ -124,13 +141,15 @@ def test_weekly_policy_and_no_duplicate_stop(tmp_path, fleet):
             config.load(tmp_path)
 
 
-def test_only_live_owner_tend_starts_retro(tmp_path, monkeypatch):
+def test_fleet_tend_admits_down_retro_owner(tmp_path, monkeypatch):
     from shantytown import cli, governor
-    from test_tend import _Args, _Panes, _roster
+    from test_tend import _Args, _Panes, _Runtime, _roster
 
-    _roster(tmp_path, {name: {"role": role, "pane": name}
-                       for name, role in (("editor", "worker"), ("audio", "worker"),
-                                          ("team", "lead"))})
+    _roster(tmp_path, {
+        "editor": {"role": "worker", "pane": "editor", "harness": "codex", "model": "test-model"},
+        "audio": {"role": "worker", "pane": "audio"},
+        "team": {"role": "lead", "pane": "team"},
+    })
     (tmp_path / "shantytown.toml").write_text(CONFIG + """
 [governor]
 source = "stub"
@@ -139,7 +158,13 @@ stub_pct = 10
 at = 95
 min_priority = 1
 """)
-    panes = _Panes(live={"editor", "audio", "team"})
+    panes = _Panes(live={"audio", "team"})
+    starts = []
+    runtime = _Runtime()
+    runtime.start = lambda card, pane: starts.append((pane, card.harness, card.model))
+    monkeypatch.setattr(cli, "_runtime", lambda *args: runtime)
+    args = _Args(tmp_path, backend="files", target=2)
+    cli._launches(args).record("editor", tmp_path / "shantytown.toml")
     monkeypatch.setattr(cli, "Tmux", lambda *args, **kwargs: panes)
     monkeypatch.setattr(governor, "reader_for", lambda policy: governor.StubReader(
         pct={"five_hour": 10, "seven_day": 85}))
@@ -148,10 +173,20 @@ min_priority = 1
     assert not path.exists()
     with monkeypatch.context() as other:
         other.setattr(cli, "runs_fleet_sweeps", lambda *args, **kwargs: False)
-        cli._tend_once(_Args(tmp_path, backend="files"))
+        cli._tend_once(args)
         assert not path.exists()
-    cli._tend_once(_Args(tmp_path, backend="files"))
-    assert len(sprint_boundary._read(path)["reports"]) == 1
+    cli._tend_once(args)
+    reports = sprint_boundary._read(path)["reports"]
+    assert len(reports) == 1
+    assert not starts and not panes.exists("editor")
+    assert any("owner editor down" in msg.body for msg in cli._inbox(args).unread("audio"))
+    args.target = 3
+    cli._tend_once(args)
+    assert starts == [("editor", "codex", "test-model")]
+    assert panes.exists("editor")
+    cli._tend_once(args)
+    assert len(starts) == 1
+    assert sprint_boundary._read(path)["reports"] == reports
 
 
 def test_missed_pass_alert_and_named_account(tmp_path, fleet):

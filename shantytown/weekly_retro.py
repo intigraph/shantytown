@@ -24,7 +24,8 @@ def observe(state, readings, policy, now):
         reset = reading.reset_at
         rolled = (reset is not None and old.get("reset") is not None
                   and reset > old["reset"] + sprint.RESET_JITTER_S)
-        previous[name] = {"pct": pct, "reset": reset}
+        # A probe can still report usage while its reset time is unavailable.
+        previous[name] = {"pct": pct, "reset": reset if reset is not None else old.get("reset")}
         if pct > 0 and (rolled or pct > old.get("pct", 0)):
             state["spent"] = True
             if pct >= getattr(policy, harness + "_pct"):
@@ -73,14 +74,16 @@ def _follow_up(state, tracker, inbox, cards, panes, now, alert, save):
         try:
             item = exact(tracker, ident)
             if item.status == "closed":
-                if not re.search(r"https?://\S+", item.notes or "") or any(
+                link = re.search(r"^Report URL:[ \t]+(https?://[^/\s]+\S*)[ \t]*$",
+                                 item.notes or "", re.IGNORECASE | re.MULTILINE)
+                if not link or any(
                         exact(tracker, lane).status != "closed"
                         for lane in report["lanes"].values()):
                     alert(f"{ident} closed without report URL or completed lanes")
                     continue
                 inbox.deliver_once(report["podcast"],
-                                   f"Weekly retro {ident} complete. Use the linked sprint "
-                                   "report and ranked actions for the podcast.",
+                                   f"Weekly retro {ident} complete. Use {link[1]} "
+                                   "and the ranked actions for the podcast.",
                                    f"retro-podcast:{ident}")
                 del state["reports"][ident]
                 save()

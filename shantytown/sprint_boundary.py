@@ -205,7 +205,8 @@ def produce(root, cfg, reg, tracker, event, *, digest=None, now=None) -> dict:
                 "durable links to the archived graphs and underlying data for week-over-week "
                 "comparison. Create or link a normal work item for each gap, assign and rank "
                 "it by worklane for next sprint, and have the leads work these through normal "
-                "dispatch. Record ranked IDs here and put the report URL in the item notes for the podcast. "
+                "dispatch. Record ranked IDs here. In the item notes, add a separate line "
+                "for the podcast using the format 'Report URL: https://...'. "
                 "Close only after verification.")
         compile_item = tracker.create(
             f"SPRINT report: compile the {window}", assignee=admin,
