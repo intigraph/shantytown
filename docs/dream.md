@@ -135,8 +135,11 @@ Sprint reports are off by default. Choose one of the following modes.
 ### Weekly retrospective
 
 Enable this on the fleet admission owner with a recurring `st fleet tend`
-pass and a tracker with stable inbox delivery (Seeds or files). Use the names
-of real cards for the report owner and podcast recipient.
+pass and a tracker with stable inbox delivery (Seeds or files). The report owner
+must have an active card. An empty lane list selects every lead without a
+deliberate stop record. Explicit lists retain their order and skip stopped
+leads. A missing owner or no eligible leads raises an alert and preserves
+the trigger for retry before creating any items.
 
 ```toml
 [dream.sprint]
@@ -146,7 +149,7 @@ codex_pct = 85
 claude_pct = 85
 administrator = "editor"
 podcast_to = "audio"
-lanes = []             # every lead
+lanes = []             # every active lead
 ```
 
 Each live pass checks fresh `seven_day` usage on configured Codex and Claude
@@ -174,7 +177,12 @@ to the compile item's notes before closing it. Use an HTTP or HTTPS URL
 with a valid hostname or IP address and an optional port from 1 to 65535.
 A dashboard link alone, a placeholder or an invalid address keeps the
 receipt and alert active until corrected. Tend sends the podcast recipient the report URL
-and compile item ID.
+and compile item ID. With a shared inbox, tend can resolve an off-host
+podcast recipient through the durable inbox registry lookup even when the
+local files projection omits that card. A files inbox alone cannot deliver
+off-host. A missing route or failed send raises an alert without blocking
+report creation. Tend keeps the receipt and retries with the same delivery
+key until the inbox acknowledges the handoff.
 The crew verifies report content and ranked work.
 
 The administrator gets daily deduplicated inbox alerts for missing readings,

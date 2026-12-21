@@ -12610,6 +12610,22 @@ def _send_or_read_inbox(a) -> int:
     return OK
 
 
+def _retro_remote_recipient(a, name):
+    """A local files inbox cannot acknowledge delivery on another host."""
+    from copy import copy
+    from .deployment import local_host
+
+    if _backend(a) not in BR_LIKE:
+        return False
+    request = copy(a)
+    request.agent = name
+    request.registry = _registry_choice(a)
+    request.durable = True
+    member = _message_recipient(request)
+    local = local_host(a.root)
+    return bool(local and member.name == name and member.host and member.host != local)
+
+
 def _message_recipient(a):
     """An off-host graph member need not have a local projected card."""
     from .quipu import QuipuUnreachable, QuipuNotQuipu
@@ -21857,7 +21873,8 @@ def _tend_once(a, quiet: bool = False) -> int:
         if (getattr(sprint, "weekly", False) and sprint.enabled and runs_fleet_sweeps(cfg)):
             from . import weekly_retro
             _fleet_sweep("weekly-retro", lambda: weekly_retro.sweep(
-                a.root, cfg, reg, governors, _tracker(a), _inbox(a), panes, _log),
+                a.root, cfg, reg, governors, _tracker(a), _inbox(a), panes, _log,
+                remote=lambda name: _retro_remote_recipient(a, name)),
                 must_run=True)
 
         def _withdraw_refused_cycles():

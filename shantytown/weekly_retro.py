@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import sprint_boundary as sprint
+from .stopped import FilesStops
 from .work_item import exact
 
 WEEK = 7 * 86400
@@ -126,7 +127,7 @@ def _report_url(notes):
     return match[1]
 
 
-def _follow_up(state, tracker, inbox, cards, panes, now, alert, save):
+def _follow_up(state, tracker, inbox, cards, panes, now, alert, save, reachable):
     for ident, report in list(state.get("reports", {}).items()):
         owner = report["owner"]
         try:
@@ -138,12 +139,24 @@ def _follow_up(state, tracker, inbox, cards, panes, now, alert, save):
                         for lane in report["lanes"].values()):
                     alert(f"{ident} closed without report URL or completed lanes")
                     continue
-                inbox.deliver_once(report["podcast"],
-                                   f"Weekly retro {ident} complete. Use {link} "
-                                   "and the ranked actions for the podcast.",
-                                   f"retro-podcast:{ident}")
+                recipient = report["podcast"]
+                try:
+                    if not reachable(recipient):
+                        raise LookupError("no durable route")
+                    body = (f"Weekly retro {ident} complete. Use {link} "
+                            "and the ranked actions for the podcast.")
+                    receipt = inbox.deliver_once(recipient, body, f"retro-podcast:{ident}")
+                    if not receipt.id or receipt.to != recipient or receipt.body != body:
+                        raise ValueError("unverified receipt")
+                except Exception as error:
+                    alert(f"{ident} podcast delivery to {recipient} failed "
+                          f"({type(error).__name__}), retry pending")
+                    continue
                 del state["reports"][ident]
                 save()
+                continue
+            if owner not in cards:
+                alert(f"{ident} owner {owner} missing or stopped")
                 continue
             if not report.get("notified"):
                 inbox.deliver_once(owner, f"Start weekly retro {ident}. Collect the listed "
@@ -154,62 +167,95 @@ def _follow_up(state, tracker, inbox, cards, panes, now, alert, save):
             card = cards[owner]
             if not card.pane or not panes.exists(card.pane):
                 alert(f"{ident} owner {owner} down after tend admission")
+            try:
+                if not reachable(report["podcast"]):
+                    alert(f"{ident} podcast recipient {report['podcast']} unavailable")
+            except Exception:
+                alert(f"{ident} podcast route UNKNOWN")
             if item.status not in ("open", "in_progress") or now >= report["started"] + 86400:
                 alert(f"{ident} unfinished ({item.status})")
         except Exception as error:
             alert(f"{ident} follow-up UNKNOWN ({type(error).__name__})")
 
 
-def sweep(root, cfg, reg, governors, tracker, inbox, panes, log, *, now=None):
+def sweep(root, cfg, reg, governors, tracker, inbox, panes, log, *, now=None, remote=None):
     """Serialize overlapping passes including observation, creates and handoff."""
     now = time.time() if now is None else now
     path = Path(root) / sprint.STATE_FILE
+    alerts = []
+
+    try:
+        with sprint._locked(path.with_name("weekly-retro.json")):
+            _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
+                   path, alerts)
+    except Exception as error:
+        message = f"check or alert delivery failed ({type(error).__name__}), inspect receipts"
+        log(f"Weekly retro ALERT: {message}")
+        alerts.append(message)
+    return alerts
+
+
+def _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
+           path, alerts):
     policy = cfg.dream.sprint
-    cards = {card.name: card for card in reg.all().exact()}
+    stopped = FilesStops(Path(root) / "stopped").all().exact()
+    cards = {c.name: c for c in reg.all().exact() if c.name not in stopped}
     admin = next((c.name for c in cards.values() if c.role == "administrator"),
-                 policy.podcast_to)
-    with sprint._locked(path.with_name("weekly-retro.json")):
-        alerts = []
+                 policy.podcast_to if policy.podcast_to in cards else policy.administrator)
 
-        def alert(message):
-            log(f"Weekly retro ALERT: {message}")
-            alerts.append(message)
+    def reachable(name):
+        if name in stopped:
+            return False
+        if name in cards:
+            from .deployment import local_host
+            host = getattr(cards[name], "host", None)
+            if not host or host == local_host(root):
+                return True
+        return remote is not None and remote(name)
 
-        def save():
-            sprint._save(path, state)
+    def alert(message):
+        log(f"Weekly retro ALERT: {message}")
+        alerts.append(message)
 
-        try:
-            state = sprint._read(path)
-            if now - state.get("checked", now) > WEEK:
-                alert("missed weekly usage check, reconcile sprint history")
-            state["checked"] = now
-            event = observe(state, _readings(cfg, governors, now, alert), policy, now)
-            save()
-            if state.get("pending"):
-                alert("pending tracker receipt, reconcile before another start")
-            elif event:
-                leads, owner = sprint.lanes(reg, policy)
-                if not set([owner, policy.podcast_to, *leads]).issubset(cards):
-                    raise ValueError("missing retro participant card")
-                produced = sprint.produce(root, cfg, reg, tracker, event, now=now)
+    def save():
+        sprint._save(path, state)
+
+    try:
+        state = sprint._read(path)
+        if now - state.get("checked", now) > WEEK:
+            alert("missed weekly usage check, reconcile sprint history")
+        state["checked"] = now
+        event = observe(state, _readings(cfg, governors, now, alert), policy, now)
+        save()
+        if state.get("pending"):
+            alert("pending tracker receipt, reconcile before another start")
+        elif event:
+            try:
+                participants = sprint._participants(cards.values(), policy, stopped)
+            except ValueError as error:
+                alert(str(error))
+            else:
+                produced = sprint.produce(root, cfg, reg, tracker, event, now=now,
+                                          participants=participants)
                 log(f"Weekly retro queued {produced}")
                 state = sprint._read(path)
-            _follow_up(state, tracker, inbox, cards, panes, now, alert, save)
-        except Exception as error:
-            alert(f"check failed ({type(error).__name__}), inspect sprint receipts")
-        # A stable key protects an interrupted send. Keep acknowledged keys
-        # locally too so a persistent fault costs one write per day.
-        receipts = path.with_name("weekly-retro-alerts.json")
-        day = int(now // 86400)
-        delivered = sprint._read(receipts) if alerts else {}
-        if delivered.get("day") != day:
-            delivered = {"day": day, "keys": []}
-        for message in dict.fromkeys(alerts):
-            key = hashlib.sha256(message.encode()).hexdigest()
-            if key in delivered["keys"]:
-                continue
-            inbox.deliver_once(admin, f"Weekly retro ALERT: {message}",
-                               f"retro-alert:{day}:{key}")
-            delivered["keys"].append(key)
-            sprint._save(receipts, delivered)
-        return alerts
+        _follow_up(state, tracker, inbox, cards, panes, now, alert, save, reachable)
+    except Exception as error:
+        alert(f"check failed ({type(error).__name__}), inspect sprint receipts")
+    # A stable key protects an interrupted send. Keep acknowledged keys
+    # locally too so a persistent fault costs one write per day.
+    receipts = path.with_name("weekly-retro-alerts.json")
+    day = int(now // 86400)
+    delivered = sprint._read(receipts) if alerts else {}
+    if delivered.get("day") != day:
+        delivered = {"day": day, "keys": []}
+    if admin not in cards:
+        return
+    for message in dict.fromkeys(alerts):
+        key = hashlib.sha256(message.encode()).hexdigest()
+        if key in delivered["keys"]:
+            continue
+        inbox.deliver_once(admin, f"Weekly retro ALERT: {message}",
+                           f"retro-alert:{day}:{key}")
+        delivered["keys"].append(key)
+        sprint._save(receipts, delivered)
