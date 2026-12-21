@@ -47,8 +47,8 @@ refused before any signer is asked. The refusal is recorded on the per-PR ledger
 job's own run records the code-change run under `wasInformedBy`. Recording never
 blocks a job. With `SHANTY_JOB_RUNS=none` nothing is recorded.
 
-Broker start/client integration is separate. Existing `RegisteredKeySigner` is unchanged; this phase does not add
-a key path, inject a key, register a verifier, or change signature messages.
+Broker mode sends the resolved job definition to the signer at creation.
+See [job signing modes](ephemeral-agents.md) for local verifier registration and limits.
 The st ledger pin is record data; it is not cryptographically bound by v1 and
 the existing compatibility signer does not turn it into a broker attestation.
 The broker consumer and phase-two signature binding must address that gap.

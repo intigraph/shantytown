@@ -1,0 +1,141 @@
+"""Shuttle's per-run Unix socket signer. Only the broker ever handles a keypair."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from . import ephemeral, job_runs
+from .job_runs import RunRefused
+
+
+def _call(op, **fields):
+    # Never put a bearer token in argv, exception text or a child's environment.
+    path = os.environ.get("SHUTTLE_SIGNER_SOCKET", "/run/shuttle-signer/signer.sock")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(path)
+            client.sendall(json.dumps(dict(op=op, **fields), allow_nan=False).encode() + b"\n")
+            with client.makefile("rb") as stream:
+                line = stream.readline(16384)
+            if not line.endswith(b"\n"):
+                raise RunRefused(f"broker {op} incomplete reply")
+            reply = json.loads(line)
+    except (OSError, ValueError, RecursionError):
+        raise RunRefused(f"broker {op} unavailable or malformed reply") from None
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        raise RunRefused(f"broker {op} refused")
+    return reply
+
+
+def _check(event, registration, state, step, target):
+    fields = [registration["attests"], step, state, target, event.get("at"),
+              registration["verifier"]]
+    names = ("run_iri", "step", "from_state", "to_state", "at", "agent")
+    if (any(not isinstance(v, str) or not v or "|" in v for v in fields)
+            or any(event.get(k) != v for k, v in zip(names, fields))):
+        raise RunRefused("broker transition binding mismatch")
+    try:
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(registration["publicKey"]))
+        message = "|".join(["shuttle-transition-v1", *fields]).encode()
+        key.verify(bytes.fromhex(event["signature"]), message)
+    except (InvalidSignature, KeyError, TypeError, ValueError):
+        raise RunRefused("invalid broker signature") from None
+    return dict(zip(names, fields), signature=event["signature"])
+
+
+class BrokerSigner:
+    def __init__(self, root, rec):
+        self.rec = rec
+        name = rec["name"]
+        self.identity = name if name.startswith("eph-task-") else "eph-task-" + name.removeprefix("eph-")
+        self.root = Path(root)
+        self.path = ephemeral._path(self.root, name).with_name(f".{name}.cap")
+        self.iri = os.environ.get("SHUTTLE_ENTITY_NS", "urn:shuttle:") + "run:" + name
+
+    def _binding(self, run, public):
+        if run != self.rec["name"]:
+            raise RunRefused("capability belongs to another run")
+        return dict(verifier=self.identity, publicKey=public, attests=self.iri,
+                    spawnedBy=self.rec["spawned_by"], item=self.rec["item"], job=run)
+
+    def define(self, defn):
+        # The broker parses the entire definition on create, with no global registry.
+        raise RunRefused("broker definitions are scoped to start")
+
+    def start(self, defn, run):
+        binding = self._binding(run, None)
+        if self.path.exists():
+            raise RunRefused("outstanding run capability")
+        reply = _call("create", agent=self.identity, job=run, item=binding["item"],
+                      spawner=binding["spawnedBy"], run_iri=self.iri, definition=defn,
+                      allowed_steps=sorted({t["step"] for t in defn["transitions"]}),
+                      expires_at=self.rec["deadline"])
+        token = reply.get("token")
+        if not isinstance(token, str) or not token:
+            raise RunRefused("broker returned no capability")
+        try:
+            public = reply.get("public_key")
+            binding["publicKey"] = public
+            if (not isinstance(public, str) or not re.fullmatch("[0-9a-f]{64}", public)
+                    or reply.get("agent") != self.identity or reply.get("run_iri") != self.iri
+                    or reply.get("registration") != binding):
+                raise RunRefused("broker registration mismatch")
+            ephemeral._write_record(self.root, self.path, token)
+        except Exception:
+            self._destroy(token)
+            raise
+        return {"registration": binding, "signed": [],
+                "capability_hash": hashlib.sha256(token.encode()).hexdigest()}
+
+    def _token(self):
+        token = ephemeral._read_record(self.root, self.path, trusted=True)
+        entry = self.rec.get("shuttle_run") or {}
+        if entry.get("capability_hash") != hashlib.sha256(token.encode()).hexdigest():
+            raise RunRefused("run capability mismatch")
+        return token
+
+    def _registration(self, run):
+        entry = self.rec["shuttle_run"]
+        registration = entry["registration"]
+        if registration != self._binding(run, registration["publicKey"]):
+            raise RunRefused("verifier binding mismatch")
+        return registration
+
+    def advance(self, run, step):
+        registration = self._registration(run)
+        entry = self.rec["shuttle_run"]
+        state = entry["state"]
+        target = job_runs.next_state(job_runs._definition(entry), state, step)
+        reply = _call("sign", token=self._token(), step=step)
+        return _check(reply, registration, state, step, target)
+
+    def verify(self, run):
+        registration = self._registration(run)
+        entry = self.rec["shuttle_run"]
+        defn = job_runs._definition(entry)
+        state = defn["initial"]
+        if not entry["signed"] or len(entry["signed"]) != len(entry["steps"]):
+            raise RunRefused("incomplete broker history")
+        for event, step in zip(entry["signed"], entry["steps"]):
+            target = job_runs.next_state(defn, state, step)
+            _check(event, registration, state, step, target)
+            state = target
+        if state != entry["state"]:
+            raise RunRefused("broker history state mismatch")
+        return "all transitions verify"
+
+    def _destroy(self, token):
+        if _call("destroy", token=token).get("destroyed") != self.identity:
+            raise RunRefused("broker destruction unconfirmed")
+        self.path.unlink(missing_ok=True)
+
+    def destroy(self):
+        self._destroy(self._token())
