@@ -404,6 +404,28 @@ def test_the_producer_group_reports_what_happened_to_the_other_one():
                            agents_counted=None))
 
 
+@pytest.mark.parametrize("recruit", [False, True])
+@pytest.mark.parametrize("state", ["open", "paused", "draining", "halted"])
+def test_publish_separates_pool_state_from_ranked_recruitment(tmp_path, monkeypatch, state, recruit):
+    from shantytown import ephemeral, halt
+
+    (tmp_path / "shantytown.toml").write_text(
+        f"[ephemeral]\nmax_agents = 4\nrecruit = {str(recruit).lower()}\n")
+    if state == "halted":
+        halt.set_halt(tmp_path, by="operator", reason="maintenance")
+    elif state != "open":
+        ephemeral.set_pool(tmp_path, actor=None, now=NOW, **{state: True})
+
+    monkeypatch.setenv(gm.PUSHGATEWAY_ENV, "http://gw.invalid/")
+    sent = {}
+    monkeypatch.setattr(gm, "_push", lambda url, job, inst, body, **kw: sent.update({job: body}))
+    assert gm.publish(tmp_path, [_lane()], instance="host-a", now=NOW) == gm.OK
+    samples = _samples(sent[gm.JOB])
+    assert samples["st_eph_pool_enabled"] == int(state == "open")
+    assert samples["st_eph_pool_recruit_enabled"] == int(recruit)
+    assert "st_eph_pool_ready_candidates" not in samples
+
+
 def test_publish_pushes_both_groups_and_bumps_the_counter(tmp_path, monkeypatch):
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 4\n")
     monkeypatch.setenv(gm.PUSHGATEWAY_ENV, "http://gw.invalid/")
