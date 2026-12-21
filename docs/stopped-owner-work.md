@@ -119,6 +119,14 @@ an old owner or deletes a worktree.
 
 ## Local stopped-owner delivery receipts
 
+For local inbox sends, a saved ceiling, expiry or process stop triggers a
+check against current crew and pane state. A working or cycling recipient
+keeps the message without an ownership warning. Uncertain liveness warns
+without escalating. A deliberate stop, confirmed absence or current idle
+ceiling still triggers escalation. When the lead is down or at a ceiling,
+the notice goes to the sole confirmed live administrator. If that choice
+is ambiguous or unavailable, the notice stays pending.
+
 The local owned-work outbox saves a returned receipt ID in its existing
 `attempting` record before reading metadata. A later process recovers that ID
 with an exact receipt read, including a receipt already closed by its recipient.

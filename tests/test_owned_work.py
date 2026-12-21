@@ -285,7 +285,7 @@ def test_inbox_flag_keeps_durable_recipient_and_does_not_invent_stop(tmp_path, m
     args = SimpleNamespace(root=tmp_path, message=['hello'], agent='worker',
                            dry_run=False, durable=True)
     card = Agent(name='worker', reports_to='lead')
-    monkeypatch.setattr(cli, '_panes', lambda a: None)
+    monkeypatch.setattr(cli, '_panes', lambda a: SimpleNamespace(owner_state=lambda pane: 'down'))
     monkeypatch.setattr(cli, '_verified_sender', lambda a, p: ('lead', True))
     monkeypatch.setattr(cli, '_message_recipient', lambda a: card)
     nudges, destinations = [], []
@@ -372,7 +372,8 @@ def test_new_durable_mail_reopens_empty_ceiling_after_persist(tmp_path, monkeypa
     crew = tmp_path / 'crew'
     crew.mkdir()
     for name, row in {'worker': {'role': 'worker', 'reports_to': 'lead'},
-                      'lead': {'role': 'lead'}}.items():
+                      'lead': {'role': 'lead'},
+                      'admin': {'role': 'administrator', 'pane': 'admin'}}.items():
         (crew / (name + '.json')).write_text(json.dumps(row))
     box, service = FilesInbox(tmp_path / 'inbox'), OwnedWork(tmp_path)
     service.stop('worker', at=100, ceiling=True)
@@ -381,7 +382,11 @@ def test_new_durable_mail_reopens_empty_ceiling_after_persist(tmp_path, monkeypa
     assert service.snapshot()['worker']['notice'] == 'empty'
     args = SimpleNamespace(root=tmp_path, message=['original body'], agent='worker',
                            dry_run=False, durable=True)
-    monkeypatch.setattr(cli, '_panes', lambda a: None)
+    monkeypatch.setenv('HOME', str(tmp_path))
+    panes = SimpleNamespace(owner_state=lambda pane: 'live' if pane == 'admin' else 'down',
+                            exists=lambda pane: pane == 'admin', capture=lambda *a, **kw: '')
+    monkeypatch.setattr(cli, '_panes', lambda a: panes)
+    cli.FilesStops(tmp_path / 'stopped').record('lead', at=100)
     monkeypatch.setattr(cli, '_verified_sender', lambda a, p: ('lead', True))
     monkeypatch.setattr(cli, '_message_recipient', lambda a: Agent(name='worker', reports_to='lead'))
     monkeypatch.setattr(cli, '_registry', lambda a: FilesRegistry(crew))
@@ -394,8 +399,9 @@ def test_new_durable_mail_reopens_empty_ceiling_after_persist(tmp_path, monkeypa
     monkeypatch.setattr(cli, '_inbox_durable', persist)
     assert cli._cmd_inbox(args) == 0
     assert len(box.unread('worker')) == 1
-    assert len(box.unread('lead')) == 1
-    assert '1 unread' in box.unread('lead')[0].body
+    assert box.unread('lead') == []
+    assert len(box.unread('admin')) == 1
+    assert '1 unread' in box.unread('admin')[0].body
     assert service.snapshot()['worker']['state'] == 'ceiling'
 
 
@@ -538,3 +544,22 @@ def test_cardless_stopped_owner_holding_nothing_resolves_empty(world):
     assert world.service.snapshot()['retired']['notice'] == 'empty'
     assert world.service.pending() == []
     assert world.box.unread('admin') == []
+
+
+def test_expiry_waits_for_a_verified_administrator_when_lead_is_down(world):
+    world.service.heartbeat('worker', now=100)
+    availability = {'lead': 'down', 'admin': 'unknown'}
+
+    def observe(card):
+        return availability[card.name]
+
+    with pytest.raises(RuntimeError, match='unambiguous live administrator'):
+        world.tick(400 + LEASE, availability=observe)
+    assert world.service.snapshot()['worker']['notice'] == 'pending'
+    assert not world.box.unread('lead') and not world.box.unread('admin')
+
+    availability['admin'] = 'live'
+    assert world.tick(401 + LEASE, availability=observe) == [('worker', 'delivered')]
+    assert not world.box.unread('lead')
+    notice, = world.box.unread('admin')
+    assert 'worker expired' in notice.body and 'first P1' in notice.body

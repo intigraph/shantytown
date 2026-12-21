@@ -54,6 +54,9 @@ def fake_panes(monkeypatch, *live):
         def exists(self, pane):
             return pane in live
 
+        def owner_state(self, pane):
+            return 'live' if self.exists(pane) else 'down'
+
         def send(self, pane, msg):
             sent.append((pane, msg))
 
@@ -308,7 +311,9 @@ def test_local_process_observation_uses_current_owner_state(
     captured = capsys.readouterr()
     assert 'live to shanty-wu' in captured.out
     assert service.snapshot() == before
-    if owner_state == 'live':
+    if owner_state != 'down':
+        if owner_state != 'live':
+            assert 'UNKNOWN' in captured.err
         assert 'stopped-owner' not in captured.err
         assert 'must decide ownership' not in captured.err
         assert ticks == []
@@ -320,12 +325,49 @@ def test_local_process_observation_uses_current_owner_state(
 def test_live_pane_does_not_undo_explicit_local_stop(tmp_path, monkeypatch, capsys):
     from shantytown.owned_work import OwnedWork
     root = two_admins(tmp_path, monkeypatch)
-    OwnedWork(root).stop('wu', at=100)
+    cli.FilesStops(root / 'stopped').record('wu', at=100)
     fake_panes(monkeypatch, 'shanty-wu')
     monkeypatch.setattr(cli.Tmux, 'owner_state', lambda self, pane: 'live', raising=False)
     ticks = []
     monkeypatch.setattr(cli, '_owned_work_tick', lambda *a, **kw: ticks.append(kw))
     assert durable(root, 'wu', 'deliberate stop control') == OK
     captured = capsys.readouterr()
-    assert 'stopped-owner: wu stopped' in captured.err
-    assert ticks == [{'card': None, 'wake_owner': 'wu'}]
+    assert 'stopped-owner: wu deliberately stopped' in captured.err
+    assert len(ticks) == 1 and ticks[0]['card'].name == 'wu'
+
+
+@pytest.mark.parametrize('state', ['live', 'unknown', 'cycling', 'down', 'ceiling'])
+def test_inbox_rechecks_historical_ceiling(tmp_path, monkeypatch, capsys, state):
+    from types import SimpleNamespace
+    from shantytown import cycle, session_budget
+    from shantytown.owned_work import OwnedWork
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.delenv('TMUX_PANE', raising=False)
+    monkeypatch.setenv('SHANTY_AGENT', 'sender')
+    root = crew(tmp_path, sender={'role': 'administrator', 'pane': 'sender'},
+                worker={'role': 'worker', 'pane': 'worker', 'reports_to': 'sender'})
+    service = OwnedWork(root)
+    service.stop('worker', at=100, ceiling=True)
+    before = service.snapshot()
+    if state == 'cycling':
+        cycle.Requests(root).request('worker', 'restart')
+    fake_panes(monkeypatch, *([] if state in ('cycling', 'down') else ['worker']))
+    process = {'cycling': 'down', 'ceiling': 'live'}.get(state, state)
+    monkeypatch.setattr(cli.Tmux, 'owner_state', lambda self, pane: process, raising=False)
+    monkeypatch.setattr(cli.triage_mod, 'work_state', lambda *a, **kw:
+                        cli.triage_mod.IDLE if state == 'ceiling' else 'busy')
+    monkeypatch.setattr(session_budget, 'at_ceiling', lambda *a: SimpleNamespace(measure='items'))
+    ticks = []
+    monkeypatch.setattr(cli, '_owned_work_tick', lambda *a, **kw: ticks.append(kw))
+    assert durable(root, 'worker', 'handoff') == OK
+    err = capsys.readouterr().err
+    assert service.snapshot() == before
+    if state in ('down', 'ceiling'):
+        assert 'stopped-owner: worker ceiling' in err
+        assert ticks == [{'card': None, 'wake_owner': 'worker'}]
+    else:
+        assert 'stopped-owner' not in err
+        assert ticks == []
+        if state == 'unknown':
+            assert 'UNKNOWN' in err
