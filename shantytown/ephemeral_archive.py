@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Callable
@@ -176,12 +177,16 @@ def append_index(root, rec: dict, month: str, *, previous=None) -> None:
     row["result_prs"] = re.findall(
         r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)",
         json.dumps([previous.get("result"), rec.get("result")]))
-    from .ephemeral import _ledger_directory, _trusted_file
+    from .ephemeral import _ledger_directory
     with _ledger_directory(root, archive_dir(root), create=True) as directory:
         fd = os.open(index_path(root).name, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
                      0o600, dir_fd=directory)
     with os.fdopen(fd, "a+b") as stream:
-        _trusted_file(os.fstat(fd))
+        # The index is only a lookup hint. Keep appending to older indexes
+        # without promoting their contents into publication evidence.
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1:
+            raise OSError("unsafe archive index")
         # A torn append must not swallow the next complete lookup row.
         prefix = b""
         if stream.seek(0, os.SEEK_END):
