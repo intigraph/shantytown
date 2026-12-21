@@ -4713,11 +4713,14 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
     run = run or subprocess.run
     repo, pr = rec["repo"], int(rec["pr"])
     notes, problems = [], []
-    body = _CHANGES_REVIEW_MARK + "\n" + _public_review_body(
-        rec, "request-changes", head, summary)
-    review, error = _spawn_gh_write(
-        ["-X", "POST", f"repos/{repo}/pulls/{pr}/reviews"],
-        {"event": "REQUEST_CHANGES", "commit_id": head, "body": body}, run)
+    try:
+        body = _CHANGES_REVIEW_MARK + "\n" + _public_review_body(
+            rec, "request-changes", head, summary)
+        review, error = _spawn_gh_write(
+            ["-X", "POST", f"repos/{repo}/pulls/{pr}/reviews"],
+            {"event": "REQUEST_CHANGES", "commit_id": head, "body": body}, run)
+    except Exception as exc:  # noqa: BLE001 - a failed review must never skip withdrawal
+        review, error = None, type(exc).__name__
     if review is None:
         problems.append("GitHub REQUEST_CHANGES review NOT posted: " + (error or "no review returned"))
     else:
@@ -4731,7 +4734,7 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
                             + f"{type(error).__name__}: {str(error)[:160]}")
     receipts, problem = _spawn_disarm_changes(rec, gh=gh, run=run)
     if problem:
-        problems.append(problem)
+        problems.insert(0, problem)
     return notes + receipts, "; ".join(problems)
 
 
@@ -4757,12 +4760,17 @@ def _spawn_disarm_changes(rec, *, gh=None, run=None):
         current = _spawn_current_head(repo, pr, gh)
         state, line = pr_auto_merge.disarm(repo, pr, current, gh=gh, run=run,
                                            reason="a review job requested changes")
-        if state == "merged":
+        if state == "unarmed":
+            notes.append("auto-merge: " + line)
+        elif state == "merged":
             problems.append("auto-merge disarm too late: " + line)
         else:
-            notes.append("auto-merge: " + line)
+            problems.append(f"auto-merge disarm unproved: {state}")
     except Exception as error:  # noqa: BLE001 - reporting and teardown remain mandatory
         problems.append(f"auto-merge disarm unproved ({type(error).__name__}): {str(error)[:200]}")
+    if problems:
+        problems.insert(0, f"{repo}#{pr}: check current head and merge status now, "
+                           "dequeue and disable auto-merge if open")
     return notes, "; ".join(problems)
 
 

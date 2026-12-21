@@ -56,7 +56,12 @@ Codex task rules already forbid these commands.
 
 On a verified `request-changes` report, `st` posts a GitHub `REQUEST_CHANGES`
 review at the reviewed head and reads it back. Even if posting fails, it
-disarms auto-merge and dequeues the PR at its current head, with read-back.
+attempts to dequeue the PR and disable auto-merge at its current head.
+After each action, `st` checks the PR identity, base branch and head again.
+Success requires an empty queue entry, queue membership set to false and
+no auto-merge request. On an error or incomplete proof, check the current
+head and merge status immediately. If still open, remove the PR from the
+queue and disable auto-merge.
 If the reaper cannot verify the verdict, it still attempts the disarm and
 reports the result. It leaves the job blocked and posts no review.
 
