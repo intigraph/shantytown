@@ -410,9 +410,12 @@ class Quipu:
             raise VerdictError(f"quipu {path} refused: {str(out)[:200]}")
         return out
 
-    def query(self, sparql: str) -> list[dict]:
+    def query(self, sparql: str, *, graph: str | None = None) -> list[dict]:
         from .quipu import request_headers
-        out = self._post("/query", {"query": sparql, "verbose": True}, request_headers())
+        body = {"query": sparql, "verbose": True}
+        if graph is not None:
+            body["graph"] = graph
+        out = self._post("/query", body, request_headers())
         if out.get("truncated") or not isinstance(out.get("rows"), list):
             raise VerdictError("quipu /query answer incomplete")
         return out["rows"]
