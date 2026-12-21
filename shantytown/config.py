@@ -172,6 +172,7 @@ class Ephemeral:
     unattended: bool | None = None
     require_verified_identity: bool = False
     task_publish_first: bool = True
+    publication_items: dict = field(default_factory=dict)
     # The pool drain recruiting task jobs from ranked ready work when a slot
     # frees (shantytown/recruit.py). Off by default: on by default it was a
     # second recruiter beside Chaski's ready-work condition and launched jobs
@@ -1767,7 +1768,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"pool", "foreground_signal", "mini", "forge_by_repo", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1789,6 +1790,12 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     if type(publish_first) is not bool:
         raise ConfigError(f'{path}: ephemeral.task_publish_first must be true or false')
     values['task_publish_first'] = publish_first
+    if 'publication_items' in tbl:
+        from . import publication_binding
+        try:
+            values['publication_items'] = publication_binding.configuration(tbl['publication_items'])
+        except ValueError as error:
+            raise ConfigError(f'{path}: ephemeral.publication_items: {error}') from error
     recruit = tbl.get('recruit', False)
     if type(recruit) is not bool:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')

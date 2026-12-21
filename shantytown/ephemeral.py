@@ -29,6 +29,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -147,8 +148,7 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
         raise ValueError("named allocation requires a ledger root")
     # Even a finished or unreadable receipt reserves its identity until retention
     # removes it. Reading only live jobs would make old receipts ambiguous.
-    from .ephemeral_archive import archived_names
-    used = {p.stem for p in ledger_dir(root).glob("*.json")} | archived_names(root)
+    used = ledger_names(root)
     suffix = 1
     while True:
         for short in names:
@@ -236,10 +236,96 @@ def _path(root, name: str) -> Path:
     return ledger_dir(root) / f"{name}.json"
 
 
+@contextmanager
+def _ledger_directory(root, directory, *, create=False):
+    """Pin every ledger component, including archive months, before use."""
+    if create:
+        Path(root).mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        for part in directory.relative_to(root).parts:
+            if part == "..":
+                raise Refused("invalid ledger directory")
+            if create:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            if create:
+                meta = os.fstat(fd)
+                if meta.st_uid != os.geteuid():
+                    raise Refused("foreign ledger directory")
+                if stat.S_IMODE(meta.st_mode) != 0o700:
+                    os.fchmod(fd, 0o700)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _trusted_file(meta):
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+            or meta.st_nlink != 1 or meta.st_mode & 0o022):
+        raise Refused("unsafe ledger record")
+
+
+def _read_record(root, path, *, trusted=False):
+    with _ledger_directory(root, path.parent) as directory:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd) as stream:
+            meta = os.fstat(fd)
+            if trusted:
+                _trusted_file(meta)
+            if not stat.S_ISREG(meta.st_mode):
+                raise OSError("not a ledger file")
+            return json.load(stream)
+
+
+def _write_record(root, path, data):
+    with _ledger_directory(root, path.parent, create=True) as directory:
+        try:
+            _trusted_file(os.stat(path.name, dir_fd=directory, follow_symlinks=False))
+        except FileNotFoundError:
+            pass
+        tmp = f".{path.name}.{secrets.token_hex(8)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                os.fchmod(fd, 0o600)
+                json.dump(data, stream, indent=2, sort_keys=True)
+                stream.flush()
+                os.fsync(fd)
+            os.replace(tmp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+
+
+@contextmanager
+def _lock_file(root, filename):
+    if Path(filename).name != filename:
+        raise Refused("invalid ledger lock name")
+    with _ledger_directory(root, ledger_dir(root), create=True) as directory:
+        fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o600, dir_fd=directory)
+        with os.fdopen(fd, "w") as stream:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1:
+                raise Refused("unsafe ledger lock")
+            yield stream
+
+
 def read(root, name: str) -> dict | None:
     """The record by name: hot first, then the archive (aegis-wye3.2)."""
     try:
-        return json.loads(_path(root, name).read_text())
+        return _read_record(root, _path(root, name))
     except FileNotFoundError:
         pass
     from .ephemeral_archive import archived_path
@@ -247,7 +333,7 @@ def read(root, name: str) -> dict | None:
     if archived is None:
         return None
     try:
-        return json.loads(archived.read_text())
+        return _read_record(root, archived)
     except FileNotFoundError:
         return None
 
@@ -255,15 +341,19 @@ def read(root, name: str) -> dict | None:
 def record_path(root, name: str) -> Path:
     """The record's file: hot, else archived, else where a hot one would be."""
     p = _path(root, name)
-    if p.exists():
+    if p.is_symlink() or p.exists():
         return p
     from .ephemeral_archive import archived_path
     return archived_path(root, name) or p
 
 
+BINDING_SUFFIX = ".binding-v1.json"
+
+
 def hot_names(root) -> set[str]:
     """Names of the hot (not archived) records, without parsing any."""
-    return {p.stem for p in ledger_dir(root).glob(f"{PREFIX}*.json")}
+    return {p.stem for p in ledger_dir(root).glob(f"{PREFIX}*.json")
+            if not p.name.endswith(BINDING_SUFFIX)}
 
 
 def ledger_names(root) -> set[str]:
@@ -293,7 +383,8 @@ def ledger_entries(directory, *, since: float | None = None, on_error=None,
     try:
         with os.scandir(fd) as entries:
             for entry in entries:
-                yield fd, entry.name if _depth != 1 else None
+                # Count sidecars toward the scan bound without exposing them as jobs.
+                yield fd, None if _depth == 1 or entry.name.endswith(BINDING_SUFFIX) else entry.name
                 deeper = ((_depth == 0 and entry.name == ARCHIVE_DIR)
                           or (_depth == 1 and _MONTH.fullmatch(entry.name)
                               and (first is None or entry.name >= first)))
@@ -311,7 +402,11 @@ def ledger_entries(directory, *, since: float | None = None, on_error=None,
 def write(root, rec: dict, *, _run_update: bool = False, _apply_update: bool = False) -> None:
     # Run helpers own this field. Codex trust setup used to erase it with a
     # pre-start snapshot; later stale snapshots can also regress signed steps.
-    current = read(root, rec["name"])
+    p = record_path(root, rec["name"])
+    try:
+        current = _read_record(root, p, trusted=True)
+    except FileNotFoundError:
+        current = None
     if not _run_update and current is not None and "shuttle_run" in current:
         rec = dict(rec, shuttle_run=current["shuttle_run"])
     if not _apply_update and current is not None and "apply_messages" in current:
@@ -319,33 +414,13 @@ def write(root, rec: dict, *, _run_update: bool = False, _apply_update: bool = F
     # A stale lifecycle snapshot must never rearm a consumed deployment.
     if current is not None and "apply_consumed" in current:
         rec = dict(rec, apply_consumed=current["apply_consumed"])
-    p = _path(root, rec["name"])
-    if not p.exists():
-        # An archived record is updated where it lies: writing it to the hot
-        # directory would leave two copies of one job. Callers must hold the
-        # ledger lock to exclude a move between this check and os.replace.
-        # Otherwise readers prefer the hot copy until the next eligible move.
-        # A concurrent restore would hide a late archived write behind the
-        # older hot copy. Both restore and archived updates require this lock.
-        from .ephemeral_archive import INDEX_KEYS, append_index, archived_path
-        archived = archived_path(root, rec["name"])
-        if archived is not None:
-            p = archived
-            if current is None or any(current.get(k) != rec.get(k)
-                                      for k in (*INDEX_KEYS, "result", "terminal_reconciliation")):
-                append_index(root, rec, p.parent.name, previous=current)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    with tmp.open('w') as stream:
-        stream.write(json.dumps(rec, indent=2, sort_keys=True))
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(tmp, p)
-    directory = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    # Callers hold the ledger lock across archived updates and restores.
+    if p.parent != ledger_dir(root):
+        from .ephemeral_archive import INDEX_KEYS, append_index
+        if current is None or any(current.get(k) != rec.get(k)
+                                  for k in (*INDEX_KEYS, "result", "terminal_reconciliation")):
+            append_index(root, rec, p.parent.name, previous=current)
+    _write_record(root, p, rec)
 
 
 def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
@@ -380,8 +455,10 @@ def records(root, *, include_archive: bool = False, where=None) -> list[dict]:
     files that can match are opened; hot records are always all returned."""
     out = []
     for p in sorted(ledger_dir(root).glob(f"{PREFIX}*.json")):
+        if p.name.endswith(BINDING_SUFFIX):
+            continue
         try:
-            out.append(json.loads(p.read_text()))
+            out.append(_read_record(root, p))
         except (OSError, ValueError):
             continue
     if include_archive:
@@ -470,8 +547,10 @@ def haul_holds(root) -> tuple[dict, dict, list[str]]:
     for directory, pattern, holding, idle in sources:
         ticket = directory == queue_dir(root)
         for p in _listed(directory, pattern):
+            if not ticket and p.name.endswith(BINDING_SUFFIX):
+                continue
             try:
-                rec = json.loads(p.read_text())
+                rec = _read_record(root, p)
             except FileNotFoundError:
                 continue  # torn down or settled between listing and reading
             except (OSError, ValueError):
@@ -825,8 +904,7 @@ def lock(root):
     """One spawn admission at a time on this host: cap check + ledger write are
     one step, or two concurrent spawns both see room for one."""
     d = ledger_dir(root)
-    d.mkdir(parents=True, exist_ok=True)
-    with open(d / ".lock", "w") as fh:
+    with _lock_file(root, ".lock") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         token = _LOCKED.set(_LOCKED.get() | {str(d.resolve())})
         try:
@@ -4240,9 +4318,7 @@ def mark_live(root, name: str) -> None:
 def run_lock(root, name: str):
     """Serialize one job's run operations without holding the host ledger lock
     across shuttle calls. Always taken BEFORE `lock(root)`, never inside it."""
-    d = ledger_dir(root)
-    d.mkdir(parents=True, exist_ok=True)
-    with open(d / f".run-{name}.lock", "w") as fh:
+    with _lock_file(root, f".run-{name}.lock") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             yield
@@ -5095,9 +5171,7 @@ def _retire_one(root: Path, path: Path, dry_run: bool, *, directory=False) -> st
 @contextmanager
 def _teardown_lock(root, name: str):
     """Serialize two teardowns of ONE job without holding the ledger lock."""
-    d = ledger_dir(root)
-    d.mkdir(parents=True, exist_ok=True)
-    with open(d / f".teardown-{name}.lock", "w") as fh:
+    with _lock_file(root, f".teardown-{name}.lock") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             yield
@@ -5312,6 +5386,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                     yield api(current, github, environ=delivered)
             try:
                 if note := task_checkpoint.preserve(root, current, api_context=request,
+                                                     publication_items=policy.ephemeral.publication_items,
                                                      verdict=verdict, summary=summary):
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.

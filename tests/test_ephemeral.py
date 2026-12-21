@@ -2172,10 +2172,10 @@ def test_scoped_recruiter_cli_keeps_native_binding_and_management_guards(store, 
     req, info, binding, runs, statuses, required, decision, gh, calls = admission_fixture()
     if fault == 'missing-binding': binding = None
     if fault == 'head-mismatch': info['head']['sha'] = 'b' * 40
-    scope = recruiter.Scope('recruiter-test', 10001, str(root), socket.gethostname(),
+    # The admission lock verifies ownership of the real temporary ledger.
+    scope = recruiter.Scope('recruiter-test', os.geteuid(), str(root), socket.gethostname(),
                             (req.repo,), ('review',))
     monkeypatch.setattr(recruiter, 'load', lambda **kw: scope)
-    monkeypatch.setattr(eph.os, 'geteuid', lambda: 10001)
     original_load = config.load_or_default
     def configured(path):
         cfg, error = original_load(path)

@@ -88,7 +88,7 @@ def test_settings_work_this_pass_defers_the_move(root):
 def test_the_move_is_idempotent_and_survives_a_crash_before_the_rename(root, monkeypatch):
     _job(root, "eph-review-crash")
     real = arc.os.rename
-    monkeypatch.setattr(arc.os, "rename", lambda *a: (_ for _ in ()).throw(OSError("crash")))
+    monkeypatch.setattr(arc.os, "rename", lambda *a, **kw: (_ for _ in ()).throw(OSError("crash")))
     out = arc.archive_pass(root, NOW)
     assert "stopped at eph-review-crash" in out[0]
     # The row is written, the file is not moved: the record is still hot, once.
@@ -148,13 +148,13 @@ def test_verdict_lookup_by_pr_finds_an_archived_job(root, monkeypatch, url_only)
     arc.archive_pass(root, NOW)
     assert not _hot(root)
     unrelated = arc.archived_path(root, "eph-review-unrelated")
-    read_text = type(unrelated).read_text
+    read_record = eph._read_record
 
-    def checked_read(path, *args, **kwargs):
+    def checked_read(root, path, *args, **kwargs):
         assert path != unrelated
-        return read_text(path, *args, **kwargs)
+        return read_record(root, path, *args, **kwargs)
 
-    monkeypatch.setattr(type(unrelated), "read_text", checked_read)
+    monkeypatch.setattr(eph, "_read_record", checked_read)
     monkeypatch.setattr(cli, "_lifecycle_api", lambda ev: pytest.fail("unexpected forge lookup"))
     assert cli._drain_event_job_item(root, {"repo": "o/r", "pr": 42}) == "work-1"
 

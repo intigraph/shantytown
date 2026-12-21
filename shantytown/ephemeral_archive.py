@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Callable
@@ -60,23 +61,34 @@ def index_path(root) -> Path:
 
 def _months(root) -> list[Path]:
     base = archive_dir(root)
+    if base.parent.is_symlink() or base.is_symlink():
+        raise OSError("unsafe ledger archive")
     if not base.is_dir():
         return []
-    return sorted(p for p in base.iterdir() if p.is_dir() and _MONTH.fullmatch(p.name))
+    months = []
+    for path in base.iterdir():
+        if _MONTH.fullmatch(path.name):
+            if path.is_symlink():
+                raise OSError("unsafe ledger month")
+            if path.is_dir():
+                months.append(path)
+    return sorted(months)
 
 
 def archived_path(root, name: str) -> Path | None:
     """The archived file of `name`, or None. A stat per month directory."""
     for month in _months(root):
         p = month / f"{name}.json"
-        if p.is_file():
+        if p.is_symlink() or p.is_file():
             return p
     return None
 
 
 def archived_names(root) -> set[str]:
     """Every archived job name: directory listings only, nothing is parsed."""
-    return {p.stem for month in _months(root) for p in month.glob("eph-*.json")}
+    from .ephemeral import BINDING_SUFFIX
+    return {p.stem for month in _months(root) for p in month.glob("eph-*.json")
+            if not p.name.endswith(BINDING_SUFFIX)}
 
 
 def index_rows(root) -> dict[str, dict]:
@@ -104,16 +116,20 @@ def archived_records(root, where: Callable[[dict], bool] | None = None) -> list[
     """Archived records. Without `where`, every archived file. With it, only the
     files whose index row matches: a row whose file is missing is a move that
     has not happened yet, and that record is still read from the hot directory."""
+    from .ephemeral import BINDING_SUFFIX, _read_record
     out = []
     if where is None:
         paths = [p for month in _months(root) for p in sorted(month.glob("eph-*.json"))]
     else:
         base = archive_dir(root)
         paths = [base / str(row.get("month")) / f"{name}.json"
-                 for name, row in sorted(index_rows(root).items()) if where(row)]
+                 for name, row in sorted(index_rows(root).items())
+                 if _MONTH.fullmatch(str(row.get("month"))) and Path(name).name == name and where(row)]
     for p in paths:
+        if p.name.endswith(BINDING_SUFFIX):
+            continue
         try:
-            out.append(json.loads(p.read_text()))
+            out.append(_read_record(root, p))
         except (OSError, ValueError):
             continue
     return out
@@ -174,7 +190,16 @@ def append_index(root, rec: dict, month: str, *, previous=None) -> None:
     row["result_prs"] = re.findall(
         r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)",
         json.dumps([previous.get("result"), rec.get("result")]))
-    with index_path(root).open("a+b") as stream:
+    from .ephemeral import _ledger_directory
+    with _ledger_directory(root, archive_dir(root), create=True) as directory:
+        fd = os.open(index_path(root).name, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+    with os.fdopen(fd, "a+b") as stream:
+        # The index is only a lookup hint. Keep appending to older indexes
+        # without promoting their contents into publication evidence.
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1:
+            raise OSError("unsafe archive index")
         # A torn append must not swallow the next complete lookup row.
         prefix = b""
         if stream.seek(0, os.SEEK_END):
@@ -188,14 +213,16 @@ def append_index(root, rec: dict, month: str, *, previous=None) -> None:
 
 def move(root, rec: dict) -> Path:
     """Index, then rename. Caller holds the ledger lock and re-read `rec`."""
-    from .ephemeral import _path
+    from .ephemeral import _ledger_directory, _path
     ended = _ended(rec) or time.time()
     month = time.strftime("%Y-%m", time.gmtime(ended))
     dest_dir = archive_dir(root) / month
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    append_index(root, rec, month)
-    dest = dest_dir / f"{rec['name']}.json"
-    os.rename(_path(root, rec["name"]), dest)
+    hot = _path(root, rec["name"])
+    dest = dest_dir / hot.name
+    with (_ledger_directory(root, hot.parent, create=True) as source,
+          _ledger_directory(root, dest_dir, create=True) as target):
+        append_index(root, rec, month)
+        os.rename(hot.name, dest.name, src_dir_fd=source, dst_dir_fd=target)
     return dest
 
 
@@ -208,14 +235,16 @@ def restore(root, name: str) -> bool:
     Refused without the lock: write() picks the archived path for an archived
     record, so an unlocked restore between that choice and its os.replace
     would hide the late write behind the older hot copy."""
-    from .ephemeral import _path, lock_held
+    from .ephemeral import _ledger_directory, _path, lock_held
     if not lock_held(root):
         raise RuntimeError(f"restore({name}) needs the ledger lock")
     archived = archived_path(root, name)
     hot = _path(root, name)
     if archived is None or hot.exists():
         return False
-    os.rename(archived, hot)
+    with (_ledger_directory(root, archived.parent) as source,
+          _ledger_directory(root, hot.parent) as target):
+        os.rename(archived.name, hot.name, src_dir_fd=source, dst_dir_fd=target)
     return True
 
 
@@ -239,14 +268,14 @@ def archive_pass(root, now: float, *, skip=frozenset(), dry_run: bool = False,
         try:
             with eph.lock(root):
                 try:
-                    rec = json.loads(eph._path(root, name).read_text())
+                    rec = eph._read_record(root, eph._path(root, name))
                 except FileNotFoundError:
                     continue
                 if keep_reason(root, rec, now) is not None:
                     continue
                 move(root, rec)
                 moved += 1
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, eph.Refused) as error:
             return [f"ledger archive: moved {moved}, stopped at {name} "
                     f"({type(error).__name__}); the rest stay hot"]
     left = len(chosen) - moved
