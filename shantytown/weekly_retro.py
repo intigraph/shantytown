@@ -22,10 +22,17 @@ def observe(state, readings, policy, now):
         pct = reading.pct
         old = previous.get(name, {})
         reset = reading.reset_at
-        rolled = (reset is not None and old.get("reset") is not None
-                  and reset > old["reset"] + sprint.RESET_JITTER_S)
-        # A probe can still report usage while its reset time is unavailable.
-        previous[name] = {"pct": pct, "reset": reset if reset is not None else old.get("reset")}
+        prior_reset = old.get("reset")
+        # A cached probe can predate the reset even when this sweep runs after it.
+        rolled = prior_reset is not None and (
+            (reading.at is not None and reading.at >= prior_reset)
+            or (reset is not None and reset > prior_reset + sprint.RESET_JITTER_S)
+        )
+        # Retaining a consumed reset would count the same spend again when
+        # the probe resumes publishing reset times.
+        if reset is None and not rolled:
+            reset = prior_reset
+        previous[name] = {"pct": pct, "reset": reset}
         if pct > 0 and (rolled or pct > old.get("pct", 0)):
             state["spent"] = True
             if pct >= getattr(policy, harness + "_pct"):

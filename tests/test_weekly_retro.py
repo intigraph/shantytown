@@ -83,6 +83,29 @@ def test_reset_survives_missing_metadata_during_cooldown(fleet, pct):
     assert len(fleet.state()["items"]) == 2
 
 
+@pytest.mark.parametrize("pct", [85, 5])
+def test_sample_after_reset_counts_even_if_metadata_stays_missing(fleet, pct):
+    fleet.tick(codex=Reading(pct=90, at=NOW, reset_at=NOW + 100))
+    fleet.tick(150, codex=Reading(pct=90, at=NOW + 99))
+    assert not fleet.state().get("spent")
+    fleet.tick(200, codex=pct)
+    assert fleet.state()["spent"]
+    assert ("crossing" in fleet.state()) == (pct >= 85)
+    fleet.tick(WEEK, codex=pct)
+    assert len(fleet.state()["items"]) == 2
+
+
+def test_restored_reset_after_launch_does_not_repeat_spend(fleet):
+    fleet.tick(codex=Reading(pct=0, at=NOW, reset_at=NOW + 100))
+    fleet.tick(200, codex=85)
+    assert len(fleet.state()["items"]) == 1
+    fleet.tick(201, codex=Reading(pct=85, at=NOW + 201, reset_at=NOW + WEEK + 100))
+    assert not fleet.state().get("spent")
+    assert not fleet.state().get("crossing")
+    fleet.tick(WEEK + 200, codex=0)
+    assert len(fleet.state()["items"]) == 1
+
+
 def test_stale_usage_alert_does_not_veto_healthy_sibling(fleet):
     stale = Reading(pct=100, at=NOW - 3600)
     assert fleet.tick(codex=stale)
