@@ -36,6 +36,22 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.60.0](https://github.com/intigraph/shantytown/compare/v0.59.2...v0.60.0) (2026-12-21)
+
+
+### Features
+
+* **dream:** trigger weekly retros from fleet usage ([#1528](https://github.com/intigraph/shantytown/issues/1528)) ([9b792e8](https://github.com/intigraph/shantytown/commit/9b792e89ebae02a6428605022dd7f01dcabb0040))
+
+
+### Bug Fixes
+
+* **dream:** retry remote podcast handoffs and exclude stopped retro leads ([#1532](https://github.com/intigraph/shantytown/issues/1532)) ([15d0542](https://github.com/intigraph/shantytown/commit/15d0542cf43702aa5726b5a2075f0826c7c0d3aa))
+* **inbox:** verify current crew state before escalating ownership ([#1534](https://github.com/intigraph/shantytown/issues/1534)) ([445c631](https://github.com/intigraph/shantytown/commit/445c631dbd5b4591e6d5f2dce56e836ad31e3270))
+* **metrics:** report pool availability independently of ranked recruitment ([#1533](https://github.com/intigraph/shantytown/issues/1533)) ([63d1006](https://github.com/intigraph/shantytown/commit/63d1006688bfbe0821e989fca10ec48908ba6c9a))
+* **publication:** secure job records and bind verified GitHub repairs to original tasks ([#1529](https://github.com/intigraph/shantytown/issues/1529)) ([e9ced27](https://github.com/intigraph/shantytown/commit/e9ced27715affd9ae8b2b670f039b9e96bfdc996))
+* **review:** withdraw queued pull requests when a change request fails ([#1530](https://github.com/intigraph/shantytown/issues/1530)) ([b877602](https://github.com/intigraph/shantytown/commit/b877602e1be998b3fc5013ea08f50ce24890356f))
+
 ## [0.59.2](https://github.com/intigraph/shantytown/compare/v0.59.1...v0.59.2) (2026-12-21)
 
 
