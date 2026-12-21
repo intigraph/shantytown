@@ -678,8 +678,10 @@ zero and increments the appropriate ones.
 For automatic evaluation, provision `st_owner_plate_expected{instance="…"} 1`
 from the active caller inventory independently of the gateway. Preserve the
 pushed job and instance labels. Use the short physical hostname, one exporter
-per instance, a scrape interval below one minute and a publish interval below
-five minutes. Load `examples/alerts/owner-plate.yml` through managed
+per instance, and a scrape interval below one minute.
+With tend running every 12 minutes, exports remain fresh for 36 minutes
+(three intervals). Scraping the same export does not refresh its timestamp.
+Load `examples/alerts/owner-plate.yml` through managed
 configuration. Check the contract with
 `promtool test rules examples/alerts/owner-plate.test.yml`.
 

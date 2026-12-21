@@ -4,6 +4,7 @@ groups:
     rules:
       # Inventory supplies one expected series per active host, independently
       # of the gateway. Require a new scrape each minute, even for stable values.
+      # Allow three 12-minute tend intervals between exports.
       - record: instance:owner_plate:covered
         expr: |
           max by (instance) (st_owner_plate_expected == 1)
@@ -17,7 +18,7 @@ groups:
           and count by (instance) (present_over_time(st_owner_plate_last_other_error_timestamp_seconds{job="st_governor"}[1m])) == 1
           and count by (instance) (present_over_time(st_owner_plate_export_timestamp_seconds{job="st_governor"}[1m])) == 1
           and min by (instance) (min_over_time(st_owner_plate_export_ok{job="st_governor"}[1m])) == 1
-          and min by (instance) (st_owner_plate_export_timestamp_seconds{job="st_governor"}) >= time() - 300
+          and min by (instance) (st_owner_plate_export_timestamp_seconds{job="st_governor"}) >= time() - 2160
           and max by (instance) (st_owner_plate_export_timestamp_seconds{job="st_governor"}) <= time()
       - record: instance:owner_plate:evidence_1h
         expr: |

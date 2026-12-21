@@ -301,7 +301,7 @@ tests:
       - *export_ok
       -
         series: st_owner_plate_export_timestamp_seconds{instance="host",job="st_governor"}
-        values: '0+60x50 3000 3000 3000 3000 3000 3000 3000 3000 3000 3000 3000 3000'
+        values: '0+60x25 1500x36'
       - *started
       - *last_completed
       - *last_consistency
@@ -311,6 +311,10 @@ tests:
       - *other_error
       - *consistency_affected_total
     alert_rule_test:
+      # Last export at minute 25. The 36-minute boundary is inclusive.
+      - eval_time: 61m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts: []
       - eval_time: 62m
         alertname: OwnerPlateConsistencyFailure
         exp_alerts: []
