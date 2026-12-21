@@ -1,6 +1,7 @@
 """Opt-in lead bindings for the shared native mini lifecycle."""
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -120,6 +121,7 @@ def _status(journal, run, retired=False):
     _require(not code and result["outcome"] == "OK" and result.get("error") is None
              and state["registry"] == ("retired" if retired else "open")
              and state["mini_fenced"] is retired
+             and native._cursor(result["mini_head"], journal["identity"])
              and result["mini_head"] == result["descriptor"]["mini_head"],
              "registry or fence unproven")
     return result
@@ -150,6 +152,19 @@ def _verify_promotion(journal, spec, response):
              "promotion receipt unproven")
 
 
+def _same_json(left, right):
+    # Python equality would accept true or 1.0 in place of transaction 1.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def _proposal_digest(journal):
+    path = Path(journal["file"] + ".promotion.json")
+    _require(os.path.lexists(path) and stat.S_ISREG(path.lstat().st_mode),
+             "missing signed proposal")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def _retain_promotion(journal):
     path = Path(journal["file"] + ".receipt.json")
     # A crash can leave a decided journal on either side of the atomic save.
@@ -157,7 +172,7 @@ def _retain_promotion(journal):
     if journal["phase"] == "decided" and not os.path.lexists(path):
         native._save(path, journal["receipt"])
     _require(os.path.lexists(path) and path.lstat().st_mode == stat.S_IFREG | 0o600
-             and json.loads(path.read_text()) == journal["receipt"],
+             and _same_json(json.loads(path.read_text()), journal["receipt"]),
              "missing or conflicting promotion evidence")
 
 
@@ -166,7 +181,13 @@ def _close(path, journal, spec, action, tx, run):
     _require(type(tx) is int and head["tx"] == tx, "explicit fenced transaction required")
     reason = "promoted" if action == "promote" else "abandoned"
     if action == "promote":
-        _require(Path(journal["file"] + ".promotion.json").is_file(), "missing signed proposal")
+        # Native status reads the ledger offline and cannot detect replacement
+        # of the signed file after the authenticated retirement lookup.
+        if journal["phase"] == "fenced":
+            journal["proposal_digest"] = _proposal_digest(journal)
+        else:
+            _require(journal.get("proposal_digest") == _proposal_digest(journal),
+                     "signed proposal changed")
     discard = dict(decision="discard", principal=spec["principal"], head=head, fork=spec["fork"])
     if journal["phase"] == "fenced":
         _require(_status(journal, run)["mini_head"] == head, "head moved after fence")
@@ -178,6 +199,8 @@ def _close(path, journal, spec, action, tx, run):
             code, receipt = native._call(remote, "promote", run=run)
             _require(not code, "promotion refused or uncertain")
             _verify_promotion(journal, spec, receipt)
+            _require(journal["proposal_digest"] == _proposal_digest(journal),
+                     "signed proposal changed during promotion")
         journal.update(phase="decided", receipt=receipt)
         native._save(path, journal)
     _require(journal.get("decision") == action and journal.get("receipt"),
@@ -198,13 +221,15 @@ def _close(path, journal, spec, action, tx, run):
         _require(not code and result.get("outcome") == "OK", "retirement unknown")
     if journal["phase"] in ("retiring", "retired"):
         status = _status(journal, run, retired=True)
-        _require(status["retirement"] == dict(name=spec["fork"], store_id=head["store_id"],
-                                              fenced_head=tx, last_merge=reason)
+        retirement = dict(name=spec["fork"], store_id=head["store_id"],
+                          fenced_head=tx, last_merge=reason)
+        _require(_same_json(status["retirement"], retirement)
                  and status["mini_head"] == head, "retirement receipt mismatch")
         if action == "promote":
             accepted = journal["receipt"]
             promotion = status["promotion"]
-            _require(promotion["receipt"] == accepted["receipt"]
+            _require(promotion["outcome"] == "accepted"
+                     and _same_json(promotion["receipt"], accepted["receipt"])
                      and all(promotion[k] == accepted["readback"][k] for k in ("inserted", "deleted")),
                      "native promotion evidence mismatch")
         else:
