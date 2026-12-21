@@ -123,11 +123,17 @@ def test_a_disarm_that_does_not_read_back_is_a_problem_not_a_success():
     assert not any("disarmed" in n for n in notes)
 
 
-@pytest.mark.parametrize("failure", ["422", "exception", "graphql", "moved", "missing", "stuck"])
+@pytest.mark.parametrize("failure", ["422", "exception", "comment", "graphql", "moved", "missing", "stuck", "merged"])
 def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch, failure):
     from test_ephemeral import _attended_review, _st
     root, rec = _attended_review(store, monkeypatch)
-    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a: ("", "comment posted"))
+
+    def comment(*args):
+        if failure == "comment":
+            raise RuntimeError("comment transport")
+        return "", "comment posted"
+
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", comment)
     monkeypatch.setattr(cli, "_spawn_write_verdict", lambda *a: ("signed changes", ""))
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: pytest.fail("changes never arms"))
     f = ReviewForge()
@@ -157,10 +163,12 @@ def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch,
                             "query=mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}",
                             "-f", "id=PR_1"]
             events.append("dequeue")
-            if failure == "graphql":
-                return CompletedProcess(argv, 0, '{"errors":[{"message":"refused"}]}', "")
             if failure != "stuck":
                 f.node.update(isInMergeQueue=False, mergeQueueEntry=None)
+            if failure == "graphql":
+                return CompletedProcess(argv, 0, '{"errors":[{"message":"refused"}]}', "")
+            if failure == "merged":
+                f.node.update(merged=True, state="MERGED", mergeCommit={"oid": OLD}, autoMergeRequest=None)
             if failure == "moved":
                 f.node["headRefOid"] = OLD
             return CompletedProcess(argv, 0, '{"data":{"dequeuePullRequest":{"clientMutationId":null}}}', "")
@@ -178,7 +186,7 @@ def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch,
     assert _st(root, "--report", "--verdict", "request-changes", "--head", HEAD,
                "--summary", "1. a bug") == cli.CANNOT_TELL
     expected = ["review", "read", "dequeue", "read"]
-    if failure != "moved":
+    if failure not in {"moved", "merged"}:
         expected.extend(["disable", "read"])
     assert events == expected
     result = eph.read(root, rec["name"])["result"]
@@ -186,7 +194,9 @@ def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch,
     summary = result["summary"]
     assert "signed changes" in summary and "review NOT posted" in summary
     assert ("RuntimeError" if failure == "exception" else "HTTP 422") in summary
-    if failure in {"422", "exception"}:
+    if failure == "comment":
+        assert "comment unproved" in summary
+    if failure in {"422", "exception", "comment"}:
         assert "queue and auto-merge off (read back)" in summary
     else:
         assert "disarm unproved" in summary and "disarmed" not in summary

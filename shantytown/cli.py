@@ -6076,7 +6076,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if evidence and job.get("job") == "review" and a.verdict in ("approve", "request-changes"):
                 summary = summary.rstrip() + f"\n\nverdict comment {evidence}"
             if attended and a.verdict in ("approve", "request-changes") and not evidence:
-                evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
+                try:
+                    evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
+                except Exception as exc:  # noqa: BLE001 - still sign the veto and withdraw admission
+                    if a.verdict != "request-changes":
+                        raise
+                    evidence, posted = "", f"PR verdict comment unproved: {type(exc).__name__}"
                 if posted:
                     summary = (summary.rstrip() + "\n\n" + posted).strip()
             if a.verdict in ("blocked", "failed") and (job.get('job') != 'task' or not policy.task_publish_first):
