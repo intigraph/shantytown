@@ -744,6 +744,24 @@ branch or published PR for the same item and repository. Unfinished work never
 opens a pull request; the PR opens when the job reports done. Set it to `false` to disable these automatic checkpoints and resume
 selection. Publication refusals retain their gates and local work is kept.
 
+For a verified GitHub DONE publication on a task branch, the controller writes
+`<root>/ephemeral/<branch-job>.binding-v1.json` beside the job records. The
+directory is owner-only (0700) and new records and bindings use 0600. Repairs
+keep the original branch owner's item, even when the repair has a different
+item. The controller refuses unsafe records, including group-writable legacy
+files. It does not backfill historical bindings.
+
+To link additional items, set a private controller table before the DONE report.
+Each quoted key combines the repository and original item. The ordered list
+may contain up to four other distinct item IDs. The setting applies to every
+matching publication until removed. Keep it in controller configuration and
+keep these IDs out of public PR text.
+
+```toml
+[ephemeral.publication_items]
+"owner/repo:demo-one" = ["demo-two.3"]
+```
+
 `[ephemeral] recruit` defaults to `false`. Chaski's ready-work condition is
 the ready-item recruiter: its tickets launch whatever this key says. Set
 `recruit = true` to also let the pool drain fill its own

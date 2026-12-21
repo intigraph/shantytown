@@ -6,7 +6,7 @@ from pathlib import Path
 from . import ephemeral as eph, pr_preflight as preflight
 
 
-def _save(root, rec):
+def _save(root, rec, *, publication_items=None):
     with eph.lock(root):
         current = eph.read(root, rec['name'])
         if current is None:
@@ -15,6 +15,13 @@ def _save(root, rec):
             if key in rec:
                 current[key] = rec[key]
         eph.write(root, current)
+        if publication_items is not None:
+            from . import publication_binding
+            try:
+                publication_binding.publish(root, current, publication_items)
+            except (OSError, ValueError, eph.Refused, TypeError, AttributeError) as error:
+                # A failed private projection cannot undo a verified forge write.
+                return f'private publication binding UNKNOWN ({type(error).__name__})'
 
 
 def snapshot(rec, *, git=eph._git, left=None):
@@ -652,7 +659,7 @@ def _bound_pr(rec, receipt):
     return task_publication.adopt_pending_pr(rec).get('pr')
 
 
-def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary=''):
+def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='', publication_items=None):
     """One attempt per ending; a refusal remains evidence, never a retry route."""
     if (rec.get('job') != 'task' or rec.get('uid_binding') or not rec.get('workspace')
             or not rec.get('repo') or not Path(rec['workspace']).is_dir()):
@@ -722,7 +729,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
         # job branch still holds the work (aegis-b3d9). Name it, never a PR.
         outcome['checkpoint'] = dict(saved)
     rec['end_publication'] = outcome
-    _save(root, rec)
+    final = verdict == 'done' and outcome.get('final') is True and outcome['state'] == 'published'
+    warning = _save(root, rec, publication_items=(publication_items or {}) if final else None)
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
     if outcome['state'] == 'local':
@@ -739,6 +747,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
             pr_note = 'no PR until done'
         where += f"; last pushed checkpoint {saved['branch']} at {saved['head']}; {pr_note}"
 
+    if warning:
+        where += '; ' + warning
     if outcome.get('draft_kept'):
         where += '; PR kept as a draft (parked before this job)'
     if left:

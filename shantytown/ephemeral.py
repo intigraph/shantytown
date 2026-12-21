@@ -148,8 +148,7 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
         raise ValueError("named allocation requires a ledger root")
     # Even a finished or unreadable receipt reserves its identity until retention
     # removes it. Reading only live jobs would make old receipts ambiguous.
-    from .ephemeral_archive import archived_names
-    used = {p.stem for p in ledger_dir(root).glob("*.json")} | archived_names(root)
+    used = ledger_names(root)
     suffix = 1
     while True:
         for short in names:
@@ -343,9 +342,13 @@ def record_path(root, name: str) -> Path:
     return archived_path(root, name) or p
 
 
+BINDING_SUFFIX = ".binding-v1.json"
+
+
 def hot_names(root) -> set[str]:
     """Names of the hot (not archived) records, without parsing any."""
-    return {p.stem for p in ledger_dir(root).glob(f"{PREFIX}*.json")}
+    return {p.stem for p in ledger_dir(root).glob(f"{PREFIX}*.json")
+            if not p.name.endswith(BINDING_SUFFIX)}
 
 
 def ledger_names(root) -> set[str]:
@@ -375,6 +378,8 @@ def ledger_entries(directory, *, since: float | None = None, on_error=None,
     try:
         with os.scandir(fd) as entries:
             for entry in entries:
+                if entry.name.endswith(BINDING_SUFFIX):
+                    continue
                 yield fd, entry.name if _depth != 1 else None
                 deeper = ((_depth == 0 and entry.name == ARCHIVE_DIR)
                           or (_depth == 1 and _MONTH.fullmatch(entry.name)
@@ -446,8 +451,10 @@ def records(root, *, include_archive: bool = False, where=None) -> list[dict]:
     files that can match are opened; hot records are always all returned."""
     out = []
     for p in sorted(ledger_dir(root).glob(f"{PREFIX}*.json")):
+        if p.name.endswith(BINDING_SUFFIX):
+            continue
         try:
-            out.append(json.loads(p.read_text()))
+            out.append(_read_record(root, p))
         except (OSError, ValueError):
             continue
     if include_archive:
@@ -536,6 +543,8 @@ def haul_holds(root) -> tuple[dict, dict, list[str]]:
     for directory, pattern, holding, idle in sources:
         ticket = directory == queue_dir(root)
         for p in _listed(directory, pattern):
+            if not ticket and p.name.endswith(BINDING_SUFFIX):
+                continue
             try:
                 rec = json.loads(p.read_text())
             except FileNotFoundError:
@@ -5373,6 +5382,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                     yield api(current, github, environ=delivered)
             try:
                 if note := task_checkpoint.preserve(root, current, api_context=request,
+                                                     publication_items=policy.ephemeral.publication_items,
                                                      verdict=verdict, summary=summary):
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.

@@ -82,3 +82,105 @@ def test_failed_replace_preserves_original(tmp_path, monkeypatch):
         eph.write(tmp_path, dict(name=OWNER, changed=True))
     assert eph.read(tmp_path, OWNER) == dict(name=OWNER)
     assert not list(eph.ledger_dir(tmp_path).glob('*.tmp'))
+
+
+@pytest.fixture
+def publish(tmp_path, monkeypatch):
+    from shantytown import task_checkpoint
+
+    def run(name=OWNER, item='demo-one', head='a' * 40, extras=None, verdict='done', **changes):
+        rec = dict(name=name, job='task', state=eph.LIVE, item=item, repo='owner/repo',
+                   forge='github', workspace=str(tmp_path))
+        eph.write(tmp_path, rec)
+        receipt = dict(repo=rec['repo'], branch=f'wt/{OWNER}', head=head, pr=42,
+                       verified=True, final=True)
+        receipt.update(changes)
+        monkeypatch.setattr(task_checkpoint, 'snapshot', lambda *a, **kw: head)
+        monkeypatch.setattr(task_checkpoint, 'publish', lambda *a, **kw: receipt)
+        return task_checkpoint.preserve(tmp_path, rec, verdict=verdict,
+                                        summary='demo-ignored', publication_items=extras)
+
+    return run
+
+
+def sidecar(root):
+    return eph.ledger_dir(root) / f'{OWNER}.binding-v1.json'
+
+
+def test_exact_binding_and_explicit_opt_in_only(tmp_path, publish):
+    from shantytown import config
+
+    policy = config._ephemeral(tmp_path, {'publication_items': {'owner/repo:demo-one': ['demo-two.3']}})
+    assert publish(extras=policy.publication_items) == 'end publication: published'
+    path = sidecar(tmp_path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert json.loads(path.read_text()) == dict(
+        version=1, forge='github', repo='owner/repo', pr=42, branch=f'wt/{OWNER}',
+        head='a' * 40, owner_job=OWNER, publisher_job=OWNER, items=['demo-one', 'demo-two.3'],
+        verified=True, final=True)
+    assert eph.ledger_names(tmp_path) == {OWNER}
+    assert [r['name'] for r in eph.records(tmp_path)] == [OWNER]
+    assert not eph.haul_holds(tmp_path)[2]
+    assert path.name not in [name for _, name in eph.ledger_entries(path.parent)]
+
+
+@pytest.mark.parametrize('item', ['demo-one', 'demo-umbrella'])
+def test_verified_successor_keeps_archived_owner_item(tmp_path, publish, item):
+    publish()
+    original = eph.read(tmp_path, OWNER)
+    original.update(result={'verdict': 'done'}, state=eph.DONE)
+    with eph.lock(tmp_path):
+        eph.write(tmp_path, original)
+        archive.move(tmp_path, original)
+    successor = 'eph-task-bird-2'
+    assert publish(successor, item, 'b' * 40) == 'end publication: published'
+    data = json.loads(sidecar(tmp_path).read_text())
+    assert data['items'] == ['demo-one']
+    assert data['publisher_job'] == successor
+    assert data['owner_job'] == OWNER and data['head'] == 'b' * 40
+    assert eph.read(tmp_path, OWNER) == original
+
+
+@pytest.mark.parametrize('changes', [
+    {'head': 'A' * 40}, {'head': 'bad'}, {'pr': True}, {'pr': 0}, {'repo': 'other/repo'},
+    {'branch': 'wt/eph-review-abc123'}, {'branch': 'wt/../bad'}, {'item': 'bad item'},
+    {'verified': False}, {'final': False}, {'verdict': 'blocked'}, {'name': 'eph-review-abc123'},
+    {'name': 'eph-task-other'},
+])
+def test_no_binding_on_invalid_or_incomplete_publication(tmp_path, publish, changes):
+    publish(**changes)
+    assert not list(eph.ledger_dir(tmp_path).glob('*.binding-v1.json'))
+
+
+@pytest.mark.parametrize('extra', [['demo-one'], ['bad'], [False], ['demo-a', 'demo-a'],
+                                    ['demo-a', 'demo-b', 'demo-c', 'demo-d', 'demo-e'], 'demo-two'])
+def test_bad_opt_in_rejected_at_config_load(tmp_path, extra):
+    from shantytown import config
+
+    with pytest.raises(config.ConfigError, match='publication_items'):
+        config._ephemeral(tmp_path, {'publication_items': {'owner/repo:demo-one': extra}})
+
+
+@pytest.mark.parametrize('fault', ['untrusted', 'other-pr', 'other-repo', 'refused', 'symlink'])
+def test_failed_repair_never_advances_binding(tmp_path, publish, fault):
+    publish()
+    path = sidecar(tmp_path)
+    before = path.read_bytes()
+    original = eph.read(tmp_path, OWNER)
+    original.update(result={'verdict': 'done'}, state=eph.DONE)
+    if fault == 'other-pr':
+        original['publication']['pr'] = 43
+    if fault == 'other-repo':
+        original['repo'] = 'elsewhere/repo'
+    if fault == 'refused':
+        original['publication_refusal'] = 'stale'
+    eph.write(tmp_path, original)
+    if fault == 'untrusted':
+        eph.record_path(tmp_path, OWNER).chmod(0o664)
+    if fault == 'symlink':
+        target = tmp_path / 'target'
+        path.rename(target)
+        path.symlink_to(target)
+    note = publish('eph-task-bird-2', 'demo-other', 'b' * 40)
+    assert 'binding UNKNOWN' in note
+    assert path.read_bytes() == before
