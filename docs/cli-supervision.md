@@ -653,3 +653,40 @@ validation and the whole command fits. A repeated apply request replaces the
 scope without resetting the wait. Spawn still checks the merged main commit
 and protected slot. State lives in
 `notify/action_handoffs.json` under the configured root.
+
+### Owner plate read evidence
+
+Each call to `seeds_plate.owner_rows` counts once, including a display cache
+hit. A roster counts as one call regardless of size. Normal tend passes with
+governor lanes and a configured gateway publish the counters in job
+`st_governor`. The exporter reads local state without querying the tracker.
+Readers and tend must share the same state directory and one physical host
+instance. The locked `plate-admission-outcomes.reads.json` snapshot lives
+beside the admission log under the user's XDG state directory. It survives
+process restarts. The first natural completion initializes all counters at
+zero and increments the appropriate ones.
+
+| Metric | Meaning |
+| --- | --- |
+| `st_owner_plate_reads_total{result="ok|consistency|other_error"}` | Three counters for complete answers, terminal consistency failures and all remaining incomplete or raised calls |
+| `st_owner_plate_consistency_affected_total` | Calls encountering at least one consistency change, including entity repairs, recovered restarts and terminal failures. HTTP 408 narrowing alone does not count |
+| `st_owner_plate_last_completed_timestamp_seconds` | Latest completion of any outcome |
+| `st_owner_plate_last_consistency_timestamp_seconds`, `st_owner_plate_last_other_error_timestamp_seconds` | Latest affected completion and latest other failure, zero until observed |
+| `st_owner_plate_started_timestamp_seconds` | Start of continuous counter history |
+| `st_owner_plate_export_ok`, `st_owner_plate_export_timestamp_seconds` | Snapshot health and export time. Missing, interrupted or invalid state emits health zero and omits the read series |
+
+For automatic evaluation, provision `st_owner_plate_expected{instance="…"} 1`
+from the active caller inventory independently of the gateway. Preserve the
+pushed job and instance labels. Use the short physical hostname, one exporter
+per instance, a scrape interval below one minute and a publish interval below
+five minutes. Load `examples/alerts/owner-plate.yml` through managed
+configuration. Check the contract with
+`promtool test rules examples/alerts/owner-plate.test.yml`.
+
+`OwnerPlateConsistencyFailure` includes recovered errors. The latest failure
+timestamp covers errors before the first scrape. `OwnerPlateEvidenceMissing`
+includes idle hosts, stale exports, counter resets and incomplete minute
+coverage. Expect it during the first hour. Only accept a clean hour when
+every expected active instance has `instance:owner_plate:healthy_1h == 1`
+on deployed natural traffic. Other errors suppress that signal even with
+complete evidence. An empty inventory cannot establish health.

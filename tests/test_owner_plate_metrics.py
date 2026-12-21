@@ -73,3 +73,33 @@ def test_missing_or_corrupt_inputs_do_not_claim_success(ledger):
     with pytest.raises(ValueError, match="recovery allowance"):
         plate.owner_rows(None, None, recovery_tokens=1)
     assert ledger.read_text() == "{}"
+
+
+def test_interrupted_write_invalidates_coverage(ledger, monkeypatch):
+    metrics._record("ok", False)
+    ledger.with_suffix(".tmp").write_text("{")
+    assert "st_owner_plate_export_ok 0\n" in metrics.metrics(101)
+    monkeypatch.setattr(metrics.time, "time", lambda: 102)
+    metrics._record("ok", False)
+    body = metrics.metrics(103)
+    assert "st_owner_plate_started_timestamp_seconds 102\n" in body
+    assert 'result="ok"} 2\n' in body
+
+
+def test_rules_against_exported_names(ledger):
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import yaml
+
+    fixtures = Path(__file__).resolve().parents[1] / "examples/alerts/owner-plate.test.yml"
+    healthy = yaml.safe_load(fixtures.read_text())["tests"][0]
+    metrics._record("ok", False)
+    expected = {row["series"].replace('instance="host",job="st_governor"', '')
+                .replace('{,', '{').removesuffix('{}')
+                for row in healthy["input_series"] if 'job="st_governor"' in row["series"]}
+    actual = {line.split()[0] for line in metrics.metrics(110).splitlines() if not line.startswith("#")}
+    assert actual == expected
+    if not shutil.which("promtool"):
+        pytest.skip("promtool unavailable")
+    subprocess.run(["promtool", "test", "rules", str(fixtures)], check=True)

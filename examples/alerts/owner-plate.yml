@@ -1,0 +1,52 @@
+groups:
+  - name: owner-plate
+    interval: 1m
+    rules:
+      # Inventory supplies one expected series per active host, independently
+      # of the gateway. Require a new scrape each minute, even for stable values.
+      - record: instance:owner_plate:covered
+        expr: |
+          max by (instance) (st_owner_plate_expected == 1)
+          and count by (instance) (present_over_time(st_owner_plate_reads_total{job="st_governor",result="ok"}[1m])) == 1
+          and count by (instance) (present_over_time(st_owner_plate_reads_total{job="st_governor",result="consistency"}[1m])) == 1
+          and count by (instance) (present_over_time(st_owner_plate_reads_total{job="st_governor",result="other_error"}[1m])) == 1
+          and count by (instance) (present_over_time(st_owner_plate_consistency_affected_total{job="st_governor"}[1m])) == 1
+          and count by (instance) (present_over_time(st_owner_plate_started_timestamp_seconds{job="st_governor"}[1m])) == 1
+          and count by (instance) (present_over_time(st_owner_plate_last_completed_timestamp_seconds{job="st_governor"}[1m])) == 1
+          and count by (instance) (present_over_time(st_owner_plate_last_consistency_timestamp_seconds{job="st_governor"}[1m])) == 1
+          and count by (instance) (present_over_time(st_owner_plate_last_other_error_timestamp_seconds{job="st_governor"}[1m])) == 1
+          and count by (instance) (present_over_time(st_owner_plate_export_timestamp_seconds{job="st_governor"}[1m])) == 1
+          and min by (instance) (min_over_time(st_owner_plate_export_ok{job="st_governor"}[1m])) == 1
+          and min by (instance) (st_owner_plate_export_timestamp_seconds{job="st_governor"}) >= time() - 300
+          and max by (instance) (st_owner_plate_export_timestamp_seconds{job="st_governor"}) <= time()
+      - record: instance:owner_plate:evidence_1h
+        expr: |
+          (count_over_time(instance:owner_plate:covered[61m]) == 61)
+          and max by (instance) (changes(st_owner_plate_started_timestamp_seconds{job="st_governor"}[61m])) == 0
+          and max by (instance) (st_owner_plate_started_timestamp_seconds{job="st_governor"}) <= time() - 3600
+          and max by (instance) (resets(st_owner_plate_reads_total{job="st_governor"}[61m])) == 0
+          and max by (instance) (resets(st_owner_plate_consistency_affected_total{job="st_governor"}[61m])) == 0
+          and max by (instance) (st_owner_plate_last_completed_timestamp_seconds{job="st_governor"}) > time() - 3600
+      - alert: OwnerPlateConsistencyFailure
+        expr: |
+          max by (instance) (max_over_time(st_owner_plate_last_consistency_timestamp_seconds{job="st_governor"}[1h]) > 0) > time() - 3600
+          or max by (instance) (increase(st_owner_plate_consistency_affected_total{job="st_governor"}[1h])) > 0
+          or max by (instance) (increase(st_owner_plate_reads_total{job="st_governor",result="consistency"}[1h])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Owner plate consistency failed during the last hour, possibly before recovery
+      - alert: OwnerPlateEvidenceMissing
+        expr: |
+          (max by (instance) (st_owner_plate_expected == 1) unless instance:owner_plate:evidence_1h)
+          or absent(st_owner_plate_expected)
+        labels: {severity: warning}
+        annotations:
+          summary: Owner plate coverage or traffic is incomplete for the last hour
+      - record: instance:owner_plate:healthy_1h
+        expr: |
+          (instance:owner_plate:evidence_1h > bool 0)
+          and max by (instance) (increase(st_owner_plate_reads_total{job="st_governor",result="ok"}[1h])) > 0
+          and max by (instance) (increase(st_owner_plate_reads_total{job="st_governor",result=~"consistency|other_error"}[1h])) == 0
+          and max by (instance) (increase(st_owner_plate_consistency_affected_total{job="st_governor"}[1h])) == 0
+          and max by (instance) (st_owner_plate_last_consistency_timestamp_seconds{job="st_governor"}) <= time() - 3600
+          and max by (instance) (st_owner_plate_last_other_error_timestamp_seconds{job="st_governor"}) <= time() - 3600

@@ -1,0 +1,374 @@
+rule_files: [owner-plate.yml]
+evaluation_interval: 1m
+tests:
+  - name: healthy
+    interval: 1m
+    input_series:
+      - &expected
+        series: st_owner_plate_expected{instance="host"}
+        values: '1+0x62'
+      - &export_ok
+        series: st_owner_plate_export_ok{instance="host",job="st_governor"}
+        values: '1+0x62'
+      - &export
+        series: st_owner_plate_export_timestamp_seconds{instance="host",job="st_governor"}
+        values: '0+60x62'
+      - &started
+        series: st_owner_plate_started_timestamp_seconds{instance="host",job="st_governor"}
+        values: '1+0x62'
+      - &last_completed
+        series: st_owner_plate_last_completed_timestamp_seconds{instance="host",job="st_governor"}
+        values: '0+60x62'
+      - &last_consistency
+        series: st_owner_plate_last_consistency_timestamp_seconds{instance="host",job="st_governor"}
+        values: '0+0x62'
+      - &last_other_error
+        series: st_owner_plate_last_other_error_timestamp_seconds{instance="host",job="st_governor"}
+        values: '0+0x62'
+      - &ok
+        series: st_owner_plate_reads_total{instance="host",job="st_governor",result="ok"}
+        values: '0+1x62'
+      - &consistency
+        series: st_owner_plate_reads_total{instance="host",job="st_governor",result="consistency"}
+        values: '0+0x62'
+      - &other_error
+        series: st_owner_plate_reads_total{instance="host",job="st_governor",result="other_error"}
+        values: '0+0x62'
+      - &consistency_affected_total
+        series: st_owner_plate_consistency_affected_total{instance="host",job="st_governor"}
+        values: '0+0x62'
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts: []
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples:
+          - labels: instance:owner_plate:healthy_1h{instance="host"}
+            value: 1
+  - name: terminal
+    interval: 1m
+    input_series:
+      - *expected
+      - *export_ok
+      - *export
+      - *started
+      - *last_completed
+      -
+        series: st_owner_plate_last_consistency_timestamp_seconds{instance="host",job="st_governor"}
+        values: '0+0x30 1860+0x31'
+      - *last_other_error
+      - *ok
+      -
+        series: st_owner_plate_reads_total{instance="host",job="st_governor",result="consistency"}
+        values: '0+0x30 1+0x31'
+      - *other_error
+      -
+        series: st_owner_plate_consistency_affected_total{instance="host",job="st_governor"}
+        values: '0+0x30 1+0x31'
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts:
+          - exp_labels: {instance: host, severity: warning}
+            exp_annotations:
+              summary: Owner plate consistency failed during the last hour, possibly before recovery
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts: []
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples: []
+  - name: recovered
+    interval: 1m
+    input_series:
+      - *expected
+      - *export_ok
+      - *export
+      - *started
+      - *last_completed
+      -
+        series: st_owner_plate_last_consistency_timestamp_seconds{instance="host",job="st_governor"}
+        values: '0+0x30 1860+0x31'
+      - *last_other_error
+      - *ok
+      - *consistency
+      - *other_error
+      -
+        series: st_owner_plate_consistency_affected_total{instance="host",job="st_governor"}
+        values: '0+0x30 1+0x31'
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts:
+          - exp_labels: {instance: host, severity: warning}
+            exp_annotations:
+              summary: Owner plate consistency failed during the last hour, possibly before recovery
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts: []
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples: []
+  - name: other failure
+    interval: 1m
+    input_series:
+      - *expected
+      - *export_ok
+      - *export
+      - *started
+      - *last_completed
+      - *last_consistency
+      -
+        series: st_owner_plate_last_other_error_timestamp_seconds{instance="host",job="st_governor"}
+        values: '0+0x30 1860+0x31'
+      - *ok
+      - *consistency
+      -
+        series: st_owner_plate_reads_total{instance="host",job="st_governor",result="other_error"}
+        values: '0+0x30 1+0x31'
+      - *consistency_affected_total
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts: []
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples: []
+  - name: reset
+    interval: 1m
+    input_series:
+      - *expected
+      - *export_ok
+      - *export
+      - *started
+      - *last_completed
+      - *last_consistency
+      - *last_other_error
+      -
+        series: st_owner_plate_reads_total{instance="host",job="st_governor",result="ok"}
+        values: '0+1x30 0+1x31'
+      - *consistency
+      - *other_error
+      - *consistency_affected_total
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts:
+          - exp_labels: {instance: host, severity: warning}
+            exp_annotations:
+              summary: Owner plate coverage or traffic is incomplete for the last hour
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples: []
+  - name: recreated counters
+    interval: 1m
+    input_series:
+      - *expected
+      - *export_ok
+      - *export
+      -
+        series: st_owner_plate_started_timestamp_seconds{instance="host",job="st_governor"}
+        values: '1+0x30 1860+0x31'
+      - *last_completed
+      - *last_consistency
+      - *last_other_error
+      - *ok
+      - *consistency
+      - *other_error
+      - *consistency_affected_total
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts:
+          - exp_labels: {instance: host, severity: warning}
+            exp_annotations:
+              summary: Owner plate coverage or traffic is incomplete for the last hour
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples: []
+  - name: failed export
+    interval: 1m
+    input_series:
+      - *expected
+      -
+        series: st_owner_plate_export_ok{instance="host",job="st_governor"}
+        values: '1+0x30 0 1+0x30'
+      - *export
+      - *started
+      - *last_completed
+      - *last_consistency
+      - *last_other_error
+      - *ok
+      - *consistency
+      - *other_error
+      - *consistency_affected_total
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts:
+          - exp_labels: {instance: host, severity: warning}
+            exp_annotations:
+              summary: Owner plate coverage or traffic is incomplete for the last hour
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples: []
+  - name: idle
+    interval: 1m
+    input_series:
+      - *expected
+      - *export_ok
+      - *export
+      - *started
+      -
+        series: st_owner_plate_last_completed_timestamp_seconds{instance="host",job="st_governor"}
+        values: '1+0x62'
+      - *last_consistency
+      - *last_other_error
+      -
+        series: st_owner_plate_reads_total{instance="host",job="st_governor",result="ok"}
+        values: '1+0x62'
+      - *consistency
+      - *other_error
+      - *consistency_affected_total
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts:
+          - exp_labels: {instance: host, severity: warning}
+            exp_annotations:
+              summary: Owner plate coverage or traffic is incomplete for the last hour
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples: []
+  - name: absent outcome
+    interval: 1m
+    input_series:
+      - *expected
+      - *export_ok
+      - *export
+      - *started
+      - *last_completed
+      - *last_consistency
+      - *last_other_error
+      - *ok
+      - *consistency
+      - *consistency_affected_total
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts:
+          - exp_labels: {instance: host, severity: warning}
+            exp_annotations:
+              summary: Owner plate coverage or traffic is incomplete for the last hour
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples: []
+  - name: stale exporter
+    interval: 1m
+    input_series:
+      - *expected
+      - *export_ok
+      -
+        series: st_owner_plate_export_timestamp_seconds{instance="host",job="st_governor"}
+        values: '0+60x50 3000 3000 3000 3000 3000 3000 3000 3000 3000 3000 3000 3000'
+      - *started
+      - *last_completed
+      - *last_consistency
+      - *last_other_error
+      - *ok
+      - *consistency
+      - *other_error
+      - *consistency_affected_total
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts:
+          - exp_labels: {instance: host, severity: warning}
+            exp_annotations:
+              summary: Owner plate coverage or traffic is incomplete for the last hour
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples: []
+  - name: gap
+    interval: 1m
+    input_series:
+      - *expected
+      -
+        series: st_owner_plate_export_ok{instance="host",job="st_governor"}
+        values: '1+0x30 _ 1+0x30'
+      - *export
+      - *started
+      - *last_completed
+      - *last_consistency
+      - *last_other_error
+      - *ok
+      - *consistency
+      - *other_error
+      - *consistency_affected_total
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts:
+          - exp_labels: {instance: host, severity: warning}
+            exp_annotations:
+              summary: Owner plate coverage or traffic is incomplete for the last hour
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples: []
+  - name: absent exporter
+    interval: 1m
+    input_series:
+      - *expected
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: OwnerPlateConsistencyFailure
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: OwnerPlateEvidenceMissing
+        exp_alerts:
+          - exp_labels: {instance: host, severity: warning}
+            exp_annotations:
+              summary: Owner plate coverage or traffic is incomplete for the last hour
+    promql_expr_test:
+      - expr: instance:owner_plate:healthy_1h
+        eval_time: 62m
+        exp_samples: []

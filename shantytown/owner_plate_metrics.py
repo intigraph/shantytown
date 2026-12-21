@@ -75,6 +75,7 @@ def _record(result, affected):
     path = _path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Lock a stable inode across replacement. Readers only see complete snapshots.
+    tmp = path.with_suffix(".tmp")
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         now = time.time()
@@ -83,6 +84,10 @@ def _record(result, affected):
         except FileNotFoundError:
             data = dict.fromkeys((*COUNTERS, *TIMES), 0)
             data["started"] = now
+        # An interrupted replacement loses a completion. Keep the old totals
+        # but restart the coverage window even if no scrape saw the gap.
+        if tmp.exists():
+            data["started"] = now
         data[result] += 1
         data["last_completed"] = now
         if affected:
@@ -90,7 +95,6 @@ def _record(result, affected):
             data["last_consistency"] = now
         if result == "other_error":
             data["last_other_error"] = now
-        tmp = path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as stream:
             json.dump(data, stream)
@@ -101,7 +105,14 @@ def metrics(now):
     from .governor_metrics import _Out
     out = _Out()
     try:
-        data = _load(_path())
+        path = _path()
+        with path.with_suffix(".lock").open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            if path.with_suffix(".tmp").exists():
+                raise ValueError("incomplete owner read write")
+            data = _load(path)
+            if now is None:
+                now = time.time()
         if data["last_completed"] > now:
             raise ValueError("future owner read")
         for result in RESULTS:
@@ -114,5 +125,5 @@ def metrics(now):
         out.add("st_owner_plate_export_ok", 0)
     else:
         out.add("st_owner_plate_export_ok", 1)
-    out.add("st_owner_plate_export_timestamp_seconds", now)
+    out.add("st_owner_plate_export_timestamp_seconds", time.time() if now is None else now)
     return out.render()
