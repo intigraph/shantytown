@@ -6241,7 +6241,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused('--workflow-run requires a fresh --ephemeral request')
             from . import workflow_recruitment as wr
             try:
-                workflow = wr.resolve(workflow_run, quipu=_spawn_quipu(a), gh=_gh_json)
+                workflow = wr.resolve(workflow_run, quipu=_spawn_quipu(a), gh=_gh_json, root=a.root)
             except Exception as error:
                 raise eph.Refused('workflow recruitment unproved: ' + str(error)[:300]) from None
             for flag, actual, derived in (

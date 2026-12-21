@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from rdflib import Dataset, Graph, Literal, RDF, URIRef
+from rdflib import Graph, Literal, RDF, URIRef
 from rdflib.namespace import SH
 from pyshacl import validate
 
@@ -25,11 +25,20 @@ def fixture(performer='st:review', events=()):
     start = dict(type='start', run='recruit', definition=definition['name'],
                  definition_version='2', definition_digest=digest, state='spawned',
                  parameters={'focus': 'urn:github:pr:1'})
-    replies = [[{'record': json.dumps(start)}], [{'record': json.dumps(definition)}], list(events),
-               [{'performer': performer}], [{'repo': 'intigraph/shantytown', 'pr': '1'}], [{'head': HEAD}],
-               [{'firing': 'urn:firing:1'}]]
+    activity = 'urn:activity:1'
+    replies = [[{'record': json.dumps(start)}], [{'record': json.dumps(definition)}],
+               [{'id': key} for key, _ in events]]
+    if events:
+        replies.append([{'id': key, 'value': record} for key, record in events if record])
+    replies.extend([[{'performer': performer}], [{'repository': 'urn:repo', 'pr': '1'}],
+                    [{'repo': 'intigraph/shantytown'}], [{'id': activity}],
+                    [{'id': activity, 'value': 'pull_request.opened'}],
+                    [{'id': activity, 'value': '2026-01-01T00:00:00Z'}],
+                    [{'id': activity, 'value': HEAD}], [{'firing': 'urn:firing:1'}], []])
+
     class Quipu:
-        def query(self, query):
+        def query(self, query, *, graph):
+            assert graph and 'GRAPH ?' not in query
             return replies.pop(0)
     info = dict(number=1, state='open', draft=False, body='Bead: aegis-za4f.22.3',
                 head={'sha': HEAD, 'repo': {'full_name': 'intigraph/shantytown'}},
@@ -56,8 +65,7 @@ def test_unhosted_performer_refuses_before_github():
 def test_duplicate_observations_cannot_hide_ambiguous_head():
     quipu, info, _ = fixture()
     read = quipu.query
-    dataset = Dataset()
-    graph = dataset.graph(URIRef('urn:observations'))
+    observations = Graph()
     for index, head in enumerate((HEAD, HEAD, 'b' * 40)):
         activity = URIRef(f'urn:activity:{index}')
         for predicate, value in (
@@ -65,21 +73,21 @@ def test_duplicate_observations_cannot_hide_ambiguous_head():
                 ('commitSha', Literal(head)),
                 ('occurredAt', Literal('2026-01-01T00:00:00Z')),
                 ('githubEventKind', Literal('pull_request.synchronize'))):
-            graph.add((activity, URIRef(wr.ontology_base() + predicate), value))
-    def query(text):
-        if 'SELECT ?head ?at' in text or 'SELECT DISTINCT ?head ?at' in text:
-            read(text)
+            observations.add((activity, URIRef(wr.ontology_base() + predicate), value))
+    def query(text, *, graph):
+        reply = read(text, graph=graph)
+        if text.startswith('SELECT ?id'):
             return [{str(key): str(value) for key, value in row.asdict().items()}
-                    for row in dataset.query(text)]
-        return read(text)
+                    for row in observations.query(text)]
+        return reply
     quipu.query = query
     with pytest.raises(eph.Refused, match='head missing or ambiguous'):
         wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info)
 
 
-@pytest.mark.parametrize('rows', [[], [{'repo': 'o/n'}], [{'pr': '1'}],
-    [{'repo': 'o/n', 'pr': '1'}, {'repo': 'o/other', 'pr': '1'}],
-    [{'repo': 'o/n', 'pr': '1'}, {'repo': 'o/n', 'pr': '2'}]])
+@pytest.mark.parametrize('rows', [[], [{'repository': 'urn:repo'}], [{'pr': '1'}],
+    [{'repository': 'urn:repo', 'pr': '1'}, {'repository': 'urn:other', 'pr': '1'}],
+    [{'repository': 'urn:repo', 'pr': '1'}, {'repository': 'urn:repo', 'pr': '2'}]])
 def test_missing_or_ambiguous_focus_fields_refuse(rows):
     quipu, _, replies = fixture()
     replies[4] = rows
@@ -247,7 +255,7 @@ def test_capacity_refusal_preserves_recruiting_run(codex_store, monkeypatch, cap
     from shantytown.fleet_governor import CapacityWait
     root = codex_store[0]
     quipu, info, replies = fixture()
-    replies[4] = [{'repo': 'o/n', 'pr': '1'}]
+    replies[5] = [{'repo': 'o/n'}]
     for side in ('head', 'base'):
         info[side]['repo']['full_name'] = 'o/n'
     exported = list(replies)
@@ -268,3 +276,47 @@ def test_capacity_refusal_preserves_recruiting_run(codex_store, monkeypatch, cap
     # The reader exposes no write method, and consumes only the exported facts.
     assert not replies
     assert json.dumps(exported, sort_keys=True) == original
+
+
+def test_event_without_record_is_not_an_empty_history():
+    quipu, info, _ = fixture(events=[('urn:event:7', None)])
+    with pytest.raises(eph.Refused, match='history incomplete'):
+        wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info)
+
+
+@pytest.mark.parametrize('index', [2, 6])
+def test_history_overflow_refuses(index):
+    quipu, info, replies = fixture()
+    replies[index] = [{'id': f'urn:event:{i}'} for i in range(1025)]
+    with pytest.raises(eph.Refused, match='overflow'):
+        wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info)
+
+
+def test_conflicting_root_and_window_firing_refuses():
+    quipu, info, replies = fixture()
+    replies[-1] = [{'firing': 'urn:firing:2'}]
+    with pytest.raises(eph.Refused, match='firing missing or ambiguous'):
+        wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info)
+
+
+def test_selected_store_controls_scopes(tmp_path, monkeypatch):
+    monkeypatch.setenv('SHUTTLE_OPEN_DATASET', 'urn:wrong')
+    (tmp_path / 'shantytown.toml').write_text(
+        '[env]\nSHUTTLE_OPEN_DATASET = "urn:windows"\n'
+        'SHUTTLE_DEFINITIONS_GRAPH = "urn:definitions"\n'
+        'CAMAYOC_PLANE_NS = "https://example.org/plane/"\n'
+        'SHANTY_ONTO_NS = "urn:custom:"\n')
+    quipu, info, _ = fixture()
+    read = quipu.query
+    scopes = []
+
+    def scoped(text, *, graph):
+        scopes.append(graph)
+        if 'GitHubPullRequest' in text:
+            assert '<urn:custom:GitHubPullRequest>' in text
+        return read(text, graph=graph)
+
+    quipu.query = scoped
+    wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info, root=tmp_path)
+    assert set(scopes) == {'urn:windows', 'urn:definitions', wr.ROOT,
+                           'https://example.org/operational/github'}

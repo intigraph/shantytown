@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass
+from datetime import datetime
 
 from . import ephemeral as eph
 from .pr_binding import primary
 from .agent_types import HOSTED
+from .deployment_values import ontology_base
+from .deployment import deployment_default
+from .shuttle_runs import OPEN_DATASET
 
 RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'
 CORE = 'https://w3id.org/intigraph/camayoc/core/ns#'
 Q = 'https://w3id.org/intigraph/quechua/ns#'
-from .deployment_values import ontology_base
 IRI = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"{}|^`\\]+')
 
 
@@ -30,6 +34,64 @@ def one(rows, key):
     return values.pop()
 
 
+ROOT = 'urn:quipu:graph:root'
+MAX_HISTORY = 1024
+
+
+def select(quipu, graph, fields, pattern, limit=1):
+    rows = quipu.query(f'SELECT {fields} WHERE {{ {pattern} }} LIMIT {limit + 1}',
+                       graph=graph)
+    if len(rows) > limit:
+        raise eph.Refused(f'workflow {fields} missing or ambiguous (overflow)')
+    return rows
+
+
+def members(quipu, graph, predicate, target):
+    rows = select(quipu, graph, '?id', f'?id <{predicate}> {target}', MAX_HISTORY)
+    ids = [row['id'] for row in rows]
+    if len(set(ids)) != len(ids):
+        raise eph.Refused('workflow history ambiguous')
+    return ids
+
+
+def values(quipu, graph, ids, predicate):
+    # Quipu can probe a fixed subject directly. A join from an unbound
+    # subject can build the entire graph's read model before applying LIMIT.
+    result = {}
+    for offset in range(0, len(ids), 64):
+        batch = ids[offset:offset + 64]
+        terms = ' '.join(map(iri, batch))
+        rows = select(quipu, graph, '?id ?value',
+                      f'VALUES ?id {{ {terms} }} ?id <{predicate}> ?value', len(batch))
+        for row in rows:
+            key = row['id']
+            if key in result or key not in batch:
+                raise eph.Refused('workflow history ambiguous')
+            result[key] = row['value']
+    if len(result) != len(ids):
+        raise eph.Refused('workflow history incomplete')
+    return result
+
+
+def latest_head(quipu, graph, focus, ns):
+    activities = members(quipu, graph, ns + 'aboutGitHubEntity', focus)
+    kinds = values(quipu, graph, activities, ns + 'githubEventKind')
+    pulls = [key for key in activities if kinds[key].startswith('pull_request.')]
+    times = values(quipu, graph, pulls, ns + 'occurredAt')
+    if not times:
+        raise eph.Refused('workflow head missing or ambiguous')
+    try:
+        times = {key: datetime.fromisoformat(at) for key, at in times.items()}
+        if any(at.tzinfo is None for at in times.values()):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise eph.Refused('workflow observation timestamp malformed') from None
+    latest = max(times.values())
+    tied = [key for key in pulls if times[key] == latest]
+    heads = values(quipu, graph, tied, ns + 'commitSha')
+    return one([{'head': head} for head in heads.values()], 'head')
+
+
 @dataclass(frozen=True)
 class Binding:
     workflow_run: str
@@ -42,22 +104,28 @@ class Binding:
                     wasInformedBy=self.workflow_run)
 
 
-def resolve(run, *, quipu, gh):
+def resolve(run, *, quipu, gh, root=None):
     """Read exported start/event records and the immutable definition digest.
 
     currentState is append-only convenience in Shuttle, so fold event records
     instead of choosing an arbitrary currentState triple.
     """
     subject = iri(run)
-    rows = quipu.query(f'SELECT ?record WHERE {{ GRAPH ?g {{ {subject} <{RDF}value> ?record }} }} LIMIT 3')
+    root = root or os.environ.get('SHANTY_ROOT')
+    windows = deployment_default(root, 'SHUTTLE_OPEN_DATASET') or OPEN_DATASET
+    definitions = deployment_default(root, 'SHUTTLE_DEFINITIONS_GRAPH') or 'urn:shuttle:definitions'
+    plane = deployment_default(root, 'CAMAYOC_PLANE_NS') or 'https://camayoc.local/plane/'
+    github = plane.replace('/plane/', '/operational/') + 'github'
+    ns = ontology_base(root)
+    rows = select(quipu, windows, '?record', f'{subject} <{RDF}value> ?record')
     start = json.loads(one(rows, 'record'))
     if start.get('type') != 'start' or not run.endswith(':run:' + start.get('run', '')):
         raise eph.Refused('workflow start identity unproved')
     digest = start.get('definition_digest', '')
     if not re.fullmatch('[0-9a-f]{64}', digest):
         raise eph.Refused('workflow run needs a pinned definition')
-    rows = quipu.query(f'SELECT ?record WHERE {{ GRAPH <urn:shuttle:definitions> {{ '
-                       f'<urn:shuttle:definition:sha256:{digest}> <{RDF}value> ?record }} }} LIMIT 3')
+    rows = select(quipu, definitions, '?record',
+                  f'<urn:shuttle:definition:sha256:{digest}> <{RDF}value> ?record')
     definition = json.loads(one(rows, 'record'))
     encoded = json.dumps(definition, sort_keys=True, separators=(',', ':'), ensure_ascii=True,
                          allow_nan=False).encode('ascii')
@@ -66,16 +134,15 @@ def resolve(run, *, quipu, gh):
             or definition.get('version') != start.get('definition_version')
             or definition.get('initial') != start.get('state')):
         raise eph.Refused('workflow definition pin mismatch')
-    events = quipu.query(f'SELECT ?event ?record WHERE {{ GRAPH ?g {{ ?event <{CORE}inRun> {subject} ; '
-                        f'<{RDF}value> ?record }} }} LIMIT 1025')
-    if len(events) >= 1025:
-        raise eph.Refused('workflow event history incomplete')
+    # An inner join silently drops an event whose record is missing.
+    ids = members(quipu, windows, CORE + 'inRun', subject)
+    events = values(quipu, windows, ids, RDF + 'value')
     state, seen = definition['initial'], set()
     try:
-        ordered = sorted(events, key=lambda row: int(row['event'].rsplit(':', 1)[1]))
-        for row in ordered:
-            seq = int(row['event'].rsplit(':', 1)[1])
-            event = json.loads(row['record'])
+        # Sequence numbers index the whole log, so unrelated runs leave gaps.
+        for key in sorted(events, key=lambda key: int(key.rsplit(':', 1)[1])):
+            seq = int(key.rsplit(':', 1)[1])
+            event = json.loads(events[key])
             if (seq in seen or event['run'] != start['run'] or event['from'] != state
                     or event.get('definition_digest') != digest):
                 raise eph.Refused('workflow event history inconsistent')
@@ -93,16 +160,18 @@ def resolve(run, *, quipu, gh):
     if len(next_steps) != 1 or next_steps[0]['performer'] not in HOSTED:
         raise eph.Refused('next workflow performer is not a hosted AgentType')
     performer = next_steps[0]['performer']
-    rows = quipu.query(f'SELECT ?performer WHERE {{ VALUES ?performer {{ {iri(performer)} }} '
-                       f'?performer a <{ontology_base()}AgentType> }} LIMIT 2')
+    rows = select(quipu, ROOT, '?performer',
+                  f'VALUES ?performer {{ {iri(performer)} }} ?performer a <{ns}AgentType>')
     if rows != [{'performer': performer}]:
         raise eph.Refused('hosted AgentType class read-back unproved')
     focus = start.get('parameters', {}).get('focus')
     focus_term = iri(focus)
-    rows = quipu.query(f'SELECT ?repo ?pr WHERE {{ GRAPH ?g {{ {focus_term} a <{ontology_base()}GitHubPullRequest> ; '
-                       f'<{ontology_base()}inGitHubRepository> ?repository ; <{ontology_base()}githubNumber> ?pr . '
-                       f'?repository <{ontology_base()}githubFullName> ?repo }} }} LIMIT 3')
-    repo, pr = one(rows, 'repo'), int(one(rows, 'pr'))
+    rows = select(quipu, github, '?repository ?pr',
+                  f'{focus_term} a <{ns}GitHubPullRequest> ; '
+                  f'<{ns}inGitHubRepository> ?repository ; <{ns}githubNumber> ?pr')
+    repository = iri(one(rows, 'repository'))
+    pr = int(one(rows, 'pr'))
+    repo = one(select(quipu, github, '?repo', f'{repository} <{ns}githubFullName> ?repo'), 'repo')
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo) or pr < 1:
         raise eph.Refused('workflow focus PR malformed')
     info = gh(f'repos/{repo}/pulls/{pr}')
@@ -112,17 +181,15 @@ def resolve(run, *, quipu, gh):
             or info.get('head', {}).get('repo', {}).get('full_name') != repo
             or not eph._SHA.fullmatch(head or '')):
         raise eph.Refused('workflow focus is not a current open in-repository PR')
-    # Repeated observations must not crowd a conflicting latest head out of the limit.
-    rows = quipu.query(f'SELECT DISTINCT ?head ?at WHERE {{ GRAPH ?g {{ ?activity <{ontology_base()}aboutGitHubEntity> {focus_term} ; '
-                       f'<{ontology_base()}commitSha> ?head ; <{ontology_base()}occurredAt> ?at ; <{ontology_base()}githubEventKind> ?kind . '
-                       'FILTER(STRSTARTS(?kind, "pull_request.")) } } ORDER BY DESC(?at) LIMIT 2')
-    latest = [r for r in rows if r.get('at') == rows[0].get('at')] if rows else []
-    if one(latest, 'head') != head:
+    if latest_head(quipu, github, focus_term, ns) != head:
         raise eph.Refused('workflow focus head moved or is unproved')
-    rows = quipu.query(f'SELECT DISTINCT ?firing WHERE {{ VALUES ?predicate {{ <{Q}firedBy> <{ontology_base()}firedBy> }} '
-                       f'{{ {subject} ?predicate ?firing }} UNION {{ GRAPH ?g {{ {subject} ?predicate ?firing }} }} }} LIMIT 3')
+    # Reactions can link a run in ROOT or alongside its exported history.
+    predicates = dict.fromkeys((Q, CORE, ns))
+    pattern = ' UNION '.join(f'{{ {subject} <{prefix}firedBy> ?firing }}' for prefix in predicates)
+    rows = [row for graph in (ROOT, windows)
+            for row in select(quipu, graph, '?firing', pattern, len(predicates))]
     firing = one(rows, 'firing') if rows else None
-    if firing:
+    if firing is not None:
         iri(firing)
     try:
         item = primary(info.get('body'))
