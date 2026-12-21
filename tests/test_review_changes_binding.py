@@ -123,22 +123,84 @@ def test_a_disarm_that_does_not_read_back_is_a_problem_not_a_success():
     assert not any("disarmed" in n for n in notes)
 
 
-def test_report_path_posts_the_review_and_surfaces_a_refusal(store, monkeypatch):
+@pytest.mark.parametrize("failure", ["422", "exception", "comment", "graphql", "moved", "missing", "stuck", "merged"])
+def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch, failure):
     from test_ephemeral import _attended_review, _st
     root, rec = _attended_review(store, monkeypatch)
-    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a: ("", "comment posted"))
-    monkeypatch.setattr(cli, "_spawn_write_verdict", lambda *a: ("", ""))
-    calls = []
-    monkeypatch.setattr(cli, "_spawn_request_changes", lambda job, head, summary:
-                        calls.append((job["name"], head)) or
-                        (["auto-merge: disarmed"], "GitHub REQUEST_CHANGES review NOT posted: 422"))
+
+    def comment(*args):
+        if failure == "comment":
+            raise RuntimeError("comment transport")
+        return "", "comment posted"
+
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", comment)
+    monkeypatch.setattr(cli, "_spawn_write_verdict", lambda *a: ("signed changes", ""))
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: pytest.fail("changes never arms"))
+    f = ReviewForge()
+    f.info.update(number=3)
+    f.node.update(number=3, isInMergeQueue=True, mergeQueueEntry={"id": "MQ_1"})
+    events = []
+
+    def gh(path):
+        assert path == "repos/o/n/pulls/3"
+        return f.info
+
+    import subprocess
+    original_run = subprocess.run
+
+    def run(argv, **kw):
+        if argv[0] != "gh":
+            return original_run(argv, **kw)
+        if "POST" in argv:
+            assert "repos/o/n/pulls/3/reviews" in argv
+            assert json.loads(kw["input"])["commit_id"] == HEAD
+            events.append("review")
+            if failure == "exception":
+                raise RuntimeError("review transport")
+            return CompletedProcess(argv, 1, "", "HTTP 422")
+        if any(arg.startswith("query=mutation") for arg in argv):
+            assert argv == ["gh", "api", "graphql", "-f",
+                            "query=mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}",
+                            "-f", "id=PR_1"]
+            events.append("dequeue")
+            if failure != "stuck":
+                f.node.update(isInMergeQueue=False, mergeQueueEntry=None)
+            if failure == "graphql":
+                return CompletedProcess(argv, 0, '{"errors":[{"message":"refused"}]}', "")
+            if failure == "merged":
+                f.node.update(merged=True, state="MERGED", mergeCommit={"oid": OLD}, autoMergeRequest=None)
+            if failure == "moved":
+                f.node["headRefOid"] = OLD
+            return CompletedProcess(argv, 0, '{"data":{"dequeuePullRequest":{"clientMutationId":null}}}', "")
+        if "--disable-auto" in argv:
+            events.append("disable")
+            result = f.run(argv, **kw)
+            if failure == "missing":
+                del f.node["autoMergeRequest"]
+            return result
+        events.append("read")
+        return f.run(argv, **kw)
+
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    monkeypatch.setattr("subprocess.run", run)
     assert _st(root, "--report", "--verdict", "request-changes", "--head", HEAD,
                "--summary", "1. a bug") == cli.CANNOT_TELL
-    assert calls == [(rec["name"], HEAD)]
-    summary = eph.read(root, rec["name"])["result"]["summary"]
-    assert "disarmed" in summary and "NOT posted: 422" in summary
-
+    expected = ["review", "read", "dequeue", "read"]
+    if failure not in {"moved", "merged"}:
+        expected.extend(["disable", "read"])
+    assert events == expected
+    result = eph.read(root, rec["name"])["result"]
+    assert result["verdict"] == "request-changes"
+    summary = result["summary"]
+    assert "signed changes" in summary and "review NOT posted" in summary
+    assert ("RuntimeError" if failure == "exception" else "HTTP 422") in summary
+    if failure == "comment":
+        assert "comment unproved" in summary
+    if failure in {"422", "exception", "comment"}:
+        assert "queue and auto-merge off (read back)" in summary
+    else:
+        assert "disarm unproved" in summary and "disarmed" not in summary
+        assert "o/n#3" in summary and "dequeue and disable" in summary
 
 # --- 2. a task job never arms --------------------------------------------------
 

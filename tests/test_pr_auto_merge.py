@@ -34,7 +34,7 @@ class Forge:
         self.reviews = []
         self.issue_comments = []
         self.node = dict(id='PR_1', number=7, baseRefName='main', state='OPEN', merged=False, headRefOid=HEAD,
-                         isInMergeQueue=False, autoMergeRequest=None)
+                         isInMergeQueue=False, mergeQueueEntry=None, autoMergeRequest=None)
         self.calls = []
         self.after = 'auto'
 
@@ -829,7 +829,7 @@ def test_hold_disarm_requires_unarmed_exact_head_readback(state, failure):
                     f.node["autoMergeRequest"] = None
             if failure == "moved":
                 f.node["headRefOid"] = "b" * 40
-            return CompletedProcess(argv, 0, "{}", "")
+            return CompletedProcess(argv, 0, '{"data":{"dequeuePullRequest":{"clientMutationId":null}}}', '')
         return f.run(argv, **kwargs)
     match = {None: "merge hold", "unchanged": "disarm is unproved",
              "moved": "head moved", "dry-run": "would disarm"}[failure]
@@ -1180,7 +1180,7 @@ def test_new_head_disarm_proves_unarmed_after_queue_and_auto_removal(queued, stu
                 f.node['autoMergeRequest'] = None
         else:
             return f.run(argv, **kwargs)
-        return CompletedProcess(argv, 0, '{}', '')
+        return CompletedProcess(argv, 0, '{"data":{"dequeuePullRequest":{"clientMutationId":null}}}', '')
 
     if stuck:
         with pytest.raises(eph.Refused, match='disarm is unproved'):

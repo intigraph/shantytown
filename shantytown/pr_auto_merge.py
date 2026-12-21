@@ -64,14 +64,15 @@ _QUERY = """query($owner: String!, $name: String!, $number: Int!) {
 
 
 def observe(repo, pr, head, *, run, node_id, branch):
-    state, line = _observe(repo, pr, head, run=run, node_id=node_id, branch=branch)
+    node = _read_node(repo, pr, head, run=run, node_id=node_id, branch=branch)
+    state, line = _observed_state(node, repo, pr, head)
     execution = _execution.get()
     if execution and execution.command == "not-run":
         execution.before = state
     return state, line
 
 
-def _observe(repo, pr, head, *, run, node_id, branch):
+def _read_node(repo, pr, head, *, run, node_id, branch):
     owner, name = repo.split("/", 1)
     r = run(["gh", "api", "graphql", "-f", f"query={_QUERY}",
              "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr}"],
@@ -96,14 +97,22 @@ def _observe(repo, pr, head, *, run, node_id, branch):
                 or not re.fullmatch('[0-9a-f]{40}', sha) or node["isInMergeQueue"]
                 or node.get("mergeQueueEntry") is not None):
             raise eph.Refused("auto-merge merged read-back is unproved")
-        return "merged", eph.merge_outcome(node, repo, pr, head)[1]
+        return node
     entry = node.get("mergeQueueEntry")
     entry_id = entry.get("id") if isinstance(entry, dict) else None
     if (node.get("state") != "OPEN"
             or node["isInMergeQueue"] != bool(isinstance(entry_id, str) and 0 < len(entry_id) <= 512)
             or (not node["isInMergeQueue"] and entry is not None)):
         raise eph.Refused("auto-merge queue read-back is inconsistent")
+    return node
+
+
+def _observed_state(node, repo, pr, head):
+    if node["merged"]:
+        return "merged", eph.merge_outcome(node, repo, pr, head)[1]
     if node["isInMergeQueue"]:
+        entry = node["mergeQueueEntry"]
+        entry_id = entry["id"]
         if entry.get("state") == "UNMERGEABLE":
             raise eph.Refused("auto-merge queue entry is UNMERGEABLE")
         return "enqueued", eph.merge_outcome(node, repo, pr, head)[1] + f"; entry {entry_id}"
@@ -258,27 +267,56 @@ def disarm(repo, pr, head, *, gh, reason, run=subprocess.run, dry_run=False):
             or not isinstance(branch, str) or not branch):
         raise eph.Refused("auto-merge target node/number/base is unproved")
 
-    def read_back():
-        return observe(repo, pr, head, run=run, node_id=node_id, branch=branch)
+    if (info.get("head") or {}).get("sha") != head or not re.fullmatch("[0-9a-f]{40}", head or ""):
+        raise eph.Refused("auto-merge target head moved or is unproved")
 
-    state, line = read_back()
-    armed = state in {"auto-merge", "enqueued"}
-    if armed and dry_run:
+    def read_back():
+        node = _read_node(repo, pr, head, run=run, node_id=node_id, branch=branch)
+        if "mergeQueueEntry" not in node or "autoMergeRequest" not in node:
+            raise eph.Refused("queue/auto-merge read-back incomplete")
+        return node
+
+    errors = []
+
+    def withdraw(action, argv):
+        # A transport failure can follow a successful write. Recheck identity
+        # and both controls before deciding whether another action is needed.
+        try:
+            result = run(argv, capture_output=True, text=True, timeout=60)
+            if result.returncode:
+                errors.append(f"{action} exited {result.returncode}")
+            elif action == "dequeue":
+                answer = json.loads(result.stdout)
+                if answer.get("errors") or not isinstance(
+                        (answer.get("data") or {}).get("dequeuePullRequest"), dict):
+                    errors.append("dequeue GraphQL error or missing acknowledgement")
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+            errors.append(f"{action} {type(exc).__name__}")
+        return read_back()
+
+    node = read_back()
+    if node["merged"]:
+        return _observed_state(node, repo, pr, head)
+    if not node["isInMergeQueue"] and node["autoMergeRequest"] is None:
+        return "unarmed", f"{repo}#{pr}@{head}: queue and auto-merge off (read back)"
+    if dry_run:
         raise eph.Refused(reason + "; would disarm auto-merge/queue")
-    if state == "enqueued":
-        run(["gh", "api", "graphql", "-f",
-             "query=mutation($id:ID!){dequeuePullRequest(input:{pullRequestId:$id}){clientMutationId}}",
-             "-f", f"id={node_id}"], capture_output=True, text=True, timeout=60)
-        # GraphQL may exit zero with errors; only read-back proves the mutation.
-        state, line = read_back()
-    if state == "auto-merge":
-        run(["gh", "pr", "merge", str(pr), "--repo", repo, "--disable-auto"],
-            capture_output=True, text=True, timeout=60)
-        state, line = read_back()
-    if armed and state != "unarmed":
-        raise eph.Refused(reason + " disarm is unproved; state: " + state)
-    return state, (f"disarmed stale auto-merge on new head {head}; {reason}"
-                   if armed else line)
+    if node["isInMergeQueue"]:
+        node = withdraw("dequeue", ["gh", "api", "graphql", "-f",
+            "query=mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}",
+            "-f", f"id={node_id}"])
+    if not node["merged"] and node["autoMergeRequest"] is not None:
+        node = withdraw("disable-auto", ["gh", "pr", "merge", str(pr), "--repo", repo, "--disable-auto"])
+    if node["merged"]:
+        errors.append("merged during disarm")
+    if node["isInMergeQueue"]:
+        errors.append("still enqueued")
+    if node["autoMergeRequest"] is not None:
+        errors.append("auto-merge still enabled")
+    if errors:
+        raise eph.Refused(reason + " disarm is unproved: " + "; ".join(errors))
+    return "unarmed", (f"disarmed stale auto-merge on new head {head}; {reason}; "
+                       f"{repo}#{pr}: queue and auto-merge off (read back)")
 
 
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
