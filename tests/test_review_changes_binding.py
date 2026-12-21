@@ -139,7 +139,12 @@ def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch,
         assert path == "repos/o/n/pulls/3"
         return f.info
 
+    import subprocess
+    original_run = subprocess.run
+
     def run(argv, **kw):
+        if argv[0] != "gh":
+            return original_run(argv, **kw)
         if "POST" in argv:
             assert "repos/o/n/pulls/3/reviews" in argv
             assert json.loads(kw["input"])["commit_id"] == HEAD
@@ -187,7 +192,7 @@ def test_report_with_refused_review_withdraws_queue_and_auto(store, monkeypatch,
         assert "disarm unproved" in summary and "disarmed" not in summary
         assert "o/n#3" in summary and "dequeue and disable" in summary
 
-
+# --- 2. a task job never arms --------------------------------------------------
 
 def _ledger(root, name, job):
     eph.write(root, dict(name=name, job=job, state=eph.LIVE, repo="o/n", pr=7,
