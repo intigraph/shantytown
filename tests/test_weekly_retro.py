@@ -20,6 +20,10 @@ podcast_to = "audio"
 @pytest.fixture
 def fleet(tmp_path):
     (tmp_path / "shantytown.toml").write_text(CONFIG)
+    return make_fleet(tmp_path)
+
+
+def make_fleet(tmp_path):
     cfg = config.load(tmp_path)
     cards = [SimpleNamespace(name=name, role=role, pane=name)
              for name, role in (("editor", "worker"), ("audio", "worker"),
@@ -29,7 +33,7 @@ def fleet(tmp_path):
     tracker = FilesTracker(tmp_path / "items")
     panes = SimpleNamespace(exists=lambda name: True)
 
-    def tick(t=0, **usage):
+    def tick(t=0, *, remote=None, **usage):
         now = NOW + t
 
         def governor(pct):
@@ -39,7 +43,7 @@ def fleet(tmp_path):
 
         governors = {name: governor(value) for name, value in usage.items()}
         return weekly_retro.sweep(tmp_path, cfg, reg, governors, tracker, box, panes,
-                                  lambda message: None, now=now)
+                                  lambda message: None, now=now, remote=remote)
 
     return SimpleNamespace(tick=tick, box=box, tracker=tracker, panes=panes, reg=reg,
                            state=lambda: sprint_boundary._read(tmp_path / sprint_boundary.STATE_FILE))
@@ -300,3 +304,105 @@ def test_missing_configured_reader_blocks_only_idle_rollover():
         assert state["due"] == NOW
         assert bool(event) == (pct == 85)
     assert alerts == ["codex seven_day usage UNKNOWN"] * 2
+
+
+def _finish(fleet):
+    (ident, report), = fleet.state()["reports"].items()
+    for lane in report["lanes"].values():
+        fleet.tracker.update(lane, status="closed")
+    fleet.tracker.update(ident, status="closed", notes="Report URL: https://reports.example/week")
+    return ident
+
+
+def test_missing_podcast_cannot_block_start_or_fake_delivery(fleet, monkeypatch):
+    cards = fleet.reg.all().exact()
+    cards.remove(next(c for c in cards if c.name == "audio"))
+    assert "podcast" in fleet.tick(codex=85)[0]
+    assert len(fleet.box.unread("editor")) == 1
+    ident = _finish(fleet)
+    assert "podcast delivery" in fleet.tick(1, codex=85)[0]
+    assert "podcast delivery" in fleet.tick(2, codex=85)[0]
+    assert len(fleet.box.unread("ops")) == 2
+    assert not fleet.box.unread("audio")
+    assert ident in fleet.state()["reports"]
+
+    deliver = fleet.box.deliver_once
+
+    def lost_ack(to, body, key):
+        message = deliver(to, body, key)
+        if to == "audio":
+            raise TimeoutError
+        return message
+
+    def remote(name):
+        return name == "audio"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fleet.box, "deliver_once", lost_ack)
+        assert "TimeoutError" in fleet.tick(3, codex=85, remote=remote)[0]
+    assert ident in fleet.state()["reports"]
+    assert not fleet.tick(4, codex=85, remote=remote)
+    assert not fleet.tick(5, codex=85, remote=remote)
+    assert not fleet.state()["reports"]
+    assert len(fleet.state()["items"]) == len(fleet.box.unread("audio")) == 1
+
+
+def test_remote_requires_shared_backend_and_off_host_card(tmp_path, monkeypatch):
+    from shantytown import cli, deployment
+
+    args = SimpleNamespace(root=tmp_path, backend="files", registry=None)
+    monkeypatch.setattr(deployment, "local_host", lambda root: "here")
+    monkeypatch.setattr(deployment, "deployment_default", lambda root, key: "graph"
+                        if key == "QUIPU_SERVER" else None)
+    member = SimpleNamespace(name="audio", host="there")
+    monkeypatch.setattr(cli, "QuipuRegistry", lambda root: SimpleNamespace(get=lambda name: member))
+    assert not cli._retro_remote_recipient(args, "audio")
+    args.backend = "seeds"
+    assert cli._retro_remote_recipient(args, "audio")
+    member.host = "here"
+    with pytest.raises(LookupError):
+        cli._retro_remote_recipient(args, "audio")
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_stopped_leads_excluded_from_active_lanes(tmp_path, fleet, explicit):
+    from shantytown.stopped import FilesStops
+
+    FilesStops(tmp_path / "stopped").record("inactive", NOW)
+    if explicit:
+        (tmp_path / "shantytown.toml").write_text(CONFIG + 'lanes = ["team", "inactive", "team"]')
+        # Read the explicit policy through the same configuration path as tend.
+        fleet = make_fleet(tmp_path)
+    fleet.reg.all().exact().append(SimpleNamespace(name="inactive", role="lead"))
+    assert not fleet.tick(codex=85)
+    report, = fleet.state()["reports"].values()
+    assert list(report["lanes"]) == ["team"]
+
+
+def test_missing_owner_preserves_crossing_without_partial_creates(fleet):
+    cards = fleet.reg.all().exact()
+    owner = cards.pop(0)
+    assert "owner editor" in fleet.tick(codex=85)[0]
+    assert not fleet.state().get("pending") and not fleet.state().get("items")
+    cards.append(owner)
+    assert not fleet.tick(1, codex=85)
+    assert len(fleet.state()["items"]) == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_manual_guard_and_concurrent_deadline(tmp_path, fleet, reverse):
+    from concurrent.futures import ThreadPoolExecutor
+
+    sprint_boundary._save(tmp_path / sprint_boundary.STATE_FILE,
+                          {"last_start": NOW, "due": NOW + WEEK})
+    usage = {"codex": 97, "base": 70}
+    fleet.tick(WEEK - 1, **usage)
+    assert not fleet.state().get("items")
+    usage["base"] = 85
+    if reverse:
+        usage = dict(reversed(usage.items()))
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(lambda _: fleet.tick(WEEK, **usage), range(2))) == [[], []]
+    fleet.tick(WEEK + 1, codex=98, base=90)
+    assert list(fleet.state()["items"]) == [f"weekly:{NOW + WEEK}"]
+    assert len(fleet.box.unread("editor")) == 1

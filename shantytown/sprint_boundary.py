@@ -80,13 +80,23 @@ def observe(state: dict, pct, reset_at, policy) -> "tuple[dict | None, dict]":
     return event, state
 
 
-def lanes(reg, policy) -> "tuple[list[str], str]":
-    cards = list(reg.all().exact())
-    leads = list(policy.lanes) or sorted(c.name for c in cards if c.role == "lead")
+def lanes(reg, policy, *, stopped=()) -> "tuple[list[str], str]":
+    return _participants(reg.all().exact(), policy, stopped)
+
+
+def _participants(roster, policy, stopped):
+    cards = {c.name: c for c in roster if c.name not in stopped}
+    leads = (list(dict.fromkeys(name for name in policy.lanes if name not in stopped))
+             if policy.lanes else sorted(name for name, c in cards.items() if c.role == "lead"))
     admin = policy.administrator or next(
-        (c.name for c in sorted(cards, key=lambda c: c.name) if c.role == "administrator"), "")
+        (c.name for c in sorted(cards.values(), key=lambda c: c.name) if c.role == "administrator"), "")
     if not admin:
         raise ValueError("sprint administrator UNKNOWN: no administrator card and none configured")
+    if policy.weekly:
+        if admin not in cards:
+            raise ValueError(f"weekly retro owner {admin} missing or stopped")
+        if any(name not in cards or cards[name].role != "lead" for name in leads):
+            raise ValueError("weekly retro lane missing or not a lead")
     if not leads:
         raise ValueError("sprint lanes UNKNOWN: no lead cards and none configured")
     return leads, admin
@@ -146,7 +156,7 @@ def _epoch(value) -> float | None:
         return None
 
 
-def produce(root, cfg, reg, tracker, event, *, digest=None, now=None) -> dict:
+def produce(root, cfg, reg, tracker, event, *, digest=None, now=None, participants=None) -> dict:
     """Create the lane reports and the compile item for one event, or nothing.
 
     Returns ``{"lanes": {lead: id}, "compile": id}``. Raises on an uncertain or
@@ -155,7 +165,11 @@ def produce(root, cfg, reg, tracker, event, *, digest=None, now=None) -> dict:
     from .plate_capacity import owner_name
     policy = cfg.dream.sprint
     now = time.time() if now is None else now
-    leads, admin = lanes(reg, policy)
+    if participants is None:
+        from .stopped import FilesStops
+        stopped = FilesStops(Path(root) / "stopped").all().exact()
+        participants = lanes(reg, policy, stopped=stopped)
+    leads, admin = participants
     end = event["end"]
     start = end - policy.length_hours * 3600
     until = min(end, now)
