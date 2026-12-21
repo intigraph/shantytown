@@ -4366,10 +4366,18 @@ def run_begin(root, name: str, signer_for=None) -> dict | None:
     def go():
         with run_lock(root, name):
             rec = read(root, name)
-            if rec is None or (rec.get("shuttle_run") or {}).get("state"):
+            if (rec is None or rec.get("state") in (ENDING, DONE)
+                    or (rec.get("shuttle_run") or {}).get("state")):
                 return None                 # one run per job: never start twice
-            entry = job_runs.begin(rec, (signer_for or job_runs.signer_for)(rec))
-            _store_run(root, name, entry)
+            signer = signer_for(rec) if signer_for else job_runs.run_signer(root, rec)
+            entry = job_runs.begin(rec, signer)
+            try:
+                _store_run(root, name, entry)
+            except Exception:
+                if "registration" in entry:
+                    rec["shuttle_run"] = entry
+                    signer.destroy()
+                raise
             return entry
     return _run_guarded(root, name, "start", go)
 
@@ -4383,7 +4391,8 @@ def run_step(root, name: str, step: str, signer_for=None) -> dict | None:
             if rec is None or not (rec.get("shuttle_run") or {}).get("state"):
                 return None
             try:
-                job_runs.step(rec, step, (signer_for or job_runs.signer_for)(rec))
+                signer = signer_for(rec) if signer_for else job_runs.run_signer(root, rec)
+                job_runs.step(rec, step, signer)
             except job_runs.RunRefused as e:
                 entry = dict(rec.get("shuttle_run") or {})
                 entry["error"] = entry.get("error") or f"{step} refused: {e}"
@@ -4408,11 +4417,31 @@ def run_end(root, name: str, verdict: str, signer_for=None) -> dict | None:
                 from .job_run_record import observe as record_finished
                 record_finished(rec, entry, save)
 
-            entry = job_runs.end(rec, verdict, (signer_for or job_runs.signer_for)(rec),
+            signer = signer_for(rec) if signer_for else job_runs.run_signer(root, rec)
+            entry = job_runs.end(rec, verdict, signer,
                                  on_step=save, on_terminal=observe)
             _store_run(root, name, entry)
             return entry
     return _run_guarded(root, name, "end", go)
+
+
+def _destroy_run(root, name):
+    from .job_broker import BrokerSigner
+
+    def go():
+        with run_lock(root, name):
+            rec = read(root, name)
+            entry = (rec or {}).get("shuttle_run") or {}
+            if not rec or entry.get("destroyed"):
+                return
+            signer = BrokerSigner(root, rec)
+            if "registration" not in entry and not signer.path.exists():
+                return
+            signer.destroy()
+            entry["destroyed"] = True
+            _store_run(root, name, entry)
+
+    _run_guarded(root, name, "destroy", go)
 
 
 def record_merge_gate_decision(root, name: str, why: str, repo, pr, head: str) -> None:
@@ -5268,6 +5297,9 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if snapshot.get("state") in (LAUNCHING, LIVE):
                 snapshot["state"] = ENDING
                 write(root, snapshot)
+        # Freeze before waiting for a concurrent create. A snapshot taken
+        # before the run lock can miss a capability still being registered.
+        _destroy_run(root, name)
         done = _teardown_io(root, name, snapshot, git=git)
         # Replacing the reservation frees the name for immediate reuse. Finish
         # all name-based cleanup first, or we could unlink a successor's lock.
@@ -5493,6 +5525,9 @@ def _ended_trees(rec: dict) -> list[str]:
 
 def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | None:
     """One ended job's cleanup, receipted on its ledger record."""
+    entry = rec.get("shuttle_run") or {}
+    if "registration" in entry and not entry.get("destroyed"):
+        _destroy_run(root, rec["name"])
     from . import event_cleanup
     try:
         rows = event_cleanup.cleanup(root, rec["name"], _ended_trees(rec), trigger=trigger,

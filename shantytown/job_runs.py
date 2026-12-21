@@ -7,20 +7,8 @@ steps (claimed when its prompt is delivered, then its work and PR steps), and
 ended when it reports. The lifecycle is the za4f.17.2 code-change vocabulary
 cut down to what a job performs; `TASK` and `REVIEW` below are the definitions.
 
-THE SIGNER IS AN INTERFACE, and that is the point of this slice. The ruling on
-aegis-za4f.19 (sattler, option B) is a signing BROKER under its own uid, holding
-per-job keys a same-uid job cannot read. Until it exists the only signer is
-`RegisteredKeySigner`: the `shuttle` CLI with `--require-existing-keys`, signing
-as the job's administrator, whose key is already registered. Two consequences
-are deliberate and recorded rather than papered over:
-
-- NO per-job key is generated, injected or passed — not in env, argv, a file or
-  an fd (2026-09-12 decision 3: for same-uid agents those are theatre). Every
-  signing call carries `--require-existing-keys`, so shuttle REFUSES rather than
-  minting an `eph-*` key on first use.
-- The signature attributes the transition to the administrator's registered
-  key, not to the job. The 2026-09-12 caveat (signatures are not attribution
-  for same-uid agents) still stands for this signer; the broker removes it.
+BrokerSigner uses a run-scoped token and verifies signed transitions locally.
+RegisteredKeySigner retains the existing administrator-signed CLI mode.
 
 Recording a run never blocks a job: spawn, report and teardown must still end a
 job that cannot reach Shuttle. Every failure is written to the ledger under
@@ -122,8 +110,8 @@ class Signer(Protocol):
     identity: str
 
     def define(self, defn: dict) -> None: ...
-    def start(self, defn: dict, run: str) -> None: ...
-    def advance(self, run: str, step: str) -> None: ...
+    def start(self, defn: dict, run: str) -> dict | None: ...
+    def advance(self, run: str, step: str) -> dict | None: ...
     def verify(self, run: str) -> str: ...
 
 
@@ -214,6 +202,16 @@ class RegisteredKeySigner:
         return fields[2]
 
 
+def run_signer(root, rec: dict) -> Signer | None:
+    # A later report may have a different environment. A broker run must
+    # never fall back to the administrator or lend its token to a PR run.
+    entry = rec.get("shuttle_run") or {}
+    if "registration" in entry or (not entry and os.environ.get("SHANTY_JOB_RUNS") == "broker"):
+        from .job_broker import BrokerSigner
+        return BrokerSigner(root, rec)
+    return signer_for(rec)
+
+
 def signer_for(rec: dict) -> Signer | None:
     """The configured signer for a job, or None when job runs are off.
 
@@ -222,7 +220,7 @@ def signer_for(rec: dict) -> Signer | None:
     shuttle log). A host with no `shuttle` on PATH gets None too, and the
     ledger says so — it never pretends a run exists.
     """
-    if os.environ.get("SHANTY_JOB_RUNS", "shuttle") == "none":
+    if os.environ.get("SHANTY_JOB_RUNS", "shuttle") != "shuttle" or "registration" in _entry(rec):
         return None
     binary = shutil.which("shuttle")
     identity = rec.get("administrator")
@@ -268,7 +266,9 @@ def begin(rec: dict, signer: Signer | None) -> dict:
             entry['definition_version'] = defn['version']
         else:
             defn = definition_for(kind)
-        signer.start(defn, rec["name"])
+        registration = signer.start(defn, rec["name"])
+        if registration:
+            entry.update(registration)
     except (RunRefused, job_definitions.DefinitionUnavailable) as e:
         entry["error"] = f"start refused: {e}"
         return entry
@@ -298,7 +298,9 @@ def step(rec: dict, name: str, signer: Signer | None) -> dict:
         rec["shuttle_run"] = entry
         raise RunRefused("no signer configured")
     try:
-        signer.advance(entry["run"], name)
+        event = signer.advance(entry["run"], name)
+        if event:
+            entry["signed"] = [*entry["signed"], event]
     except RunRefused as e:
         entry["error"] = f"{name} refused: {e}"
         rec["shuttle_run"] = entry

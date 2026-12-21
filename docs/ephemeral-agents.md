@@ -1735,21 +1735,37 @@ MISSING and the action is refused. Source jobs cannot perform those actions
 until the separate signing broker exists. This does not authorize key generation,
 injection, borrowing another identity, or bypassing a publication gate.
 
-**Signing is an interface.** `job_runs.Signer` is what the run needs
-(`define/start/advance/verify`). The only implementation today is
-`RegisteredKeySigner`: the `shuttle` CLI with `--require-existing-keys`,
-signing as the job's administrator, whose key is already registered. No
-per-job key is generated, injected, or passed in env, argv, a file or an fd
-(2026-09-12 decision 3). The attribution caveat of that decision still holds
-for this signer: the signature names the administrator's key, and a same-uid
-job could read that key. The signing broker (sattler's ruling B on
-aegis-za4f.19, slice S2) replaces this signer with per-job keys held under
-its own uid, and callers do not change.
+**Signing modes.** The default `shuttle` mode uses the administrator's
+existing registered key through the CLI with `--require-existing-keys`.
+Its signature identifies that administrator. Same-UID jobs can potentially
+read the administrator's key.
 
-**S1 widens who exercises that key.** Before S1 the administrator's key signed
-only the administrator's own transitions. Now `st agent spawn --report`, run
-from inside the job's own process, signs the job's ending with it. That is the
-same 2026-09-12 caveat applied to more callers, accepted until S2, not fixed.
+Set `SHANTY_JOB_RUNS=broker` on the controller to use `shuttle-signer serve`
+under a separate UID. The controller needs create and destroy access. Set
+`SHUTTLE_SIGNER_SOCKET` consistently across spawn, report and reap if the
+socket differs from `/run/shuttle-signer/signer.sock`. Configure a finite
+job deadline within the broker's maximum lifetime. A refusal stays on the
+ledger and never selects a crew key. The job token cannot sign a separate
+PR workflow, so this mode disables shared PR signing.
+
+At run start the controller sends the resolved definition, legal steps, run
+IRI, job, spawner, item and deadline. Task verifiers use the job name. Other
+kinds keep the kind in the suffix, for example `eph-task-review-abc123`.
+The controller registers the public key and linkage in
+`shuttle_run.registration`. The job's signing code reads only a bearer token
+from the private `ephemeral/.<name>.cap` file (0600). Keep this directory
+out of artifacts. File permissions cannot isolate jobs sharing a UID.
+Possession of a token permits legal steps on its one run until expiry or
+destruction. Teardown destroys it and removes the file. An unconfirmed
+destroy leaves evidence and the token for cleanup. The broker enforces expiry.
+
+`BrokerSigner.verify` checks the recorded `signed` transitions against
+the local registration and workflow, including after teardown. This is local
+verification. The broker API has no signed start, history replay or export
+operation. Lost replies can leave the ledger behind. The registration does
+not enroll a key in a shared identity graph or authorize deployment. The
+CLI export, status recovery and signed-start observation described here
+apply to the default mode.
 
 **Bounds.** Each shuttle call has a 10s timeout, and one run operation (start,
 one step, or the ending) has 20s in total. A hung shuttle therefore costs
