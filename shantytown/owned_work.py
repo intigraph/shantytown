@@ -49,6 +49,24 @@ def _delivery_receipt(inbox, recipient, marker, receipt_id=None):
     return inbox.find_delivery(recipient, marker)
 
 
+def notice_recipient(registry, owner, lead, availability=None):
+    """Keep the declared route unless a lead is missing or proven unavailable."""
+    if lead and lead != owner:
+        try:
+            card = registry.get(lead)
+        except LookupError:
+            pass
+        else:
+            if availability is None or availability(card) not in ("down", "ceiling"):
+                return lead
+    admins = [row.name for row in registry.all().exact()
+              if row.role == "administrator" and row.name != owner
+              and (availability is None or availability(row) == "live")]
+    if len(admins) != 1:
+        raise RuntimeError("stopped owner has no lead or unambiguous live administrator")
+    return admins[0]
+
+
 class OwnedWork:
     def __init__(self, root):
         self.root = Path(root) / "owned-work"
@@ -232,7 +250,8 @@ class OwnedWork:
                 current["receipt"] = receipt.id
         return True
 
-    def tick(self, registry, rows_for, inbox, *, now=None, grace=GRACE, agents=None):
+    def tick(self, registry, rows_for, inbox, *, now=None, grace=GRACE, agents=None,
+             availability=None):
         """Serve local deadlines with complete owner reads, never board scans.
 
         Reserve `attempting` atomically before delivery. Recovery reads the exact
@@ -274,21 +293,6 @@ class OwnedWork:
                 # administrator below, and an owner holding nothing resolves
                 # to "empty" instead of failing every supervisor pass.
                 card = None
-            recipient = card.reports_to if card is not None else None
-            if not recipient or recipient == name:
-                administrators = [row.name for row in registry.all().exact()
-                                  if row.role == "administrator"]
-                recipient = administrators[0] if len(administrators) == 1 else None
-            if not recipient or recipient == name:
-                raise RuntimeError("stopped owner has no lead or unambiguous administrator")
-            try:
-                registry.get(recipient)
-            except LookupError:
-                administrators = [row.name for row in registry.all().exact()
-                                  if row.role == "administrator"]
-                recipient = administrators[0] if len(administrators) == 1 else None
-                if not recipient or recipient == name:
-                    raise RuntimeError("stopped owner has no administrator")
             rows = rows_for(name).exact()
             if any(not isinstance(row, dict) or not row.get("id")
                    or type(row.get("priority")) is not int
@@ -315,6 +319,8 @@ class OwnedWork:
             if not owned and not messages:
                 self._replace(name, state, dict(state, notice="empty"))
                 continue
+            recipient = notice_recipient(registry, name, card.reports_to if card else None,
+                                         availability)
             report_path = self.root / (marker.split(":", 1)[1] + ".json")
             report = dict(agent=name, recipient=recipient, state=state["state"],
                           observed_at=state["observed_at"], expires_at=state["expires_at"],

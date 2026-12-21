@@ -3794,6 +3794,48 @@ def _owned_work_publish(a, *, agents=None):
     owned_work_graph.publish(Path(a.root), agents=agents)
 
 
+def _crew_cycles(root):
+    """A refused or stale request must not mask the current pane state."""
+    from . import cycle as cycle_mod
+    requests = cycle_mod.Requests(root)
+    pending = requests.pending()
+    blocked = {}
+    for who, record in pending.items():
+        path, why = cycle_mod.refusal_summary(record)
+        if why:
+            blocked[who] = (path, why)
+    ages = {who: requests.age(record) for who, record in pending.items()}
+    cycling = set(pending) - set(blocked)
+    stale = {who for who in cycling if (ages[who] or 0) > cycle_mod.stuck_after()}
+    return cycling - stale, blocked, stale, ages
+
+
+def _owner_availability(a, panes, card):
+    """Use the crew verdict, requiring checked absence before declaring a pane down."""
+    from .deployment import local_host
+    try:
+        if card.host is not None and card.host != local_host(a.root):
+            return "unknown"
+        if _stops(a).get(card.name):
+            return "down"
+        cycling, blocked, _, _ = _crew_cycles(a.root)
+        if card.name in cycling:
+            return "cycling"
+        process = panes.owner_state(card.pane)
+        if process == "down":
+            return "down"
+        if process == "live":
+            _, state, work, _ = next(_crew_states(
+                [card], panes, _runtime(a, panes), cycle_blocked=blocked,
+                budget_root=a.root, untracked_root=a.root))
+            if state in ("up", "cycle-blocked"):
+                return "ceiling" if work.startswith("ceiling (") else "live"
+    except Exception:
+        pass
+    print(f"  inbox: {card.name} liveness UNKNOWN", file=sys.stderr)
+    return "unknown"
+
+
 def _owned_work_tick(a, *, card=None, ceiling=False, wake_owner=None):
     from .owned_work import OwnedWork
     try:
@@ -3822,7 +3864,8 @@ def _owned_work_tick(a, *, card=None, ceiling=False, wake_owner=None):
             try:
                 result.extend(service.tick(
                     registry, lambda owner: _owned_work_rows(tracker, owner), box,
-                    agents={name}))
+                    agents={name}, availability=lambda target: _owner_availability(
+                        a, _panes(a), target)))
             except Exception as exc:
                 # One unavailable owner must not starve every later deadline.
                 print(f"  stopped-owner {name}: UNKNOWN ({type(exc).__name__}); "
@@ -12517,23 +12560,27 @@ def _send_or_read_inbox(a) -> int:
             stopped = _stops(a).get(agent.name)
             observation = OwnedWork(a.root).snapshot().get(agent.name, {})
             custody = observation.get("state")
-            # A blocked cycle can retain a process-absence observation while
-            # the original process remains live. Recheck only that evidence;
-            # current liveness never overrides deliberate stop/ceiling intent.
-            if not stopped and observation.get("process_observation"):
+            # A previous session's ceiling can survive a restart. Only current
+            # stop intent or a checked pane verdict justifies waking the lead.
+            condition = "deliberately stopped" if stopped else None
+            if not stopped and custody in ("stopped", "ceiling", "expired"):
+                current = _owner_availability(a, panes, agent)
+                if current == "down":
+                    condition = custody
+                elif current == "ceiling":
+                    condition = current
+            if condition:
+                from .owned_work import notice_recipient
                 try:
-                    if panes.owner_state(agent.pane) == "live":
-                        custody = None
+                    lead = notice_recipient(_registry(a), agent.name, agent.reports_to,
+                                            lambda target: _owner_availability(a, panes, target))
                 except Exception:
-                    pass  # No positive process proof: retain the existing flag.
-            if stopped or custody in ("stopped", "ceiling", "expired"):
-                condition = "deliberately stopped" if stopped else custody
+                    lead = "UNKNOWN"
                 print(f"  stopped-owner: {agent.name} {condition}; "
-                      f"lead {agent.reports_to or 'administrator'} must decide ownership",
-                      file=sys.stderr)
+                      f"lead {lead} must decide ownership", file=sys.stderr)
                 owned_work_flag = True
         except Exception:
-            print("  stopped-owner inbox flag UNKNOWN", file=sys.stderr)
+            print("  inbox: recipient liveness UNKNOWN", file=sys.stderr)
     if getattr(a, "durable", False):
         result = _inbox_durable(a, agent, msg, panes, typed=typed, sender=sender)
         from . import inbox_count_cache
@@ -14536,30 +14583,8 @@ def _cmd_crew(a) -> int:
         return rc
     if rules := getattr(a, "check_alert_keepers", None):
         return _check_alert_keepers(a, rules)
-    # A self-cycle request exists before tend stops the pane and persists while
-    # it relaunches.  It therefore protects the acknowledgement window that
-    # would otherwise be delivered to a pane that cannot answer.
     from . import cycle as cycle_mod
-    _pending = cycle_mod.Requests(a.root).pending()
-    # aegis-7xptd5: a REFUSED request is not a cycle in flight. Both are records
-    # in the same file, and printing `cycling` for each is how six stalled agents
-    # rendered as six cycles in progress for over an hour.
-    cycle_blocked = {}
-    for _who, _rec in _pending.items():
-        _path, _why = cycle_mod.refusal_summary(_rec)
-        if _why:
-            cycle_blocked[_who] = (_path, _why)
-    cycling = set(_pending) - set(cycle_blocked)
-    # aegis-az0a40.1: a request nobody consumed within the bound is not a cycle
-    # in flight, so it stops reading as one and the agent is judged by its pane
-    # (up/down), like any other. NO new state (sattler's ruling): three
-    # consumers enumerate st crew states and reject or reroute on an unknown one.
-    # What it IS rides as additive fields (cycle_request_age/_stale) + a summary line.
-    _requests = cycle_mod.Requests(a.root)
-    _request_age = {who: _requests.age(rec) for who, rec in _pending.items()}
-    cycle_stale = {who for who in cycling
-                   if (_request_age.get(who) or 0) > cycle_mod.stuck_after()}
-    cycling -= cycle_stale
+    cycling, cycle_blocked, cycle_stale, _request_age = _crew_cycles(a.root)
     supplied = getattr(a, "_tend_display_inputs", None)
     panes = supplied[1] if supplied is not None else _panes(a)
     try:
@@ -14628,7 +14653,7 @@ def _cmd_crew(a) -> int:
                 # OPTIONAL (aegis-az0a40.1): seconds since this agent's pending
                 # cycle request was made; None = no request.
                 cycle_request_age=(_request_age.get(ag.name)
-                                   if ag.name in _pending else None),
+                                   if ag.name in _request_age else None),
                 cycle_request_stale=ag.name in cycle_stale,
                 plate_size=plate_sizes(ag.name), plate_cap=MAX_ACTIVE,
                 plate_waiting=plate_capacity_view(ag.name)[1],
