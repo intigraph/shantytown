@@ -7,7 +7,8 @@ import time
 
 import pytest
 
-from shantytown import ephemeral as eph, job_broker, job_runs
+from shantytown import cli, ephemeral as eph, job_broker, job_runs
+from test_ephemeral import _st, store  # noqa: F401
 
 
 @pytest.fixture
@@ -91,6 +92,7 @@ def test_spawn_through_report_and_teardown(broker, monkeypatch):
 
 def test_registration_storage_failure_revokes_capability(broker, monkeypatch):
     name = reserve(broker)
+
     def fail(*args):
         raise OSError("storage unavailable")
     with monkeypatch.context() as patch:
@@ -107,3 +109,28 @@ def test_missing_broker_never_uses_a_crew_key(tmp_path, monkeypatch):
     entry = eph.run_begin(tmp_path, name)
     assert entry["state"] is None and "broker create" in entry["error"]
     assert job_runs.signer_for(eph.read(tmp_path, name)) is None
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_cli_reaps_dead_pane_and_failed_launch(store, broker, delivered):
+    root, panes, _ = store
+    panes.behaviour["delivered"] = delivered
+    with (root / "shantytown.toml").open("a") as config:
+        config.write("lifetime_minutes = 15\n")
+    status = _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1")
+    (rec,) = eph.records(root)
+    name = rec["name"]
+    if delivered:
+        assert status == cli.OK
+        assert rec["shuttle_run"]["state"] == "claimed"
+        assert job_runs.run_signer(root, rec).verify(name)
+        panes.live.clear()
+        _st(root, "--reap")
+    else:
+        assert status == cli.CANNOT_TELL
+    ended = eph.read(root, name)
+    assert ended["state"] == eph.DONE
+    assert ended["shuttle_run"]["destroyed"]
+    assert ended["shuttle_run"]["steps"] == (["claim", "fail"] if delivered else ["fail"])
+    assert job_runs.run_signer(root, ended).verify(name)
+    assert job_broker._call("ping")["live"] == 0
