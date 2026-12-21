@@ -54,7 +54,8 @@ def publish(root, rec, additional):
     owner = branch[3:]
     publisher = rec['name']
     repo, pr = rec.get('repo'), rec.get('pr')
-    if (not eph.is_job_name(owner, 'task') or not _repo(repo) or type(pr) is not int or pr < 1
+    if (not eph.lock_held(root) or rec.get('result') is not None
+            or not eph.is_job_name(owner, 'task') or not _repo(repo) or type(pr) is not int or pr < 1
             or not _final(rec, publisher, repo, pr, branch)):
         raise eph.Refused('invalid final publication identity')
     original = rec
