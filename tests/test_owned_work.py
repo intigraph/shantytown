@@ -544,3 +544,22 @@ def test_cardless_stopped_owner_holding_nothing_resolves_empty(world):
     assert world.service.snapshot()['retired']['notice'] == 'empty'
     assert world.service.pending() == []
     assert world.box.unread('admin') == []
+
+
+def test_expiry_waits_for_a_verified_administrator_when_lead_is_down(world):
+    world.service.heartbeat('worker', now=100)
+    availability = {'lead': 'down', 'admin': 'unknown'}
+
+    def observe(card):
+        return availability[card.name]
+
+    with pytest.raises(RuntimeError, match='unambiguous live administrator'):
+        world.tick(400 + LEASE, availability=observe)
+    assert world.service.snapshot()['worker']['notice'] == 'pending'
+    assert not world.box.unread('lead') and not world.box.unread('admin')
+
+    availability['admin'] = 'live'
+    assert world.tick(401 + LEASE, availability=observe) == [('worker', 'delivered')]
+    assert not world.box.unread('lead')
+    notice, = world.box.unread('admin')
+    assert 'worker expired' in notice.body and 'first P1' in notice.body
