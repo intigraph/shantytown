@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import time
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -15,16 +16,28 @@ from . import ephemeral, job_runs
 from .job_runs import RunRefused
 
 
+def _socket_path():
+    return os.environ.get("SHUTTLE_SIGNER_SOCKET", "/run/shuttle-signer/signer.sock")
+
+
 def _call(op, **fields):
     # Never put a bearer token in argv, exception text or a child's environment.
-    path = os.environ.get("SHUTTLE_SIGNER_SOCKET", "/run/shuttle-signer/signer.sock")
+    path = _socket_path()
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            deadline = time.monotonic() + 5
             client.settimeout(5)
             client.connect(path)
             client.sendall(json.dumps(dict(op=op, **fields), allow_nan=False).encode() + b"\n")
-            with client.makefile("rb") as stream:
-                line = stream.readline(16384)
+            # A timeout per read would let a trickling response hold the
+            # per-job lock indefinitely, including during teardown.
+            line = bytearray()
+            while len(line) < 16384 and b"\n" not in line:
+                client.settimeout(max(0, deadline - time.monotonic()))
+                chunk = client.recv(16384 - len(line))
+                if not chunk:
+                    break
+                line.extend(chunk)
             if not line.endswith(b"\n"):
                 raise RunRefused(f"broker {op} incomplete reply")
             reply = json.loads(line)
@@ -88,16 +101,23 @@ class BrokerSigner:
                     or reply.get("agent") != self.identity or reply.get("run_iri") != self.iri
                     or reply.get("registration") != binding):
                 raise RunRefused("broker registration mismatch")
-            ephemeral._write_record(self.root, self.path, token)
+            # A killed spawner can leave this as the only recovery record.
+            ephemeral._write_record(self.root, self.path, {
+                "token": token, "run": run, "socket": os.path.abspath(_socket_path())})
         except Exception:
             self._destroy(token)
             raise
         return {"registration": binding, "signed": [],
                 "capability_hash": hashlib.sha256(token.encode()).hexdigest()}
 
-    def _token(self):
-        token = ephemeral._read_record(self.root, self.path, trusted=True)
+    def _token(self, *, cleanup=False):
+        cap = ephemeral._read_record(self.root, self.path, trusted=True)
+        if cap["run"] != self.rec["name"] or cap["socket"] != os.path.abspath(_socket_path()):
+            raise RunRefused("run or broker socket changed")
+        token = cap["token"]
         entry = self.rec.get("shuttle_run") or {}
+        if cleanup and "registration" not in entry:
+            return token
         if entry.get("capability_hash") != hashlib.sha256(token.encode()).hexdigest():
             raise RunRefused("run capability mismatch")
         return token
@@ -138,4 +158,4 @@ class BrokerSigner:
         self.path.unlink(missing_ok=True)
 
     def destroy(self):
-        self._destroy(self._token())
+        self._destroy(self._token(cleanup=True))

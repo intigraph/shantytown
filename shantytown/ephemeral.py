@@ -4366,7 +4366,8 @@ def run_begin(root, name: str, signer_for=None) -> dict | None:
     def go():
         with run_lock(root, name):
             rec = read(root, name)
-            if rec is None or (rec.get("shuttle_run") or {}).get("state"):
+            if (rec is None or rec.get("state") in (ENDING, DONE)
+                    or (rec.get("shuttle_run") or {}).get("state")):
                 return None                 # one run per job: never start twice
             signer = signer_for(rec) if signer_for else job_runs.run_signer(root, rec)
             entry = job_runs.begin(rec, signer)
@@ -4431,9 +4432,12 @@ def _destroy_run(root, name):
         with run_lock(root, name):
             rec = read(root, name)
             entry = (rec or {}).get("shuttle_run") or {}
-            if "registration" not in entry or entry.get("destroyed"):
+            if not rec or entry.get("destroyed"):
                 return
-            BrokerSigner(root, rec).destroy()
+            signer = BrokerSigner(root, rec)
+            if "registration" not in entry and not signer.path.exists():
+                return
+            signer.destroy()
             entry["destroyed"] = True
             _store_run(root, name, entry)
 
@@ -5278,8 +5282,6 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     ended = read(root, name) or rec
     if ended.get("result") and (ended.get("shuttle_run") or {}).get("state"):
         run_end(root, name, ended["result"]["verdict"])
-    if "registration" in (ended.get("shuttle_run") or {}):
-        _destroy_run(root, name)
     # The ledger lock is held only to freeze and to commit (aegis-wye3.2). Every
     # spawn, drain and report admission queues on it, so the git worktree
     # removals, TMPDIR removal and external cleanup run OUTSIDE it: measured,
@@ -5295,6 +5297,9 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if snapshot.get("state") in (LAUNCHING, LIVE):
                 snapshot["state"] = ENDING
                 write(root, snapshot)
+        # Freeze before waiting for a concurrent create. A snapshot taken
+        # before the run lock can miss a capability still being registered.
+        _destroy_run(root, name)
         done = _teardown_io(root, name, snapshot, git=git)
         # Replacing the reservation frees the name for immediate reuse. Finish
         # all name-based cleanup first, or we could unlink a successor's lock.

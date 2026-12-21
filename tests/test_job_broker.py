@@ -58,7 +58,7 @@ def test_spawn_through_report_and_teardown(broker, monkeypatch):
     eph.mark_live(broker, name)
     rec = eph.read(broker, name)
     signer = job_runs.run_signer(broker, rec)
-    token = json.loads(signer.path.read_text())
+    token = json.loads(signer.path.read_text())["token"]
     assert signer.path.stat().st_mode & 0o777 == 0o600
     assert token not in json.dumps(rec)
     assert not (broker / ".config/shuttle/keys").exists()
@@ -134,3 +134,55 @@ def test_cli_reaps_dead_pane_and_failed_launch(store, broker, delivered):
     assert ended["shuttle_run"]["steps"] == (["claim", "fail"] if delivered else ["fail"])
     assert job_runs.run_signer(root, ended).verify(name)
     assert job_broker._call("ping")["live"] == 0
+
+
+def test_teardown_recovers_create_before_ledger_commit(broker):
+    name = reserve(broker)
+    signer = job_runs.run_signer(broker, eph.read(broker, name))
+    signer.start(job_runs.TASK, name)
+    assert job_broker._call("ping")["live"] == 1
+    eph.teardown(broker, name, kill_session=lambda _: None)
+    assert job_broker._call("ping")["live"] == 0
+    assert not signer.path.exists()
+    assert eph.run_begin(broker, name) is None
+
+
+def test_broker_reply_with_wrong_link_is_revoked(tmp_path, monkeypatch):
+    name = reserve(tmp_path)
+    monkeypatch.setenv("SHANTY_JOB_RUNS", "broker")
+    calls = []
+
+    def call(op, **fields):
+        calls.append(op)
+        if op == "create":
+            return dict(token="test-secret", agent=name, run_iri=fields["run_iri"],
+                        public_key="ab" * 32, registration={"item": "wrong"})
+        assert fields == {"token": "test-secret"}
+        return {"destroyed": name}
+
+    monkeypatch.setattr(job_broker, "_call", call)
+    entry = eph.run_begin(tmp_path, name)
+    assert calls == ["create", "destroy"]
+    assert entry["state"] is None and "registration mismatch" in entry["error"]
+    assert "test-secret" not in json.dumps(eph.read(tmp_path, name))
+
+
+def test_replaced_token_or_socket_cannot_advance_another_run(broker, monkeypatch):
+    name = reserve(broker)
+    other = reserve(broker, "eph-task-def456")
+    for job in (name, other):
+        eph.run_begin(broker, job)
+    signer = job_runs.run_signer(broker, eph.read(broker, name))
+    second = job_runs.run_signer(broker, eph.read(broker, other))
+    original = signer.path.read_bytes()
+    signer.path.write_bytes(second.path.read_bytes())
+    with pytest.raises(job_runs.RunRefused, match="run or broker socket changed"):
+        signer.advance(name, "claim")
+    signer.path.write_bytes(original)
+    with monkeypatch.context() as patch:
+        patch.setenv("SHUTTLE_SIGNER_SOCKET", "other.sock")
+        with pytest.raises(job_runs.RunRefused, match="run or broker socket changed"):
+            signer.advance(name, "claim")
+    for job in (name, other):
+        assert eph.run_step(broker, job, "claim")["state"] == "claimed"
+        eph.teardown(broker, job, kill_session=lambda _: None)
