@@ -221,3 +221,82 @@ def test_missed_pass_alert_and_named_account(tmp_path, fleet):
     reader = SimpleNamespace(read_all=lambda: {"seven_day": Reading(at=NOW, pct=88)})
     gov = SimpleNamespace(reader=reader, policy=SimpleNamespace(max_age_seconds=60))
     assert weekly_retro._readings(cfg, {"office": gov}, NOW, pytest.fail)["office"][0] == "codex"
+
+
+def test_overdue_fallback_survives_partial_coverage_and_restart(fleet):
+    fleet.tick(codex=0, base=0)
+    stale = Reading(pct=0, at=NOW)
+    assert fleet.tick(WEEK, codex=stale, base=0)
+    assert fleet.state()["due"] == NOW + WEEK
+    cached = Reading(pct=5, at=NOW + WEEK - 1)
+    fleet.tick(WEEK + 60, codex=cached, base=stale)
+    fleet.tick(WEEK + 61, codex=cached, base=0)
+    assert len(fleet.state()["items"]) == 1
+    assert fleet.state()["last_start"] == NOW + WEEK + 60
+    assert not fleet.state()["spent"]
+
+
+@pytest.mark.parametrize("cached", [
+    Reading(pct=0, at=NOW + WEEK - 1),
+    Reading(pct=0, at=NOW + WEEK, cache_age=10),
+])
+def test_quiet_rollover_requires_post_deadline_samples(fleet, cached):
+    fleet.tick(codex=0, base=0)
+    fleet.tick(WEEK, codex=cached, base=0)
+    fleet.tick(WEEK + 1, codex=cached, base=0)
+    assert fleet.state()["due"] == NOW + WEEK
+    fleet.tick(WEEK + 2, codex=0, base=0)
+    assert fleet.state()["due"] == NOW + 2 * WEEK + 2
+    fleet.tick(WEEK + 3, codex=1, base=0)
+    assert not fleet.state().get("items")
+
+
+def test_replayed_sample_cannot_restore_consumed_reset_or_lower_balance(fleet):
+    fleet.tick(codex=Reading(pct=0, at=NOW, reset_at=NOW + 100))
+    fleet.tick(200, codex=85)
+    fleet.tick(201, codex=Reading(pct=0, at=NOW + 99))
+    fleet.tick(202, codex=Reading(pct=85, at=NOW + 202, reset_at=NOW + WEEK + 100))
+    assert not fleet.state()["spent"]
+    fleet.tick(WEEK + 200, codex=0)
+    assert len(fleet.state()["items"]) == 1
+
+
+@pytest.mark.parametrize("bad", [
+    "https://...", "https://:443", "https://bad..host", "https://-bad.example",
+    "https://[broken", "https://reports.example:abc", "https://reports.example:65536",
+    "https://reports.example:", "https://[::1]junk", "https://999.1.1.1",
+])
+def test_invalid_report_preserves_receipt_until_corrected(fleet, bad):
+    fleet.tick(codex=85)
+    ident, report = next(iter(fleet.state()["reports"].items()))
+    fleet.tracker.update(report["lanes"]["team"], status="closed")
+    fleet.tracker.update(ident, status="closed", notes=f"Report URL: {bad}")
+    for t in (1, 2):
+        assert "without report" in fleet.tick(t, codex=85)[0]
+        assert ident in fleet.state()["reports"]
+        assert not fleet.box.unread("audio")
+    url = "https://reports.example:8443/week"
+    fleet.tracker.update(ident, notes=f"Report URL: {url}")
+    assert not fleet.tick(3, codex=85)
+    assert not fleet.tick(4, codex=85)
+    message, = fleet.box.unread("audio")
+    assert url in message.body
+    assert not fleet.state()["reports"]
+
+
+def test_missing_configured_reader_blocks_only_idle_rollover():
+    cfg = SimpleNamespace(
+        accounts={"office": SimpleNamespace(harness="claude", default=True)},
+        governor=SimpleNamespace(active=True, by_harness={"codex": object()}),
+    )
+    policy = SimpleNamespace(claude_pct=85)
+    state = {"due": NOW}
+    alerts = []
+    for pct in (0, 85):
+        reader = SimpleNamespace(read_all=lambda: {"seven_day": Reading(at=NOW + pct, pct=pct)})
+        gov = SimpleNamespace(reader=reader, policy=SimpleNamespace(max_age_seconds=60))
+        readings = weekly_retro._readings(cfg, {"office": gov}, NOW + pct, alerts.append)
+        event = weekly_retro.observe(state, readings, policy, NOW + pct)
+        assert state["due"] == NOW
+        assert bool(event) == (pct == 85)
+    assert alerts == ["codex seven_day usage UNKNOWN"] * 2
