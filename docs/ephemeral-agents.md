@@ -1414,7 +1414,7 @@ retention reason; `--reap -n` previews without removing trees.
 ```toml
 [ephemeral]
 max_agents = 2              # live ephemeral agents per host; 0 disables spawning
-# lifetime_minutes = 60     # optional global override, 0 disables the deadline
+# lifetime_minutes = 60     # optional global override, 0 disables the job limit (broker cap still applies)
 max_turns = 40              # Stop-hook turns before the budget ends the job; 0 = unlimited
 max_context_k = 300         # context ceiling in k tokens
 merge_spacing_minutes = 10  # minimum gap between merge jobs on one repo
@@ -1743,8 +1743,16 @@ read the administrator's key.
 Set `SHANTY_JOB_RUNS=broker` on the controller to use `shuttle-signer serve`
 under a separate UID. The controller needs create and destroy access. Set
 `SHUTTLE_SIGNER_SOCKET` consistently across spawn, report and reap if the
-socket differs from `/run/shuttle-signer/signer.sock`. Configure a finite
-job deadline within the broker's maximum lifetime. A refusal stays on the
+socket differs from `/run/shuttle-signer/signer.sock`. Set `SHANTY_JOB_BROKER_MAX_TTL` on all controllers
+that spawn jobs or drain tickets. It defaults to 21600 seconds (six hours).
+Use positive whole seconds at or below the service's `--max-ttl`. The broker
+does not advertise this limit. Invalid values refuse broker job planning.
+
+At launch, st caps the effective lifetime after profile, global, job and
+repository overrides. Shorter limits still win and zero (unlimited) takes
+the broker maximum. The ledger deadline and capability expiry both count
+from reservation, including startup time. Stop hooks and reap enforce that
+deadline. Changing the setting does not extend existing runs. A refusal stays on the
 ledger and never selects a crew key. The job token cannot sign a separate
 PR workflow, so this mode disables shared PR signing.
 
