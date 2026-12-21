@@ -766,6 +766,8 @@ def publish(root, lanes, *, agents=None, now=None, url=None, instance=None,
         body += pool_metrics(root)
         from .feed_check import haul_metrics
         body += haul_metrics(root)
+        from .owner_plate_metrics import metrics as owner_metrics
+        body += owner_metrics(now)
         if not body.strip():
             status = NOTHING_TO_SAY
     except Exception as exc:                     # noqa: BLE001 — see docstring

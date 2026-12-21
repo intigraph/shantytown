@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 
 from .item_status import ITEM_STATUSES, KNOWN_STATUSES, NONTERMINAL, OWNER_STATUSES, PLATE_STATUSES, REVIEW_WAITS
 from .answer import Answer
-from . import operator_policy
+from . import operator_policy, owner_plate_metrics
 from .owner_display_cache import shared_owner_display
 from .query_identity import read_headers, declared_read_operation, declared_query_identity, seeds_read_client
 from . import seeds_read_cache, seeds_push_read, query_terms
@@ -594,6 +594,8 @@ def _retry_owner_projection(function):
                 error = str(changed)
                 timed_out = isinstance(changed, (CandidateReadTimeout, FieldReadTimeout))
                 moved = not timed_out
+                if moved:
+                    owner_plate_metrics.movement()
                 if budget.get("hook"):
                     if (timed_out or budget["restarts"] <= 0 or isinstance(
                             changed, seeds_read_cache.RepairBudgetExhausted)):
@@ -619,6 +621,8 @@ def _retry_owner_projection(function):
                     budget["remaining"] = 0
                     error = "owner projection total time budget reached"
                     moved = False
+        if not timed_out:
+            owner_plate_metrics.movement(terminal=True)
         if moved:
             from .owner_display_cache import CONSISTENCY_MOVED
             error = f"{CONSISTENCY_MOVED}: {error}"
@@ -629,6 +633,7 @@ def _retry_owner_projection(function):
 
 
 @declared_read_operation("owner-rows")
+@owner_plate_metrics.observe
 @shared_owner_display(RenderShapeReads)
 @_retry_owner_projection
 def owner_rows(proof, agent: str | None, *, timeout: int = 30,
@@ -829,6 +834,7 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
                 # changes and oversized affected sets.
                 if not inline_owner_guard:
                     raise seeds_read_cache.WatermarkMoved("owner membership needs full admission")
+                owner_plate_metrics.movement()
                 seeds_read_cache.repair_entities(change)
                 values = "VALUES ?s { " + " ".join(_iri(s) for s in sorted(change.membership)) + " } "
                 scoped = query
@@ -846,6 +852,7 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
                 if subset:
                     grouped.update(_project_fields(proof, subset, graphs, timeout, **field_options))
             except seeds_read_cache.EntityChanges as change:
+                owner_plate_metrics.movement()
                 seeds_read_cache.repair_entities(change)
                 subset = {subject: selected[subject] for subject in change.entities}
                 grouped.update(_project_fields(proof, subset, graphs, timeout, **field_options))
