@@ -21838,6 +21838,15 @@ def _tend_once(a, quiet: bool = False) -> int:
                 return []
             return _sweep(label, fn, must_run=must_run)
 
+        # The receipt lives on the owner host. A failover sweep cannot
+        # establish whether that host has already issued this week's report.
+        sprint = getattr(getattr(cfg, "dream", None), "sprint", None)
+        if (getattr(sprint, "weekly", False) and sprint.enabled and runs_fleet_sweeps(cfg)):
+            from . import weekly_retro
+            _fleet_sweep("weekly-retro", lambda: weekly_retro.sweep(
+                a.root, cfg, reg, governors, _tracker(a), _inbox(a), panes, _log),
+                must_run=True)
+
         def _withdraw_refused_cycles():
             records = cycle_mod.Requests(a.root).withdraw_refused()
             for who, record in records.items():

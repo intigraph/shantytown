@@ -719,7 +719,8 @@ _HOST_KEYS = {"name", "peers", "min_sync_version", "admission_owner",
               "peer_census_max_age", "admission_hold_seconds"}
 _HOST_PEER_KEYS = {"ssh", "root"}
 _DREAM_KEYS = {"lead_stop", "priority", "lanes", "class_label", "enabled", "interval_minutes", "min_headroom_pct", "domains", "sprint"}
-_SPRINT_KEYS = {"enabled", "provider", "window", "pct", "length_hours", "lanes", "administrator"}
+_SPRINT_KEYS = {"enabled", "provider", "window", "pct", "length_hours", "lanes", "administrator",
+                "weekly", "codex_pct", "claude_pct", "podcast_to"}
 _CYCLE_ADVICE_KEYS = set(CycleAdvicePolicy.__dataclass_fields__)
 
 
@@ -1156,7 +1157,22 @@ def _dream_sprint(path: Path, tbl) -> "SprintPolicy":
     if (not isinstance(lanes, list)
             or any(not isinstance(x, str) or not x.strip() for x in lanes)):
         raise ConfigError(f"{path}: dream.sprint.lanes must be a string array")
-    return SprintPolicy(enabled=enabled, provider=tbl.get("provider", d.provider).strip(),
+    weekly = tbl.get("weekly", False)
+    podcast = tbl.get("podcast_to", "")
+    if type(weekly) is not bool or not isinstance(podcast, str):
+        raise ConfigError(f"{path}: dream.sprint requires boolean weekly and string podcast_to")
+    if weekly and (not podcast.strip() or length != 168 or tbl.get("window", d.window) != "seven_day"
+                   or "provider" in tbl or "pct" in tbl):
+        raise ConfigError(f"{path}: weekly sprint needs podcast_to and a seven_day window "
+                          "of 168 hours. Use codex_pct and claude_pct instead of provider/pct")
+    thresholds = {}
+    for key in ("codex_pct", "claude_pct"):
+        value = tbl.get(key, getattr(d, key))
+        if type(value) not in (int, float) or not 0 < value <= 100:
+            raise ConfigError(f"{path}: dream.sprint.{key} must be a number in (0, 100]")
+        thresholds[key] = float(value)
+    return SprintPolicy(weekly=weekly, podcast_to=podcast.strip(), **thresholds,
+                        enabled=enabled, provider=tbl.get("provider", d.provider).strip(),
                         window=tbl.get("window", d.window).strip(), pct=float(pct),
                         length_hours=length, lanes=tuple(x.strip() for x in lanes),
                         administrator=admin.strip())

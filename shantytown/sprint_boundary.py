@@ -12,11 +12,12 @@ the administrator that lists them. The administrator writes the report to Quipu
 through the governed graph-extract path. st itself writes no shapes and no Quipu
 facts.
 
-There is no timer. The observation runs at an existing stop boundary
+In legacy mode the observation runs at an existing stop boundary
 (``stop_event``), and only a reading that was actually seen can move the state:
 an unreadable signal, a missing reset time or a first observation produce
 nothing. A pending receipt survives an uncertain tracker write and blocks every
 later event until an operator establishes what was created and clears it.
+Weekly mode uses the fleet tend sweep in weekly_retro instead.
 """
 from __future__ import annotations
 
@@ -195,6 +196,17 @@ def produce(root, cfg, reg, tracker, event, *, digest=None, now=None) -> dict:
                 dream.Plan(lead, "", 0, "dream", REPORT_LABEL, title, description, labels),
                 item.id, now, event="sprint-boundary", event_id=event["key"])
         listing = "\n".join(f"- {lead}: {ident}" for lead, ident in created.items())
+        instructions = ""
+        if policy.weekly:
+            instructions = (
+                " Collect and verify all lane reports before closing. Cover high-level epics, "
+                "overall process, ephemeral agent outcomes and tracking, Quipu stack usage, "
+                "what worked, what failed and corrective actions. Include Grafana graphs and "
+                "durable links to the archived graphs and underlying data for week-over-week "
+                "comparison. Create or link a normal work item for each gap, assign and rank "
+                "it by worklane for next sprint, and have the leads work these through normal "
+                "dispatch. Record ranked IDs here and put the report URL in the item notes for the podcast. "
+                "Close only after verification.")
         compile_item = tracker.create(
             f"SPRINT report: compile the {window}", assignee=admin,
             priority=cfg.dream.priority, labels=f"{REPORT_LABEL},{COMPILE_LABEL}",
@@ -204,9 +216,16 @@ def produce(root, cfg, reg, tracker, event, *, digest=None, now=None) -> dict:
                 "One markdown file: each lane's section, then a cross-lane synthesis with the "
                 "top 3-5 changes for next sprint and the sprint date window. Record it in Quipu "
                 "through the governed graph-extract path, linked to this item and to each lane "
-                "report. st writes no Quipu facts."))
+                "report. st writes no Quipu facts." + instructions))
         if not compile_item.id or owner_name(compile_item.assignee) != admin:
             raise ValueError("sprint compile receipt UNKNOWN")
+        if policy.weekly:
+            state["last_start"] = now
+            state["spent"] = False
+            state.pop("crossing", None)
+            state["due"] = now + 168 * 3600
+            state.setdefault("reports", {})[compile_item.id] = {
+                "owner": admin, "podcast": policy.podcast_to, "started": now, "lanes": created}
         state.pop("pending", None)
         state.setdefault("emitted", []).append(event["key"])
         state.setdefault("items", {})[event["key"]] = {"lanes": created,
@@ -234,7 +253,7 @@ def run(root, reg) -> dict:
     from types import SimpleNamespace
     from . import cli, config
     cfg = config.load(root)
-    if not cfg.dream.sprint.enabled:
+    if not cfg.dream.sprint.enabled or cfg.dream.sprint.weekly:
         return {}
     _cfg, governors = cli._local_governors(SimpleNamespace(root=Path(root)))
     policy = cfg.dream.sprint

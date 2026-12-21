@@ -130,7 +130,53 @@ updates existing priorities. Reconcile a pending batch in
 
 ## Sprint boundary
 
-The sprint report starts from a sprint-boundary event. It is off by default:
+Sprint reports are off by default. Choose one of the following modes.
+
+### Weekly retrospective
+
+Enable this on the fleet admission owner with a recurring `st fleet tend`
+pass and a tracker with stable inbox delivery (Seeds or files). Use the names
+of real cards for the report owner and podcast recipient.
+
+```toml
+[dream.sprint]
+enabled = true
+weekly = true
+codex_pct = 85
+claude_pct = 85
+administrator = "editor"
+podcast_to = "audio"
+lanes = []             # every lead
+```
+
+Each live pass checks fresh `seven_day` usage on configured Codex and Claude
+governors, including named accounts. Either threshold starts a report, even
+on the first reading. Starts are at least 168 hours apart across all accounts.
+The first fallback is due 168 hours after observation begins. After a start
+or an idle week the next fallback is due in 168 hours. A positive first
+balance, increase or positive balance after a window reset counts as spend.
+This survives a subsequent reset. An unchanged balance alone cannot prove
+new spend. Usage below probe resolution can go unseen.
+
+Tend starts the owner under normal card, model, stop and admission rules.
+The owner receives a durable pointer to the compile item. The item requests
+process and epic coverage, archived Grafana graphs and data, and assigned
+gap items ranked by worklane for ordinary dispatch. Close the lane reports
+and put the report URL in the compile item's notes before closing it. Tend
+then sends the podcast recipient a durable pointer to the compile item.
+The crew verifies report content and ranked work.
+
+The administrator gets daily deduplicated inbox alerts for missing readings,
+a down owner, uncertain writes, unfinished reports after 24 hours, missing
+completion evidence and a gap of more than a week between checks. Check
+the tend log if delivery fails. Monitor the timer separately for outages.
+The receipt is local to the owner. Keep a single writer and preserve
+`dream-sprint.json` across host moves. The stop hook and failover sweeps
+do not start weekly retros.
+
+### Single-provider stop boundary
+
+Use this configuration for the original stop-driven event:
 
 ```toml
 [dream.sprint]
