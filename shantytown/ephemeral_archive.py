@@ -60,16 +60,18 @@ def index_path(root) -> Path:
 
 def _months(root) -> list[Path]:
     base = archive_dir(root)
+    if base.is_symlink():
+        raise OSError("unsafe ledger archive")
     if not base.is_dir():
         return []
-    return sorted(p for p in base.iterdir() if p.is_dir() and _MONTH.fullmatch(p.name))
+    return sorted(p for p in base.iterdir() if not p.is_symlink() and p.is_dir() and _MONTH.fullmatch(p.name))
 
 
 def archived_path(root, name: str) -> Path | None:
     """The archived file of `name`, or None. A stat per month directory."""
     for month in _months(root):
         p = month / f"{name}.json"
-        if p.is_file():
+        if p.is_symlink() or p.is_file():
             return p
     return None
 
@@ -174,7 +176,12 @@ def append_index(root, rec: dict, month: str, *, previous=None) -> None:
     row["result_prs"] = re.findall(
         r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)",
         json.dumps([previous.get("result"), rec.get("result")]))
-    with index_path(root).open("a+b") as stream:
+    from .ephemeral import _ledger_directory, _trusted_file
+    with _ledger_directory(root, archive_dir(root), create=True) as directory:
+        fd = os.open(index_path(root).name, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+    with os.fdopen(fd, "a+b") as stream:
+        _trusted_file(os.fstat(fd))
         # A torn append must not swallow the next complete lookup row.
         prefix = b""
         if stream.seek(0, os.SEEK_END):
@@ -192,7 +199,9 @@ def move(root, rec: dict) -> Path:
     ended = _ended(rec) or time.time()
     month = time.strftime("%Y-%m", time.gmtime(ended))
     dest_dir = archive_dir(root) / month
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    from .ephemeral import _ledger_directory
+    with _ledger_directory(root, dest_dir, create=True):
+        pass
     append_index(root, rec, month)
     dest = dest_dir / f"{rec['name']}.json"
     os.rename(_path(root, rec["name"]), dest)
@@ -239,14 +248,14 @@ def archive_pass(root, now: float, *, skip=frozenset(), dry_run: bool = False,
         try:
             with eph.lock(root):
                 try:
-                    rec = json.loads(eph._path(root, name).read_text())
+                    rec = eph._read_record(root, eph._path(root, name))
                 except FileNotFoundError:
                     continue
                 if keep_reason(root, rec, now) is not None:
                     continue
                 move(root, rec)
                 moved += 1
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, eph.Refused) as error:
             return [f"ledger archive: moved {moved}, stopped at {name} "
                     f"({type(error).__name__}); the rest stay hot"]
     left = len(chosen) - moved
