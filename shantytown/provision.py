@@ -350,6 +350,49 @@ def link_instructions(ws, harness: str | None) -> bool:
     return target.is_symlink() and os.readlink(target) == "CLAUDE.md"
 
 
+def _codex_job_skills(card, root, manifest, *, repair=False):
+    """Expose only the filtered workspace links in the private Codex home."""
+    from .job_tools import settings_target
+
+    home = settings_target(root, card).parent
+    directory = home / "skills"
+    workspace = Path(card.workspace).expanduser().absolute().joinpath(*CODEX_SKILLS_RUNTIME)
+    try:
+        for parent in (home.parent.parent, home.parent, home, directory):
+            if parent.is_symlink():
+                raise ProvisionError("job skill directory must not be a symlink")
+        if not directory.exists():
+            if not manifest.skills:
+                return
+            if repair:
+                directory.mkdir()
+        missing = set(manifest.skills)
+        for link in directory.iterdir():
+            # Codex maintains its own built-in skills beside user skills.
+            if link.name == ".system" and not link.is_symlink() and link.is_dir():
+                continue
+            if not link.is_symlink() or link.readlink() != workspace / link.name:
+                raise ProvisionError("unexpected entry in Codex job skills")
+            if link.name in missing:
+                missing.remove(link.name)
+            elif repair:
+                link.unlink()
+            else:
+                raise ProvisionError("unselected Codex job skill")
+        if missing and not repair:
+            raise ProvisionError("missing Codex job skill")
+        for name in missing:
+            (directory / name).symlink_to(workspace / name)
+        for name, source in manifest.sources(Path(card.workspace).expanduser()):
+            link = directory / name
+            if link.resolve() != source.resolve():
+                raise ProvisionError(f"Codex job skill source mismatch: {name}")
+            with (link / "SKILL.md").open("rb") as skill:
+                skill.read(1)
+    except OSError as exc:
+        raise ProvisionError("cannot access Codex job skills") from exc
+
+
 def _codex_config(card: Agent, root) -> Path | None:
     from . import codex as codex_mod
     settings = Path(root) / "settings" / "codex"
@@ -538,6 +581,11 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
             gaps.append("mcp(Quipu drift)")
     except (OSError, ValueError):
         gaps.append("mcp(unreadable)")
+    if card.harness == "codex" and spec is not None:
+        try:
+            _codex_job_skills(card, root, manifest)
+        except ProvisionError:
+            gaps.append("codex-job-skills(Quipu drift)")
     for name, src in manifest.sources(ws):
         for runtime in (SKILLS_RUNTIME, CODEX_SKILLS_RUNTIME):
             link = ws.joinpath(*runtime, name)
@@ -1424,6 +1472,9 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             prune_skills(ws, profile)
         except ValueError as exc:
             raise ProvisionError(str(exc)) from None
+
+        if card.harness == "codex" and manifest is not None:
+            _codex_job_skills(card, root, manifest, repair=True)
 
     # Codex does not read Claude Code's workspace consent file.  Its equivalent
     # self-healing channel is the config.toml selected by the card, so refresh

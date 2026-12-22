@@ -105,7 +105,7 @@ def sdk_arg0_link(path, entry, info):
 
 
 def snapshot(path):
-    """Admit provisioned auth and SDK dispatch leaves without following them."""
+    """Admit provisioned auth, skill and SDK dispatch leaves without following them."""
     owned(path, directory=True)
     rows = []
     pending = [path]
@@ -127,8 +127,15 @@ def snapshot(path):
         # Provisioning shares operator auth by link; rmtree unlinks this
         # leaf, while the archive and byte census must never follow it.
         auth_link = entry == path / 'auth.json' and stat.S_ISLNK(info.st_mode)
+        # The worktree may already be gone. Only inspect the link text.
+        skill_link = False
+        if (len(parts) == 2 and parts[0] == 'skills' and not entry.name.startswith('.')
+                and stat.S_ISLNK(info.st_mode)):
+            target = entry.readlink()
+            skill_link = (target.is_absolute()
+                          and target.parts[-3:] == ('.agents', 'skills', entry.name))
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)
-                or auth_link or sdk_arg0_link(path, entry, info)):
+                or auth_link or skill_link or sdk_arg0_link(path, entry, info)):
             kind = ('symlink' if stat.S_ISLNK(info.st_mode) else
                     'socket' if stat.S_ISSOCK(info.st_mode) else
                     'fifo' if stat.S_ISFIFO(info.st_mode) else 'device-or-unknown')

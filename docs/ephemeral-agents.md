@@ -2255,7 +2255,15 @@ the job ledger. A changed or malformed binding refuses realization.
 Provisioning removes unselected workspace skill links, preserves real files
 and refuses unselected real skill directories. It does not edit shared role
 settings. Codex uses a private job config with only selected MCP servers and
-native `enabled_tools` filters. Claude uses a per-tool PreToolUse deny guard
+native `enabled_tools` filters. With a canonical tooling manifest, provisioning
+links each selected skill in the job's `CODEX_HOME/skills` to the corresponding
+`.agents/skills` workspace link and verifies the readable source. A skill must
+appear in both the manifest and the effective job profile. Reprovisioning
+removes obsolete links to that workspace and refuses unexpected entries,
+leaving Codex's built-in `.system` directory alone. Retirement unlinks the
+job's projections without following them.
+
+Claude uses a per-tool PreToolUse deny guard
 for the bound subset (an allowed match never grants permission), job-owned settings, explicit
 `--strict-mcp-config --mcp-config`, exact MCP permission allow rules and, by
 default, `disableClaudeAiConnectors` plus `ENABLE_CLAUDEAI_MCP_SERVERS=false`.
