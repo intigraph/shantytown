@@ -12375,6 +12375,11 @@ def _inbox_stdin_body(message, stdin):
     return [body], None
 
 
+@dataclasses.dataclass
+class _DeliveryEvidence:
+    busy: bool = False
+
+
 def _cmd_inbox(a) -> int:
     result = _send_or_read_inbox(a)
     if result == OK and not a.dry_run and getattr(a, "message", None):
@@ -12547,7 +12552,7 @@ def _send_or_read_inbox(a) -> int:
         # `st inbox`, which captures it there. Capturing here too would mint a
         # second node for one message (review of #764).
         _capture_operator_inbox(a, sender, agent.name, typed)
-    owned_work_flag, stopped = False, None
+    condition, stopped = None, None
     from .deployment import local_host
     owner_is_local = agent.host is None or agent.host == local_host(a.root)
     # Stops and owned-work observations belong to this host. A historical
@@ -12568,30 +12573,32 @@ def _send_or_read_inbox(a) -> int:
                     condition = custody
                 elif current == "ceiling":
                     condition = current
-            if condition:
-                from .owned_work import notice_recipient
-                try:
-                    lead = notice_recipient(_registry(a), agent.name, agent.reports_to,
-                                            lambda target: _owner_availability(a, panes, target))
-                except Exception:
-                    lead = "UNKNOWN"
-                print(f"  stopped-owner: {agent.name} {condition}; "
-                      f"lead {lead} must decide ownership", file=sys.stderr)
-                owned_work_flag = True
         except Exception:
             print("  inbox: recipient liveness UNKNOWN", file=sys.stderr)
-    if getattr(a, "durable", False):
-        result = _inbox_durable(a, agent, msg, panes, typed=typed, sender=sender)
+    durable = getattr(a, "durable", False)
+    if durable:
+        evidence = _DeliveryEvidence()
+        result = _inbox_durable(a, agent, msg, panes, typed=typed, sender=sender,
+                                evidence=evidence)
         from . import inbox_count_cache
         inbox_count_cache.invalidate(agent)  # aegis-dnw: new mail changes the count
-        # Inspect after persistence, including UNKNOWN: the new message must
-        # not disappear behind an earlier empty ownership observation.
-        if owned_work_flag:
-            _owned_work_tick(a, card=agent if stopped else None, wake_owner=agent.name)
-        return result
-    if owned_work_flag:
+        # The pane can start working between the census and the send. A busy
+        # deferral supersedes inferred unavailability, never an operator stop.
+        if evidence.busy and not stopped:
+            condition = None
+    if condition:
+        from .owned_work import notice_recipient
+        try:
+            lead = notice_recipient(_registry(a), agent.name, agent.reports_to,
+                                    lambda target: _owner_availability(a, panes, target))
+        except Exception:
+            lead = "UNKNOWN"
+        print(f"  stopped-owner: {agent.name} {condition}; "
+              f"lead {lead} must decide ownership", file=sys.stderr)
+        # Inspect after persistence so new mail reopens an empty observation.
         _owned_work_tick(a, card=agent if stopped else None, wake_owner=agent.name)
-
+    if durable:
+        return result
 
     # ROUTINE — unchanged. send-keys only, ephemeral.
     relayed = _relay_if_offhost(a, agent, typed, sender)
@@ -12890,7 +12897,8 @@ def _looks_stranded(panes, pane: str) -> bool:
 
 
 def _inbox_durable(a, agent, msg: str, panes, typed: str | None = None,
-                   sender: str | None = None, *, boundary_only: bool = False) -> int:
+                   sender: str | None = None, *, boundary_only: bool = False,
+                   evidence: _DeliveryEvidence | None = None) -> int:
     """Persist, deliver live when possible, then retire that delivered pointer."""
     # BEADS BY DEFAULT for -d (dearing, qdal.2 follow-up). `-d` is the flag you
     # reach for when the message MUST survive your session dying. A local files
@@ -13053,6 +13061,9 @@ def _inbox_durable(a, agent, msg: str, panes, typed: str | None = None,
                       f"live input is still stranded — the open pointer survives for `st inbox`.")
                 return OK
         except PaneSubmissionUnverified as e:
+            from .tmux import PaneBusyDeferred
+            if evidence is not None:
+                evidence.busy = isinstance(e, PaneBusyDeferred)
             print(f"  -> {agent.name}    delivered to inbox as {item.id} ({backend}); "
                   f"live submission UNVERIFIED ({e}) — the open pointer survives.")
             return OK

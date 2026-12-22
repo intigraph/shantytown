@@ -60,6 +60,11 @@ def keys(calls):
         ['-H', '1b', '5b', '32', '30', '31', '7e'])]
 
 
+def test_queue_footer_is_busy_for_crew_even_without_spinner():
+    assert triage.work_state(READY, True) == triage.IDLE
+    assert triage.work_state(READY + '\n  tab to queue message', True) == triage.BUSY
+
+
 def test_live_turn_is_observed_after_a_separate_settle(monkeypatch):
     panes, calls = transport(monkeypatch, [READY, BUSY])
     panes.send('worker', BODY)
