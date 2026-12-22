@@ -36,6 +36,14 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.60.1](https://github.com/intigraph/shantytown/compare/v0.60.0...v0.60.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **provision:** project selected manifest skills into private Codex job homes ([#1537](https://github.com/intigraph/shantytown/issues/1537)) ([459c61b](https://github.com/intigraph/shantytown/commit/459c61bfcf958936c2258d198299cda22bd29de0))
+* **spawn:** bound broker jobs and signing capabilities by one deadline ([#1536](https://github.com/intigraph/shantytown/issues/1536)) ([f18b044](https://github.com/intigraph/shantytown/commit/f18b0441c916044ee7c3608af797bdbd8602e2d9))
+
 ## [0.60.0](https://github.com/intigraph/shantytown/compare/v0.59.2...v0.60.0) (2026-12-21)
 
 
