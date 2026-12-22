@@ -12483,7 +12483,6 @@ def _send_or_read_inbox(a) -> int:
     # READ MODES: they take no message, and the agent defaults to ME.
     if (getattr(a, "count", False) or getattr(a, "read", False)
             or getattr(a, "read_id", []) or not a.message):
-        import os
         me = a.agent or os.environ.get("SHANTY_AGENT")
         if not me:
             print("  refused: no agent. `st inbox <you>` or set $SHANTY_AGENT.",
@@ -13175,6 +13174,8 @@ def _inbox_read(a, me: str) -> int:
         # not an inbox, so the two defaults move together or not at all.
         box = _inbox(a, default="beads")
         select = getattr(box, "unread_selected", None)
+        if read_ids and me == os.environ.get("SHANTY_AGENT"):
+            select = getattr(box, "unread_receipts", select)
         selected_only = bool(read_ids) and not getattr(a, "count", False) and callable(select)
         counter = getattr(box, "unread_count", None)
         if getattr(a, "count", False) and callable(counter):
