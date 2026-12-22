@@ -8,7 +8,7 @@ import time
 import pytest
 
 from shantytown import cli, ephemeral as eph, job_broker, job_runs
-from test_ephemeral import _st, store  # noqa: F401
+from test_ephemeral import _policy, _rec, _st, store  # noqa: F401
 
 
 @pytest.fixture
@@ -23,7 +23,7 @@ def broker(tmp_path, monkeypatch):
     monkeypatch.setenv("SHANTY_JOB_DEFINITIONS", "local")
     monkeypatch.delenv("SHUTTLE_ENTITY_NS", raising=False)
     proc = subprocess.Popen([binary, "serve", "--socket", "signer.sock",
-                             "--admin-uid", str(os.getuid())],
+                             "--max-ttl", "21600", "--admin-uid", str(os.getuid())],
                             env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]})
     try:
         for _ in range(100):
@@ -186,3 +186,98 @@ def test_replaced_token_or_socket_cannot_advance_another_run(broker, monkeypatch
     for job in (name, other):
         assert eph.run_step(broker, job, "claim")["state"] == "claimed"
         eph.teardown(broker, job, kill_session=lambda _: None)
+
+
+@pytest.mark.parametrize("minutes,expected", [(15, 900), (360, 21600), (10080, 21600), (0, 21600)])
+def test_broker_deadline(tmp_path, monkeypatch, minutes, expected):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHANTY_JOB_RUNS", "broker")
+    rec = _rec(tmp_path, policy=_policy(lifetime_minutes=minutes))
+    end = rec["spawned_at"] + expected
+    assert rec["deadline"] == end
+    assert eph.on_stop(tmp_path, rec["name"], None, end - 1) == ""
+    assert eph.on_stop(tmp_path, rec["name"], None, end) == "timeout"
+    ended = []
+    eph.reap(tmp_path, pane_alive=lambda pane: True, end=lambda *args: ended.append(args), now=end)
+    assert ended == [(rec["name"], "failed", "timeout")]
+
+
+def test_create_refusal_never_extends_or_retries_with_a_crew_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHANTY_JOB_RUNS", "broker")
+    monkeypatch.setenv("SHANTY_JOB_DEFINITIONS", "local")
+    rec = _rec(tmp_path, policy=_policy(lifetime_minutes=0), now=time.time())
+    calls = []
+
+    def refuse(op, **fields):
+        calls.append((op, fields["expires_at"]))
+        raise job_runs.RunRefused("broker create refused")
+
+    monkeypatch.setattr(job_broker, "_call", refuse)
+    monkeypatch.setattr(job_runs, "signer_for", lambda rec: pytest.fail("crew signer selected"))
+    monkeypatch.setenv("SHANTY_JOB_BROKER_MAX_TTL", "86400")
+    entry = eph.run_begin(tmp_path, rec["name"])
+    assert entry["state"] is None and "broker create refused" in entry["error"]
+    assert calls == [("create", rec["spawned_at"] + 21600)]
+    assert eph.read(tmp_path, rec["name"])["deadline"] == rec["deadline"]
+
+
+@pytest.mark.parametrize("maximum", ["", "0", "-1", "nan", "1.5", "1e3", "9" * 100])
+def test_invalid_max_refuses_only_broker_jobs(tmp_path, monkeypatch, maximum):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHANTY_JOB_BROKER_MAX_TTL", maximum)
+    monkeypatch.setenv("SHANTY_JOB_RUNS", "broker")
+    with pytest.raises(eph.Refused, match="SHANTY_JOB_BROKER_MAX_TTL"):
+        _rec(tmp_path)
+    assert not eph.records(tmp_path)
+    monkeypatch.setenv("SHANTY_JOB_RUNS", "none")
+    assert _rec(tmp_path, policy=_policy(lifetime_minutes=0))["deadline"] is None
+    monkeypatch.setenv("SHANTY_JOB_RUNS", "shuttle")
+    rec = _rec(tmp_path, policy=_policy(lifetime_minutes=10080))
+    assert rec["deadline"] == rec["spawned_at"] + 604800
+
+
+@pytest.mark.parametrize("repo_minutes,expected", [(1, 60), (10080, 601), (0, 601)])
+def test_repo_override_precedes_broker_cap(tmp_path, monkeypatch, repo_minutes, expected):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHANTY_JOB_RUNS", "broker")
+    monkeypatch.setenv("SHANTY_JOB_BROKER_MAX_TTL", "601")
+    policy = _policy(limits={"task": {"lifetime_minutes": 2}},
+                     repo_limits={"o/n": {"task": {"lifetime_minutes": repo_minutes}}})
+    rec = _rec(tmp_path, repo="o/n", policy=policy)
+    assert rec["deadline"] == rec["spawned_at"] + expected
+
+
+def test_direct_and_queued_launch_share_deadline_with_signer(store, broker, monkeypatch):
+    root, _, _ = store
+    with (root / "shantytown.toml").open("a") as config:
+        config.write("[ephemeral.limits.task]\nlifetime_minutes = 10080\n")
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda root: None)
+    create = {}
+    call = job_broker._call
+
+    def capture(op, **fields):
+        if op == "create":
+            create[fields["job"]] = fields["expires_at"]
+        return call(op, **fields)
+
+    monkeypatch.setattr(job_broker, "_call", capture)
+    for item in ("it-1", "it-2"):
+        assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", item) == cli.OK
+    assert len(eph.tickets(root)) == 1
+    assert len(create) == 1
+    for item, seconds in (("it-1", 21600), ("it-2", 601)):
+        if item == "it-2":
+            monkeypatch.setenv("SHANTY_JOB_BROKER_MAX_TTL", str(seconds))
+            assert _st(root, "--drain") == cli.OK
+        (rec,) = eph.live(root)
+        name = rec["name"]
+        assert rec["item"] == item
+        assert create[name] == rec["deadline"] == rec["spawned_at"] + seconds
+        assert rec["shuttle_run"]["state"] == "claimed"
+        assert _st(root, "--stop", name) == cli.OK
+        ended = eph.read(root, name)
+        assert ended["shuttle_run"]["destroyed"]
+        assert job_runs.run_signer(root, ended).verify(name)
+        assert job_broker._call("ping")["live"] == 0

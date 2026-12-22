@@ -1195,6 +1195,25 @@ def lane_state(root, repo: str, spacing_minutes: int, now: float) -> tuple[str, 
 _CONTROLLER_RUNTIME_KEYS = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 
 
+def _job_deadline(now: float, seconds: int) -> float | None:
+    if os.environ.get("SHANTY_JOB_RUNS") != "broker":
+        return now + seconds if seconds else None
+
+    # The signer accepts an absolute expiry. Count launch time against the
+    # same budget so a slow start cannot extend either the job or its grant.
+    from datetime import datetime, timezone
+    raw = os.environ.get("SHANTY_JOB_BROKER_MAX_TTL", "21600")
+    try:
+        maximum = int(raw) if re.fullmatch(r"[0-9]+", raw) else 0
+        if maximum < 1:
+            raise ValueError
+        datetime.fromtimestamp(now + maximum, timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        raise Refused("SHANTY_JOB_BROKER_MAX_TTL must be positive whole seconds "
+                      "within the supported date range") from None
+    return now + min(seconds or maximum, maximum)
+
+
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
          role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None) -> dict:
     """Admit or refuse, and build the ledger record. Writes nothing."""
@@ -1260,7 +1279,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "administrator": administrator, "spawned_by": actor or "operator",
         "host": host, "spawned_at": now,
         "controller_runtime_env": {key: os.environ.get(key) for key in _CONTROLLER_RUNTIME_KEYS},
-        "deadline": now + seconds if seconds else None,
+        "deadline": _job_deadline(now, seconds),
         "max_turns": max_turns, "max_context_k": policy.max_context_k,
         "turns": 0, "state": LAUNCHING, "attempt": attempt, "retry_of": retry_of,
         "workspace": None, "worktree_of": None, "result": None,

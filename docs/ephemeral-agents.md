@@ -264,7 +264,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Gap                         | Rule here |
 |-----------------------------|-----------|
 | No owner                    | The card's `reports_to` is the administrator, and only the administrator or a lead (or a human shell) may spawn, stop or retry (leads admitted by aegis-za4f; a worker is still refused). Scoped recruitment and the recruit controller keep the administrator-only boundary. An ephemeral agent cannot spawn another one. The check does not depend on `$SHANTY_AGENT`, which a pane can unset: a process whose working directory is inside a live job's workspace, or that descends from a job's tmux pane shell, *is* that job. |
-| Unbounded life              | Jobs have a deadline (`lifetime_minutes`) unless configured as `0` (unlimited). The agent's Stop hook and every `st fleet tend` pass enforce it. Neither one is an agent poll. |
+| Unbounded life              | Jobs have a deadline (`lifetime_minutes`) unless configured as `0` (unlimited). Broker jobs always have a deadline capped by `SHANTY_JOB_BROKER_MAX_TTL`. The agent's Stop hook and every `st fleet tend` pass enforce it. Neither one is an agent poll. |
 | Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
@@ -1414,7 +1414,7 @@ retention reason; `--reap -n` previews without removing trees.
 ```toml
 [ephemeral]
 max_agents = 2              # live ephemeral agents per host; 0 disables spawning
-# lifetime_minutes = 60     # optional global override, 0 disables the deadline
+# lifetime_minutes = 60     # optional global override, 0 disables the job limit (broker cap still applies)
 max_turns = 40              # Stop-hook turns before the budget ends the job; 0 = unlimited
 max_context_k = 300         # context ceiling in k tokens
 merge_spacing_minutes = 10  # minimum gap between merge jobs on one repo
@@ -1743,8 +1743,16 @@ read the administrator's key.
 Set `SHANTY_JOB_RUNS=broker` on the controller to use `shuttle-signer serve`
 under a separate UID. The controller needs create and destroy access. Set
 `SHUTTLE_SIGNER_SOCKET` consistently across spawn, report and reap if the
-socket differs from `/run/shuttle-signer/signer.sock`. Configure a finite
-job deadline within the broker's maximum lifetime. A refusal stays on the
+socket differs from `/run/shuttle-signer/signer.sock`. Set `SHANTY_JOB_BROKER_MAX_TTL` on all controllers
+that spawn jobs or drain tickets. It defaults to 21600 seconds (six hours).
+Use positive whole seconds at or below the service's `--max-ttl`. The broker
+does not advertise this limit. Invalid values refuse broker job planning.
+
+At launch, st caps the effective lifetime after profile, global, job and
+repository overrides. Shorter limits still win and zero (unlimited) takes
+the broker maximum. The ledger deadline and capability expiry both count
+from reservation, including startup time. Stop hooks and reap enforce that
+deadline. Changing the setting does not extend existing runs. A refusal stays on the
 ledger and never selects a crew key. The job token cannot sign a separate
 PR workflow, so this mode disables shared PR signing.
 
@@ -3560,7 +3568,8 @@ target of zero local-only endings; fixtures alone cannot establish that result.
 
 A zero `lifetime_minutes` or `max_turns` disables that limit at the global,
 job-type or repository level, with the same override precedence as positive
-values. The prompt lists only enabled bounds and omits its Bounds sentence when
+values. In broker mode the signing lifetime still bounds the job, even when
+`lifetime_minutes` is zero. The prompt lists only enabled bounds and omits its Bounds sentence when
 both are unlimited. Existing jobs retain their recorded limits. Context limits,
 usage governor controls, dead-pane detection and unanswered approval detection
 remain active. Dream jobs retain their separate admission bounds.
