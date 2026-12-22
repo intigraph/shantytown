@@ -419,3 +419,80 @@ def test_invalid_or_missing_host_root_refuses_before_projection(kit, monkeypatch
         P.provision(card(ws, "claude"), root)
     assert (ws / "CLAUDE.md").read_bytes() == before
     assert not (ws / T.RECEIPT).exists()
+
+
+@pytest.fixture
+def codex_task(kit, monkeypatch):
+    from shantytown import config, ephemeral, job_tools
+    from shantytown.harness import CodexHarness
+
+    root, ws, _, data, _ = kit
+    source = root / "reviewed" / "deploy"
+    source.mkdir(parents=True)
+    (source / "SKILL.md").write_text("Reviewed instructions\n")
+    data["skills"]["homelab-deploy"] = str(source)
+    worker = Agent(name="eph-task-a1b2c3", role="worker", workspace=str(ws), harness="codex")
+    with (root / "shantytown.toml").open("a") as out:
+        out.write('[ephemeral.jobs.task.by_harness.codex]\n'
+                  'mcp_servers = ["search"]\nskills = ["homelab-deploy"]\n')
+    spec = job_tools.bind(config.load(root).ephemeral, "task", "codex")
+    ephemeral.write(root, dict(name=worker.name, job="task", harness="codex",
+                               workspace=str(ws), state=ephemeral.LAUNCHING, jobspec=spec))
+    base = root / "settings/codex/worker/config.toml"
+    base.parent.mkdir()
+    base.write_text('[mcp_servers.search]\nurl="https://example.invalid/mcp"\n')
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    home = job_tools.settings_target(root, worker).parent
+    assert not home.exists()
+    job_tools.prepare_settings(root, worker, str(base))
+    return root, worker, home, source
+
+
+def test_codex_task_projects_only_selected_manifest_skills(codex_task, codex_process_namespace):
+    from shantytown import ephemeral
+
+    root, worker, home, source = codex_task
+    assert P.provision(worker, root) == ["search"]
+    skill = home / "skills/homelab-deploy"
+    assert (skill / "SKILL.md").read_text() == "Reviewed instructions\n"
+    assert skill.resolve() == source
+    assert not (home / "skills/search").is_symlink()
+    assert not (home.parent / "worker/skills").exists()
+    assert ephemeral.retire_settings(root, dict(name=worker.name, harness="codex",
+                                               state=ephemeral.DONE)) == "retired"
+    assert (source / "SKILL.md").is_file()
+
+
+def test_codex_task_refuses_missing_source_even_with_old_settings(codex_task):
+    root, worker, home, source = codex_task
+    P.provision(worker, root)
+    (source / "SKILL.md").unlink()
+    with pytest.raises(P.ProvisionError, match="canonical skill source unavailable"):
+        P.provision(worker, root)
+    assert not (home / "skills/homelab-deploy/SKILL.md").exists()
+
+
+def test_codex_task_reconciles_only_managed_links(codex_task, kit):
+    root, worker, home, _ = codex_task
+    _, ws, _, _, _ = kit
+    P.provision(worker, root)
+    directory = home / "skills"
+    stale = directory / "search"
+    stale.symlink_to(ws / ".agents/skills/search")
+    (directory / "homelab-deploy").unlink()
+    assert "codex-job-skills(Quipu drift)" in P.missing_kit(worker, root)
+    P.provision(worker, root)
+    assert not stale.is_symlink()
+    assert (directory / "homelab-deploy/SKILL.md").is_file()
+    stale.mkdir()
+    with pytest.raises(P.ProvisionError, match="unexpected entry"):
+        P.provision(worker, root)
+    assert stale.is_dir()
+
+
+def test_codex_task_refuses_aliased_skill_directory(codex_task):
+    root, worker, home, source = codex_task
+    (home / "skills").symlink_to(source)
+    with pytest.raises(P.ProvisionError, match="must not be a symlink"):
+        P.provision(worker, root)
+    assert list(source.iterdir()) == [source / "SKILL.md"]
