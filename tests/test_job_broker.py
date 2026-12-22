@@ -197,6 +197,29 @@ def test_broker_deadline(tmp_path, monkeypatch, minutes, expected):
     assert rec["deadline"] == end
     assert eph.on_stop(tmp_path, rec["name"], None, end - 1) == ""
     assert eph.on_stop(tmp_path, rec["name"], None, end) == "timeout"
+    ended = []
+    eph.reap(tmp_path, pane_alive=lambda pane: True, end=lambda *args: ended.append(args), now=end)
+    assert ended == [(rec["name"], "failed", "timeout")]
+
+
+def test_create_refusal_never_extends_or_retries_with_a_crew_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHANTY_JOB_RUNS", "broker")
+    monkeypatch.setenv("SHANTY_JOB_DEFINITIONS", "local")
+    rec = _rec(tmp_path, policy=_policy(lifetime_minutes=0), now=time.time())
+    calls = []
+
+    def refuse(op, **fields):
+        calls.append((op, fields["expires_at"]))
+        raise job_runs.RunRefused("broker create refused")
+
+    monkeypatch.setattr(job_broker, "_call", refuse)
+    monkeypatch.setattr(job_runs, "signer_for", lambda rec: pytest.fail("crew signer selected"))
+    monkeypatch.setenv("SHANTY_JOB_BROKER_MAX_TTL", "86400")
+    entry = eph.run_begin(tmp_path, rec["name"])
+    assert entry["state"] is None and "broker create refused" in entry["error"]
+    assert calls == [("create", rec["spawned_at"] + 21600)]
+    assert eph.read(tmp_path, rec["name"])["deadline"] == rec["deadline"]
 
 
 @pytest.mark.parametrize("maximum", ["", "0", "-1", "nan", "1.5", "1e3", "9" * 100])
