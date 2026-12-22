@@ -28,6 +28,10 @@ CONTRACT = 'shantytown-owned-work/v1'
 HEAD_CONTRACT = 'shantytown-owned-work-head/v1'
 
 
+_COVERAGE_ERROR = 'lifecycle writer exceeds 100-agent coverage cap'
+_READBACK_ERROR = 'lifecycle read-back ambiguous or changed'
+
+
 def producer(root):
     # This head belongs to ONE host and crew root. graph.lock is host-local;
     # another host has a different producer/head and must not be merged into
@@ -82,7 +86,7 @@ def present(registry, iri, payload, revision):
         return False
     if (len(rows) != 1 or _value(rows[0].get('payload')) != payload
             or str(_value(rows[0].get('revision'))) != str(revision)):
-        raise ValueError('lifecycle read-back ambiguous or changed')
+        raise ValueError(_READBACK_ERROR)
     return True
 
 
@@ -223,7 +227,7 @@ def _advance_head(registry, service, receipts):
         return
     states = service.snapshot()
     if len(states) > 100:
-        raise ValueError('lifecycle writer exceeds 100-agent coverage cap')
+        raise ValueError(_COVERAGE_ERROR)
     source = producer(service.root)
     inputs_sha256 = _publication_inputs(states, receipts, registry.onto, source)
     iri, previous = _head(registry, source)
@@ -315,7 +319,7 @@ def flush(root, registry, *, agents=None, limit=4, budget=5):
         receipts = json.loads(receipt_file.read_text()) if receipt_file.exists() else {}
         states = service.snapshot()
         if len(states) > 100:
-            raise ValueError('lifecycle writer exceeds 100-agent coverage cap')
+            raise ValueError(_COVERAGE_ERROR)
         pending = []
         for name, state in states.items():
             if agents is not None and name not in agents:
@@ -375,5 +379,10 @@ def publish(root, *, agents=None, only_if_changed=False):
             return
         flush(root, registry, agents=agents)
     except Exception as exc:
-        print('  stopped-owner graph: UNKNOWN (' + type(exc).__name__ +
-              '); local evidence retained', file=sys.stderr)
+        # Both failures look like a parse error without context. Never print
+        # arbitrary registry errors, which can contain private payloads.
+        reason = ''
+        if isinstance(exc, ValueError) and str(exc) in (_COVERAGE_ERROR, _READBACK_ERROR):
+            reason = ' ' + str(exc)
+        print(f'  stopped-owner graph: UNKNOWN ({type(exc).__name__}){reason}; '
+              'local evidence retained', file=sys.stderr)

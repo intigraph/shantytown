@@ -371,3 +371,48 @@ def test_inbox_rechecks_historical_ceiling(tmp_path, monkeypatch, capsys, state)
         assert ticks == []
         if state == 'unknown':
             assert 'UNKNOWN' in err
+
+
+@pytest.mark.parametrize('stopped', [False, True])
+def test_verified_turn_after_idle_ceiling_with_unknown_graph(
+        tmp_path, monkeypatch, capsys, stopped):
+    import hashlib
+    from types import SimpleNamespace
+    from shantytown import owned_work_graph, session_budget
+    from shantytown.owned_work import OwnedWork
+    from shantytown.protocols import SubmissionObserved
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.delenv('TMUX_PANE', raising=False)
+    monkeypatch.setenv('SHANTY_AGENT', 'sender')
+    root = crew(tmp_path, sender={'role': 'administrator', 'pane': 'sender'},
+                worker={'role': 'lead', 'pane': 'worker', 'reports_to': 'sender',
+                        'harness': 'codex'})
+    OwnedWork(root).stop('worker', at=100, ceiling=True)
+    if stopped:
+        cli.FilesStops(root / 'stopped').record('worker', at=101)
+    fake_panes(monkeypatch, 'sender', 'worker')
+    monkeypatch.setattr(cli.triage_mod, 'work_state', lambda *a, **kw: cli.triage_mod.IDLE)
+    monkeypatch.setattr(session_budget, 'at_ceiling', lambda *a: SimpleNamespace(measure='items'))
+    monkeypatch.setattr(cli.Tmux, 'send', lambda self, pane, msg:
+                        SubmissionObserved(pane, hashlib.sha256(msg.encode()).hexdigest()))
+
+    class Registry:
+        onto = 'https://example.test/ontology/'
+
+        def _query(self, query):
+            return [dict(payload='changed', revision=1)]
+
+    monkeypatch.setenv('SHANTY_OWNED_WORK_PUBLISH', '1')
+    monkeypatch.setattr('shantytown.quipu.QuipuRegistry', lambda **kw: Registry())
+    owned_work_graph.publish(root)
+    assert 'graph: UNKNOWN (ValueError) lifecycle read-back ambiguous' in capsys.readouterr().err
+    assert durable(root, 'worker', 'handoff') == OK
+    result = capsys.readouterr()
+    assert 'pointer closed on live delivery' in result.out
+    if stopped:
+        assert 'stopped-owner: worker deliberately stopped' in result.err
+        assert 'graph: UNKNOWN (ValueError)' in result.err
+    else:
+        assert 'stopped-owner:' not in result.err
+        assert 'graph: UNKNOWN' not in result.err
