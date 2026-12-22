@@ -486,3 +486,14 @@ def test_hundred_normal_agents_fit_the_head_cap_with_persistent_fences(tmp_path,
     head = graph._head(registry, graph.producer(service.root))[1]
     assert head['complete'] and len(head['agents']) == 100
     assert len(json.dumps(head, sort_keys=True, separators=(',', ':')).encode()) <= 65536
+
+
+def test_coverage_overflow_identified_before_graph_io(world, monkeypatch, capsys):
+    root, service, registry = world
+    monkeypatch.setenv('SHANTY_OWNED_WORK_PUBLISH', '1')
+    monkeypatch.setattr('shantytown.quipu.QuipuRegistry', lambda **kw: registry)
+    monkeypatch.setattr(OwnedWork, 'snapshot', lambda self: {str(i): {} for i in range(101)})
+    registry.read = lambda: pytest.fail('partial coverage read')
+    graph.publish(root)
+    assert 'UNKNOWN (ValueError) lifecycle writer exceeds 100-agent' in capsys.readouterr().err
+    assert not registry.writes

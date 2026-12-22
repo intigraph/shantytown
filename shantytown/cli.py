@@ -12377,7 +12377,7 @@ def _inbox_stdin_body(message, stdin):
 
 @dataclasses.dataclass
 class _DeliveryEvidence:
-    busy: bool = False
+    working: bool = False
 
 
 def _cmd_inbox(a) -> int:
@@ -12582,9 +12582,9 @@ def _send_or_read_inbox(a) -> int:
                                 evidence=evidence)
         from . import inbox_count_cache
         inbox_count_cache.invalidate(agent)  # aegis-dnw: new mail changes the count
-        # The pane can start working between the census and the send. A busy
-        # deferral supersedes inferred unavailability, never an operator stop.
-        if evidence.busy and not stopped:
+        # The pane can start working between the census and the send. A verified
+        # turn or busy deferral supersedes inference, never an operator stop.
+        if evidence.working and not stopped:
             condition = None
     if condition:
         from .owned_work import notice_recipient
@@ -13056,6 +13056,8 @@ def _inbox_durable(a, agent, msg: str, panes, typed: str | None = None,
                 if (not isinstance(submitted, SubmissionObserved)
                         or not submitted.matches(agent.pane, msg)):
                     raise PaneSubmissionUnverified("Codex turn start not observed")
+                if evidence is not None:
+                    evidence.working = True
             elif _looks_stranded(panes, agent.pane):
                 print(f"  -> {agent.name}    delivered to inbox as {item.id} ({backend}); "
                       f"live input is still stranded — the open pointer survives for `st inbox`.")
@@ -13063,7 +13065,7 @@ def _inbox_durable(a, agent, msg: str, panes, typed: str | None = None,
         except PaneSubmissionUnverified as e:
             from .tmux import PaneBusyDeferred
             if evidence is not None:
-                evidence.busy = isinstance(e, PaneBusyDeferred)
+                evidence.working = isinstance(e, PaneBusyDeferred)
             print(f"  -> {agent.name}    delivered to inbox as {item.id} ({backend}); "
                   f"live submission UNVERIFIED ({e}) — the open pointer survives.")
             return OK

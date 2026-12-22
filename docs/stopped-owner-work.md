@@ -129,9 +129,11 @@ is ambiguous or unavailable, the notice stays pending.
 
 Crew and inbox delivery both recognize the Codex queue footer as busy even
 when the working indicator has scrolled away. If a turn starts after the
-initial check, a busy deferral during durable delivery cancels an inferred
-warning and lead wake. The unread pointer survives. An explicit operator
-stop still takes precedence.
+initial check, either a busy deferral or a verified Codex submission for
+that pane and message cancels the inferred warning and lead wake. A deferral
+keeps the unread pointer. An explicit operator stop still takes precedence.
+The graph publication diagnostic follows the local decision. An UNKNOWN
+publication supplies no evidence of a stop.
 
 To check a rollout, verify the serving revision on each sender and count
 distinct durable receipts over a full working day. For each local send,
