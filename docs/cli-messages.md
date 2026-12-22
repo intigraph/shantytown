@@ -472,7 +472,11 @@ This path can retain another evidence record while still preventing context spam
 Decisions are atomic, read-back-verified local delivery metadata under
 `<root>/inbox-dispositions/<backend>/`. They survive process/session restarts
 using that root; **they do not propagate to another host/root**. `--count` still
-reports stored unread pointers. A bounded list may show fewer eligible messages;
+reports stored unread pointers. To retire a stored unread pointer after ACK or
+DEFER, run `st inbox --read-id ID` as the recipient (`SHANTY_AGENT`). This
+acknowledges only the named receipt. Repeat suppression stays in effect and
+a future DEFER reminder still comes due. Ordinary `--read` skips suppressed
+receipts. A bounded list may show fewer eligible messages;
 that does not mean the retained pointers disappeared. Ordinary reads expand the raw
 window up to 100 rows to fill an eligible batch behind suppressed receipts. If
 that bound cannot establish a full batch or exhaustion, the read returns UNKNOWN

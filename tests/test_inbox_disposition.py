@@ -275,3 +275,41 @@ def test_native_scan_budget_exhaustion_is_cli_unknown_without_ack(tmp_path, monk
     assert 'selection UNKNOWN' in output.err
     assert 'Repeat' not in output.out
     assert calls == [15, 30, 60, 100]
+
+
+@pytest.mark.parametrize('decision', ['ack', 'defer'])
+def test_cli_processing_then_exact_receipt_read(tmp_path, monkeypatch, capsys, decision):
+    from datetime import datetime, timedelta, timezone
+    from shantytown import inbox_count_cache
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    monkeypatch.setenv('ST_INBOX_COUNT_TTL', '180')
+    monkeypatch.setenv('SHANTY_AGENT', 'reader')
+    raw, state, box = setup(tmp_path)
+    message = raw.deliver('reader', 'incident', 'sender')
+    foreign = raw.deliver('other', 'private', 'sender')
+
+    def run(*args, expected=cli.OK):
+        assert cli.main(['--root', str(tmp_path), '--backend', 'files', 'inbox', *args]) == expected
+        return capsys.readouterr().out.strip()
+
+    assert run('--count') == '1'
+    assert inbox_count_cache.get('reader') == 1
+    tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+    extra = ['--until', tomorrow.isoformat()] if decision == 'defer' else []
+    assert 'verified' in run(f'--{decision}-id', message.id, '--reason', 'tracked', *extra)
+    assert inbox_count_cache.get('reader') is None
+    assert run('--count') == '1'
+    assert 'incident' not in run('--read')
+    run('--read-id', message.id, '--read-id', foreign.id, expected=cli.REFUSED)
+    assert raw.unread('reader') == [message]
+    assert run('--count') == '1'
+    assert 'incident' in run('--read-id', message.id)
+    assert inbox_count_cache.get('reader') is None
+    assert run('--count') == '0'
+    assert raw.get_message('reader', message.id).read
+    assert state.get(message)['state'] == decision
+    run('--read-id', message.id, expected=cli.REFUSED)
+    raw.deliver('reader', 'incident', 'sender')
+    assert box.unread('reader') == []

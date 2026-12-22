@@ -139,11 +139,11 @@ class ControlledInbox:
     def __getattr__(self, name):
         return getattr(self.raw, name)
 
-    def _visible(self, me, rows):
+    def _visible(self, me, rows, *, receipt_ids=()):
         due = self.dispositions.due(me, self.raw)
         selected = {m.id: m for m in due}
         for message in rows:
-            if self.dispositions.visible(message):
+            if self.dispositions.visible(message) or message.id in receipt_ids:
                 selected.setdefault(message.id, message)
         # Dispositions bind the original transport payload even as a stall ages.
         from .action_handoffs import Handoffs
@@ -184,9 +184,17 @@ class ControlledInbox:
             bound = min(budget, bound * 2)
 
     def unread_selected(self, me, ids):
+        return self._selected(me, ids)
+
+    def unread_receipts(self, me, ids):
+        # Only explicit receipt acknowledgement may include quiet messages.
+        # Automated delivery also uses unread_selected and must stay filtered.
+        return self._selected(me, ids, receipt_ids=set(ids))
+
+    def _selected(self, me, ids, *, receipt_ids=()):
         select = getattr(self.raw, 'unread_selected', None)
         rows = select(me, ids) if callable(select) else self.raw.unread(me)
-        return [m for m in self._visible(me, rows) if m.id in ids]
+        return [m for m in self._visible(me, rows, receipt_ids=receipt_ids) if m.id in ids]
 
     def mark_read(self, me, ids=None):
         due = [m for m in self.dispositions.due(me, self.raw)
