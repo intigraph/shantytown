@@ -573,6 +573,16 @@ LIMITED = "limited"           # the runtime's MODEL IS OUT OF USAGE BUDGET. The 
                               # fleet before it had a name.
 
 
+def codex_queue_footer(screen: str) -> bool:
+    # A tall composer/queue can hide Working while Codex still advertises Tab
+    # below its model footer. Body/transcript mentions do not count.
+    rows = [row.strip() for row in strip_attrs(screen).splitlines()
+            if row.strip()]
+    return (len(rows) >= 3 and rows[-1] == "tab to queue message"
+            and " · " in rows[-2]
+            and any(row.startswith("›") for row in rows[:-2]))
+
+
 def work_state(screen: str, ui_up: bool, awaiting: bool = False,
                limit_k: float = None, auth_dead: bool = False,
                limited: bool = False) -> str:
@@ -605,7 +615,7 @@ def work_state(screen: str, ui_up: bool, awaiting: bool = False,
         return "safeguard-blocked"
     if looks_wedged(screen):
         return WEDGED
-    if mid_flight(screen):
+    if mid_flight(screen) or codex_queue_footer(screen):
         return BUSY
     # AUTH-DEAD next (aegis-arma): `auth_dead` is the RUNTIME's answer, passed in
     # exactly like `ui_up` and `awaiting` — the login banner is runtime chrome and

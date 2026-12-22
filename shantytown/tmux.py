@@ -152,15 +152,7 @@ def _codex_framed_body(pane: str, text: str) -> bool:
 
 def _codex_submission_busy(screen: str) -> bool:
     from . import triage
-    if triage.mid_flight(screen):
-        return True
-    # A tall composer/queue can hide Working while Codex still advertises Tab
-    # below its model footer (aegis-nlc0). Body/transcript mentions do not count.
-    rows = [row.strip() for row in triage.strip_attrs(screen).splitlines()
-            if row.strip()]
-    return (len(rows) >= 3 and rows[-1] == "tab to queue message"
-            and " · " in rows[-2]
-            and any(row.startswith("›") for row in rows[:-2]))
+    return triage.mid_flight(screen) or triage.codex_queue_footer(screen)
 
 
 def _codex_owned_input(screen: str, text: str) -> bool:
@@ -382,6 +374,10 @@ class PaneTaskList(PaneNotAgent):
 
 class PaneSubmissionUnverified(PaneNotAgent):
     """Keystrokes may have arrived; submission is not confirmed. Do not resend."""
+
+
+class PaneBusyDeferred(PaneSubmissionUnverified):
+    """A working recipient was observed before typing anything."""
 
 
 class PaneInMode(PaneNotAgent):
@@ -924,7 +920,7 @@ class Tmux:
                                   runtime=self.runtime_identity(pane))
                     custody.finish('queued' if _codex_queued(before, text) else 'deferred')
                     _journal_send(pane, '<deferred:busy-codex:' + text + '>')
-                    raise PaneSubmissionUnverified(
+                    raise PaneBusyDeferred(
                         f'UNVERIFIED: busy Codex delivery to {pane} deferred; nothing typed')
                 if _codex_owned_input(before, text):
                     # An explicit resend can find the previous attempt stranded

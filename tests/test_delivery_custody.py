@@ -945,3 +945,44 @@ def test_unknown_runtime_does_not_end_custody(tmp_path, monkeypatch, current):
                               phase='orphan', readable=True)
     assert records(tmp_path)[0]['state'] == 'unknown'
     assert keys(f[1]) == []
+
+
+@pytest.mark.parametrize('first', ['footer', 'idle', 'stopped'])
+def test_inbox_busy_deferral_with_saved_ceiling(tmp_path, monkeypatch, capsys, first):
+    from shantytown import cli, owned_work_graph, session_budget
+    from shantytown.owned_work import OwnedWork
+    from test_inbox_offhost_durable import crew, durable
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.delenv('TMUX_PANE', raising=False)
+    monkeypatch.setenv('SHANTY_AGENT', 'sender')
+    root = crew(tmp_path, sender={'role': 'administrator', 'pane': 'sender'},
+                worker={'role': 'lead', 'pane': 'worker', 'reports_to': 'sender',
+                        'harness': 'codex'})
+    service = OwnedWork(root)
+    service.stop('worker', at=100, ceiling=True)
+    if first == 'stopped':
+        cli.FilesStops(root / 'stopped').record('worker', at=101)
+    footer = READY + '\n  tab to queue message\n'
+    panes, calls = local(monkeypatch, root, [READY if first == 'idle' else footer, footer])
+    monkeypatch.setattr(cli, '_panes', lambda a: panes)
+    monkeypatch.setattr(panes, 'owner_state', lambda _: 'live')
+    monkeypatch.setattr(panes, 'exists', lambda _: True)
+    monkeypatch.setattr(session_budget, 'at_ceiling', lambda *a: SimpleNamespace(measure='items'))
+    monkeypatch.setattr(owned_work_graph, 'enabled', lambda root: True)
+
+    def unavailable(*args, **kwargs):
+        raise ValueError('unavailable')
+
+    monkeypatch.setattr('shantytown.quipu.QuipuRegistry', unavailable)
+    assert durable(root, 'worker', BODY) == cli.OK
+    result = capsys.readouterr()
+    assert 'busy Codex delivery' in result.out
+    assert records(root)[0]['state'] == 'deferred'
+    assert keys(calls) == []
+    assert len(FilesInbox(root / 'inbox').unread('worker')) == 1
+    if first == 'stopped':
+        assert 'stopped-owner: worker deliberately stopped' in result.err
+        assert 'graph: UNKNOWN (ValueError)' in result.err
+    else:
+        assert 'stopped-owner' not in result.err

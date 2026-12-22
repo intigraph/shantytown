@@ -127,6 +127,24 @@ ceiling still triggers escalation. When the lead is down or at a ceiling,
 the notice goes to the sole confirmed live administrator. If that choice
 is ambiguous or unavailable, the notice stays pending.
 
+Crew and inbox delivery both recognize the Codex queue footer as busy even
+when the working indicator has scrolled away. If a turn starts after the
+initial check, a busy deferral during durable delivery cancels an inferred
+warning and lead wake. The unread pointer survives. An explicit operator
+stop still takes precedence.
+
+To check a rollout, verify the serving revision on each sender and count
+distinct durable receipts over a full working day. For each local send,
+record only whether stderr contained the recipient ownership warning
+(`stopped-owner:` followed by the recipient), and whether delivery was
+live, deferred or unconfirmed. Match it at send time against independent
+process and active-turn evidence or a current operator stop. Discard pane
+text and message bodies. Count missing or conflicting evidence as unknown.
+Report total receipts, coverage, confirmed working recipients, live
+deliveries, deferrals, warnings on working recipients and unknowns separately.
+Require zero warnings on working recipients and an observed warning on an
+operator-stopped control. A graph publication error alone is no such warning.
+
 The local owned-work outbox saves a returned receipt ID in its existing
 `attempting` record before reading metadata. A later process recovers that ID
 with an exact receipt read, including a receipt already closed by its recipient.
