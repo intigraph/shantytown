@@ -18,6 +18,7 @@ import os
 import shutil
 from types import SimpleNamespace
 from unittest.mock import patch
+os.environ["SHANTY_ONTO_NS"] = "https://example.org/ontology/"
 os.environ["SHANTY_SHARE_REPOSITORY"] = "example-owner/shantytown"  # from the deployment
 
 # Release source must stay clean when modules load.
@@ -89,10 +90,28 @@ class Publication(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "provider-byte"):
             publisher.check_share(self.stage)
 
+    def test_inconsistent_registry_refuses_hosted_readback(self):
+        records = [{"subject": f"https://{host}/doc/shantytown/README.md"}
+                   for host in ("example.org", "example.net")]
+        for rows in ([], records, [{"subject": "https://example.org/unknown"}]):
+            with patch.object(Path, "read_text", return_value=json.dumps({"records": rows})):
+                with self.assertRaisesRegex(ValueError, "published"):
+                    publisher.published_namespace()
+
+    def test_hosted_readback_checks_published_predicates_without_deployment_settings(self):
+        namespace = publisher.published_namespace()
+        (self.stage / "export.nt").write_text(f'<https://example.org/s> <{namespace}content> "body" .\n')
+        with patch.dict(os.environ, clear=True), self.assertRaisesRegex(ValueError, "duplicates source"):
+            publisher.check_share(self.stage, namespace=namespace)
+
+    def test_missing_namespace_refuses_publication(self):
+        with patch.dict(os.environ, clear=True), self.assertRaisesRegex(ValueError, "SHANTY_ONTO_NS"):
+            publisher.check_share(self.stage)
+
     def test_text_line_span_and_private_members_refuse(self):
         for predicate in ("content", "startLine", "endLine"):
             (self.stage / "export.nt").write_text(
-                "<https://example.org/s> <http://aegis.gastown.local/ontology/" + predicate + '> "body" .\n'
+                "<https://example.org/s> <https://example.org/ontology/" + predicate + '> "body" .\n'
             )
             with self.subTest(predicate=predicate), self.assertRaisesRegex(ValueError, "duplicates source"):
                 publisher.check_share(self.stage)

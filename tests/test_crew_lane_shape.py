@@ -1,5 +1,7 @@
 """Exercise the proposed lane dataset, including cross-lane refusal cases."""
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 from pyshacl import validate
@@ -32,7 +34,12 @@ def conforms(graph):
 
 
 def query():
-    stored = Graph().parse(ROOT / "queries/crew-lanes-v1.ttl")
+    template = ROOT / "queries/crew-lanes-v1.ttl"
+    rendered = subprocess.check_output(
+        [sys.executable, ROOT / "scripts/publish_repository_share.py", "--render-query", template],
+        env={"SHANTY_ONTO_NS": str(A)}, text=True,
+    )
+    stored = Graph().parse(data=rendered, format="turtle")
     subject = next(stored.subjects(Q.queryName, Literal("crew_lanes")))
     return str(stored.value(subject, Q.sparqlTemplate))
 

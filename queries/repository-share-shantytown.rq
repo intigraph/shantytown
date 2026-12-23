@@ -1,4 +1,5 @@
-PREFIX aegis: <http://aegis.gastown.local/ontology/>
+# Render with python3 scripts/publish_repository_share.py --render-query queries/repository-share-shantytown.rq
+PREFIX aegis: <${SHANTY_ONTO_NS}>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX dct: <http://purl.org/dc/terms/>
@@ -25,9 +26,9 @@ WHERE {
   {
     ?s ?p ?o .
     FILTER(
-      STRSTARTS(STR(?s), "http://aegis.gastown.local/ontology/code/shantytown/") ||
-      STRSTARTS(STR(?s), "http://aegis.gastown.local/ontology/chunk/shantytown/") ||
-      STRSTARTS(STR(?s), "http://aegis.gastown.local/ontology/doc/shantytown/")
+      STRSTARTS(STR(?s), "${SHANTY_ONTO_NS}code/shantytown/") ||
+      STRSTARTS(STR(?s), "${SHANTY_ONTO_NS}chunk/shantytown/") ||
+      STRSTARTS(STR(?s), "${SHANTY_ONTO_NS}doc/shantytown/")
     )
     VALUES ?p {
       rdf:type rdfs:label
@@ -103,11 +104,11 @@ WHERE {
 } }
   BIND(STR(?s) AS ?subjectText)
   BIND(COALESCE(
-    IF(REGEX(?subjectText, "^http://aegis[.]gastown[.]local/ontology/(code|doc|chunk)/[^/]+/"),
-       IRI(REPLACE(?subjectText, "^http://aegis[.]gastown[.]local/ontology/(code|doc|chunk)/([^/]+)/", "https://w3id.org/intigraph/$2/id/$1/")), ?unmapped),
-    IF(REGEX(?subjectText, "^http://aegis[.]gastown[.]local/ontology/repo_[A-Za-z0-9-]+$"),
-       IRI(CONCAT(REPLACE(?subjectText, "^http://aegis[.]gastown[.]local/ontology/repo_", "https://w3id.org/intigraph/"), "/id/repo")), ?unmapped),
-    IF(?subjectText = "http://aegis.gastown.local/ontology/repo-embedded-knowledge-databases-directive-2026-09-03",
+    IF(REGEX(?subjectText, "^${SHANTY_ONTO_NS_REGEX}(code|doc|chunk)/[^/]+/"),
+       IRI(REPLACE(?subjectText, "^${SHANTY_ONTO_NS_REGEX}(code|doc|chunk)/([^/]+)/", "https://w3id.org/intigraph/$2/id/$1/")), ?unmapped),
+    IF(REGEX(?subjectText, "^${SHANTY_ONTO_NS_REGEX}repo_[A-Za-z0-9-]+$"),
+       IRI(CONCAT(REPLACE(?subjectText, "^${SHANTY_ONTO_NS_REGEX}repo_", "https://w3id.org/intigraph/"), "/id/repo")), ?unmapped),
+    IF(?subjectText = "${SHANTY_ONTO_NS}repo-embedded-knowledge-databases-directive-2026-09-03",
        <https://w3id.org/intigraph/stack/id/repo-embedded-knowledge-databases-directive-2026-09-03>, ?unmapped),
     IF(STRSTARTS(?subjectText, "https://quipu.dev/knowledge/") && !STRSTARTS(?subjectText, "https://quipu.dev/knowledge/publication-policy/"),
        IRI(CONCAT("https://w3id.org/intigraph/quipu/id/idea/", STRAFTER(?subjectText, "https://quipu.dev/knowledge/"))), ?unmapped),
@@ -115,11 +116,11 @@ WHERE {
   # rdf:type objects are classes, and literals are never identities.
   BIND(IF(isIRI(?o) && ?p != rdf:type, STR(?o), ?unmapped) AS ?objectText)
   BIND(COALESCE(
-    IF(REGEX(?objectText, "^http://aegis[.]gastown[.]local/ontology/(code|doc|chunk)/[^/]+/"),
-       IRI(REPLACE(?objectText, "^http://aegis[.]gastown[.]local/ontology/(code|doc|chunk)/([^/]+)/", "https://w3id.org/intigraph/$2/id/$1/")), ?unmapped),
-    IF(REGEX(?objectText, "^http://aegis[.]gastown[.]local/ontology/repo_[A-Za-z0-9-]+$"),
-       IRI(CONCAT(REPLACE(?objectText, "^http://aegis[.]gastown[.]local/ontology/repo_", "https://w3id.org/intigraph/"), "/id/repo")), ?unmapped),
-    IF(?objectText = "http://aegis.gastown.local/ontology/repo-embedded-knowledge-databases-directive-2026-09-03",
+    IF(REGEX(?objectText, "^${SHANTY_ONTO_NS_REGEX}(code|doc|chunk)/[^/]+/"),
+       IRI(REPLACE(?objectText, "^${SHANTY_ONTO_NS_REGEX}(code|doc|chunk)/([^/]+)/", "https://w3id.org/intigraph/$2/id/$1/")), ?unmapped),
+    IF(REGEX(?objectText, "^${SHANTY_ONTO_NS_REGEX}repo_[A-Za-z0-9-]+$"),
+       IRI(CONCAT(REPLACE(?objectText, "^${SHANTY_ONTO_NS_REGEX}repo_", "https://w3id.org/intigraph/"), "/id/repo")), ?unmapped),
+    IF(?objectText = "${SHANTY_ONTO_NS}repo-embedded-knowledge-databases-directive-2026-09-03",
        <https://w3id.org/intigraph/stack/id/repo-embedded-knowledge-databases-directive-2026-09-03>, ?unmapped),
     IF(STRSTARTS(?objectText, "https://quipu.dev/knowledge/") && !STRSTARTS(?objectText, "https://quipu.dev/knowledge/publication-policy/"),
        IRI(CONCAT("https://w3id.org/intigraph/quipu/id/idea/", STRAFTER(?objectText, "https://quipu.dev/knowledge/"))), ?unmapped),

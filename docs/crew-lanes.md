@@ -13,6 +13,16 @@ incomplete typed records visible. Consumers must treat failed, empty, incomplete
 or truncated reads as UNKNOWN, and refuse action. They must also reject multiple
 values for singleton fields and conflicting selectors.
 
+Before registering the query, export `SHANTY_ONTO_NS` with the graph's existing
+ontology base and render the template from the repository root.
+
+```bash
+python3 scripts/publish_repository_share.py --render-query queries/crew-lanes-v1.ttl
+```
+
+The same command renders `queries/repo-review-mode.rq`. The share builder
+renders its own query automatically.
+
 Every field is required exactly once in persisted records. Writers materialize
 the executor default `ephemeral-codex` and unattended threshold default `8` hours;
 SHACL defaults are annotations, not automatic insertion. Shares are decimals

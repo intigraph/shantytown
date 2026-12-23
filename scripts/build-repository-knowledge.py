@@ -9,17 +9,18 @@ import re
 from urllib.parse import quote
 
 
-def _share_repository():
-    """The repository named in provenance links: the same identity the share
-    is published under (publish_repository_share.share_repository)."""
+def _publisher():
+    """Load release settings from this checkout even under isolated Python."""
     import importlib.util
     spec = importlib.util.spec_from_file_location(
         "share_publisher", Path(__file__).with_name("publish_repository_share.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.share_repository()
+    return module
 
-A = "http://aegis.gastown.local/ontology/"
+
+PUBLISHER = _publisher()
+A = PUBLISHER.ontology_namespace()
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 RDFS = "http://www.w3.org/2000/01/rdf-schema#"
 PROV = "http://www.w3.org/ns/prov#"
@@ -90,8 +91,7 @@ def render(source, revision, lookup):
     records = registry["records"]
     if {record["kind"] for record in records} != KINDS:
         raise ValueError("ideas/interfaces/decisions/start-here inventory incomplete")
-    # Loaded once per render: the publisher module is exec'd to read it.
-    share_repository = _share_repository()
+    share_repository = PUBLISHER.share_repository()
     lines, seen = [], set()
 
     def fact(subject, predicate, obj, iri=False, datatype=None):

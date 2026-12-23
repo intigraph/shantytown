@@ -22,6 +22,39 @@ EVENT_REPOSITORY = "intigraph/shantytown"
 PUBLISHED_EVENT = "repository-pendant-published"
 
 
+def ontology_namespace():
+    return _validate_namespace(os.environ.get("SHANTY_ONTO_NS", ""))
+
+
+def published_namespace():
+    """Hosted readback has no deployment settings. Trust only the reviewed registry."""
+    path = Path(__file__).resolve().parents[1] / "docs/knowledge/repository-knowledge.json"
+    records = json.loads(path.read_text())["records"]
+    bases = set()
+    for record in records:
+        match = re.fullmatch(r"(.+?)(?:code|doc)/shantytown/.+", record["subject"])
+        if not match:
+            raise ValueError("unrecognized published subject")
+        bases.add(match[1])
+    if len(bases) != 1:
+        raise ValueError("expected one published ontology namespace")
+    return _validate_namespace(bases.pop())
+
+
+def _validate_namespace(value):
+    if not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9+.-]*:[^\s<>"{}|\\^`\x00-\x1f]+[/#:]', value):
+        raise ValueError("SHANTY_ONTO_NS must be an absolute ontology IRI ending in /, # or :")
+    return value
+
+
+def render_query(path):
+    namespace = ontology_namespace()
+    # The prefix is data even inside a SPARQL regex string. Escape both layers.
+    pattern = json.dumps(re.escape(namespace), ensure_ascii=False)[1:-1]
+    return (Path(path).read_text().replace("${SHANTY_ONTO_NS_REGEX}", pattern)
+            .replace("${SHANTY_ONTO_NS}", namespace))
+
+
 def share_repository():
     """The repository whose release carries the share.
 
@@ -94,7 +127,8 @@ def digest(path):
     return result.hexdigest()
 
 
-def check_share(stage):
+def check_share(stage, *, namespace=None):
+    namespace = namespace or ontology_namespace()
     files = list(stage.iterdir())
     if any(not p.is_file() or p.is_symlink() or p.name not in MEMBERS for p in files):
         raise ValueError("unexpected or non-regular share member")
@@ -117,7 +151,7 @@ def check_share(stage):
     # rdfs:comment; source bodies and line spans are never release predicates.
     export = (stage / "export.nt").read_text()
     for predicate in ("content", "startLine", "endLine"):
-        if "<http://aegis.gastown.local/ontology/" + predicate + ">" in export:
+        if "<" + namespace + predicate + ">" in export:
             raise ValueError("share duplicates source text or line-span data")
     return recipe
 
@@ -274,6 +308,9 @@ def publish(tag, revision, output):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--render-query":
+        print(render_query(sys.argv[2]), end="")
+        sys.exit(0)
     if len(sys.argv) != 5 or sys.argv[1] != "--trusted-release":
         raise SystemExit("usage: publish-repository-share.sh --trusted-release <tag> <revision> <new-private-state>")
     print(json.dumps(publish(sys.argv[2], sys.argv[3], sys.argv[4])))
