@@ -1396,7 +1396,10 @@ def _put(root, ticket: dict) -> None:
 
 
 def carry_deadline(ticket, rec):
-    ticket["deadline"] = rec["deadline"]
+    # Older reservations can lack a bound. Never clear an existing ticket's
+    # deadline when recovering one of those launches.
+    if rec.get("deadline") is not None:
+        ticket["deadline"] = min(ticket.get("deadline", rec["deadline"]), rec["deadline"])
     if "terminal_scope" in rec:
         ticket["terminal_scope"] = rec["terminal_scope"]
 

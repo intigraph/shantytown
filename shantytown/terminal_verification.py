@@ -37,7 +37,8 @@ def _invoke(root, rec):
 
 def _binding(rec):
     outbox = rec.get("terminal_reconciliation")
-    if (rec.get("job") != "task" or not rec.get("result") or not isinstance(outbox, dict)
+    if (rec.get("job") != "task" or not isinstance(rec.get("result"), dict)
+            or "at" not in rec["result"] or not isinstance(outbox, dict)
             or outbox.get("result") != rec["result"]):
         return None
     expected = request(rec)
@@ -51,7 +52,7 @@ def verify(root, snapshot):
     from . import ephemeral as eph
     binding = _binding(snapshot)
     receipt = snapshot.get("terminal_verification") or {}
-    if not binding:
+    if not binding or not isinstance(receipt, dict):
         raise eph.Refused("terminal result binding missing or invalid; evidence retained")
     if receipt.get("binding") == binding and receipt.get("state") in ("verified", "flagged"):
         state = receipt["state"]

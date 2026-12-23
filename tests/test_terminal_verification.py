@@ -149,3 +149,60 @@ def test_invalid_outbox_and_requeue_cannot_bypass_verification(root):
     with pytest.raises(eph.Refused, match="binding"):
         teardown(root, name)
     assert eph.read(root, name)["state"] == eph.ENDING
+
+
+def test_expiry_calls_verifier_before_disposal_and_replays_pending(root, monkeypatch):
+    rec = plan(root)
+    rec["state"] = eph.LIVE
+    eph.write(root, rec)
+    name = rec["name"]
+    calls = []
+
+    def verify(root, snapshot):
+        assert snapshot["result"]["verdict"] == "failed"
+        assert snapshot["result"]["cause"] == "timeout"
+        calls.append(snapshot["terminal_reconciliation"]["key"])
+        return "pending" if len(calls) == 1 else "verified"
+
+    def end(name, verdict, cause):
+        if verdict:
+            eph.record_result(root, name, verdict, "", cause, 1200)
+        try:
+            teardown(root, name)
+        except eph.Refused:
+            return False
+
+    monkeypatch.setattr(tv, "_invoke", verify)
+    eph.reap(root, now=1200, pane_alive=lambda _: True, end=end)
+    assert eph.read(root, name)["terminal_verification"]["state"] == "pending"
+    eph.reap(root, now=1201, pane_alive=lambda _: False, end=end)
+    assert eph.read(root, name)["state"] == eph.DONE
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+
+def test_worktree_adapter_symlink_is_never_executed(root, monkeypatch):
+    name = ended(root)
+    adapters = root / "adapters"
+    adapters.mkdir()
+    monkeypatch.setattr(tv, "ADAPTERS", adapters)
+    worktree = root / "worktree"
+    worktree.mkdir()
+    script = worktree / "check.py"
+    script.write_text("raise SystemExit(0)")
+    (adapters / "check.py").symlink_to(script)
+    with pytest.raises(eph.Refused, match="unsafe-input"):
+        teardown(root, name)
+    assert eph.read(root, name)["state"] == eph.ENDING
+
+
+def test_flag_replay_and_scope_removal_retain_evidence(root, monkeypatch):
+    name = ended(root)
+    (root / "shantytown.toml").unlink()
+    with pytest.raises(eph.Refused, match="scope-mismatch"):
+        teardown(root, name)
+    monkeypatch.setattr(tv, "_invoke", lambda *_: "flagged")
+    with pytest.raises(eph.Refused, match="flagged"):
+        teardown(root, name)
+    monkeypatch.setattr(tv, "_invoke", lambda *_: pytest.fail("duplicate flag"))
+    with pytest.raises(eph.Refused, match="flagged"):
+        teardown(root, name)
