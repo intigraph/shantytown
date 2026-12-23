@@ -6561,3 +6561,45 @@ def test_bound_haul_measurement(tmp_path, harness):
         event = dict(message=dict(usage=dict(input_tokens=50, cache_read_input_tokens=100)))
     path.write_text(json.dumps(event))
     assert bound_haul.measure(tmp_path, rec) == 150
+
+
+@pytest.mark.parametrize("refuse_finish", [False, True])
+def test_bound_haul_finish_through_sd(bound_store, monkeypatch, refuse_finish):
+    import subprocess
+    from shantytown import bound_haul
+    from shantytown.sd import SdTracker
+
+    root, _, _, sd = bound_store
+    observed = []
+    fake = sd.haul
+
+    def run(*argv):
+        assert argv[0] == "haul" and argv[-1] == "--json"
+        observed.append(argv[1])
+        if refuse_finish and argv[1] == "finish":
+            return subprocess.CompletedProcess(argv, 1, "", "not the starting job")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(fake(*argv[1:-1])), "")
+
+    monkeypatch.setattr(sd, "_bd", run, raising=False)
+    monkeypatch.setattr(sd, "haul", SdTracker.haul.__get__(sd))
+    assert _bound_spawn(root) == cli.OK
+    rec, = eph.live(root)
+    url = "https://example.org/o/n/pull/7"
+    rec["publication"] = dict(verified=True, pr=7, url=url)
+    for row in rec["bound_haul"]["members"]:
+        row.update(outcome="done", reported=True)
+    links = []
+    def finish():
+        return bound_haul.finish(root, rec, sd, None, lambda k, b: links.append((k, b)),
+                                 "done", "report", rec["spawned_at"] + 30)
+
+    if refuse_finish:
+        with pytest.raises(eph.Refused, match="not the starting job"):
+            finish()
+        assert not eph.read(root, rec["name"])["bound_haul"].get("finished")
+    else:
+        assert not finish()
+        assert sd.data["state"] == "done" and sd.actuals["wall_seconds"] == 30
+        assert sd.actuals["pr_urls"] == [url]
+        assert [k for k, b in links if url in b] == ["it-a", "it-b"]
+    assert observed == ["show", "start", "finish"]

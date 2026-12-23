@@ -6705,9 +6705,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             context = _spawn_item_context(a, req.item)
             snapshot = getattr(a, "_spawn_item_snapshot", None)
             if req.job == "task" and getattr(snapshot, "issue_type", None) == "haul":
-                if read_only or unattended or req.pr:
-                    raise eph.Refused("bound haul requires a writable attended task with its own PR")
+                if read_only or unattended or req.pr or not policy.task_publish_first:
+                    raise eph.Refused("bound haul requires a writable attended task with publish-first and its own PR")
                 req, a._bound_first, group = bound_haul.resolve(_spawn_reader(a), req, policy)
+                if ticket and ticket.get("bound_members") != list(req.bound_members):
+                    raise eph.Refused("queued bound haul membership changed")
                 a.priority = a._bound_first.priority
             elif (ticket or {}).get("bound_members"):
                 raise eph.Refused("queued bound haul identity unproved")
@@ -7067,7 +7069,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         elif (eph.attended_review(rec) and rec.get("forge") != "forgejo"
                 and rec.get("pr") and not rec.get("head")):
             rec['head'], rec['head_pin'] = _spawn_pin_review_head(rec)
-        if policy.task_publish_first and not no_pr:
+        if policy.task_publish_first and not no_pr and not group:
             # --no-pr also refuses resuming a previous job's published PR.
             from .task_checkpoint import resume
             resume(a.root, rec)
@@ -7425,7 +7427,7 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
         _spawn_end(a, name, "failed", why, "launch failed", detached=False)
         return REFUSED
     priority = a.priority
-    if priority is None:
+    if priority is None and not req.bound_members:
         try:
             from .work_item import exact
             priority = exact(_tracker(a), req.item).priority
@@ -7611,7 +7613,7 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
         if refusal := _spawn_checkout_refusal(req):
             raise eph.Refused(refusal)
     priority = a.priority
-    if priority is None:
+    if priority is None and not req.bound_members:
         try:
             from .work_item import exact
             priority = exact(_tracker(a), req.item).priority
