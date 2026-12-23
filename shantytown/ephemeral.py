@@ -1411,8 +1411,11 @@ def _job_deadline(now: float, seconds: int, ceiling: int = 360) -> float:
 
 
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
-         role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None, ticket=None) -> dict:
-    """Admit or refuse, and build the ledger record. Writes nothing."""
+         role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None, ticket=None,
+         pressure="") -> dict:
+    """Admit or refuse, and build the ledger record. Writes nothing.
+
+    `pressure` is host_admission's refusal, read by the caller for THIS launch."""
     validate(req)
     authority(actor, role_of, require_verified=policy.require_verified_identity,
               recruiter_scope=recruiter_scope, request=req, root=root, host=host,
@@ -1438,6 +1441,9 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     from . import disk
     if refusal := disk.read(policy, root).refusal():
         raise OverCap(refusal)
+    if pressure:
+        # Busy host: the work is fine, so it queues, exactly as for disk.
+        raise OverCap(pressure)
     if refusal := cap_refusal(root, policy, harness, req.job):
         over = policy.max_agents > 0 and not harness_off(policy, harness)
         raise (OverCap if over else Refused)(refusal)
@@ -1931,7 +1937,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                pid: int | None = None, pid_alive: Callable[[int], bool] = _pid_alive,
                harness_caps: dict | None = None, shares: dict | None = None,
                job_caps: dict | None = None,
-               disk_hold: str = "", skip=(), alert_ids=None) -> tuple[dict | None, list[str]]:
+               disk_hold: str = "", host_hold: str = "", skip=(),
+               alert_ids=None) -> tuple[dict | None, list[str]]:
     """Recover interrupted claims, then claim the best routed ticket (track
     share, priority, age; within its harness's capacity) whose item is open, if
     a slot is free. Caller holds lock().
@@ -1987,6 +1994,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     queue = [t for t in tickets(root) if selected(t)]
     for ticket in release_usage_holds(queue, jobs, now):
         _put(root, ticket)
+    held = False
+    from . import host_admission
     candidates = route(queue, live_jobs(jobs), cap=cap,
                        harness_caps=harness_caps or {}, shares=shares or {},
                        job_caps=job_caps or {})
@@ -1994,6 +2003,9 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         # Already tried this pass, or waiting out a merge lane's spacing
         # (aegis-1jtb): skip it and try the next ticket, never stop the drain.
         if t["id"] in skip or (t.get("not_before") or 0) > now:
+            continue
+        if host_hold and not host_admission.overridden(t):
+            held = True
             continue
         state = item_state(t["item"])
         if state == "closed" and (t.get("despite_blocker") or "").strip():
@@ -2010,6 +2022,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                        claimed_at=now, claim_id=secrets.token_hex(16))
         _put(root, claimed)
         return claimed, lines
+    if held:
+        lines.append(host_hold + "; nothing launched")
     return None, lines
 
 

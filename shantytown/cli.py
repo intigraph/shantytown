@@ -1036,6 +1036,8 @@ def _crew_account_governor(a):
                 effect=g.evaluate(persist=False).effect())
         if (disk := _crew_disk_line(a)) is not None:
             snap['disk'] = disk.wire()
+        if (pressure := _crew_host_verdict(a)) is not None:
+            snap['host_pressure'] = pressure.wire()
         print(json.dumps(snap))
         return OK
     counts = fleet.counts()
@@ -1061,7 +1063,9 @@ def _crew_account_governor(a):
                               balance=_balance_wire(fleet),
                               # Off omits the key, so a host with no floor
                               # keeps its JSON byte-identical too.
-                              **({'disk': d.wire()} if (d := _crew_disk_line(a)) else {}))))
+                              **({'disk': d.wire()} if (d := _crew_disk_line(a)) else {}),
+                              **({'host_pressure': h.wire()}
+                                 if (h := _crew_host_verdict(a)) else {}))))
     else:
         if not governors:
             print('off' if not fleet.errors else 'lost ' + fleet.fallback())
@@ -1089,6 +1093,8 @@ def _crew_account_governor(a):
             print('  ' + fleet.fallback())
         if (disk := _crew_disk_line(a)) is not None:
             print(disk.line())
+        if (pressure := _crew_host_verdict(a)) is not None:
+            print("\n".join(pressure.lines()))
     return CANNOT_TELL if fleet.errors else OK
 
 
@@ -1309,6 +1315,14 @@ def _dispatch_gate(a):
             if mem.warning and not _hostmem_said[0]:
                 _hostmem_said[0] = True
                 print(f"  ⚠ {mem.warning}", file=sys.stderr)
+        # CPU pressure holds only a target that would have to be STARTED. Handing
+        # an item to a running agent starts nothing.
+        cpu_limits = getattr(cfg, "hostcpu", None)
+        if (cpu_limits is not None and cpu_limits.active
+                and not (card.pane and _panes(a).exists(card.pane))):
+            from . import hostcpu
+            if busy := hostcpu.check(cpu_limits).refusal:
+                return f"{agent} is stopped and starting it adds load: {busy}"
 
         if not governors:
             from . import work_class
@@ -1385,6 +1399,42 @@ def _hostmem_verdict(cfg):
     if limits is None or not limits.active:
         return None
     return hostmem.check(limits)
+
+
+def _host_verdict(cfg):
+    """One fresh CPU and memory reading (host_admission.py). A lost signal admits,
+    and says so here so no start path can admit blind in silence."""
+    from . import host_admission
+    verdict = host_admission.read(cfg)
+    for alarm in verdict.alarms:
+        print(f"  ⚠ {alarm}", file=sys.stderr)
+    return verdict
+
+
+def _launch_hold(a, policy, cfg) -> str:
+    """Why this host takes no new job now: disk, CPU or memory. "" admits."""
+    from . import disk as disk_mod
+    return disk_mod.read(policy, a.root).refusal() or _host_verdict(cfg).refusal
+
+
+#: The commands that START an agent. A cycle, account switch or harness relaunch
+#: replaces a running one: it adds no load, and refusing its second half would
+#: leave the agent stopped. A window restore puts back what the window took down.
+_HOST_GATED_STARTS = frozenset({"new", "start", "attach"})
+
+
+def _host_start_refusal(a, card, cfg) -> str:
+    """Why host pressure holds this crew start, or "". Jobs are gated in plan()."""
+    from . import ephemeral as eph
+    if getattr(a, "cmd", None) not in _HOST_GATED_STARTS or eph.is_ephemeral_name(card.name):
+        return ""
+    why = _host_verdict(cfg).refusal
+    reason = (getattr(a, "despite_host", None) or "").strip()
+    if why and reason:
+        print(f"  ⚠ --despite-host: starting {card.name} through host pressure "
+              f"({reason}): {why}", file=sys.stderr)
+        return ""
+    return f"{why}; retry when it clears, or --despite-host REASON" if why else ""
 
 
 
@@ -2212,6 +2262,7 @@ def build_parser() -> argparse.ArgumentParser:
     nw.add_argument("agent")
     nw.add_argument("-n", "--dry-run", action="store_true")
     _add_despite_hold(nw)
+    _add_despite_host(nw)
 
     # aegis-c01c.2: ephemeral, administrator-managed agents for one job.
     sp = leaf("spawn", help="ephemeral agent for one job (review, merge, triage, task, apply), "
@@ -2325,6 +2376,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--despite-" + gate, default=None, metavar="REASON",
                         help="override the " + gate + " spawn preflight; record the reason "
                              "without changing downstream authority or delivery checks")
+    _add_despite_host(sp)
     sp.add_argument("--despite-red-base", default=None, metavar="REASON",
                     help="launch a task job although CI on the repository's default "
                          "branch head is failing; the reason is recorded on the job")
@@ -2450,6 +2502,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="say who WOULD start, and who is already up. Launches "
                          "nothing, clones nothing.")
     _add_despite_hold(sr)
+    _add_despite_host(sr)
 
     st = leaf("stop", help="stop it")
     st.add_argument("agent")
@@ -2824,6 +2877,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "whatever is already running and must never create a "
                          "session as a side effect.")
     _add_despite_hold(at)
+    _add_despite_host(at)
 
     ib2 = leaf("input",
                          help="what is in an agent's input box: EMPTY | TYPED | "
@@ -3255,6 +3309,12 @@ def _cmd_history(a) -> int:
         print(f"{rescued} of them no longer exist at their source — "
               "those are recoverable ONLY from here")
     return 0
+
+def _add_despite_host(parser) -> None:
+    parser.add_argument("--despite-host", default=None, metavar="REASON",
+                        help="start although host CPU or memory is over its [hostcpu] or "
+                             "[hostmem] limit; for incident work, with the reason")
+
 
 def _add_despite_hold(parser) -> None:
     """The gaming governor's operator override, worded identically everywhere.
@@ -6995,6 +7055,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Refuse an unsupported retry before ending the original job.
         if not auto or unattended:
             check_window(req)
+        # An apply can neither queue nor take an override, and may be the fix for the
+        # pressure itself, so host pressure never holds one.
+        host_exempt = req.job == "apply" or bool(preflight_overrides.get("host"))
+        if a.retry and not host_exempt:
+            if busy := _host_verdict(cfg).refusal:
+                raise eph.Refused(f"{busy}; the original job is unchanged. Retry when it "
+                                  "clears, or --despite-host REASON")
+            # Settled here: a second refusal after the original ends would lose the work.
+            host_exempt = True
         if a.retry and old.get("state") != eph.DONE and not a.dry_run:
             # drain=False: this slot is the retry's, not the queue's.
             _spawn_end(a, a.retry, "failed", f"superseded by a retry ({actor})",
@@ -7101,12 +7170,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if auto and not unattended:
                 req = routed(req)
                 check_window(req)
+            # Read under the ledger lock, once per launch: never a caller's stale answer.
+            pressure = _host_verdict(cfg)
             try:
                 rec = eph.plan(req, root=a.root, policy=policy, actor=actor,
                                administrator=admin, host=cfg.host_name, now=time.time(),
                                role_of=role_of, attempt=attempt, retry_of=retry_of,
                                name=uid_launch[0]['principal'] if uid_launch else None,
-                               recruiter_scope=recruiter_scope, ticket=ticket)
+                               recruiter_scope=recruiter_scope, ticket=ticket,
+                               pressure="" if host_exempt else pressure.refusal)
             except eph.OverCap as over:
                 if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
                     # The free lane may exclude this priority but admit the
@@ -7124,6 +7196,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or recruitment is not None or workflow is not None):
                     raise
                 return _spawn_enqueue(a, req, policy, actor, over)
+            if pressure.active:
+                rec["host_admission"] = pressure.wire()
             if rec["harness"] == "codex":
                 priority = (ticket or {}).get("priority", a.priority)
                 if priority is not None:
@@ -7766,7 +7840,7 @@ def _ensure_job_role_settings(root, card) -> list[Path]:
     return written
 
 
-def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip) -> dict:
+def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip, host_hold: str = "") -> dict:
     """Item states for the drain's next claim, read without the ledger lock.
 
     Walks the same candidate order claim_next() will (route(), skipping this
@@ -7774,6 +7848,7 @@ def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip) -> dict:
     makes no more tracker reads than claiming under the lock did.
     """
     from . import ephemeral as eph
+    from . import host_admission
     pool = eph.pool_state(a.root)
     if pool["paused"] or pool["draining"] or disk_hold:
         return {}
@@ -7786,6 +7861,8 @@ def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip) -> dict:
                            job_caps=r["job_caps"])
     for t in candidates:
         if t["id"] in skip or (t.get("not_before") or 0) > now or t["item"] in states:
+            continue
+        if host_hold and not host_admission.overridden(t):
             continue
         states[t["item"]] = _spawn_item_state(a, t["item"])
         if states[t["item"]] == "open":
@@ -7884,7 +7961,8 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
     eph.enqueue(a.root, ticket)
     print(f"  QUEUED {ticket['id']}: {req.job} on {req.item} (P{p}, {ticket['harness']}, "
           f"{ticket['track']}), queued #{ahead + 1} by priority; "
-          f"{over}. It launches when a job ends; `st agent spawn --list` shows the queue.")
+          f"{over}. It launches when a job ends or the hold clears; "
+          "`st agent spawn --list` shows the queue.")
     return OK
 
 
@@ -8024,6 +8102,8 @@ def _spawn_pool(a, cfg, actor) -> int:
     if action == "status" and not rest:
         for line in eph.pool_status(a.root, policy, cfg.ephemeral.max_agents, now):
             print("  " + line)
+        if (pressure := _crew_host_verdict(a)) is not None:
+            print("\n".join("  " + line for line in pressure.lines()))
         from . import gate_verdict as gv
         pins = gv.trusted_signers()
         if pins:
@@ -9096,8 +9176,7 @@ def _drain_ready_context(a, ctx: dict) -> dict:
         admits = _spawn_admits(a, cfg, admin)
 
         def disk_hold():
-            from . import disk as disk_mod
-            return disk_mod.read(policy, a.root).refusal()
+            return _launch_hold(a, policy, cfg)
 
         unattended = dangerous if policy.unattended is None else policy.unattended
         ctx.update(unattended=unattended, rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
@@ -9186,7 +9265,8 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         _drain_event_pending(a, pe, ev, label, refused, counts, why)
         return False
     if hold := ctx["disk_hold"]():
-        _drain_event_pending(a, pe, ev, label, refused, counts, f"held by the disk floor ({hold})")
+        _drain_event_pending(a, pe, ev, label, refused, counts,
+                             f"held by the {'host' if hold.startswith('host') else 'disk floor'} ({hold})")
         return False
     row = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
     if a.dry_run:
@@ -9797,8 +9877,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     forge_of, pr_heads = _recruit_forge_reader(policy, cfg)
 
     def disk_hold():
-        from . import disk as disk_mod
-        return disk_mod.read(policy, a.root).refusal()
+        return _launch_hold(a, policy, cfg)
 
     if a.dry_run:
         with eph.lock(a.root):
@@ -9826,6 +9905,8 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     from . import ephemeral as eph
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
+    from . import host_admission
+    host_cfg, _err = config.load_or_default(Path(a.root))
     if alert_readers is None and not a.dry_run:
         with eph.lock(a.root):
             for ticket in eph.tickets(a.root):
@@ -9837,7 +9918,7 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
         queued = eph.tickets(a.root)
         pool = eph.pool_state(a.root)
         from . import disk as disk_mod
-        disk_hold = disk_mod.read(policy, a.root).refusal()
+        disk_hold = _launch_hold(a, policy, host_cfg)
         order = ([] if pool["paused"] or pool["draining"] or disk_hold
                  else eph.drain_plan(queued, eph.live(a.root), **eph.routing(policy)))
         for reason in (eph.pool_refusal(pool), disk_hold):
@@ -9860,15 +9941,21 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
         if _spawn_floor_reap(a, policy, reading):
             disk_hold = disk_mod.read(policy, a.root).refusal()
         r = eph.routing(policy)
+        # A job launched seconds ago is not in the CPU reading yet. Wait for it, with
+        # no lock held, so one low reading cannot admit the whole queue.
+        if (any(t["id"] not in seen for t in eph.tickets(a.root))
+                and (wait := host_admission.settle_wait(host_cfg, eph.live(a.root), time.time()))):
+            time.sleep(wait)
+        host_hold = _host_verdict(host_cfg).refusal
         # Tracker reads happen OUTSIDE the ledger lock (aegis-wye3.2): every
         # spawn, report and teardown queues on it. The claim below uses these
         # answers and reads live only for an item the queue gained meanwhile.
-        states = _drain_prefetch_item_states(a, r, disk_hold, seen)
+        states = _drain_prefetch_item_states(a, r, disk_hold, seen, host_hold)
         with eph.lock(a.root):
             ticket, notes = eph.claim_next(
                 a.root, cap=r["cap"], now=time.time(),
                 harness_caps=r["harness_caps"], shares=r["shares"],
-                job_caps=r["job_caps"], disk_hold=disk_hold,
+                job_caps=r["job_caps"], disk_hold=disk_hold, host_hold=host_hold,
                 item_state=lambda i: states[i] if i in states else _spawn_item_state(a, i),
                 skip=frozenset(seen), alert_ids=alert_readers)
         for note in notes:
@@ -10195,13 +10282,16 @@ def _spawn_floor_reap(a, policy, reading=None) -> list[str]:
 
 
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
-    """Kick the queue drain when the disk floor no longer holds it."""
+    """Kick the queue drain when the disk, CPU or memory limit no longer holds it.
+
+    No job end may come to drain a queue the host held, so tend does."""
     from . import disk as disk_mod
     from . import ephemeral as eph
     cfg, _err = config.load_or_default(Path(a.root))
     policy = eph.pooled(cfg.ephemeral, eph.pool_state(a.root))
     reading = disk_mod.read(policy, a.root)
-    if reading.state != disk_mod.OK:
+    host = _host_verdict(cfg)
+    if reading.holds or host.refusal or (reading.state == disk_mod.OFF and not host.active):
         return []
     pool = eph.pool_state(a.root)
     if pool["paused"] or pool["draining"]:
@@ -10209,9 +10299,9 @@ def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
     if not eph.route(eph.tickets(a.root), eph.live(a.root), **eph.routing(policy)):
         return []
     if dry_run:
-        return ["would kick the queue drain: disk is above its floor"]
+        return ["would kick the queue drain: the host is inside its limits"]
     eph.kick_drain(a.root)
-    return [f"queue drain kicked: {reading.line()}"]
+    return ["queue drain kicked: " + "; ".join([reading.line(), *host.lines()])]
 
 
 def _crew_disk_line(a):
@@ -10223,6 +10313,14 @@ def _crew_disk_line(a):
     cfg, _err = config.load_or_default(Path(a.root))
     reading = disk_mod.read(cfg.ephemeral, a.root)
     return None if reading.state == disk_mod.OFF else reading
+
+
+def _crew_host_verdict(a):
+    """CPU and memory for `st crew --governor`, or None when both limits are off."""
+    from . import host_admission
+    cfg, _err = config.load_or_default(Path(a.root))
+    verdict = host_admission.read(cfg)
+    return verdict if verdict.active else None
 
 
 def _harness_lane_held(a, cfg, target: str) -> bool:
@@ -10740,6 +10838,24 @@ def _eph_refused():
     return Refused
 
 
+def _weigh_job(a, card, panes, session) -> None:
+    """[ephemeral] cpu_weight on a job's scope. A miss is reported, never fatal."""
+    from . import ephemeral as eph, panemem
+    if not eph.is_ephemeral_name(card.name) or sys.platform == "darwin":
+        return
+    cfg, _err = config.load_or_default(Path(a.root))
+    if not (weight := cfg.ephemeral.cpu_weight):
+        return
+    applied = panemem.weigh_job(panes.pane_pid(session), weight)
+    if not applied:
+        print(f"  ⚠ {card.name}: CPUWeight={weight} NOT applied: {applied.reason}",
+              file=sys.stderr)
+    with eph.lock(a.root):
+        if job := eph.read(a.root, card.name):
+            job["cpu_weight"] = weight if applied else f"not applied: {applied.reason}"
+            eph.write(a.root, job)
+
+
 def _verify_job_memory(a, card, panes, session):
     requested = getattr(a, "_job_memory", None)
     if not requested:
@@ -10858,6 +10974,10 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         return rc
     if refusal := _account_launch_refusal(a, card, replacing=reuse_session):
         return _launch_refused(a, refusal)
+    if not administrator and not window_restore and not reuse_session:
+        host_cfg, _err = config.load_or_default(Path(a.root))
+        if refusal := _host_start_refusal(a, card, host_cfg):
+            return _launch_refused(a, refusal)
     # A dead app-server can outlive its pane behind Codex's per-card daemon and
     # make every subsequent launch time out. Repair only the daemon whose
     # /proc environment names this card; argv is never an ownership signal.
@@ -11053,6 +11173,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             return _launch_refused(a, f"offload preparation failed: {exc}")
     if (refused := _verify_job_memory(a, card, panes, session)) != OK:
         return refused
+    _weigh_job(a, card, panes, session)
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)
     from .roster_events import mutation
@@ -15274,15 +15395,15 @@ def _cmd_crew(a) -> int:
             print(gaming.render())
         # The disk is this host's own filesystem: an unreadable peer must not
         # blank the reading that says why local spawns are held.
-        disk = _crew_disk_line(a)
+        disk, pressure = _crew_disk_line(a), _crew_host_verdict(a)
+        local = ([disk.line()] if disk is not None else []) + (
+            pressure.lines() if pressure is not None else [])
         if peer_errors:
-            print("lost " + "; ".join(peer_errors))
-            if disk is not None:
-                print(disk.line())
+            print("\n".join(["lost " + "; ".join(peer_errors), *local]))
             return CANNOT_TELL
         rc = _crew_governor(a)
-        if disk is not None:
-            print(disk.line())
+        if local:
+            print("\n".join(local))
         return rc
     if rules := getattr(a, "check_alert_keepers", None):
         return _check_alert_keepers(a, rules)
@@ -22501,6 +22622,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                   (_account_launch_refusal(a, card) if _administrator_launch(a, card) else
                   gaming.refusal if gaming.held else
                   _account_launch_refusal(a, card) or
+                  _host_verdict(cfg).refusal or
                   (_card_verdict(card).excludes(card, _catalog(a))
                    if governors and _card_verdict(card) is not None else ""))),
         # The same record `st crew` reads to print "stopped ON PURPOSE", so the

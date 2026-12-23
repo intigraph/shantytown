@@ -969,7 +969,7 @@ the manual spawn guard.
 Every ticket consumes room immediately for the next pick in that fill.
 Governor probes run outside the ledger lock; harness capacity is recounted
 under the enqueue lock and admission is checked again at launch.
-The governor and the disk floor are the only brakes: there is no override flag
+The governor, the disk floor and the host limits are the only brakes: there is no override flag
 and no priority edit.
 
 **Launch.** A recruit is an ordinary `task` queue ticket with requester `pool`,
@@ -1537,6 +1537,43 @@ read (`lost`) holds like `low`. `st crew --governor` prints the line
 its JSON) whenever a floor is set, and nothing when none is. Rollback: set
 `disk_floor_gb = 0` and run `st agent spawn --pool resume` to drain anything it
 held.
+
+**Host CPU and memory.** `[hostcpu] pressure_pct` and `[hostmem] floor_gib` hold new
+work while the host is already busy. Both are off unless set. CPU is read from the
+`some` line of `/proc/pressure/cpu`, the share of time a runnable task waited for a
+CPU. New work is held when either the 60 s or the 300 s average is at or above
+`pressure_pct` and both are at or above `clear_pct` (default 75% of it), so one short
+burst does not hold and a long hold clears once the last minute is calm.
+
+| Start path | While held |
+|---|---|
+| `--ephemeral` spawn | queues, naming the reading, the limit and what clears it |
+| queue drain | launches nothing, except tickets carrying `--despite-host`; reads again before each launch |
+| recruitment | reads and queues nothing |
+| `--retry` | refused before the original job is touched |
+| `st agent new`, `st fleet start`, `st attach` on a stopped agent | refused |
+| tend respawn | held as governed, retried next pass |
+| `st go` to a stopped agent | refused; a running agent is held only by the memory floor |
+
+Never held: administrator starts, cycles and other replacements of a running agent
+(the old session is already stopped), window restores, and `apply` jobs, which can
+neither queue nor take an override and may be the fix.
+
+A held queue drains on the existing events: a job end, or the `st fleet tend` reap
+sweep once the readings clear. `[hostcpu] settle_seconds` (default 0, at most 120)
+makes a drain wait that long after the newest launch before it reads again, because
+a job started seconds ago is not in the averages yet.
+
+For incident work, `--despite-host REASON` launches anyway. A job records the reason,
+and a queued ticket keeps it. An unreadable signal admits and prints `SIGNAL LOST`.
+`st agent spawn --pool status` and `st crew --governor` print both readings
+(`host_pressure` in the JSON), and each job's record keeps the reading it was admitted
+on as `host_admission`. Rollback: remove the `[hostcpu]` table.
+
+`[ephemeral] cpu_weight` (1 to 10000, default `0` = off) sets `CPUWeight` on each job's
+pane scope. The systemd default is 100, so 20 lets crew and desktop sessions win a
+busy host, and an idle host still gives the job every CPU. A weight that does not read
+back is reported and does not stop the job.
 
 Teardown that **keeps** a job's worktree because it holds work still removes the
 tree's git-ignored, untracked caches (a cargo-marked `target/`, `node_modules/`

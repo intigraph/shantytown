@@ -65,11 +65,13 @@ from .answer import Answer
 from .hygiene import Policy as HygienePolicy, configuration as hygiene_configuration
 
 from . import governor as governor_mod
+from . import hostcpu as hostcpu_mod
 from . import hostmem as hostmem_mod
 from . import quiet_detectors
 from . import halt as halt_mod
 from . import session_budget as session_budget_mod
 from .governor import Policy as GovernorPolicy, GovernorError
+from .hostcpu import Limits as HostCpuLimits
 from .hostmem import Limits as HostMemLimits
 from .session_budget import Limits as SessionLimits
 from .protocols import Agent
@@ -231,6 +233,9 @@ class Ephemeral:
     # (default: the worktree storage root, else the st root).
     disk_floor_gb: int = 0
     disk_path: str = ""
+    # CPUWeight on each job's pane scope (systemd default 100), so crew and desktop
+    # sessions win when the host is busy. 0 = leave the scope alone.
+    cpu_weight: int = 0
     build_root: str = ""
     build_idle_minutes: int = 30
     build_stuck_minutes: int = 30
@@ -530,6 +535,9 @@ class Config:
     # refilled by something finishing, and a governor that can only see the first
     # will admit an agent onto a box that cannot hold it.
     hostmem: HostMemLimits = field(default_factory=HostMemLimits)
+    # [hostcpu]: the same brake for CPU pressure (shantytown/hostcpu.py). Off by
+    # omission. host_admission combines the two for every start path.
+    hostcpu: HostCpuLimits = field(default_factory=HostCpuLimits)
     # [dream] — bounded background reflection on measured spare provider budget.
     # Default OFF: silence must never start spending tokens.
     dream: DreamPolicy = field(default_factory=DreamPolicy)
@@ -719,7 +727,7 @@ def load_or_default(root) -> tuple[Config, str | None]:
 # --- parsing ----------------------------------------------------------------
 
 _TOP_KEYS = {"capture", "triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
-             "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time", "halt",
+             "roles", "precedence", "governor", "session_budget", "hostmem", "hostcpu", "quiet_time", "halt",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "velocity", "memory",
              "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene", "operator",
@@ -953,6 +961,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   session_budget=_session_budget(
                       path, _table(path, data, "session_budget")),
                   hostmem=_hostmem(path, _table(path, data, "hostmem")),
+                  hostcpu=_hostcpu(path, _table(path, data, "hostcpu")),
                   dream=_dream(path, _table(path, data, "dream")),
                   cycle_advice=_cycle_advice(path, _table(path, data, "cycle_advice")),
                   ephemeral=_ephemeral(path, _table(path, data, "ephemeral")),
@@ -1416,6 +1425,14 @@ def _hostmem(path: Path, tbl: dict) -> HostMemLimits:
         raise ConfigError(f"{path}: {e}") from e
 
 
+def _hostcpu(path: Path, tbl: dict) -> HostCpuLimits:
+    """[hostcpu]: hostcpu.py owns what a valid limit is, as for [hostmem]."""
+    try:
+        return hostcpu_mod.parse(tbl)
+    except hostcpu_mod.HostCpuError as e:
+        raise ConfigError(f"{path}: {e}") from e
+
+
 def _governor(path: Path, tbl: dict) -> GovernorPolicy:
     """[governor] — the usage tiers (aegis-hdqej).
 
@@ -1807,7 +1824,7 @@ _EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foregr
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "build_root", "build_idle_minutes",
+                   "disk_floor_gb", "disk_path", "cpu_weight", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
@@ -1883,16 +1900,19 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
-                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb",
+                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb", "cpu_weight",
                 "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
-                             "disk_floor_gb", "lifetime_minutes", "max_turns") else 1
+                             "disk_floor_gb", "cpu_weight", "lifetime_minutes",
+                             "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    if values["cpu_weight"] > 10000:
+        raise ConfigError(f"{path}: ephemeral.cpu_weight must be at most 10000")
     if "foreground_signal" in tbl:
         signal = tbl["foreground_signal"]
         if not isinstance(signal, str) or not Path(signal).is_absolute():
