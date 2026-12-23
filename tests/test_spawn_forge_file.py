@@ -142,7 +142,7 @@ def private_target(tmp_path, monkeypatch):
     metadata = dict(id=7, full_name=req.repo, private=True, internal=False)
     calls = []
 
-    def check(reader, writer, delivery="env"):
+    def check(reader, writer, delivery="env", *, configured=True):
         import io
         import json
         import urllib.error
@@ -156,6 +156,8 @@ SHANTY_FORGE_HOST_ALIASES = "alias.example"
 [ephemeral]
 forge_token_ref = "env:WRITER"
 """
+        if not configured:
+            configuration = configuration[configuration.index("[ephemeral]"):]
         if delivery != "legacy":
             configuration += f"""
 [[credentials]]
@@ -228,3 +230,12 @@ def test_read_only_private_repository_refuses_before_writer_read(private_target,
     check, calls, _ = private_target
     reason, unknown = check({field: True}, {}, "legacy")
     assert "archived" in reason and unknown is None and not calls
+
+
+def test_ambient_controller_cannot_select_writer_destination(private_target, monkeypatch):
+    check, calls, _ = private_target
+    monkeypatch.setenv("SHANTY_FORGE_URL", "https://other.example")
+    monkeypatch.setenv("SHANTY_FORGE_HOST_ALIASES", "alias.example")
+    monkeypatch.setenv("DELIVERED", "delivered-secret")
+    reason, unknown = check({}, {"permissions": {"push": True}}, configured=False)
+    assert not reason and "UNKNOWN" in unknown and not calls

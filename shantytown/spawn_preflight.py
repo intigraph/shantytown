@@ -79,7 +79,8 @@ def _forgejo_writer_target(req, root, cfg, checkout):
 
     if not checkout:
         raise ValueError("no checkout")
-    env = {key: value for key, value in {**os.environ, **cfg.env}.items()
+    # An ambient controller URL or alias must never redirect a job credential.
+    env = {key: value for key, value in cfg.env.items()
            if key in (*FORGE_KEYS["URL"], *FORGE_KEYS["HOST_ALIASES"])}
     rec = dict(forge="forgejo", repo=req.repo, workspace=str(checkout))
     writer = forge_lifecycle.api(rec, None, environ=env)
@@ -138,6 +139,10 @@ def publication_readiness(req, *, api, root, checkout=None):
                 target = _forgejo_writer_target(req, root, cfg, checkout or req.checkout)
             except _TargetMismatch as error:
                 return str(error), None
+            except publication_text.Refused as error:
+                return "", str(error).removeprefix("publication refused: ") + " (writer readiness UNKNOWN)"
+            except (OSError, ValueError, RuntimeError, Refused, subprocess.SubprocessError):
+                return "", "Forgejo writer readiness UNKNOWN"
             publication_text.target_visibility(target, req.repo, forge=req.forge, configuration=cfg)
             if info.get("id") is not None and target.get("id") != info["id"]:
                 return "", "publication target identity UNKNOWN"
@@ -154,6 +159,6 @@ def publication_readiness(req, *, api, root, checkout=None):
         # No content exists yet, so this is not a content clearance.
     except publication_text.Refused:
         return '', 'target visibility or publication guard readiness UNKNOWN'
-    except (OSError, ValueError, RuntimeError, Refused, subprocess.SubprocessError):
+    except (OSError, ValueError, RuntimeError, Refused):
         return '', 'target visibility or publication guard readiness UNKNOWN'
     return '', None
