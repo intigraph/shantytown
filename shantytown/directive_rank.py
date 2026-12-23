@@ -88,7 +88,8 @@ def read_links(root, *, proof=None):
         raw = post(server.rstrip("/") + "/query",
                    json.dumps({"query": query}),
                    {"Content-Type": "application/json", "X-Quipu-Client": "st", **read_headers(), **seeds_reader.headers(server)},
-                   timeout=LINKS_TIMEOUT, max_bytes=MAX_BYTES)
+                   timeout=LINKS_TIMEOUT, max_bytes=MAX_BYTES,
+                   strict=seeds_reader.split())
     result = json.loads(raw)
     if seeds_reader.split():
         seeds_reader.check(result)

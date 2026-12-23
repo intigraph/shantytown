@@ -77,7 +77,7 @@ def test_schema_and_context(split, wire, monkeypatch):
 
 
 @pytest.mark.parametrize("bad", [{"partial": True}, {"truncated": True}, {"error": "refused"},
-                                 {"state": "PARTIAL"}, {"complete": False}])
+                                 {"state": "PARTIAL"}, {"has_more": True}, {"complete": False}])
 def test_incomplete_never_clears_schema(split, wire, bad):
     wire[1].update(result=False, **bad)
     with pytest.raises(ValueError):
@@ -145,3 +145,36 @@ def test_packaged_rank_matches_stored_v2():
     expected = str(template).replace(plate.SEEDS, "{namespace}").replace("<{board}>", "{board}")
     expected = re.sub(r"'(\{\w+\})'", r"\1", expected)
     assert Path(plate.__file__).with_name("seeds_rank.rq").read_text().strip() == expected.strip()
+
+
+def test_item_presence_uses_both_board_graphs_and_excludes_unrelated_data(split, monkeypatch):
+    from types import SimpleNamespace
+    from rdflib import Dataset, URIRef, Literal
+    from shantytown import seeds_item
+
+    data = Dataset()
+    for graph, name in [(PROOF.graph, "shared"), (PROOF.graph + "#seeds-ephemeral", "temporary"),
+                        ("urn:test:other", "unrelated")]:
+        data.graph(URIRef(graph)).add((URIRef(plate.SEEDS + "item/" + name),
+                                      URIRef(plate.SCHEMA + "identifier"), Literal(name)))
+
+    def read(server, request, **kwargs):
+        assert request.get_header("Authorization") == "Bearer fixture-reader"
+        payload = json.loads(request.data)
+        assert set(payload) == {"query", "verbose"}
+        rows = [{"item": str(row["item"])} for row in data.query(payload["query"])]
+        response = BytesIO(json.dumps(dict(EMPTY, count=len(rows), rows=rows)).encode())
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(quipu_read_budget, "open_read", read)
+    tracker = SimpleNamespace(prove_store=lambda: PROOF, timeout=2)
+    assert seeds_item.present_items(tracker, ["shared", "temporary", "unrelated"]) == {
+        "shared", "temporary"}
+
+
+def test_legacy_cursor_cannot_certify_split_projection(split):
+    with cache.projection_reads():
+        cache._projection_mark(("old", 7))
+        with pytest.raises(cache.StoreChanged):
+            cache.certify_projection(PROOF.quipu_url, [PROOF.graph], set(), set(), 2, None)

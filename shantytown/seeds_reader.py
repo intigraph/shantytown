@@ -41,6 +41,9 @@ def open_query(request, *, timeout):
 def check(result):
     if (not isinstance(result, dict) or result.get("error") or result.get("errors")
             or result.get("partial", False) is not False
+            or result.get("has_more", False) is not False
+            or result.get("refused", False) is not False
+            or result.get("unknown", False) is not False
             or result.get("truncated", False) is not False
             or result.get("complete", True) is not True
             or result.get("state", "COMPLETE") not in ("COMPLETE", "OK")
@@ -62,7 +65,7 @@ def rank_rows(server, params, *, timeout, limit):
     query = re.sub(r"\{(\w+)\}", lambda match: values[match[1]], template)
     raw = post(server.rstrip("/") + "/query", json.dumps({"query": query}),
                {"Content-Type": "application/json", "X-Quipu-Client": "st",
-                **read_headers(), **headers(server)}, timeout=timeout, max_bytes=512 * 1024)
+                **read_headers(), **headers(server)}, timeout=timeout, max_bytes=512 * 1024, strict=True)
     result = json.loads(raw)
     check(result)
     rows = _validate_query(result, query)["rows"]

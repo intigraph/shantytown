@@ -123,10 +123,8 @@ def _iri(value: str) -> str:
 
 def _query(proof, query: str, timeout: int, *, verbose: bool = False) -> dict:
     from .tend_read_reuse import query as reuse_query
-    if seeds_reader.split():
+    if verbose or seeds_reader.split():
         return _query_live(proof, query, timeout, verbose=verbose)
-    if verbose:
-        return _query_live(proof, query, timeout, verbose=True)
     return reuse_query(proof, query, timeout,
                        lambda: _query_live(proof, query, timeout))
 
@@ -184,7 +182,10 @@ def root_context_query(proof, query: str, timeout: int, *, verbose: bool = True)
     if verbose is not True:
         raise ValueError("ROOT context requires the verbose wire representation")
     if seeds_reader.split():
-        query = query.replace(" WHERE {", " FROM <urn:quipu:graph:root> WHERE {", 1)
+        select, where, pattern = query.partition(" WHERE {")
+        if not where:
+            raise ValueError("ROOT context query lacks an explicit dataset boundary")
+        query = select + " FROM <urn:quipu:graph:root>" + where + pattern
     with declared_query_identity("st-context-root", operation="root-context"):
         return _query_wire(proof, query, seeds_read_cache.projection_timeout(timeout),
                            verbose=True, declared_agent="st-context-root")
