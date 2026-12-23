@@ -606,16 +606,17 @@ include their start and exclude their end. Jobs include all observed spawns
 in the week plus jobs from the preceding two days with calls in the week.
 Spawn-time Seeds and Quipu context is counted separately for those jobs.
 
-Each call counts once in its job or crew row and once in each family it
-touches. The crew array includes separate `UNKNOWN` and `UNMATCHED-JOB`
-buckets. The latter counts job calls without a unique matching name and
-time interval in the observed records, including `ambiguous_job_calls`.
-It does not establish that the ledger lacks a record.
+Sum the `calls` fields in `jobs` and `crew`, then add `unattributed.calls`
+to get `calls.total`. Crew includes the `UNKNOWN` agent. The separate
+`UNATTRIBUTED` row counts calls and distinct job agents without a unique
+matching name and time interval, including `ambiguous_job_calls`. Family
+counts can overlap when one call touches several families.
 
 `reconciliation.balanced` checks arithmetic against an independent count in
 the same SQLite snapshot. Check `fully_reconciled` for attribution as well.
-It requires balance, a complete bounded ledger read and no unmatched or
-unknown agents. Ledger errors or scan limits make `ledger_coverage` partial.
+It requires balance, a complete ledger read and no unmatched or unknown
+agents. The weekly reader streams bounded records through the end of the
+ledger. An interrupted scan or invalid record makes `ledger_coverage` partial.
 Job counts then describe only the observed records. An unavailable store
 has a null `store_rows` and cannot establish a zero-call week. The command
 refuses weeks over 250,000 calls to bound memory for latency samples.

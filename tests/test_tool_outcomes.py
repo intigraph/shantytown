@@ -149,7 +149,11 @@ def test_weekly_totals_reconcile_to_job_records(emit, tmp_path):
     assert (a["role"], a["harness"], a["item"], a["verdict"]) == ("task", "claude", "demo-1", "done")
     assert a["usage"] == {"state": "known", "total_tokens": 1234}
     assert next(r for r in data["jobs"] if r["job"] == "eph-task-idle")["calls"] == 0
-    assert {r["agent"] for r in data["crew"]} == {"UNMATCHED-JOB", "dearing", "UNKNOWN"}
+    assert {r["agent"] for r in data["crew"]} == {"dearing", "UNKNOWN"}
+    missing = data["unattributed"]
+    assert (missing["agent"], missing["agents"], missing["calls"]) == ("UNATTRIBUTED", 1, 1)
+    assert (sum(r["calls"] for r in data["jobs"]) + sum(r["calls"] for r in data["crew"])
+            + missing["calls"] == data["calls"]["total"] == 4)
 
 
 def test_reconciliation_can_report_unbalanced(emit, tmp_path, monkeypatch):
@@ -209,7 +213,7 @@ def test_multi_family_calls_count_once_per_group(emit, tmp_path):
     for agent in ("eph-task-one", "eph-task-lost", "crew", "unknown"):
         emit(agent, "Bash", {"command": "cy recall && sd list"}, call=agent, response={})
     data = report(tmp_path, now=NOW, ledger=([job("eph-task-one")], {}))
-    groups = data["jobs"] + data["crew"]
+    groups = data["jobs"] + data["crew"] + [data["unattributed"]]
     assert data["calls"]["total"] == sum(g["calls"] for g in groups) == 4
     for family in ("camayoc", "seeds"):
         assert data["families"][family]["calls"] == 4
@@ -258,26 +262,50 @@ def test_reused_name_and_week_boundaries(tmp_path):
     prior.pop("ended_at")
     data = report(tmp_path, now=NOW, ledger=([prior, current], {}))
     assert data["reconciliation"]["ambiguous_job_calls"] == 2
+    assert data["unattributed"]["calls"] == 2
+    assert data["unattributed"]["agents"] == 1
+    assert data["crew"] == []
     assert data["denominators"]["calls_job_without_record"] == 2
     assert not data["reconciliation"]["fully_reconciled"]
 
 
-def test_bounded_ledger_cannot_prove_complete_attribution(emit, tmp_path, monkeypatch):
+def test_week_reads_past_snapshot_limits(emit, tmp_path, monkeypatch):
     from shantytown import job_economics
+    directory = tmp_path / "ephemeral"
+    directory.mkdir()
+    for i in range(4):
+        agent = f"eph-task-demo-{i}"
+        (directory / (agent + ".json")).write_text(json.dumps(job(agent, item_context="x" * 512)))
+        emit(agent, *CALLS["quipu"], call=str(i), response={})
+    monkeypatch.setattr(job_economics, "MAX_TOTAL", 1024)
+    monkeypatch.setattr(job_economics, "MAX_FILES", 3)
+    data = report(tmp_path, now=NOW)
+    assert data["reconciliation"]["ledger_read_errors"] == {}
+    assert data["reconciliation"]["fully_reconciled"]
+    assert [r["calls"] for r in data["jobs"]] == [1] * 4
+    assert data["injected_context"]["seeds"] == {"known": 4}
+
+
+def test_interrupted_ledger_marks_week_partial(emit, tmp_path, monkeypatch):
+    from shantytown import ephemeral
     directory = tmp_path / "ephemeral"
     directory.mkdir()
     agent = "eph-task-one"
     (directory / (agent + ".json")).write_text(json.dumps(job(agent)))
     emit(agent, *CALLS["quipu"], call="one", response={})
-    assert report(tmp_path, now=NOW)["reconciliation"]["fully_reconciled"]
-    monkeypatch.setattr(job_economics, "MAX_TOTAL", 1)
+    entries = ephemeral.ledger_entries
+
+    def interrupted(*args, **kwargs):
+        yield from entries(*args, **kwargs)
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(ephemeral, "ledger_entries", interrupted)
     data = report(tmp_path, now=NOW)
     rec = data["reconciliation"]
-    assert rec["ledger_read_errors"] == {"byte bound reached": 1}
+    assert rec["ledger_read_errors"] == {"ledger scan interrupted": 1}
     assert rec["ledger_coverage"] == "partial"
     assert rec["balanced"] and not rec["fully_reconciled"]
-    assert data["denominators"]["calls_job_without_record"] == 1
-    assert data["crew"][0]["agent"] == "UNMATCHED-JOB"
+    assert data["calls"]["total"] == data["jobs"][0]["calls"] == 1
 
 
 def test_missing_or_unreadable_store_is_not_a_balanced_week(tmp_path):

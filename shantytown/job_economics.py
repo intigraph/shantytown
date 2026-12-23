@@ -47,6 +47,23 @@ def read_ledger(directory, *, start=None, end=None):
         if not number(start) or not number(end) or not start < end:
             raise ValueError('require both finite spawn window bounds with start < end')
     records, errors, digest, retained = [], Counter(), hashlib.sha256(), 0
+    with closing(iter_ledger(directory, start=start, end=end, errors=errors,
+                             digest=digest, limit_scan=True)) as entries:
+        for rec, size in entries:
+            retained += size
+            if retained > MAX_TOTAL:
+                errors['byte bound reached'] += 1
+                break
+            records.append(rec)
+    return records, dict(errors), digest.hexdigest()
+
+
+def iter_ledger(directory, *, start, end, errors, digest=None, limit_scan=False):
+    """Yield one validated record and its byte size at a time.
+
+    Only the interactive economics snapshot needs a file and time cutoff.
+    Weekly joins must exhaust the directory, including archived records.
+    """
     started = time.monotonic()
     from .ephemeral import ledger_entries
 
@@ -55,7 +72,7 @@ def read_ledger(directory, *, start=None, end=None):
     # Hot and archived records (aegis-wye3.2), through the ledger module.
     with closing(ledger_entries(directory, since=start, on_error=note)) as entries:
         for index, (parent, name) in enumerate(entries):
-            if index >= MAX_FILES or time.monotonic() - started > 3:
+            if limit_scan and (index >= MAX_FILES or time.monotonic() - started > 3):
                 errors['scan bound reached'] += 1
                 break
             if not name or not name.startswith('eph-') or not name.endswith('.json'):
@@ -75,21 +92,17 @@ def read_ledger(directory, *, start=None, end=None):
                 rec = json.loads(data)
                 if not isinstance(rec, dict) or rec.get('name') != name[:-5]:
                     raise ValueError('record identity mismatch')
-                digest.update(name.encode() + b'\0' + data + b'\0')
+                if digest is not None:
+                    digest.update(name.encode() + b'\0' + data + b'\0')
                 if start is not None:
                     spawned = rec.get('spawned_at')
                     if not number(spawned):
                         raise ValueError('unclassifiable spawn timestamp')
                     if not start <= spawned < end:
                         continue
-                retained += len(data)
-                if retained > MAX_TOTAL:
-                    errors['byte bound reached'] += 1
-                    break
-                records.append(rec)
+                yield rec, len(data)
             except (OSError, ValueError, RecursionError):
                 errors['unreadable or invalid record'] += 1
-    return records, dict(errors), digest.hexdigest()
 
 
 def summarize(records, start, end, *, now, baselines=()):
