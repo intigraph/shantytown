@@ -51,6 +51,7 @@ loses work, so the default is the other one.
 """
 from __future__ import annotations
 
+from .operator_policy import QUIPU_REPO, normalize_label
 from .admin_wake_budget import Policy as AdminWakeBudget, parse as parse_admin_wake_budget
 
 import math
@@ -353,19 +354,19 @@ class OperatorPolicy:
 
     @property
     def needs_labels(self) -> frozenset:
-        return frozenset(f"needs-{h}" for h in self.handles)
+        return frozenset(normalize_label(f"needs-{h}") for h in self.handles)
 
     @property
     def decision_labels(self) -> frozenset:
-        return frozenset(f"decision-{h}" for h in self.handles)
+        return frozenset(normalize_label(f"decision-{h}") for h in self.handles)
 
     @property
     def blocked_labels(self) -> frozenset:
-        return frozenset(f"blocked:needs-{h}" for h in self.handles)
+        return frozenset(normalize_label(f"blocked:needs-{h}") for h in self.handles)
 
     @property
     def needs_decision_labels(self) -> frozenset:
-        return frozenset(f"needs-{h}-decision" for h in self.handles)
+        return frozenset(normalize_label(f"needs-{h}-decision") for h in self.handles)
 
     @property
     def directive_labels(self) -> tuple[str, ...]:
@@ -407,6 +408,8 @@ class OperatorPolicy:
 
     def canonical_repo(self, repo: str) -> str:
         folded = repo.casefold()
+        if folded == QUIPU_REPO:
+            return repo
         for old, new in self.repository_aliases:
             if old.casefold() == folded:
                 return new
@@ -1034,6 +1037,9 @@ def _operator(path: Path, tbl: dict, data: dict | None = None) -> OperatorPolicy
             type(k) is str and type(v) is str and _REPO_SLUG.fullmatch(k) and _REPO_SLUG.fullmatch(v)
             for k, v in aliases.items())):
         raise ConfigError(f"{path}: operator.repository_aliases must map owner/repo to owner/repo")
+    for key in aliases:
+        if key.casefold() == QUIPU_REPO:
+            raise ConfigError(f"{path}: operator.repository_aliases cannot redirect protected repository {key!r}")
     vocab = tbl.get("vocabulary_aliases", [])
     if (not isinstance(vocab, list) or not all(
             type(iri) is str and re.fullmatch(r"https?://[^\s<>\"{}|^`\\]+[#/]", iri) for iri in vocab)):

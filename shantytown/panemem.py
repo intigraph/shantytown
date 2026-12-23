@@ -545,7 +545,7 @@ def current_bytes(scope: str) -> int | None:
         return None
 
 
-def apply_to_scope(scope: str, lim: Limits) -> Applied:
+def apply_to_scope(scope: str, lim: Limits | JobLimits) -> Applied:
     """Set the ceiling on one scope. --runtime because a transient scope has no
     persistent unit file to write to; the setting lives as long as the scope,
     which is exactly as long as the pane."""
@@ -641,3 +641,49 @@ def bound_pane(pane_pid: int | str, launcher: str | None = None) -> Applied:
         return apply_to_scope(scope, lim)
     except Exception as e:                                  # pragma: no cover
         return Applied(False, scope, f"set-property raised: {e}")
+
+
+def byte_limit(value: str) -> int:
+    """systemd-style integer bytes or binary K/M/G/T units, excluding infinity."""
+    import re
+    match = re.fullmatch(r"([0-9]+)([KMGT]?)", value.upper())
+    if not match:
+        raise ValueError("expected bytes or a K/M/G/T size")
+    size = int(match[1]) * 1024 ** " KMGT".index(match[2] or " ")
+    if size >= 2**64 - 1:
+        raise ValueError("limit must be finite")
+    return size
+
+
+@dataclass(frozen=True)
+class JobLimits:
+    # Leave unrequested properties, including the deployment throttle, alone.
+    maximum: int | None
+    swap: int | None
+
+    def requested(self):
+        return {key: str(value) for key, value in
+                (("MemoryMax", self.maximum), ("MemorySwapMax", self.swap)) if value is not None}
+
+    def properties(self):
+        return [f"{key}={value}" for key, value in self.requested().items()]
+
+
+def cap_job(pid, limits: JobLimits) -> dict:
+    """Record even a failed read-back so a refused launch is diagnosable."""
+    if not pid:
+        raise ValueError("no job pane PID")
+    scope, why = resolve_pane_scope(pid)
+    if not scope:
+        raise ValueError(why)
+    if limits.maximum is not None:
+        current = current_bytes(scope)
+        if current is None or current >= limits.maximum:
+            raise ValueError("cannot prove MemoryMax exceeds current usage")
+    applied = apply_to_scope(scope, limits)
+    if not applied:
+        raise ValueError(applied.reason)
+    actual = read_back(scope)
+    expected = limits.requested()
+    observed = {key: actual.get(key) for key in expected}
+    return {"scope": scope, "requested": expected, "observed": observed, "verified": observed == expected}

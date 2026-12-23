@@ -2206,6 +2206,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = leaf("spawn", help="ephemeral agent for one job (review, merge, triage, task, apply), "
                             "managed by the administrator or a lead; docs/ephemeral-agents.md")
     sp_mode = sp.add_mutually_exclusive_group(required=True)
+    from .panemem import byte_limit
+    sp.add_argument("--memory-max", type=byte_limit, metavar="SIZE",
+                    help="require a verified whole-job MemoryMax in bytes or K/M/G/T")
+    sp.add_argument("--memory-swap-max", type=byte_limit, metavar="SIZE",
+                    help="require a verified whole-job MemorySwapMax (0 disables swap)")
     sp.add_argument("--max-context-k", type=int, metavar="N",
                     help="task context budget in thousands of tokens, subject to the harness ceiling")
     sp_mode.add_argument("--ephemeral", action="store_true",
@@ -6057,6 +6062,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     from . import ephemeral as eph
     from .protocols import Agent
     from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
+    maximum = getattr(a, "memory_max", None)
+    swap = getattr(a, "memory_swap_max", None)
+    if (maximum is not None or swap is not None) and (not a.ephemeral or maximum == 0):
+        print("  refused: memory limits require --ephemeral and a positive MemoryMax if set", file=sys.stderr)
+        return REFUSED
     requested_context = getattr(a, "max_context_k", None)
     if requested_context is not None and (not a.ephemeral or a.job != "task"):
         print("  refused: --max-context-k requires --ephemeral --job task", file=sys.stderr)
@@ -6115,7 +6125,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     return OK
                 message = {'kind': 'report', 'verdict': a.verdict, 'summary': _spawn_summary(a)}
                 if spec.get('request', {}).get('job') == 'review' and a.verdict in ('approve', 'request-changes'):
-                    from . import job_review
+                    from . import job_review, review_scope
+                    # The protected UID cannot read the controller's item snapshot.
+                    if any(line.strip() == review_scope.OUT for line in message["summary"].splitlines()):
+                        review_scope.validate(a.verdict, message["summary"])
                     message['review'] = job_review.write(spec, a.verdict, a.head, a.evidence)
                 job_launch.mailbox_call(spec, digest, 'submit', message)
                 print(f"queued result for {spec['principal']}; controller delivery and teardown pending")
@@ -6277,6 +6290,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             summary = _spawn_summary(a)
             if not summary.strip():
                 raise eph.Refused("--report needs a nonempty summary; use --summary '<summary>' directly")
+            if job.get("review_scope") and a.verdict in ("approve", "request-changes"):
+                from . import review_scope
+                try:
+                    review_scope.validate(a.verdict, summary)
+                except ValueError as error:
+                    raise eph.Refused(str(error)) from None
             # Signing receipts and transport errors belong only on the item.
             findings = summary
             evidence = a.evidence
@@ -6542,6 +6561,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                               checkout=old.get("checkout"), head=old.get("head"),
                               request_id=old.get("request_id"), track=old.get("track"), forge=old.get("forge", "github"),
                               recruit=old.get("recruit"),
+                              memory_max=old.get("memory_max"), memory_swap_max=old.get("memory_swap_max"),
                               max_context_k=old["max_context_k"] if old.get("max_context_k_overridden") else None)
             # A newly lowered ceiling must leave a live original running.
             eph.context_budget(req, policy, old["harness"])
@@ -6564,7 +6584,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused("use --ref for apply")
             head, request_id = a.head, None
             req = eph.Request(job=a.job, item=a.item, harness=a.harness, repo=a.pr_repo,
-                              max_context_k=requested_context,
+                              max_context_k=requested_context, memory_max=maximum, memory_swap_max=swap,
                               pr=a.pr, checkout=str(a.checkout) if a.checkout else None,
                               head=a.apply_ref if a.job == "apply" else head, request_id=request_id,
                               limit=getattr(a, "limit", None), tags=getattr(a, "tags", None),
@@ -7077,9 +7097,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # Admission may have picked another harness than the default.
                 read_only_job.require_enforceable(rec["harness"], unattended=unattended)
                 rec["read_only"] = True
+            from . import review_scope
+            if req.job == "review":
+                rec.update(review_scope.brief(snapshot))
             if findings:
                 rec["review_findings"] = [
-                    {"head": r.get("head"), "summary": r["result"].get("summary")}
+                    {"head": r.get("head"), "summary": review_scope.repair_summary(r)}
                     for r in sorted(findings, key=lambda r: r.get("ended_at") or 0)]
             if preflight_overrides:
                 rec["preflight_overrides"] = dict(preflight_overrides)
@@ -7449,11 +7472,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_end(a, rec['name'], 'failed', a._startup_failure,
                            'launch refused', detached=False)
                 return rc
+        a._job_memory = req.memory_fields()
         a._bound_launch = rec if group else None
         try:
             rc = _launch(a, card, panes, _runtime(a, panes))
         finally:
             a._bound_launch = None
+            a._job_memory = None
         started = rec.get("bound_haul", {}).get("started")
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
         if not started and rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
@@ -9630,6 +9655,7 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
         for flag, key in (("--repo", "repo"), ("--pr", "pr"), ("--checkout", "checkout"),
                           ("--harness", "harness"), ("--head", "head"), ("--track", "track"),
                           ("--max-context-k", "max_context_k"),
+                          ("--memory-max", "memory_max"), ("--memory-swap-max", "memory_swap_max"),
                           ("--despite-live", "despite_live"),
                           ("--despite-blocker", "despite_blocker")):
             if key == "harness" and eph.automatic_task(ticket):
@@ -9734,6 +9760,9 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         verified = False
                         if 'review' in result:
                             try:
+                                if rec.get("review_scope"):
+                                    from . import review_scope
+                                    review_scope.validate(verdict, summary)
                                 spec, digest = job_launch.load(rec['name'])
                                 if rec['uid_binding'] == {'uid': spec['uid'], 'sha256': digest}:
                                     verified = job_review.confirmed(spec, result)
@@ -10471,6 +10500,28 @@ def _eph_refused():
     return Refused
 
 
+def _verify_job_memory(a, card, panes, session):
+    requested = getattr(a, "_job_memory", None)
+    if not requested:
+        return OK
+    import subprocess
+    from . import ephemeral as eph, panemem
+    try:
+        limits = panemem.JobLimits(requested.get("memory_max"), requested.get("memory_swap_max"))
+        result = panemem.cap_job(panes.pane_pid(session), limits)
+        with eph.lock(a.root):
+            job = eph.read(a.root, card.name)
+            if not job or job.get("state") != eph.LAUNCHING:
+                raise ValueError("launch record changed")
+            job["memory_scope"] = result
+            eph.write(a.root, job)
+        if not result["verified"]:
+            raise ValueError(f"read-back mismatch {result['observed']}")
+    except (AttributeError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        return _launch_refused(a, f"job memory cap unproved: {error}")
+    return OK
+
+
 def _launch(a, card, panes, runtime, *, dry_run: bool = False,
             window_restore: bool = False, reuse_session: bool = False) -> int:
     # Preserve the early quiet-time refusal even for callers without a card.
@@ -10760,6 +10811,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                 offload.prepare(Path(signal_path), panes, session)
         except (OSError, ValueError, config.ConfigError, subprocess.SubprocessError) as exc:
             return _launch_refused(a, f"offload preparation failed: {exc}")
+    if (refused := _verify_job_memory(a, card, panes, session)) != OK:
+        return refused
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)
     from .roster_events import mutation

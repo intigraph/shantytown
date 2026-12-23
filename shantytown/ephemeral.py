@@ -1046,6 +1046,13 @@ class Request:
     tags: str | None = None
     max_context_k: int | None = None
     bound_members: tuple[str, ...] = ()
+    memory_max: int | None = None
+    memory_swap_max: int | None = None
+
+    def memory_fields(self):
+        return {key: value for key, value in (("memory_max", self.memory_max),
+                                              ("memory_swap_max", self.memory_swap_max))
+                if value is not None}
 
 
 def context_budget(req: Request, policy, harness: str) -> int:
@@ -1475,6 +1482,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "max_turns": max_turns, "max_context_k": budget,
         "max_context_k_overridden": req.max_context_k is not None,
         "pool_max_context_k": policy.max_context_k,
+        **req.memory_fields(),
         **({"bound_members": list(req.bound_members)} if req.bound_members else {}),
         **compact_fields(req, harness),
         "turns": 0, "state": LAUNCHING, "attempt": attempt, "retry_of": retry_of,
@@ -1558,6 +1566,7 @@ def ticket_for(req: Request, *, harness: str, priority: int | None,
                token: Callable[[], str] = lambda: secrets.token_hex(6)) -> dict:
     return {
         "id": f"{TICKET_PREFIX}{token()}", "job": req.job, "item": req.item,
+        **req.memory_fields(),
         **({"bound_members": list(req.bound_members)} if req.bound_members else {}),
         **compact_fields(req, harness),
         **({"max_context_k": req.max_context_k} if req.max_context_k is not None else {}),
@@ -3866,7 +3875,9 @@ Record the exact head. Inspect commit files, patches and authors; incomplete evi
 Never push, merge or edit the branch. Report once with --head <reviewed-sha> and --verdict approve|request-changes.
 The controller posts the verdict. Landing uses the native forge helper, which independently verifies readiness."""
     if rec["job"] == "review":
-        job_prompt += "\n\n" + _STACK_BOUNDARY_REVIEW
+        from . import review_scope
+        fields["scope_brief"] = review_scope.prompt(rec)
+        job_prompt += "\n\n" + _STACK_BOUNDARY_REVIEW + "{scope_brief}"
     custom = job_verdicts(rec) != VERDICTS
     if custom:
         job_prompt += (f"\nThis job's configured verdicts are {fields['verdicts']}; they replace "
@@ -5583,6 +5594,7 @@ def _usage_ticket(rec):
     req = Request(job=rec["job"], item=rec["item"], repo=rec.get("repo"),
                   pr=rec.get("pr"), forge=rec["forge"], checkout=rec.get("checkout"),
                   head=rec.get("head"), track=rec.get("track"),
+                  memory_max=rec.get("memory_max"), memory_swap_max=rec.get("memory_swap_max"),
                   max_context_k=rec["max_context_k"] if rec.get("max_context_k_overridden") else None)
     now = rec["ended_at"]
     reset = rec.get("usage_limit", {}).get("reset_at")

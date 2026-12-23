@@ -756,7 +756,7 @@ class SdTracker(BrTracker):
 
         def exact():
             row = self.stranded_read(identifier)
-            labels = {str(label).strip().lower() for label in row.get('labels') or []}
+            labels = {operator_policy.normalize_label(str(label)) for label in row.get('labels') or []}
             if (row.get('id') != identifier or row.get('title') != 'P0 orphaned duty: ' + ident
                     or row.get('description') != description or 'orphaned-duty' not in labels
                     # Any configured ASK label is an operator intervention.

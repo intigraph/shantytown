@@ -38,6 +38,8 @@ import sys
 import urllib.request
 from pathlib import Path
 
+from .operator_policy import normalize_label
+
 REACTION = "reaction-workitem-unblocked"     # local name in the deployment ontology
 # A label that says something OTHER than a bead dependency holds the bead: a
 # human decision (decision-<operator>, needs-human), access, an external party, or a
@@ -142,8 +144,8 @@ def classify(detail: dict) -> tuple[str, str]:
     if still_open:
         return "mismatch", f"br still shows open blocker(s) {', '.join(still_open)}"
     held = sorted(l for l in _labels(detail)
-                  if l != BEAD_BLOCK_LABEL and l not in TOPIC_LABELS
-                  and HOLDING_LABEL.match(l))
+                  if (name := normalize_label(l)) != BEAD_BLOCK_LABEL and name not in TOPIC_LABELS
+                  and HOLDING_LABEL.match(name))
     if status == "deferred" or detail.get("defer_until") or held:
         why = []
         if status == "deferred" or detail.get("defer_until"):

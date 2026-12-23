@@ -313,6 +313,8 @@ ignore_handles = ["review"]  # handles in stored labels/titles that are not the 
 handle_aliases = ["op"]      # further names of the SAME operator; read, never written
 ```
 
+A protected repository cannot be a key in `repository_aliases`. Operator decision labels use Unicode case folding for comparisons.
+
 `handle_aliases` gives one operator a second name without a second operator.
 Every reader that matches the operator's handle accepts `name` or any alias:
 `needs-<alias>`/`decision-<alias>`/`blocked:needs-<alias>`/`needs-<alias>-decision`

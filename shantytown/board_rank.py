@@ -128,7 +128,7 @@ def _open_blocker_count(row, by_id):
 
 
 def _fact_band(row, item, rows, proposals, by_id, now):
-    labels = set(row['labels'])
+    labels = {operator_policy.normalize_label(label) for label in row['labels']}
     count = _open_blocker_count(row, by_id)
     item['open_blocker_count'] = count
     stale = sorted(label for label in labels
