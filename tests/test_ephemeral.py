@@ -5506,7 +5506,7 @@ def test_pressure_batch_counts_hourly_receipts_and_rotates(tmp_path, monkeypatch
     jobs = [dict(name=f'eph-task-{i:06d}', state=eph.DONE, worktree_of='repo',
                  workspace=str(tmp_path), torn_down_at=now - 864000,
                  last_reap_at=0 if i == 0 else now - 5) for i in range(4)]
-    monkeypatch.setattr(eph, 'records', lambda root: jobs)
+    monkeypatch.setattr(eph, 'records', lambda root, **kw: jobs)
     monkeypatch.setattr(eph, 'PRESSURE_BATCH', 2)
     def reap(root, rec, trigger, **kwargs):
         rec['last_reap_at'] = kwargs['now']
@@ -6309,3 +6309,60 @@ def test_usage_limit_drain_preserves_attempt_and_priority(store, monkeypatch):
     replacement, = eph.live(root)
     assert replacement["attempt"] == 2
     assert replacement["priority"] == 0
+
+
+@pytest.mark.parametrize("unsafe", ["hardlink", "symlink", "foreign", "invalid", "mismatch"])
+def test_spawn_floor_skips_unsafe_and_repairs_legacy(tmp_path, monkeypatch, capsys, unsafe):
+    from shantytown import disk, event_cleanup, fleet_storage
+
+    root = tmp_path / "state"
+    names = ["eph-task-first", "eph-task-old", "eph-task-next"]
+    for i, name in enumerate(names):
+        tree = tmp_path / name
+        tree.mkdir()
+        _rec(root, name=name, state=eph.DONE, workspace=str(tree),
+             worktree_of=str(tmp_path), torn_down_at=i + 1)
+    bad, legacy, good = [eph.record_path(root, name) for name in names]
+    legacy.chmod(0o664)
+    bad.chmod(0o666)
+    if unsafe == "hardlink":
+        os.link(bad, tmp_path / "alias")
+    elif unsafe == "symlink":
+        bad.symlink_to(bad.rename(tmp_path / "target"))
+    elif unsafe == "foreign":
+        original, inode = os.fstat, bad.stat().st_ino
+
+        def foreign_stat(fd):
+            meta = original(fd)
+            if meta.st_ino == inode:
+                return types.SimpleNamespace(st_mode=meta.st_mode, st_nlink=1, st_uid=os.geteuid() + 1)
+            return meta
+        monkeypatch.setattr(os, "fstat", foreign_stat)
+    elif unsafe == "invalid":
+        bad.write_text("{")
+    else:
+        bad.write_text(json.dumps(dict(json.loads(bad.read_text()), name=names[2])))
+    before = bad.read_bytes()
+    touched = []
+
+    def cleanup(root, name, trees, **kwargs):
+        touched.append(name)
+        return []
+
+    monkeypatch.setattr(event_cleanup, "cleanup", cleanup)
+    monkeypatch.setattr(fleet_storage, "event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: None)
+    monkeypatch.setattr(eph, "SWEEP_BATCH", 1)
+    monkeypatch.setattr(eph, "PRESSURE_BATCH", 2)
+    monkeypatch.setattr(disk.shutil, "disk_usage",
+                        lambda p: types.SimpleNamespace(free=disk.GB, total=500 * disk.GB))
+    policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
+    cli._spawn_floor_reap(types.SimpleNamespace(root=root), policy)
+    assert touched == names[1:]
+    assert bad.read_bytes() == before and bad.stat().st_mode & 0o022 == 0o022
+    assert not legacy.stat().st_mode & 0o022
+    assert json.loads(good.read_text())["last_reap_at"]
+    assert disk.read(policy, root).state == disk.LOW
+    lines = capsys.readouterr().err.splitlines()
+    assert sum(bad.name in line and "skipped" in line for line in lines) == 1
+    assert sum(legacy.name in line and "repaired" in line for line in lines) == 1

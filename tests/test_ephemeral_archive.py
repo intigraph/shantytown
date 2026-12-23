@@ -349,3 +349,18 @@ def test_archived_change_requests_count_towards_automatic_limit(root):
     assert pr_events.change_rounds(history, "it-1") == 3
     assert pr_events.change_rounds(history, "other", target) == 3
     assert pr_events.change_rounds(history, "other", ("forgejo", "o/r", 7)) == 0
+
+
+def test_archive_skips_unsafe_before_batch_and_repairs_only_on_move(root, capsys):
+    _job(root, "eph-review-bad")
+    _job(root, "eph-review-old")
+    bad = eph.record_path(root, "eph-review-bad")
+    (root / "alias").hardlink_to(bad)
+    old = eph.record_path(root, "eph-review-old")
+    old.chmod(0o666)
+    arc.archive_pass(root, NOW, dry_run=True)
+    assert old.stat().st_mode & 0o022
+    arc.archive_pass(root, NOW, batch=1)
+    assert bad.exists() and not old.exists()
+    assert eph.record_path(root, "eph-review-old").stat().st_mode & 0o777 == 0o644
+    assert bad.name in capsys.readouterr().err

@@ -271,22 +271,69 @@ def _ledger_directory(root, directory, *, create=False):
         os.close(fd)
 
 
-def _trusted_file(meta):
+def _trusted_file(meta, *, allow_legacy_mode=False):
     if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
-            or meta.st_nlink != 1 or meta.st_mode & 0o022):
+            or meta.st_nlink != 1 or (not allow_legacy_mode and meta.st_mode & 0o022)):
         raise Refused("unsafe ledger record")
 
 
-def _read_record(root, path, *, trusted=False):
+def _validate_ended(path, rec):
+    # Never let one file nominate another job for cleanup or a receipt.
+    if (not isinstance(rec, dict) or rec.get("name") != path.stem
+            or not is_ephemeral_name(path.stem) or rec.get("state") != DONE):
+        raise Refused("invalid ended job")
+    for key in ("result", "shuttle_run", "report_evidence"):
+        if rec.get(key) is not None and not isinstance(rec[key], dict):
+            raise Refused("invalid job metadata")
+    for value in (rec.get("torn_down_at"), rec.get("last_reap_at"), (rec.get("result") or {}).get("at")):
+        if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+            raise Refused("invalid job timestamp")
+    if not isinstance(rec.get("reaps", []), list) or not isinstance(rec.get("worktrees", []), list):
+        raise Refused("invalid job history")
+    for entry in [rec, *rec.get("worktrees", [])]:
+        if not isinstance(entry, dict):
+            raise Refused("invalid worktree")
+        for key in ("workspace", "worktree_of"):
+            value = entry.get(key)
+            if value is not None and (not isinstance(value, str) or "\0" in value):
+                raise Refused("invalid worktree path")
+
+
+@contextmanager
+def _open_record(root, path):
     with _ledger_directory(root, path.parent) as directory:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(fd) as stream:
             meta = os.fstat(fd)
-            if trusted:
-                _trusted_file(meta)
             if not stat.S_ISREG(meta.st_mode):
                 raise OSError("not a ledger file")
-            return json.load(stream)
+            yield stream, meta
+
+
+def _read_record(root, path, *, trusted=False):
+    with _open_record(root, path) as (stream, meta):
+        if trusted:
+            _trusted_file(meta)
+        return json.load(stream)
+
+
+def _read_ended(root, path, *, repair=False):
+    """Scan without mutation. Only a locked re-read can adopt a legacy mode."""
+    with _open_record(root, path) as (stream, meta):
+        _trusted_file(meta, allow_legacy_mode=True)
+        rec = json.load(stream)
+        if not repair and isinstance(rec, dict) and rec.get("state") in (LAUNCHING, LIVE, ENDING):
+            return None
+        _validate_ended(path, rec)
+        if repair and meta.st_mode & 0o022:
+            if not lock_held(root):
+                raise Refused("ledger repair requires lock")
+            mode = stat.S_IMODE(meta.st_mode)
+            os.fchmod(stream.fileno(), mode & ~0o022)
+            _trusted_file(os.fstat(stream.fileno()))
+            print(f"ledger: repaired {path.name} mode {mode:04o} -> {mode & ~0o022:04o}",
+                  file=sys.stderr)
+        return rec
 
 
 def _write_record(root, path, data):
@@ -452,7 +499,14 @@ def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
         return ensure(shared, name)
 
 
-def records(root, *, include_archive: bool = False, where=None) -> list[dict]:
+_RECORD_ERRORS = (OSError, ValueError, Refused, OverflowError, RecursionError)
+
+
+def _skip_record(path, error):
+    print(f"ledger: skipped {path.name!r} ({type(error).__name__})", file=sys.stderr)
+
+
+def records(root, *, include_archive: bool = False, where=None, ended=False) -> list[dict]:
     """Hot ledger records: every job not yet archived (aegis-wye3.2).
 
     History readers pass include_archive=True. `where(row)` then narrows the
@@ -463,9 +517,12 @@ def records(root, *, include_archive: bool = False, where=None) -> list[dict]:
         if p.name.endswith(BINDING_SUFFIX):
             continue
         try:
-            out.append(_read_record(root, p))
-        except (OSError, ValueError):
-            continue
+            rec = _read_ended(root, p) if ended else _read_record(root, p)
+            if isinstance(rec, dict):
+                out.append(rec)
+        except _RECORD_ERRORS as error:
+            if ended:
+                _skip_record(p, error)
     if include_archive:
         from .ephemeral_archive import archived_records
         hot = {r.get("name") for r in out}
@@ -5763,6 +5820,9 @@ def _ended_trees(rec: dict) -> list[str]:
 
 def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | None:
     """One ended job's cleanup, receipted on its ledger record."""
+    # Recheck under lock before any destructive work, not just at receipt time.
+    with lock(root):
+        rec = _read_ended(root, _path(root, rec["name"]), repair=True)
     entry = rec.get("shuttle_run") or {}
     if "registration" in entry and not entry.get("destroyed"):
         _destroy_run(root, rec["name"])
@@ -5777,11 +5837,12 @@ def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | Non
     receipt = dict(at=now, trigger=trigger, bytes=sum(r.get("bytes", 0) for r in rows),
                    removed=[r["path"] for r in rows if r.get("bytes")])
     with lock(root):
-        current = read(root, rec["name"])
-        if current is not None and current.get("state") == DONE:
-            current["last_reap_at"] = now
-            current.setdefault("reaps", []).append(receipt)
-            write(root, current)
+        path = _path(root, rec["name"])
+        current = _read_record(root, path, trusted=True)
+        _validate_ended(path, current)
+        current["last_reap_at"] = now
+        current.setdefault("reaps", []).append(receipt)
+        write(root, current)
     # Older receipts can name comment ranges, which are not tracker IDs.
     evidence = (current or rec).get("report_evidence") or {}
     target = evidence.get("item") if evidence.get("kind") == "child" else rec.get("item")
@@ -5805,7 +5866,7 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     from . import disk
     now = time.time() if now is None else now
     deadline = time.monotonic() + PRESSURE_BUDGET_S
-    ended = sorted((r for r in records(root)
+    ended = sorted((r for r in records(root, ended=True)
                     if r.get("state") == DONE and r.get("worktree_of") and _ended_trees(r)),
                    key=lambda r: r.get("torn_down_at") or 0)
     out = []
@@ -5815,10 +5876,19 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
                   if (retain_until(r) is None or now >= retain_until(r))
                   and now - (r.get("last_reap_at") or 0) >= SWEEP_INTERVAL_S),
                  key=lambda r: (r.get("last_reap_at") or 0, r.get("torn_down_at") or 0))
-    for rec in due[:SWEEP_BATCH]:
-        if time.monotonic() >= deadline:
+    attempted = set()
+
+    def attempt(rec, trigger):
+        attempted.add(rec["name"])
+        try:
+            out.append(_reap(root, rec, trigger, git=git, busy=busy, now=now))
+        except _RECORD_ERRORS as error:
+            _skip_record(_path(root, rec["name"]), error)
+
+    for rec in due:
+        if len(out) >= SWEEP_BATCH or time.monotonic() >= deadline:
             break
-        out.append(_reap(root, rec, "sweep", git=git, busy=busy, now=now))
+        attempt(rec, "sweep")
 
     def pressured():
         reading = disk.read(policy, root, usage=usage)
@@ -5832,7 +5902,6 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     reading = pressured()
     if reading is None:
         return out
-    swept = {r["name"] for r in out}
     dev = _device(reading.path)
 
     def order(rec):
@@ -5842,11 +5911,11 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     for rec in candidates:
         if len(out) >= PRESSURE_BATCH or time.monotonic() >= deadline:
             break
-        if rec["name"] in swept or not _ended_trees(rec):
+        if rec["name"] in attempted or not _ended_trees(rec):
             continue
         if _fruitless_recently(rec, now):
             continue
-        out.append(_reap(root, rec, "pressure", git=git, busy=busy, now=now))
+        attempt(rec, "pressure")
         reading = pressured()
         if reading is None:
             return out
