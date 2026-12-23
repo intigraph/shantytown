@@ -470,7 +470,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
         result.reason = "pool full; nothing read"
         return _observe(root, result, now, "full", log)
     if hold := disk_hold():
-        result.reason = f"held by the disk floor ({hold}); nothing read"
+        result.reason = f"held by the {'disk floor' if hold.startswith('disk') else 'host'} ({hold}); nothing read"
         return _observe(root, result, now, "held", log)
     try:
         rows = read_ready()

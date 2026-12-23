@@ -669,6 +669,37 @@ class JobLimits:
         return [f"{key}={value}" for key, value in self.requested().items()]
 
 
+@dataclass(frozen=True)
+class JobWeight:
+    weight: int
+
+    def properties(self):
+        return [f"CPUWeight={self.weight}"]
+
+
+def weigh_job(pid, weight: int) -> Applied:
+    """Lower one job pane's share of a busy host, and read it back.
+
+    Weight only matters under contention: an idle host still gives the job every
+    CPU. Never raises and never refuses a launch, because an unweighted job is slower for
+    others, not unsafe."""
+    try:
+        scope, why = resolve_pane_scope(pid)
+        if not scope:
+            return Applied(False, None, why)
+        applied = apply_to_scope(scope, JobWeight(weight))
+        if not applied:
+            return applied
+        r = subprocess.run(["systemctl", "--user", "show", scope, "-p", "CPUWeight", "--value"],
+                           capture_output=True, text=True)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+        return Applied(False, None, f"{type(e).__name__}: {e}")
+    got = r.stdout.strip()
+    if r.returncode or got != str(weight):
+        return Applied(False, scope, f"read-back CPUWeight={got or 'unreadable'}")
+    return Applied(True, scope, "ok")
+
+
 def cap_job(pid, limits: JobLimits) -> dict:
     """Record even a failed read-back so a refused launch is diagnosable."""
     if not pid:
