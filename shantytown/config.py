@@ -181,6 +181,7 @@ class Ephemeral:
     # second recruiter beside Chaski's ready-work condition and launched jobs
     # nobody's condition had fired for. `recruit = true` opts back in.
     recruit: bool = False
+    ready_hauls: bool = field(default=False, kw_only=True)
     recruit_max_priority: int | None = None
     recruit_reserve: int = 0
     mini: dict = field(default_factory=dict)
@@ -1842,7 +1843,10 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
     values['recruit'] = recruit
     pool = _table(path, tbl, "pool")
-    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve"})
+    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve", "ready_hauls"})
+    values["ready_hauls"] = pool.get("ready_hauls", False)
+    if type(values["ready_hauls"]) is not bool:
+        raise ConfigError(f"{path}: ephemeral.pool.ready_hauls must be boolean")
     reserve = pool.get("reserve", 0)
     if type(reserve) is not int or reserve < 0:
         raise ConfigError(f"{path}: ephemeral.pool.reserve must be a nonnegative integer")

@@ -777,6 +777,17 @@ and items with no single `repo:owner/name` label are skipped. Claude takes the
 work while its governor admits; Codex takes P0 and P1 work when Claude is
 refused. Left on by default, the drain was a second recruiter beside Chaski and
 launched jobs no Chaski condition had fired for.
+
+Set `ready_hauls = true` in `[ephemeral.pool]` to accept grouped Chaski
+ready-work events for existing Seeds hauls. The default is false. This requires
+`sd ready --hauls --json`, attended writable tasks and publish-first enabled.
+The ranked pool and ordinary events use the same grouped view to avoid taking
+members individually. Only a grouped event can recruit a haul. One ticket
+reserves its members using the first member’s priority and the planned harness
+and context window. Launch checks the current group again before starting.
+Turning the option off prevents queued grouped events from starting. Running
+hauls retain their usual handoff and yield rules.
+
 In `[ephemeral.pool]`, `recruit_max_priority` accepts an integer from 0 to 4.
 Set it to 0 for P0 recruits only or 1 for P0 and P1. Omit it for no ceiling.
 The same table accepts `reserve`, a nonnegative number of slots withheld from

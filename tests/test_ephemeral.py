@@ -6783,6 +6783,22 @@ def test_bound_haul_queue_uses_first_member(bound_store, monkeypatch):
     assert not launched and sd.calls == [("show",)]
 
 
+@pytest.mark.parametrize("queued", [True, False])
+def test_despite_live_never_overrides_a_reserved_haul_member(bound_store, capsys, queued):
+    root, _, launched, _ = bound_store  # ready_hauls is at its default, off
+    if queued:
+        assert _st(root, "--pool", "pause") == cli.OK
+    assert _bound_spawn(root) == cli.OK
+    assert len(eph.tickets(root)) == queued and len(launched) == (not queued)
+    if queued:
+        assert _st(root, "--pool", "resume") == cli.OK
+    capsys.readouterr()
+    before = eph.tickets(root), eph.live(root)
+    assert _task(root, "it-b", "--despite-live", "parallel slice") == cli.REFUSED
+    assert "bound haul member already reserved" in capsys.readouterr().err
+    assert (eph.tickets(root), eph.live(root)) == before
+
+
 def test_bound_haul_leaves_single_item_prompt_alone(bound_store, capsys):
     root, _, _, sd = bound_store
     assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-a",
@@ -6930,10 +6946,11 @@ def test_bound_haul_yield(running_haul, monkeypatch, capsys, unknown):
         assert _st(root, "--report", "--member", "it-b", "--begin-member") == cli.REFUSED
 
 
-def _committed_haul_member(bound_store, monkeypatch, challenger, *, existing=False, reject=False):
+def _committed_haul_member(bound_store, monkeypatch, challenger, *, existing=False, reject=False,
+                           queued=False):
     from shantytown import pr_preflight, publication_text
     root, panes, _, tracker = bound_store
-    assert _bound_spawn(root) == cli.OK
+    assert (_st(root, "--drain") if queued else _bound_spawn(root)) == cli.OK
     rec, = eph.live(root)
     name, ws = rec["name"], rec["workspace"]
     panes.verified_actor = name
@@ -7156,3 +7173,263 @@ def test_bound_haul_active_checkpoint(running_haul, monkeypatch):
     assert ended["deadline"] == rec["deadline"]
     assert ended["max_turns"] == rec["max_turns"]
     assert ended["max_context_k"] == rec["max_context_k"]
+
+
+@pytest.fixture
+def ready_haul(bound_store, monkeypatch):
+    from collections import Counter
+    from dataclasses import replace
+    from shantytown import pr_events as pe
+    root, _, launched, sd = bound_store
+    path = root / "shantytown.toml"
+    path.write_text(path.read_text() + "\n[ephemeral.pool]\nready_hauls = true\n")
+    for index, key in enumerate(sd.items):
+        sd.items[key] = replace(sd.items[key], revision=index + 1, labels=("repo:o/n",))
+    members = [dict(id="it-a", revision=1), dict(id="it-b", revision=2)]
+    ev = pe.parse(json.dumps(dict(item="it-h", revision=3, bound_members=members, repo="o/n",
+                                  reason="ready-work", job="task", pr=None,
+                                  observed_at="2026-01-01T00:00:00Z",
+                                  event_id=pe.ready_haul_id("it-h", 3, members))))
+    common = dict(status="open", labels=["repo:o/n"], assignee=None, rank="1.5")
+    sd.rows = [dict(common, id="it-h", issue_type="haul", revision=3, priority=0,
+                    bound_members=[dict(common, **m, issue_type="task", parent="ep-1", priority=i)
+                                   for i, m in enumerate(members)])]
+
+    def ready():
+        sd.calls.append(("ready",))
+        return sd.rows
+
+    sd.ready_hauls = ready
+    monkeypatch.setattr(cli, "_recruit_forge_reader", lambda *_: (lambda _: "github", lambda _: []))
+    monkeypatch.setattr(cli, "_spawn_admits", lambda *_a, **_k: lambda h: h == "codex")
+    monkeypatch.setattr(cli, "_spawn_balance", lambda *_: None)
+
+    def deliver():
+        args = types.SimpleNamespace(root=root, dry_run=False)
+        return cli._drain_ready_work(args, pe, ev, {}, Counter(), {})
+
+    return root, launched, sd, deliver
+
+
+def test_ready_haul_replay_and_restart(ready_haul):
+    from shantytown import recruit
+    root, launched, sd, deliver = ready_haul
+    assert deliver()
+    ticket, = eph.tickets(root)
+    assert ticket["item"] == "it-h" and ticket["bound_members"] == ["it-a", "it-b"]
+    assert ticket["priority"] == 0 and ticket["max_context_k"] == 258
+    assert ticket["harness"] == "codex" and not eph.automatic_task(ticket)
+    assert recruit.claimed(root) == {"it-h", "it-a", "it-b"}
+    # Simulate a delivery replay after the ticket write but before settlement.
+    assert deliver()
+    assert eph.tickets(root) == [ticket]
+    sd.wait = "busy"
+    assert _st(root, "--drain") == cli.OK
+    retry, = eph.tickets(root)
+    assert retry["ready_haul"] == ticket["ready_haul"] and not launched
+    sd.wait = None
+    assert _st(root, "--drain") == cli.OK
+    rec, = eph.live(root)
+    assert rec["request_id"] == ticket["request_id"]
+    assert recruit.claimed(root) == {"it-h", "it-a", "it-b"}
+    assert len(launched) == 1 and sd.calls.count(("ready",)) >= 3
+    assert [c[0] for c in sd.calls].count("start") == 1
+    assert not eph.tickets(root)
+
+
+@pytest.mark.parametrize("change", ["blocked", "stale", "absent", "unknown", "repo", "held",
+                                    "owner", "duplicate", "plan", "disabled", "unattended"])
+def test_ready_haul_refuses_changed_launch(ready_haul, change):
+    root, launched, sd, deliver = ready_haul
+    assert deliver()
+    head = sd.rows[0]["bound_members"][0]
+    if change == "blocked":
+        head["open_blockers"] = ["it-z"]
+    elif change == "stale":
+        head["revision"] += 1
+    elif change == "absent":
+        sd.rows = []
+    elif change == "unknown":
+        sd.rows = None
+    elif change == "repo":
+        head["labels"] = ["repo:o/x"]
+    elif change == "held":
+        head["labels"] = ["repo:o/n", "hold"]
+    elif change == "owner":
+        head["assignee"] = "unknown"
+    elif change == "duplicate":
+        sd.rows.append(head)
+    elif change == "plan":
+        sd.data["plan"]["window_k"] -= 1
+    else:
+        path = root / "shantytown.toml"
+        key = "ready_hauls = true" if change == "disabled" else "unattended = false"
+        path.write_text(path.read_text().replace(key, key.split("=")[0] + "= " +
+                                                ("false" if change == "disabled" else "true")))
+    _st(root, "--drain")
+    assert not launched and not any(c[0] == "start" for c in sd.calls)
+    assert not eph.live(root)
+
+
+def test_ready_haul_refuses_member_conflict(ready_haul):
+    root, launched, sd, deliver = ready_haul
+    _rec(root, item="it-b", repo="o/n")
+    assert not deliver()
+    assert not eph.tickets(root) and not launched
+
+
+def test_ready_haul_partial_handoff_replay(ready_haul, bound_store, monkeypatch):
+    from shantytown import recruit
+    root, launched, sd, deliver = ready_haul
+    assert deliver()
+    name, *_ = _committed_haul_member(bound_store, monkeypatch, ("it-p0", True), queued=True)
+    assert _st(root, "--report", "--member", "it-a", "--verdict", "done",
+               "--summary", "missing -> fixed") == cli.OK
+    panes = bound_store[1]
+    panes.verified_actor = "boss"
+    panes.kill_session("st-" + name)
+    assert _st(root, "--reap") == cli.OK
+    assert sd.data["state"] == "handed-off"
+    assert [m["outcome"] for m in sd.actuals["members"]] == ["done", "not-started"]
+    assert not recruit.claimed(root)
+    sd.rows = [dict(sd.rows[0]["bound_members"][1], revision=3)]
+    assert deliver()
+    assert not eph.tickets(root)
+    for _ in range(2):
+        recruit.fill(root, _policy(max_agents=3, ready_hauls=True),
+                     read_ready=lambda: recruit.grouped_ready(sd),
+                     admits=lambda h: True, pr_heads=lambda repo: [])
+    assert [t["item"] for t in eph.tickets(root)] == ["it-b"]
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize("ordinary", ["event", "ranked"])
+def test_ready_haul_concurrent_member(ready_haul, monkeypatch, ordinary):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from shantytown import recruit
+    root, _, sd, deliver = ready_haul
+    path = root / "shantytown.toml"
+    path.write_text(path.read_text().replace("max_agents = 1", "max_agents = 4"))
+    policy = config.load_or_default(root)[0].ephemeral
+    member = sd.rows[0]["bound_members"][1]
+    # Both paths have selected their candidates before either enters the lock.
+    barrier = Barrier(2)
+    original = recruit.admitted_harnesses
+
+    def simultaneous(*args):
+        barrier.wait(timeout=10)
+        return original(*args)
+
+    monkeypatch.setattr(recruit, "admitted_harnesses", simultaneous)
+
+    def individual():
+        if ordinary == "event":
+            event = dict(item="it-b", revision=2, event_id="ordinary")
+            return recruit.enqueue_ready_work(root, policy, event, member, admits=lambda h: True)
+        return recruit.fill(root, policy, read_ready=lambda: [member], admits=lambda h: True,
+                            pr_heads=lambda repo: [])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(individual)
+        deliver()
+        future.result()
+    only, = eph.tickets(root)
+    assert only["item"] in ("it-h", "it-b")
+    assert len(eph.task_holders(root, "it-b")) == 1
+
+
+@pytest.mark.parametrize("reason", ["off", "unattended", "publish", "budget", "governor",
+                                    "member", "scope", "pr", "unreadable", "revision", "priority",
+                                    "manual", "rank", "deferred"])
+def test_ready_haul_no_ticket_when_unproved(ready_haul, monkeypatch, reason):
+    root, _, sd, deliver = ready_haul
+    path = root / "shantytown.toml"
+    if reason == "off":
+        path.write_text(path.read_text().split("[ephemeral.pool]")[0])
+    elif reason == "unattended":
+        path.write_text(path.read_text().replace("unattended = false", "unattended = true"))
+    elif reason == "publish":
+        path.write_text(path.read_text().replace("[ephemeral]", "[ephemeral]\ntask_publish_first = false"))
+    elif reason == "budget":
+        sd.data["plan"]["window_k"] = 10000
+    elif reason == "governor":
+        monkeypatch.setattr(cli, "_spawn_admits", lambda *_: lambda h: h == "claude")
+    elif reason == "member":
+        sd.data["members"][1]["id"] = "it-z"
+    elif reason == "scope":
+        sd.rows[0]["bound_members"][1]["labels"].append("repo:o/m")
+    elif reason == "pr":
+        monkeypatch.setattr(cli, "_recruit_forge_reader", lambda *_: (lambda _: "github", lambda _: ["it-b"]))
+    elif reason == "unreadable":
+        sd.rows = None
+    elif reason == "revision":
+        sd.rows[0]["bound_members"][0].pop("revision")
+    elif reason == "rank":
+        sd.rows[0]["bound_members"][1]["rank"] = "a"
+    elif reason == "manual":
+        sd.rows[0]["bound_members"][1]["labels"] = ["repo:o/n", "feed:manual"]
+    elif reason == "deferred":
+        sd.rows[0]["bound_members"][1]["defer_until"] = "2099-01-01T00:00:00Z"
+    else:
+        path.write_text(path.read_text() + "recruit_max_priority = 0\n")
+    assert not deliver()
+    assert not eph.tickets(root)
+    if reason == "off":
+        assert not sd.calls
+
+
+@pytest.mark.parametrize("fields", [dict(open_blockers=["it-a"]), dict(blocked_by=["it-a"]),
+                                    dict(status="blocked", open_blockers=["it-a"],
+                                         blocked_by=["it-a"], blocked_count=1)])
+def test_ready_haul_recruits_chained_members(ready_haul, fields):
+    from dataclasses import replace
+    root, launched, sd, deliver = ready_haul
+    sd.rows[0]["bound_members"][1].update(fields)
+    sd.items["it-b"] = replace(sd.items["it-b"], open_blockers=("it-a",),
+                               status=fields.get("status", "open"))
+    assert deliver()
+    ticket, = eph.tickets(root)
+    assert ticket["bound_members"] == ["it-a", "it-b"]
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 1 and [c[0] for c in sd.calls].count("start") == 1
+
+
+@pytest.mark.parametrize("index,fields,verdict", [
+    (0, dict(open_blockers=["it-b"]), "superseded"),  # a later member cannot clear it
+    (1, dict(open_blockers=["it-b"]), "superseded"),
+    (1, dict(open_blockers=["it-a", "it-z"]), "superseded"),
+    (1, dict(open_blockers=["it-a"], blocked_by=["it-z"]), "superseded"),
+    (1, dict(blocked_count=1), "superseded"),
+    (1, dict(open_blockers=["it-a"], labels=["repo:o/n", "blocked:human"]), "superseded"),
+    (1, dict(open_blockers=["it-a"], blocked_count=2), "pending"),
+    (1, dict(open_blockers="it-a"), "pending"),
+])
+def test_ready_haul_refuses_other_blockers(ready_haul, index, fields, verdict):
+    from shantytown import pr_events as pe, recruit
+    root, launched, sd, deliver = ready_haul
+    row = sd.rows[0]
+    members = [dict(id=m["id"], revision=m["revision"]) for m in row["bound_members"]]
+    ev = dict(item="it-h", revision=3, repo="o/n", bound_members=members,
+              event_id=pe.ready_haul_id("it-h", 3, members))
+    state = recruit.State(pr_heads={"o/n": []})
+    assert recruit.ready_work_check(ev, sd.rows, state, set(), ready_hauls=True) is None
+    row["bound_members"][index].update(fields)
+    assert recruit.ready_work_check(ev, sd.rows, state, set(), ready_hauls=True)[0] == verdict
+    deliver()
+    assert not eph.tickets(root) and not launched
+
+
+@pytest.mark.parametrize("case", ["ready", "member", "unknown"])
+def test_queued_pool_task_needs_independent_readiness(ready_haul, case):
+    from shantytown.recruit import REQUESTER
+    root, launched, sd, _ = ready_haul
+    req = eph.Request("task", "it-b", repo="o/n", harness="codex")
+    eph.enqueue(root, eph.ticket_for(req, harness="codex", priority=1, requester=REQUESTER,
+                                     now=time.time()))
+    if case == "ready":
+        sd.rows = [sd.rows[0]["bound_members"][1]]
+    elif case == "unknown":
+        sd.rows = None
+    _st(root, "--drain")
+    assert len(launched) == (case == "ready")
