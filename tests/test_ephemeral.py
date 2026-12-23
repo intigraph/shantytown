@@ -6938,7 +6938,7 @@ def _committed_haul_member(bound_store, monkeypatch, challenger, *, existing=Fal
     name, ws = rec["name"], rec["workspace"]
     panes.verified_actor = name
     comments = []
-    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor: lambda *args: comments.append(args))
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor=None: lambda *args: comments.append(args))
     monkeypatch.setattr(cli, "_spawn_result_evidence", lambda a: lambda *args: "evidence")
     monkeypatch.setattr(eph, "detached_teardown", lambda *args: None)
     monkeypatch.setattr(cli, "_haul_challenger", lambda *_: challenger)
