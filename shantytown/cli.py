@@ -6862,8 +6862,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise
                 return _spawn_enqueue(a, req, policy, actor, over)
             if rec["harness"] == "codex":
-                if a.priority is not None:
-                    rec["priority"] = a.priority
+                priority = (ticket or {}).get("priority", a.priority)
+                if priority is not None:
+                    rec["priority"] = priority
                 for flag in ("automatic_pr", "auto_harness"):
                     if getattr(a, "_" + flag, False) or (ticket or {}).get(flag):
                         rec[flag] = True

@@ -6290,3 +6290,20 @@ def test_codex_usage_limit_supervision(tmp_path, monkeypatch, case):
     for now in (reset - 1, reset):
         claimed, _ = eph.claim_next(tmp_path, cap=1, item_state=lambda _: "open", now=now)
         assert bool(claimed) == (now == reset)
+
+
+def test_usage_limit_drain_preserves_attempt_and_priority(store, monkeypatch):
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    now = time.time()
+    rec = _rec(root, state=eph.LIVE, harness="codex", repo="o/n", priority=0,
+               now=now - 400, attempt=2, usage_limit={})
+    eph.record_result(root, rec["name"], "failed", "ended", "usage limit", now - 301)
+    eph.teardown(root, rec["name"], kill_session=lambda _: None)
+    ticket, = eph.tickets(root)
+    assert ticket["not_before"] == now - 1
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 1
+    replacement, = eph.live(root)
+    assert replacement["attempt"] == 2
+    assert replacement["priority"] == 0
