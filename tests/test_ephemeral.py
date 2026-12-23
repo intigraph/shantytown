@@ -6930,9 +6930,7 @@ def test_bound_haul_yield(running_haul, monkeypatch, capsys, unknown):
         assert _st(root, "--report", "--member", "it-b", "--begin-member") == cli.REFUSED
 
 
-@pytest.mark.parametrize("existing", [False, True])
-@pytest.mark.parametrize("reject", [False, True])
-def test_bound_haul_yield_publication(bound_store, monkeypatch, existing, reject):
+def _committed_haul_member(bound_store, monkeypatch, challenger, *, existing=False, reject=False):
     from shantytown import pr_preflight, publication_text
     root, panes, _, tracker = bound_store
     assert _bound_spawn(root) == cli.OK
@@ -6943,7 +6941,7 @@ def test_bound_haul_yield_publication(bound_store, monkeypatch, existing, reject
     monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor: lambda *args: comments.append(args))
     monkeypatch.setattr(cli, "_spawn_result_evidence", lambda a: lambda *args: "evidence")
     monkeypatch.setattr(eph, "detached_teardown", lambda *args: None)
-    monkeypatch.setattr(cli, "_haul_challenger", lambda *_: ("it-p0", True))
+    monkeypatch.setattr(cli, "_haul_challenger", lambda *_: challenger)
     monkeypatch.setattr(pr_preflight, "verify_origin", lambda *_: None)
     monkeypatch.setattr(publication_text, "public_target", lambda *a, **kw: False)
     remote = root.parent / "remote.git"
@@ -6964,6 +6962,17 @@ def test_bound_haul_yield_publication(bound_store, monkeypatch, existing, reject
     _git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty",
          "-m", "fix(example): finish first member", cwd=ws)
     head = pr_preflight.git(ws, "rev-parse", "HEAD")
+    return name, remote, base, head, comments
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("reject", [False, True])
+def test_bound_haul_yield_publication(bound_store, monkeypatch, existing, reject):
+    from shantytown import pr_preflight
+    root, _, _, tracker = bound_store
+    name, remote, base, head, comments = _committed_haul_member(
+        bound_store, monkeypatch, ("it-p0", True), existing=existing, reject=reject)
+    ws = eph.read(root, name)["workspace"]
     assert _st(root, "--report", "--member", "it-a", "--verdict", "done",
                "--summary", "missing -> fixed") == (cli.CANNOT_TELL if reject else cli.OK)
     ended = eph.read(root, name)
@@ -6979,6 +6988,59 @@ def test_bound_haul_yield_publication(bound_store, monkeypatch, existing, reject
         assert pr_preflight.git(remote, "rev-parse", "wt/" + name) == head, summary
         assert tracker.actuals["members"][0]["outcome"] == "done"
         assert head in summary
+
+
+@pytest.mark.parametrize("reason", ["yield", "failing"])
+def test_bound_haul_recovery_after_first_commit(bound_store, monkeypatch, reason):
+    import sys
+    from dataclasses import replace
+    from shantytown import pr_preflight, recruit
+
+    root, panes, _, tracker = bound_store
+    tracker.items["it-c"] = replace(tracker.items["it-b"], id="it-c")
+    tracker.data["members"].append(dict(id="it-c", position=3, estimate_k=30))
+    challenger = ("it-p0", True) if reason == "yield" else None
+    name, remote, _, head, comments = _committed_haul_member(bound_store, monkeypatch, challenger)
+    keys = ["it-a", "it-b", "it-c"]
+    assert all(len(eph.task_holders(root, key)) == 1 for key in keys)
+    assert _st(root, "--report", "--member", "it-a", "--verdict", "done",
+               "--summary", "missing -> fixed") == cli.OK
+    # A yield awaits detached teardown. Otherwise the pane dies between members.
+    assert eph.read(root, name)["state"] == (eph.ENDING if challenger else eph.LIVE)
+    panes.verified_actor = "boss"
+    panes.live.clear()
+
+    def recover():
+        assert _st(root, "--reap") == cli.OK
+        assert not eph.live(root)
+        assert tracker.data["state"] == "handed-off"
+        assert [c[6] for c in tracker.calls if c[0] == "finish"] == [reason]
+        assert [k for k, body in comments if " done:" in body] == ["it-a"]
+        assert pr_preflight.git(remote, "rev-parse", "wt/" + name) == head
+        actuals = tracker.actuals["members"]
+        assert [(m["id"], m["outcome"]) for m in actuals] == [
+            ("it-a", "done"), ("it-b", "not-started"), ("it-c", "not-started")]
+        # Model the tracker's ready feed from the actual handoff, leaving a
+        # spare slot so capacity cannot hide duplicate recruitment on replay.
+        rows = [dict(id=m["id"], priority=1, labels=["repo:o/n"], title="Fix")
+                for m in actuals if m["outcome"] == "not-started"]
+        recruit.fill(root, _policy(max_agents=3, recruit_reserve=0), read_ready=lambda: rows,
+                     admits=lambda *_: True, pr_heads=lambda *_: [])
+        assert [len(eph.task_holders(root, key)) for key in keys] == [0, 1, 1]
+        assert sorted(t["item"] for t in eph.tickets(root)) == keys[1:]
+
+    recover()
+    snapshot = [eph.read(root, name), eph.tickets(root)]
+    recover()
+    # Read from a fresh interpreter so in-memory state cannot mask lost writes.
+    restored = subprocess.check_output([sys.executable, "-c", """
+import json, sys
+from pathlib import Path
+from shantytown import ephemeral as eph
+root = Path(sys.argv[1])
+print(json.dumps([eph.read(root, sys.argv[2]), eph.tickets(root)]))
+""", str(root), name], text=True)
+    assert json.loads(restored) == snapshot
 
 
 def test_bound_haul_pool_rank(running_haul, monkeypatch):
