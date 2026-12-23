@@ -238,7 +238,23 @@ def _no_real_steam_appinfo(_guard_directories, monkeypatch):
                         str(_guard_directories["steam-isolated"] / "appinfo.vdf"))
 
 
-def _remove_job_tmpdir(path, fd):
+def _private_job_root():
+    """Make a private parent for this run's job temp directories; return it held open.
+
+    Between mkdir and open the name could be swapped, so what we opened must be
+    ours, private and EMPTY. Anything else is refused and left exactly as it is.
+    """
+    import os, stat, tempfile
+    path = tempfile.mkdtemp(prefix="stt-", dir="/tmp")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700 or os.listdir(fd):
+        os.close(fd)
+        raise RuntimeError(f"{path} is not the empty private directory just made; left alone")
+    return Path(path), fd
+
+
+def _remove_private_job_root(path, fd):
     """Empty the directory open at fd, then remove path if it is still that directory.
 
     Contents go through the descriptor, so a directory that replaced ours keeps
@@ -257,42 +273,42 @@ def _remove_job_tmpdir(path, fd):
             os.rmdir(path)  # never removes a directory that holds anything
     except OSError:
         pass  # gone, or no longer ours to remove
+    finally:
+        os.close(fd)
 
 
-@pytest.fixture(autouse=True)
-def _no_leftover_job_tmpdirs(monkeypatch):
-    """No test may leave its job's /tmp/stj-<hash> behind.
+@pytest.fixture(scope="session", autouse=True)
+def _private_job_tmpdirs():
+    """No test may use the real /tmp/stj-<hash> names.
 
-    The path is fixed under /tmp to keep sockets short, so tmp_path does not
-    contain it. Tests that launch a job without tearing it down left 59,000 on
-    one host.
-
-    Only a directory whose own mkdir succeeded here is ours. One that was
-    already there, or that another process made first, may belong to a live job.
-    The open descriptor keeps the inode from being reused by a replacement.
+    They are fixed under /tmp to keep sockets short, so tmp_path does not
+    contain them. Tests that launched a job without tearing it down left 59,000
+    on one host, next to the directories of live jobs. The suite gets its own
+    short parent instead, so it never creates or removes a name a job could own.
+    Yields the production values; `real_job_tmp` puts them back for one test.
     """
-    import os
+    import re
     from shantytown import ephemeral
-    make, made = ephemeral.make_job_tmpdir, []
+    production = (ephemeral.JOB_TMP_PARENT, ephemeral._SANDBOX_ARG)
+    root, fd = _private_job_root()
+    patch = pytest.MonkeyPatch()
+    patch.setattr(ephemeral, "JOB_TMP_PARENT", root)
+    patch.setattr(ephemeral, "_SANDBOX_ARG", re.compile(
+        production[1].pattern.replace('"/tmp/stj-', '"' + re.escape(str(root)) + "/stj-")))
+    try:
+        yield production
+    finally:
+        patch.undo()
+        _remove_private_job_root(root, fd)
 
-    def recording(rec):
-        path = ephemeral.job_tmpdir(rec)
-        if path is not None:
-            try:
-                os.mkdir(path, 0o700)
-            except OSError:
-                pass  # not ours; the real call decides what that means
-            else:
-                made.append((path, os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)))
-        return make(rec)
 
-    monkeypatch.setattr(ephemeral, "make_job_tmpdir", recording)
-    yield
-    for path, fd in made:
-        try:
-            _remove_job_tmpdir(path, fd)
-        finally:
-            os.close(fd)
+@pytest.fixture
+def real_job_tmp(_private_job_tmpdirs, monkeypatch):
+    """The production path and allowlist. For checks on names only: create nothing."""
+    from shantytown import ephemeral
+    parent, allowlist = _private_job_tmpdirs
+    monkeypatch.setattr(ephemeral, "JOB_TMP_PARENT", parent)
+    monkeypatch.setattr(ephemeral, "_SANDBOX_ARG", allowlist)
 
 
 @pytest.fixture(autouse=True)

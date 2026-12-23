@@ -2985,19 +2985,23 @@ JOB_TOOL_ENV = {"XDG_RUNTIME_DIR": "run", "ANSIBLE_LOCAL_TEMP": "ansible-local",
                 "CARGO_HOME": "cargo", "GOCACHE": "go-cache", "TMPDIR": "tmp"}
 
 
+#: Fixed, not TMPDIR: socket paths must stay short, and _SANDBOX_ARG names it.
+JOB_TMP_PARENT = Path("/tmp")
+
+
 def job_tmpdir(rec: dict) -> Path | None:
     """Keep socket paths short even when the checkout exceeds AF_UNIX's limit."""
     if not rec.get("workspace") or not rec.get("name"):
         return None
     identity = rec["name"] + "\0" + str(Path(rec["workspace"]).absolute())
-    return Path("/tmp") / ("stj-" + hashlib.sha256(identity.encode()).hexdigest()[:16])
+    return JOB_TMP_PARENT / ("stj-" + hashlib.sha256(identity.encode()).hexdigest()[:16])
 
 
 def make_job_tmpdir(rec: dict) -> None:
     path = job_tmpdir(rec)
     if path is None:
         return
-    parent = os.open("/tmp", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    parent = os.open(JOB_TMP_PARENT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # Shared /tmp collisions must refuse rather than repair permissions.
         try:

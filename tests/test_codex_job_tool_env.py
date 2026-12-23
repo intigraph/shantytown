@@ -1,6 +1,7 @@
 """aegis-js1: job tool shells get job-local runtime, ansible and uv directories."""
 import json
 import os
+import re
 import stat
 
 import pytest
@@ -38,7 +39,7 @@ def test_no_workspace_or_a_quoting_path_gives_no_env(tmp_path):
     assert eph.codex_job_tool_env(dict(name="eph-task-x", workspace=str(odd))) == {}
 
 
-def test_tool_env_args_pass_the_launch_allowlist(tmp_path):
+def test_tool_env_args_pass_the_launch_allowlist(tmp_path, real_job_tmp):
     rec = _rec(tmp_path)
     args = []
     for key, value in eph.codex_job_tool_env(rec).items():
@@ -46,6 +47,14 @@ def test_tool_env_args_pass_the_launch_allowlist(tmp_path):
     assert len(args) == 18
     for i in range(1, len(args), 2):
         assert eph._SANDBOX_ARG.fullmatch(args[i]), args[i]
+
+
+def test_production_job_tmpdir_is_a_short_fixed_name_under_tmp(tmp_path, real_job_tmp):
+    path = str(eph.job_tmpdir(_rec(tmp_path)))
+    assert re.fullmatch(r"/tmp/stj-[0-9a-f]{16}", path)
+    for arg in (f'TMPDIR="{path}"', f'XDG_RUNTIME_DIR="{path}/run"'):
+        assert eph._SANDBOX_ARG.fullmatch("shell_environment_policy.set." + arg)
+        assert not eph._SANDBOX_ARG.fullmatch("shell_environment_policy.set." + arg.replace("/tmp/", "/tmp/x/"))
 
 
 @pytest.mark.parametrize("arg", [
@@ -56,7 +65,7 @@ def test_tool_env_args_pass_the_launch_allowlist(tmp_path):
     'shell_environment_policy.set.UV_CACHE_DIR="/x/.work/job-env/elsewhere"',
     'shell_environment_policy.set.ANSIBLE_LOCAL_TEMP="/x/.work/job-env/run; rm -rf /"',
 ])
-def test_tampered_tool_env_is_refused_by_the_allowlist(arg):
+def test_tampered_tool_env_is_refused_by_the_allowlist(arg, real_job_tmp):
     assert not eph._SANDBOX_ARG.fullmatch(arg)
 
 

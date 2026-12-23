@@ -1,9 +1,9 @@
-"""Leftover /tmp/stj-* directories: tests leave none, and the cleanup spares live jobs."""
+"""The suite keeps out of /tmp/stj-*, and the cleanup of old ones spares live jobs."""
 import importlib.util
 import os
-import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -13,129 +13,113 @@ import pytest
 from shantytown import ephemeral as eph
 
 REPO = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location("clean_job_tmpdirs", REPO / "scripts" / "clean-job-tmpdirs.py")
-cleaner = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cleaner)
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+cleaner = load("clean_job_tmpdirs", REPO / "scripts" / "clean-job-tmpdirs.py")
+conftest = load("conftest_under_test", REPO / "tests" / "conftest.py")
 
 OLD = 48 * 3600
 
 
-def run_suite(tmp_path, body):
-    """Run test source under this suite's conftest, in its own pytest process."""
+def test_the_suite_never_uses_the_real_names_and_leaves_no_root(tmp_path):
+    """A real leaking test under this suite's conftest, in its own pytest process."""
+    rec = dict(name="eph-task-mine", workspace=str(tmp_path / "ws"))
     (tmp_path / "conftest.py").write_text((REPO / "tests" / "conftest.py").read_text())
-    (tmp_path / "test_inner.py").write_text(
-        "import os, shutil\nimport pytest\nfrom shantytown import ephemeral as eph\n" + textwrap.dedent(body))
+    (tmp_path / "test_inner.py").write_text(textwrap.dedent(f"""
+        from pathlib import Path
+        from shantytown import ephemeral as eph
+        def test_leak():
+            eph.make_job_runtime_dir({rec!r})
+            path = eph.job_tmpdir({rec!r})
+            (path / "main.db").write_text("scratch")
+            assert not Path("/tmp", path.name).exists()
+            Path({str(tmp_path / "used")!r}).write_text(str(path))
+    """))
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tmp_path / "test_inner.py")],
                          cwd=tmp_path, env=dict(os.environ, PYTHONPATH=str(REPO)), capture_output=True, text=True)
     assert out.returncode == 0, out.stdout + out.stderr
+    used = Path((tmp_path / "used").read_text())
+    assert used.parent != Path("/tmp") and used.parent.parent == Path("/tmp")
+    assert not used.parent.exists()
 
 
 @pytest.fixture
-def job(tmp_path):
-    rec = dict(name="eph-task-mine", workspace=str(tmp_path / "ws"))
-    yield rec, eph.job_tmpdir(rec)
-    path = eph.job_tmpdir(rec)  # named after this test's own unique tmp_path
-    for left in (path, aside(path)):
-        if left.is_symlink():
-            left.unlink()
-        elif left.exists():
-            shutil.rmtree(left)
+def in_tmp_path(tmp_path, monkeypatch):
+    """Send the root helpers' mkdtemp here, so these swaps touch nothing shared."""
+    make = tempfile.mkdtemp
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda **kw: make(prefix=kw["prefix"], dir=tmp_path))
 
 
-def aside(path):
-    """Same filesystem, so a rename works wherever tmp_path is."""
-    return path.with_name(path.name + "-aside")
+@pytest.mark.parametrize("filled", [True, False])
+def test_a_root_replaced_before_it_is_opened_keeps_its_contents(tmp_path, in_tmp_path, monkeypatch, filled):
+    """mkdir succeeds, then the name is swapped before open."""
+    mkdir, swapped = os.mkdir, []
+
+    def swap(path, mode=0o777, **kw):
+        mkdir(path, mode, **kw)
+        if not swapped:
+            swapped.append(Path(path))
+            Path(path).rename(tmp_path / "original")
+            mkdir(path, 0o700)
+            if filled:
+                (Path(path) / "sentinel").write_text("theirs")
+            else:
+                Path(path).chmod(0o755)
+    monkeypatch.setattr(os, "mkdir", swap)
+    with pytest.raises(RuntimeError, match="left alone"):
+        conftest._private_job_root()
+    assert swapped[0].is_dir() and (tmp_path / "original").is_dir()
+    if filled:
+        assert (swapped[0] / "sentinel").read_text() == "theirs"
 
 
-def test_a_test_that_never_tears_down_leaves_no_job_tmpdir(tmp_path, job):
-    rec, path = job
-    run_suite(tmp_path, f"""
-        def test_leak():
-            eph.make_job_runtime_dir({rec!r})
-            (eph.job_tmpdir({rec!r}) / "main.db").write_text("scratch")
-    """)
-    assert not path.exists()
+@pytest.mark.parametrize("when", ["before", "during"])
+@pytest.mark.parametrize("kind", ["filled", "empty", "link"])
+def test_a_root_replaced_later_keeps_the_replacement(tmp_path, in_tmp_path, monkeypatch, when, kind):
+    root, fd = conftest._private_job_root()
+    (root / "main.db").write_text("ours")
+    aside, listdir = tmp_path / "aside", os.listdir
 
+    def replace():
+        root.rename(aside)
+        if kind == "link":
+            other = tmp_path / "other"
+            other.mkdir()
+            root.symlink_to(other)
+        else:
+            root.mkdir(mode=0o700)
+        if kind != "empty":
+            (root / "main.db").write_text("theirs")
 
-def test_a_relaunch_after_teardown_is_removed_too(tmp_path, job):
-    rec, path = job
-    run_suite(tmp_path, f"""
-        def test_twice():
-            eph.make_job_tmpdir({rec!r})
-            assert eph.remove_job_tmpdir({rec!r}) == "removed"
-            eph.make_job_tmpdir({rec!r})
-    """)
-    assert not path.exists()
-
-
-def test_a_directory_that_was_already_there_is_kept(tmp_path, job):
-    rec, path = job
-    path.mkdir(mode=0o700)
-    (path / "live.db").write_text("live")
-    run_suite(tmp_path, f"def test_reuse():\n    eph.make_job_tmpdir({rec!r})\n")
-    assert (path / "live.db").read_text() == "live"
-
-
-def test_a_failed_call_claims_nothing(tmp_path, job):
-    """Another process wins the race, and the call then refuses its directory."""
-    rec, path = job
-    run_suite(tmp_path, f"""
-        def test_lost_race(monkeypatch):
-            path, mkdir = eph.job_tmpdir({rec!r}), os.mkdir
-            def lose(target, *args, **kw):
-                if str(target) in (str(path), path.name) and not path.exists():
-                    mkdir(path, 0o755)
-                    path.chmod(0o755)
-                    (path / "theirs.db").write_text("theirs")
-                return mkdir(target, *args, **kw)
-            monkeypatch.setattr(os, "mkdir", lose)
-            with pytest.raises(eph.Refused):
-                eph.make_job_tmpdir({rec!r})
-    """)
-    assert (path / "theirs.db").read_text() == "theirs"
-
-
-@pytest.mark.parametrize("swap", [
-    "shutil.rmtree(path); path.mkdir(mode=0o700); (path / 'new.db').write_text('new')",
-    "path.rename(aside); path.mkdir(mode=0o700); (path / 'new.db').write_text('new')",
-    "path.rename(aside); path.symlink_to(aside)",
-])
-def test_a_replacement_is_kept(tmp_path, job, swap):
-    rec, path = job
-    run_suite(tmp_path, f"""
-        from pathlib import Path
-        def test_swap():
-            eph.make_job_tmpdir({rec!r})
-            path, aside = eph.job_tmpdir({rec!r}), Path({str(aside(path))!r})
-            (path / "old.db").write_text("old")
-            {swap}
-    """)
-    if path.is_symlink():
-        assert (aside(path) / "old.db").read_text() == "old"
+    def during(target):
+        if target == fd and not aside.exists():
+            replace()
+        return listdir(target)
+    if when == "before":
+        replace()
     else:
-        assert (path / "new.db").read_text() == "new"
+        monkeypatch.setattr(os, "listdir", during)
+    conftest._remove_private_job_root(root, fd)
+    assert root.is_dir()
+    if kind != "empty":
+        assert (root / "main.db").read_text() == "theirs"
+    if when == "before":  # moved away before we looked: no longer ours to empty
+        assert (aside / "main.db").read_text() == "ours"
 
 
-def test_a_replacement_during_the_removal_keeps_its_files(tmp_path, job):
-    rec, path = job
-    run_suite(tmp_path, f"""
-        import conftest
-        def test_swap_after_the_check(monkeypatch):
-            path, listdir = eph.job_tmpdir({rec!r}), os.listdir
-            path.mkdir(mode=0o700)
-            (path / "old.db").write_text("old")
-            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-            def swapped(target):
-                if target == fd:
-                    path.rename(path.with_name(path.name + "-aside"))
-                    path.mkdir(mode=0o700)
-                    (path / "old.db").write_text("new")
-                return listdir(target)
-            monkeypatch.setattr(os, "listdir", swapped)
-            conftest._remove_job_tmpdir(path, fd)
-            os.close(fd)
-    """)
-    assert (path / "old.db").read_text() == "new"
+def test_an_untouched_root_is_removed_with_its_contents(in_tmp_path):
+    root, fd = conftest._private_job_root()
+    (root / "stj-x" / "run").mkdir(parents=True)
+    (root / "stj-x" / "run" / "bus").symlink_to("/run/user/0/bus")
+    conftest._remove_private_job_root(root, fd)
+    assert not root.exists()
 
 
 @pytest.fixture
