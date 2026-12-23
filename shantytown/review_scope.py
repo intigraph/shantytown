@@ -68,5 +68,5 @@ def validate(verdict, summary):
 def repair_summary(review):
     summary = review["result"].get("summary")
     if review.get("review_scope") and summary:
-        return summary.partition("\n" + OUT)[0].rstrip()
+        return re.split(rf"(?m)^[ \t]*{re.escape(OUT)}[ \t]*\r?$", summary, maxsplit=1)[0].rstrip()
     return summary

@@ -6111,7 +6111,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if spec.get('request', {}).get('job') == 'review' and a.verdict in ('approve', 'request-changes'):
                     from . import job_review, review_scope
                     # The protected UID cannot read the controller's item snapshot.
-                    if review_scope.OUT in message["summary"].splitlines():
+                    if any(line.strip() == review_scope.OUT for line in message["summary"].splitlines()):
                         review_scope.validate(a.verdict, message["summary"])
                     message['review'] = job_review.write(spec, a.verdict, a.head, a.evidence)
                 job_launch.mailbox_call(spec, digest, 'submit', message)
@@ -9643,6 +9643,9 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         verified = False
                         if 'review' in result:
                             try:
+                                if rec.get("review_scope"):
+                                    from . import review_scope
+                                    review_scope.validate(verdict, summary)
                                 spec, digest = job_launch.load(rec['name'])
                                 if rec['uid_binding'] == {'uid': spec['uid'], 'sha256': digest}:
                                     verified = job_review.confirmed(spec, result)
