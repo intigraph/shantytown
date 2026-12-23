@@ -22,7 +22,8 @@ Two rules govern every function in this module:
   The close is read back, and every uncertain step leaves the candidate in
   `unverified`, which the census exports for manual review.
 
-Comment churn counts conversation comments, reviews and inline comments.
+Comment churn counts conversation comments, reviews and inline comments. The
+forge reads themselves are in velocity_forge, one provider per host.
 """
 from __future__ import annotations
 
@@ -43,12 +44,14 @@ SCHEMA = "crew-velocity/v1"
 MERGE_COVERAGE_S = 7 * 86400 + 3600
 COMMENT_COVERAGE_S = 6 * 3600
 NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}(?:/[A-Za-z0-9_.-]{1,100})?")
-# A page that comes back exactly full may have been truncated.
-PAGE_LIMIT = 1000
 
 
 class Unknown(Exception):
     """A source could not be read completely. The census becomes partial."""
+
+
+class BudgetSpent(Unknown):
+    """The pass ran out of read time. Says nothing about any one item."""
 
 
 # ---------------------------------------------------------------- lanes
@@ -177,99 +180,11 @@ def _iso(stamp: int) -> str:
     return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-# The repository review-comment listing pages at most 100 rows.
-INLINE_PAGE = 100
-INLINE_PAGES = 5
-
-
-def gh_inline_comments(repo: str, cutoff: int, *, run=subprocess.run,
-                       timeout: float = 30) -> list[tuple[str, int]]:
-    """Inline (diff) review comments created in the six-hour comment window.
-
-    `gh pr list` returns reviews and conversation comments but not the comments
-    left on diff lines, so a review of twenty inline remarks counted once and
-    review churn read as calm. This reads the repository-wide listing newest
-    first, at most INLINE_PAGES pages; it stops at the first page that ends
-    before the window. Every page full and still inside the window is UNKNOWN,
-    never a capped count. Source IDs are GraphQL node IDs, the same namespace
-    as the other comment kinds, so repo_row's deduplication holds across them.
-    """
-    start = cutoff - COMMENT_COVERAGE_S
-    out = []
-    for page in range(1, INLINE_PAGES + 1):
-        try:
-            proc = run(["gh", "api", "--method", "GET", f"repos/{repo}/pulls/comments",
-                        "-f", "sort=created", "-f", "direction=desc",
-                        "-f", f"since={_iso(start)}", "-f", f"per_page={INLINE_PAGE}",
-                        "-f", f"page={page}"],
-                       capture_output=True, text=True, timeout=timeout)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise Unknown(f"{repo}: inline comment read failed ({type(exc).__name__})") from None
-        if proc.returncode != 0:
-            raise Unknown(f"{repo}: inline comment read exited {proc.returncode}")
-        try:
-            rows = json.loads(proc.stdout)
-        except ValueError:
-            raise Unknown(f"{repo}: inline comment read returned non-JSON") from None
-        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-            raise Unknown(f"{repo}: inline comment read returned a non-list")
-        stamps = [(row.get("node_id"), _stamp(row.get("created_at"))) for row in rows]
-        out.extend(stamps)
-        if len(rows) < INLINE_PAGE or min(stamp for _, stamp in stamps) <= start:
-            return out
-    raise Unknown(f"{repo}: inline comments exceed {INLINE_PAGES} pages")
-
-
-def gh_repo_events(repo: str, cutoff: int, *, run=subprocess.run, timeout: float = 30) -> dict:
-    """Merged PRs over the baseline window and PR comments over six hours.
-
-    Read with the forge CLI the tend host already uses; no new credential. A
-    listing that fills its page is treated as truncated and makes the read
-    UNKNOWN rather than silently undercounting a busy repository.
-    """
-    since = cutoff - MERGE_COVERAGE_S - 3600
-
-    def listing(*args):
-        try:
-            proc = run(["gh", "pr", "list", "-R", repo, "--limit", str(PAGE_LIMIT), *args],
-                       capture_output=True, text=True, timeout=timeout)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise Unknown(f"{repo}: forge read failed ({type(exc).__name__})") from None
-        if proc.returncode != 0:
-            raise Unknown(f"{repo}: forge read exited {proc.returncode}")
-        try:
-            rows = json.loads(proc.stdout)
-        except ValueError:
-            raise Unknown(f"{repo}: forge read returned non-JSON") from None
-        if not isinstance(rows, list):
-            raise Unknown(f"{repo}: forge read returned a non-list")
-        if len(rows) >= PAGE_LIMIT:
-            raise Unknown(f"{repo}: forge listing may be truncated")
-        return rows
-
-    merged = listing("--state", "merged", "--search", f"merged:>={_iso(since)}",
-                     "--json", "number,mergedAt")
-    active = listing("--state", "all", "--search",
-                     f"updated:>={_iso(cutoff - COMMENT_COVERAGE_S)}",
-                     "--json", "number,comments,reviews")
-    comments = []
-    for pr in active:
-        for row in pr.get("comments") or []:
-            comments.append((row.get("id") or row.get("url"), _stamp(row.get("createdAt"))))
-        for row in pr.get("reviews") or []:
-            comments.append((row.get("id"), _stamp(row.get("submittedAt"))))
-    comments.extend(gh_inline_comments(repo, cutoff, run=run, timeout=timeout))
-    if any(not isinstance(source, str) or not source for source, _ in comments):
-        raise Unknown(f"{repo}: comment without a source ID")
-    return repo_row(since, [_stamp(pr.get("mergedAt")) for pr in merged], comments, cutoff)
-
-
 # ---------------------------------------------------------------- stale ready
 
 # A parent whose child list is longer than this is not inventoried: a bounded
 # read that might be cut short cannot prove "no open children".
 CHILD_LIMIT = 200
-_OID = re.compile(r"[0-9a-f]{40}")
 
 
 @dataclass(frozen=True)
@@ -361,50 +276,13 @@ class MergeProof:
     `whole_scope` is a separate claim the binding makes: every linked PR is
     merged with an exact commit AND no job is still working the item. One
     merged slice of a multi-slice item is common, so "merged" alone never
-    licenses closing it. `proof` lists every repo#number@commit it rests on.
+    licenses closing it. `proof` lists every host/repo#number@commit it rests on.
     """
     state: str              # merged | partial | none | unknown
     repo: str = ""
     ref: str = ""
     whole_scope: bool = False
     proof: str = ""
-
-
-def gh_merge_proof(links: Iterable[tuple[str, int]], *, run=subprocess.run,
-                   timeout: float = 30) -> MergeProof:
-    """Merge state over ALL of an item's linked PRs, with exact merge commits.
-
-    Any unreadable link makes the whole answer UNKNOWN: "none merged" from a
-    read that failed halfway is exactly the guess this checker exists to avoid.
-    Some merged and some not is "partial", which is never closed. A merged PR
-    whose merge commit is not a full object id is UNKNOWN, not merged.
-    whole_scope is True only when every link is merged; the binding withdraws
-    it again while a job for the item is still live.
-    """
-    links = sorted(set(links))
-    merged = []
-    for repo, number in links:
-        try:
-            proc = run(["gh", "pr", "view", str(number), "-R", repo, "--json",
-                        "state,baseRefName,mergeCommit"],
-                       capture_output=True, text=True, timeout=timeout)
-            row = json.loads(proc.stdout) if proc.returncode == 0 else None
-        except (OSError, subprocess.SubprocessError, ValueError):
-            row = None
-        if not isinstance(row, dict):
-            return MergeProof("unknown")
-        if row.get("state") == "MERGED" and row.get("baseRefName") == "main":
-            commit = (row.get("mergeCommit") or {}).get("oid") or ""
-            if not _OID.fullmatch(commit):
-                return MergeProof("unknown")
-            merged.append((repo, number, commit))
-    if not merged:
-        return MergeProof("none")
-    repo, _number, commit = merged[-1]
-    proof = ", ".join(f"{r}#{n}@{c}" for r, n, c in merged)
-    if len(merged) < len(links):
-        return MergeProof("partial", repo, commit, proof=proof)
-    return MergeProof("merged", repo, commit, whole_scope=True, proof=proof)
 
 
 # Masrani's exclusions from the sweep that motivated this checker.
@@ -461,6 +339,7 @@ class StaleReady:
     fences_children: bool = False
     log: Callable[[str], None] = lambda _msg: None
     scope_accepted: Callable[[ItemRead, MergeProof], bool] | None = None
+    check_budget: Callable = lambda: None
     _state: dict = field(default_factory=dict, init=False)
 
     def __post_init__(self):
@@ -495,6 +374,11 @@ class StaleReady:
         for item_id in sorted(candidates):
             try:
                 found = self._one(item_id)
+            except BudgetSpent:
+                # Running out of time is not evidence about this item: marking
+                # the rest unverified would queue them all for manual review.
+                self._save()
+                raise
             except Exception as exc:  # noqa: BLE001 — any failure is UNKNOWN
                 self._unverified(item_id, f"{type(exc).__name__}")
                 found = "unverified"
@@ -580,10 +464,14 @@ class StaleReady:
         body, fence = close_body(proof), item.revision
         # Record the intent BEFORE the write: a crash after the send must make
         # the next pass read back, never send a second close.
+        self.check_budget()
         self._state[item_id] = dict(record, state="closing", body=body, fence=fence)
         self._save()
         try:
             self.close(item_id, body, fence, item.closed_children)
+        except BudgetSpent:
+            # Preserve the intent for read-back if the send outlasted the pass.
+            raise
         except CloseConflict:
             # The item moved after our read. A previous pass may have closed it.
             after = self._landed(item_id, body, fence)
@@ -664,9 +552,10 @@ class Sources:
     lanes: Callable[[], dict]
     ready_rows: Callable[[], list]
     leads: Callable[[], dict]           # -> {lead: LeadObservation}
-    repo_events: Callable[[str, int], dict]
-    repos: tuple
+    repo_events: Callable[[object, int], dict]  # (source, cutoff) -> row
+    repos: Callable[[], dict]           # -> {census name: source}
     stale: Callable[[list], dict]       # ready rows -> stale counts
+    check_budget: Callable = lambda: None
 
 
 def tend_callback(root: Path, census_path: Path, sources: Sources, *,
@@ -686,11 +575,17 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
         if not isinstance(previous, dict):
             previous = {}
         idle, idle_state = advance_idle(previous, observed, stamp)
-        if not sources.repos:
+        inventory = sources.repos()
+        if not inventory:
             raise Unknown("no crew repositories declared")
-        repos = {repo: sources.repo_events(repo, stamp) for repo in sources.repos}
+        # Concurrent, because the fleet's repositories read one after another
+        # do not fit between the tend interval and the census expiry.
+        from .velocity_forge import each
+        repos = dict(zip(inventory, each(
+            inventory.values(), lambda source: sources.repo_events(source, stamp))))
         data = census(timestamp=stamp, lanes=lanes, ready=ready_priority(rows),
                       idle=idle, repos=repos, stale=sources.stale(rows))
+        sources.check_budget()
     except Exception as exc:  # noqa: BLE001 — partial reads invalidate the pass
         why = str(exc) if isinstance(exc, Unknown) else type(exc).__name__
         return f"census PARTIAL ({why}); " + publish(census_path, partial(stamp, why),

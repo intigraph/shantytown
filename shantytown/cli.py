@@ -4409,9 +4409,20 @@ def _spawn_forge_files(cfg):
             and 'jobs' in row['to']] if cfg else []
 
 
+def _spawn_forge_env(cfg, rows, home):
+    """The deployment's forge address plus its job credential, written under `home`."""
+    from . import credentials
+    # Only the deployment may select the destination for its credential.
+    env = {key: value for key, value in cfg.env.items()
+           if key in ('SHANTY_FORGE_URL', 'SHANTY_FORGEJO_URL',
+                      'SHANTY_FORGE_HOST_ALIASES', 'SHANTY_FORGEJO_HOST_ALIASES')}
+    env.update(credentials.materialize(credentials.resolve_rows(rows, 'jobs'), home))
+    return env
+
+
 def _spawn_api(rec, cfg):
     """A queue controller runs before the job has its private credential files."""
-    from . import credentials, forge_lifecycle
+    from . import forge_lifecycle
     from tempfile import TemporaryDirectory
 
     rows = _spawn_forge_files(cfg) if rec.get('forge') == 'forgejo' else []
@@ -4421,13 +4432,8 @@ def _spawn_api(rec, cfg):
     def read(path):
         # Never resolve unrelated job secrets or export a token to the controller.
         # Keep the file alive through the request, including lazy authentication.
-        payloads = credentials.resolve_rows(rows, 'jobs')
         with TemporaryDirectory(prefix='shantytown-credentials-') as home:
-            # Only the deployment may select the destination for its credential.
-            env = {key: value for key, value in cfg.env.items()
-                   if key in ('SHANTY_FORGE_URL', 'SHANTY_FORGEJO_URL',
-                              'SHANTY_FORGE_HOST_ALIASES', 'SHANTY_FORGEJO_HOST_ALIASES')}
-            env.update(credentials.materialize(payloads, home))
+            env = _spawn_forge_env(cfg, rows, home)
             return forge_lifecycle.api(rec, _gh_json, environ=env)(path)
 
     return read
@@ -6814,6 +6820,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                      ticket=ticket["id"] if ticket is not None else None,
                                      superseded=retry_of)
                     if req.job == "task" or req.job == "triage" and req.pr else [])
+            if held and despite and any(req.item in r.get("bound_members", ())
+                                        for r in (*eph.live(a.root), *eph.tickets(a.root))):
+                raise eph.Refused("bound haul member already reserved")
             if held and not despite:
                 detail = (f"{a.retry} was left running and nothing was launched." if a.retry
                           else "nothing was launched or queued. Wait for it to end, or")
@@ -6834,12 +6843,39 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if req.job == "task" and getattr(snapshot, "issue_type", None) == "haul":
                 if read_only or unattended or req.pr or not policy.task_publish_first:
                     raise eph.Refused("bound haul requires a writable attended task with publish-first and its own PR")
-                req, a._bound_first, group = bound_haul.resolve(_spawn_reader(a), req, policy)
+                expected = None
+                if ticket and ticket.get("requester") == pool_requester:
+                    from . import pr_events
+                    try:
+                        event = pr_events.parse(json.dumps(ticket["ready_haul"]))
+                        expected = event["bound_members"]
+                    except (ValueError, KeyError, TypeError) as error:
+                        raise eph.Refused("queued ready haul event UNKNOWN") from error
+                    if (not policy.ready_hauls or a.no_pr or event["item"] != req.item
+                            or event["repo"] != req.repo or event["event_id"] != req.request_id
+                            or snapshot.revision != event["revision"]):
+                        raise eph.Refused("queued ready haul disabled or changed")
+                req, a._bound_first, group = bound_haul.resolve(
+                    _spawn_reader(a), req, policy, expected=expected)
+                if expected and (ticket.get("haul_plan") != group["plan"]
+                                 or ticket["priority"] != a._bound_first.priority):
+                    raise eph.Refused("queued ready haul plan or priority changed")
                 if ticket and ticket.get("bound_members") != list(req.bound_members):
                     raise eph.Refused("queued bound haul membership changed")
                 a.priority = a._bound_first.priority
-            elif (ticket or {}).get("bound_members"):
+            elif (ticket or {}).get("bound_members") or "ready_haul" in (ticket or {}):
                 raise eph.Refused("queued bound haul identity unproved")
+            elif (req.job == "task" and policy.ready_hauls and ticket
+                  and ticket.get("requester") == pool_requester):
+                # Alert triage shares this requester. Its item need not be
+                # ready work, and refusing here would drop the alert's ticket.
+                from . import recruit
+                try:
+                    ready = recruit.grouped_ready(_spawn_reader(a))
+                except Exception as error:
+                    raise eph.Refused("grouped ready read UNKNOWN") from error
+                if not any(r["id"] == req.item and "bound_members" not in r for r in ready):
+                    raise eph.Refused("item no longer independently ready")
             return context
 
         # Signed requests are rechecked byte-for-byte. Ordinary spawns pin
@@ -8868,7 +8904,13 @@ def _drain_ready_context(a, ctx: dict) -> dict:
         if error:
             raise RuntimeError("configuration unproved")
         policy = cfg.ephemeral
-        rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
+        if ctx.get("_haul") and not policy.ready_hauls:
+            ctx["error"] = "bound haul recruitment disabled"
+            return ctx
+        if policy.ready_hauls:
+            rows = recruit_mod.grouped_ready(_spawn_reader(a))
+        else:
+            rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise ValueError("malformed ready answer")
         forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
@@ -8878,7 +8920,10 @@ def _drain_ready_context(a, ctx: dict) -> dict:
 
         # Only the rows an event names need a PR list; the State is per drain.
         named = set(ctx.get("_items", ()))
-        state = recruit_mod.snapshot(a.root, [r for r in rows if r.get("id") in named],
+        selected = [r for r in rows if r.get("id") in named]
+        if policy.ready_hauls:
+            selected += [m for r in selected for m in r.get("bound_members", ())]
+        state = recruit_mod.snapshot(a.root, selected,
                                      pr_heads=pr_heads, focus=cfg.fleet.focus_epics,
                                      forgejo=forgejo, forge_token=has_credential,
                                      max_priority=policy.recruit_max_priority, forge_of=forge_of)
@@ -8887,7 +8932,7 @@ def _drain_ready_context(a, ctx: dict) -> dict:
         panes = _panes(a)
         stopped = {card.name for card in registry.all().exact()
                    if not (getattr(card, "pane", None) and panes.exists(card.pane))}
-        admin, _ = _spawn_administrator(registry, cfg)
+        admin, dangerous = _spawn_administrator(registry, cfg)
         if not admin:
             raise RuntimeError("no administrator card on this host; a recruit could never launch")
 
@@ -8897,25 +8942,74 @@ def _drain_ready_context(a, ctx: dict) -> dict:
             from . import disk as disk_mod
             return disk_mod.read(policy, a.root).refusal()
 
-        ctx.update(rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
-                   admits=admits, balance=_spawn_balance(a, cfg), forgejo=forgejo, disk_hold=disk_hold)
+        unattended = dangerous if policy.unattended is None else policy.unattended
+        ctx.update(unattended=unattended, rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
+                   admits=admits, balance=None if ctx.get("_haul") else _spawn_balance(a, cfg),
+                   forgejo=forgejo, disk_hold=disk_hold)
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
         ctx["error"] = f"ready state UNKNOWN ({type(error).__name__}: {str(error)[:120]})"
     return ctx
+
+
+def _recheck_ready_haul(a, rec, ticket):
+    """Checkout can take minutes. Prove readiness again immediately before start."""
+    from . import ephemeral as eph, pr_events, recruit
+    from .priority_advisory import priority
+    ev = pr_events.parse(json.dumps(ticket["ready_haul"]))
+    ctx = _drain_ready_context(a, {"_items": {rec["item"]}, "_haul": True})
+    if ctx.get("error"):
+        raise eph.Refused(ctx["error"])
+    policy = ctx["policy"]
+    if (not policy.ready_hauls or ctx["unattended"] or not policy.task_publish_first
+            or (rec["repo"] in ctx["forgejo"]) != (rec["forge"] == "forgejo")):
+        raise eph.Refused("ready haul launch policy changed")
+    # The reservation itself is visible here. Exclude only this launch and
+    # its claimed ticket, so a conflicting holder still prevents start.
+    with eph.lock(a.root):
+        jobs, tickets = recruit.occupancy(a.root, policy)
+        ctx["state"].claimed = recruit.claimed(
+            a.root, [j for j in jobs if j["name"] != rec["name"]],
+            [t for t in tickets if t["id"] != ticket["id"]])
+    verdict = recruit.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"], ready_hauls=True)
+    if verdict:
+        raise eph.Refused(f"ready haul changed: {verdict[1]}")
+    row = next(r for r in ctx["rows"] if r["id"] == rec["item"])
+    if priority(row) != rec["priority"]:
+        raise eph.Refused("ready haul priority changed")
 
 
 def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     """One chaski ready-work event (aegis-fh6.1.2). The event is a hint; the
     live re-check (recruit.ready_work_check) decides. True when the event was
     settled cleanly (admitted or superseded), False when it stays pending."""
-    from . import recruit as recruit_mod
+    from . import ephemeral as eph, recruit as recruit_mod
     label = f"task {ev['item']}@r{ev['revision']}"
-    ctx = _drain_ready_context(a, ctx)
+    grouped = "bound_members" in ev
+    ctx = _drain_ready_context(a, {"_items": {ev["item"]}, "_haul": True} if grouped else ctx)
     if ctx.get("error"):
         _drain_event_pending(a, pe, ev, label, refused, counts, ctx["error"])
         return False
+    if grouped and ev["event_id"] in ctx["state"].haul_requests:
+        if not a.dry_run:
+            pe.settle(a.root, ev, "admitted", time.time(), "recovered existing haul admission")
+        counts["admitted"] += 1
+        return True
     reason = ev["reason"]
-    verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"])
+    verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"],
+                                           ready_hauls=ctx["policy"].ready_hauls)
+    bound = None
+    if verdict is None and grouped:
+        from . import bound_haul
+        policy = ctx["policy"]
+        if ctx["unattended"] or not policy.task_publish_first:
+            verdict = "pending", "bound haul requires attended publish-first tasks"
+        else:
+            req = eph.Request("task", ev["item"], repo=ev["repo"],
+                              forge="forgejo" if ev["repo"] in ctx["forgejo"] else "github")
+            try:
+                bound = bound_haul.resolve(_spawn_reader(a), req, policy, expected=ev["bound_members"])
+            except eph.Refused as error:
+                verdict = "pending", str(error)
     if verdict is None and reason == "stale-blocker":
         from . import feed_check, stale_blocker
         candidate = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
@@ -8942,24 +9036,28 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         counts["admitted"] += 1
         print(f"  would queue {label} ({recruit_mod.repo_of(row)})  ({reason})")
         return True
-    ticket, why = recruit_mod.enqueue_ready_work(a.root, ctx["policy"], ev, row,
-                                                 admits=ctx["admits"], balance=ctx.get("balance"),
-                                                 forgejo=ctx["forgejo"])
+    try:
+        ticket, why = recruit_mod.enqueue_ready_work(
+            a.root, ctx["policy"], ev, row, admits=ctx["admits"], balance=ctx.get("balance"),
+            forgejo=ctx["forgejo"], bound=bound)
+    except eph.Refused as error:
+        ticket, why = None, str(error)
     if ticket is None:
         _drain_event_pending(a, pe, ev, label, refused, counts, why)
         return False
     pe.settle(a.root, ev, "admitted", time.time(), f"{reason} queued {ticket['id']} ({ticket['harness']})")
     counts["admitted"] += 1
     print(f"  admitted {label}: queued {ticket['id']} ({ticket['harness']}, {ticket['repo']})")
-    comment = _spawn_item_comment(a)
-    try:
-        comment(ev["item"], f"[pool] chaski {reason} event at revision {ev['revision']} queued "
-                            f"{ticket['id']} ({ticket['harness']}); the queue drain launches it "
-                            "as a task job.")
-    except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
-        print(f"  ready-work: {ev['item']}: item comment NOT written ({type(error).__name__})",
-              file=sys.stderr)
-    from . import ephemeral as eph
+    # A queue comment can advance the very revision the launch must prove.
+    if not grouped:
+        comment = _spawn_item_comment(a)
+        try:
+            comment(ev["item"], f"[pool] chaski {reason} event at revision {ev['revision']} queued "
+                                f"{ticket['id']} ({ticket['harness']}); the queue drain launches it "
+                                "as a task job.")
+        except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
+            print(f"  ready-work: {ev['item']}: item comment NOT written ({type(error).__name__})",
+                  file=sys.stderr)
     eph.kick_drain(a.root)
     return True
 
@@ -9444,6 +9542,8 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
 
     def read_ready():
         from . import feed_check
+        if policy.ready_hauls:
+            return [r for r in recruit_mod.grouped_ready(_spawn_reader(a)) if "bound_members" not in r]
         return feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
 
     admits = _spawn_admits(a, cfg, admin)
@@ -10651,6 +10751,9 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     if bound_job := getattr(a, "_bound_launch", None):
         from . import bound_haul
         tracker = _spawn_reader(a)
+        if "ready_haul" in (getattr(a, "_ticket", None) or {}):
+            _recheck_ready_haul(a, bound_job, a._ticket)
+            _check_admission(a)
         with _declared_actor(tracker, card.name):
             bound_haul.start(a.root, bound_job, tracker)
         # Admission can expire while the tracker is answering.
@@ -14403,9 +14506,9 @@ def _go_on_host(a, note: str | None, *, recipient=None) -> int | None:
     return CANNOT_TELL
 
 
-def _priority_snapshot(a):
+def _priority_snapshot(a, *, tracker=None):
     from .br import BrTracker, ready, in_progress
-    trk = _tracker(a)
+    trk = _tracker(a) if tracker is None else tracker
     if isinstance(trk, BrTracker):
         return ready(trk), in_progress(trk)
     if isinstance(trk, FilesTracker):
@@ -21590,6 +21693,43 @@ def _cmd_tend(a) -> int:
 
 
 def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
+    """One census, with any forge credential held only while it is read."""
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+    from . import forge_lifecycle, velocity_forge as vf
+
+    with ExitStack() as held:
+        def forgejo_api():
+            # Resolved once per pass: _spawn_api resolves it on every request,
+            # and a census makes hundreds.
+            rows, env = _spawn_forge_files(cfg), None
+            if rows:
+                home = held.enter_context(TemporaryDirectory(prefix='shantytown-credentials-'))
+                env = _spawn_forge_env(cfg, rows, home)
+            return forge_lifecycle.api({"forge": "forgejo"}, None, environ=env)
+        budget = vf.Budget()
+        return _crew_velocity_census(a, cfg, agents, panes, governors, verdicts,
+                                     vf.forges(forgejo_api, budget), budget)
+
+
+def _velocity_links(records, forge_by_repo) -> dict:
+    """{item: {(forge, repo, pr)}} from job records, forge None when unproven.
+
+    A matching repository and PR number on another job cannot identify a
+    legacy link, even when both jobs worked on the same item.
+    """
+    links = {}
+    for rec in records:
+        repo = rec["repo"]
+        declared = forge_by_repo.get(repo)
+        forge = rec.get("forge") or declared
+        if declared and forge != declared:
+            forge = None
+        links.setdefault(rec["item"], set()).add((forge, repo, rec["pr"]))
+    return links
+
+
+def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, budget) -> str:
     """Bind the velocity census sources to this pass's own readings.
 
     Stale-ready closure is off unless `[velocity] close_stale` is set, and even
@@ -21624,8 +21764,21 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
 
     snapshot = {}
 
+    tracker = _tracker(a)
+
+    def tracker_call(operation, *args, **kwargs):
+        # This pass owns its tracker. Remote backends use its timeout for
+        # both projection queries and subprocesses.
+        remaining = budget.timeout()
+        if hasattr(tracker, "timeout"):
+            tracker.timeout = min(tracker.timeout, remaining)
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            budget.timeout()
+
     def ready_rows():
-        snapshot["rows"] = list(_priority_snapshot(a)[0])
+        snapshot["rows"] = list(tracker_call(_priority_snapshot, a, tracker=tracker)[0])
         return snapshot["rows"]
 
     def leads():
@@ -21635,7 +21788,6 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
         return cv.lead_observations(names, snapshot["rows"], records,
                                     {r.get("name") for r in live})
 
-    tracker = _tracker(a)
     full_read = getattr(tracker, "stranded_read", None)
 
     def read_item(item_id):
@@ -21650,15 +21802,14 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
             open_children=None, deferred=item.status == "deferred" or bool(item.defer_until),
             blocked=item.status == "blocked" or bool(item.open_blockers))
 
-    links = {}
-    for rec in eph.records(root, include_archive=True,
-                           where=lambda r: r.get("item") and r.get("repo")
-                           and type(r.get("pr")) is int):
-        links.setdefault(rec["item"], set()).add((rec["repo"], rec["pr"]))
+    links = _velocity_links(
+        eph.records(root, include_archive=True,
+                    where=lambda r: r.get("item") and r.get("repo") and type(r.get("pr")) is int),
+        cfg.ephemeral.forge_by_repo if cfg.ephemeral else {})
     working = {r.get("item") for r in live}
 
     def proof(item_id):
-        found = cv.gh_merge_proof(links.get(item_id, ()))
+        found = forges.merge_proof(links.get(item_id, ()))
         if found.whole_scope and item_id in working:
             # A live job on the item means its scope is still being worked.
             return dataclasses.replace(found, whole_scope=False)
@@ -21675,16 +21826,19 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
 
     def stale(rows):
         candidates = [r["id"] for r in rows if r.get("id") in links]
+        forges.prefetch(link for item_id in candidates for link in links[item_id])
         lookup = getattr(tracker, "open_children", None)
         counts = None
         if callable(lookup) and candidates:
             try:
-                counts = lookup(candidates).exact()
+                counts = tracker_call(lookup, candidates).exact()
+            except cv.BudgetSpent:
+                raise
             except Exception:  # An unavailable projection proves no child counts.
                 counts = {}
 
         def read(item_id):
-            item = read_item(item_id)
+            item = tracker_call(read_item, item_id)
             # A partial graph read must never corroborate an empty show row.
             # The transaction still checks exact membership at write time.
             if counts is not None:
@@ -21695,17 +21849,18 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
 
         checker = cv.StaleReady(
             root / "velocity" / "stale-ready.json", read, proof,
-            scope_accepted=scope_accepted,
-            close=(lambda item_id, body, fence, children: closer(
-                item_id, revision=fence, comment=body, closed_children=children))
+            scope_accepted=scope_accepted, check_budget=budget.timeout,
+            close=(lambda item_id, body, fence, children: tracker_call(
+                closer, item_id, revision=fence, comment=body, closed_children=children))
             if callable(closer) else None,
             fences_children=getattr(tracker, "close_fence_covers_children", False) is True,
             log=lambda msg: print(f"  {msg}", file=sys.stderr))
         return checker.sweep(candidates)
 
     sources = cv.Sources(lanes=lanes, ready_rows=ready_rows, leads=leads,
-                         repo_events=lambda repo, cutoff: cv.gh_repo_events(repo, cutoff),
-                         repos=cfg.velocity_repos, stale=stale)
+                         repo_events=forges.repo_events,
+                         repos=lambda: forges.inventory(cfg.velocity_repos), stale=stale,
+                         check_budget=budget.timeout)
     return "crew velocity: " + cv.tend_callback(root, Path(cfg.velocity_census), sources,
                                                 writer=cfg.velocity_writer or None)
 

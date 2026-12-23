@@ -682,6 +682,14 @@ retry refused for a sibling job leaves the original running. A retry of a job
 launched with `--despite-live` carries that reason over, since the slice it
 was launched beside is still live.
 
+A bound haul reserves its members as well as itself, from its queued ticket
+until its job ends. Stop-hook delivery serves none of them to crew, and a task
+spawn on a member is refused. `--despite-live` does not override that refusal:
+the haul job will work the member itself, so there is no separate slice to run
+beside it. This holds for operator-spawned hauls too, whatever `ready_hauls` says.
+If a queue or job record loses the haul ID, stop-hook delivery marks the
+members it can still identify as UNKNOWN and continues serving unrelated work.
+
 `--harness` pins a job to the requested harness. Otherwise, spawn and pool
 recruitment favor the governor’s preferred lane when it admits the job and
 has room. With no usable preference (balanced, stale or unrated readings),
@@ -3257,6 +3265,17 @@ the administrator's standing authority exactly like a recruit) with
 `chaski:ready-work`; the launched job keeps that `request_id`. The drain then
 comments on the item and kicks the queue drain. A failed ready read keeps every
 ready-work event pending: UNKNOWN never recruits.
+
+With `[ephemeral.pool] ready_hauls = true`, a grouped action names the
+repository and includes an ordered `bound_members` list of objects containing
+only `id` and `revision`. Its producer hashes
+`chaski.ready-haul/v1\n<haul>|<revision>|<id>:<revision>,<id>:<revision>,…`
+as UTF-8 without a trailing newline. The drain reads `sd ready --hauls --json`
+for each grouped action and again before start. The haul and every member must
+pass the pick rules in the same repository. A member may be blocked by earlier
+members of its own haul, never by anything else. One ticket reserves them together
+and pins the plan. The drain skips the queue comment to preserve the revision.
+Replaying an admitted event after handoff cannot reclaim the released members.
 
 The same intake handles a `stale-blocker` task. The producer hashes
 `chaski.stale-blocker/v1\n<item>|<revision>|task` with SHA-256. The item

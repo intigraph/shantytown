@@ -225,6 +225,31 @@ def ready_work_id(item: str, revision: int) -> str:
     return hashlib.sha256(f"chaski.ready-work/v1\n{item}|{revision}|task".encode()).hexdigest()
 
 
+def _unique_haul_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate ready haul field")
+    return obj
+
+
+def ready_haul_id(item, revision, members):
+    if not isinstance(members, list) or len(members) < 2:
+        raise ValueError("expected ordered bound members")
+    seen = {item}
+    pairs = []
+    for member in members:
+        if not isinstance(member, dict) or set(member) != {"id", "revision"}:
+            raise ValueError("invalid bound member fields")
+        key, rev = member["id"], member["revision"]
+        if (not isinstance(key, str) or not _ITEM.fullmatch(key) or key in seen
+                or type(rev) is not int or not 0 <= rev < 2**53):
+            raise ValueError("invalid bound member identity or revision")
+        seen.add(key)
+        pairs.append(f"{key}:{rev}")
+    wire = f"chaski.ready-haul/v1\n{item}|{revision}|{','.join(pairs)}"
+    return hashlib.sha256(wire.encode()).hexdigest()
+
+
 def ready_work_wire(ev: dict) -> dict:
     return {**ev, "event_id": ev["producer_event_id"]}
 
@@ -251,7 +276,12 @@ def _parse_ready_work(ev: dict) -> dict:
         raise ValueError("ready-work observed_at must be a timezone timestamp") from None
     reason = ev["reason"]
     extra = {}
-    if reason == "stale-blocker":
+    if "bound_members" in ev:
+        if reason != READY_WORK or not repo:
+            raise ValueError("bound members require scoped ready-work")
+        want = ready_haul_id(item, revision, ev["bound_members"])
+        extra["bound_members"] = ev["bound_members"]
+    elif reason == "stale-blocker":
         dependent = ev.get("dependent")
         if not isinstance(dependent, str) or not _ITEM.fullmatch(dependent) or dependent == item or revision < 1:
             raise ValueError("invalid stale-blocker witness or revision")
@@ -368,6 +398,10 @@ def parse(line: str) -> dict:
         raise ValueError(f"not JSON ({e.msg})") from None
     if not isinstance(ev, dict):
         raise ValueError("not a JSON object")
+    if "bound_members" in ev:
+        if ev.get("reason") != READY_WORK:
+            raise ValueError("bound_members requires ready-work")
+        ev = json.loads(line, object_pairs_hook=_unique_haul_fields)
     if ev.get("job") == "lead" or ev.get("reason") == "review-churn":
         from . import review_churn
         return review_churn.parse(json.loads(line, object_pairs_hook=review_churn.unique_fields))

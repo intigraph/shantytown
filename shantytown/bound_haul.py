@@ -17,7 +17,7 @@ def command(tracker, verb, item, *args):
         raise eph.Refused(f"sd haul {verb} unavailable or refused for {item}: {error}") from error
 
 
-def resolve(tracker, request, policy):
+def resolve(tracker, request, policy, *, expected=None):
     data = command(tracker, "show", request.item)
     try:
         if data["id"] != request.item or data["state"] != "ready":
@@ -41,6 +41,8 @@ def resolve(tracker, request, policy):
                 or request.item in ids
                 or [m["position"] for m in members] != list(range(1, len(ids) + 1))):
             raise eph.Refused("invalid bound haul membership or positions")
+        if expected is not None and ids != tuple(m["id"] for m in expected):
+            raise eph.Refused("bound haul ready membership changed")
         req = replace(request, harness=harness, max_context_k=window, bound_members=ids)
         eph.context_budget(req, policy, harness)
         rows = []
@@ -48,6 +50,10 @@ def resolve(tracker, request, policy):
             item, raw = tracker.show_with_comments(key)
             if item.id != key or raw["id"] != key or item.issue_type == "haul":
                 raise eph.Refused(f"unproved bound haul member {key}")
+            if expected is not None:
+                revision = expected[index]["revision"]
+                if type(item.revision) is not int or item.revision != revision:
+                    raise eph.Refused(f"bound haul member {key} revision unproved")
             if item.status in eph.CLOSED_STATUSES:
                 raise eph.Refused(f"bound haul member {key} is closed")
             deps = list(item.open_blockers)
