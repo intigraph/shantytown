@@ -316,9 +316,34 @@ st agent spawn --report --member example-one --verdict done --summary 'missing t
 ```
 
 A completed member needs a new commit. A `blocked` or `failed` member
-skips its dependents. Continue with the next eligible member printed by
-the controller. Member reports attach evidence to each member and leave
-the session running. Publish the combined change and use the usual final
+skips its dependents. After recording evidence the controller reports the
+counts, measured tokens against the window, plan budget, next estimate fit
+and ranking. Follow its instruction. A higher-ranked READY item eligible for
+the pool ends the job with reason `yield` between members. An unreadable
+ranking prints `UNKNOWN` and permits continuation if context allows.
+
+The work allowance is the plan fraction less the reserve, capped by the
+session guard's hard threshold. For example, a 1M window with an 85% plan,
+5% reserve and 75% hard threshold allows 750k tokens. The soft hint asks
+for checkpoint preparation. At the hard threshold or when the next estimate
+no longer fits, stop taking members and checkpoint.
+
+Commit and test your changes, publish the current head through the job's
+usual publication command, then run the following inside the job. Repeat
+`--note` once for each member without a successful result, including skipped
+members. Each note names the member, work done and work left.
+
+```sh
+st haul handoff --reason context --note example-two "Added regression" "Fix parser and rerun tests"
+```
+
+Use `context` for insufficient space, `oversize` for a member much larger
+than planned, `failing` for repeated acceptance failures and `blocked` when
+all remaining work is blocked. If another member can run, record the
+individual blocker and continue. A successful handoff ends the job once.
+It grants no additional budget and starts no successor.
+
+When the work is complete, publish the combined change and use the usual final
 `--report` without `--member` to end the job. The pull request lists completed
 titles. Private landing records carry their IDs. Each completed member gets
 the verified PR link and stays open pending landing.
@@ -327,6 +352,11 @@ Cleanup sends outcomes, available context measurements, elapsed seconds
 and verified PR URLs to Seeds. Missing measurements stay absent. An
 interrupted run ends as `handed-off` with reason `failing` and releases
 unstarted members without changing their status.
+
+To measure sizing for the retained job history, read `st agent spawn --list --json`.
+Group rows with `bound_haul.finished == true` by `harness`. Divide the number
+whose `bound_haul.reason` is `context` or `oversize` by the number of finished
+hauls in that group. This excludes queued jobs and unconfirmed finishes.
 
 ## Per-job context budget
 

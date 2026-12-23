@@ -36,6 +36,8 @@ st sling <bead>                  hand a beaded design to the executive for sched
 st inbox <agent> <message>    put a message in an agent's inbox (send-keys; -d persists)
 st inbox [--count|--read|--read-id ID]
                               read or acknowledge your own inbox
+st haul handoff --reason context|oversize|blocked|failing [--note ID DONE LEFT ...]
+                              end a bound haul with a checkpoint (docs/ephemeral-agents.md)
 st task <title>               create a work item
 st crew [--count] [--wide]    who exists, state, role, assigned title, WHO IS FREE
 st attach [agent]             attach to a crew member — STARTING them if down (pane+socket resolved)
@@ -622,7 +624,7 @@ Job counts then describe only the observed records. An unavailable store
 has a null `store_rows` and cannot establish a zero-call week. The command
 refuses weeks over 250,000 calls to bound memory for latency samples.
 
-Fifty-five. Eight verbs at the top level and forty-seven grouped commands under five groups
+Fifty-six. Nine verbs at the top level and forty-seven grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying

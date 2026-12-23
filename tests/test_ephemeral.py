@@ -6619,6 +6619,7 @@ def test_bound_haul_claude_oversized_and_death(bound_store, claude_window, monke
 
 
 def test_bound_haul_member_results(bound_store, monkeypatch):
+    monkeypatch.setattr(cli, "_haul_challenger", lambda *_: None)
     from dataclasses import replace
     from shantytown import bound_haul
     root, panes, _, sd = bound_store
@@ -6752,3 +6753,159 @@ def test_bound_haul_finish_through_sd(bound_store, monkeypatch, refuse_finish):
         assert sd.actuals["pr_urls"] == [url]
         assert [k for k, b in links if url in b] == ["it-a", "it-b"]
     assert observed == ["show", "start", "finish"]
+
+
+@pytest.fixture
+def running_haul(bound_store, monkeypatch):
+    from shantytown import task_checkpoint
+    root, panes, _, tracker = bound_store
+    assert _bound_spawn(root) == cli.OK
+    rec, = eph.live(root)
+    panes.verified_actor = rec["name"]
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor: lambda *args: None)
+    monkeypatch.setattr(cli, "_spawn_result_evidence", lambda a: lambda *args: "evidence")
+    monkeypatch.setattr(eph, "detached_teardown", lambda *args: None)
+    monkeypatch.setattr(task_checkpoint, "preserve", lambda *args, **kwargs: None)
+    return root, rec, tracker
+
+
+def _handoff(root, reason, *notes):
+    return cli.main(["--root", str(root), "haul", "handoff", "--reason", reason, *notes])
+
+
+def test_bound_haul_checkpoint(running_haul, monkeypatch, capsys):
+    from shantytown import bound_haul, pr_preflight
+    root, rec, tracker = running_haul
+    monkeypatch.setattr(bound_haul, "measure", lambda *_: 250000)
+    monkeypatch.setattr(cli, "_haul_challenger", lambda *_: None)
+    assert _st(root, "--report", "--member", "it-a", "--begin-member") == cli.OK
+    assert _st(root, "--report", "--member", "it-a", "--verdict", "blocked",
+               "--summary", "checked -> waiting") == cli.OK
+    output = capsys.readouterr().out
+    assert "fits=no" in output and "stop" in output and "250000/258000" in output
+    assert _st(root, "--report", "--member", "it-b", "--begin-member") == cli.REFUSED
+    notes = ("--note", "it-a", "checked", "waiting", "--note", "it-b", "not started", "run tests")
+    assert _handoff(root, "context") == cli.REFUSED
+    assert "it-b" in capsys.readouterr().err
+    assert _handoff(root, "blocked", *notes) == cli.REFUSED
+    assert "go on" in capsys.readouterr().err
+    ws = Path(rec["workspace"])
+    (ws / "extra").write_text("dirty")
+    assert _handoff(root, "context", *notes) == cli.REFUSED
+    assert "commit" in capsys.readouterr().err
+    (ws / "extra").unlink()
+    assert _handoff(root, "context", *notes) == cli.REFUSED
+    assert "push" in capsys.readouterr().err
+    rec = eph.read(root, rec["name"])
+    rec["publication"] = dict(verified=True, repo=rec["repo"],
+                              head=pr_preflight.git(ws, "rev-parse", "HEAD"))
+    with eph.lock(root):
+        eph.write(root, rec)
+    assert _handoff(root, "context", *notes) == cli.OK
+    assert _handoff(root, "context", *notes) == cli.REFUSED
+    assert [c[6] for c in tracker.calls if c[0] == "finish"] == ["context"]
+    assert "run tests" in eph.read(root, rec["name"])["result"]["summary"]
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+def test_bound_haul_yield(running_haul, monkeypatch, capsys, unknown):
+    root, rec, tracker = running_haul
+    calls = []
+    def challenger(*args):
+        calls.append(True)
+        if unknown:
+            raise ValueError("incomplete rank")
+        return "it-p0"
+    monkeypatch.setattr(cli, "_haul_challenger", challenger)
+    assert _st(root, "--report", "--member", "it-a", "--begin-member") == cli.OK
+    assert not calls
+    assert _st(root, "--report", "--member", "it-a", "--verdict", "failed",
+               "--summary", "red -> still red") == cli.OK
+    output = capsys.readouterr().out
+    assert len(calls) == 1
+    if unknown:
+        assert "rank=UNKNOWN" in output and "continue" in output
+        assert _st(root, "--report", "--member", "it-b", "--begin-member") == cli.OK
+    else:
+        assert "stop" in output and "yield" in output
+        assert [c[6] for c in tracker.calls if c[0] == "finish"] == ["yield"]
+        assert _st(root, "--report", "--member", "it-b", "--begin-member") == cli.REFUSED
+
+
+def test_bound_haul_pool_rank(running_haul, monkeypatch):
+    from shantytown import feed_check
+    root, rec, tracker = running_haul
+    cfg, _ = cli.config.load_or_default(root)
+    rows = [dict(id="it-urgent", priority=0, labels=["repo:o/n"], title="Fix"),
+            dict(id="it-b", priority=0, labels=["repo:o/n"], title="Held")]
+    reader = types.SimpleNamespace(recruitment_ready=lambda: types.SimpleNamespace(exact=lambda: rows))
+    monkeypatch.setattr(feed_check, "backend_adapter", lambda *_: reader)
+    tracker.directive_rows = lambda rows: rows
+    monkeypatch.setattr(cli, "_recruit_forge_reader", lambda *_: (lambda _: "github", lambda _: []))
+    monkeypatch.setattr(cli, "_recruit_forge_token", lambda *_: False)
+    monkeypatch.setattr(cli, "_spawn_admits", lambda *_: lambda harness: True)
+
+    def check():
+        return cli._haul_challenger(types.SimpleNamespace(root=root), cfg, cfg.ephemeral,
+                                    tracker, rec, {"id": "it-b"})
+
+    assert check() == "it-urgent"
+    rows[0]["assignee"] = "other"
+    assert check() is None
+    rows[0].update(assignee=None, priority=3)
+    assert check() is None
+    rows[0]["priority"] = 0
+    monkeypatch.setattr(cli, "_spawn_admits", lambda *_: lambda harness: False)
+    assert check() is None
+
+
+@pytest.mark.parametrize("harness", ["codex", "claude"])
+def test_bound_haul_guard_limits_plan(running_haul, harness, monkeypatch):
+    from shantytown import bound_haul, session_budget
+    root, rec, _ = running_haul
+    rec["harness"] = harness
+    group = rec["bound_haul"]
+    group["plan"].update(window_k=1000, fraction_pct=85, reserve_pct=5)
+    group["members"][0].update(outcome="done", context_after=721000)
+    limits = session_budget.ContextLimits(window=1000000, threshold_pct=65)
+    monkeypatch.setattr(session_budget, "limits_for", lambda _: session_budget.Limits(context=limits))
+    message, _ = bound_haul.boundary(root, rec, group["members"][0], lambda *_: None)
+    assert "fits=no" in message and "stop" in message
+
+
+def test_bound_haul_unreported_and_missing_notes(running_haul, capsys):
+    root, rec, _ = running_haul
+    assert _handoff(root, "oversize", "--note", "it-a", "read", " ") == cli.REFUSED
+    assert "work done and left" in capsys.readouterr().err
+    assert _st(root, "--report", "--verdict", "blocked", "--summary", "stop") == cli.REFUSED
+    rec["bound_haul"]["members"][0]["outcome"] = "done"
+    with eph.lock(root):
+        eph.write(root, rec)
+    assert _handoff(root, "failing") == cli.REFUSED
+    assert "missing member result: it-a" in capsys.readouterr().err
+    assert not eph.read(root, rec["name"]).get("result")
+
+
+def test_bound_haul_outside_job(bound_store):
+    root, *_ = bound_store
+    assert _handoff(root, "blocked") == cli.REFUSED
+
+
+def test_bound_haul_active_checkpoint(running_haul, monkeypatch):
+    from shantytown import publication_receipt, pr_preflight
+    root, rec, tracker = running_haul
+    assert _st(root, "--report", "--member", "it-a", "--begin-member") == cli.OK
+    head = pr_preflight.git(rec["workspace"], "rev-parse", "HEAD")
+    def merge(root, name):
+        eph.record_branch_checkpoint(root, name, dict(repo=rec["repo"], branch=f"wt/{name}",
+                                                     head=head), rec["workspace"])
+    monkeypatch.setattr(publication_receipt, "merge", merge)
+    assert _handoff(root, "oversize", "--note", "it-a", "wrote tests", "implement",
+                     "--note", "it-b", "not started", "test") == cli.OK
+    ended = eph.read(root, rec["name"])
+    assert ended["bound_haul"]["reason"] == "oversize"
+    assert ended["bound_haul"]["finished"]
+    assert [m["outcome"] for m in tracker.actuals["members"]] == ["blocked", "not-started"]
+    assert ended["deadline"] == rec["deadline"]
+    assert ended["max_turns"] == rec["max_turns"]
+    assert ended["max_context_k"] == rec["max_context_k"]

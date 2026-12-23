@@ -2329,6 +2329,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
                          "decision=\"allow\", justification=\"st job: guarded task publication\")")
     lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--report\"], "
                  "decision=\"allow\", justification=\"st job: report its verdict\")")
+    if rec.get("bound_haul") and rec["job"] == "task":
+        lines.append('prefix_rule(pattern=["st", "haul", "handoff", "--reason"], '
+                     'decision="allow", justification="st job: checkpoint its bound haul")')
     item = str(rec.get("item") or "")
     if source_job(rec) and _ITEM.fullmatch(item):
         # aegis-kxu: the task prompt's first instruction is this exact read, and
