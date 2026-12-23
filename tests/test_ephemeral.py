@@ -7224,7 +7224,7 @@ def test_spawn_verifies_job_memory_before_delivery(store, monkeypatch, observed)
     else:
         assert result == cli.REFUSED
         assert rec["result"]["cause"] == "launch refused"
-        assert not panes.exists(rec["session"]) and not eph.live(root)
+        assert not panes.exists("st-" + rec["name"]) and not eph.live(root)
 
 
 def test_uncapped_spawn_skips_job_limits_and_queued_swap_survives(store, monkeypatch):
