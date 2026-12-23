@@ -114,6 +114,26 @@ def lane_sequence(rows, quota, occupied):
     return [(name, row) for name in order for row in groups[name]]
 
 
+# A reservation guards against a duplicate send while its outcome is uncertain.
+# With no expiry, three of them outlived their stopped owners by days and kept
+# the fleet notice failing. After a day the normal dispatch gates decide again.
+PENDING_TTL = 24 * 3600
+
+
+def down_on_purpose(root, reg, worker):
+    """'operator-stopped', 'retired' or ''; relaunch clears the stop record.
+
+    A missing card or unreadable record is not an intent, so it returns ''."""
+    from .stopped import FilesStops
+    from .tend import is_retired
+    if FilesStops(Path(root) / 'stopped').get(worker) is not None:
+        return 'operator-stopped'
+    try:
+        return 'retired' if reg is not None and is_retired(reg.get(worker)) else ''
+    except (LookupError, OSError, ValueError):
+        return ''
+
+
 class Refiller:
     def __init__(self, root, reg, panes, runtime, *, snapshot, preview, dispatch,
                  log=print, clock=time.time, budget=45, free=None, coverage=lambda: True,
@@ -139,14 +159,38 @@ class Refiller:
                 return []
             return self._sweep(directory)
 
+    def _abandon(self, directory, state):
+        """Drop reservations that can no longer resolve, one journal line each."""
+        now, dropped = self.clock(), {}
+        for worker, entry in state['pending'].items():
+            why = down_on_purpose(self.root, self.reg, worker) or (
+                'expired' if now - entry['at'] >= PENDING_TTL else '')
+            if why:
+                dropped[worker] = dict(entry, reason=f'abandoned: {why}')
+        if not dropped:
+            return
+        # Journal first: a crash here repeats a line instead of losing the only
+        # record of a reservation whose delivery was never established.
+        with (directory / 'observations.jsonl').open('a') as journal:
+            for worker, entry in dropped.items():
+                journal.write(json.dumps({'at': now, 'worker': worker, 'abandoned': entry},
+                                         sort_keys=True) + '\n')
+        for worker, entry in dropped.items():
+            del state['pending'][worker]
+            self.log(f"auto-refill {worker}: {entry['reason']} {entry['item']}")
+        write_json_atomic(directory / 'state.json', state)
+
     def _sweep(self, directory):
         path = directory / 'state.json'
         state = json.loads(path.read_text()) if path.exists() else {'pending': {}}
+        self._abandon(directory, state)
         pending = state['pending']
         try:
             free = (self.free() if self.free is not None else
                     feed_check.free_feedable_workers(self.reg, self.panes, self.runtime,
                         root=self.root, roles=('worker', 'lead')))
+            free = [name for name in free
+                    if not down_on_purpose(self.root, self.reg, name)]
             if not free and not pending:
                 # No selection or custody work needs the board. Do not refresh
                 # stale lane/queue measurements as though a snapshot was read.
@@ -360,18 +404,40 @@ def report(root, reg, panes, *, log=print):
     state = json.loads(path.read_text())
     if state.get('skipped') and state.get('coverage') is True:
         return []
-    bad = {worker for worker, row in state.get('observations', {}).items()
-           if row['state'] in {'preview-unknown', 'unknown', 'refused', 'budget-exhausted'}
-           or row.get('idle_seconds', 0) >= 900}
-    bad.update(state['pending'])
-    if state.get('observation_error') or state.get('coverage') is not True:
+    observed = {worker: row for worker, row in state.get('observations', {}).items()
+                if not down_on_purpose(root, reg, worker)}
+    bad = {worker for worker, row in observed.items()
+           if row['state'] in {'preview-unknown', 'unknown', 'refused', 'budget-exhausted'}}
+    bad.update(worker for worker in state['pending']
+               if not down_on_purpose(root, reg, worker))
+    unknown = bool(state.get('observation_error') or state.get('coverage') is not True)
+    if unknown:
         bad.add('observation-coverage')
     bad = sorted(bad)
     text = ('Automatic refill unresolved for ' + ', '.join(bad)
             if bad else 'Automatic refill observations are current; no unresolved dispatch')
-    return Alerter(root, reg, panes, filename='auto_refill.json',
-                   label='automatic work refill').sweep(
-                       {'fleet': Advice(text, '|'.join(bad) or 'clear', failure=bool(bad), risk=2)})
+    advices = {'fleet': Advice(text, '|'.join(bad) or 'clear', failure=bool(bad), risk=2)}
+    # One ledger entry per idle owner. In the shared fleet digest, any member
+    # joining or leaving re-sent the notice for a peer whose state had not changed.
+    prefix, filename = 'own-queue:', 'auto_refill.json'
+    for worker, row in observed.items():
+        if row.get('idle_seconds', 0) >= 900:
+            advices[prefix + worker] = Advice(
+                f"{worker} is idle with its own ready work {row['item']}",
+                'idle', failure=True, risk=2)
+    if not unknown:
+        # Clear only on a complete read: an unreachable peer has not recovered,
+        # and clearing it would repeat the notice when the peer answers again.
+        try:
+            recorded = json.loads((Path(root) / 'notify' / filename).read_text())
+        except (OSError, ValueError):
+            recorded = {}
+        for name in recorded:
+            row = observed.get(name.removeprefix(prefix), {})
+            if name.startswith(prefix) and row.get('state') != 'own-queue':
+                advices[name] = Advice('no longer idle with its own ready work', 'clear', risk=2)
+    return Alerter(root, reg, panes, filename=filename,
+                   label='automatic work refill').sweep(advices)
 
 
 def from_cli(a, reg, panes, runtime, cfg, *, log=print):

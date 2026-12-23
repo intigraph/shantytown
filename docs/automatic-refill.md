@@ -28,8 +28,21 @@ members. Ranking proposals and dispatch reconciliation run as before.
 `refill/state.json` reserves a worker and item before a dispatch. An indeterminate
 result retains that reservation across ticks; another worker cannot receive the
 same item. The ordinary tracker, delivery custody and turn receipts must be
-reconciled before an operator resolves that reservation. Time alone never
-authorizes another send. `refill/observations.jsonl` retains natural observations.
+reconciled before an operator resolves that reservation.
+`refill/observations.jsonl` retains natural observations.
+
+Two kinds of reservation cannot resolve, so the next tick drops them:
+
+- The worker is stopped by an operator or retired
+  (`abandoned: operator-stopped` or `abandoned: retired`).
+- The reservation is 24 hours old (`abandoned: expired`).
+
+Each drop appends one journal line with the original reservation. It does not
+claim that the message was delivered or lost. The item becomes a candidate again
+only if the board still lists it as unassigned ready work, and normal dispatch
+re-reads it before any send. Reconcile a delivery you can prove within the 24 hours.
+
+Stopped and retired workers are never refill candidates or named in the alert.
 
 ### Reconcile a recorded Codex delivery
 
@@ -99,6 +112,9 @@ or replay its message.
 The existing changed-digest administrator alert reports unknown coverage,
 refused or uncertain dispatches, exhausted observation budgets and owned queues
 that remain idle for 15 minutes. It does not repeatedly type the same alert.
+Each idle owner has its own digest, so a change in one member does not repeat the
+alert for another. That digest clears when a complete observation no longer shows
+the owner idle with its own work; an unreachable peer does not clear it.
 
 Composer recovery runs locally before optional board observations. It clears
 only an exact retained failed/superseded machine body in its original known

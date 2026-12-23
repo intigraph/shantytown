@@ -147,7 +147,8 @@ def test_fresh_dispatch_refusal_does_not_send_a_second_item_to_same_worker(tmp_p
 def test_cli_adapter_reads_observed_owners_and_uses_normal_dispatch(tmp_path, monkeypatch,
                                                                   remote_owned, peer_error):
     from shantytown import cli, fleet, refill
-    reg = NS(all=lambda: Answer.complete_read([NS(name='local')], how='fixture'))
+    reg = NS(all=lambda: Answer.complete_read([NS(name='local')], how='fixture'),
+             get=lambda name: NS(name=name, retired=False))
     monkeypatch.setattr(feed_check, 'free_feedable_workers', lambda *a, **kw: ['local'])
     monkeypatch.setattr(feed_check, 'haul_hold_reason', lambda *a: '')
     monkeypatch.setattr(fleet, 'collect', lambda peers: [dict(host='peer',
@@ -563,3 +564,136 @@ def test_fresh_order_is_consumed_and_can_fail(tmp_path):
     from datetime import timedelta
     stale = RANK_NOW + timedelta(seconds=rank_report.ORDER_MAX_AGE + 1)
     assert rank_report.consumed_order(tmp_path, now=stale)[0] is None
+
+
+# Reservations that cannot resolve, and one alert digest per idle owner.
+def pending_state(tmp_path, pending, **kw):
+    directory = tmp_path / 'refill'
+    directory.mkdir(exist_ok=True)
+    (directory / 'state.json').write_text(json.dumps({'pending': pending} | kw))
+
+
+def read_state(tmp_path):
+    return json.loads((tmp_path / 'refill/state.json').read_text())
+
+
+def abandoned(tmp_path):
+    lines = (tmp_path / 'refill/observations.jsonl').read_text().splitlines()
+    return [r for r in map(json.loads, lines) if 'abandoned' in r]
+
+
+def stop(tmp_path, name):
+    from shantytown.stopped import FilesStops
+    FilesStops(tmp_path / 'stopped').record(name, 500, by='operator')
+
+
+class Cards:
+    def __init__(self, *retired):
+        self.retired = retired
+
+    def get(self, name):
+        if name == 'uncarded':
+            raise LookupError(name)
+        return NS(name=name, retired=name in self.retired)
+
+
+@pytest.fixture
+def pushed(monkeypatch):
+    from shantytown import notify
+    sent = []
+    monkeypatch.setattr(notify, 'push_to_admin',
+                        lambda reg, panes, text: sent.append(text) or True)
+    return sent
+
+
+@pytest.mark.parametrize('why', ['operator-stopped', 'retired'])
+def test_pending_of_a_worker_down_on_purpose_is_dropped_and_journalled_once(
+        tmp_path, monkeypatch, pushed, why):
+    from shantytown import refill
+    pending_state(tmp_path, {'gone': {'item': 'x', 'at': 900, 'lane': 'next'},
+                             'live': {'item': 'y', 'at': 900},
+                             'uncarded': {'item': 'z', 'at': 900}})
+    f, _ = feeder(tmp_path, monkeypatch, [], free=())
+    f.reg = Cards('gone') if why == 'retired' else Cards()
+    if why == 'operator-stopped':
+        stop(tmp_path, 'gone')
+    f.sweep()
+    f.sweep()
+    assert set(read_state(tmp_path)['pending']) == {'live', 'uncarded'}
+    assert abandoned(tmp_path) == [{'at': 1000, 'worker': 'gone', 'abandoned': {
+        'item': 'x', 'at': 900, 'lane': 'next', 'reason': f'abandoned: {why}'}}]
+    refill.report(tmp_path, f.reg, None)
+    assert len(pushed) == 1 and 'live, uncarded' in pushed[0] and 'gone' not in pushed[0]
+
+
+def test_drop_happens_even_when_the_board_cannot_be_read(tmp_path, monkeypatch):
+    pending_state(tmp_path, {'gone': {'item': 'x', 'at': 900}})
+    stop(tmp_path, 'gone')
+    f, _ = feeder(tmp_path, monkeypatch, [])
+    f.snapshot = lambda: (_ for _ in ()).throw(TimeoutError())
+    f.sweep()
+    assert read_state(tmp_path)['pending'] == {} and len(abandoned(tmp_path)) == 1
+
+
+def test_pending_expires_at_the_ttl_and_not_before(tmp_path, monkeypatch):
+    from shantytown.refill import PENDING_TTL
+    pending_state(tmp_path, {'a': {'item': 'x', 'at': 1000}})
+    f, calls = feeder(tmp_path, monkeypatch, [row('x')], free=('a', 'b'))
+    f.clock = lambda: 1000 + PENDING_TTL - 1
+    f.sweep()
+    assert not calls and read_state(tmp_path)['pending'] and not abandoned(tmp_path)
+    f.clock = lambda: 1000 + PENDING_TTL
+    f.sweep()
+    assert [r['abandoned']['reason'] for r in abandoned(tmp_path)] == ['abandoned: expired']
+    assert [item for item, _ in calls] == ['x'] and read_state(tmp_path)['pending'] == {}
+
+
+def test_workers_down_on_purpose_are_not_candidates(tmp_path, monkeypatch):
+    f, calls = feeder(tmp_path, monkeypatch, [row('new'), row('owned', assignee='b')],
+                      free=('a', 'b', 'c', 'd'))
+    f.reg = Cards('c')
+    stop(tmp_path, 'a')
+    stop(tmp_path, 'b')
+    f.sweep()
+    assert calls == [('new', 'd')] and set(read_state(tmp_path)['observations']) == {'d'}
+
+
+def test_stale_observation_of_a_stopped_worker_is_not_reported(tmp_path, pushed):
+    from shantytown import refill
+    late = {'state': 'own-queue', 'item': 'x', 'idle_seconds': 9000}
+    pending_state(tmp_path, {}, coverage=True,
+                  observations={'gone': late, 'gone2': {'state': 'unknown'}, 'live': late})
+    stop(tmp_path, 'gone')
+    stop(tmp_path, 'gone2')
+    refill.report(tmp_path, None, None)
+    assert len(pushed) == 1 and 'live' in pushed[0] and 'gone' not in pushed[0]
+
+
+def test_idle_owner_is_reported_once_whatever_other_members_do(tmp_path, pushed):
+    from shantytown import refill
+    def tick(coverage=True, **idle):
+        pending_state(tmp_path, {}, coverage=coverage, observations={
+            name: {'state': 'own-queue', 'item': 'x', 'idle_seconds': seconds}
+            for name, seconds in idle.items()})
+        before = len(pushed)
+        refill.report(tmp_path, None, None)
+        return [text.split('own-queue:')[-1].split(']')[0] if 'own-queue:' in text else text
+                for text in pushed[before:]]
+    assert tick(peer=899) == []
+    assert tick(peer=900) == ['peer']
+    assert tick(peer=1200) == []
+    assert tick(peer=1500, other=900) == ['other']
+    assert tick(peer=1800) == []                     # other recovered; peer unchanged
+    assert tick(peer=2100, other=900) == ['other']   # a new episode reports again
+    unreachable = tick(coverage=False)
+    assert len(unreachable) == 1 and 'observation-coverage' in unreachable[0]
+    assert tick(peer=2400, other=1200) == []         # not observed is not recovered
+
+
+def test_owner_seen_in_another_state_ends_its_idle_episode(tmp_path, pushed):
+    from shantytown import refill
+    idle = {'state': 'own-queue', 'item': 'x', 'idle_seconds': 900}
+    for observation, total in [(idle, 1), ({'state': 'held'}, 1), (idle, 2)]:
+        pending_state(tmp_path, {}, coverage=True, observations={'peer': observation})
+        refill.report(tmp_path, None, None)
+        assert len(pushed) == total
