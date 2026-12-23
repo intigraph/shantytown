@@ -549,6 +549,8 @@ def execute(spec):
                LOGNAME=spec['username'], SHANTY_AGENT=spec['principal'], SHANTY_ROOT=spec['root'],
                SEEDS_PRIORITY='background')
     task = f"eph-{spec['request']['job']}-{spec['request']['item']}"
+    from .task_attribution import class_environment
+    env.update(class_environment(spec['request']['job']))
     env.update(SHANTY_TASK=task, QUIPU_TASK=task, QUIPU_AGENT=spec['principal'])
     from .actor_identity import config_environment
     env.update(config_environment())

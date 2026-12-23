@@ -46,6 +46,7 @@ def headers() -> dict[str, str]:
         session = get('CLAUDE_CODE_SESSION_ID')
     fields = {
         'Agent': get('QUIPU_AGENT') or (get('SHANTY_AGENT') if in_session else 'shantytown'),
+        'Agent-Class': get('QUIPU_AGENT_CLASS'),
         'Harness': harness,
         'Model': get('QUIPU_MODEL') or get('SHANTY_MODEL'),
         'Session': session,

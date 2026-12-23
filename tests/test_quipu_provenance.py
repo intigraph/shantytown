@@ -32,7 +32,7 @@ def test_actual_transport_helpers_carry_verified_context_inputs(monkeypatch):
 
 def test_knot_wire_retains_client_and_provenance(monkeypatch):
     context(monkeypatch, CODEX_HOME='/fixture/codex', SHANTY_AGENT='fixture-agent',
-            SHANTY_MODEL='fixture-model', CODEX_THREAD_ID='fixture-thread')
+            SHANTY_MODEL='fixture-model', CODEX_THREAD_ID='fixture-thread', QUIPU_AGENT_CLASS='eph-review')
     seen = []
 
     class Response:
@@ -48,6 +48,7 @@ def test_knot_wire_retains_client_and_provenance(monkeypatch):
     QuipuRegistry(server='https://fixture.invalid', client_label='fixture-client', onto='https://fixture.invalid/ontology/')._knot('fixture')
     assert seen[0]['x-quipu-client'] == 'fixture-client'
     assert seen[0]['x-quipu-agent'] == 'fixture-agent'
+    assert seen[0]['x-quipu-agent-class'] == 'eph-review'
     assert seen[0]['x-quipu-session'] == 'fixture-thread'
 
 
