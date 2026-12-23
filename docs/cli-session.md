@@ -106,6 +106,34 @@ nothing, so an unreadable host is never reported as "not in use". A card with
 no `host` counts as use only when the deployment names no host; on a named host
 it would otherwise mark its harness in use on every host.
 
+The `firing` layer asks whether each hook left a receipt for an event it should have
+run for. Old evidence alone is not a failure:
+
+| `firing` | Meaning | Exit |
+| --- | --- | --- |
+| `ok` | the tool's evidence command reports a run within its declared age | 0 |
+| `not-checked` | no evidence is declared, no running process carries the hook, or no eligible event has happened since the last run | 0 |
+| `silent` | an eligible event was recorded and there is no receipt for it | 1 |
+| `capture-off` | the evidence command says capture is switched off: the hook runs and stores nothing | 1 |
+| `unknown` | the evidence command failed, or nothing records whether an eligible event happened | 2 |
+
+An event is eligible only if the running process raised it after launch and the hook's
+matcher selects it. Bash work does not make an `Edit` hook due, and an open session has
+not ended: `SessionEnd` is due once the same process has moved on to a later session.
+A session that ends because its process exits is not judged, since nothing is left
+running to carry the hook. st keeps no record of prompts, so `UserPromptSubmit` is
+still inferred from recent activity. For `PreCompact`, `Notification` and
+`SubagentStop`, old evidence on a working agent is `unknown`.
+
+When evidence is not fresh, the JSON item adds `eligibility` (`observed`, `inferred`,
+`none` or `unknown`) and, for a `silent` item, `opportunity`: the agent, event, tool and
+time relied on. Events older than seven days are not read.
+
+An evidence command prints one unix timestamp and exits 0. To report more than a plain
+failure it exits nonzero with `capture off: <reason>` as its last stderr line, or with
+`no receipt` as its only one. `ok` means a run left a receipt. It does not mean that
+knowledge was recorded or that an alert was delivered.
+
 Codex and administrator launches also deliver the same anchor render through the
 verified startup input, together with any unread mail in one message. Any other
 launch with an empty inbox submits this initial anchor turn too: SessionStart

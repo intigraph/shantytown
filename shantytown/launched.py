@@ -120,6 +120,13 @@ class FilesLaunches:
             # An unreadable stamp is not a clean one. Fall through to unknown.
             return None
 
+    def launched_at(self, agent: str) -> float | None:
+        """When `agent` was stamped: just after its launch. None without a stamp."""
+        try:
+            return (self.root / f"{agent}.json").stat().st_mtime
+        except OSError:
+            return None
+
     def forget(self, agent: str) -> None:
         """Drop the stamp — the agent is no longer running on it.
 

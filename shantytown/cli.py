@@ -1452,7 +1452,8 @@ def _hooks_running(a, cards) -> list:
         same = stamp is not None and Path(stamp.settings).resolve() == p.resolve()
         out.append(Running(agent=c.name, settings_file=str(p),
                            launch_bytes=launches.snapshot(c.name) if same else None,
-                           launch_sha256=stamp.sha256 if same else None))
+                           launch_sha256=stamp.sha256 if same else None,
+                           launched_at=launches.launched_at(c.name) if same else None))
     return out
 
 
@@ -1689,10 +1690,16 @@ def _cmd_hooks(a) -> int:
         cards = None        # unreadable crew: "in use" cannot be told, see _hooks_in_use
     running = _hooks_running(a, cards or [])
     hb.apply_live(res, running)
-    from . import stats as _stats
-    hb.apply_firing(res, hb.load(root), running=running,
+    import time as _time
+    from . import hook_eligibility, stats as _stats
+    # One clock for the read and the verdict. A Stop this recent may still be running
+    # its hooks, so it is not yet owed a receipt.
+    now = _time.time()
+    hb.apply_firing(res, hb.load(root), now=now, running=running,
                     last_active=_stats.last_activity(Path(root)),
-                    last_stopped=_stats.last_activity(Path(root), kind="stop"))
+                    last_stopped=_stats.last_activity(
+                        Path(root), kind="stop", until=now - hook_eligibility.SKEW_S),
+                    log=hook_eligibility.read(root, [r.agent for r in running], now))
     hb.apply_in_use(res, _hooks_in_use(a, cards, running))
     if a.json:
         print(json.dumps(res.to_json(root=root, host=local_host(root)), indent=2))
@@ -1701,8 +1708,10 @@ def _cmd_hooks(a) -> int:
     for e in res.registry_errors:
         print(f"REGISTRY {e['file']}: {e['reason']}")
     for i in res.items:
-        if i["firing"] == "silent":
-            print(f"SILENT      {i['harness']}/{i['role']} {i['bundle']} {i['event']}: {i['detail']}")
+        said = {"silent": "SILENT", hb.CAPTURE_OFF: "CAPTURE-OFF",
+                "unknown": "CANNOT-TELL"}.get(i["firing"])
+        if said:
+            print(f"{said:11} {i['harness']}/{i['role']} {i['bundle']} {i['event']}: {i['detail']}")
         if i["live"] == "stale":
             print(f"LIVE-STALE  {i['harness']}/{i['role']} {i['bundle']} {i['event']}: {i['detail']}")
         if i["configured"] != "ok":
@@ -1713,7 +1722,9 @@ def _cmd_hooks(a) -> int:
     print(f"hook bundles: {s['items']} item(s), {s['configured_ok']} configured, "
           f"{s['missing']} missing, {s['unsupported']} unsupported, {s['duplicate']} duplicate; "
           f"live: {s['live_ok']} ok, {s['live_stale']} stale; "
-          f"firing: {s['firing_ok']} ok, {s['firing_silent']} silent; "
+          f"firing: {s['firing_ok']} ok, {s['firing_silent']} silent, "
+          f"{s['firing_capture_off']} capture off, {s['firing_unknown']} cannot tell, "
+          f"{s['no_eligible_event']} with no eligible event; "
           f"{s['not_in_use']} not in use on this host")
     return res.exit_code
 
