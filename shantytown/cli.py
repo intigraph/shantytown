@@ -5989,7 +5989,7 @@ def _cmd_haul(a):
 
 
 def _haul_challenger(a, cfg, policy, tracker, rec, following):
-    """Read the pool's candidates as if this slot were free. Never enqueue."""
+    """Return the higher-ranked item and whether releasing this slot lets it start."""
     from functools import cache
     from types import SimpleNamespace
     from . import ephemeral as eph, feed_check, recruit
@@ -5997,8 +5997,14 @@ def _haul_challenger(a, cfg, policy, tracker, rec, following):
     from .protocols import rank_order
 
     rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
-    live = [job for job in eph.live(a.root) if job["name"] != rec["name"]]
-    queued = eph.tickets(a.root)
+    with eph.lock(a.root):
+        live = eph.live_jobs(eph.records(a.root, strict=True))
+        queued = eph.tickets(a.root, strict=True)
+        others = [job for job in live if job["name"] != rec["name"]]
+        if len(others) + 1 != len(live) or any(not job.get("harness") for job in (*live, *queued)):
+            raise ValueError("pool occupancy UNKNOWN")
+        slots = recruit.free_slots(a.root, policy, live, queued)
+        released = recruit.free_slots(a.root, policy, others, queued)
     held = {rec["item"], *rec["bound_members"]}
     for job in (*live, *queued):
         held.update(job.get("bound_members", ()))
@@ -6019,14 +6025,20 @@ def _haul_challenger(a, cfg, policy, tracker, rec, following):
                 rank_order(row.get("rank"), row.get("due_at"), row.get("created_at")))
 
     rooms = eph.harness_rooms(policy, live, queued)
+    after = eph.harness_rooms(policy, others, queued)
+    free = None
     admits = cache(_spawn_admits(a, cfg, rec["administrator"]))
     for pick in recruit.rank(rows, state):
         row = by_id[pick["item"]]
         if order(row, pick["priority"]) >= order(target, item.priority):
             continue
         lanes = recruit.admitted_harnesses(admits, SimpleNamespace(**dict(row, priority=pick["priority"])))
-        if any(rooms[h] > 0 for h in lanes):
-            return row["id"]
+        if slots > 0 and any(rooms[h] > 0 for h in lanes):
+            free = free or (row["id"], False)
+        elif released > 0 and any(after[h] > 0 for h in lanes):
+            return row["id"], True
+    if free:
+        return free
     if any(priority(r) is None or recruit.skip_reason(r, state) == "pr-unknown" for r in rows):
         raise ValueError("pool eligibility UNKNOWN")
 

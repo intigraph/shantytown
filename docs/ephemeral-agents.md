@@ -318,9 +318,16 @@ st agent spawn --report --member example-one --verdict done --summary 'missing t
 A completed member needs a new commit. A `blocked` or `failed` member
 skips its dependents. After recording evidence the controller reports the
 counts, measured tokens against the window, plan budget, next estimate fit
-and ranking. Follow its instruction. A higher-ranked READY item eligible for
-the pool ends the job with reason `yield` between members. An unreadable
-ranking prints `UNKNOWN` and permits continuation if context allows.
+and ranking. Follow its instruction. The haul yields between members only
+when releasing its slot lets a higher-ranked READY item start. Both the
+pool total and harness limits count queued tickets as reservations. If the
+item can start now, the report says `free slot`. Unreadable counts or
+ranking print `UNKNOWN`. In either case continue if context allows.
+
+On `yield` the controller checkpoints committed work on the job branch.
+For an existing PR it uses a separate job branch and leaves the PR head
+unchanged. If the push cannot be verified, affected members are recorded
+as blocked and the result names the local commits and worktree.
 
 The work allowance is the plan fraction less the reserve, capped by the
 session guard's hard threshold. For example, a 1M window with an 85% plan,

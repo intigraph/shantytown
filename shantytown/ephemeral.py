@@ -452,7 +452,7 @@ def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
         return ensure(shared, name)
 
 
-def records(root, *, include_archive: bool = False, where=None) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None, strict=False) -> list[dict]:
     """Hot ledger records: every job not yet archived (aegis-wye3.2).
 
     History readers pass include_archive=True. `where(row)` then narrows the
@@ -465,6 +465,8 @@ def records(root, *, include_archive: bool = False, where=None) -> list[dict]:
         try:
             out.append(_read_record(root, p))
         except (OSError, ValueError):
+            if strict:
+                raise
             continue
     if include_archive:
         from .ephemeral_archive import archived_records
@@ -1510,13 +1512,15 @@ def _order(t: dict):
             0 if t.get("submission_retry") else 1, t.get("enqueued_at") or 0, t["id"])
 
 
-def tickets(root) -> list[dict]:
+def tickets(root, *, strict=False) -> list[dict]:
     """Every ticket, in drain order: priority (0 first), then age."""
     out = []
     for p in queue_dir(root).glob(f"{TICKET_PREFIX}*.json"):
         try:
             out.append(json.loads(p.read_text()))
         except (OSError, ValueError):
+            if strict:
+                raise
             continue
     return sorted(out, key=_order)
 

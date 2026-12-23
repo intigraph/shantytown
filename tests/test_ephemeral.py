@@ -6815,7 +6815,7 @@ def test_bound_haul_yield(running_haul, monkeypatch, capsys, unknown):
         calls.append(True)
         if unknown:
             raise ValueError("incomplete rank")
-        return "it-p0"
+        return "it-p0", True
     monkeypatch.setattr(cli, "_haul_challenger", challenger)
     assert _st(root, "--report", "--member", "it-a", "--begin-member") == cli.OK
     assert not calls
@@ -6830,6 +6830,57 @@ def test_bound_haul_yield(running_haul, monkeypatch, capsys, unknown):
         assert "stop" in output and "yield" in output
         assert [c[6] for c in tracker.calls if c[0] == "finish"] == ["yield"]
         assert _st(root, "--report", "--member", "it-b", "--begin-member") == cli.REFUSED
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("reject", [False, True])
+def test_bound_haul_yield_publication(bound_store, monkeypatch, existing, reject):
+    from shantytown import pr_preflight, publication_text
+    root, panes, _, tracker = bound_store
+    assert _bound_spawn(root) == cli.OK
+    rec, = eph.live(root)
+    name, ws = rec["name"], rec["workspace"]
+    panes.verified_actor = name
+    comments = []
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor: lambda *args: comments.append(args))
+    monkeypatch.setattr(cli, "_spawn_result_evidence", lambda a: lambda *args: "evidence")
+    monkeypatch.setattr(eph, "detached_teardown", lambda *args: None)
+    monkeypatch.setattr(cli, "_haul_challenger", lambda *_: ("it-p0", True))
+    monkeypatch.setattr(pr_preflight, "verify_origin", lambda *_: None)
+    monkeypatch.setattr(publication_text, "public_target", lambda *a, **kw: False)
+    remote = root.parent / "remote.git"
+    _git("init", "--bare", str(remote), cwd=ws)
+    _git("remote", "set-url", "origin", str(remote), cwd=ws)
+    _git("push", "origin", "HEAD:refs/heads/main", cwd=ws)
+    base = pr_preflight.git(ws, "rev-parse", "HEAD")
+    if existing:
+        _git("push", "origin", "HEAD:refs/heads/topic", cwd=ws)
+        rec.update(pr=42, publication_binding=dict(repo=rec["repo"], pr=42, branch="topic", head=base))
+        with eph.lock(root):
+            eph.write(root, rec)
+    if reject:
+        hook = remote / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    assert _st(root, "--report", "--member", "it-a", "--begin-member") == cli.OK
+    _git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty",
+         "-m", "fix(example): finish first member", cwd=ws)
+    head = pr_preflight.git(ws, "rev-parse", "HEAD")
+    assert _st(root, "--report", "--member", "it-a", "--verdict", "done",
+               "--summary", "missing -> fixed") == (cli.CANNOT_TELL if reject else cli.OK)
+    ended = eph.read(root, name)
+    summary = ended["result"]["summary"]
+    assert ended["bound_haul"]["reason"] == "yield"
+    if existing:
+        assert pr_preflight.git(remote, "rev-parse", "topic") == base
+    if reject:
+        assert ws in summary and head in summary
+        assert tracker.actuals["members"][0]["outcome"] == "blocked"
+        assert not any(" done:" in body for key, body in comments if key == "it-a")
+    else:
+        assert pr_preflight.git(remote, "rev-parse", "wt/" + name) == head, summary
+        assert tracker.actuals["members"][0]["outcome"] == "done"
+        assert head in summary
 
 
 def test_bound_haul_pool_rank(running_haul, monkeypatch):
@@ -6849,7 +6900,36 @@ def test_bound_haul_pool_rank(running_haul, monkeypatch):
         return cli._haul_challenger(types.SimpleNamespace(root=root), cfg, cfg.ephemeral,
                                     tracker, rec, {"id": "it-b"})
 
-    assert check() == "it-urgent"
+    from dataclasses import replace
+    from shantytown import bound_haul
+    group = rec["bound_haul"]
+    group["members"][0]["outcome"] = "done"
+
+    def report():
+        group.pop("handoff", None)
+        return bound_haul.boundary(root, rec, group["members"][0], lambda *_: check())[0]
+
+    assert "stop (yield)" in report()
+    cfg = replace(cfg, ephemeral=replace(cfg.ephemeral, max_agents=2))
+    message = report()
+    assert "rank=it-urgent free slot" in message and "continue" in message
+    cfg = replace(cfg, ephemeral=replace(cfg.ephemeral, max_agents_by_harness={"codex": 1}))
+    assert "free slot" in report()  # The other lane still admits this item.
+    monkeypatch.setattr(cli, "_spawn_admits", lambda *_: lambda harness: harness == "codex")
+    assert "stop (yield)" in report()
+    cfg = replace(cfg, ephemeral=replace(cfg.ephemeral, max_agents_by_harness={}))
+    with monkeypatch.context() as patch:
+        queue = [{"harness": "claude"}]
+        patch.setattr(eph, "tickets", lambda *a, **kw: queue)
+        assert "stop (yield)" in report()
+        queue.append({"harness": "codex"})
+        assert check() is None  # Releasing one slot would still leave the pool full.
+    eph.queue_dir(root).mkdir(exist_ok=True, parents=True)
+    ticket = eph.queue_dir(root) / (eph.TICKET_PREFIX + "bad.json")
+    ticket.write_text("{")
+    message = report()
+    assert "rank=UNKNOWN" in message and "continue" in message
+    ticket.unlink()
     rows[0]["assignee"] = "other"
     assert check() is None
     rows[0].update(assignee=None, priority=3)

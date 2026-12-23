@@ -699,8 +699,20 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             # job's own explicit publication or a DONE ending may move a PR head;
             # any other ending keeps the work in the worktree, named here.
             branch = preflight.git(rec['workspace'], 'symbolic-ref', '--short', 'HEAD')
-            outcome = {'state': 'local', 'head': head, 'branch': branch, 'pr': pr,
-                       'workspace': rec['workspace']}
+            binding = rec.get('publication_binding') or {}
+            if ((rec.get('bound_haul') or {}).get('handoff') == 'yield'
+                    and binding.get('repo') == rec['repo'] and binding.get('pr') == pr
+                    and binding.get('branch')
+                    and binding['branch'] != branch and branch == f"wt/{rec['name']}"):
+                # Checkpoint on the job branch without replacing the leased PR receipt.
+                checkpoint = dict(rec)
+                with (api_context() if api_context else nullcontext(api)) as request:
+                    push_branch(checkpoint, head, api=request)
+                rec['branch_checkpoint'] = checkpoint['branch_checkpoint']
+                outcome = {'state': 'pushed', 'head': head, 'branch': branch, 'pr': pr}
+            else:
+                outcome = {'state': 'local', 'head': head, 'branch': branch, 'pr': pr,
+                           'workspace': rec['workspace']}
         else:
             if receipt.get('verified') and receipt.get('pr'):
                 rec['pr'] = receipt['pr']
@@ -743,6 +755,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
     warning = _save(root, rec, publication_items=(publication_items or {}) if final else None)
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
+    if outcome['state'] == 'pushed' and outcome.get('pr'):
+        where = f" {outcome['branch']} at {head}; PR #{outcome['pr']} head unchanged"
     if outcome['state'] == 'local':
         where = (f" {outcome['branch']} at {outcome['head']} kept in the job worktree; "
                  f"PR #{outcome['pr']} head unchanged")

@@ -212,11 +212,14 @@ def boundary(root, rec, row, challenger):
             elif type(estimate) is int:
                 fit = "yes" if used + estimate * 1000 <= ceiling else "no"
         try:
-            higher = challenger(rec, following)
+            candidate = challenger(rec, following)
+            higher, waiting = candidate or (None, False)
             rank = higher or "clear"
+            if higher and not waiting:
+                rank += " free slot"
         except Exception:
-            higher, rank = None, "UNKNOWN"
-        if higher:
+            waiting, rank = False, "UNKNOWN"
+        if waiting:
             group["handoff"] = "yield"
             action = "stop (yield)"
         elif fit == "no":
@@ -346,9 +349,12 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary, c
                     changed.append(member)
                 if member.get("outcome") in ("blocked", "failed"):
                     unavailable.add(member["id"])
-            save(root, rec)
+            message, reason = boundary(root, rec, row, challenger)
             errors = []
             for member in changed:
+                # A yield ends inside this report. Only the ending knows if the push landed.
+                if reason == "yield" and member["outcome"] == "done":
+                    continue
                 try:
                     result(rec, member, create, comment)
                     member["reported"] = True
@@ -361,7 +367,19 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary, c
             raise
         except Exception as error:
             raise eph.Refused(f"member transition unproved: {error}") from error
-        return boundary(root, rec, row, challenger)
+        return message, reason
+
+
+def _pushed_member(rec, row, publication):
+    from . import pr_preflight
+    if publication.get("state") not in ("published", "pushed") or not publication.get("head"):
+        return False
+    try:
+        pr_preflight.git(rec["workspace"], "merge-base", "--is-ancestor",
+                         row["commit"], publication["head"])
+    except Exception:
+        return False
+    return True
 
 
 def finish(root, rec, tracker, create, comment, verdict, cause, now):
@@ -370,8 +388,24 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
     save(root, rec)
     receipt = rec.get("publication") or {}
     url = receipt.get("url") if receipt.get("verified") and receipt.get("pr") else None
-    problems = [f"{row['id']} result UNKNOWN" for row in group["members"]
-                if row.get("outcome") and not row.get("reported")]
+    problems = []
+    if group.get("handoff") == "yield":
+        publication = rec.get("end_publication") or {}
+        if publication.get("state") != "published":
+            url = None  # An older PR receipt cannot cover the new branch checkpoint.
+        for row in completed(rec):
+            if not _pushed_member(rec, row, publication):
+                location = f"{row['id']} push unverified, recover {row['commit']} in {rec['workspace']}"
+                problems.append(location)
+                row.update(outcome="blocked", summary=row["summary"] + " — " + location)
+            if not row.get("reported"):
+                try:
+                    result(rec, row, create, comment)
+                    row["reported"] = True
+                except Exception as error:
+                    row["report_error"] = str(error)
+    problems.extend(f"{row['id']} result UNKNOWN: {row.get('report_error', 'no acknowledgement')}"
+                    for row in group["members"] if row.get("outcome") and not row.get("reported"))
     if completed(rec) and verdict == "done" and not url:
         problems.append("completed bound haul members lack a verified PR URL")
     members = []
