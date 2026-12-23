@@ -229,6 +229,10 @@ class Ephemeral:
     # (default: the worktree storage root, else the st root).
     disk_floor_gb: int = 0
     disk_path: str = ""
+    build_root: str = ""
+    build_idle_minutes: int = 30
+    build_stuck_minutes: int = 30
+    build_headroom_gb: int = 1
     # aegis-c01c.7: signed review verdicts in Quipu (shantytown/gate_verdict.py).
     # Empty = off: no record is written and the merge gate reads none.
     verdict_graph: str = ""         # registered committed graph IRI for the records
@@ -1794,7 +1798,8 @@ _EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foregr
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
+                   "disk_floor_gb", "disk_path", "build_root", "build_idle_minutes",
+                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
 
@@ -1866,7 +1871,8 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
-                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb"):
+                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb",
+                "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
@@ -1901,6 +1907,11 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f"{path}: ephemeral.disk_path must be an absolute path, "
                           f"got {disk_path!r}")
     values["disk_path"] = disk_path
+    build_root = tbl.get("build_root", "")
+    if (not isinstance(build_root, str) or any(c in build_root for c in "\r\n\0")
+            or build_root and not Path(build_root).is_absolute()):
+        raise ConfigError(f"{path}: ephemeral.build_root must be an absolute path")
+    values["build_root"] = build_root
     unattended = tbl.get("unattended")
     if unattended is not None and not isinstance(unattended, bool):
         raise ConfigError(f"{path}: ephemeral.unattended must be true or false")

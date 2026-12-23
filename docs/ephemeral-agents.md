@@ -274,6 +274,60 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
 | Merging around the lane     | A merge job holds its repo's serialized merge lane for its whole life: one merge job per repo at a time, with `merge_spacing_minutes` between them. It merges only through `st agent spawn --merge --head SHA`. That command checks in code, against fresh forge reads, that the caller is a live merge job (review, triage and task jobs are refused) and that the PR is its own. It also checks that the head equals the verified SHA and the head the item pins, the PR is not a draft, the author is crew or an admitted release bot (never a real outside contribution), there is a non-author approval on that head (a GitHub APPROVE, or a signed Quipu verdict record from an agent other than the author agent; see [Signed verdicts](#signed-verdicts-one-github-account)) unless the exact head qualifies for the documentation-only exemption or Quipu's stored query `repo_review_mode` says that repo's review mode is `none` (a missing fact, an unknown value or an unreadable query is `non-author`: fail closed; a policy change is a graph write, never a deploy), and no outstanding change request, and every check run is green. Only then does it call `gh pr merge --match-head-commit`. The agent's own gh credentials remain the residual gap. |
 
+## Running a bound haul
+
+An attended task with `task_publish_first` enabled can take a ready Seeds
+bound haul as its item. Preview the
+plan and member order without starting the job or changing Seeds.
+
+```sh
+st agent spawn --ephemeral --job task --item example-group --repo owner/repo --dry-run
+```
+
+Remove `--dry-run` to launch. The controller needs an `sd` with `haul show`,
+`haul start` and `haul finish`. It uses the first member for queue priority
+and governor admission. A single slot, session, worktree and pull request
+cover the group. A queued or running job holds all its members. A closed
+member, an outside blocker, a conflicting job or a mismatched repository
+or harness prevents launch.
+
+A busy admission lock or a capacity wait keeps the members together in
+the queue without starting or finishing the haul. Once admitted, the
+controller calls `sd haul start` immediately before opening the pane.
+A refusal or missing acknowledgement prevents launch. If the reply is
+lost, cleanup attempts `sd haul finish` with the same job name, just as
+it does after a failed or unverified launch. A successful finish hands
+the haul off with reason `failing`. An unconfirmed finish leaves a
+blocked result with status `UNKNOWN`. Neither case queues a second job.
+
+The plan selects Claude or Codex and supplies the per-job context budget.
+Plans within the pool default can run without an override entry up to 300k
+on Claude. Larger windows require a configured ceiling. The Claude
+auto-compact checks below also apply to a planned window. If the member
+descriptions and acceptance criteria exceed the inline allowance, the
+prompt points to the complete text in the job's private temporary directory.
+
+Inside the job, begin each member when you reach it. Work on it, commit,
+test and record the result before moving on.
+
+```sh
+st agent spawn --report --member example-one --begin-member
+st agent spawn --report --member example-one --verdict done --summary 'missing test -> regression covered'
+```
+
+A completed member needs a new commit. A `blocked` or `failed` member
+skips its dependents. Continue with the next eligible member printed by
+the controller. Member reports attach evidence to each member and leave
+the session running. Publish the combined change and use the usual final
+`--report` without `--member` to end the job. The pull request lists completed
+titles. Private landing records carry their IDs. Each completed member gets
+the verified PR link and stays open pending landing.
+
+Cleanup sends outcomes, available context measurements, elapsed seconds
+and verified PR URLs to Seeds. Missing measurements stay absent. An
+interrupted run ends as `handed-off` with reason `failing` and releases
+unstarted members without changing their status.
+
 ## Per-job context budget
 
 The pool default is 300 thousand tokens. To allow a task to request up to
@@ -3034,7 +3088,11 @@ On the next pass after a Codex turn completes with the structured error
 A later turn clears the error. Quoting the message has no effect. For jobs
 eligible for the capacity queue, teardown returns the job at the same attempt
 number. The ticket waits until the reported reset, or five minutes if no
-future reset can be parsed. Its 24-hour expiry starts when the wait ends.
+future reset can be parsed. The next drain releases the hold early if a Codex
+job started after the hold on the same account has completed a turn or reported
+a result without hitting the limit. The drain uses local job records only.
+Tickets without a recorded account keep their original wait. The 24-hour
+expiry starts when the wait ends.
 Apply jobs, alert jobs and jobs tied to recruiter or workflow authorization
 require fresh admission.
 

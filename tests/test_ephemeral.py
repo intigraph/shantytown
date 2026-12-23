@@ -6407,3 +6407,446 @@ def test_scheduled_reap_skips_unsafe_before_orphan_and_settings_cleanup(tmp_path
     assert checked == retired == [old.stem]
     assert eph.read(tmp_path, old.stem)["settings_teardown"] == "retired"
     assert "settings_teardown" not in eph.read(tmp_path, bad.stem)
+
+
+@pytest.mark.parametrize("case", ["completed", "other-account", "other-harness", "older",
+                                  "started", "limited", "unknown"])
+def test_usage_limit_early_release(tmp_path, case):
+    rec = _rec(tmp_path, state=eph.LIVE, harness="codex", account="primary",
+               usage_limit={"reset_at": NOW + 86400})
+    eph.record_result(tmp_path, rec["name"], "failed", "ended", "usage limit", NOW + 1)
+    eph.teardown(tmp_path, rec["name"], kill_session=lambda _: None)
+    ticket, = eph.tickets(tmp_path)
+    assert ticket["account"] == "primary"
+    other = _rec(tmp_path, item="it-2", state=eph.LIVE,
+                 harness="claude" if case == "other-harness" else "codex",
+                 account="secondary" if case == "other-account" else "primary",
+                 now=NOW if case == "older" else NOW + 2)
+    if case == "unknown":
+        del other["account"]
+        eph.write(tmp_path, other)
+    if case != "started":
+        eph.on_stop(tmp_path, other["name"], None, NOW + 3)
+    if case == "limited":
+        eph.record_result(tmp_path, other["name"], "failed", "ended", "usage limit", NOW + 4)
+    claimed, _ = eph.claim_next(tmp_path, cap=2, item_state=lambda _: "open", now=NOW + 5)
+    if case == "completed":
+        assert claimed["id"] == ticket["id"]
+        assert claimed["capacity_ready_at"] == NOW + 5
+        assert claimed["not_before"] is None
+    else:
+        assert claimed is None
+        assert eph.tickets(tmp_path) == [ticket]
+
+
+def test_usage_limit_drain_after_report(store, monkeypatch):
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    now = time.time()
+    rec = _rec(root, state=eph.LIVE, harness="codex", repo="o/n", now=now - 5,
+               account=None, usage_limit={"reset_at": now + 86400})
+    eph.record_result(root, rec["name"], "failed", "ended", "usage limit", now - 4)
+    eph.teardown(root, rec["name"], kill_session=lambda _: None)
+    other = _rec(root, item="it-2", state=eph.LIVE, harness="codex", account=None, now=now - 3)
+    eph.record_result(root, other["name"], "done", "finished", "report", now - 2)
+    eph.teardown(root, other["name"], kill_session=lambda _: None)
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 1
+    replacement, = eph.live(root)
+    assert replacement["item"] == rec["item"]
+    assert replacement["account"] is None
+
+
+@pytest.fixture
+def bound_store(store, monkeypatch):
+    from contextlib import contextmanager
+    from shantytown import fleet_governor as fg, job_launch
+    from shantytown.protocols import WorkItem
+    from shantytown.sd import HaulRefused
+
+    class FakeSd:
+        def __init__(self):
+            self.calls = []
+            self.fail = None
+            self.data = dict(id="it-h", title="Two changes", repository="o/n", state="ready",
+                             plan=dict(harness="codex", window_k=258, ceiling=3),
+                             members=[dict(id="it-a", position=1, estimate_k=30),
+                                      dict(id="it-b", position=2, estimate_k=30)])
+            self.items = {key: WorkItem(key, title="Title " + key, priority=i,
+                                        issue_type="haul" if i == 2 else "task",
+                                        description="Description " + key)
+                          for i, key in enumerate(("it-a", "it-b", "it-h"))}
+
+        def show_with_comments(self, key):
+            return self.items[key], dict(id=key, comments=[], acceptance_criteria="Accept " + key)
+
+        def get(self, key):
+            return self.items[key]
+
+        def haul(self, verb, key, *args):
+            assert key == "it-h"
+            self.calls.append((verb, *args))
+            if verb == "start":
+                self.started_under_lock = self.admitted
+            if self.fail == verb:
+                raise HaulRefused("sd refused")
+            if verb == "start":
+                self.data.update(job=args[1], state="running")
+                if self.fail == "timeout":
+                    raise subprocess.TimeoutExpired("sd", 1)
+                if self.fail == "lost":
+                    return None
+            if verb == "finish":
+                self.data.update(state=args[3])
+                self.actuals = json.loads(Path(args[args.index("--actuals-file") + 1]).read_text())
+            return self.data
+
+        def update(self, key, **fields):
+            self.calls.append(("update", key, fields))
+
+    tracker = FakeSd()
+    monkeypatch.setattr(cli, "_tracker", lambda a: tracker)
+    _, panes, launched = store
+    tracker.admitted = False
+    tracker.wait = None
+
+    def check():
+        if tracker.fail == "expired" and tracker.data["state"] == "running":
+            raise fg.AdmissionUnavailable("admission expired")
+
+    @contextmanager
+    def admission(*args):
+        if tracker.wait == "busy":
+            raise fg.AdmissionUnavailable("account admission busy")
+        tracker.admitted = True
+        try:
+            yield types.SimpleNamespace(check=check)
+        finally:
+            tracker.admitted = False
+
+    def capacity(*args, **kwargs):
+        # Capacity disappears between the queue probe and the locked census.
+        return fg.CapacityWait("full") if tracker.admitted and tracker.wait == "capacity" else ""
+
+    def deliver(a, *args):
+        a._startup_unverified = not panes.behaviour["delivered"]
+        return panes.behaviour["delivered"]
+
+    runtime = cli._runtime(None, panes)
+    runtime.compose = lambda card: "offline"
+    runtime.start = lambda card, session: launched.append(card)
+    monkeypatch.setattr(cli, "_runtime", lambda *args: runtime)
+    monkeypatch.setattr(cli, "_launch", cli._launch_locked)
+    monkeypatch.setattr(cli, "_launch_admission_lock", admission)
+    monkeypatch.setattr(cli, "_account_launch_refusal", capacity)
+    monkeypatch.setattr(job_launch, "for_card", lambda *args: True)
+    monkeypatch.setattr(cli, "_observe_live", lambda *args, **kwargs: True)
+    monkeypatch.setattr(cli, "_verify_live_hooks", lambda *args: cli.OK)
+    monkeypatch.setattr(cli, "_deliver_startup_inbox", deliver)
+    monkeypatch.setattr(eph, "kick_drain", lambda root: None)
+    return (*store, tracker)
+
+
+def _bound_spawn(root, *args):
+    return _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-h", *args)
+
+
+@pytest.mark.parametrize("wait", ["busy", "capacity"])
+def test_bound_haul_requeues_before_start(bound_store, wait):
+    root, _, launched, sd = bound_store
+    sd.wait = wait
+    assert _bound_spawn(root) == cli.OK
+    original, = eph.tickets(root)
+    assert _st(root, "--drain") == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket["id"] == original["id"] and ticket["attempts"] == 2
+    assert ticket["bound_members"] == ["it-a", "it-b"]
+    assert ticket["deadline"] == original["deadline"]
+    assert eph.task_holders(root, "it-a") and eph.task_holders(root, "it-b")
+    assert not launched and not eph.records(root)
+    assert all(call == ("show",) for call in sd.calls)
+    sd.wait = None
+    assert _st(root, "--drain") == cli.OK
+    rec, = eph.live(root)
+    assert rec["ticket"] == ticket["id"] and len(launched) == 1
+    assert [c for c in sd.calls if c[0] != "show"] == [("start", "--job", rec["name"])]
+    assert sd.started_under_lock
+
+
+@pytest.mark.parametrize("failure", ["session", "unverified", "timeout", "lost", "expired"])
+def test_bound_haul_hands_off_after_start(bound_store, monkeypatch, failure):
+    root, panes, launched, sd = bound_store
+    sd.fail = failure
+    if failure in ("timeout", "lost", "expired"):
+        monkeypatch.setattr(panes, "new_session", lambda *a, **kw: pytest.fail("unexpected pane"))
+    if failure == "session":
+        def refuse(*args, **kwargs):
+            raise RuntimeError("session failed")
+        monkeypatch.setattr(panes, "new_session", refuse)
+    panes.behaviour["delivered"] = False
+    assert _bound_spawn(root) == (cli.CANNOT_TELL if failure == "unverified" else cli.REFUSED)
+    assert bool(launched) == (failure == "unverified")
+    assert not eph.tickets(root)
+    assert [c[0] for c in sd.calls] == ["show", "start", "finish"]
+    assert sd.calls[-1][1:7] == ("--job", sd.calls[1][2], "--state", "handed-off",
+                                   "--reason", "failing")
+    assert sd.started_under_lock
+
+
+@pytest.mark.parametrize("code, landed", [(8, True), (8, False), (5, False), (9, True)])
+def test_bound_haul_start_exit(bound_store, monkeypatch, code, landed):
+    import subprocess
+    from shantytown.sd import SdTracker
+
+    root, _, launched, sd = bound_store
+    fake = sd.haul
+    observed = []
+
+    def run(*argv):
+        verb = argv[1]
+        observed.append(verb)
+        if verb == "start":
+            if landed:
+                fake(*argv[1:-1])
+            return subprocess.CompletedProcess(argv, code, "", "start failed")
+        if verb == "finish" and sd.data["state"] != "running":
+            return subprocess.CompletedProcess(argv, 5, "", "haul has not started")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(fake(*argv[1:-1])), "")
+
+    monkeypatch.setattr(sd, "_bd", run, raising=False)
+    monkeypatch.setattr(sd, "haul", SdTracker.haul.__get__(sd))
+    assert _bound_spawn(root) == cli.REFUSED
+    assert not launched
+    if code == 5:
+        assert observed == ["show", "start"]
+        return
+    assert observed == ["show", "start", "finish"]
+    if landed:
+        assert sd.data["state"] == "handed-off"
+    else:
+        rec, = eph.records(root)
+        assert rec["result"]["verdict"] == "blocked"
+        assert "bound haul finish UNKNOWN" in rec["result"]["summary"]
+
+
+def test_bound_haul_lost_start_finish_refused(bound_store, monkeypatch):
+    root, _, launched, sd = bound_store
+    sd.fail = "lost"
+    haul = sd.haul
+
+    def refuse_finish(verb, *args):
+        if verb == "finish":
+            sd.fail = verb
+        return haul(verb, *args)
+
+    monkeypatch.setattr(sd, "haul", refuse_finish)
+    assert _bound_spawn(root) == cli.REFUSED
+    rec, = eph.records(root)
+    assert not launched and rec["result"]["verdict"] == "blocked"
+    assert "bound haul finish UNKNOWN" in rec["result"]["summary"]
+
+
+def test_bound_haul_preview(bound_store, capsys):
+    root, _, launched, sd = bound_store
+    assert _bound_spawn(root, "--dry-run") == cli.OK
+    output = capsys.readouterr().out
+    print(output)
+    assert "max_context_k=258" in output
+    assert output.index("Title it-a") < output.index("Title it-b") < output.index("window_k")
+    for key in ("it-a", "it-b"):
+        assert "Description " + key in output and "Accept " + key in output
+    assert not launched and sd.calls == [("show",)]
+
+
+@pytest.mark.parametrize("reason", ["state", "repository", "harness", "closed", "outside",
+                                    "held", "show", "start", "ceiling"])
+def test_bound_haul_refusal(bound_store, reason, monkeypatch, capsys):
+    from dataclasses import replace
+    root, panes, launched, sd = bound_store
+    if reason in ("state", "repository"):
+        sd.data[reason] = "other"
+    elif reason == "closed":
+        sd.items["it-b"] = replace(sd.items["it-b"], status="closed")
+    elif reason == "outside":
+        sd.items["it-b"] = replace(sd.items["it-b"], open_blockers=("it-c",))
+    elif reason == "held":
+        monkeypatch.setattr(eph, "task_holders", lambda root, item, **kw: ["other"] if item == "it-b" else [])
+    elif reason == "ceiling":
+        sd.data["plan"].update(harness="claude", window_k=800)
+    else:
+        sd.fail = reason
+    if reason == "start":
+        monkeypatch.setattr(panes, "new_session", lambda *a, **kw: pytest.fail("unexpected pane"))
+    args = ["--harness", "claude"] if reason == "harness" else []
+    assert _bound_spawn(root, *args) == cli.REFUSED
+    assert not launched
+    assert reason in capsys.readouterr().err.lower()
+    if reason == "start":
+        assert sd.started_under_lock and sd.calls[-1][0] == "start"
+
+
+def test_bound_haul_claude_oversized_and_death(bound_store, claude_window, monkeypatch):
+    from dataclasses import replace
+    root, panes, launched, sd = bound_store
+    sd.data["plan"].update(harness="claude", window_k=800)
+    with (root / "shantytown.toml").open("a") as f:
+        f.write("[ephemeral.max_context_k_override]\nclaude = 800\n")
+    text = "larger than prompt " * 2000 + "last line"
+    sd.items["it-a"] = replace(sd.items["it-a"], description=text)
+    new_session = panes.new_session
+
+    def check_started(*args, **kwargs):
+        assert sd.calls[-1][0] == "start"
+        new_session(*args, **kwargs)
+
+    monkeypatch.setattr(panes, "new_session", check_started)
+    assert _bound_spawn(root) == cli.OK
+    rec, = eph.live(root)
+    assert rec["priority"] == 0 and len(launched) == 1
+    assert rec["autocompact_k"] == 900 and rec["max_context_k"] == 800
+    assert eph.task_holders(root, "it-b")
+    path = rec["bound_haul"]["file"]
+    assert path in eph.prompt(rec) and text in Path(path).read_text()
+    assert not any(c[0] == "update" for c in sd.calls)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _st(root, "--stop", rec["name"])
+    assert sd.calls[-1] == ("finish", "--job", rec["name"], "--state", "handed-off",
+                            "--reason", "failing", "--actuals-file", sd.calls[-1][-1])
+    assert [m["outcome"] for m in sd.actuals["members"]] == ["not-started"] * 2
+    assert not eph.task_holders(root, "it-b")
+
+
+def test_bound_haul_member_results(bound_store, monkeypatch):
+    from dataclasses import replace
+    from shantytown import bound_haul
+    root, panes, _, sd = bound_store
+    sd.items["it-b"] = replace(sd.items["it-b"], open_blockers=("it-a",))
+    sd.items["it-c"] = replace(sd.items["it-a"], id="it-c", title="Independent")
+    sd.data["members"].append(dict(id="it-c", position=3))
+    assert _bound_spawn(root) == cli.OK
+    rec, = eph.live(root)
+    panes.verified_actor = rec["name"]
+    comments = []
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor: lambda k, b: comments.append((k, b)))
+    children = []
+    def create(current, body):
+        children.append(current["item"])
+        return "it-result"
+
+    monkeypatch.setattr(cli, "_spawn_result_evidence", lambda a: create)
+    tokens = iter([100, 300, 500, 700])
+    monkeypatch.setattr(bound_haul, "measure", lambda *args: next(tokens))
+
+    def member(key, *args):
+        return _st(root, "--report", "--member", key, *args)
+
+    assert member("it-c", "--begin-member") == cli.REFUSED
+    assert member("it-a", "--begin-member") == cli.OK
+    assert member("it-a", "--verdict", "failed", "--summary", "red -> still red") == cli.OK
+    assert member("it-b", "--begin-member") == cli.REFUSED
+    assert member("it-c", "--begin-member") == cli.OK
+    done = ("--verdict", "done", "--summary", "missing -> fixed")
+    assert member("it-c", *done) == cli.REFUSED
+    import subprocess
+    subprocess.run(["git", "-C", rec["workspace"], "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "--allow-empty", "-m", "fix(example): complete independent work"], check=True)
+    assert member("it-c", *done) == cli.OK
+    assert [c[1] for c in sd.calls if c[0] == "update"] == ["it-a", "it-c"]
+    assert [key for key, _ in comments] == ["it-a", "it-b", "it-c"]
+    assert children == ["it-a", "it-b", "it-c"]
+    assert "still red" in comments[0][1] and "blocked" in comments[1][1]
+    rec = eph.read(root, rec["name"])
+    url = "https://example.org/o/n/pull/1"
+    from shantytown import task_checkpoint
+    monkeypatch.setattr(task_checkpoint, "preserve", lambda *args, **kwargs: None)
+    rec["publication"] = dict(verified=True, url=url, pr=1)
+    with eph.lock(root):
+        eph.write(root, rec)
+    monkeypatch.setattr(eph, "detached_teardown", lambda *args: None)
+    assert _st(root, "--report", *done) == cli.OK
+    assert sd.actuals["pr_urls"] == [url]
+    assert sd.actuals["members"] == [
+        dict(id="it-a", outcome="failed", context_before=100, context_after=300),
+        dict(id="it-b", outcome="blocked"),
+        dict(id="it-c", outcome="done", context_before=500, context_after=700)]
+    assert any(k == "it-c" and url in b for k, b in comments)
+
+
+def test_bound_haul_queue_uses_first_member(bound_store, monkeypatch):
+    root, _, launched, sd = bound_store
+    assert _st(root, "--pool", "pause") == cli.OK
+    assert _bound_spawn(root, "--priority", "4") == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket["priority"] == 0 and ticket["max_context_k"] == 258
+    assert eph.task_holders(root, "it-a") and eph.task_holders(root, "it-b")
+    assert not launched and sd.calls == [("show",)]
+
+
+def test_bound_haul_leaves_single_item_prompt_alone(bound_store, capsys):
+    root, _, _, sd = bound_store
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-a",
+               "--dry-run") == cli.OK
+    output = capsys.readouterr().out
+    assert "max_context_k=300" in output and "do it-a's acceptance criteria" in output
+    assert "--member" not in output and not sd.calls
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_bound_haul_measurement(tmp_path, harness):
+    from shantytown import bound_haul
+    rec = dict(name="job", harness=harness, spawned_at=5, max_context_k=300)
+    path = tmp_path / "session.jsonl"
+    folder = tmp_path / "context_budget"
+    folder.mkdir()
+    (folder / "job.json").write_text(json.dumps(dict(
+        at=6, payload=dict(session_id="current", transcript_path=str(path)))))
+    assert bound_haul.measure(tmp_path, rec) is None
+    if harness == "codex":
+        event = dict(type="event_msg", payload=dict(type="token_count", info=dict(
+            last_token_usage=dict(input_tokens=150), total_token_usage=dict(input_tokens=9000))))
+    else:
+        event = dict(message=dict(usage=dict(input_tokens=50, cache_read_input_tokens=100)))
+    path.write_text(json.dumps(event))
+    assert bound_haul.measure(tmp_path, rec) == 150
+
+
+@pytest.mark.parametrize("refuse_finish", [False, True])
+def test_bound_haul_finish_through_sd(bound_store, monkeypatch, refuse_finish):
+    import subprocess
+    from shantytown import bound_haul
+    from shantytown.sd import SdTracker
+
+    root, _, _, sd = bound_store
+    observed = []
+    fake = sd.haul
+
+    def run(*argv):
+        assert argv[0] == "haul" and argv[-1] == "--json"
+        observed.append(argv[1])
+        if refuse_finish and argv[1] == "finish":
+            return subprocess.CompletedProcess(argv, 1, "", "not the starting job")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(fake(*argv[1:-1])), "")
+
+    monkeypatch.setattr(sd, "_bd", run, raising=False)
+    monkeypatch.setattr(sd, "haul", SdTracker.haul.__get__(sd))
+    assert _bound_spawn(root) == cli.OK
+    rec, = eph.live(root)
+    url = "https://example.org/o/n/pull/7"
+    rec["publication"] = dict(verified=True, pr=7, url=url)
+    for row in rec["bound_haul"]["members"]:
+        row.update(outcome="done", reported=True)
+    links = []
+    def finish():
+        return bound_haul.finish(root, rec, sd, None, lambda k, b: links.append((k, b)),
+                                 "done", "report", rec["spawned_at"] + 30)
+
+    if refuse_finish:
+        with pytest.raises(eph.Refused, match="not the starting job"):
+            finish()
+        assert not eph.read(root, rec["name"])["bound_haul"].get("finished")
+    else:
+        assert not finish()
+        assert sd.data["state"] == "done" and sd.actuals["wall_seconds"] == 30
+        assert sd.actuals["pr_urls"] == [url]
+        assert [k for k, b in links if url in b] == ["it-a", "it-b"]
+    assert observed == ["show", "start", "finish"]

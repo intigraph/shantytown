@@ -52,6 +52,10 @@ _READ_VERBS = frozenset({"show", "list", "ready", "where", "search", "count", "i
                          "identity", "doctor"})
 
 
+class HaulRefused(RuntimeError):
+    """The haul command returned an explicit failure."""
+
+
 class CreateRefused(RuntimeError):
     """Seeds refused create with exit 5; no new item was written."""
 
@@ -867,6 +871,16 @@ class SdTracker(BrTracker):
                                  quipu_url=w.get("quipu_url"), prefix=w.get("prefix"),
                                  graph=w.get("graph"))
         return self._proof
+
+    def haul(self, verb, item_id, *args):
+        result = self._bd("haul", verb, item_id, *args, "--json")
+        if result.returncode:
+            # Only a definite rejection can cancel pending cleanup. Even busy
+            # (9) can come from the read-back after an update without counts.
+            refused = result.returncode in {2, 3, 4, 5, 6, 20, 21}
+            error = HaulRefused if refused else RuntimeError
+            raise error(result.stderr.strip()[:300] or f"sd exited {result.returncode}")
+        return json.loads(result.stdout)
 
     def show_with_comments(self, item_id):
         """(item, raw row) from ONE `sd show --all-comments` read.

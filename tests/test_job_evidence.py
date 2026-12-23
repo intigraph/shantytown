@@ -117,7 +117,11 @@ def test_finish_links_closed_child_without_adding_open_work(tmp_path, monkeypatc
     assert child.status == 'closed' and child.close_reason
     from shantytown import event_cleanup
     monkeypatch.setattr(event_cleanup, 'cleanup', lambda *a, **kw: [dict(bytes=1, path='tree')])
-    receipt = eph._reap(tmp_path, saved, 'sweep', git=None, busy=None, now=NOW)
+    with pytest.raises(eph.Refused, match='job state changed'):
+        eph._reap(tmp_path, saved, 'sweep', git=None, busy=None, now=NOW)
+    done = eph.teardown(tmp_path, saved['name'], kill_session=lambda _: None, now=NOW)
+    assert done['state'] == eph.DONE
+    receipt = eph._reap(tmp_path, done, 'sweep', git=None, busy=None, now=NOW)
     assert receipt['item'] == child_id
     assert json.loads(tracker._path(child_id).read_text())['parent'] == parent.id
     assert [p.stem for p in tracker.root.glob('*.json')

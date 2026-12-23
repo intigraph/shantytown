@@ -1868,3 +1868,26 @@ def test_publish_before_the_pr_keeps_title_and_body_for_done(source, monkeypatch
     assert receipt == {'repo': rec['repo'], 'branch': f"wt/{rec['name']}", 'head': head,
                        'verified': True, 'pr': None, 'branch_only': True}
     assert checkpoint.final_metadata(rec, head, SUMMARY) == (DECLARED, 'Refuses the unsafe write.')
+
+
+def test_bound_haul_public_titles_and_private_landing_ids(source):
+    from shantytown import publication_binding
+    import json
+
+    root, ws, rec = source
+    git(ws, "commit", "--allow-empty", "-m", "feat(example): complete two changes")
+    head = git(ws, "rev-parse", "HEAD")
+    rec["bound_haul"] = dict(members=[
+        dict(id="demo-one", title="First change", outcome="done"),
+        dict(id="demo-two", title="Skipped change", outcome="blocked"),
+        dict(id="demo-three", title="Last change", outcome="done")])
+    _, body = checkpoint.final_metadata(rec, head, "Summary")
+    assert "First change" in body and "Last change" in body
+    assert "Skipped change" not in body and "demo-" not in body
+    rec.update(pr=3, publication=dict(repo=rec["repo"], pr=3, branch=f"wt/{rec['name']}",
+                                     verified=True, final=True, head=head),
+               end_publication=dict(state="published", pr=3, head=head, final=True))
+    with eph.lock(root):
+        publication_binding.publish(root, rec, {})
+    path = eph.ledger_dir(root) / (rec["name"] + eph.BINDING_SUFFIX)
+    assert json.loads(path.read_text())["items"] == ["demo-one", "demo-three"]
