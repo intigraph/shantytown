@@ -6790,6 +6790,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             comments = read_comments()
         _spawn_floor_reap(a, policy)
         with eph.lock(a.root):
+            if ticket is not None and not eph.owns_claim(a.root, ticket):
+                raise eph.Refused("queue claim expired or replaced")
             if workflow is not None:
                 workflow_supersedes = wr.refuse_duplicate(a.root, workflow)
             # Under the ledger lock, before plan(): an over-cap spawn must not
@@ -7321,7 +7323,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # task with only a FAILED event. Keep it queued at its age; the
             # next launch skips the taken name.
             with eph.lock(a.root):
-                eph.release(a.root, ticket["id"])
+                if eph.owns_claim(a.root, ticket):
+                    eph.release(a.root, ticket["id"])
             a._ticket_kept = str(e)
         return rc
 
@@ -7361,7 +7364,7 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
         replacement["auto_harness"] = True
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
-                            if k not in ("state", "claimed_by", "claimed_at")})
+                            if k not in ("state", "claimed_by", "claimed_at", "claim_id")})
     if getattr(a, "_automatic_pr", False):
         replacement["automatic_pr"] = True
     replacement["attempts"] = replacement.get("attempts", 0) + 1
@@ -9384,8 +9387,7 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
                   file=sys.stderr)
             continue
         with eph.lock(a.root):
-            left = eph.read_ticket(a.root, ticket["id"])
-            if left is not None and left.get("claimed_at") == ticket["claimed_at"]:
+            if eph.owns_claim(a.root, ticket):
                 # Refused before its ledger record: it can never launch as asked.
                 why = crash or "launch refused: " + (getattr(ns, "_ticket_refused", None)
                                                      or f"spawn returned {out}")

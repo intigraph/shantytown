@@ -383,7 +383,8 @@ def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch, lat
                      role_of=lambda _: 'administrator', read_current=current, reserve=True)
         eph.enqueue(root, ticket)
         eph.release(root, ticket['id'])
-    queued, = eph.tickets(root)
+        queued, _ = eph.claim_next(root, cap=1, item_state=lambda _: 'open', now=11,
+                                   alert_ids={ticket['id']})
     # Exercise the spawn consumer with fixture intent and the intercepted
     # launcher. The live queue continues to hold all alert tickets.
     ns = cli._parse_args(['--root', str(root), 'agent', 'spawn', '--ephemeral',

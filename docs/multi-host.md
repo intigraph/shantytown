@@ -151,3 +151,17 @@ ledger and report path deliver the result to the shared item. Inspect that
 item and the peer ledger before retrying an uncertain SSH response. To
 withdraw the peer, drain the pool and let the running job finish before
 disabling launches and removing the peer entries.
+
+### Replaying a lost claim offline
+
+Run `python3 -m pytest -q tests/test_peer_recovery.py` to simulate a
+controller and isolated peer stores. If the forwarding process dies before
+the controller records a launch, the queue recovers the ticket once. Each
+claim has a fresh ID. A resumed drain cannot reserve or discard a ticket
+that another drain has reclaimed.
+
+The simulation delivers signed reports in both orders and checks that only
+the current claim settles the ticket. It also checks that a busy peer admits
+no work. The transport and broker are test fixtures. A disconnect alone
+does not establish that a remote job stopped. For manual SSH offload, keep
+the ledger and shared-item checks above.
