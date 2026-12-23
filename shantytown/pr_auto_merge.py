@@ -153,7 +153,7 @@ def admission_policy(repo, info, *, gh):
         raise eph.Refused("BLOCKED: required checks/merge queue policy is unproved") from exc
 
 
-QUIPU_REPO = "intigraph/quipu"
+QUIPU_REPO = operator_policy.QUIPU_REPO
 
 
 def quipu_ci_authority(repo, pr, head, info, gh):

@@ -144,7 +144,7 @@ def is_decision(labels) -> bool:
     (feed_check.hauls) and coordinator dispatch (feed_check.dispatchable) so the
     three cannot disagree about what a worker may be handed — the same single-
     predicate discipline as is_message, for the same drift reason."""
-    return any((lbl or "").strip().lower() in _decision_labels()
+    return any(operator_policy.normalize_label(lbl or "") in _decision_labels()
                for lbl in (labels or []))
 
 
@@ -272,7 +272,7 @@ def is_unfeedable(title, labels) -> bool:
     t = (title or "").lstrip()
     if any(t.startswith(p) for p in _RECORD_TITLE_PREFIXES):
         return True
-    low = {(lbl or "").strip().lower() for lbl in (labels or [])}
+    low = {operator_policy.normalize_label(lbl or "") for lbl in (labels or [])}
     return (is_anchor(labels) or bool(low & (_HUMAN_BLOCKED_LABELS | operator_policy.current().needs_labels | _RECORD_LABELS))
             or is_ops_label_set(low))
 

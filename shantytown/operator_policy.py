@@ -28,6 +28,11 @@ if TYPE_CHECKING:
     from . import config
 
 _CACHE: dict = {}
+QUIPU_REPO = "intigraph/quipu"
+
+
+def normalize_label(label: str) -> str:
+    return label.strip().casefold()
 
 
 class Unreadable(ValueError):
