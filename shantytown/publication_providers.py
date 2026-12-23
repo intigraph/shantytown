@@ -13,6 +13,10 @@ from .ephemeral import Refused
 class PublicationProvider(Protocol):
     def accepts_client(self, api) -> bool: ...
 
+    def repository_aliases(self, configured) -> tuple:
+        """The configured renames, as (old, new) pairs, that apply on this forge."""
+        ...
+
     def target_visibility(self, info, repo, configuration) -> bool: ...
 
     def writer_permission(self, req, info, *, root, cfg, checkout) -> tuple[str, str | None]:
@@ -29,6 +33,9 @@ class GitHub:
     def accepts_client(self, api):
         from .pr_preflight import ForgejoAPI
         return not isinstance(api, ForgejoAPI)
+
+    def repository_aliases(self, configured):
+        return tuple(configured)
 
     def target_visibility(self, info, repo, configuration):
         if isinstance(info, dict) and info.get("full_name", repo) != repo:
@@ -93,6 +100,10 @@ class Forgejo:
     def accepts_client(self, api):
         from .pr_preflight import github
         return api is not github
+
+    def repository_aliases(self, configured):
+        # Configured renames name GitHub repositories. The same name here is another one.
+        return ()
 
     def target_visibility(self, info, repo, configuration):
         if (not isinstance(info, dict) or info.get("full_name") != repo

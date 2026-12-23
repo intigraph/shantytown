@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from shantytown import cli, ephemeral as eph, live_jobs as lj
+from shantytown import cli, ephemeral as eph, live_jobs as lj, publication_providers as providers
 from test_ephemeral import _rec, _st, store  # noqa: F401
 
 NOW = 1_800_000_000.0
@@ -77,8 +77,17 @@ def test_a_renamed_github_repository_is_held_under_every_name(root, launched):
     _rec(root, repo=launched, pr=7)
     _rec(root, repo="old/n", pr=7, forge="forgejo", item="it-2")
     jobs = read(root, aliases)[0]["jobs"]
-    assert {r["repo"].lower() for r in jobs if r["forge"] == "github"} == {"old/n", "mid/n", "new/n"}
-    assert [r["repo"] for r in jobs if r["forge"] == "forgejo"] == ["old/n"]
+    assert sorted((r["forge"], r["repo"].lower()) for r in jobs) == [
+        ("forgejo", "old/n"), ("github", "mid/n"), ("github", "new/n"), ("github", "old/n")]
+
+
+def test_the_provider_decides_which_renames_apply(root, monkeypatch):
+    pairs = (("old/n", "new/n"),)
+    assert providers.provider_for("github").repository_aliases(pairs) == pairs
+    assert providers.provider_for("forgejo").repository_aliases(pairs) == ()
+    monkeypatch.setattr(providers.Forgejo, "repository_aliases", lambda self, configured: configured)
+    _rec(root, repo="NEW/n", pr=7, forge="forgejo")
+    assert [r["repo"] for r in read(root, pairs)[0]["jobs"]] == ["NEW/n", "old/n"]
 
 
 def test_an_idle_pool_is_a_complete_empty_answer(root):

@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from . import ephemeral as eph
+from .publication_providers import provider_for
 from .stale_draft import FORGES, stamp, write_atomic
 
 SCHEMA = "chaski.live-jobs/v1"
@@ -44,10 +45,11 @@ def _read(root, path):
 
 def _names(repo: str, forge: str, aliases) -> list[str]:
     """`repo` and every name a configured rename links to it. A job keeps the name
-    it was launched with, and the reader may use either side of the rename.
-    `[operator] repository_aliases` describes GitHub repositories only."""
+    it was launched with, and the reader may use either side of the rename. The
+    provider decides which configured renames apply on its forge."""
+    aliases = provider_for(forge).repository_aliases(aliases)
     names = {repo.casefold(): repo}
-    while forge == "github":
+    while True:
         linked = {n.casefold(): n for pair in aliases for n in pair
                   if any(m.casefold() in names for m in pair)}
         if not linked.keys() - names.keys():
