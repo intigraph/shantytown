@@ -117,7 +117,8 @@ def test_publication_uses_selected_root_not_ambient_policy(tmp_path, monkeypatch
     monkeypatch.setattr(publication_text, "policy", lambda: pytest.fail("ambient root used"))
     req = eph.Request("task", "it-1", repo="o/n", forge="forgejo")
     api = lambda path: {"full_name": "o/n", "private": False, "internal": False}
-    monkeypatch.setattr(pre, "_forgejo_writer_target",
+    from shantytown import publication_providers
+    monkeypatch.setattr(publication_providers, "_writer_target",
                         lambda *a: dict(api(""), permissions={"push": True}))
     assert pre.publication_readiness(req, api=api, root=tmp_path) == ("", None)
     (tmp_path / "shantytown.toml").write_text("broken config = [")
@@ -182,3 +183,24 @@ def test_newly_red_base_is_rechecked_on_queue_drain(store, monkeypatch, capsys):
     assert _st(root, "--drain") == cli.REFUSED
     assert "main is red" in capsys.readouterr().err
     assert len(launched) == 1 and not eph.live(root)
+
+
+def test_unsupported_publication_provider_refuses_before_read(tmp_path):
+    req = eph.Request("task", "it-1", repo="o/n", forge="gitlab")
+    result = pre.publication_readiness(req, api=lambda path: pytest.fail(path), root=tmp_path)
+    assert result == ("unsupported publication forge", None)
+
+
+@pytest.mark.parametrize("permissions, reason", [
+    ({}, ""), ({"push": True}, ""), ({"push": False}, "target repository denies push permission"),
+])
+def test_github_checks_writer_on_same_read(tmp_path, permissions, reason):
+    calls = []
+
+    def api(path):
+        calls.append(path)
+        return {"full_name": "o/n", "visibility": "private", "permissions": permissions}
+
+    req = eph.Request("task", "it-1", repo="o/n", forge="github")
+    assert pre.publication_readiness(req, api=api, root=tmp_path) == (reason, None)
+    assert calls == ["repos/o/n"]
