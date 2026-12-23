@@ -1272,6 +1272,74 @@ def test_a_spent_budget_refuses_the_next_git_call():
         preservation._bounded_git(lambda: 0)('status')
 
 
+def _index_lock(tree):
+    lock = subprocess.run(['git', '-C', str(tree), 'rev-parse', '--git-path', 'index.lock'],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    return Path(tree) / lock
+
+
+def _stall_status(tree):
+    """`git status` blocks opening this FIFO while it lists untracked files,
+    which is where an ordinary status already holds the optional index.lock."""
+    (tree / 'stall').mkdir()
+    os.mkfifo(tree / 'stall/.gitignore')
+
+
+def test_a_refresh_killed_mid_status_leaves_no_index_lock(repo, monkeypatch):
+    # 2026-12-23: 69 zero-byte index.lock files, all in trees this refresh reads.
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    git('-C', tree, 'commit', '-am', 'work')
+    _stall_status(tree)
+    lock = _index_lock(tree)
+
+    # Control: the fixture must stall a status that holds the lock.
+    with pytest.raises(subprocess.TimeoutExpired):
+        subprocess.run(['git', '-C', str(tree), 'status', '--porcelain', '--untracked-files=all'],
+                       capture_output=True, timeout=1)
+    assert lock.stat().st_size == 0
+    lock.unlink()
+
+    preservation.refresh(root, now=5000, budget_s=1)
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['unknown'] and 'timed out' in row['reason']
+    assert not lock.exists()
+    git('-C', tree, 'add', 'source')
+
+
+def test_refresh_reads_match_plain_git_and_respect_a_writer_lock(repo):
+    from shantytown import workspace_preservation as preservation
+    root, primary, tree = repo
+    (tree / 'staged').write_text('staged\n')
+    git('-C', tree, 'add', 'staged')
+    (tree / 'new file').write_text('untracked\n')
+    source = tree / 'source'
+    os.utime(source, (1, 1))  # same content, stale stat data
+    run = preservation._bounded_git(lambda: 30)
+    index = _index_lock(tree).with_name('index')
+    before = index.read_bytes()
+    lock = _index_lock(tree)
+    lock.write_text('writer')
+    reads = (('status', '--porcelain', '-z', '--untracked-files=all'),
+             ('rev-list', 'HEAD', '--not', '--remotes'),
+             ('stash', 'list', '--format=%H%x00%gs'))
+    seen = [run('-C', tree, *args) for args in reads]
+    assert lock.read_text() == 'writer'
+    assert index.read_bytes() == before
+    # A write through the same helper still needs the mandatory lock.
+    source.write_text('changed\n')
+    assert run('-C', tree, 'add', 'source').returncode
+    lock.unlink()
+    assert not run('-C', tree, 'add', 'source').returncode
+    git('-C', tree, 'reset', '-q', '--', 'source')
+    source.write_text('work\n')
+    for args, result in zip(reads, seen):
+        plain = subprocess.run(['git', '-C', str(tree), *args], capture_output=True, text=True)
+        assert (result.returncode, result.stdout) == (plain.returncode, plain.stdout)
+    assert 'A  staged' in seen[0].stdout and '?? new file' in seen[0].stdout
+    assert 'source' not in seen[0].stdout
+
+
 def test_a_clean_tombstone_that_holds_work_again_is_exported(repo, monkeypatch):
     root, primary, tree = repo
     preservation = _held(repo, monkeypatch)
