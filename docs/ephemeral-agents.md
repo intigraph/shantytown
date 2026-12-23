@@ -687,6 +687,8 @@ until its job ends. Stop-hook delivery serves none of them to crew, and a task
 spawn on a member is refused. `--despite-live` does not override that refusal:
 the haul job will work the member itself, so there is no separate slice to run
 beside it. This holds for operator-spawned hauls too, whatever `ready_hauls` says.
+If a queue or job record loses the haul ID, stop-hook delivery marks the
+members it can still identify as UNKNOWN and continues serving unrelated work.
 
 `--harness` pins a job to the requested harness. Otherwise, spawn and pool
 recruitment favor the governor’s preferred lane when it admits the job and

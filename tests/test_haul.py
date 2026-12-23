@@ -974,6 +974,21 @@ def test_unjudgeable_bound_haul_record_holds_the_members_it_names(tmp_path, caps
     assert "eph-task-123456.json unreadable" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("state", ["queued", "live"])
+def test_missing_haul_id_keeps_named_members_out_of_delivery(tmp_path, state):
+    from shantytown import ephemeral, feed_check
+    record = dict(job="task", state=state, bound_members=["it-a", "it-b"])
+    if state == "queued":
+        ephemeral.enqueue(tmp_path, dict(record, id="q-" + "a" * 12))
+    else:
+        ephemeral.write(tmp_path, dict(record, name="eph-task-123456"))
+    rows = [dict(id=i, assignee="billy") for i in ("it-a", "it-b", "other")]
+    messages = []
+    assert feed_check.hauls(rows, root=tmp_path, log=messages.append) == {"billy": ["other"]}
+    assert any("unreadable" in message for message in messages)
+    assert any("it-b live job UNKNOWN" in message for message in messages)
+
+
 def test_one_stop_reads_the_ledger_and_judges_each_item_once(tmp_path, monkeypatch):
     from shantytown import ephemeral, feed_check, quiet_waits
     reads, judged = [], []

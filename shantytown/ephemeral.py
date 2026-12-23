@@ -618,8 +618,9 @@ def haul_holds(root) -> tuple[dict, dict, list[str]]:
     task tickets on it: the union of what a worker is already doing and the
     spawn guard's task_holders. A bound haul holds each member too: crew
     could otherwise be served a member the haul job is about to work.
-    `unknown` maps an item to why one of its records could not be judged. `unreadable` names files from which not even
-    an item, or not every bound member, could be read. Per record, not per batch: one corrupt file once
+    `unknown` maps an item to why one of its records could not be judged.
+    `unreadable` names files with unreadable item or member identities.
+    Per record, not per batch: one corrupt file once
     stopped haul delivery for every worker. Raises OSError only when a
     directory cannot be listed, since then nothing at all is known."""
     holds: dict[str, list[str]] = {}
@@ -639,16 +640,22 @@ def haul_holds(root) -> tuple[dict, dict, list[str]]:
             except (OSError, ValueError):
                 unreadable.append(p.name)
                 continue
-            item = rec.get("item") if isinstance(rec, dict) else None
-            if not isinstance(item, str) or not item:
-                if not isinstance(rec, dict) or rec.get("state") not in idle + holding:
-                    unreadable.append(p.name)
-                continue  # an itemless job (a sweep, a dream) holds nothing
+            if not isinstance(rec, dict):
+                unreadable.append(p.name)
+                continue
             state = rec.get("state")
             if state in idle:
                 continue
             members = rec.get("bound_members", [])
             named = [m for m in members if isinstance(m, str) and m] if isinstance(members, list) else []
+            item = rec.get("item")
+            if not isinstance(item, str) or not item:
+                # A sweep can be itemless. Losing a haul ID must never
+                # release the members that are still legible.
+                if members or state not in holding:
+                    unreadable.append(p.name)
+                    unknown.update((key, f"{p.name} haul item UNKNOWN") for key in named)
+                continue
             if not isinstance(members, list) or len(named) != len(members):
                 unreadable.append(p.name)  # some reserved member cannot be named
             keys = dict.fromkeys((item, *named))
