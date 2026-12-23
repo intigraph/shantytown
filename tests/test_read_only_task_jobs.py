@@ -219,6 +219,9 @@ def test_the_command_gate_follows_the_worktree_and_spares_other_jobs(tmp_path):
     env = {"SHANTY_AGENT": name}
     assert not ro.command_refusal(_command(tmp_path, "spawn"), environ=env, cwd="/")
     assert not ro.command_refusal(_command(tmp_path, "item", item_action="show"), environ=env, cwd="/")
+    # The Stop hook carries out an operator's after-turn stop under the job's name.
+    assert not ro.command_refusal(_command(tmp_path, "stop", agent=name), environ=env, cwd=inside)
+    assert ro.command_refusal(_command(tmp_path, "stop", agent="lex"), environ=env, cwd=inside)
     eph.write(tmp_path, dict(rec, read_only=False))
     assert not ro.command_refusal(_command(tmp_path, "pr"), environ=env, cwd="/")
 

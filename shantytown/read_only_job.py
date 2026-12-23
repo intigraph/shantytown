@@ -114,6 +114,10 @@ def command_refusal(a, *, environ=None, cwd=None) -> str:
     except OSError:
         pass
     for name in dict.fromkeys(n for n in names if eph.is_ephemeral_name(n)):
+        if a.cmd == "stop" and getattr(a, "agent", None) == name:
+            # An operator's after-turn stop is carried out by the job's own Stop
+            # hook; refusing it would leave the job running with only a log line.
+            continue
         try:
             rec = eph.read(a.root, name)
         except PermissionError:
