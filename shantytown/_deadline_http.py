@@ -20,13 +20,14 @@ MAX_REQUEST_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 512 * 1024
 
 
-def post(url, body, headers, *, timeout, max_bytes):
+def post(url, body, headers, *, timeout, max_bytes, strict=False):
     if (isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0
             or type(max_bytes) is not int or not 0 < max_bytes <= MAX_RESPONSE_BYTES):
         raise ValueError("invalid bounded HTTP budget")
     deadline = time.monotonic() + timeout
     packet = json.dumps({"url": url, "body": body, "headers": headers,
-                         "timeout": timeout, "max_bytes": max_bytes, "refuse_redirects": False}).encode()
+                         "timeout": timeout, "max_bytes": max_bytes, "refuse_redirects": strict,
+                         "require_ok": strict}).encode()
     if len(packet) > MAX_REQUEST_BYTES:
         raise ValueError("HTTP request byte cap reached")
     if time.monotonic() >= deadline:
@@ -92,6 +93,8 @@ def _worker():
         opener = (build_opener(RefuseRedirect()).open
                   if request.get('refuse_redirects') else urlopen)
         with opener(req, timeout=request["timeout"]) as response:
+            if request.get("require_ok") and response.status != 200:
+                return 2
             body = response.read(limit + 1)
         sys.stdout.buffer.write(body)
         return 0
