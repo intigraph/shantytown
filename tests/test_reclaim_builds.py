@@ -284,3 +284,35 @@ def test_recheck_idle_and_owner(case, monkeypatch):
     monkeypatch.setattr(rb, '_append', append)
     rb.command(case)
     assert case.path.exists()
+
+
+def test_workspace_nested_in_target_is_never_build_output(case):
+    case.job(2, state=eph.LIVE, worktrees=[dict(workspace=str(case.path / 'debug'))])
+    assert rb.command(case) != 0
+    assert case.path.exists()
+
+
+def test_nested_link_preserves_entire_tree(case):
+    outside = case.root / 'personal'
+    outside.write_text('keep')
+    link = case.path / 'debug/link'
+    link.symlink_to(outside)
+    age(case.path)
+    assert rb.command(case) != 0
+    assert case.lock.exists() and link.is_symlink() and outside.read_text() == 'keep'
+
+
+def test_new_process_after_plan(case, monkeypatch):
+    original = rb._append
+    held = []
+    def append(fd, row):
+        original(fd, row)
+        if 'plan' in row:
+            held.append((case.path / 'debug/output').open())
+    monkeypatch.setattr(rb, '_append', append)
+    try:
+        rb.command(case)
+        assert held and case.path.exists() and 'skipped' in case.audit.read_text()
+    finally:
+        for stream in held:
+            stream.close()

@@ -58,9 +58,22 @@ def _records(root):
         yield name, row
 
 
-def _claims(root, targets):
+def _claims(root, builds, targets):
     """A malformed record can block its own keys without poisoning other jobs."""
     claims = {target: [] for target in targets}
+    protected = set()
+
+    def protect(workspace):
+        # Even a missing origin must not turn a recorded worktree into output.
+        if workspace.is_relative_to(builds):
+            parts = workspace.relative_to(builds).parts
+            if parts:
+                protected.add(parts[0])
+            else:
+                protected.update(targets)
+        elif builds.is_relative_to(workspace):
+            protected.update(targets)
+
     clones = {}
     for target in targets:
         prefix, _, suffix = target.rpartition('-')
@@ -86,9 +99,11 @@ def _claims(root, targets):
             if not isinstance(raw, str) or not Path(raw).is_absolute():
                 valid = False
                 continue
+            protect(Path(raw))
             matches.update(clones.get(Path(raw).name, ()))
             try:
                 path = Path(raw).resolve()
+                protect(path)
                 matches.update(clones.get(path.name, ()))
                 source = path if path.is_dir() else tree.get('worktree_of')
                 if source and isinstance(source, (str, Path)) and Path(source).is_absolute():
@@ -109,6 +124,8 @@ def _claims(root, targets):
             ended = None
         for target in matches:
             claims[target].append((name, ended if target in owned else None))
+    for target in protected.intersection(claims):
+        claims[target] = [('protected workspace', None)]
     return claims
 
 
@@ -160,6 +177,9 @@ def _entry(fd, name):
 
 def _walk(fd, mount, locks, held, snapshot, prefix=(), *, remove=False):
     names = os.listdir(fd)
+    if remove:
+        # Keep the lock visible to competing builders until its siblings are gone.
+        names.sort(key=lambda name: name == '.cargo-lock')
     device = os.fstat(fd).st_dev
     require('.git' not in names, 'worktree')
     if not prefix:
@@ -263,7 +283,7 @@ def _apply(a, actor, tracker, policy, parent, plan, before):
             try:
                 require(not stop, 'recovery stopped')
                 with eph.lock(root):
-                    claims = _claims(root, [path.name])
+                    claims = _claims(root, path.parent, [path.name])
                     current = _free(policy, root, parent)
                     if current >= (limit if started else policy.disk_floor_gb * disk.GB):
                         stop = True
@@ -328,7 +348,7 @@ def command(a):
             require(before < policy.disk_floor_gb * disk.GB, 'free space at or above launch floor')
             print(f'free bytes {before}, floor {policy.disk_floor_gb * disk.GB}')
             plan = []
-            for name, claims in _claims(root, sorted(os.listdir(parent))).items():
+            for name, claims in _claims(root, builds, sorted(os.listdir(parent))).items():
                 try:
                     plan.append(_inspect(parent, builds / name, claims, policy))
                 except (eph.Refused, OSError) as exc:
