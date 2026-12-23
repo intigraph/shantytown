@@ -96,6 +96,8 @@ def _branch_only(receipt, name):
 
 def submit(root, name, receipt, workspace):
     rec = eph.read(root, name)
+    from . import read_only_job
+    read_only_job.refuse_publication(rec)
     _bound(rec, name, workspace)
     if (not isinstance(receipt, dict)
             or set(receipt) - KEYS
@@ -132,8 +134,8 @@ def merge(root, name, *, api=None):
     """No authority comes from verified=True; read back the forge and Git."""
     from . import pr_preflight as preflight
     rec = eph.read(root, name)
-    if not rec or not rec.get('workspace'):
-        return None
+    if not rec or not rec.get('workspace') or rec.get('read_only'):
+        return None  # A read-only job's ending names such a receipt; nothing adopts it.
     path = Path(rec['workspace']) / FILE
     if not path.exists():
         return None
