@@ -1,4 +1,5 @@
 """The offline CI-red acceptance check says no on late, unproved or duplicate notices."""
+from forge_fixtures import FORGEJO
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -23,7 +24,7 @@ def drained(tmp_path, n, forge, *, sent_offset=60, observed_offset=30):
         ev = dict(event_id=pe.event_id('org/project', 10 + i, head, 'task'), repo='org/project',
                   pr=10 + i, head=head, job='task', item=f'work-{i}', reason='ci-red',
                   observed_at=iso(observed_offset))
-        if forge == 'forgejo':
+        if forge == FORGEJO:
             ev['forge'] = 'forgejo'
         pe.settle(tmp_path, ev, 'refused', BASE, 'pool capped')
         probes.append(dict(forge=forge, repo='org/project', pr=10 + i, head=head, item=f'work-{i}'))
@@ -35,7 +36,7 @@ def drained(tmp_path, n, forge, *, sent_offset=60, observed_offset=30):
         def api(path, *rest, pr=10 + i, head=head):
             if '/pulls/' in path:
                 return dict(state='open', merged=False, head=dict(sha=head, ref='owner/change'))
-            if forge == 'forgejo':
+            if forge == FORGEJO:
                 return dict(sha=head, statuses=[dict(context='lint', state='failure')])
             return {'data': {'repository': {'object': {'oid': head, 'statusCheckRollup': {
                 'contexts': {'pageInfo': {'hasNextPage': False}, 'nodes': [

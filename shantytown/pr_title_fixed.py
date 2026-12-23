@@ -14,6 +14,7 @@ clears it.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 import re
 
 # Keep in step with scripts/check-pr-title.py: tests/test_pr_title_fixed.py
@@ -64,7 +65,7 @@ def still_title_only(ev: dict, info: dict, api) -> tuple[bool | None, str]:
 def _classify(ev: dict, info: dict, api) -> tuple[list[int], str, bool]:
     """(ids, why not, whether the runs read PROVE it is not title-only)."""
     failing = ev.get('failing') or []
-    if (ev.get('reason') != 'ci-red' or ev.get('forge', 'github') != 'github' or not failing
+    if (ev.get('reason') != 'ci-red' or not providers.for_record(ev).title_recheck or not failing
             or any(not str(name).startswith('check:') for name in failing)):
         return [], 'not a check-run failure', False
     head, repo = ev['head'], ev['repo']

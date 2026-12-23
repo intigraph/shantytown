@@ -1,4 +1,5 @@
 """Old-PR repair uses the ordinary drain and fails closed on ownership/holds."""
+from forge_fixtures import GITHUB, FORGEJO
 from datetime import datetime, timezone
 
 import pytest
@@ -963,25 +964,25 @@ def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
     root, panes, _ = store
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
-    host = 'forge.example' if kind == 'forgejo' else 'github.com'
+    host = 'forge.example' if kind == FORGEJO else 'github.com'
     subprocess.run(['git', '-C', str(cli._resolve_repo('n')), 'remote', 'set-url',
                     'origin', f'https://{host}/o/n.git'], check=True)
     if fault == 'no-origin':
         subprocess.run(['git', '-C', str(cli._resolve_repo('n')), 'remote', 'remove', 'origin'],
                        check=True)
     with (root / 'shantytown.toml').open('a') as config:
-        configured = ('github' if kind == 'forgejo' else 'forgejo') if fault == 'config' else kind
+        configured = ('github' if kind == FORGEJO else 'forgejo') if fault == 'config' else kind
         config.write(f'[ephemeral.forge_by_repo]\n"o/n" = "{configured}"\n')
     panes.verified_actor = 'eph-triage-abc123'
     monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **kw: panes.verified_actor)
     rec = dict(job='triage', state=eph.LIVE, repo='o/n', pr=7, head=HEAD, forge=kind)
     if fault == 'job':
-        rec['forge'] = 'github' if kind == 'forgejo' else 'forgejo'
+        rec['forge'] = 'github' if kind == FORGEJO else 'forgejo'
     monkeypatch.setattr(eph, 'read', lambda *a: rec)
     pr = info()
     if fault == 'missing-labels':
         del pr['labels']
-    if kind == 'forgejo':
+    if kind == FORGEJO:
         del pr['author_association']
     if fault == 'hold':
         pr['labels'] = [{'name': 'hold'}]
@@ -1008,7 +1009,7 @@ def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
                         base=dict(pr['base'], ref='dev') if fault == 'base' else pr['base'])
         if fault == 'unknown':
             raise RuntimeError('offline')
-        if kind == 'github':
+        if kind == GITHUB:
             assert path == f'repos/o/n/compare/{HEAD}...{NEWER}'
             return dict(status='ahead', merge_base_commit=dict(
                 sha=NEWER if fault == 'uncontained' else HEAD))
@@ -1019,14 +1020,14 @@ def test_close_superseded_cli(store, monkeypatch, tmp_path, kind, fault):
         return dict(sha=middle, parents=[] if fault == 'uncontained' else [dict(sha=HEAD)])
 
     def github(path, *args):
-        assert kind == 'github', 'wrong forge'
+        assert kind == GITHUB, 'wrong forge'
         assert args[-2:] == ('--hostname', 'github.com')
         args = args[:-2]
         return request(path, args[1] if args else 'GET',
                        dict([args[3].split('=', 1)]) if args else None)
 
     def forgejo(api, path, body=None, *, method=None):
-        assert kind == 'forgejo' and api.base == 'https://forge.example'
+        assert kind == FORGEJO and api.base == 'https://forge.example'
         return request(path, method or ('POST' if body else 'GET'), body)
 
     monkeypatch.setattr(cli, '_gh_json', github)

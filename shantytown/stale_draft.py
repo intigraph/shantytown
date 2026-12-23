@@ -15,6 +15,7 @@ leaves the event pending; nothing here ever launches on a guess.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 import hashlib
 import json
 import os
@@ -35,7 +36,7 @@ FIELDS = frozenset("event_id repo pr head job item reason observed_at task".spli
 MAX_PER_TICK = 2
 MAX_PER_HOUR = 6
 HOUR_S = 3600
-FORGES = ("github", "forgejo")
+FORGES = providers.SUPPORTED
 DEFAULT_POLICY = {
     "trusted_logins": [],
     # GitHub's own associations; Forgejo reports none, so a Forgejo author is
@@ -58,7 +59,7 @@ _STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 def producer_id(forge: str, repo: str, pr: int, head: str) -> str:
     """Chaski's id: the job component is the reason, so a later fix task at the
     same head keeps its own id."""
-    identity = repo if forge == "github" else f"{forge}:{repo}"
+    identity = repo if providers.provider_for(forge).legacy_origin else f"{forge}:{repo}"
     return hashlib.sha256(f"{identity}|{pr}|{head}|{REASON}".encode()).hexdigest()
 
 
@@ -77,7 +78,7 @@ def parse(ev: dict) -> dict:
     an unknown field is a producer this consumer was not reviewed against."""
     forge = ev.get("forge", "github")
     extra = {"forge"} if "forge" in ev else set()
-    if forge != "forgejo" and extra:
+    if not providers.provider_for(forge).namespaced_events and extra:
         raise ValueError("stale-draft forge is only ever spelled for forgejo")
     if set(ev) != FIELDS | extra:
         raise ValueError("unexpected or missing stale-draft fields")
@@ -104,7 +105,7 @@ def parse(ev: dict) -> dict:
         raise ValueError("stale-draft event_id is not sha256(repo|pr|head|stale-draft)")
     out = dict(event_id=consumer_id(want), producer_event_id=want, repo=repo, pr=pr,
                head=head, job="task", item=item, reason=REASON, observed_at=stamp)
-    if forge == "forgejo":
+    if providers.provider_for(forge).namespaced_events:
         out["forge"] = forge
     return out
 
@@ -113,7 +114,7 @@ def wire(ev: dict) -> dict:
     """The producer's line again, for a spawn boundary that re-parses it."""
     out = {k: ev[k] for k in ("repo", "pr", "head", "job", "item", "reason", "observed_at")}
     out.update(event_id=ev["producer_event_id"], task=FINISH_TASK)
-    if ev.get("forge") == "forgejo":
+    if providers.for_record(ev).namespaced_events:
         out["forge"] = "forgejo"
     return out
 
@@ -286,7 +287,7 @@ def trust_hold(ev: dict, info: dict, rules: dict) -> str:
         return "head is not proved to live in the base repository"
     association = info.get("author_association")
     if not (login in rules["trusted_logins"]
-            or ev.get("forge", "github") == "github" and association in rules["trusted_associations"]):
+            or providers.for_record(ev).associations and association in rules["trusted_associations"]):
         return f"author {login} is not trusted"
     labels = info.get("labels")
     if not isinstance(labels, list) or len(labels) > MAX_LABELS:

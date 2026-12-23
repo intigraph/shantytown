@@ -50,6 +50,7 @@ apply (docs/ephemeral-agents.md).
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 import hashlib
 import json
 import os
@@ -276,7 +277,7 @@ def review_node(info: dict, *, forge: str | None, repo: str, number: int) -> str
     node = (info or {}).get("node_id")
     if isinstance(node, str) and node:
         return node
-    return forgejo_pr_node(repo, number) if forge == "forgejo" else ""
+    return forgejo_pr_node(repo, number) if (provider := providers.lookup(forge)) and provider.synthetic_node else ""
 
 
 def outcome_word(verdict: str | None) -> str | None:

@@ -1,4 +1,5 @@
 """Discover repair work during the existing PR event drain, never in a new loop."""
+from . import publication_providers as providers
 import json
 import subprocess
 import sys
@@ -47,8 +48,8 @@ def queue_state(repo, pr, head, *, gh):
 def eligible(info, repo, *, forge="github"):
     """Only internal, open, non-held PRs with an in-repository head are repairable."""
     return (info.get("state") == "open" and not info.get("merged")
-            and not info.get("draft") and forge in ("github", "forgejo")
-            and (forge == "forgejo" or info.get("author_association") in eph.INSIDE)
+            and not info.get("draft") and forge in providers.SUPPORTED
+            and (providers.provider_for(forge).local_trust or info.get("author_association") in eph.INSIDE)
             and (info.get("head", {}).get("repo") or {}).get("full_name") == repo
             and (info.get("base", {}).get("repo") or {}).get("full_name") == repo
             and not {x.get("name") for x in info.get("labels", [])} & {"hold", "do-not-merge"})
@@ -158,7 +159,7 @@ def _supersession_api(rec, checkout, forge_by_repo, gh):
     origin = parse_remote(pr_preflight.git(source, 'remote', 'get-url', 'origin')) if source else None
     if not origin or '/'.join(origin[1:]) != repo:
         raise eph.Refused('supersession repository origin unproved')
-    forge = 'github' if origin[0].lower() in ('github.com', 'www.github.com') else 'forgejo'
+    forge = providers.from_host(origin[0]).name
     if rec.get('forge', forge) != forge or forge_by_repo.get(repo, forge) != forge:
         raise eph.Refused('supersession forge disagrees with repository origin')
     # A process-wide GH_HOST must not redirect a github.com lease.
@@ -166,14 +167,14 @@ def _supersession_api(rec, checkout, forge_by_repo, gh):
         return gh(path, *args, '--hostname', 'github.com')
 
     api = forge_lifecycle.api(dict(rec, forge=forge), github)
-    if forge == 'forgejo' and origin[0].lower() not in api.origin_hosts:
+    if providers.provider_for(forge).job_token and origin[0].lower() not in api.origin_hosts:
         raise eph.Refused('supersession forge host disagrees with repository origin')
     pr_preflight.canonical_identity(api, repo)
     return forge, api
 
 
 def _contains_head(api, forge, repo, head, merged):
-    if forge == 'github':
+    if providers.provider_for(forge).compare_merge_base:
         compare = api(f'repos/{repo}/compare/{head}...{merged}')
         return (compare.get('status') in ('ahead', 'identical')
                 and (compare.get('merge_base_commit') or {}).get('sha') == head)
@@ -251,12 +252,7 @@ def close_superseded(rec, head, replacement, summary, *, gh, checkout, forge_by_
     reason = f'Superseded by #{replacement}: {summary.strip()}'
     comments = f'repos/{repo}/issues/{pr}/comments'
     try:
-        if forge == 'forgejo':
-            api(comments, {'body': reason}, method='POST')
-            api(path, {'state': 'closed'}, method='PATCH')
-        else:
-            api(comments, '-X', 'POST', '-f', f'body={reason}')
-            api(path, '-X', 'PATCH', '-f', 'state=closed')
+        providers.provider_for(forge).close_superseded(api, comments, path, reason)
         closed = api(path)
         if (closed.get('number') != pr or closed.get('state') != 'closed'
                 or closed.get('merged') is not False or closed['head']['sha'] != head

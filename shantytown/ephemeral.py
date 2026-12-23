@@ -22,6 +22,7 @@ so the rules can be tested without any of them.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 import fcntl
 import hashlib
 import json
@@ -1099,7 +1100,7 @@ def check_compaction(req, harness, cfg, spec=None):
 
 
 def validate(req: Request) -> None:
-    if req.forge not in ("github", "forgejo"):
+    if req.forge not in providers.SUPPORTED:
         raise Refused("unknown forge")
     if req.job not in JOBS:
         raise Refused(f"unknown job {req.job!r}; one of {', '.join(JOBS)}")
@@ -2300,7 +2301,7 @@ def _attended_rules(rec: dict) -> dict | None:
         return None
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(repo)) or not str(pr).isdigit():
         return None
-    if rec.get("forge") == "forgejo":
+    if providers.for_record(rec).bound_review:
         return {"allow": ["Read(./**)", "Bash(st agent spawn --read:*)",
                           "Bash(st agent spawn --report:*)",
                           f"Bash(st agent stats --begin-task {rec['item']})"], "deny": list(_DENY)}
@@ -2372,9 +2373,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     if _ITEM.fullmatch(str(rec.get("item") or "")):
         lines.append(f"prefix_rule(pattern=[\"st\", \"agent\", \"stats\", \"--begin-task\", {q(rec['item'])}], "
                      "decision=\"allow\", justification=\"st job: declare its own session task\")")
-    if rec.get("forge") == "forgejo" and rec.get("job") == "review":
+    if providers.for_record(rec).bound_review and rec.get("job") == "review":
         lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read"], decision="allow", justification="st job: bound forge PR reads")')
-    if not report_only and rec.get("forge") != "forgejo":
+    if not report_only and not providers.for_record(rec).bound_review:
         lines.append(f"prefix_rule(pattern=[\"gh\", \"pr\", {q(reads)}, {q(pr)}, \"--repo\", {q(repo)}], "
                      "decision=\"allow\", justification=\"st job: read its own PR\")")
     if rec["job"] == "merge":
@@ -3834,7 +3835,7 @@ def prompt(rec: dict) -> str:
 Produce measurements, proposals and at most one artifact in this scratch workspace.
 No repository edits, PRs, pushes, apply actions or configuration changes are authorized.
 Report once through the guarded report command when the cycle is complete."""
-    if rec.get("forge") == "forgejo" and rec["job"] == "review":
+    if providers.for_record(rec).bound_review and rec["job"] == "review":
         job_prompt = """JOB: independently review {repo}#{pr}. Read with st agent spawn --read pr,
 --read pr-comments, --read review-comments, --read reviews, --read pr-diff, --read pr-commits, --read pr-status, and --read commit --read-id <full-current-head>.
 Record the exact head. Inspect commit files, patches and authors; incomplete evidence or self-authorship means blocked.

@@ -3,6 +3,7 @@ events recruit ephemeral jobs with no crew in the loop. Each check here is
 also shown saying no: a bad line, a stale head, a refusal, a missing item."""
 from __future__ import annotations
 
+from forge_fixtures import FORGEJO
 import json
 import re
 from pathlib import Path
@@ -46,7 +47,7 @@ def _publication_binding(monkeypatch):
 
 
 def _ev(job="task", item="it-1", head=HEAD, pr=7, repo="o/n", reason=None, **over):
-    wire_repo = f"forgejo:{repo}" if over.get("forge") == "forgejo" else repo
+    wire_repo = f"forgejo:{repo}" if over.get("forge") == FORGEJO else repo
     ev = {"event_id": pe.event_id(wire_repo, pr, head, job), "repo": repo, "pr": pr,
           "head": head, "job": job, "item": item, "reason": reason or REASON.get(job, "ci-red"),
           "observed_at": "2026-11-27T08:00:00Z"}
@@ -736,7 +737,7 @@ def test_ledger_item_newest_job_on_the_pr_wins_and_never_another_pr():
     assert pe.ledger_item(ev, recs) == "opened"
     assert pe.ledger_item(ev, recs[:1]) == "old"
     assert pe.ledger_item(ev, recs[2:]) is None
-    assert pe.ledger_item(dict(ev, forge="forgejo"), recs) == "forgejo"
+    assert pe.ledger_item(dict(ev, forge="forgejo"), recs) == FORGEJO
 
 
 def test_a_bad_line_is_reported_and_the_good_one_still_spawns(store, tmp_path, capsys):

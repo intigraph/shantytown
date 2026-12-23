@@ -1,4 +1,5 @@
 """Job credentials must not cross launch, forge or persistence boundaries."""
+from forge_fixtures import GITHUB
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -180,7 +181,7 @@ def test_real_shell_wrapper_always_launches(tmp_path, monkeypatch, state):
         # A directory deterministically fails read_text even when tests run as root.
         record.unlink()
         record.mkdir()
-    if state == 'github':
+    if state == GITHUB:
         subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
         subprocess.run(['git', '-C', str(tmp_path), 'remote', 'add', 'origin',
                         'https://github.com/example/project.git'], check=True)

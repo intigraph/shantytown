@@ -1,4 +1,5 @@
 """The ephemeral pool recruits from ranked ready work (shantytown/recruit.py)."""
+from forge_fixtures import GITHUB, FORGEJO
 import json
 import subprocess
 
@@ -817,7 +818,7 @@ def test_an_unmapped_self_hosted_repo_is_read_and_recruited_on_its_own_forge(tmp
                   forge_token=True, forge_of=lambda repo: "forgejo" if repo == "o/m" else "github")
     by_item = {t["item"]: t for t in eph.tickets(tmp_path)}
     assert sorted(by_item) == ["a", "b"] and sorted(asked) == ["o/m", "o/n"]
-    assert by_item["a"]["forge"] == "forgejo" and by_item["b"]["forge"] == "github"
+    assert by_item["a"]["forge"] == FORGEJO and by_item["b"]["forge"] == GITHUB
     assert out.skipped == {}
 
 

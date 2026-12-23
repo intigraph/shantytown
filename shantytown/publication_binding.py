@@ -1,6 +1,7 @@
 """Private GitHub lifecycle evidence produced only at final controller read-back."""
 from __future__ import annotations
 
+from . import publication_providers as providers
 from . import ephemeral as eph
 from .pr_preflight import BEAD
 
@@ -36,7 +37,7 @@ def _final(rec, name, repo, pr, branch):
     end = rec.get('end_publication') or {}
     head = pub.get('head')
     return (rec.get('name') == name and eph.is_job_name(name, 'task')
-            and rec.get('job') == 'task' and rec.get('forge', 'github') == 'github'
+            and rec.get('job') == 'task' and providers.for_record(rec).result_urls
             and not rec.get('publication_refusal')
             and rec.get('repo') == pub.get('repo') == repo and pub.get('branch') == branch
             and all(type(n) is int and n == pr for n in (rec.get('pr'), pub.get('pr'), end.get('pr')))
@@ -49,7 +50,7 @@ def publish(root, rec, additional):
     """Caller holds the ledger lock and just saved this DONE checkpoint."""
     pub = rec['publication']
     branch = pub.get('branch')
-    if rec.get('forge', 'github') != 'github' or not isinstance(branch, str) or not branch.startswith('wt/'):
+    if not providers.for_record(rec).result_urls or not isinstance(branch, str) or not branch.startswith('wt/'):
         return
     owner = branch[3:]
     publisher = rec['name']

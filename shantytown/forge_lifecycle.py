@@ -1,4 +1,5 @@
 """Forge-aware lifecycle reads and one-shot native landing."""
+from . import publication_providers as providers
 import json
 import os
 import re
@@ -14,10 +15,11 @@ from .deployment_values import forge_value
 
 
 def api(rec, github, *, environ=None):
-    if rec.get('forge', 'github') == 'github':
-        return github
-    if rec.get('forge') != 'forgejo':
+    provider = providers.lookup(rec.get('forge', 'github'))
+    if not provider:
         raise eph.Refused('unknown job forge')
+    if provider.cli_transport:
+        return github
     env = os.environ if environ is None else environ
     host = urlsplit(forge_value('URL', env)).hostname
     if not host:

@@ -1,6 +1,7 @@
 """Recent deferred work occupies automatic-feed capacity, not a live pane."""
 from __future__ import annotations
 
+from . import forgejo as forgejo_mod
 from datetime import datetime, timezone, timedelta
 import re
 
@@ -39,7 +40,7 @@ def rows(root, reg, owners):
     from . import plate_capacity
     from .sd import SdTracker
     backend = deployment_default(root, "SHANTY_BACKEND")
-    if backend is None or backend == "forgejo":
+    if backend is None or backend == forgejo_mod.TRACKER_BACKEND:
         return []
     if backend == "files":
         tracker = FilesTracker(root / "items")

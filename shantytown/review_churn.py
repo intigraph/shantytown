@@ -1,4 +1,5 @@
 """Read-only PR diagnostics and one durable lead notice per forge and PR."""
+from . import publication_providers as providers
 from datetime import UTC, datetime
 import json
 import os
@@ -31,7 +32,7 @@ def unique_fields(pairs):
 
 
 def parse(ev):
-    if set(ev) != FIELDS | ({"forge"} if ev.get("forge") == "forgejo" else set()):
+    if set(ev) != FIELDS | ({"forge"} if providers.for_record(ev).namespaced_events else set()):
         raise ValueError("unexpected or missing review-churn fields")
     repo, pr = ev["repo"], ev["pr"]
     if (ev["job"] != "lead" or ev["reason"] != "review-churn" or ev["task"] != TASK
@@ -78,8 +79,8 @@ def history(api, path, forge):
     seen = {}
     for page in range(1, 12):
         # Forgejo issue comments ignore pagination and return the whole thread.
-        whole = forge == "forgejo" and path.endswith("/comments")
-        limit = 50 if forge == "forgejo" else 100
+        whole = providers.provider_for(forge).whole_comments and path.endswith("/comments")
+        limit = providers.provider_for(forge).page_size
         rows = api(path if whole else f"{path}?per_page={limit}&page={page}")
         if not isinstance(rows, list):
             raise ValueError("unreadable history")
@@ -88,7 +89,7 @@ def history(api, path, forge):
             if type(key) is not int or key <= 0 or seen.setdefault(key, row) != row:
                 raise ValueError("ambiguous history")
         # A Forgejo installation may cap pages below the requested size.
-        if whole or not rows or (forge == "github" and len(rows) < limit):
+        if whole or not rows or (providers.provider_for(forge).short_page_terminal and len(rows) < limit):
             return seen.values()
     raise ValueError("incomplete history")
 
@@ -115,7 +116,7 @@ def notice(ev, cfg, api):
     if info["state"] == "closed" or info["merged"] is True or info.get("draft") is True:
         return None
     if (info["state"] != "open" or info["merged"] is not False
-            or info.get("draft", False if forge == "forgejo" else None) is not False
+            or info.get("draft", False if providers.provider_for(forge).title_drafts else None) is not False
             or info["head"]["repo"]["full_name"] != repo or not pe._SHA.fullmatch(info["head"]["sha"])
             or not isinstance(info["labels"], list)):
         raise ValueError("PR state unproved")
@@ -131,7 +132,7 @@ def notice(ev, cfg, api):
             raise ValueError("missing author")
         if login in cfg["trusted_logins"] or login in cfg["verdict_logins"]:
             return True
-        if forge != "github" or not cfg["trusted_associations"]:
+        if not providers.provider_for(forge).associations or not cfg["trusted_associations"]:
             return False
         association = row.get("author_association")
         if not isinstance(association, str) or association not in GITHUB_ASSOCIATIONS:
@@ -159,7 +160,7 @@ def notice(ev, cfg, api):
         state = row["state"]
         if not isinstance(state, str) or state not in REVIEW_STATES[forge]:
             raise ValueError("review state unknown")
-        if forge == "forgejo":
+        if providers.provider_for(forge).dismissed_flag:
             if type(row["dismissed"]) is not bool:
                 raise ValueError("dismissal unknown")
             if row["dismissed"]:
@@ -182,7 +183,7 @@ def notice(ev, cfg, api):
         if not match:
             continue
         approval = match[1].upper() == "APPROVE"
-        if approval and (forge != "github" or login.casefold() == author.casefold()):
+        if approval and (not providers.provider_for(forge).comment_approvals or login.casefold() == author.casefold()):
             continue
         # Neither timestamp tells us when an edited body acquired its verdict.
         created = verdict_time(row["created_at"])
@@ -199,7 +200,7 @@ def notice(ev, cfg, api):
     if not trusted(final) or any(final.get(k) != info.get(k) for k in (
             "number", "state", "merged", "draft", "labels", "head", "base", "user", "updated_at")):
         raise ValueError("PR changed during read")
-    if forge == "github" and pr_triage.queue_state(repo, number, head, gh=api):
+    if providers.provider_for(forge).queue and pr_triage.queue_state(repo, number, head, gh=api):
         return None
     return (f"Review churn {forge} {repo}#{number} at {head}: {rounds} change requests, "
             f"{comments} trusted comments. Held={held}. Outstanding change request={veto}. "

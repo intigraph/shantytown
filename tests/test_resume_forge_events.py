@@ -1,4 +1,5 @@
 """Exact forge facts unblock event waits without turning UNKNOWN into release."""
+from forge_fixtures import FORGEJO
 from datetime import datetime, timezone
 import pytest
 from shantytown import deferrals, resume_kinds
@@ -141,7 +142,7 @@ def test_dispatcher_records_event_and_backstop_and_refuses_bad_input_without_wri
 @pytest.mark.parametrize('state', ['success', 'failure', 'cancelled', 'skipped', 'waiting'])
 def test_forgejo_native_run_states_are_normalized(state):
     def read(forge, repo, path):
-        assert forge == 'forgejo'
+        assert forge == FORGEJO
         if path.startswith('actions/runs?'):
             return {'total_count': 1, 'workflow_runs': [dict(id=1, workflow_id=2,
                 event='push', commit_sha=SHA, status=state)]}

@@ -36,6 +36,8 @@ import urllib.request
 
 from .protocols import WorkItem
 
+TRACKER_BACKEND = "forgejo"
+
 # `P1`, `p1`, `priority/P1`, `priority:1` — the shapes a forge label actually
 # takes. Deliberately narrow: a label that does not match leaves the priority
 # UNSTATED (None), which a governed dispatch refuses out loud, rather than a

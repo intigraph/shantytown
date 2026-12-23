@@ -1,4 +1,5 @@
 """Opt-in, durable CI notices after PR event admission has finished."""
+from . import publication_providers as providers
 import fnmatch
 import hashlib
 import json
@@ -120,7 +121,7 @@ def _forgejo_checks(ev, api):
 
 def checks(ev, api):
     """Return proven failing names or raise when the bounded read is inconclusive."""
-    if ev.get('forge', 'github') == 'forgejo':
+    if providers.for_record(ev).combined_status:
         return _forgejo_checks(ev, api)
     owner, name = ev['repo'].split('/')
     query = ('query { repository(owner:' + json.dumps(owner) + ',name:' + json.dumps(name)
@@ -163,7 +164,7 @@ def required_contexts(repo, branch, forge, api):
     info = api(f"repos/{repo}/branches/{ref}")
     if not isinstance(info, dict) or info.get('name') != branch:
         raise ValueError('branch protection unproved')
-    if forge == 'forgejo':
+    if providers.provider_for(forge).inline_protection:
         if not info.get('protected') or not info.get('enable_status_check'):
             return frozenset()
         names = info.get('status_check_contexts')
@@ -195,7 +196,7 @@ def required_contexts(repo, branch, forge, api):
 
 def required_failing(failing, required, forge):
     """The failing names that a required context matches, in order."""
-    if forge == 'forgejo':
+    if providers.provider_for(forge).context_globs:
         return [n for n in failing if any(fnmatch.fnmatchcase(n, p) for p in required)]
     return [n for n in failing if n in required]
 
