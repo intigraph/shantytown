@@ -4404,9 +4404,20 @@ def _spawn_forge_files(cfg):
             and 'jobs' in row['to']] if cfg else []
 
 
+def _spawn_forge_env(cfg, rows, home):
+    """The deployment's forge address plus its job credential, written under `home`."""
+    from . import credentials
+    # Only the deployment may select the destination for its credential.
+    env = {key: value for key, value in cfg.env.items()
+           if key in ('SHANTY_FORGE_URL', 'SHANTY_FORGEJO_URL',
+                      'SHANTY_FORGE_HOST_ALIASES', 'SHANTY_FORGEJO_HOST_ALIASES')}
+    env.update(credentials.materialize(credentials.resolve_rows(rows, 'jobs'), home))
+    return env
+
+
 def _spawn_api(rec, cfg):
     """A queue controller runs before the job has its private credential files."""
-    from . import credentials, forge_lifecycle
+    from . import forge_lifecycle
     from tempfile import TemporaryDirectory
 
     rows = _spawn_forge_files(cfg) if rec.get('forge') == 'forgejo' else []
@@ -4416,13 +4427,8 @@ def _spawn_api(rec, cfg):
     def read(path):
         # Never resolve unrelated job secrets or export a token to the controller.
         # Keep the file alive through the request, including lazy authentication.
-        payloads = credentials.resolve_rows(rows, 'jobs')
         with TemporaryDirectory(prefix='shantytown-credentials-') as home:
-            # Only the deployment may select the destination for its credential.
-            env = {key: value for key, value in cfg.env.items()
-                   if key in ('SHANTY_FORGE_URL', 'SHANTY_FORGEJO_URL',
-                              'SHANTY_FORGE_HOST_ALIASES', 'SHANTY_FORGEJO_HOST_ALIASES')}
-            env.update(credentials.materialize(payloads, home))
+            env = _spawn_forge_env(cfg, rows, home)
             return forge_lifecycle.api(rec, _gh_json, environ=env)(path)
 
     return read
@@ -14447,9 +14453,9 @@ def _go_on_host(a, note: str | None, *, recipient=None) -> int | None:
     return CANNOT_TELL
 
 
-def _priority_snapshot(a):
+def _priority_snapshot(a, *, tracker=None):
     from .br import BrTracker, ready, in_progress
-    trk = _tracker(a)
+    trk = _tracker(a) if tracker is None else tracker
     if isinstance(trk, BrTracker):
         return ready(trk), in_progress(trk)
     if isinstance(trk, FilesTracker):
@@ -21634,6 +21640,43 @@ def _cmd_tend(a) -> int:
 
 
 def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
+    """One census, with any forge credential held only while it is read."""
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+    from . import forge_lifecycle, velocity_forge as vf
+
+    with ExitStack() as held:
+        def forgejo_api():
+            # Resolved once per pass: _spawn_api resolves it on every request,
+            # and a census makes hundreds.
+            rows, env = _spawn_forge_files(cfg), None
+            if rows:
+                home = held.enter_context(TemporaryDirectory(prefix='shantytown-credentials-'))
+                env = _spawn_forge_env(cfg, rows, home)
+            return forge_lifecycle.api({"forge": "forgejo"}, None, environ=env)
+        budget = vf.Budget()
+        return _crew_velocity_census(a, cfg, agents, panes, governors, verdicts,
+                                     vf.forges(forgejo_api, budget), budget)
+
+
+def _velocity_links(records, forge_by_repo) -> dict:
+    """{item: {(forge, repo, pr)}} from job records, forge None when unproven.
+
+    A matching repository and PR number on another job cannot identify a
+    legacy link, even when both jobs worked on the same item.
+    """
+    links = {}
+    for rec in records:
+        repo = rec["repo"]
+        declared = forge_by_repo.get(repo)
+        forge = rec.get("forge") or declared
+        if declared and forge != declared:
+            forge = None
+        links.setdefault(rec["item"], set()).add((forge, repo, rec["pr"]))
+    return links
+
+
+def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, budget) -> str:
     """Bind the velocity census sources to this pass's own readings.
 
     Stale-ready closure is off unless `[velocity] close_stale` is set, and even
@@ -21668,8 +21711,21 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
 
     snapshot = {}
 
+    tracker = _tracker(a)
+
+    def tracker_call(operation, *args, **kwargs):
+        # This pass owns its tracker. Remote backends use its timeout for
+        # both projection queries and subprocesses.
+        remaining = budget.timeout()
+        if hasattr(tracker, "timeout"):
+            tracker.timeout = min(tracker.timeout, remaining)
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            budget.timeout()
+
     def ready_rows():
-        snapshot["rows"] = list(_priority_snapshot(a)[0])
+        snapshot["rows"] = list(tracker_call(_priority_snapshot, a, tracker=tracker)[0])
         return snapshot["rows"]
 
     def leads():
@@ -21679,7 +21735,6 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
         return cv.lead_observations(names, snapshot["rows"], records,
                                     {r.get("name") for r in live})
 
-    tracker = _tracker(a)
     full_read = getattr(tracker, "stranded_read", None)
 
     def read_item(item_id):
@@ -21694,15 +21749,14 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
             open_children=None, deferred=item.status == "deferred" or bool(item.defer_until),
             blocked=item.status == "blocked" or bool(item.open_blockers))
 
-    links = {}
-    for rec in eph.records(root, include_archive=True,
-                           where=lambda r: r.get("item") and r.get("repo")
-                           and type(r.get("pr")) is int):
-        links.setdefault(rec["item"], set()).add((rec["repo"], rec["pr"]))
+    links = _velocity_links(
+        eph.records(root, include_archive=True,
+                    where=lambda r: r.get("item") and r.get("repo") and type(r.get("pr")) is int),
+        cfg.ephemeral.forge_by_repo if cfg.ephemeral else {})
     working = {r.get("item") for r in live}
 
     def proof(item_id):
-        found = cv.gh_merge_proof(links.get(item_id, ()))
+        found = forges.merge_proof(links.get(item_id, ()))
         if found.whole_scope and item_id in working:
             # A live job on the item means its scope is still being worked.
             return dataclasses.replace(found, whole_scope=False)
@@ -21719,16 +21773,19 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
 
     def stale(rows):
         candidates = [r["id"] for r in rows if r.get("id") in links]
+        forges.prefetch(link for item_id in candidates for link in links[item_id])
         lookup = getattr(tracker, "open_children", None)
         counts = None
         if callable(lookup) and candidates:
             try:
-                counts = lookup(candidates).exact()
+                counts = tracker_call(lookup, candidates).exact()
+            except cv.BudgetSpent:
+                raise
             except Exception:  # An unavailable projection proves no child counts.
                 counts = {}
 
         def read(item_id):
-            item = read_item(item_id)
+            item = tracker_call(read_item, item_id)
             # A partial graph read must never corroborate an empty show row.
             # The transaction still checks exact membership at write time.
             if counts is not None:
@@ -21739,17 +21796,18 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
 
         checker = cv.StaleReady(
             root / "velocity" / "stale-ready.json", read, proof,
-            scope_accepted=scope_accepted,
-            close=(lambda item_id, body, fence, children: closer(
-                item_id, revision=fence, comment=body, closed_children=children))
+            scope_accepted=scope_accepted, check_budget=budget.timeout,
+            close=(lambda item_id, body, fence, children: tracker_call(
+                closer, item_id, revision=fence, comment=body, closed_children=children))
             if callable(closer) else None,
             fences_children=getattr(tracker, "close_fence_covers_children", False) is True,
             log=lambda msg: print(f"  {msg}", file=sys.stderr))
         return checker.sweep(candidates)
 
     sources = cv.Sources(lanes=lanes, ready_rows=ready_rows, leads=leads,
-                         repo_events=lambda repo, cutoff: cv.gh_repo_events(repo, cutoff),
-                         repos=cfg.velocity_repos, stale=stale)
+                         repo_events=forges.repo_events,
+                         repos=lambda: forges.inventory(cfg.velocity_repos), stale=stale,
+                         check_budget=budget.timeout)
     return "crew velocity: " + cv.tend_callback(root, Path(cfg.velocity_census), sources,
                                                 writer=cfg.velocity_writer or None)
 

@@ -627,9 +627,11 @@ def _velocity(path, table) -> dict:
         out["velocity_" + key] = value
     repos = table.get("repos", [])
     if (not isinstance(repos, list)
-            or any(not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r)
-                   for r in repos)):
-        raise ConfigError(f"{path}: velocity.repos must be a list of owner/name repositories")
+            or any(not isinstance(r, str) or not re.fullmatch(
+                r"(?:[A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r) for r in repos)):
+        raise ConfigError(f"{path}: velocity.repos must be a list of host/owner/name repositories")
+    # A bare owner/name still loads, so an older file cannot stop every command.
+    # It names no source host, so the census it feeds is partial and says why.
     if out["velocity_writer"] and not out["velocity_census"]:
         raise ConfigError(f"{path}: velocity.writer requires velocity.census")
     out["velocity_repos"] = tuple(dict.fromkeys(repos))

@@ -68,7 +68,7 @@ for the restrictions.
 | `[ephemeral]` | limits on one-job agents | the example file, [Ephemeral agents](ephemeral-agents.md) |
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
-| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew `owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it requires a child-aware backend and an exact `accepted_scope` entry. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
+| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew repository as `host/owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it requires a child-aware backend and an exact `accepted_scope` entry. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[directives.<key>]` | operator directives bound to a compliance check (`excerpt`, `check`, `action`); one without `check` is reported UNCHECKED | [Directive compliance](cli-supervision.md#directive-compliance) |
 | `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
@@ -1041,9 +1041,35 @@ failed read writes `complete: false` instead, so the consumer drops the sample
 rather than alerting on a number nobody could read. The idle clock only
 advances on complete passes.
 
+Each repository names its source host, and is read only from there:
+
+```toml
+[velocity]
+census = "/run/st/crew-velocity.json"
+repos = ["github.com/owner/app", "git.example/owner/app", "git.example/owner/quiet"]
+```
+
+`github.com` is read through `gh`, pinned to that host. Any other host must be
+the one in `SHANTY_FORGE_URL` or a `SHANTY_FORGE_HOST_ALIASES` entry, and is
+read as Forgejo with the deployment's forge credential (the `jobs` delivery of
+`SHANTY_FORGE_TOKEN_FILE` when declared, else the process environment). Every
+response must name the same host and repository back. No provider answers for
+another. A bare `owner/name`, an unknown host, a renamed repository or one
+declared twice makes the census incomplete.
+
+Each census row carries `forge` and `host`. Rows are keyed `owner/name`. When
+two forges hold the same `owner/name`, both rows are keyed `host/owner.name`
+instead, which fits the one-slash name the consumer accepts. Adding a namesake
+therefore renames the existing series.
+
 PR comments include conversation comments, review submissions and inline
-review comments. The census reads up to five pages of 100 inline comments
-per repository. If it cannot cover the six-hour window, the census is incomplete.
+review comments. Listings are read to their last page; a failed, malformed or
+repeated page, or one past 60 pages, makes the census incomplete.
+
+Forge and item reads share a 90-second budget per pass. With the writer's
+30-second limit that fits between a 12-minute tend interval and the consumer's
+15-minute expiry, leaving a minute for variation in the work before the census.
+Spending the budget makes the census incomplete and marks no item unverified.
 
 Seeds checks the full item’s child inventory against open-child counts in
 the shared and ephemeral graphs, in batches of 25 exact parent IDs. A timeout,
@@ -1052,21 +1078,26 @@ status or other incomplete count leaves all candidates in that lookup unverified
 A count that disagrees with the full item read leaves that candidate unverified.
 
 A stale-ready candidate is a ready item with a PR recorded by one of its jobs.
+The PR is read from the forge the job recorded. An older record without one
+requires an explicit `[ephemeral.forge_by_repo]` mapping. A missing mapping for
+a legacy link or a conflict with the recorded forge leaves the item `unverified`.
+Another job with the same repository and PR number cannot supply the forge.
 Every linked PR must have merged into `main` with an exact merge commit.
 A partial merge remains `unverified`. A design or implementation PR alone
 cannot prove that pending decisions or operational acceptance are complete.
 After reviewing the whole scope, record the exact item revision, all merged
-refs (sorted by repository and PR number, separated by comma and space) and
+refs (sorted by host/repository and PR number, separated by comma and space) and
 sorted direct child IDs in the velocity table. For example,
 
 ```toml
 [velocity.accepted_scope."work-1"]
 revision = 7
-proof = "owner/repo#5@0123456789abcdef0123456789abcdef01234567"
+proof = "github.com/owner/repo#5@0123456789abcdef0123456789abcdef01234567"
 children = ["work-2"]
 ```
 
-Missing or mismatched acceptance leaves the item unverified and out of the
+An acceptance written before refs named their host no longer matches and must
+be reviewed again. Missing or mismatched acceptance leaves the item unverified and out of the
 merged count. Live jobs prevent closure. The full item read supplies the
 revision, blockers, comments and direct children. Missing, partial, malformed,
 duplicate or oversized inventories (over 200 edges) are unknown. Open children,
