@@ -1,4 +1,4 @@
-"""st — the CLI. Eight verbs, five groups, forty-six grouped commands: fifty-four, and the count is load-bearing: each earns its slot.
+"""st — the CLI. Eight verbs, five groups, forty-seven grouped commands: fifty-five, and the count is load-bearing: each earns its slot.
 
     task · go · sling · inbox [--count] · crew [--count|--governor]
     · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start]
@@ -11,7 +11,7 @@
             · roles [--check|set|band|sync] · init · hold gaming [--clear|--status|--probe]
             · halt [--set --reason [--until|--resume-below]|--clear|--status]
             · window {plan|drain|clear|release|abort} · dashboard [admin]
-            · watch [--peer|--metrics|--dry-run]
+            · watch [--peer|--metrics|--dry-run] · reclaim-builds [--apply]
     repo  → worktree [--gc] · push [--branch] · context · pr [--create]
     ops   → hygiene [paths ...] [--roots|--json] · doctor [--install] · provision [agent] · subscribe · hooks <register|list|check> · help <topic>
 
@@ -1737,7 +1737,7 @@ from .surface import SURFACE, GROUP_OF  # noqa: E402
 _GROUP_HELP = {
     "work": "the item and the board: item, recheck, repool, defer, cost, dream, triage, jobs",
     "agent": "one agent: new, spawn, stop, harness, cycle, input, ask, answer, log, history, stats",
-    "fleet": "the fleet: start, tend, roles, init, hold, halt, window, dashboard, watch",
+    "fleet": "the fleet: start, tend, roles, init, hold, halt, window, dashboard, watch, reclaim-builds",
     "repo": "a shared project repo: worktree, push, context, pr",
     "ops": "the installation: doctor, provision, subscribe, hooks, help",
 }
@@ -2836,6 +2836,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     # aegis-az0a40: each host's administrator watches the other's. ONE pass;
     # arming it (cron/systemd/launchd) is the deployment's separate step.
+    reclaim = leaf("reclaim-builds", help="plan emergency cleanup of idle, ended job builds")
+    reclaim.add_argument("--item", required=True)
+    reclaim.add_argument("--reason", required=True)
+    reclaim.add_argument("--apply", action="store_true")
+
     pw = leaf("watch", help="one liveness pass on the PEER host's administrator: "
                             "probe, alert the local admin, repair, escalate. "
                             "exit 0 ok, 1 down, 2 unknown")
@@ -3637,6 +3642,9 @@ def _run_command(a) -> int:
         return _cmd_answer(a)
     if a.cmd == "dashboard":
         return _cmd_dashboard(a)
+    if a.cmd == "reclaim-builds":
+        from .reclaim_builds import command
+        return command(a)
     if a.cmd == "watch":
         return _cmd_watch(a)
     if a.cmd == "subscribe":

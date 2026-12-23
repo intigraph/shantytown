@@ -171,6 +171,7 @@ st fleet                      the whole crew
   window plan|drain|clear|release|abort <id>
                               transactional fleet-maintenance ledger + relaunch lease
   dashboard [admin]           live, tier-scoped view: roster/state/work, self-refreshing
+  reclaim-builds --item ID --reason TEXT [--apply]   emergency cleanup of ended jobs
   watch [--peer|--metrics]    one liveness pass on the PEER host's administrator
 st repo                       a shared project repo
   worktree <repo> [agent]     provision an agent's isolated worktree off a SHARED project repo
@@ -621,7 +622,7 @@ Job counts then describe only the observed records. An unavailable store
 has a null `store_rows` and cannot establish a zero-call week. The command
 refuses weeks over 250,000 calls to bound memory for latency samples.
 
-Fifty-four. Eight verbs at the top level and forty-six grouped commands under five groups
+Fifty-five. Eight verbs at the top level and forty-seven grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying
@@ -951,6 +952,26 @@ new command, and the test that pins the number is what proves it:
 
 If it grows a `st convoy`, a `st rig`, or a `st formula`, we've rebuilt the thing we left —
 but the guard against that is now the test, not this sentence.
+
+The fifty-fifth command, **reclaim-builds**, gives administrators and leads a
+manual recovery path when cleanup stalls below the launch disk floor.
+Run `st fleet reclaim-builds --item ID --reason TEXT` to see paths, owners,
+allocated bytes and seconds past the idle period. Use an open item. Add
+`--apply` only after reviewing the plan. Each invocation computes a fresh plan.
+
+In `[ephemeral]`, set `build_root` to the absolute dedicated directory of routed
+job Cargo targets on the disk watched by `disk_floor_gb`. An unset root disables
+recovery. The positive integer settings `build_idle_minutes` (30) and
+`build_stuck_minutes` (30) are additive for the first target. The idle period
+starts at the later of job completion and the newest write. Recovery stops at
+the floor plus `build_headroom_gb` (1 GiB). Linux process and mount information
+must be readable. Shared caches and worktrees are outside this command's scope.
+
+Apply appends the plan and results to `reclaim-builds.jsonl` under the st root
+(mode 0600). Freed bytes measure the disk free-space change and can reflect
+concurrent writes. If posting fails, check the item before posting the recorded
+comment manually with `st work item comment ID --file FILE`. Rebuild to
+regenerate removed output. The scheduled cleaner is unchanged.
 
 ## Machine-readable output — five flags, not five commands
 
