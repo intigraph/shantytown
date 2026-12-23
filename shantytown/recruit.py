@@ -705,7 +705,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
             or ("bound_members" in row or row.get("issue_type") == "haul") != (bound is not None)):
         return None, "unproved bound haul"
     if bound:
-        req, first, group = bound
+        req, first, group, _ = bound
         if not policy.ready_hauls or not policy.task_publish_first or policy.unattended:
             return None, "bound haul recruitment disabled"
         if (req.item != ev["item"] or req.repo != repo or repo != ev["repo"]
