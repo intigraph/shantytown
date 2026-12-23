@@ -289,7 +289,16 @@ Remove `--dry-run` to launch. The controller needs an `sd` with `haul show`,
 and governor admission. A single slot, session, worktree and pull request
 cover the group. A queued or running job holds all its members. A closed
 member, an outside blocker, a conflicting job or a mismatched repository
-or harness prevents launch. A refused start never opens a pane.
+or harness prevents launch.
+
+A busy admission lock or a capacity wait keeps the members together in
+the queue without starting or finishing the haul. Once admitted, the
+controller calls `sd haul start` immediately before opening the pane.
+A refusal or missing acknowledgement prevents launch. If the reply is
+lost, cleanup attempts `sd haul finish` with the same job name, just as
+it does after a failed or unverified launch. A successful finish hands
+the haul off with reason `failing`. An unconfirmed finish leaves a
+blocked result with status `UNKNOWN`. Neither case queues a second job.
 
 The plan selects Claude or Codex and supplies the per-job context budget.
 Plans within the pool default can run without an override entry up to 300k

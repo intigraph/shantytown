@@ -52,6 +52,10 @@ _READ_VERBS = frozenset({"show", "list", "ready", "where", "search", "count", "i
                          "identity", "doctor"})
 
 
+class HaulRefused(RuntimeError):
+    """The haul command returned an explicit failure."""
+
+
 class CreateRefused(RuntimeError):
     """Seeds refused create with exit 5; no new item was written."""
 
@@ -871,7 +875,8 @@ class SdTracker(BrTracker):
     def haul(self, verb, item_id, *args):
         result = self._bd("haul", verb, item_id, *args, "--json")
         if result.returncode:
-            raise RuntimeError(result.stderr.strip()[:300] or f"sd exited {result.returncode}")
+            error = HaulRefused if result.returncode > 0 else RuntimeError
+            raise error(result.stderr.strip()[:300] or f"sd exited {result.returncode}")
         return json.loads(result.stdout)
 
     def show_with_comments(self, item_id):

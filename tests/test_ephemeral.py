@@ -6361,7 +6361,10 @@ def test_usage_limit_drain_after_report(store, monkeypatch):
 
 @pytest.fixture
 def bound_store(store, monkeypatch):
+    from contextlib import contextmanager
+    from shantytown import fleet_governor as fg, job_launch
     from shantytown.protocols import WorkItem
+    from shantytown.sd import HaulRefused
 
     class FakeSd:
         def __init__(self):
@@ -6385,10 +6388,16 @@ def bound_store(store, monkeypatch):
         def haul(self, verb, key, *args):
             assert key == "it-h"
             self.calls.append((verb, *args))
+            if verb == "start":
+                self.started_under_lock = self.admitted
             if self.fail == verb:
-                raise RuntimeError("sd refused")
+                raise HaulRefused("sd refused")
             if verb == "start":
                 self.data.update(job=args[1], state="running")
+                if self.fail == "timeout":
+                    raise subprocess.TimeoutExpired("sd", 1)
+                if self.fail == "lost":
+                    return None
             if verb == "finish":
                 self.data.update(state=args[3])
                 self.actuals = json.loads(Path(args[args.index("--actuals-file") + 1]).read_text())
@@ -6399,11 +6408,108 @@ def bound_store(store, monkeypatch):
 
     tracker = FakeSd()
     monkeypatch.setattr(cli, "_tracker", lambda a: tracker)
+    _, panes, launched = store
+    tracker.admitted = False
+    tracker.wait = None
+
+    def check():
+        if tracker.fail == "expired" and tracker.data["state"] == "running":
+            raise fg.AdmissionUnavailable("admission expired")
+
+    @contextmanager
+    def admission(*args):
+        if tracker.wait == "busy":
+            raise fg.AdmissionUnavailable("account admission busy")
+        tracker.admitted = True
+        try:
+            yield types.SimpleNamespace(check=check)
+        finally:
+            tracker.admitted = False
+
+    def capacity(*args, **kwargs):
+        # Capacity disappears between the queue probe and the locked census.
+        return fg.CapacityWait("full") if tracker.admitted and tracker.wait == "capacity" else ""
+
+    def deliver(a, *args):
+        a._startup_unverified = not panes.behaviour["delivered"]
+        return panes.behaviour["delivered"]
+
+    runtime = cli._runtime(None, panes)
+    runtime.compose = lambda card: "offline"
+    runtime.start = lambda card, session: launched.append(card)
+    monkeypatch.setattr(cli, "_runtime", lambda *args: runtime)
+    monkeypatch.setattr(cli, "_launch", cli._launch_locked)
+    monkeypatch.setattr(cli, "_launch_admission_lock", admission)
+    monkeypatch.setattr(cli, "_account_launch_refusal", capacity)
+    monkeypatch.setattr(job_launch, "for_card", lambda *args: True)
+    monkeypatch.setattr(cli, "_observe_live", lambda *args, **kwargs: True)
+    monkeypatch.setattr(cli, "_verify_live_hooks", lambda *args: cli.OK)
+    monkeypatch.setattr(cli, "_deliver_startup_inbox", deliver)
+    monkeypatch.setattr(eph, "kick_drain", lambda root: None)
     return (*store, tracker)
 
 
 def _bound_spawn(root, *args):
     return _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-h", *args)
+
+
+@pytest.mark.parametrize("wait", ["busy", "capacity"])
+def test_bound_haul_requeues_before_start(bound_store, wait):
+    root, _, launched, sd = bound_store
+    sd.wait = wait
+    assert _bound_spawn(root) == cli.OK
+    original, = eph.tickets(root)
+    assert _st(root, "--drain") == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket["id"] == original["id"] and ticket["attempts"] == 2
+    assert ticket["bound_members"] == ["it-a", "it-b"]
+    assert ticket["deadline"] == original["deadline"]
+    assert eph.task_holders(root, "it-a") and eph.task_holders(root, "it-b")
+    assert not launched and not eph.records(root)
+    assert all(call == ("show",) for call in sd.calls)
+    sd.wait = None
+    assert _st(root, "--drain") == cli.OK
+    rec, = eph.live(root)
+    assert rec["ticket"] == ticket["id"] and len(launched) == 1
+    assert [c for c in sd.calls if c[0] != "show"] == [("start", "--job", rec["name"])]
+    assert sd.started_under_lock
+
+
+@pytest.mark.parametrize("failure", ["session", "unverified", "timeout", "lost", "expired"])
+def test_bound_haul_hands_off_after_start(bound_store, monkeypatch, failure):
+    root, panes, launched, sd = bound_store
+    sd.fail = failure
+    if failure in ("timeout", "lost", "expired"):
+        monkeypatch.setattr(panes, "new_session", lambda *a, **kw: pytest.fail("unexpected pane"))
+    if failure == "session":
+        def refuse(*args, **kwargs):
+            raise RuntimeError("session failed")
+        monkeypatch.setattr(panes, "new_session", refuse)
+    panes.behaviour["delivered"] = False
+    assert _bound_spawn(root) == (cli.CANNOT_TELL if failure == "unverified" else cli.REFUSED)
+    assert bool(launched) == (failure == "unverified")
+    assert not eph.tickets(root)
+    assert [c[0] for c in sd.calls] == ["show", "start", "finish"]
+    assert sd.calls[-1][1:7] == ("--job", sd.calls[1][2], "--state", "handed-off",
+                                   "--reason", "failing")
+    assert sd.started_under_lock
+
+
+def test_bound_haul_lost_start_finish_refused(bound_store, monkeypatch):
+    root, _, launched, sd = bound_store
+    sd.fail = "lost"
+    haul = sd.haul
+
+    def refuse_finish(verb, *args):
+        if verb == "finish":
+            sd.fail = verb
+        return haul(verb, *args)
+
+    monkeypatch.setattr(sd, "haul", refuse_finish)
+    assert _bound_spawn(root) == cli.REFUSED
+    rec, = eph.records(root)
+    assert not launched and rec["result"]["verdict"] == "blocked"
+    assert "bound haul finish UNKNOWN" in rec["result"]["summary"]
 
 
 def test_bound_haul_preview(bound_store, capsys):
@@ -6422,7 +6528,7 @@ def test_bound_haul_preview(bound_store, capsys):
                                     "held", "show", "start", "ceiling"])
 def test_bound_haul_refusal(bound_store, reason, monkeypatch, capsys):
     from dataclasses import replace
-    root, _, launched, sd = bound_store
+    root, panes, launched, sd = bound_store
     if reason in ("state", "repository"):
         sd.data[reason] = "other"
     elif reason == "closed":
@@ -6435,10 +6541,14 @@ def test_bound_haul_refusal(bound_store, reason, monkeypatch, capsys):
         sd.data["plan"].update(harness="claude", window_k=800)
     else:
         sd.fail = reason
+    if reason == "start":
+        monkeypatch.setattr(panes, "new_session", lambda *a, **kw: pytest.fail("unexpected pane"))
     args = ["--harness", "claude"] if reason == "harness" else []
     assert _bound_spawn(root, *args) == cli.REFUSED
     assert not launched
     assert reason in capsys.readouterr().err.lower()
+    if reason == "start":
+        assert sd.started_under_lock and sd.calls[-1][0] == "start"
 
 
 def test_bound_haul_claude_oversized_and_death(bound_store, claude_window, monkeypatch):
@@ -6449,10 +6559,13 @@ def test_bound_haul_claude_oversized_and_death(bound_store, claude_window, monke
         f.write("[ephemeral.max_context_k_override]\nclaude = 800\n")
     text = "larger than prompt " * 2000 + "last line"
     sd.items["it-a"] = replace(sd.items["it-a"], description=text)
-    def check_started(a):
-        assert sd.calls[-1][0] == "start"
+    new_session = panes.new_session
 
-    panes.behaviour["during"] = check_started
+    def check_started(*args, **kwargs):
+        assert sd.calls[-1][0] == "start"
+        new_session(*args, **kwargs)
+
+    monkeypatch.setattr(panes, "new_session", check_started)
     assert _bound_spawn(root) == cli.OK
     rec, = eph.live(root)
     assert rec["priority"] == 0 and len(launched) == 1

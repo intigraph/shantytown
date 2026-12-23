@@ -5728,7 +5728,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
         if current and not current.get("result"):
             group = current.get("bound_haul") or {}
-            if group.get("started") and not group.get("ending"):
+            if (group.get("started") or group.get("start_pending")) and not group.get("ending"):
                 try:
                     group_problems = finish_group(current, comment, verdict, cause, now)
                 except Exception as error:

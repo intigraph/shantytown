@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import ephemeral as eph
+from .sd import HaulRefused
 from .work_item import opaque_id
 
 
@@ -108,19 +109,33 @@ After all eligible members, publish the combined work and report once without --
 def start(root, rec, tracker):
     with eph.run_lock(root, rec["name"]):
         current = eph.read(root, rec["name"])
-        if current["state"] != eph.LAUNCHING or current.get("result"):
+        group = (current or {}).get("bound_haul")
+        if (not group or current["state"] != eph.LAUNCHING or current.get("result")
+                or group.get("started") or group.get("start_pending") or group.get("ending")):
             raise eph.Refused("bound haul launch reservation lost")
-        started = command(tracker, "start", rec["item"], "--job", rec["name"])
+        # Cleanup must try a job-scoped finish even if the start reply is lost.
+        group["start_pending"] = True
+        save(root, current)
+        try:
+            started = tracker.haul("start", rec["item"], "--job", rec["name"])
+        except HaulRefused as error:
+            del group["start_pending"]
+            save(root, current)
+            raise eph.Refused(f"sd haul start refused: {error}") from error
+        except Exception as error:
+            raise eph.Refused(f"sd haul start acknowledgement UNKNOWN: {error}") from error
         if (not isinstance(started, dict) or started.get("id") != rec["item"]
                 or started.get("job") != rec["name"] or started.get("state") != "running"):
             raise eph.Refused("sd haul start acknowledgement UNKNOWN")
-        with eph.lock(root):
-            current = eph.read(root, rec["name"])
-            current["bound_haul"]["started"] = True
-            eph.write(root, current)
+        del group["start_pending"]
+        group["started"] = True
+        save(root, current)
+        rec["bound_haul"] = group
         # A ready group can still be edited while checkout is prepared.
         if (started.get("repository") != rec["repo"] or started.get("plan") != rec["bound_haul"]["plan"]
-                or [m.get("id") for m in started.get("members", [])] != rec["bound_members"]):
+                or not isinstance(started.get("members"), list)
+                or any(not isinstance(m, dict) for m in started["members"])
+                or [m.get("id") for m in started["members"]] != rec["bound_members"]):
             raise eph.Refused("bound haul changed during admission")
 
 

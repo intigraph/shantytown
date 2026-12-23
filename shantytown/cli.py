@@ -7303,20 +7303,22 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_end(a, rec['name'], 'failed', a._startup_failure,
                            'launch refused', detached=False)
                 return rc
-        if group:
-            with _declared_actor(_spawn_reader(a), rec["name"]):
-                bound_haul.start(a.root, rec, _spawn_reader(a))
-        rc = _launch(a, card, panes, _runtime(a, panes))
+        a._bound_launch = rec if group else None
+        try:
+            rc = _launch(a, card, panes, _runtime(a, panes))
+        finally:
+            a._bound_launch = None
+        started = rec.get("bound_haul", {}).get("started")
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
-        if not group and rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
+        if not started and rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          str(a._capacity_wait), unverified=False)
-        if (not group and not a._startup_delivered and getattr(a, "_startup_unverified", False)
+        if (not started and not a._startup_delivered and getattr(a, "_startup_unverified", False)
                 and not (ticket or {}).get("submission_retry")
                 and recruitment is None and recruiter_scope is None and not a.retry):
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=True)
-        if not group and rc == REFUSED and getattr(a, "_admission_busy", False):
+        if not started and rc == REFUSED and getattr(a, "_admission_busy", False):
             # Another launch held the account admission lock. Nothing ran and
             # nothing is wrong with the item: queue it again like a capacity
             # wait. Ending it "failed" posted run evidence for a job that never
@@ -10488,6 +10490,13 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # that reached for a cheaper launcher would have to re-earn all six, and the
     # docstring's "ONE launcher" promise would quietly stop being true.
     _check_admission(a)
+    if bound_job := getattr(a, "_bound_launch", None):
+        from . import bound_haul
+        tracker = _spawn_reader(a)
+        with _declared_actor(tracker, card.name):
+            bound_haul.start(a.root, bound_job, tracker)
+        # Admission can expire while the tracker is answering.
+        _check_admission(a)
     try:
         if reuse_session:
             panes.respawn(session, cwd=card.workspace)
