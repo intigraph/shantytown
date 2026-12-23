@@ -6060,6 +6060,8 @@ def test_task_context_budget_queue_drain_and_retry(store, monkeypatch, capsys, c
     assert {r["item"]: r["max_context_k"] for r in json.loads(capsys.readouterr().out)} == {
         "it-1": 300, "it-2": 800}
     assert _st(root, "--stop", first["name"]) == cli.OK
+    assert _st(root, "--drain", "--dry-run") == cli.OK
+    assert "max_context_k=800" in capsys.readouterr().out
     if ceiling != 800:
         config.write_text(default if ceiling is None else
                           default + f"max_context_k_override = {{claude = {ceiling}}}\n")
@@ -6102,6 +6104,8 @@ def test_context_budget_refuses_without_launch(store, capsys, job, harness, valu
 def test_context_budget_preview_requires_opt_in(store, capsys):
     root, _, launched = store
     flags = ("--dry-run", "--harness", "claude", "--max-context-k", "650")
+    assert _task(root, "it-1", "--dry-run") == cli.OK
+    assert "max_context_k=300" in capsys.readouterr().out
     assert _task(root, "it-1", *flags) == cli.REFUSED
     assert "not enabled" in capsys.readouterr().err
     config = root / "shantytown.toml"

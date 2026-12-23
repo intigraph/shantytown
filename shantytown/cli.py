@@ -9213,8 +9213,8 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
                 print(f"  {reason}")
         print(f"would drain {len(order)} of {len(queued)} queued ticket(s) "
               f"into {free} free slot(s)")
-        for line in eph.render_tickets(order, time.time()):
-            print("  " + line)
+        for ticket, line in zip(order, eph.render_tickets(order, time.time()), strict=True):
+            print(f"  {line}  max_context_k={ticket.get('max_context_k', policy.max_context_k)}")
         return OK
     rc = OK
     seen = set()
