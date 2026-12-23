@@ -271,9 +271,14 @@ def _ledger_directory(root, directory, *, create=False):
         os.close(fd)
 
 
-def _trusted_file(meta, *, allow_legacy_mode=False):
-    if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
-            or meta.st_nlink != 1 or (not allow_legacy_mode and meta.st_mode & 0o022)):
+def _owned_file(meta):
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1:
+        raise Refused("unsafe ledger record")
+
+
+def _trusted_file(meta):
+    _owned_file(meta)
+    if meta.st_mode & 0o022:
         raise Refused("unsafe ledger record")
 
 
@@ -320,15 +325,21 @@ def _read_record(root, path, *, trusted=False):
 def _read_ended(root, path, *, repair=False):
     """Scan without mutation. Only a locked re-read can adopt a legacy mode."""
     with _open_record(root, path) as (stream, meta):
-        _trusted_file(meta, allow_legacy_mode=True)
+        _owned_file(meta)
         rec = json.load(stream)
-        if not repair and isinstance(rec, dict) and rec.get("state") in (LAUNCHING, LIVE, ENDING):
+        if isinstance(rec, dict) and rec.get("state") in (LAUNCHING, LIVE, ENDING):
+            if repair:
+                raise Refused("job state changed")
             return None
         _validate_ended(path, rec)
         if repair and meta.st_mode & 0o022:
             if not lock_held(root):
                 raise Refused("ledger repair requires lock")
-            mode = stat.S_IMODE(meta.st_mode)
+            current = os.fstat(stream.fileno())
+            _owned_file(current)
+            if current.st_ctime_ns != meta.st_ctime_ns:
+                raise Refused("ledger changed during repair")
+            mode = stat.S_IMODE(current.st_mode)
             os.fchmod(stream.fileno(), mode & ~0o022)
             _trusted_file(os.fstat(stream.fileno()))
             print(f"ledger: repaired {path.name} mode {mode:04o} -> {mode & ~0o022:04o}",
