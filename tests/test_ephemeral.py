@@ -6357,3 +6357,81 @@ def test_usage_limit_drain_after_report(store, monkeypatch):
     replacement, = eph.live(root)
     assert replacement["item"] == rec["item"]
     assert replacement["account"] is None
+
+
+@pytest.fixture
+def bound_store(store, monkeypatch):
+    from shantytown.protocols import WorkItem
+
+    class FakeSd:
+        def __init__(self):
+            self.calls = []
+            self.fail = None
+            self.data = dict(id="it-h", title="Two changes", repository="o/n", state="ready",
+                             plan=dict(harness="codex", window_k=258, ceiling=3),
+                             members=[dict(id="it-a", position=1), dict(id="it-b", position=2)])
+            self.items = {key: WorkItem(key, title="Title " + key, priority=i,
+                                        issue_type="haul" if i == 2 else "task",
+                                        description="Description " + key)
+                          for i, key in enumerate(("it-a", "it-b", "it-h"))}
+
+        def show_with_comments(self, key):
+            return self.items[key], dict(id=key, comments=[], acceptance_criteria="Accept " + key)
+
+        def show(self, key):
+            return self.items[key]
+
+        def haul(self, verb, key, *args):
+            assert key == "it-h"
+            self.calls.append((verb, *args))
+            if self.fail == verb:
+                raise RuntimeError("sd refused")
+            if verb == "finish":
+                self.actuals = json.loads(Path(args[args.index("--actuals-file") + 1]).read_text())
+            return self.data
+
+        def update(self, key, **fields):
+            self.calls.append(("update", key, fields))
+
+    tracker = FakeSd()
+    monkeypatch.setattr(cli, "_tracker", lambda a: tracker)
+    return (*store, tracker)
+
+
+def _bound_spawn(root, *args):
+    return _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-h", *args)
+
+
+def test_bound_haul_preview(bound_store, capsys):
+    root, _, launched, sd = bound_store
+    assert _bound_spawn(root, "--dry-run") == cli.OK
+    output = capsys.readouterr().out
+    print(output)
+    assert "max_context_k=258" in output
+    assert output.index("Title it-a") < output.index("Title it-b") < output.index("window_k")
+    for key in ("it-a", "it-b"):
+        assert "Description " + key in output and "Accept " + key in output
+    assert not launched and sd.calls == [("show",)]
+
+
+@pytest.mark.parametrize("reason", ["state", "repository", "harness", "closed", "outside",
+                                    "held", "show", "start", "ceiling"])
+def test_bound_haul_refusal(bound_store, reason, monkeypatch, capsys):
+    from dataclasses import replace
+    root, _, launched, sd = bound_store
+    if reason in ("state", "repository"):
+        sd.data[reason] = "other"
+    elif reason == "closed":
+        sd.items["it-b"] = replace(sd.items["it-b"], status="closed")
+    elif reason == "outside":
+        sd.items["it-b"] = replace(sd.items["it-b"], open_blockers=("it-c",))
+    elif reason == "held":
+        monkeypatch.setattr(eph, "task_holders", lambda root, item, **kw: ["other"] if item == "it-b" else [])
+    elif reason == "ceiling":
+        sd.data["plan"].update(harness="claude", window_k=800)
+    else:
+        sd.fail = reason
+    args = ["--harness", "claude"] if reason == "harness" else []
+    assert _bound_spawn(root, *args) == cli.REFUSED
+    assert not launched
+    assert reason in capsys.readouterr().err.lower()
