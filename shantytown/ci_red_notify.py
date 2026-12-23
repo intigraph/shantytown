@@ -2,6 +2,7 @@
 import fnmatch
 import hashlib
 import json
+import re
 import time
 from urllib.parse import quote
 
@@ -37,23 +38,41 @@ def recipient(ev, info, *, registry, jobs, assignee, fallbacks, read=None):
     return owner or resolve(branch.split('/')[0]) or resolve(fallbacks.get(ev['repo']))
 
 
-def _forgejo_checks(ev, api):
+_FAILED = ('failure', 'error')
+
+
+def _status_state(row):
+    state = row.get('state', row.get('status'))
+    if state not in (*_FAILED, 'success', 'pending', 'warning') or (
+            row.get('status', state) != state):
+        raise ValueError('status state unproved')
+    return state
+
+
+def _forgejo_statuses(ev, api):
     # The default page can omit the only failure. Keep the 100-row budget
     # even on servers that cap each request at 50.
     head = ev['head']
+    if not isinstance(head, str) or not re.fullmatch('[0-9a-fA-F]{40}', head):
+        raise ValueError('status head unproved')
     path = f"repos/{ev['repo']}/commits/{head}/status"
+    aggregates = []
     rows = []
     for page in (1, 2):
         doc = api(f'{path}?limit=50&page={page}')
-        if not isinstance(doc, dict) or not head or doc.get('sha') != head:
+        if not isinstance(doc, dict) or doc.get('sha') != head:
             raise ValueError('status head unproved')
+        if 'state' in doc or 'status' in doc:
+            aggregates.append(_status_state(doc))
         batch = doc.get('statuses')
         if not isinstance(batch, list) or len(batch) > 50:
             raise ValueError('status coverage unknown')
         if page == 1:
-            # Older responses omit the count. A full page alone cannot
-            # distinguish an exact fit from truncation.
-            total = doc.get('total_count', len(batch) if len(batch) < 50 else None)
+            # Keep compact responses with only sha and statuses. A full
+            # page or a combined verdict needs explicit coverage.
+            total = doc.get('total_count')
+            if set(doc) == {'sha', 'statuses'} and len(batch) < 50:
+                total = len(batch)
             if type(total) is not int or not 0 <= total <= 100:
                 raise ValueError('status coverage unknown')
         elif type(doc.get('total_count')) is not int or doc['total_count'] != total:
@@ -62,8 +81,13 @@ def _forgejo_checks(ev, api):
             raise ValueError('status coverage incomplete')
         rows.extend(batch)
         if len(rows) == total:
-            break
+            return rows, aggregates
+    raise ValueError('status coverage incomplete')
 
+
+def _forgejo_checks(ev, api):
+    rows, aggregates = _forgejo_statuses(ev, api)
+    head = ev['head']
     latest = {}
     seen = set()
     for row in rows:
@@ -72,10 +96,7 @@ def _forgejo_checks(ev, api):
         name = row.get('context')
         if not isinstance(name, str) or not name.strip():
             raise ValueError('status context unproved')
-        state = row.get('state', row.get('status'))
-        if state not in ('success', 'failure', 'error', 'pending', 'warning') or (
-                row.get('status', state) != state):
-            raise ValueError('status state unproved')
+        state = _status_state(row)
         # A rerun can supersede a failure. Response order alone cannot
         # establish which result is current.
         ident = row.get('id')
@@ -91,13 +112,9 @@ def _forgejo_checks(ev, api):
                 continue
         latest[name] = ident, state
 
-    failed = ('failure', 'error')
-    names = sorted(name for name, (_, state) in latest.items() if state in failed)
-    if page == 1 and 'state' in doc:
-        aggregate = doc['state']
-        if aggregate not in (*failed, 'success', 'pending', 'warning') or (
-                (aggregate in failed) != bool(names)):
-            raise ValueError('combined status unproved')
+    names = sorted(name for name, (_, state) in latest.items() if state in _FAILED)
+    if aggregates and any(state in _FAILED for state in aggregates) != bool(names):
+        raise ValueError('combined status unproved')
     return names
 
 

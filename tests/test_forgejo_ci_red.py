@@ -97,3 +97,26 @@ def test_github_still_uses_exact_commit_rollup():
     contexts['pageInfo']['hasNextPage'] = True
     with pytest.raises(ValueError, match='incomplete'):
         ci_red_notify.checks(event, api)
+
+
+@pytest.mark.parametrize('fields', [dict(total_count=52), dict(state='unknown'),
+                                    dict(state='success')])
+def test_inconsistent_second_page_keeps_hold(guard, fields):
+    rows = [dict(context=f'test-{i}', state='success') for i in range(50)]
+    second = combined(RED, total_count=51, state='failure')
+    second.update(fields)
+    pages = {PATH + '?limit=50&page=1': combined(*rows, total_count=51, state='success'),
+             PATH + '?limit=50&page=2': second}
+    with pytest.raises(ephemeral.Refused, match='CI UNKNOWN'):
+        guard(pages.__getitem__)
+
+
+def test_combined_failure_needs_coverage(guard):
+    with pytest.raises(ephemeral.Refused, match='CI UNKNOWN'):
+        guard(lambda path: dict(sha=HEAD, state='failure', statuses=[RED]))
+
+
+def test_matching_abbreviated_heads_are_not_proof():
+    event = dict(EVENT, head=HEAD[:8])
+    with pytest.raises(ValueError, match='head'):
+        ci_red_notify.checks(event, lambda path: combined(RED, sha=event['head']))
