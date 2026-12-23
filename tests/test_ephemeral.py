@@ -6040,8 +6040,23 @@ def test_review_evidence_routes_before_lead_wake(tmp_path, state):
     assert len(pending_for_stop(tmp_path, events, "ellie", "lead")) == (state == "unknown")
 
 
+@pytest.fixture
+def claude_window(store, monkeypatch, tmp_path):
+    root, _, _ = store
+    path = root / "shantytown.toml"
+    path.write_text("[session_budget.context_by_harness.claude]\ncontext_window = 1000000\n"
+                    + path.read_text())
+    binary = tmp_path / "claude"
+    binary.write_text('#!/bin/sh\n[ "$1" = --help ] || exit 1\necho "  --autocompact <tokens>"\n')
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_DISABLE_1M_CONTEXT", raising=False)
+    return binary
+
+
 @pytest.mark.parametrize("ceiling", [800, 700, None])
-def test_task_context_budget_queue_drain_and_retry(store, monkeypatch, capsys, ceiling):
+def test_task_context_budget_queue_drain_and_retry(store, monkeypatch, capsys, ceiling, claude_window):
     root, _, launched = store
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
     monkeypatch.setattr(eph, "kick_drain", lambda r: None)
@@ -6053,15 +6068,17 @@ def test_task_context_budget_queue_drain_and_retry(store, monkeypatch, capsys, c
     config.write_text(default + "max_context_k_override = {claude = 800}\n")
     flags = ("--harness", "claude", "--max-context-k", "800")
     assert _task(root, "it-2", *flags, "--dry-run") == cli.OK
-    assert "max_context_k=800" in capsys.readouterr().out
+    assert "max_context_k=800, autocompact_k=900" in capsys.readouterr().out
     assert _task(root, "it-2", *flags) == cli.OK
     capsys.readouterr()
     assert _st(root, "--list", "--json") == cli.OK
-    assert {r["item"]: r["max_context_k"] for r in json.loads(capsys.readouterr().out)} == {
+    rows = json.loads(capsys.readouterr().out)
+    assert {r["item"]: r.get("autocompact_k") for r in rows} == {"it-1": None, "it-2": 900}
+    assert {r["item"]: r["max_context_k"] for r in rows} == {
         "it-1": 300, "it-2": 800}
     assert _st(root, "--stop", first["name"]) == cli.OK
     assert _st(root, "--drain", "--dry-run") == cli.OK
-    assert "max_context_k=800" in capsys.readouterr().out
+    assert "max_context_k=800, autocompact_k=900" in capsys.readouterr().out
     if ceiling != 800:
         config.write_text(default if ceiling is None else
                           default + f"max_context_k_override = {{claude = {ceiling}}}\n")
@@ -6072,12 +6089,24 @@ def test_task_context_budget_queue_drain_and_retry(store, monkeypatch, capsys, c
     assert _st(root, "--drain") == cli.OK
     job, = eph.live(root)
     assert job["max_context_k_overridden"] and job["pool_max_context_k"] == 300
+    from shantytown.harness import ClaudeHarness
+    harness = ClaudeHarness()
+    assert job["autocompact_k"] == 900
+    line = harness.launch(launched[-1], "settings", root)
+    assert " --autocompact 900k " in line
     assert job["max_context_k"] == 800
     assert eph.on_stop(root, job["name"], 300, job["spawned_at"] + 1) == ""
     assert eph.on_stop(root, job["name"], 800, job["spawned_at"] + 2) == "context budget"
     assert _st(root, "--stop", job["name"]) == cli.OK
     assert _st(root, "--retry", job["name"]) == cli.OK
     retry, = eph.live(root)
+    assert retry["autocompact_k"] == 900
+    assert " --autocompact 900k " in harness.launch(launched[-1], "settings", root)
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "400000")
+    assert _st(root, "--retry", retry["name"]) == cli.REFUSED
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" in capsys.readouterr().err
+    assert eph.live(root) == [retry]
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
     assert retry["max_context_k"] == 800 and retry["max_context_k_overridden"]
     config.write_text(default)
     assert _st(root, "--retry", retry["name"]) == cli.REFUSED
@@ -6101,7 +6130,7 @@ def test_context_budget_refuses_without_launch(store, capsys, job, harness, valu
     assert not launched and not eph.records(root) and not eph.tickets(root)
 
 
-def test_context_budget_preview_requires_opt_in(store, capsys):
+def test_context_budget_preview_requires_opt_in(store, capsys, claude_window):
     root, _, launched = store
     flags = ("--dry-run", "--harness", "claude", "--max-context-k", "650")
     assert _task(root, "it-1", "--dry-run") == cli.OK
@@ -6113,3 +6142,60 @@ def test_context_budget_preview_requires_opt_in(store, capsys):
     assert _task(root, "it-1", *flags) == cli.OK
     assert "max_context_k=650" in capsys.readouterr().out
     assert not launched and not eph.records(root)
+
+@pytest.mark.parametrize("case,reason", [
+    ("small", "exceeds Claude context window"),
+    ("unknown", "declared session_budget"),
+    ("disabled", "exceeds Claude context window"),
+    ("env", "CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+    ("config", "CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+    ("old", "lacks --autocompact"),
+    ("error", "cannot verify"),
+])
+def test_context_budget_claude_refusals(store, claude_window, monkeypatch, capsys, case, reason):
+    root, _, launched = store
+    path = root / "shantytown.toml"
+    data = path.read_text() + "max_context_k_override = {claude = 800}\n"
+    if case == "small":
+        data = data.replace("1000000", "899999")
+    if case == "unknown":
+        data = "[ephemeral]" + data.split("[ephemeral]")[1]
+    if case == "env":
+        monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "")
+    if case == "config":
+        data += '[env]\nCLAUDE_CODE_AUTO_COMPACT_WINDOW = "400000"\n'
+    if case == "disabled":
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1")
+    if case == "old":
+        claude_window.write_text("#!/bin/sh\necho no --autocompact\n")
+    if case == "error":
+        claude_window.write_text("#!/bin/sh\nexit 2\n")
+    path.write_text(data)
+    assert _task(root, "it-1", "--harness", "claude", "--max-context-k", "800") == cli.REFUSED
+    assert reason in capsys.readouterr().err
+    assert not launched and not eph.records(root) and not eph.tickets(root)
+
+
+def test_context_budget_only_overridden_claude(store, monkeypatch, capsys):
+    root, _, launched = store
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200000")
+    path = root / "shantytown.toml"
+    path.write_text(path.read_text() + "max_context_k_override = {codex = 500}\n")
+    assert _task(root, "it-1", "--harness", "codex", "--max-context-k", "500", "--dry-run") == cli.OK
+    assert "autocompact" not in capsys.readouterr().out
+    assert _task(root, "it-1", "--harness", "claude") == cli.OK
+    from shantytown.harness import ClaudeHarness
+    assert "autocompact" not in ClaudeHarness().launch(launched[-1], "settings", root)
+
+
+def test_context_budget_protected_argv(store, claude_window):
+    cfg = config.load(store[0])
+    req = eph.Request("task", "it-1", max_context_k=800)
+    spec = {"environment": {}, "argv": [str(claude_window)]}
+    with pytest.raises(eph.Refused, match="pin --autocompact 900k"):
+        eph.check_compaction(req, "claude", cfg, spec)
+    spec["argv"].extend(["--autocompact", "900k"])
+    eph.check_compaction(req, "claude", cfg, spec)
+    spec["environment"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "400000"
+    with pytest.raises(eph.Refused, match="CLAUDE_CODE_AUTO_COMPACT_WINDOW"):
+        eph.check_compaction(req, "claude", cfg, spec)

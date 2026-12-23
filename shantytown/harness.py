@@ -447,6 +447,13 @@ class ClaudeHarness:
         harness_options.warn_unsupported(card, self.name)
         chrome = "--chrome" if harness_options.chrome(card) else "--no-chrome"
         flags = chrome
+        from . import ephemeral
+        job = ephemeral.read(root, card.name) if root and ephemeral.is_ephemeral_name(card.name) else None
+        if job and job.get("max_context_k_overridden"):
+            window = job.get("autocompact_k")
+            if type(window) is not int or window <= job["max_context_k"]:
+                raise ValueError("missing or invalid Claude auto-compact window")
+            flags += f" --autocompact {window}k"
         from .job_tools import selected as job_profile
         profile = job_profile(root, card.name)
         from .workspace_kit import mcp_path
@@ -548,6 +555,12 @@ class ClaudeHarness:
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
             f"claude {flags} --settings {settings_path}"
         )
+        if job and job.get("max_context_k_overridden"):
+            # A long-lived tmux server can have a different environment
+            # from the dispatcher that admitted the job.
+            launch = ('{ test -z "${CLAUDE_CODE_AUTO_COMPACT_WINDOW+x}" || '
+                      '{ echo "CLAUDE_CODE_AUTO_COMPACT_WINDOW overrides --autocompact" >&2; false; }; '
+                      '} && ' + launch)
         # Launch IN the agent's workspace so Claude Code auto-loads its .mcp.json +
         # CLAUDE.md from there — the launcher wires the agent's servers + charter
         # WITHOUT ever reading their (secret-bearing) contents. cd prefix, so the

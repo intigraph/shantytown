@@ -292,8 +292,24 @@ show `pool_max_context_k` and `max_context_k_overridden`. Drain and retry check
 the original request against the current ceiling for the launch harness.
 If it no longer qualifies, launch is refused.
 
-This budget controls when the supervisor ends a job. The harness can compact
-earlier according to its own settings. Roll back by removing the override table.
+For Claude, declare the actual model capacity in tokens, for example
+`context_window = 1000000` in `[session_budget.context_by_harness.claude]`
+for a 1M deployment. A worker role declaration takes precedence. An explicit
+budget adds 100k for the [Claude auto-compact window](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window).
+The example passes `--autocompact 900k` for that launch and records
+`autocompact_k=900` in previews and JSON listings. Compaction has occurred
+about 33k below a 400k window, leaving roughly 67k of additional headroom
+for the supervisor to observe a Stop. A single long turn can still cross both
+thresholds before Stop.
+
+Launch refuses an unknown capacity, a window above capacity or 1M, an installed
+Claude whose help lacks the flag, or a conflicting
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` environment variable. Protected jobs must
+already pin the matching flag and value in their launch manifest.
+Without a budget override Claude keeps its usual settings. Codex keeps its own
+`model_auto_compact_token_limit`, which can compact earlier.
+
+Roll back by removing the override table.
 New jobs without the flag use the pool default, pending overrides are refused,
 and running jobs keep their recorded budgets.
 

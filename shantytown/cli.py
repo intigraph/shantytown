@@ -6696,6 +6696,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if not auto:
             # A pinned retry can prove its UID before even creating a ledger lock.
             item_ctx = read_spawn_item()
+        def check_window(request):
+            if request.max_context_k is not None:
+                chosen = eph.harness_for(request, policy)
+                eph.context_budget(request, policy, chosen)
+                eph.check_compaction(request, chosen, cfg, uid_launch[0] if uid_launch else None)
+
+        # Refuse an unsupported retry before ending the original job.
+        if not auto or unattended:
+            check_window(req)
         if a.retry and old.get("state") != eph.DONE and not a.dry_run:
             # drain=False: this slot is the retry's, not the queue's.
             _spawn_end(a, a.retry, "failed", f"superseded by a retry ({actor})",
@@ -6799,6 +6808,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                 if r.get("repo") == req.repo and (r.get("forge") or "github") == req.forge]
             if auto and not unattended:
                 req = routed(req)
+                check_window(req)
             try:
                 rec = eph.plan(req, root=a.root, policy=policy, actor=actor,
                                administrator=admin, host=cfg.host_name, now=time.time(),
@@ -7030,7 +7040,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 return OK
             print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
                   f"{rec['harness']}, worktree of {shared or 'scratch'}, "
-                  f"max_context_k={rec['max_context_k']}, reports to {rec['administrator']})")
+                  f"{eph.budget_preview(rec, policy)}, reports to {rec['administrator']})")
             if req.job == "apply":
                 print(f"  ephemeral.unattended_uid_ready={str(policy.unattended_uid_ready).lower()} "
                       "(operator declaration, matching slot found, native UID check skipped)")
@@ -7507,7 +7517,7 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
     p = "?" if priority is None else priority
     if a.dry_run:
         print(f"would queue {req.job} on {req.item} (P{p}, {ticket['harness']}, {ticket['track']}, "
-              f"max_context_k={ticket.get('max_context_k', policy.max_context_k)}, "
+              f"{eph.budget_preview(ticket, policy)}, "
               f"requested by {ticket['requester']}) at position {ahead + 1}: {over}")
         return OK
     eph.enqueue(a.root, ticket)
@@ -9214,7 +9224,7 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
         print(f"would drain {len(order)} of {len(queued)} queued ticket(s) "
               f"into {free} free slot(s)")
         for ticket, line in zip(order, eph.render_tickets(order, time.time()), strict=True):
-            print(f"  {line}  max_context_k={ticket.get('max_context_k', policy.max_context_k)}")
+            print(f"  {line}  {eph.budget_preview(ticket, policy)}")
         return OK
     rc = OK
     seen = set()
