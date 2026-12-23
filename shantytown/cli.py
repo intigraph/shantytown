@@ -2242,6 +2242,12 @@ def build_parser() -> argparse.ArgumentParser:
                          help="manage the ephemeral pool: status | size N|config | pause | "
                               "drain | resume")
     sp_mode.add_argument("--stop", metavar="NAME", help="end a job now: report, tear down")
+    sp_mode.add_argument("--release-slot", metavar="NAME",
+                         help="administrator: free the slot of an ended job whose terminal evidence "
+                              "did not verify; keeps the evidence. Needs --proof and --reason; "
+                              "--dry-run prints the proof")
+    sp.add_argument("--proof", metavar="SHA256", help="with --release-slot: the proof --dry-run printed")
+    sp.add_argument("--reason", metavar="TEXT", help="with --release-slot: why, recorded in the job's ledger row")
     sp_mode.add_argument("--retry", metavar="NAME", help="end it if live, spawn the same job again")
     sp_mode.add_argument("--report", action="store_true",
                          help="run BY the ephemeral agent: post its verdict and end")
@@ -5956,6 +5962,27 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
     return (rec if detached else eph.read(a.root, name) or rec), problems
 
 
+def _spawn_release_slot(a, policy, actor, role_of):
+    """Free the slot of an ended job whose evidence is retained (terminal_release)."""
+    from . import ephemeral as eph, terminal_release as tr
+    # Narrower than --stop: leads may end jobs, only the administrator may
+    # decide that unverified evidence no longer holds a slot.
+    eph.authority(actor, role_of, require_verified=policy.require_verified_identity)
+    rec, proof, created = tr.release(
+        a.root, a.release_slot, proof=a.proof, actor=actor, reason=a.reason,
+        session_exists=getattr(_panes(a), "job_alive", None), now=time.time(), dry_run=a.dry_run)
+    if a.dry_run:
+        print(f"{rec['name']}: verification {rec['terminal_verification']['state']}; "
+              f"evidence {', '.join(tr._evidence(rec)) or 'none provisioned'}\n  proof {proof}\n"
+              + ("  slot already released" if tr.released(rec) else "  would release the slot only"))
+        return OK
+    print(f"  {rec['name']}: slot {'released' if created else 'already released'}; "
+          f"verification {rec['terminal_verification']['state']} and evidence retained")
+    # Repeated on a replay: a crash after the write may have lost the first kick.
+    eph.account_slot_released(a.root)
+    return OK
+
+
 def _spawn_summary(a) -> str:
     if getattr(a, "summary_file", None) is not None:
         return sys.stdin.read() if str(a.summary_file) == "-" else a.summary_file.read_text()
@@ -6518,6 +6545,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           admit=eph.JOB_MANAGERS)
         if a.reap:
             return _spawn_reap(a, dry_run=a.dry_run)
+        if getattr(a, "release_slot", None):
+            return _spawn_release_slot(a, policy, inside or actor, role_of)
+        if getattr(a, "proof", None) or getattr(a, "reason", None):
+            raise eph.Refused("--proof and --reason need --release-slot")
         if getattr(a, "pool", None):
             return _spawn_pool(a, cfg, actor)
         if a.stop and eph._TICKET.fullmatch(a.stop):
@@ -9593,7 +9624,7 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
                     eph.drop(a.root, ticket["id"], "merge jobs retired; forge auto-merge owns CI wait", time.time())
         _sweep_alert_tickets(a)
     if a.dry_run:
-        free = max(0, policy.max_agents - len(eph.live(a.root)))
+        free = max(0, policy.max_agents - len(eph.slot_holders(eph.live(a.root))))
         queued = eph.tickets(a.root)
         pool = eph.pool_state(a.root)
         from . import disk as disk_mod
@@ -21761,7 +21792,7 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
             else:
                 cap = verdict.max_agents
                 room[lane] = None if cap is None else cap - charged.get(gov, 0)
-        return cv.lane_rows(live, {h: eph.harness_cap(policy, h) for h in eph.BALANCE_HARNESSES},
+        return cv.lane_rows(eph.slot_holders(live), {h: eph.harness_cap(policy, h) for h in eph.BALANCE_HARNESSES},
                             host_cap=policy.max_agents, governor_room=room,
                             paused=bool(pool["paused"] or pool["draining"]))
 

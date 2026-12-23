@@ -270,7 +270,7 @@ def metrics(root):
             return ""
         # Ready-work events can use an open pool even when ranked fills are off.
         enabled = not eph.pool_refusal(pool)
-        lines = [f"st_eph_pool_live {len(eph.live(root))}",
+        lines = [f"st_eph_pool_live {len(eph.slot_holders(eph.live(root)))}",
                  f"st_eph_pool_target {target(policy)}",
                  f"st_eph_pool_enabled {int(enabled)}",
                  f"st_eph_pool_recruit_enabled {int(policy.recruit)}"]
@@ -307,14 +307,14 @@ def free_slots(root, policy, live=None, queued=None) -> int:
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    return target(policy) - len(live) - len(queued)
+    return target(policy) - len(eph.slot_holders(live)) - len(queued)
 
 
 def harness_room(root, policy, harness, live=None, queued=None) -> int:
     """This harness's cap minus its live jobs and queued tickets. Caller holds lock()."""
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    used = sum(1 for r in [*live, *queued] if r.get("harness") == harness)
+    used = sum(1 for r in [*eph.slot_holders(live), *queued] if r.get("harness") == harness)
     return eph.harness_cap(policy, harness) - used
 
 
