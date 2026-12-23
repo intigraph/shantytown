@@ -3850,7 +3850,9 @@ Record the exact head. Inspect commit files, patches and authors; incomplete evi
 Never push, merge or edit the branch. Report once with --head <reviewed-sha> and --verdict approve|request-changes.
 The controller posts the verdict. Landing uses the native forge helper, which independently verifies readiness."""
     if rec["job"] == "review":
-        job_prompt += "\n\n" + _STACK_BOUNDARY_REVIEW
+        from . import review_scope
+        fields["scope_brief"] = review_scope.prompt(rec)
+        job_prompt += "\n\n" + _STACK_BOUNDARY_REVIEW + "{scope_brief}"
     custom = job_verdicts(rec) != VERDICTS
     if custom:
         job_prompt += (f"\nThis job's configured verdicts are {fields['verdicts']}; they replace "

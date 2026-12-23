@@ -3871,3 +3871,18 @@ drain cancels that intent only after it verifies and removes its unchanged
 bare reservation under the ledger lock and confirms the slot is absent.
 Earlier attempts and uncertain launches retain duplicate protection.
 A budget stop during merge policy checks leaves refusal history unchanged.
+
+### Scoped reviews
+
+Add a single `Goal: Save pending edits` line to the item description to
+scope a review. For later rounds you can add a line such as
+`Review bar: Block only on regressions in the save path`. Without a goal,
+the existing review format applies.
+
+The reviewer starts the summary with `APPROVE` or `REQUEST CHANGES`, then
+uses `## In scope` and `## Out-of-scope follow-ups` in order. Each numbered
+finding includes a vertical bar and one reason for its classification.
+Leave empty sections blank. Only in-scope issues justify requesting changes.
+Lost work, security holes, a broken main and mandatory stack boundary violations
+always qualify. The review preserves follow-ups for later filing and leaves
+them out of the repair prompt. The reviewer opens no items.

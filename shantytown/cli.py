@@ -6109,7 +6109,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     return OK
                 message = {'kind': 'report', 'verdict': a.verdict, 'summary': _spawn_summary(a)}
                 if spec.get('request', {}).get('job') == 'review' and a.verdict in ('approve', 'request-changes'):
-                    from . import job_review
+                    from . import job_review, review_scope
+                    # The protected UID cannot read the controller's item snapshot.
+                    if review_scope.OUT in message["summary"].splitlines():
+                        review_scope.validate(a.verdict, message["summary"])
                     message['review'] = job_review.write(spec, a.verdict, a.head, a.evidence)
                 job_launch.mailbox_call(spec, digest, 'submit', message)
                 print(f"queued result for {spec['principal']}; controller delivery and teardown pending")
@@ -6271,6 +6274,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             summary = _spawn_summary(a)
             if not summary.strip():
                 raise eph.Refused("--report needs a nonempty summary; use --summary '<summary>' directly")
+            if job.get("review_scope") and a.verdict in ("approve", "request-changes"):
+                from . import review_scope
+                try:
+                    review_scope.validate(a.verdict, summary)
+                except ValueError as error:
+                    raise eph.Refused(str(error)) from None
             # Signing receipts and transport errors belong only on the item.
             findings = summary
             evidence = a.evidence
@@ -7041,9 +7050,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # Admission may have picked another harness than the default.
                 read_only_job.require_enforceable(rec["harness"], unattended=unattended)
                 rec["read_only"] = True
+            from . import review_scope
+            if req.job == "review":
+                rec.update(review_scope.brief(snapshot))
             if findings:
                 rec["review_findings"] = [
-                    {"head": r.get("head"), "summary": r["result"].get("summary")}
+                    {"head": r.get("head"), "summary": review_scope.repair_summary(r)}
                     for r in sorted(findings, key=lambda r: r.get("ended_at") or 0)]
             if preflight_overrides:
                 rec["preflight_overrides"] = dict(preflight_overrides)
