@@ -164,6 +164,7 @@ class Ephemeral:
     lifetime_minutes: int = 60
     max_turns: int = 40
     max_context_k: int = 300
+    max_context_k_override: dict[str, int] = field(default_factory=dict, kw_only=True)
     queue_jump_label: str | None = "critical-path"
     queue_jump_priority: int | None = 0
     merge_spacing_minutes: int = 10
@@ -1785,6 +1786,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
 
 
 _EPHEMERAL_KEYS = {"pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+                   "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1996,6 +1998,14 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
                                       f"integer >= 0, got {value!r}")
             parsed_repo_limits[repo][job] = dict(bounds)
     values["repo_limits"] = parsed_repo_limits
+    ceilings = tbl.get("max_context_k_override", {})
+    if not isinstance(ceilings, dict):
+        raise ConfigError(f"{path}: [ephemeral.max_context_k_override] must be a table")
+    for harness, ceiling in ceilings.items():
+        if not harness.strip() or type(ceiling) is not int or ceiling < 1:
+            raise ConfigError(f"{path}: ephemeral.max_context_k_override requires "
+                              "harness names with positive integer ceilings")
+    values["max_context_k_override"] = dict(ceilings)
     by_harness = tbl.get("max_agents_by_harness", {})
     if not isinstance(by_harness, dict):
         raise ConfigError(f"{path}: [ephemeral.max_agents_by_harness] must be a table")

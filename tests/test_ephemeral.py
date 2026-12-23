@@ -6038,3 +6038,74 @@ def test_review_evidence_routes_before_lead_wake(tmp_path, state):
     assert len(admin) == (state == "unknown")
     events.persist("ellie", rec["name"], eph.RESULT_REASON, False, item=rec["item"])
     assert len(pending_for_stop(tmp_path, events, "ellie", "lead")) == (state == "unknown")
+
+
+@pytest.mark.parametrize("ceiling", [800, 700, None])
+def test_task_context_budget_queue_drain_and_retry(store, monkeypatch, capsys, ceiling):
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    config = root / "shantytown.toml"
+    default = config.read_text()
+    assert _task(root, "it-1") == cli.OK
+    first, = eph.live(root)
+    assert first["max_context_k"] == 300 and not first["max_context_k_overridden"]
+    config.write_text(default + "max_context_k_override = {claude = 800}\n")
+    flags = ("--harness", "claude", "--max-context-k", "800")
+    assert _task(root, "it-2", *flags, "--dry-run") == cli.OK
+    assert "max_context_k=800" in capsys.readouterr().out
+    assert _task(root, "it-2", *flags) == cli.OK
+    capsys.readouterr()
+    assert _st(root, "--list", "--json") == cli.OK
+    assert {r["item"]: r["max_context_k"] for r in json.loads(capsys.readouterr().out)} == {
+        "it-1": 300, "it-2": 800}
+    assert _st(root, "--stop", first["name"]) == cli.OK
+    if ceiling != 800:
+        config.write_text(default if ceiling is None else
+                          default + f"max_context_k_override = {{claude = {ceiling}}}\n")
+        assert _st(root, "--drain") == cli.REFUSED
+        assert "--max-context-k" in capsys.readouterr().err
+        assert not eph.live(root) and len(launched) == 1
+        return
+    assert _st(root, "--drain") == cli.OK
+    job, = eph.live(root)
+    assert job["max_context_k_overridden"] and job["pool_max_context_k"] == 300
+    assert job["max_context_k"] == 800
+    assert eph.on_stop(root, job["name"], 300, job["spawned_at"] + 1) == ""
+    assert eph.on_stop(root, job["name"], 800, job["spawned_at"] + 2) == "context budget"
+    assert _st(root, "--stop", job["name"]) == cli.OK
+    assert _st(root, "--retry", job["name"]) == cli.OK
+    retry, = eph.live(root)
+    assert retry["max_context_k"] == 800 and retry["max_context_k_overridden"]
+    config.write_text(default)
+    assert _st(root, "--retry", retry["name"]) == cli.REFUSED
+    assert eph.live(root) == [retry]
+
+
+@pytest.mark.parametrize("job,harness,value,reason", [
+    ("task", "claude", 801, "exceeds"),
+    ("task", "codex", 500, "not enabled"),
+    ("task", "claude", 0, "positive integer"),
+    ("task", "claude", -1, "positive integer"),
+    ("review", "claude", 500, "requires --ephemeral --job task"),
+])
+def test_context_budget_refuses_without_launch(store, capsys, job, harness, value, reason):
+    root, _, launched = store
+    config = root / "shantytown.toml"
+    config.write_text(config.read_text() + "max_context_k_override = {claude = 800}\n")
+    assert _st(root, "--ephemeral", "--job", job, "--item", "it-1", "--repo", "o/n",
+               "--harness", harness, "--max-context-k", str(value)) == cli.REFUSED
+    assert reason in capsys.readouterr().err
+    assert not launched and not eph.records(root) and not eph.tickets(root)
+
+
+def test_context_budget_preview_requires_opt_in(store, capsys):
+    root, _, launched = store
+    flags = ("--dry-run", "--harness", "claude", "--max-context-k", "650")
+    assert _task(root, "it-1", *flags) == cli.REFUSED
+    assert "not enabled" in capsys.readouterr().err
+    config = root / "shantytown.toml"
+    config.write_text(config.read_text() + "max_context_k_override = {claude = 800}\n")
+    assert _task(root, "it-1", *flags) == cli.OK
+    assert "max_context_k=650" in capsys.readouterr().out
+    assert not launched and not eph.records(root)

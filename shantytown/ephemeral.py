@@ -942,6 +942,23 @@ class Request:
     recruit: dict | None = None
     limit: str | None = None
     tags: str | None = None
+    max_context_k: int | None = None
+
+
+def context_budget(req: Request, policy, harness: str) -> int:
+    requested = req.max_context_k
+    if requested is None:
+        return policy.max_context_k
+    if req.job != "task":
+        raise Refused("--max-context-k requires --job task")
+    if type(requested) is not int or requested <= 0:
+        raise Refused("--max-context-k must be a positive integer")
+    ceiling = policy.max_context_k_override.get(harness)
+    if ceiling is None:
+        raise Refused(f"--max-context-k is not enabled for {harness}")
+    if requested > ceiling:
+        raise Refused(f"--max-context-k {requested} exceeds the {harness} ceiling of {ceiling}")
+    return requested
 
 
 def validate(req: Request) -> None:
@@ -1230,6 +1247,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     except job_profiles.ProfileUnavailable as error:
         raise Refused(str(error)) from error
     harness = harness_for(req, policy, profile=profile)
+    # Reject invalid requests before any capacity wait can queue them.
+    budget = context_budget(req, policy, harness)
     pool = pool_state(root)
     if refusal := pool_refusal(pool):
         # Paused holds launches but keeps taking work, so it is over-cap (a
@@ -1280,7 +1299,9 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "host": host, "spawned_at": now,
         "controller_runtime_env": {key: os.environ.get(key) for key in _CONTROLLER_RUNTIME_KEYS},
         "deadline": _job_deadline(now, seconds),
-        "max_turns": max_turns, "max_context_k": policy.max_context_k,
+        "max_turns": max_turns, "max_context_k": budget,
+        "max_context_k_overridden": req.max_context_k is not None,
+        "pool_max_context_k": policy.max_context_k,
         "turns": 0, "state": LAUNCHING, "attempt": attempt, "retry_of": retry_of,
         "workspace": None, "worktree_of": None, "result": None,
         "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
@@ -1360,6 +1381,7 @@ def ticket_for(req: Request, *, harness: str, priority: int | None,
                token: Callable[[], str] = lambda: secrets.token_hex(6)) -> dict:
     return {
         "id": f"{TICKET_PREFIX}{token()}", "job": req.job, "item": req.item,
+        **({"max_context_k": req.max_context_k} if req.max_context_k is not None else {}),
         "repo": req.repo, "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "head": req.head,
         "harness": harness, "track": req.track or DEFAULT_TRACK, "priority": priority,
         "requester": requester or "operator", "enqueued_at": now,

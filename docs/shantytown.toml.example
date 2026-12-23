@@ -156,6 +156,7 @@ admin_self_slots = 1
 # lifetime_minutes = 60
 # max_turns = 40
 # max_context_k = 300
+# max_context_k_override = {claude = 800}  # task-only ceilings, remove to disable overrides
 # merge_spacing_minutes = 10
 # unattended = true          # omitted: inherit the administrator card's posture
 #

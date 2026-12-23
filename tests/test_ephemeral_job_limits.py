@@ -130,3 +130,9 @@ def test_unlimited_job_still_subject_to_idle_and_dead_pane_checks(tmp_path):
     assert "no deadline" in " ".join(eph.render([rec], 10**10))
     eph.reap(tmp_path, pane_alive=lambda _: False, end=lambda *a: ended.append(a), now=10**10)
     assert ended == [(rec["name"], "failed", "died")]
+
+
+@pytest.mark.parametrize("value", ["800", "{claude = true}", "{claude = 0}", "{claude = 1.5}"])
+def test_invalid_context_override_ceiling(tmp_path, value):
+    with pytest.raises(config_mod.ConfigError, match="max_context_k_override"):
+        _load(tmp_path, f"[ephemeral]\nmax_context_k_override = {value}\n")
