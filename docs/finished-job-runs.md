@@ -18,7 +18,13 @@ is a separate field. The reader checks the recorded path and state against the
 ledger. Cryptographic verification remains Shuttle's responsibility.
 
 Camayoc represents the verdict as the run's outcome. It owns the subject, types,
-graph and write policy. No summary, prompt or signature is sent to the CLI.
+graph and write policy. For pinned runs, the
+controller checks `cy record workflow-run --help` before writing. If the CLI
+advertises `--pinned-start`, the controller passes the original signed start
+JSON alongside the definition digest. Older versions receive only the digest
+for the pin. A signed start longer than 131072 characters skips pinned
+publication with a warning. The controller never logs the signed start or
+child diagnostics.
 Missing evidence logs a warning and skips publication. A per-run lock and a
 durable `shuttle_run.workflow_record` marker prevent the report and teardown
 paths from submitting twice. A confirmed record reads `recorded` or `unchanged`.

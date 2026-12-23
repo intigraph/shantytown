@@ -13,6 +13,7 @@ import subprocess
 from .job_profiles import KINDS
 
 log = logging.getLogger(__name__)
+MAX_PINNED_START = 131072
 
 
 def _evidence(entry):
@@ -36,6 +37,7 @@ def _evidence(entry):
                 raise ValueError("inconsistent Shuttle identity")
             if event["type"] == "start" and started is None:
                 started, state = event["at"], event["state"]
+                start_line = line.rstrip(b"\r\n").decode("utf-8")
             elif event["type"] == "transition" and started and event["from"] == state:
                 steps.append(event["step"])
                 state = event["to"]
@@ -44,7 +46,7 @@ def _evidence(entry):
             digest.update(line)
     if not started or not steps or steps != entry["steps"] or state != entry["state"]:
         raise ValueError("incomplete Shuttle history")
-    return started, "sha256:" + digest.hexdigest()
+    return started, "sha256:" + digest.hexdigest(), start_line
 
 
 def command(rec, entry):
@@ -64,7 +66,7 @@ def command(rec, entry):
     if (not duration.is_finite() or duration < 0 or type(turns) is not int or turns < 0
             or not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", head or "")):
         raise ValueError("invalid duration, turns or head")
-    started, digest = _evidence(entry)
+    started, digest, start_line = _evidence(entry)
     ns = os.environ.get("SHUTTLE_ENTITY_NS", "urn:shuttle:")
     fields = {
         "run-id": ns + "run:" + rec["name"], "job-kind": kind, "agent-type": agent,
@@ -74,7 +76,17 @@ def command(rec, entry):
         "shuttle-digest": digest, "started-at": started,
     }
     if entry.get("definition_digest"):
+        if len(start_line) > MAX_PINNED_START:
+            log.warning("workflow-run skipped: signed start exceeds %d characters", MAX_PINNED_START)
+            return None
         fields["definition-digest"] = entry["definition_digest"]
+        # A failed write may already have committed. Negotiate before writing.
+        help_text = subprocess.run(
+            ["cy", "record", "workflow-run", "--help"],
+            capture_output=True, text=True, timeout=5, check=True,
+        ).stdout
+        if re.search(r"(?<![\w-])--pinned-start(?![\w-])", help_text):
+            fields["pinned-start"] = start_line
     if not all(isinstance(v, str) and v.strip() for v in fields.values()):
         raise ValueError("incomplete job")
     return ["cy", "record", "workflow-run", "--json",
@@ -87,6 +99,8 @@ def observe(rec, entry, save):
         return
     try:
         argv = command(rec, entry)
+        if argv is None:
+            return
         # A killed reporter can race teardown. Fence before the subprocess so
         # a lost response cannot cause a second, differently attributed write.
         entry["workflow_record"] = "unconfirmed"
