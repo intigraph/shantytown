@@ -53,12 +53,19 @@ LANDING_UNKNOWN = "landing-unknown"
 # A head red only on a title the PR has since fixed: no job can clear it, the
 # next edited/synchronize event does (see pr_title_fixed).
 TITLE_FIXED = "title-fixed-awaiting-event"
+# A hold notice the PR's lead has received. It never starts or clears anything.
+NOTIFIED = "notified"
+# Written before a hold notice is sent, naming its recipient: a retry after a
+# lost reply must reach the same inbox even if the item changed hands.
+NOTICE_INTENT = "notice-intent"
+# The hold an armed PR gets when nothing proves that auto-merge cannot fire.
+ARMED_HOLD = "PR is armed for auto-merge"
 # Outcomes that end an event. "refused" (dates the first refusal),
 # "spawning" (intent, written before the spawn), "launch-failure" (one spawn
 # that made a job which then failed to launch) and "malformed" (a bad line
 # already reported, keyed by line_id) are also written; none settles an event.
 SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped",
-            "held", TITLE_FIXED, LANDING_REFUSED, LANDING_UNKNOWN)
+            "held", TITLE_FIXED, LANDING_REFUSED, LANDING_UNKNOWN, NOTIFIED)
 # Failed launches an event gets before it is settled "launch-failed" and raised
 # to the administrator. Before this a launch failure only left the event
 # pending, so every drain made one more job: bobbin#259's merge event
@@ -410,6 +417,9 @@ def parse(line: str) -> dict:
         # stay with the producer.
         from .investigate_alert import parse_hint
         return parse_hint(ev)
+    from . import pr_state_backstop as backstop
+    if backstop.matches(ev):
+        return backstop.parse(json.loads(line, object_pairs_hook=backstop.unique_fields))
     if is_main_red(ev):
         return _parse_main_red(ev)
     if is_thread(ev):
@@ -445,15 +455,18 @@ def parse(line: str) -> dict:
     eid = ev.get("event_id")
     if not isinstance(eid, str) or not _ID.fullmatch(eid):
         raise ValueError("event_id is not a sha256 hex digest")
+    # A ci-red task may name its failing checks too. It is a hint there: the
+    # drain reads the head's checks again before it repairs an armed PR.
     failing = ev.get("failing")
-    if failing is not None and (job != "triage" or reason != "ci-red"
+    if failing is not None and (reason != "ci-red"
             or not isinstance(failing, list) or not 1 <= len(failing) <= 101
             or any(not isinstance(x, str) or not x or len(x) > 512
                    or any(ord(c) < 32 for c in x) for x in failing)):
-        raise ValueError("triage failing checks are invalid")
-    base_id = (triage_id(repo, pr, head, failing) if failing is not None
+        raise ValueError(f"{job} failing checks are invalid")
+    by_checks = failing is not None and job == "triage"
+    base_id = (triage_id(repo, pr, head, failing) if by_checks
                else event_id(repo, pr, head, job))
-    prefixed = forge == "forgejo" and failing is None
+    prefixed = forge == "forgejo" and not by_checks
     want = base_id
     if prefixed:
         want = event_id(f"forgejo:{repo}", pr, head, job)
@@ -850,7 +863,7 @@ def live_holder(ev: dict, live: list[dict]) -> str | None:
 
 
 def held(ev: dict, info: dict, comments: list, live: list[dict], claim,
-         red_required: list[str] | tuple = ()) -> str | None:
+         blocked: str = "") -> str | None:
     """Why a triage/fix event must not launch a job now, or None (aegis-87h).
 
     Measured 2026-12-13: a ci-red triage pushed a docs commit onto an armed
@@ -860,13 +873,14 @@ def held(ev: dict, info: dict, comments: list, live: list[dict], claim,
 
     `claim` is the item's (status, assignee, is_crew) or None when unread.
 
-    `red_required` names the failing checks the base branch requires. Armed
-    auto-merge can never fire on those, so arming holds repair only while
-    they are pending or green: #1419 sat armed and red with no fixer."""
+    `blocked` is the caller's fresh proof that auto-merge cannot fire at this
+    head: a failing check the base branch requires, or a base conflict. Arming
+    holds repair only without one: #1419 sat armed and red with no fixer, and
+    an armed PR that conflicted sat 43 hours. Every other hold still applies."""
     if ev.get("job") not in ("task", "triage") or is_main_red(ev) or is_thread(ev):
         return None
-    if isinstance(info, dict) and info.get("auto_merge") and not red_required:
-        return "PR is armed for auto-merge"
+    if isinstance(info, dict) and info.get("auto_merge") and not blocked:
+        return ARMED_HOLD + "; no required failure or base conflict proved at this head"
     when = approved_at_head(comments, ev["head"])
     if when:
         return f"trusted APPROVE at head {ev['head'][:12]} ({when})"
@@ -879,6 +893,33 @@ def held(ev: dict, info: dict, comments: list, live: list[dict], claim,
         if status == "in_progress" and assignee and is_crew:
             return f"item {item} is in progress under {assignee}"
     return None
+
+
+def armed_reopens(settled: dict, repairs: list[dict], events: list[dict]) -> set[str]:
+    """Event ids settled `held` only because the PR was armed, that new evidence
+    offers again. Any other hold (an approval, a crew claim) stays settled.
+
+    - Discovery finds a conflict. Its id is per head, so an earlier age-only
+      repair held while the PR was armed would otherwise bury the conflict.
+    - A backstop action not yet judged under its own key.
+    - A ci-red task held before the drain could read its failing checks: the
+      bare legacy detail. A new hold has a longer one, so this happens once."""
+    def armed(ev):
+        row = settled.get(ev["event_id"], {})
+        detail = str(row.get("detail", ""))
+        return detail if row.get("outcome") == "held" and detail.startswith(ARMED_HOLD) else ""
+    # Discovery read the PR in this drain; an older line cannot outvote it.
+    fresh = {ev["event_id"] for ev in repairs}
+    out = {ev["event_id"] for ev in repairs if ev["reason"] == "pr-dirty" and armed(ev)}
+    for ev in events:
+        if ev["event_id"] in fresh or not (detail := armed(ev)):
+            continue
+        if ev.get("backstop"):
+            if ev["backstop_id"] not in settled:
+                out.add(ev["event_id"])
+        elif ev["job"] == "task" and ev["reason"] == "ci-red" and detail == ARMED_HOLD:
+            out.add(ev["event_id"])
+    return out
 
 
 def change_requests(records):
@@ -962,6 +1003,11 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage
             rec.update(reason=ev["reason"], dependent=ev["dependent"], request_id=ev["producer_event_id"])
     if ev.get("failing"):
         rec["failing"] = ev["failing"]
+    if ev.get("backstop"):
+        # The producer's id: its own ledger is keyed on it.
+        rec.update(reason=ev["reason"], backstop=ev["backstop"], request_id=ev["producer_event_id"])
+        if ev["backstop"] == "held":
+            rec.update(held_by=ev["held_by"], day=ev["day"])
     if is_stale_draft(ev):
         # The draft_jobs snapshot reads both back: `offered` and the shared hourly count.
         rec.update(reason=ev["reason"], request_id=ev["producer_event_id"])

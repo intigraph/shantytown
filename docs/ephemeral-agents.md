@@ -1152,10 +1152,9 @@ incomplete, the original stays open.
 - **Held** (settled, aegis-87h): a triage or fix (`task`) event never
   launches a job on a PR someone has already finished with or is working on:
   - the PR is armed for auto-merge (`auto_merge` set on the forge's PR read),
-    unless a ci-red event's failing checks include one the base branch
-    requires. Auto-merge never fires on a red required check, so holding then
-    left #1419 with no fixer and no merge. An unreadable requirement leaves the
-    event pending;
+    unless the drain proves that auto-merge cannot fire at the event's head: a
+    failing check the base branch requires, or a base conflict (`dirty`). See
+    [Repairing an armed PR](#repairing-an-armed-pr);
   - a trusted comment (OWNER, MEMBER or COLLABORATOR) whose first line is
     `APPROVE at head <sha>` names the event's head, and no later trusted
     `REQUEST CHANGES at head <sha>` names the same head;
@@ -1270,6 +1269,66 @@ relaunched; one with no record whose claimer is dead (or older than
 second dead claim drops it with its reason, so a ticket that kills its claimer
 cannot block the queue or show `(launching)` forever. A launch that dies after
 its ledger write is an ordinary LAUNCHING job the reaper already ends.
+
+### Repairing an armed PR
+
+Auto-merge never fires on a red required check or a base conflict. Holding
+those PRs because they were armed left them with no fixer and no merge. The
+drain now sets the armed hold aside, but only on evidence it reads itself:
+
+* **Red.** A discovered triage carries the names this drain just read. For a
+  `ci-red` task the drain reads the head's checks and the base branch's
+  requirements. The event's optional `failing` list is a hint and never proof.
+  Before this, a task's list was refused or absent, so every armed one was held.
+* **Conflict.** GitHub must report `dirty`. A head that is only behind, blocked
+  or pending is not a conflict, and an undecided state waits.
+
+The proof also requires the pinned head, an open internal in-repository PR with
+no draft, `hold` or `do-not-merge`, no merge-queue entry, and no live or queued
+job on the PR or its item. Any of these, an unread fact, or a newer run of the
+same failing check leaves the event pending. The approval, crew-claim, round
+cap, pool and governor rules above are unchanged.
+
+An event held only because the PR was armed can be offered again at the same
+head: once for a `ci-red` task held by a version that could not read its
+checks, and when discovery later finds a conflict. Other holds stay settled.
+
+### PR state backstop events
+
+Chaski's `chaski-pr-state-backstop` gives each stale open PR one next action.
+Pass its JSONL ledger to `--drain-events` like the lifecycle file. Each line
+must have exactly the producer's fields and the ID
+`sha256("chaski.pr-state-backstop/v1\n<forge>:<repo>|<pr>|<head>|<class>")`.
+A hold notice uses the UTC day in place of the head.
+
+| class | becomes | proved before launch |
+|---|---|---|
+| `ci-red` | `task` / `ci-red` | a failing check that the base requires, or any failure where it requires none |
+| `conflict-or-behind` | `triage` / `pr-dirty` | a base conflict (Forgejo: `mergeable` is false) |
+| `unreviewed` | `review` / `new-head-unreviewed` | the ordinary review admission |
+| `unarmed` | `auto-merge` (GitHub) or `merge` / `ci-green` (Forgejo) | the ordinary landing gate |
+| `held` | one inbox message | the PR is open at that head |
+| `draft-or-stale` | refused as malformed | see [Stale draft finishers](#stale-draft-finishers) |
+
+An action takes the ledger key of the lifecycle step it repeats. The two
+producers, a retry or a restart therefore launch at most one job per
+repository, PR, head and step. A condition that has cleared, or an unread one,
+is recorded under the action's own key, so it cannot settle a lifecycle event
+that shares the head.
+
+A **hold notice** sends one inbox message per PR and UTC day to the lead of the
+item's owner, else the administrator. It starts no job and changes nothing on
+the forge. The recipient is recorded before the send, so a retry reuses the
+same receipt. A notice from an earlier day, or for a closed or moved PR, is
+settled without a message. While today's notice stands, the drain launches no
+repair for that PR: the producer knows holds the forge does not show. Later
+actions for the PR in the same file end that. The `hold` and `do-not-merge`
+labels are read live instead, so lifting one takes effect at once.
+
+Install this consumer before enabling the producer. An older version reports
+each line as malformed, and the producer never offers it again. To roll back,
+set `enabled: false` in the backstop settings, let pending lines expire, then
+revert the consumer. Keep both ledgers: they hold the replay keys.
 
 ### Review churn notices
 
@@ -1395,7 +1454,7 @@ COLLABORATOR associations, `hold` and `release-please--`. Forgejo reports no
 associations, so a Forgejo author must be listed in `trusted_logins`.
 Mirror the emitter's lists. A malformed value holds every stale-draft line.
 
-The independent PR-state backstop must not finish the same drafts. Its
+The independent PR state backstop must not finish the same drafts. Its
 `pr-state-draft-or-stale` lines are refused as malformed, so only the
 lifecycle action can recruit a finisher. Any job the backstop starts by
 another route still makes the PR busy here. To roll back, set

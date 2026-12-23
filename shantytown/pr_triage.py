@@ -71,6 +71,51 @@ def reason(info, now):
     return None
 
 
+def conflicted(info, *, forge="github"):
+    """Whether this PR read proves a base conflict: True, False, or None while
+    the forge has not decided. A head that is only behind is not a conflict."""
+    mergeable = info.get("mergeable")
+    if forge == "forgejo":
+        # The only conflict signal there; a non-draft PR is unmergeable for no
+        # other lasting reason.
+        return None if type(mergeable) is not bool else not mergeable
+    state = str(info.get("mergeable_state") or "unknown").lower()
+    if state == "dirty":
+        return None if mergeable is True else True
+    return None if state == "unknown" or mergeable is None else False
+
+
+def failing_checks(repo, pr, head, *, gh):
+    """(failing, contested) at this head, as `check:NAME` and `status:CONTEXT`.
+
+    `contested` names a failing check that a newer run of the same name has
+    replaced or is replacing: another trigger adds a second run and leaves the
+    old red one listed. Raises ValueError on incomplete coverage."""
+    status = gh(f"repos/{repo}/commits/{head}/status")
+    checks = gh(f"repos/{repo}/commits/{head}/check-runs?filter=latest&per_page=100")
+    runs = checks.get("check_runs")
+    if (not isinstance(runs, list) or type(checks.get("total_count")) is not int
+            or checks['total_count'] != len(runs) or len(runs) > 100):
+        raise ValueError(f"PR #{pr} latest-check coverage is incomplete")
+    if any(not isinstance(c, dict) for c in runs):
+        raise ValueError(f"PR #{pr} latest checks are malformed")
+    red, newest = {}, {}
+    for c in runs:
+        name = c.get('name')
+        if c.get('head_sha') != head or not isinstance(name, str) or not name:
+            continue
+        order = c['id'] if type(c.get('id')) is int else 0
+        newest[name] = max(newest.get(name, 0), order)
+        if c.get('status') == 'completed' and c.get('conclusion') in RED:
+            red[name] = max(red.get(name, 0), order)
+    failing = sorted("check:" + name for name in red)
+    if status.get("state") in {"failure", "error"}:
+        failing.extend(sorted({"status:" + s['context'] for s in status.get('statuses', [])
+                               if s.get('state') in {'failure', 'error'} and s.get('context')})
+                       or ['status:combined'])
+    return failing, {"check:" + name for name in red if newest[name] > red[name]}
+
+
 def discover(events, *, gh, now, selected=None):
     """Scan open PRs in repositories named by the event stream, including PRs
     with no actionable lifecycle event. Bounded pages are explicit UNKNOWN,
@@ -101,22 +146,7 @@ def discover(events, *, gh, now, selected=None):
                     why = reason(info, now)
                     failing = []
                     if why in (None, "pr-old"):
-                        status = gh(f"repos/{repo}/commits/{head}/status")
-                        checks = gh(f"repos/{repo}/commits/{head}/check-runs?filter=latest&per_page=100")
-                        runs = checks.get("check_runs")
-                        if (not isinstance(runs, list) or type(checks.get("total_count")) is not int
-                                or checks['total_count'] != len(runs) or len(runs) > 100):
-                            raise ValueError(f"PR #{pr} latest-check coverage is incomplete")
-                        if any(not isinstance(c, dict) for c in runs):
-                            raise ValueError(f"PR #{pr} latest checks are malformed")
-                        failing = sorted({"check:" + c['name'] for c in runs
-                                          if c.get('head_sha') == head and c.get('status') == 'completed'
-                                          and c.get('conclusion') in RED and isinstance(c.get('name'), str)
-                                          and c['name']})
-                        if status.get("state") in {"failure", "error"}:
-                            failing.extend(sorted({"status:" + s['context'] for s in status.get('statuses', [])
-                                                   if s.get('state') in {'failure', 'error'} and s.get('context')})
-                                           or ['status:combined'])
+                        failing, _contested = failing_checks(repo, pr, head, gh=gh)
                         if failing:
                             why = "ci-red"
                     if why is None:
