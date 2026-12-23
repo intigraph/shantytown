@@ -6947,6 +6947,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             probe = Agent(name=rec["name"], role="worker", roles=("worker", "first"),
                           harness=rec["harness"], host=rec["host"],
                           reports_to=rec["administrator"])
+            if rec["harness"] == "codex":
+                from . import accounts
+                account = accounts.selected(probe, cfg)
+                # None explicitly denotes the shared, unnamed harness account.
+                rec["account"] = account.name if account else None
             a._spawn_candidate_record = rec
             a._spawn_foreground_signal = policy.foreground_signal
             # aegis-wye3.2: reserve under the lock, then release it. The LAUNCHING
@@ -7496,7 +7501,10 @@ def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip) -> dict:
     if pool["paused"] or pool["draining"] or disk_hold:
         return {}
     now, states = time.time(), {}
-    candidates = eph.route(eph.tickets(a.root), eph.live(a.root), cap=r["cap"],
+    queue = eph.tickets(a.root)
+    jobs = eph.records(a.root)
+    eph.release_usage_holds(queue, jobs, now)
+    candidates = eph.route(queue, eph.live_jobs(jobs), cap=r["cap"],
                            harness_caps=r["harness_caps"], shares=r["shares"],
                            job_caps=r["job_caps"])
     for t in candidates:

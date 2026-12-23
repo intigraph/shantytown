@@ -486,7 +486,11 @@ def review_history(root, items, targets):
 
 def live(root) -> list[dict]:
     """Every job not yet torn down. ENDING counts: its pane may still be up."""
-    return [r for r in records(root) if r.get("state") in (LAUNCHING, LIVE, ENDING)]
+    return live_jobs(records(root))
+
+
+def live_jobs(jobs):
+    return [r for r in jobs if r.get("state") in (LAUNCHING, LIVE, ENDING)]
 
 
 def unreserve(root, name: str) -> bool:
@@ -1774,6 +1778,35 @@ def routing(policy) -> dict:
                          if isinstance(b, dict) and b.get("max_concurrent") is not None}}
 
 
+def release_usage_holds(queue, jobs, now):
+    """Update the drain snapshot and return changed tickets for the locked claim."""
+    held = [t for t in queue if t.get("state") == QUEUED and t.get("harness") == "codex"
+            and t.get("last_reason") == "usage limit" and "account" in t
+            and (t.get("not_before") or 0) > now
+            and t["not_before"] == t.get("capacity_ready_at")]
+    if not held:
+        return []
+    latest = {}
+    for job in jobs:
+        if job.get("harness") != "codex" or "account" not in job or "usage_limit" in job:
+            continue
+        cause = (job.get("result") or {}).get("cause")
+        # Reports arrive during the final turn, before its Stop hook. Transcript
+        # turn counts alone also include starts that never got a response.
+        turns = job.get("turns")
+        completed = type(turns) is int and turns > 0
+        if cause == "usage limit" or (cause != "report" and not completed):
+            continue
+        account = job["account"]
+        latest[account] = max(latest.get(account, 0), job["spawned_at"])
+    released = []
+    for ticket in held:
+        if latest.get(ticket["account"], 0) > ticket["enqueued_at"]:
+            ticket.update(not_before=None, capacity_ready_at=now)
+            released.append(ticket)
+    return released
+
+
 def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                pid: int | None = None, pid_alive: Callable[[int], bool] = _pid_alive,
                harness_caps: dict | None = None, shares: dict | None = None,
@@ -1796,9 +1829,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     lines = []
     claimed = {t["id"] for t in tickets(root) if t.get("state") == CLAIMED}
     # A claimed ticket whose job was archived must still read as launched.
-    launched = {r.get("ticket") for r in records(
-        root, include_archive=bool(claimed), where=lambda row: row.get("ticket") in claimed)
-        if r.get("ticket")}
+    jobs = records(root, include_archive=bool(claimed), where=lambda row: row.get("ticket") in claimed)
+    launched = {r.get("ticket") for r in jobs if r.get("ticket")}
     for t in tickets(root):
         if not selected(t):
             continue
@@ -1832,7 +1864,10 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         # Claiming would only bounce off plan()'s disk gate and requeue.
         return None, lines + [disk_hold + "; nothing launched"]
     # Disabling alerts must also hold existing claims and queued tickets.
-    candidates = route([t for t in tickets(root) if selected(t)], live(root), cap=cap,
+    queue = [t for t in tickets(root) if selected(t)]
+    for ticket in release_usage_holds(queue, jobs, now):
+        _put(root, ticket)
+    candidates = route(queue, live_jobs(jobs), cap=cap,
                        harness_caps=harness_caps or {}, shares=shares or {},
                        job_caps=job_caps or {})
     for t in candidates:
@@ -5434,6 +5469,8 @@ def _usage_ticket(rec):
                         requester=rec["spawned_by"], now=now, not_before=ready)
     ticket.update(capacity_ready_at=ready, attempt=rec.get("attempt", 1),
                   last_reason="usage limit")
+    if "account" in rec:
+        ticket["account"] = rec["account"]
     for key in ("request_id", "recruit", "main_red_event", "external_thread",
                 "preflight_overrides", "preflight_override_by", "task_brief",
                 "read_only", "no_pr", "automatic_pr", "auto_harness"):

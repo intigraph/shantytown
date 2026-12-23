@@ -6309,3 +6309,51 @@ def test_usage_limit_drain_preserves_attempt_and_priority(store, monkeypatch):
     replacement, = eph.live(root)
     assert replacement["attempt"] == 2
     assert replacement["priority"] == 0
+
+
+@pytest.mark.parametrize("case", ["completed", "other-account", "other-harness", "older",
+                                  "started", "limited", "unknown"])
+def test_usage_limit_early_release(tmp_path, case):
+    rec = _rec(tmp_path, state=eph.LIVE, harness="codex", account="primary",
+               usage_limit={"reset_at": NOW + 86400})
+    eph.record_result(tmp_path, rec["name"], "failed", "ended", "usage limit", NOW + 1)
+    eph.teardown(tmp_path, rec["name"], kill_session=lambda _: None)
+    ticket, = eph.tickets(tmp_path)
+    assert ticket["account"] == "primary"
+    other = _rec(tmp_path, item="it-2", state=eph.LIVE,
+                 harness="claude" if case == "other-harness" else "codex",
+                 account="secondary" if case == "other-account" else "primary",
+                 now=NOW if case == "older" else NOW + 2)
+    if case == "unknown":
+        del other["account"]
+        eph.write(tmp_path, other)
+    if case != "started":
+        eph.on_stop(tmp_path, other["name"], None, NOW + 3)
+    if case == "limited":
+        eph.record_result(tmp_path, other["name"], "failed", "ended", "usage limit", NOW + 4)
+    claimed, _ = eph.claim_next(tmp_path, cap=2, item_state=lambda _: "open", now=NOW + 5)
+    if case == "completed":
+        assert claimed["id"] == ticket["id"]
+        assert claimed["capacity_ready_at"] == NOW + 5
+        assert claimed["not_before"] is None
+    else:
+        assert claimed is None
+        assert eph.tickets(tmp_path) == [ticket]
+
+
+def test_usage_limit_drain_after_report(store, monkeypatch):
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    now = time.time()
+    rec = _rec(root, state=eph.LIVE, harness="codex", repo="o/n", now=now - 5,
+               account=None, usage_limit={"reset_at": now + 86400})
+    eph.record_result(root, rec["name"], "failed", "ended", "usage limit", now - 4)
+    eph.teardown(root, rec["name"], kill_session=lambda _: None)
+    other = _rec(root, item="it-2", state=eph.LIVE, harness="codex", account=None, now=now - 3)
+    eph.record_result(root, other["name"], "done", "finished", "report", now - 2)
+    eph.teardown(root, other["name"], kill_session=lambda _: None)
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 1
+    replacement, = eph.live(root)
+    assert replacement["item"] == rec["item"]
+    assert replacement["account"] is None
