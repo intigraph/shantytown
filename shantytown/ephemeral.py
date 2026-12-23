@@ -477,6 +477,9 @@ def write(root, rec: dict, *, _run_update: bool = False, _apply_update: bool = F
     # A stale lifecycle snapshot must never rearm a consumed deployment.
     if current is not None and "apply_consumed" in current:
         rec = dict(rec, apply_consumed=current["apply_consumed"])
+    # Nor may one erase the audit of a freed slot (terminal_release).
+    if current is not None and "terminal_release" in current:
+        rec = dict(rec, terminal_release=current["terminal_release"])
     # Callers hold the ledger lock across archived updates and restores.
     if p.parent != ledger_dir(root):
         from .ephemeral_archive import INDEX_KEYS, append_index
@@ -563,6 +566,15 @@ def live(root) -> list[dict]:
 
 def live_jobs(jobs):
     return [r for r in jobs if r.get("state") in (LAUNCHING, LIVE, ENDING)]
+
+
+def slot_holders(jobs):
+    """The live jobs that use an agent slot. A retained job whose slot an operator
+    released is still live() (it holds its item, name and workspace) but is not
+    counted here. Only capacity counts use this; a count that misses it is too high,
+    never too low."""
+    from .terminal_release import released
+    return [r for r in jobs if not released(r)]
 
 
 def unreserve(root, name: str) -> bool:
@@ -994,7 +1006,7 @@ def free_slots(root) -> int:
     pool = pool_state(root)
     if pool["paused"] or pool["draining"]:
         return 0
-    return max(0, pooled(cfg.ephemeral, pool).max_agents - len(live(root)))
+    return max(0, pooled(cfg.ephemeral, pool).max_agents - len(slot_holders(live(root))))
 
 
 def is_ephemeral(root, name: str | None) -> bool:
@@ -1205,7 +1217,7 @@ BALANCE_HARNESSES = ("claude", "codex")
 def harness_rooms(policy, live, queued):
     """Count tickets as reservations so a burst cannot all pick the same slot."""
     room = {h: harness_cap(policy, h) for h in BALANCE_HARNESSES}
-    for record in (*live, *queued):
+    for record in (*slot_holders(live), *queued):
         harness = record.get("harness")
         if harness in room:
             room[harness] -= 1
@@ -1317,7 +1329,7 @@ def cap_refusal(root, policy, harness: str | None = None, job: str | None = None
     if harness_off(policy, harness):
         return (f"{harness} ephemeral spawning is off "
                 f"([ephemeral.max_agents_by_harness] {harness} = 0)")
-    running = live(root)
+    running = slot_holders(live(root))
     if len(running) >= cap:
         names = ", ".join(r["name"] for r in running)
         return (f"over cap: {len(running)}/{cap} ephemeral agent(s) live ({names}); "
@@ -1831,6 +1843,7 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
           shares: dict, job_caps: dict | None = None) -> list[dict]:
     """Queued tickets that could launch NOW, best first. Pure: the caller reads
     the queue and the live jobs. Automatic tasks can use either enabled lane."""
+    running = slot_holders(running)
     if cap <= 0 or len(running) >= cap:
         return []
     by_harness = {}
@@ -2201,6 +2214,7 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
            if pool["size"] is not None and config_max > 0 else "config")
     state = ("draining" if pool["draining"] else "paused" if pool["paused"]
              else "off" if size <= 0 else "open")
+    retained, running = running, slot_holders(running)
     lines = [f"pool: {state}; {len(running)}/{size} slot(s) live ({src}); "
              f"{len(queued)} queued"]
     if pool["draining"] and not running:
@@ -2220,7 +2234,7 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
     if ttl:
         late = [t for t in queued if now - (t.get("enqueued_at") or now) > ttl * 60]
         lines.append(f"queue TTL {ttl}m: {len(late)} ticket(s) past it")
-    return lines + render(running, now, recent=0) + render_tickets(queued, now)
+    return lines + render(retained, now, recent=0) + render_tickets(queued, now)
 
 
 def overdue(root, ttl_minutes: int, now: float) -> list[dict]:
@@ -5613,6 +5627,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     rec = read(root, name)
     if rec is None:
         raise Refused(f"no ledger entry for {name}")
+    if "terminal_release" in rec:
+        raise Refused("slot released by an operator; evidence retained, teardown not repeated")
     if "terminal_scope" in rec and requeue is not None:
         raise Refused("scoped launch requires a terminal result before disposal")
     if requeue is not None:
@@ -5666,6 +5682,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         # outside those states). ENDING still counts toward the cap in live().
         with lock(root):
             snapshot = read(root, name)
+            if "terminal_release" in snapshot:
+                raise Refused("slot released by an operator; evidence retained")
             if snapshot.get("state") in (LAUNCHING, LIVE):
                 snapshot["state"] = ENDING
                 write(root, snapshot)
@@ -6171,6 +6189,11 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                     out.append(f'{name}: {note}')
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 out.append(f'{name}: publication receipt retained: {str(error)[:180]}')
+        if "terminal_release" in rec:
+            from .terminal_release import released
+            if not released(rec):
+                out.append(f"{name}: release record invalid; slot and evidence retained")
+            continue
         if rec["state"] == ENDING:
             out.append(f"{name}: finishing interrupted teardown")
             if not dry_run:
@@ -6244,6 +6267,7 @@ def listing(root, recs):
 
 def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
     """Lines for `st agent spawn --list`, `st crew` and the admin's anchor."""
+    from .terminal_release import released
     lines = []
     running = [r for r in recs if r.get("state") in (LAUNCHING, LIVE, ENDING)]
     for r in running:
@@ -6253,7 +6277,9 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
             turns = "UNKNOWN"
         lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']}{target} · {r['harness']} · "
                      f"{track_of(r)} · {r['state']} · turn {turns}/{r['max_turns']} · {_left(r, now)}"
-                     + (" · read-only" if r.get("read_only") else ""))
+                     + (" · read-only" if r.get("read_only") else "")
+                     + (f" · slot released by {r['terminal_release']['actor']}, evidence retained"
+                        if released(r) else ""))
     done = sorted((r for r in recs if r.get("state") == DONE),
                   key=lambda r: r.get("ended_at") or 0, reverse=True)[:recent]
     for r in done:

@@ -3845,6 +3845,36 @@ the work item. Before rollback, reconcile retained cases and finish scoped
 jobs with the verifier installed. Then remove the configuration and revert
 the controller change.
 
+#### Releasing the slot of a retained job
+
+A job whose first check failed keeps its slot until an administrator decides
+otherwise. Inspect it, then record the decision:
+
+```console
+st agent spawn --release-slot eph-task-1a2b3c --dry-run
+st agent spawn --release-slot eph-task-1a2b3c --proof SHA256 --reason "flagged; kept for review"
+```
+
+The dry run prints the proof, a digest of the job, its result and the check's
+receipt. The release is refused unless the caller is the administrator, the
+proof still matches, the pane is gone, and the workspace exists and is not in
+use. It is also refused for a verified job, a job with no recorded check, and a
+job with a protected UID or a mini. The actor, reason, proof and time are kept
+in the job's ledger row as `terminal_release`; that same write frees the slot.
+Repeating the same command changes nothing. A different proof, actor or reason
+is refused, and there is no command to undo a release.
+
+The release also runs `git worktree lock` on the workspace, so another sweeper
+that judges trees by git state cannot remove it. To discard the evidence later,
+unlock and remove the worktree by hand.
+
+Only the slot is freed. The job stays `ending`, with its result, receipt and
+workspace unchanged. It still holds its item, so a new task job on that item
+needs `--despite-live`. It is never disposed, checked again, finalized or
+archived. Before reverting this command, note that an older controller counts
+the job's slot again and resumes its checks, and disposes of the workspace if
+one then passes.
+
 On task endings, including dead panes, stalled launches, timeouts and unanswered
 approval prompts, the controller attempts a source WIP commit and draft publication
 before teardown. A refused or uncertain publication is recorded as such; it is
