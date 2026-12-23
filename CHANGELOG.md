@@ -36,6 +36,31 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.61.0](https://github.com/intigraph/shantytown/compare/v0.60.3...v0.61.0) (2026-12-23)
+
+
+### Features
+
+* **decisions:** execute signed choices and record their outcome ([#1544](https://github.com/intigraph/shantytown/issues/1544)) ([454b6f9](https://github.com/intigraph/shantytown/commit/454b6f9c239849ddbd49c53aa46b4f721d5f4346))
+* **ephemeral:** run a bound haul as one task job ([#1562](https://github.com/intigraph/shantytown/issues/1562)) ([57d8f24](https://github.com/intigraph/shantytown/commit/57d8f24fe3eff0fc0f33c2c7ba5bbb22f54d274e))
+* **fleet:** reclaim idle builds from completed jobs under disk pressure ([#1561](https://github.com/intigraph/shantytown/issues/1561)) ([d9aa351](https://github.com/intigraph/shantytown/commit/d9aa351b480eb147dcca4ddb01121ac0ab1f6eef))
+* **quipu:** group ephemeral request metrics by job kind ([#1554](https://github.com/intigraph/shantytown/issues/1554)) ([3627766](https://github.com/intigraph/shantytown/commit/362776626b7892db1748b5fd36adcc4273eb5780))
+* **spawn:** bound per-task context budgets by harness ([#1547](https://github.com/intigraph/shantytown/issues/1547)) ([0e52f59](https://github.com/intigraph/shantytown/commit/0e52f59b948d84b64b588c41a170c594faf18969))
+* **spawn:** raise Claude auto-compaction windows for per-job budgets ([#1549](https://github.com/intigraph/shantytown/issues/1549)) ([2563eac](https://github.com/intigraph/shantytown/commit/2563eac29ee4050d2158ea11ce965ab075957355))
+
+
+### Bug Fixes
+
+* **ci:** recognize pinned Forgejo failures beyond the default page ([#1548](https://github.com/intigraph/shantytown/issues/1548)) ([c2393ab](https://github.com/intigraph/shantytown/commit/c2393abd2090d830b2021a0855dfd9cd3a7b2fac))
+* **dispatch:** deliver task briefs and enforce read-only task jobs ([#1545](https://github.com/intigraph/shantytown/issues/1545)) ([e8a289e](https://github.com/intigraph/shantytown/commit/e8a289ef8ae2cd73b9e305039efffdc1c56b64c0))
+* **ephemeral:** bound launch deadlines and verify terminal evidence before cleanup ([#1550](https://github.com/intigraph/shantytown/issues/1550)) ([4ebf8e1](https://github.com/intigraph/shantytown/commit/4ebf8e143ae0cd49ab80fe628eb38356d4773162))
+* **ephemeral:** release usage holds after same-account Codex progress ([#1559](https://github.com/intigraph/shantytown/issues/1559)) ([05e1b9d](https://github.com/intigraph/shantytown/commit/05e1b9dbf7de3922bc6f469138b7633b7eb832fa))
+* **ephemeral:** requeue Codex jobs on terminal usage limits ([#1558](https://github.com/intigraph/shantytown/issues/1558)) ([0a265e8](https://github.com/intigraph/shantytown/commit/0a265e834def4c45eed0fdde111bb0fd707fb72a))
+* **queue:** prevent stale drains from taking over recovered claims ([#1553](https://github.com/intigraph/shantytown/issues/1553)) ([13da45f](https://github.com/intigraph/shantytown/commit/13da45fbba03a30eb8f2a2d0b29edf9f414576cf))
+* **refill:** drop unresolvable reservations and stop repeat idle notices ([#1555](https://github.com/intigraph/shantytown/issues/1555)) ([bdc43dc](https://github.com/intigraph/shantytown/commit/bdc43dc10265d59a3a9eec55df8d256498512c17))
+* **spawn:** check Forgejo push permission with job credentials ([#1556](https://github.com/intigraph/shantytown/issues/1556)) ([9cc8372](https://github.com/intigraph/shantytown/commit/9cc8372e6862384dc9090eb00bb98c5d0c582127))
+* **stats:** stream weekly job records and separate unattributed calls ([#1552](https://github.com/intigraph/shantytown/issues/1552)) ([af97a9e](https://github.com/intigraph/shantytown/commit/af97a9e759ae2ff836e3079200fd7c49c15ff430))
+
 ## [0.60.3](https://github.com/intigraph/shantytown/compare/v0.60.2...v0.60.3) (2026-12-22)
 
 
