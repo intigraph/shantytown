@@ -956,7 +956,8 @@ but the guard against that is now the test, not this sentence.
 The fifty-fifth command, **reclaim-builds**, gives administrators and leads a
 manual recovery path when cleanup stalls below the launch disk floor.
 Run `st fleet reclaim-builds --item ID --reason TEXT` to see paths, owners,
-allocated bytes and seconds past the idle period. Use an open item. Add
+allocated bytes (each inode counted once per target) and seconds past the idle
+period. Use an existing nonterminal item, including one in progress. Add
 `--apply` only after reviewing the plan. Each invocation computes a fresh plan.
 
 In `[ephemeral]`, set `build_root` to the absolute dedicated directory of routed
@@ -964,8 +965,11 @@ job Cargo targets on the disk watched by `disk_floor_gb`. An unset root disables
 recovery. The positive integer settings `build_idle_minutes` (30) and
 `build_stuck_minutes` (30) are additive for the first target. The idle period
 starts at the later of job completion and the newest write. Recovery stops at
-the floor plus `build_headroom_gb` (1 GiB). Linux process and mount information
-must be readable. Shared caches and worktrees are outside this command's scope.
+the floor plus `build_headroom_gb` (1 GiB). Linux mount information and process
+ownership must be readable. Visible process use blocks removal. Unreadable
+processes of other users are counted once per plan. Unidentified or potentially
+active job processes of the caller with unreadable state block removal.
+Skipped ledger records are summarized by reason. Shared caches and worktrees are outside this command's scope.
 
 Apply appends the plan and results to `reclaim-builds.jsonl` under the st root
 (mode 0600). Freed bytes measure the disk free-space change and can reflect

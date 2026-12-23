@@ -10,6 +10,9 @@ import pytest
 from shantytown import cli, config, disk, ephemeral as eph, reclaim_builds as rb
 
 
+REAL_PROCESSES = rb._processes
+
+
 def age(path):
     old = time.time() - 86400
     for p in [*path.rglob('*'), path]:
@@ -316,3 +319,130 @@ def test_new_process_after_plan(case, monkeypatch):
     finally:
         for stream in held:
             stream.close()
+
+
+def test_private_processes_and_visible_use(case, monkeypatch, capsys):
+    proc = case.root / 'proc'
+    foreign, own, reader = [proc / str(i) for i in range(1, 4)]
+    for p in (foreign, own, reader):
+        (p / 'fd').mkdir(parents=True)
+        (p / 'cwd').symlink_to('/')
+        (p / 'exe').symlink_to('/usr/bin/cargo')
+    original_stat = Path.stat
+    original_iter = Path.iterdir
+
+    def owner(path, **kwargs):
+        if path == foreign:
+            return SimpleNamespace(st_uid=0 if os.getuid() else 1)
+        return original_stat(path, **kwargs)
+
+    def descriptors(path):
+        if path in (foreign / 'fd', own / 'fd'):
+            raise PermissionError(path)
+        return original_iter(path)
+
+    monkeypatch.setattr(Path, 'stat', owner)
+    monkeypatch.setattr(Path, 'iterdir', descriptors)
+    monkeypatch.setattr(rb, '_processes', lambda: [foreign, own, reader])
+    case.apply = False
+    assert rb.command(case) != 0
+    assert f'unreadable process {own}' in capsys.readouterr().out
+    monkeypatch.setattr(rb, '_processes', lambda: [foreign, reader])
+    link = reader / 'fd/3'
+    link.symlink_to(case.path / 'debug/output')
+    assert rb.command(case) != 0
+    assert f'in use by {reader}' in capsys.readouterr().out
+    link.unlink()
+    assert rb.command(case) == 0
+    assert capsys.readouterr().out.count('unreadable foreign processes: 1') == 1
+
+
+def linked_output(path):
+    deps = path / 'debug/deps'
+    deps.mkdir()
+    (deps / 'output-copy').hardlink_to(path / 'debug/output')
+    age(path)
+
+
+def test_linked_output_removed(case):
+    linked_output(case.path)
+    assert rb.command(case) == 0
+    assert not case.path.exists()
+
+
+def allocated(path):
+    return sum(p.stat().st_blocks * 512 for p in [path, *path.rglob('*')]
+               if p.name != 'output-copy')
+
+
+def read_plan(capsys):
+    line, = [line for line in capsys.readouterr().out.splitlines() if line.startswith('plan ')]
+    return json.loads(line.removeprefix('plan '))
+
+
+def test_linked_output_counted_once(case, capsys):
+    linked_output(case.path)
+    case.apply = False
+    assert rb.command(case) == 0
+    assert read_plan(capsys)['bytes'] == allocated(case.path)
+
+
+def test_old_access_time(case, monkeypatch):
+    # Simulate a relatime update even on noatime test filesystems.
+    original = os.listdir
+
+    def listing(fd):
+        names = original(fd)
+        if isinstance(fd, int) and os.path.samestat(os.fstat(fd), case.path.stat()):
+            os.utime(fd, (time.time(), os.fstat(fd).st_mtime))
+        return names
+
+    monkeypatch.setattr(os, 'listdir', listing)
+    for directory in (case.path, case.path / 'debug'):
+        os.utime(directory, (1, directory.stat().st_mtime))
+    assert rb.command(case) == 0
+    assert not case.path.exists()
+
+
+@pytest.mark.parametrize('status', ['in_progress', 'blocked', 'deferred', 'in_review',
+                                    'awaiting_acceptance', 'hooked', 'unknown', None, 'tombstone'])
+def test_item_status(case, status):
+    case.status = status
+    refused = status in ('unknown', None, 'tombstone')
+    assert (rb.command(case) != 0) == refused
+    assert case.path.exists() == refused
+
+
+def test_untrusted_ledger_summary(case, capsys):
+    for i in range(2, 12):
+        path = case.job(i)
+        eph.record_path(case.root, path.name[:-13]).chmod(0o660)
+        if i != 11:
+            path.rename(case.root / path.name)
+    assert rb.command(case) == 0
+    out = capsys.readouterr().out
+    assert out.count('skipped 10 records: unsafe ledger record') == 1
+    assert 'eph-task-000002' not in out
+    assert path.name in out and path.exists() and not case.path.exists()
+
+
+def test_real_process_scan_recovery(case, monkeypatch, capsys):
+    monkeypatch.setattr(rb, '_processes', REAL_PROCESSES)
+    case.status = 'in_progress'
+    linked_output(case.path)
+    size = allocated(case.path)
+    os.utime(case.path, (1, case.path.stat().st_mtime))
+    case.apply = False
+    assert rb.command(case) == 0
+    assert case.path.exists() and not case.audit.exists() and not case.comments
+    assert read_plan(capsys)['bytes'] == size
+    case.apply = True
+    assert rb.command(case) == 0
+    assert not case.path.exists()
+    plan, result, final = map(json.loads, case.audit.read_text().splitlines())
+    assert plan['plan'][0]['bytes'] == result['bytes'] == size
+    assert result['status'] == 'removed' and result['path'] == str(case.path)
+    assert case.comments == [final['comment']]
+    assert result.pop('at') >= plan['at']
+    assert json.loads(case.comments[0].splitlines()[-1]) == result
+    assert 'Free bytes before 100, after 100' in case.comments[0]

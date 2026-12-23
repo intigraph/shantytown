@@ -1,9 +1,11 @@
 """Manual recovery of space from idle Cargo targets owned by finished jobs."""
 
+from collections import Counter
 from contextlib import contextmanager, ExitStack
 from functools import lru_cache
 import fcntl
 import hashlib
+from itertools import chain
 import json
 import math
 import os
@@ -15,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from . import config, disk, ephemeral as eph, event_cleanup, fleet_storage, session_budget, work_item
+from . import config, disk, ephemeral as eph, event_cleanup, fleet_storage, item_status, session_budget, work_item
 
 
 def require(condition, reason):
@@ -41,8 +43,8 @@ def _workspace_key(path, identity):
     return f'{project}-{key}'
 
 
-def _records(root):
-    for directory, filename in eph.ledger_entries(eph.ledger_dir(root), on_error=print):
+def _records(root, skipped):
+    for directory, filename in eph.ledger_entries(eph.ledger_dir(root), on_error=lambda reason: skipped.update([reason])):
         if not filename or not filename.startswith(eph.PREFIX) or not filename.endswith('.json'):
             continue
         name = filename[:-5]
@@ -53,12 +55,14 @@ def _records(root):
                 row = json.load(stream)
             require(isinstance(row, dict), 'invalid record')
         except (OSError, ValueError, eph.Refused) as exc:
-            print(f'skipped {filename}: {exc}')
-            row = {}
+            reason = str(exc) if isinstance(exc, eph.Refused) else type(exc).__name__
+            skipped[reason] += 1
+            yield name, None
+            continue
         yield name, row
 
 
-def _claims(root, builds, targets):
+def _claims(root, builds, targets, *, report=True):
     """A malformed record can block its own keys without poisoning other jobs."""
     claims = {target: [] for target in targets}
     protected = set()
@@ -82,7 +86,12 @@ def _claims(root, builds, targets):
     # Many retired workspaces share a checkout. Cache only within this pass
     # so the pre-delete scan still reads the current origin.
     origin = lru_cache(maxsize=None)(_origin)
-    for name, row in _records(root):
+    skipped = Counter()
+    for name, row in _records(root, skipped):
+        if row is None:
+            for target in clones.get(name, ()):
+                claims[target].append((name, None))
+            continue
         owner = row.get('name')
         owned = set(clones.get(name, ()))
         matches = owned.copy()
@@ -112,18 +121,21 @@ def _claims(root, builds, targets):
                         matches.add(key)
                         if path.name == name:
                             owned.add(key)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, eph.Refused) as exc:
-                print(f'skipped workspace key for {name}: {exc}')
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, eph.Refused):
+                skipped['workspace key unavailable'] += 1
         ended = row.get('ended_at')
         pid = row.get('pid')
         if not (valid and row.get('state') == eph.DONE and type(ended) in (float, int)
                 and 0 < ended <= time.time() and (pid is None or
                 type(pid) is int and 0 < pid < 2**31 and not eph._pid_alive(pid))):
             if not valid or row.get('state') not in (eph.LAUNCHING, eph.LIVE, eph.ENDING):
-                print(f'skipped {name}: invalid or unproven ended job')
+                skipped['invalid or unproven ended job'] += 1
             ended = None
         for target in matches:
             claims[target].append((name, ended if target in owned else None))
+    if report:
+        for reason, count in skipped.items():
+            print(f'skipped {count} records: {reason}')
     for target in protected.intersection(claims):
         claims[target] = [('protected workspace', None)]
     return claims
@@ -133,24 +145,47 @@ def _processes():
     return (p for p in Path('/proc').iterdir() if p.name.isdecimal())
 
 
-def _check_processes(path, ignored):
+def _check_processes(path, ignored, foreign=None):
+    manager = event_cleanup.user_manager_pid()
     for process in _processes():
         try:
-            if event_cleanup.quiescent_process(process, None):
-                continue
-            for link in (process / 'exe', *event_cleanup.process_links(process)):
+            owned = process.stat().st_uid == os.getuid()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if owned and (event_cleanup.is_user_manager(process, manager)
+                      or event_cleanup.quiescent_process(process, manager)):
+            continue
+        # Check every visible link even when another one is private.
+        unreadable = False
+        try:
+            for link in chain([process / 'exe'], event_cleanup.process_links(process)):
                 if (process.name in ('self', str(os.getpid())) and link.parent.name == 'fd'
                         and int(link.name) in ignored):
                     continue
                 try:
                     target = os.readlink(link).removesuffix(' (deleted)')
                 except FileNotFoundError:
-                    if link.parent.name == 'fd':
-                        continue
-                    raise
+                    if link.parent.name != 'fd':
+                        unreadable = True
+                    continue
+                except OSError:
+                    unreadable = True
+                    continue
                 require(not fleet_storage.in_use(path, {target}), f'in use by {process}')
-        except (FileNotFoundError, ProcessLookupError):
-            require(not process.exists(), f'unreadable process {process}')
+        except OSError:
+            unreadable = True
+        if unreadable:
+            try:
+                process.stat()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if not owned:
+                if foreign is not None:
+                    foreign.add(process.name)
+            else:
+                require(event_cleanup.process_exe(process) is not None
+                        and not event_cleanup.unreadable_blocks(process),
+                        f'unreadable process {process}')
 
 
 @contextmanager
@@ -175,7 +210,13 @@ def _entry(fd, name):
     return os.stat(name, dir_fd=fd, follow_symlinks=False)
 
 
-def _walk(fd, mount, locks, held, snapshot, prefix=(), *, remove=False):
+def _signature(meta):
+    # Listing can update atime, and unlinking a sibling name updates ctime.
+    return (stat.S_IFMT(meta.st_mode), meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns)
+
+
+def _walk(fd, mount, locks, held, snapshot, prefix=(), *, unlinked=None):
+    remove = unlinked is not None
     names = os.listdir(fd)
     if remove:
         # Keep the lock visible to competing builders until its siblings are gone.
@@ -190,13 +231,16 @@ def _walk(fd, mount, locks, held, snapshot, prefix=(), *, remove=False):
         meta = _entry(fd, name)
         require(meta.st_dev == device, 'cross-device entry')
         if remove:
-            require(snapshot.get(key) == meta, 'changed since inspection')
+            previous = snapshot.get(key)
+            require(previous is not None and _signature(previous) == _signature(meta)
+                    and previous.st_nlink - unlinked[meta.st_ino] == meta.st_nlink,
+                    'changed since inspection')
         else:
             snapshot[key] = meta
         if stat.S_ISDIR(meta.st_mode):
             with _directory(name, fd) as child:
-                require(os.fstat(child) == meta and _mount(child) == mount, 'nested mount or swap')
-                _walk(child, mount, locks, held, snapshot, key, remove=remove)
+                require(_signature(os.fstat(child)) == _signature(meta) and _mount(child) == mount, 'nested mount or swap')
+                _walk(child, mount, locks, held, snapshot, key, unlinked=unlinked)
             if remove:
                 require(os.path.samestat(meta, _entry(fd, name)), 'directory replaced')
                 os.rmdir(name, dir_fd=fd)
@@ -204,15 +248,17 @@ def _walk(fd, mount, locks, held, snapshot, prefix=(), *, remove=False):
             require(stat.S_ISREG(meta.st_mode), 'link or special file')
             if remove:
                 os.unlink(name, dir_fd=fd)
+                if meta.st_nlink > 1:
+                    unlinked[meta.st_ino] += 1
             elif name == '.cargo-lock':
                 lock = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
                 locks.callback(os.close, lock)
-                require(os.fstat(lock) == meta and _mount(lock) == mount, 'lock replaced')
+                require(_signature(os.fstat(lock)) == _signature(meta) and _mount(lock) == mount, 'lock replaced')
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 held.add(lock)
 
 
-def _inspect(parent, path, claims, policy, *, planned=None, first=False):
+def _inspect(parent, path, claims, policy, *, foreign=None, planned=None, first=False):
     require(len(claims) == 1, 'missing or ambiguous job')
     job, ended = claims[0]
     require(ended, f'{job} not proven ended')
@@ -228,13 +274,14 @@ def _inspect(parent, path, claims, policy, *, planned=None, first=False):
         require(eligible > 0, 'recent write or job end')
         if first:
             require(eligible >= policy.build_stuck_minutes * 60, 'cleaner no longer overdue')
+        blocks = {m.st_ino: m.st_blocks for m in chain([meta], snapshot.values())}
         row = dict(job=job, path=str(path), inode=meta.st_ino, eligible_seconds=int(eligible),
-                   bytes=sum(m.st_blocks * 512 for m in [meta, *snapshot.values()]))
-        _check_processes(path, held)
-        require(meta == _entry(parent, path.name), 'target changed')
+                   bytes=sum(blocks.values()) * 512)
+        _check_processes(path, held, foreign)
+        require(_signature(meta) == _signature(_entry(parent, path.name)), 'target changed')
         if planned:
             require(all(row[k] == planned[k] for k in ('inode', 'job', 'bytes')), 'plan changed')
-            _walk(fd, mount, locks, held, snapshot, remove=True)
+            _walk(fd, mount, locks, held, snapshot, unlinked=Counter())
             require(os.path.samestat(meta, _entry(parent, path.name)), 'target replaced')
             os.rmdir(path.name, dir_fd=parent)
         return row
@@ -283,7 +330,7 @@ def _apply(a, actor, tracker, policy, parent, plan, before):
             try:
                 require(not stop, 'recovery stopped')
                 with eph.lock(root):
-                    claims = _claims(root, path.parent, [path.name])
+                    claims = _claims(root, path.parent, [path.name], report=False)
                     current = _free(policy, root, parent)
                     if current >= (limit if started else policy.disk_floor_gb * disk.GB):
                         stop = True
@@ -338,7 +385,8 @@ def command(a):
         eph.authority(actor, lambda name: cli._registry(a).get(name).role, admit=eph.JOB_MANAGERS)
         require(a.reason.strip(), 'empty reason')
         tracker = cli._tracker(a)
-        require(work_item.exact(tracker, a.item).status == 'open', 'open item required')
+        require(work_item.exact(tracker, a.item).status in item_status.NONTERMINAL,
+                'nonterminal item required')
         builds = Path(policy.build_root)
         require(builds.is_absolute() and builds.parent != builds and builds.resolve(strict=True) == builds,
                 'configure a real, dedicated ephemeral build_root')
@@ -348,11 +396,14 @@ def command(a):
             require(before < policy.disk_floor_gb * disk.GB, 'free space at or above launch floor')
             print(f'free bytes {before}, floor {policy.disk_floor_gb * disk.GB}')
             plan = []
+            foreign = set()
             for name, claims in _claims(root, builds, sorted(os.listdir(parent))).items():
                 try:
-                    plan.append(_inspect(parent, builds / name, claims, policy))
+                    plan.append(_inspect(parent, builds / name, claims, policy, foreign=foreign))
                 except (eph.Refused, OSError) as exc:
                     print(f'skipped {name}: {exc}')
+            if foreign:
+                print(f'unreadable foreign processes: {len(foreign)}')
             plan.sort(key=lambda r: -r['eligible_seconds'])
             require(plan and plan[0]['eligible_seconds'] >= policy.build_stuck_minutes * 60,
                     f'no eligible target overdue by {policy.build_stuck_minutes} minutes')
