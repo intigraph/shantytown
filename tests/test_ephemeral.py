@@ -6435,3 +6435,79 @@ def test_bound_haul_refusal(bound_store, reason, monkeypatch, capsys):
     assert _bound_spawn(root, *args) == cli.REFUSED
     assert not launched
     assert reason in capsys.readouterr().err.lower()
+
+
+def test_bound_haul_claude_oversized_and_death(bound_store, claude_window, monkeypatch):
+    from dataclasses import replace
+    root, panes, launched, sd = bound_store
+    sd.data["plan"].update(harness="claude", window_k=800)
+    with (root / "shantytown.toml").open("a") as f:
+        f.write("[ephemeral.max_context_k_override]\nclaude = 800\n")
+    text = "larger than prompt " * 2000 + "last line"
+    sd.items["it-a"] = replace(sd.items["it-a"], description=text)
+    panes.behaviour["during"] = lambda a: pytest_assert_started(sd)
+    assert _bound_spawn(root) == cli.OK
+    rec, = eph.live(root)
+    assert rec["priority"] == 0 and len(launched) == 1
+    assert rec["autocompact_k"] == 900 and rec["max_context_k"] == 800
+    assert eph.task_holders(root, "it-b")
+    path = rec["bound_haul"]["file"]
+    assert path in eph.prompt(rec) and text in Path(path).read_text()
+    assert not any(c[0] == "update" for c in sd.calls)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _st(root, "--stop", rec["name"])
+    assert sd.calls[-1] == ("finish", "--job", rec["name"], "--state", "handed-off",
+                            "--reason", "failing", "--actuals-file", sd.calls[-1][-1])
+    assert [m["outcome"] for m in sd.actuals["members"]] == ["not-started"] * 2
+    assert not eph.task_holders(root, "it-b")
+
+
+def pytest_assert_started(sd):
+    assert sd.calls[-1][0] == "start"
+
+
+def test_bound_haul_member_results(bound_store, monkeypatch):
+    from dataclasses import replace
+    from shantytown import bound_haul
+    root, panes, _, sd = bound_store
+    sd.items["it-b"] = replace(sd.items["it-b"], open_blockers=("it-a",))
+    sd.items["it-c"] = replace(sd.items["it-a"], id="it-c", title="Independent")
+    sd.data["members"].append(dict(id="it-c", position=3))
+    assert _bound_spawn(root) == cli.OK
+    rec, = eph.live(root)
+    panes.verified_actor = rec["name"]
+    comments = []
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor: lambda k, b: comments.append((k, b)))
+    tokens = iter([100, 300, 500, 700])
+    monkeypatch.setattr(bound_haul, "measure", lambda *args: next(tokens))
+
+    def member(key, *args):
+        return _st(root, "--report", "--member", key, *args)
+
+    assert member("it-c", "--begin-member") == cli.REFUSED
+    assert member("it-a", "--begin-member") == cli.OK
+    assert member("it-a", "--verdict", "failed", "--summary", "red -> still red") == cli.OK
+    assert member("it-b", "--begin-member") == cli.REFUSED
+    assert member("it-c", "--begin-member") == cli.OK
+    done = ("--verdict", "done", "--summary", "missing -> fixed")
+    assert member("it-c", *done) == cli.REFUSED
+    import subprocess
+    subprocess.run(["git", "-C", rec["workspace"], "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "--allow-empty", "-m", "fix(example): complete independent work"], check=True)
+    assert member("it-c", *done) == cli.OK
+    assert [c[1] for c in sd.calls if c[0] == "update"] == ["it-a", "it-c"]
+    assert [key for key, _ in comments] == ["it-a", "it-b", "it-c"]
+    assert "still red" in comments[0][1] and "blocked" in comments[1][1]
+    rec = eph.read(root, rec["name"])
+    url = "https://example.org/o/n/pull/1"
+    rec["publication"] = dict(verified=True, url=url, pr=1)
+    with eph.lock(root):
+        eph.write(root, rec)
+    monkeypatch.setattr(eph, "detached_teardown", lambda *args: None)
+    assert _st(root, "--report", *done) == cli.OK
+    assert sd.actuals["pr_urls"] == [url]
+    assert sd.actuals["members"] == [
+        dict(id="it-a", outcome="failed", context_before=100, context_after=300),
+        dict(id="it-b", outcome="blocked"),
+        dict(id="it-c", outcome="done", context_before=500, context_after=700)]
+    assert any(k == "it-c" and url in b for k, b in comments)
