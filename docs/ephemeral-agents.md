@@ -3255,7 +3255,8 @@ only `id` and `revision`. Its producer hashes
 `chaski.ready-haul/v1\n<haul>|<revision>|<id>:<revision>,<id>:<revision>,…`
 as UTF-8 without a trailing newline. The drain reads `sd ready --hauls --json`
 for each grouped action and again before start. The haul and every member must
-pass the pick rules in the same repository. One ticket reserves them together
+pass the pick rules in the same repository. A member may be blocked by earlier
+members of its own haul, never by anything else. One ticket reserves them together
 and pins the plan. The drain skips the queue comment to preserve the revision.
 Replaying an admitted event after handoff cannot reclaim the released members.
 

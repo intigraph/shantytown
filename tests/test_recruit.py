@@ -1007,7 +1007,7 @@ def test_grouped_ready_requires_complete_list(monkeypatch):
     monkeypatch.setattr(tracker, "_bd", read)
     status, body = 0, json.dumps([row("it-a")])
     assert recruit.grouped_ready(tracker) == [row("it-a")]
-    assert calls == [("ready", "--hauls", "--json")]
+    assert calls == [("ready", "--hauls", "--json", "--limit", "0")]
     for status, body in [(9, "[]"), (0, ""), (0, '{"issues":[]}'), (0, "[null]"),
                          (0, '[{"id":"it-a","issue_type":"haul"}]')]:
         with pytest.raises((RuntimeError, ValueError)):

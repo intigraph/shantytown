@@ -239,6 +239,30 @@ def test_alert_replay_after_archive_reaches_existing_job(codex_store, monkeypatc
     assert len(env.launched) == 1 and not eph.tickets(env.root)
 
 
+@pytest.mark.parametrize('answer', ['failed', 'absent', 'member'])
+def test_ready_hauls_never_gate_alert_triage(codex_store, monkeypatch, tmp_path, answer):
+    env = _alert_drain_env(codex_store, monkeypatch, tmp_path)
+    path = env.root / 'shantytown.toml'
+    path.write_text(path.read_text() + '\n[ephemeral.pool]\nready_hauls = true\n')
+    row = dict(id='it-1', issue_type='task')
+    haul = dict(id='it-h', issue_type='haul', bound_members=[row, dict(row, id='it-2')])
+
+    def ready():
+        if answer == 'failed':
+            raise RuntimeError('grouped read failed')
+        return [haul] if answer == 'member' else []
+
+    monkeypatch.setattr(cli._tracker(None), 'ready_hauls', ready, raising=False)
+    restore = _hold_capacity(monkeypatch)
+    assert _st(env.root, *env.args) == cli.OK
+    ticket, = eph.tickets(env.root)
+    restore()
+    assert _st(env.root, *env.args) == cli.OK
+    job, = eph.records(env.root)
+    assert job['job'] == 'triage' and job['ticket'] == ticket['id']
+    assert len(env.launched) == 1 and not eph.tickets(env.root)
+
+
 @pytest.mark.parametrize('case', ['closed', 'missing', 'stale', 'rechecked'])
 def test_queued_alert_ticket_drop_releases_intent(codex_store, monkeypatch, tmp_path, case):
     import time

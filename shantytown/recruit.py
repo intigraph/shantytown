@@ -580,6 +580,31 @@ def grouped_ready(tracker):
     return rows
 
 
+def _clear_earlier_blockers(member, earlier):
+    """The member without blockers this same job finishes first, or None if UNKNOWN.
+
+    A chained haul is valid work. Treating its internal edge as an ordinary
+    blocker supersedes the event, so the haul would never be recruited. Any
+    outside blocker leaves the row unchanged for the ordinary check to refuse.
+    """
+    named = set()
+    for key in ("open_blockers", "blocked_by"):
+        value = member.get(key) or []
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            return None
+        named.update(value)
+    if not named or named - set(earlier):
+        return member
+    count = member.get("blocked_count")
+    if count is not None and (type(count) is not int or count != len(named)):
+        return None
+    cleared = {k: v for k, v in member.items()
+               if k not in ("open_blockers", "blocked_by", "blocked_count")}
+    if cleared.get("status") == "blocked":
+        cleared["status"] = "open"
+    return cleared
+
+
 def _haul_check(ev, row, state, stopped):
     from .priority_advisory import priority
     from .refill import ordered
@@ -597,7 +622,11 @@ def _haul_check(ev, row, state, stopped):
             return "superseded", "bound member identity or revision changed"
     if priority(row) != priority(members[0]) or row.get("rank") != members[0].get("rank"):
         return "pending", "first member order UNKNOWN"
-    for candidate in (row, *members):
+    ids = [m["id"] for m in members]
+    cleared = [_clear_earlier_blockers(m, ids[:i]) for i, m in enumerate(members)]
+    if None in cleared:
+        return "pending", "bound member blockers UNKNOWN"
+    for candidate in (row, *cleared):
         labels = candidate.get("labels")
         if (not isinstance(labels, list) or not all(isinstance(v, str) for v in labels)
                 or [v for v in labels if v.startswith(("repo:", "project:"))] != ["repo:" + ev["repo"]]

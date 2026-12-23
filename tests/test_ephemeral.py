@@ -7361,3 +7361,59 @@ def test_ready_haul_no_ticket_when_unproved(ready_haul, monkeypatch, reason):
     assert not eph.tickets(root)
     if reason == "off":
         assert not sd.calls
+
+
+@pytest.mark.parametrize("fields", [dict(open_blockers=["it-a"]), dict(blocked_by=["it-a"]),
+                                    dict(status="blocked", open_blockers=["it-a"],
+                                         blocked_by=["it-a"], blocked_count=1)])
+def test_ready_haul_recruits_chained_members(ready_haul, fields):
+    from dataclasses import replace
+    root, launched, sd, deliver = ready_haul
+    sd.rows[0]["bound_members"][1].update(fields)
+    sd.items["it-b"] = replace(sd.items["it-b"], open_blockers=("it-a",),
+                               status=fields.get("status", "open"))
+    assert deliver()
+    ticket, = eph.tickets(root)
+    assert ticket["bound_members"] == ["it-a", "it-b"]
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 1 and [c[0] for c in sd.calls].count("start") == 1
+
+
+@pytest.mark.parametrize("index,fields,verdict", [
+    (0, dict(open_blockers=["it-b"]), "superseded"),  # a later member cannot clear it
+    (1, dict(open_blockers=["it-b"]), "superseded"),
+    (1, dict(open_blockers=["it-a", "it-z"]), "superseded"),
+    (1, dict(open_blockers=["it-a"], blocked_by=["it-z"]), "superseded"),
+    (1, dict(blocked_count=1), "superseded"),
+    (1, dict(open_blockers=["it-a"], labels=["repo:o/n", "blocked:human"]), "superseded"),
+    (1, dict(open_blockers=["it-a"], blocked_count=2), "pending"),
+    (1, dict(open_blockers="it-a"), "pending"),
+])
+def test_ready_haul_refuses_other_blockers(ready_haul, index, fields, verdict):
+    from shantytown import pr_events as pe, recruit
+    root, launched, sd, deliver = ready_haul
+    row = sd.rows[0]
+    members = [dict(id=m["id"], revision=m["revision"]) for m in row["bound_members"]]
+    ev = dict(item="it-h", revision=3, repo="o/n", bound_members=members,
+              event_id=pe.ready_haul_id("it-h", 3, members))
+    state = recruit.State(pr_heads={"o/n": []})
+    assert recruit.ready_work_check(ev, sd.rows, state, set(), ready_hauls=True) is None
+    row["bound_members"][index].update(fields)
+    assert recruit.ready_work_check(ev, sd.rows, state, set(), ready_hauls=True)[0] == verdict
+    deliver()
+    assert not eph.tickets(root) and not launched
+
+
+@pytest.mark.parametrize("case", ["ready", "member", "unknown"])
+def test_queued_pool_task_needs_independent_readiness(ready_haul, case):
+    from shantytown.recruit import REQUESTER
+    root, launched, sd, _ = ready_haul
+    req = eph.Request("task", "it-b", repo="o/n", harness="codex")
+    eph.enqueue(root, eph.ticket_for(req, harness="codex", priority=1, requester=REQUESTER,
+                                     now=time.time()))
+    if case == "ready":
+        sd.rows = [sd.rows[0]["bound_members"][1]]
+    elif case == "unknown":
+        sd.rows = None
+    _st(root, "--drain")
+    assert len(launched) == (case == "ready")

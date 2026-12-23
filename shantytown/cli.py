@@ -6839,7 +6839,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 a.priority = a._bound_first.priority
             elif (ticket or {}).get("bound_members") or "ready_haul" in (ticket or {}):
                 raise eph.Refused("queued bound haul identity unproved")
-            elif policy.ready_hauls and ticket and ticket.get("requester") == pool_requester:
+            elif (req.job == "task" and policy.ready_hauls and ticket
+                  and ticket.get("requester") == pool_requester):
+                # Alert triage shares this requester. Its item need not be
+                # ready work, and refusing here would drop the alert's ticket.
                 from . import recruit
                 try:
                     ready = recruit.grouped_ready(_spawn_reader(a))

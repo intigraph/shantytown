@@ -873,7 +873,7 @@ class SdTracker(BrTracker):
         return self._proof
 
     def ready_hauls(self):
-        result = self._bd("ready", "--hauls", "--json")
+        result = self._bd("ready", "--hauls", "--json", "--limit", "0")
         if result.returncode:
             raise RuntimeError(f"sd ready --hauls exited {result.returncode}")
         rows = json.loads(result.stdout)
