@@ -592,24 +592,31 @@ def terminal_triage(job: dict) -> bool:
         "startup delivery failed", "startup-delivery failure"))
 
 
-def _retryable_triage(job: dict) -> bool:
-    """Only finished unsuccessful work shares the triage re-offer allowance."""
+def unsuccessful(job: dict) -> bool:
+    """A finished job that ran, did not succeed and was not refused by policy."""
     from . import ephemeral as eph
     result = job.get("result") or {}
     verdict, cause = result.get("verdict"), result.get("cause")
     # Launch failures already have their own bounded admission handling.
-    return (job.get("job") == "triage" and job.get("state") == eph.DONE
+    return (job.get("state") == eph.DONE
             and not terminal_triage(job)
             and cause not in ("launch refused", "launch failed", "launch requeued")
             and (verdict in ("blocked", "failed")
                  or (verdict is None and cause == "timeout")))
 
 
+def _retryable_triage(job: dict) -> bool:
+    """Only finished unsuccessful work shares the triage re-offer allowance."""
+    return job.get("job") == "triage" and unsuccessful(job)
+
+
 def blocked_triage_caps(jobs: list[dict]) -> set[tuple[str, int, str]]:
-    """Three re-offers after the initial admission, shared by all reasons."""
+    """Three re-offers after the initial admission, shared by all reasons. A
+    conflict repair that completed without a push uses one of them too."""
     from collections import Counter
+    from .repair_retry import spent_conflict
     counts = Counter((j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
-                     if _retryable_triage(j))
+                     if _retryable_triage(j) or spent_conflict(j))
     return {head for head, count in counts.items() if count >= 4}
 
 
@@ -722,11 +729,14 @@ def refusal_notice(ev: dict, label: str, why: str) -> tuple[str, str]:
     return "spawn-refused:" + digest[:40], text
 
 
-def first_refused(root) -> dict[str, float]:
-    """event_id -> when it was first left pending, the clock PENDING_TTL_S runs on."""
+def first_refused(root, after: dict[str, float] | None = None) -> dict[str, float]:
+    """event_id -> when it was first left pending, the clock PENDING_TTL_S runs on.
+    `after` starts an id's clock again: an extra repair must not inherit the
+    wait of the attempt before it, and expire at its first hold."""
     out: dict[str, float] = {}
     for r in _ledger(root):
-        if r.get("outcome") in {"refused", "arm-unverified"} and isinstance(r.get("at"), (int, float)):
+        if (r.get("outcome") in {"refused", "arm-unverified"} and isinstance(r.get("at"), (int, float))
+                and r["at"] > (after or {}).get(r["event_id"], float("-inf"))):
             out.setdefault(r["event_id"], r["at"])
     return out
 
@@ -982,7 +992,8 @@ def landing_repairs(settled, heads):
     return repairs
 
 
-def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage=False, execution=None) -> None:
+def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage=False, execution=None,
+           retry_of: str | None = None) -> None:
     """Append-only, one line per settled event: a crash mid-drain loses at most
     the line being written, and the event is offered again next drain."""
     p = ledger_path(root)
@@ -1016,6 +1027,8 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "", *, triage
         rec["triage"] = True
     if execution is not None:
         rec["auto_merge_execution"] = execution
+    if retry_of:
+        rec["retry_of"] = retry_of      # the ended job this extra attempt follows
     if detail:
         rec["detail"] = detail[:300]
     with open(p, "a") as fh:

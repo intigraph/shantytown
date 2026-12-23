@@ -1096,6 +1096,32 @@ Each PR head gets at most three unsuccessful re-offers after its initial triage.
 After the fourth unsuccessful result, fresh eligible discovery settles it with
 `retry cap reached`. Changing repair reasons or failing-check sets does not
 reset the cap; a new head has its own allowance.
+
+A repair can also end and change nothing. The drain offers it **one** more time
+per forge, repository, PR, head and step, for a `task` / `ci-red` fix and for a
+`triage` / `pr-dirty` conflict repair that completed. Every item must hold:
+
+- exactly one finished, fully torn-down job matches the event, and it is the
+  newest; a hand-started job for the same step makes the match ambiguous;
+- the record proves the job left the PR at its launch head. A task needs its end
+  publication at that head. A triage needs `teardown_publication` with state
+  `skipped`, which teardown records before it disposes of the checkout: the
+  checkout was clean and still at the leased launch head. That says teardown
+  published nothing, not that the job never pushed;
+- no push, publication refusal, failed or uncertain publication, or receipt
+  merge error is recorded;
+- the PR is open at that head, and the required check is still red or the
+  conflict still stands, read now;
+- no hold, live job, queued ticket, review cap or spawn guard refuses it. A
+  blocked task still holds its item for the usual window.
+
+Anything unread or missing means no retry, so jobs that ended before
+`teardown_publication` existed are never retried this way. A completed conflict
+repair without a push counts as one of the head's triages, so it cannot add a
+fourth re-offer. The ledger marks the extra attempt with `retry_of`; duplicate
+events and restarts cannot repeat it. When the repairs are used up and the head
+still needs one, the administrator gets one `repair-exhausted` event.
+
 Policy or publication refusals are terminal at the same head, including when a
 later startup delivery fails. A changed head gets a fresh allowance. A recoverable
 hold can still clear through ordinary fresh discovery. Blocked repairs retain a

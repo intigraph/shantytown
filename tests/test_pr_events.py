@@ -1631,7 +1631,7 @@ def test_discovered_red_reaches_inbox_before_unrelated_admissions(store, tmp_pat
     receipts = []
     deliver = inbox.deliver_once
 
-    def hold(a, pe, ev, info):
+    def hold(a, pe, ev, info, **_):
         nonlocal elapsed
         if ev["pr"] != 7:
             elapsed += 90
