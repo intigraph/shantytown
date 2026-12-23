@@ -647,11 +647,13 @@ def _publish_task_order(root, conn, payload, agent, capture_ok):
         print("task-order projection UNKNOWN", file=sys.stderr)
 
 
-def last_activity(root: Path, *, kind: str | None = None) -> dict[str, float] | None:
+def last_activity(root: Path, *, kind: str | None = None,
+                  until: float | None = None) -> dict[str, float] | None:
     """{agent: newest event ts} from the store, READ-ONLY. None when there is no
     store or it cannot be read: "no evidence of activity" is not "idle", and a
     caller must be able to tell the two apart (aegis-68j0ys, the firing layer).
-    An optional kind restricts evidence to that event, such as an actual Stop.
+    An optional kind restricts evidence to that event, such as an actual Stop, and
+    `until` ignores anything newer, such as an event whose hooks may still be running.
     """
     p = Path(root) / "stats.sqlite"
     if not p.is_file():
@@ -659,12 +661,11 @@ def last_activity(root: Path, *, kind: str | None = None) -> dict[str, float] | 
     try:
         conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=3)
         try:
-            if kind is None:
-                rows = conn.execute("SELECT agent, MAX(ts) FROM events GROUP BY agent").fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT agent, MAX(ts) FROM events WHERE kind=? GROUP BY agent",
-                    (kind,)).fetchall()
+            where = [("kind=?", kind)] * (kind is not None) + [("ts<=?", until)] * (until is not None)
+            sql = "SELECT agent, MAX(ts) FROM events"
+            if where:
+                sql += " WHERE " + " AND ".join(clause for clause, _ in where)
+            rows = conn.execute(sql + " GROUP BY agent", [v for _, v in where]).fetchall()
         finally:
             conn.close()
     except sqlite3.Error:
