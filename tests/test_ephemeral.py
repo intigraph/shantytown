@@ -6311,11 +6311,14 @@ def test_usage_limit_drain_preserves_attempt_and_priority(store, monkeypatch):
     assert replacement["priority"] == 0
 
 
-@pytest.mark.parametrize("unsafe", ["hardlink", "symlink", "foreign", "invalid", "mismatch"])
-def test_spawn_floor_skips_unsafe_and_repairs_legacy(tmp_path, monkeypatch, capsys, unsafe):
-    from shantytown import disk, event_cleanup, fleet_storage
+@pytest.mark.parametrize("unsafe", ["hardlink", "symlink", "foreign", "invalid", "mismatch", "denied"])
+def test_spawn_floor_skips_unsafe_and_repairs_legacy(store, tmp_path, monkeypatch, capsys, unsafe):
+    from shantytown import event_cleanup, fleet_storage
 
-    root = tmp_path / "state"
+    root, _, launched = store
+    with (root / "shantytown.toml").open("a") as config_file:
+        config_file.write("disk_floor_gb = 50\n")
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
     names = ["eph-task-first", "eph-task-old", "eph-task-next"]
     for i, name in enumerate(names):
         tree = tmp_path / name
@@ -6338,6 +6341,14 @@ def test_spawn_floor_skips_unsafe_and_repairs_legacy(tmp_path, monkeypatch, caps
                 return types.SimpleNamespace(st_mode=meta.st_mode, st_nlink=1, st_uid=os.geteuid() + 1)
             return meta
         monkeypatch.setattr(os, "fstat", foreign_stat)
+    elif unsafe == "denied":
+        chmod, inode = os.fchmod, bad.stat().st_ino
+
+        def deny_repair(fd, mode):
+            if os.fstat(fd).st_ino == inode:
+                raise PermissionError
+            return chmod(fd, mode)
+        monkeypatch.setattr(os, "fchmod", deny_repair)
     elif unsafe == "invalid":
         bad.write_text("{")
     else:
@@ -6354,15 +6365,15 @@ def test_spawn_floor_skips_unsafe_and_repairs_legacy(tmp_path, monkeypatch, caps
     monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: None)
     monkeypatch.setattr(eph, "SWEEP_BATCH", 1)
     monkeypatch.setattr(eph, "PRESSURE_BATCH", 2)
-    monkeypatch.setattr(disk.shutil, "disk_usage",
-                        lambda p: types.SimpleNamespace(free=disk.GB, total=500 * disk.GB))
-    policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
-    cli._spawn_floor_reap(types.SimpleNamespace(root=root), policy)
+    _disk(monkeypatch, 10)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2") == cli.OK
+    captured = capsys.readouterr()
+    assert "QUEUED q-" in captured.out and "disk below floor: 10G free" in captured.out
+    assert not launched and len(eph.tickets(root)) == 1
     assert touched == names[1:]
     assert bad.read_bytes() == before and bad.stat().st_mode & 0o022 == 0o022
     assert not legacy.stat().st_mode & 0o022
     assert json.loads(good.read_text())["last_reap_at"]
-    assert disk.read(policy, root).state == disk.LOW
-    lines = capsys.readouterr().err.splitlines()
+    lines = captured.err.splitlines()
     assert sum(bad.name in line and "skipped" in line for line in lines) == 1
     assert sum(legacy.name in line and "repaired" in line for line in lines) == 1
