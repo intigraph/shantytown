@@ -1436,6 +1436,17 @@ def read_ticket(root, tid: str) -> dict | None:
         return None
 
 
+def owns_claim(root, ticket: dict) -> bool:
+    """Caller holds lock() through reservation or cleanup.
+
+    A slow drain can resume after recovery, even in the same process and
+    clock tick. The ticket ID survives that handoff, the claim ID must not.
+    """
+    current = read_ticket(root, ticket["id"])
+    return bool(current and current["state"] == CLAIMED and ticket.get("claim_id")
+                and current.get("claim_id") == ticket["claim_id"])
+
+
 def settle(root, tid: str) -> None:
     """The ticket became a ledger record. Caller holds lock() and has just
     written that record with rec["ticket"] = tid."""
@@ -1760,7 +1771,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             lines.append(f"{t['id']}: item {t['item']} state unknown; kept queued")
             continue
         claimed = dict(t, state=CLAIMED, claimed_by=os.getpid() if pid is None else pid,
-                       claimed_at=now)
+                       claimed_at=now, claim_id=secrets.token_hex(16))
         _put(root, claimed)
         return claimed, lines
     return None, lines
