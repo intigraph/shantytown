@@ -117,6 +117,8 @@ def test_publication_uses_selected_root_not_ambient_policy(tmp_path, monkeypatch
     monkeypatch.setattr(publication_text, "policy", lambda: pytest.fail("ambient root used"))
     req = eph.Request("task", "it-1", repo="o/n", forge="forgejo")
     api = lambda path: {"full_name": "o/n", "private": False, "internal": False}
+    monkeypatch.setattr(pre, "_forgejo_writer_target",
+                        lambda *a: dict(api(""), permissions={"push": True}))
     assert pre.publication_readiness(req, api=api, root=tmp_path) == ("", None)
     (tmp_path / "shantytown.toml").write_text("broken config = [")
     reason, unknown = pre.publication_readiness(req, api=lambda p: pytest.fail("forge before config"), root=tmp_path)
