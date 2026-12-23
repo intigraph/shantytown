@@ -375,6 +375,38 @@ def closed_statuses(proof, identifiers, *, timeout: int = 30) -> dict[str, bool 
     return verdicts
 
 
+@declared_read_operation("item-revisions")
+def item_revisions(proof, identifiers, *, timeout: int = 30) -> dict[str, int]:
+    """Native revisions of exact items, one query per 50. Raises when unreadable.
+
+    An item that is absent, ambiguous or without an integer revision is left
+    out: the caller then has no proof it is unchanged and must read it exactly.
+    """
+    targets = list(dict.fromkeys(identifiers))
+    graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
+    revisions = {}
+    for offset in range(0, len(targets), 50):
+        batch = targets[offset:offset + 50]
+        # Bind each subject in its own branch, as present_items does: a
+        # VALUES-bound subject was measured hundreds of times slower.
+        branches = [
+            f"{{ GRAPH {_iri(graph)} {{ {_iri(SEEDS + 'item/' + quote(identifier, safe=''))} "
+            f"<{SCHEMA}version> ?revision }} BIND({json.dumps(identifier)} AS ?requested) }}"
+            for identifier in batch for graph in graphs]
+        rows = _query(proof, "SELECT ?requested ?revision WHERE { "
+                      + " UNION ".join(branches) + " } LIMIT 1000", timeout)["rows"]
+        if len(rows) >= 1000:
+            raise ValueError("revision batch row budget reached")
+        found = {}
+        for row in rows:
+            if row.get("requested") not in batch:
+                raise ValueError("unexpected revision batch identity")
+            found.setdefault(row["requested"], []).append(row.get("revision"))
+        revisions.update({identifier: values[0] for identifier, values in found.items()
+                          if len(values) == 1 and type(values[0]) is int})
+    return revisions
+
+
 #: Rows one open-children batch may return. A batch that reaches it may have
 #: been cut short, so every parent in it is UNKNOWN rather than undercounted.
 CHILD_ROW_LIMIT = 500
