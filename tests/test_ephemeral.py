@@ -6378,7 +6378,7 @@ def bound_store(store, monkeypatch):
         def show_with_comments(self, key):
             return self.items[key], dict(id=key, comments=[], acceptance_criteria="Accept " + key)
 
-        def show(self, key):
+        def get(self, key):
             return self.items[key]
 
         def haul(self, verb, key, *args):
@@ -6445,7 +6445,10 @@ def test_bound_haul_claude_oversized_and_death(bound_store, claude_window, monke
         f.write("[ephemeral.max_context_k_override]\nclaude = 800\n")
     text = "larger than prompt " * 2000 + "last line"
     sd.items["it-a"] = replace(sd.items["it-a"], description=text)
-    panes.behaviour["during"] = lambda a: pytest_assert_started(sd)
+    def check_started(a):
+        assert sd.calls[-1][0] == "start"
+
+    panes.behaviour["during"] = check_started
     assert _bound_spawn(root) == cli.OK
     rec, = eph.live(root)
     assert rec["priority"] == 0 and len(launched) == 1
@@ -6462,10 +6465,6 @@ def test_bound_haul_claude_oversized_and_death(bound_store, claude_window, monke
     assert not eph.task_holders(root, "it-b")
 
 
-def pytest_assert_started(sd):
-    assert sd.calls[-1][0] == "start"
-
-
 def test_bound_haul_member_results(bound_store, monkeypatch):
     from dataclasses import replace
     from shantytown import bound_haul
@@ -6478,6 +6477,12 @@ def test_bound_haul_member_results(bound_store, monkeypatch):
     panes.verified_actor = rec["name"]
     comments = []
     monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor: lambda k, b: comments.append((k, b)))
+    children = []
+    def create(current, body):
+        children.append(current["item"])
+        return "it-result"
+
+    monkeypatch.setattr(cli, "_spawn_result_evidence", lambda a: create)
     tokens = iter([100, 300, 500, 700])
     monkeypatch.setattr(bound_haul, "measure", lambda *args: next(tokens))
 
@@ -6497,9 +6502,12 @@ def test_bound_haul_member_results(bound_store, monkeypatch):
     assert member("it-c", *done) == cli.OK
     assert [c[1] for c in sd.calls if c[0] == "update"] == ["it-a", "it-c"]
     assert [key for key, _ in comments] == ["it-a", "it-b", "it-c"]
+    assert children == ["it-a", "it-b", "it-c"]
     assert "still red" in comments[0][1] and "blocked" in comments[1][1]
     rec = eph.read(root, rec["name"])
     url = "https://example.org/o/n/pull/1"
+    from shantytown import task_checkpoint
+    monkeypatch.setattr(task_checkpoint, "preserve", lambda *args, **kwargs: None)
     rec["publication"] = dict(verified=True, url=url, pr=1)
     with eph.lock(root):
         eph.write(root, rec)

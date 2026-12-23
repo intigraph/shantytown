@@ -2,6 +2,7 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+import os
 import tempfile
 
 from . import ephemeral as eph
@@ -119,10 +120,23 @@ def measure(root, rec):
     from . import context_hint, context_spend
     observation = context_hint._load(Path(root) / "context_budget" / (rec["name"] + ".json"))
     payload = observation.get("payload") or {}
-    if (observation.get("at", 0) >= rec["spawned_at"] and payload.get("session_id")
-            and payload.get("transcript_path")):
-        reading = context_spend.read(payload["transcript_path"], rec["max_context_k"] * 1000)
-        return reading.consumed
+    try:
+        if (observation.get("at", 0) >= rec["spawned_at"] and payload.get("session_id")
+                and payload.get("transcript_path")):
+            return context_spend.read(payload["transcript_path"], rec["max_context_k"] * 1000).consumed
+        # Session hints are optional. Only use a unique job transcript as
+        # fallback, never guess by newest file or count cumulative billing.
+        from . import job_usage, stats
+        if rec["harness"] == "codex":
+            state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+            paths = [p for _, _, p, _ in job_usage._codex_sessions(rec, state, root)]
+        else:
+            directory = Path.home() / ".claude/projects" / stats._claude_project_dir(rec["workspace"])
+            paths = list(directory.glob("*.jsonl"))
+        if len(paths) == 1 and paths[0].stat().st_mtime >= rec["spawned_at"]:
+            return context_spend.read(paths[0], rec["max_context_k"] * 1000).consumed
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
 
 
 def pending(group):
@@ -141,7 +155,13 @@ def save(root, rec):
         eph.write(root, current)
 
 
-def record(root, name, tracker, comment, key, begin, verdict, summary):
+def result(rec, member, create, comment):
+    body = f"{rec['name']} {member['outcome']}: {member['summary']}"
+    evidence = create(dict(rec, item=member["id"]), body)
+    comment(member["id"], f"{body} (evidence {evidence})")
+
+
+def record(root, name, tracker, create, comment, key, begin, verdict, summary):
     from . import pr_preflight
     with eph.run_lock(root, name):
         rec = eph.read(root, name)
@@ -191,7 +211,7 @@ def record(root, name, tracker, comment, key, begin, verdict, summary):
                     unavailable.add(member["id"])
             save(root, rec)
             for member in changed:
-                comment(member["id"], f"{name} {member['outcome']}: {member['summary']}")
+                result(rec, member, create, comment)
         except eph.Refused:
             raise
         except Exception as error:
@@ -200,13 +220,15 @@ def record(root, name, tracker, comment, key, begin, verdict, summary):
         return "next member " + following["id"] if following else "no eligible members left"
 
 
-def finish(root, rec, tracker, comment, verdict, cause, now):
+def finish(root, rec, tracker, create, comment, verdict, cause, now):
     group = rec["bound_haul"]
     group["ending"] = True
     save(root, rec)
     receipt = rec.get("publication") or {}
     url = receipt.get("url") if receipt.get("verified") and receipt.get("pr") else None
     problems = []
+    if completed(rec) and verdict == "done" and not url:
+        problems.append("completed bound haul members lack a verified PR URL")
     members = []
     for row in group["members"]:
         key = row["id"]
@@ -215,7 +237,7 @@ def finish(root, rec, tracker, comment, verdict, cause, now):
             if (tokens := measure(root, rec)) is not None:
                 row["context_after"] = tokens
             try:
-                comment(key, f"{rec['name']} failed: {row['summary']}")
+                result(rec, row, create, comment)
             except Exception as error:
                 problems.append(f"{key} result UNKNOWN ({error})")
         if url and row.get("outcome") == "done":
@@ -231,7 +253,7 @@ def finish(root, rec, tracker, comment, verdict, cause, now):
     save(root, rec)
     states = {m["outcome"] for m in members}
     args = ["--job", rec["name"], "--state"]
-    if cause == "report" and verdict == "done" and states == {"done"}:
+    if cause == "report" and verdict == "done" and states == {"done"} and url:
         args += ["done"]
     else:
         reason = "blocked" if cause == "report" and "failed" not in states else "failing"

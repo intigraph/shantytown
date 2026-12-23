@@ -5909,7 +5909,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
         from . import bound_haul
         tracker = _tracker(a)
         with _declared_actor(tracker, name):
-            return bound_haul.finish(a.root, current, tracker, comment, outcome, reason, now)
+            return bound_haul.finish(a.root, current, tracker, _spawn_result_evidence(a),
+                                     comment, outcome, reason, now)
 
     rec, problems = eph.finish(a.root, name, verdict, summary, cause,
                                finish_group=finish_group,
@@ -6129,7 +6130,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise eph.Refused("use --begin-member or an inline member result")
                 tracker = _tracker(a)
                 with _declared_actor(tracker, me):
-                    print(bound_haul.record(a.root, me, tracker, _spawn_item_comment(a, actor=me),
+                    print(bound_haul.record(a.root, me, tracker, _spawn_result_evidence(a),
+                                            _spawn_item_comment(a, actor=me),
                                             member, begin, a.verdict, a.summary or ""))
                 return OK
             if not a.verdict:
