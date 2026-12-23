@@ -122,3 +122,30 @@ def test_resumed_drain_cannot_reserve_reassigned_ticket(store, capsys):
     assert cli._cmd_spawn(ns) == cli.REFUSED
     assert 'queue claim expired or replaced' in capsys.readouterr().err
     assert not launches and eph.tickets(root) == [new]
+
+
+def test_drain_recovers_legacy_claim_once(store, monkeypatch, capsys):
+    root, _, launches = store
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda a, item: 'open')
+    req = eph.Request(job='task', item='sample', repo='o/n')
+    now = time.time()
+    ticket = eph.ticket_for(req, harness='codex', priority=1, requester='boss', now=now)
+    legacy = dict(ticket, state=eph.CLAIMED, claimed_by=999_999_999, claimed_at=now)
+    with eph.lock(root):
+        eph._put(root, legacy)
+        assert 'claim_id' not in legacy and not eph.owns_claim(root, legacy)
+
+    argv = ['--root', str(root), 'agent', 'spawn', '--drain']
+    assert cli.main(argv) == cli.OK
+    assert capsys.readouterr().err.count('back in the queue') == 1
+    [record] = eph.records(root)
+    assert record['ticket'] == legacy['id']
+    assert len(launches) == 1 and not eph.tickets(root)
+
+    # A crash between the ledger write and ticket removal leaves both on disk.
+    with eph.lock(root):
+        eph._put(root, legacy)
+    assert cli.main(argv) == cli.OK
+    assert 'back in the queue' not in capsys.readouterr().err
+    assert len(launches) == 1 and not eph.tickets(root)
+    assert not eph.dropped(root, time.time())
