@@ -28,6 +28,9 @@
 #     --root DIR  repeatable; REPLACES the default root rather than adding to it
 #     --check     report armed / unarmed / not-public, change nothing; exit 1 if
 #                 any public repo is unarmed
+#                 Right after a clean default sweep it reuses that sweep's verified
+#                 result, and still walks everything itself once a day. Set
+#                 SCRUB_GUARD_RECEIPT_MAX_AGE=0 to force the full walk.
 #     --selftest  prove the discovery + arm logic on throwaway repos, no network
 #
 # WHY THE SWEEP IS HOST-WIDE AND UNBOUNDED IN DEPTH (aegis-yi7o93). This walked
@@ -65,6 +68,53 @@ LIVE_GUARD="$SOURCE_DIR/pre-push-scrub-guard.sh"
 # patterns are identifier regexes and never recognised a secret.
 GITLEAKS_HOOK="$SELF/pre-push-gitleaks.sh"
 LIVE_GITLEAKS="$SOURCE_DIR/pre-push-gitleaks.sh"
+
+# ONE SWEEP, TWO READERS (aegis-221). The schedule arms, then runs --check; each walk
+# took five minutes of CPU. A clean arming sweep leaves a receipt, and the --check that
+# follows reuses it. Only a CLEAN result is ever stored: a failed, crashed, stale or
+# different sweep leaves nothing to reuse, so --check walks everything as before.
+STATE_DIR="${SCRUB_GUARD_STATE_DIR:-$HOME/.local/state/shantytown-guard}"
+RECEIPT="$STATE_DIR/clean-sweep"
+FULL_CHECK_STAMP="$STATE_DIR/last-full-check"
+RECEIPT_MAX_AGE="${SCRUB_GUARD_RECEIPT_MAX_AGE:-300}"
+FULL_CHECK_EVERY="${SCRUB_GUARD_FULL_CHECK_EVERY:-86400}"
+
+# Everything the verdict depends on besides the repos: script, guards, config, roots.
+sweep_key() {
+  { cat "$SELF/install-scrub-guard.sh" "$GUARD" "$LIVE_GUARD" "$GITLEAKS_HOOK" "$LIVE_GITLEAKS" "$CONF" \
+      && printf '%s\n' "$LIVE_GUARD" "${ROOTS[@]}"; } 2>/dev/null | sha256sum | cut -d' ' -f1
+}
+
+# Atomic, and never fatal: without a receipt the next --check does the full walk.
+save_state() {
+  local tmp
+  mkdir -p "$STATE_DIR" 2>/dev/null && tmp="$(mktemp "$STATE_DIR/.new.XXXXXX" 2>/dev/null)" || return 0
+  cat > "$tmp" && mv -f "$tmp" "$1" || rm -f "$tmp"
+}
+
+is_recent() { # <epoch> <max age>; a future or malformed time is not recent
+  local age
+  [[ "$1" =~ ^[0-9]{1,12}$ && "$2" =~ ^[0-9]{1,9}$ ]] || return 1
+  age=$(( $(date +%s) - 10#$1 ))
+  [ "$age" -ge 0 ] && [ "$age" -lt "$2" ]
+}
+
+# Any run that sees an unguarded repo, scoped or not, disproves the clean receipt.
+# Withdraw it at once, so an interrupted walk cannot leave it behind either.
+note_unarmed() {
+  rm -f "$RECEIPT"
+  unarmed=$((unarmed+1)); unarmed_labels+=("$(repo_label "$1")")
+}
+
+reusable_receipt() {
+  local magic at key full=""
+  [ -f "$RECEIPT" ] && [ -O "$RECEIPT" ] || return 1
+  read -r magic at key < "$RECEIPT" || return 1
+  [ "$magic" = "#scrub-sweep/1" ] && is_recent "$at" "$RECEIPT_MAX_AGE" || return 1
+  [ "$key" = "$(sweep_key)" ] || return 1
+  [ -f "$FULL_CHECK_STAMP" ] && read -r full < "$FULL_CHECK_STAMP"
+  is_recent "$full" "$FULL_CHECK_EVERY"
+}
 
 internal_re() {
   # The forge that may receive internal names, from the generated config. If the
@@ -248,6 +298,53 @@ repo_label() {
   printf '%s' "${url##*[/:]}" | tr -c 'A-Za-z0-9_.-' '_'
 }
 
+render_metrics() {
+  echo "# HELP scrub_guard_repos_total Distinct public-remote repos the sweep discovered."
+  echo "# TYPE scrub_guard_repos_total gauge"
+  echo "scrub_guard_repos_total $repos"
+  echo "# HELP scrub_guard_persistent_repos_total Public repos excluding proven private producer scratch clones. Unknown custody stays persistent."
+  echo "# TYPE scrub_guard_persistent_repos_total gauge"
+  echo "scrub_guard_persistent_repos_total $persistent_repos"
+  echo "# HELP scrub_guard_ephemeral_repos_total Public producer scratch clones, still armed and checked for missing guards."
+  echo "# TYPE scrub_guard_ephemeral_repos_total gauge"
+  echo "scrub_guard_ephemeral_repos_total $ephemeral_repos"
+  echo "# HELP scrub_guard_armed_total Discovered public repos whose pre-push hook is the current guard."
+  echo "# TYPE scrub_guard_armed_total gauge"
+  echo "scrub_guard_armed_total $armed"
+  echo "# HELP scrub_guard_missing_total Discovered public repos with NO current guard. Alert on > 0."
+  echo "# TYPE scrub_guard_missing_total gauge"
+  echo "scrub_guard_missing_total $unarmed"
+  echo "# HELP scrub_guard_excluded_total Checkouts skipped by a NAMED third-party exclusion, not by blindness."
+  echo "# HELP scrub_guard_fixture_excluded_total Disposable owned test checkouts separately reported. Unknown custody stays in coverage."
+  echo "# TYPE scrub_guard_fixture_excluded_total gauge"
+  echo "scrub_guard_fixture_excluded_total ${fixture_excluded:-0}"
+  echo "# TYPE scrub_guard_excluded_total gauge"
+  echo "scrub_guard_excluded_total $excluded"
+  echo "# HELP scrub_guard_internal_skipped_total Repos with no remote outside the internal forge."
+  echo "# TYPE scrub_guard_internal_skipped_total gauge"
+  echo "scrub_guard_internal_skipped_total $skipped"
+  echo "# HELP scrub_guard_checkouts_scanned_total Working trees walked, including several sharing one repo."
+  echo "# TYPE scrub_guard_checkouts_scanned_total gauge"
+  echo "scrub_guard_checkouts_scanned_total $checkouts"
+  echo "# HELP scrub_guard_source_current 1 if the neutral guard source matches the reviewed source."
+  echo "# TYPE scrub_guard_source_current gauge"
+  echo "scrub_guard_source_current $source_current"
+  echo "# HELP scrub_guard_last_run_timestamp_seconds Unix time of the last completed sweep."
+  echo "# TYPE scrub_guard_last_run_timestamp_seconds gauge"
+  echo "scrub_guard_last_run_timestamp_seconds $(date +%s)"
+  # COUNT per repo name, not one series per repo. Several distinct checkouts
+  # legitimately share a repo NAME (four independent yupana clones, two
+  # desire-path, two tapestry), and node_exporter DISCARDS THE WHOLE FILE on a
+  # duplicate series — so the naive one-line-per-repo form would have silenced
+  # every metric here at exactly the moment it had something to report.
+  # Measured on the first real run: 18 unarmed collapsed to 12 names, 6 dupes.
+  echo "# HELP scrub_guard_repo_unarmed Public repos of this name left without a current guard."
+  echo "# TYPE scrub_guard_repo_unarmed gauge"
+  printf '%s\n' ${unarmed_labels[@]+"${unarmed_labels[@]}"} \
+    | sort | uniq -c \
+    | while read -r n r; do [ -n "$r" ] && echo "scrub_guard_repo_unarmed{repo=\"$r\"} $n"; done
+}
+
 emit_metrics() {
   # Prometheus textfile. ABSOLUTE counts by design — see the header.
   #
@@ -269,56 +366,12 @@ emit_metrics() {
   # concurrent scrape sees whole content in practice, and node_exporter's own
   # node_textfile_scrape_error reports it if it ever does not. Only when
   # NEITHER works is the note true.
+  # The text comes on stdin, so a reused receipt publishes the same way.
   local out="${SCRUB_GUARD_TEXTFILE:-$DEFAULT_TEXTFILE}"
   local dir tmp
   dir="$(dirname "$out")"
   tmp="$(mktemp)" || return 0
-  {
-    echo "# HELP scrub_guard_repos_total Distinct public-remote repos the sweep discovered."
-    echo "# TYPE scrub_guard_repos_total gauge"
-    echo "scrub_guard_repos_total $repos"
-    echo "# HELP scrub_guard_persistent_repos_total Public repos excluding proven private producer scratch clones. Unknown custody stays persistent."
-    echo "# TYPE scrub_guard_persistent_repos_total gauge"
-    echo "scrub_guard_persistent_repos_total $persistent_repos"
-    echo "# HELP scrub_guard_ephemeral_repos_total Public producer scratch clones, still armed and checked for missing guards."
-    echo "# TYPE scrub_guard_ephemeral_repos_total gauge"
-    echo "scrub_guard_ephemeral_repos_total $ephemeral_repos"
-    echo "# HELP scrub_guard_armed_total Discovered public repos whose pre-push hook is the current guard."
-    echo "# TYPE scrub_guard_armed_total gauge"
-    echo "scrub_guard_armed_total $armed"
-    echo "# HELP scrub_guard_missing_total Discovered public repos with NO current guard. Alert on > 0."
-    echo "# TYPE scrub_guard_missing_total gauge"
-    echo "scrub_guard_missing_total $unarmed"
-    echo "# HELP scrub_guard_excluded_total Checkouts skipped by a NAMED third-party exclusion, not by blindness."
-    echo "# HELP scrub_guard_fixture_excluded_total Disposable owned test checkouts separately reported. Unknown custody stays in coverage."
-    echo "# TYPE scrub_guard_fixture_excluded_total gauge"
-    echo "scrub_guard_fixture_excluded_total ${fixture_excluded:-0}"
-    echo "# TYPE scrub_guard_excluded_total gauge"
-    echo "scrub_guard_excluded_total $excluded"
-    echo "# HELP scrub_guard_internal_skipped_total Repos with no remote outside the internal forge."
-    echo "# TYPE scrub_guard_internal_skipped_total gauge"
-    echo "scrub_guard_internal_skipped_total $skipped"
-    echo "# HELP scrub_guard_checkouts_scanned_total Working trees walked, including several sharing one repo."
-    echo "# TYPE scrub_guard_checkouts_scanned_total gauge"
-    echo "scrub_guard_checkouts_scanned_total $checkouts"
-    echo "# HELP scrub_guard_source_current 1 if the neutral guard source matches the reviewed source."
-    echo "# TYPE scrub_guard_source_current gauge"
-    echo "scrub_guard_source_current $source_current"
-    echo "# HELP scrub_guard_last_run_timestamp_seconds Unix time of the last completed sweep."
-    echo "# TYPE scrub_guard_last_run_timestamp_seconds gauge"
-    echo "scrub_guard_last_run_timestamp_seconds $(date +%s)"
-    # COUNT per repo name, not one series per repo. Several distinct checkouts
-    # legitimately share a repo NAME (four independent yupana clones, two
-    # desire-path, two tapestry), and node_exporter DISCARDS THE WHOLE FILE on a
-    # duplicate series — so the naive one-line-per-repo form would have silenced
-    # every metric here at exactly the moment it had something to report.
-    # Measured on the first real run: 18 unarmed collapsed to 12 names, 6 dupes.
-    echo "# HELP scrub_guard_repo_unarmed Public repos of this name left without a current guard."
-    echo "# TYPE scrub_guard_repo_unarmed gauge"
-    printf '%s\n' ${unarmed_labels[@]+"${unarmed_labels[@]}"} \
-      | sort | uniq -c \
-      | while read -r n r; do [ -n "$r" ] && echo "scrub_guard_repo_unarmed{repo=\"$r\"} $n"; done
-  } > "$tmp"
+  cat > "$tmp"
   chmod 0644 "$tmp" 2>/dev/null
   if [ -d "$dir" ] && [ -w "$dir" ] && mv -f "$tmp" "$out" 2>/dev/null; then
     echo "  coverage published: $out"
@@ -358,6 +411,7 @@ is_armed() {
 if [ "${1:-}" = "--selftest" ]; then
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
   export SCRUB_GUARD_TEXTFILE="$tmp/metrics/scrub_guard.prom"
+  export SCRUB_GUARD_STATE_DIR="$tmp/state"  # never the host's own receipt
   mkdir -p "$tmp/metrics"
   # HERMETIC, OR IT IS NOT A TEST YOU CAN WIRE INTO CI (aegis-n5b1rd).
   # The in-process arms below pass their own `re`, but every SUB-INVOCATION
@@ -592,6 +646,52 @@ if [ "${1:-}" = "--selftest" ]; then
 
   # ── NAMED EXCLUSIONS ARE COUNTED, NEVER SILENTLY DROPPED ──────────────────
   # An uncounted skip is the defect this whole file is about, one layer down.
+  # A BROKEN HOOK MUST DECIDE THE EXIT CODE, AND PAGE (aegis-221). With a directory
+  # where the hook belongs, `ln -sfn` links INSIDE it and succeeds: the arming run
+  # said "armed (installed)" and exited 0 over an unguarded public repo.
+  bh="$tmp/brokenhome"; mkdir -p "$bh"
+  git init -q "$bh/pub"; git -C "$bh/pub" remote add origin https://example.com/b.git
+  guard_run() {
+    env -u SCRUB_GUARD_STATE_DIR -u SCRUB_GUARD_SOURCE_DIR HOME="$bh" \
+      SCRUB_GUARD_TEXTFILE="$tmp/metrics/reuse.prom" "$SELF/install-scrub-guard.sh" "$@" 2>&1
+  }
+  # The schedule's shape: arm, ignore its status, then page on what --check returns.
+  scheduled() { guard_run >/dev/null; guard_run --check >/dev/null || echo PAGED; }
+  expect() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1 (got $2, want $3)"; fail=1; fi; }
+  reused() { guard_run --check | grep -c 'reusing the clean sweep'; }
+
+  hooks="$bh/pub/.git/hooks"; rm -f "$hooks/pre-push"; mkdir -p "$hooks/pre-push"
+  out=$(guard_run); expect "arming over a broken hook exits nonzero" "$?" 1
+  expect "...and reports it UNARMED" "$(printf '%s' "$out" | grep -c 'UNARMED  pub')" 1
+  expect "...and leaves no receipt" "$([ -e "$bh/.local/state/shantytown-guard/clean-sweep" ] && echo receipt)" ""
+  expect "...and the scheduled pair pages" "$(scheduled)" PAGED
+  rm -rf "$hooks/pre-push"
+  expect "the scheduled pair is quiet once the hook is repaired" "$(scheduled)" ""
+
+  guard_run >/dev/null; rm -f "$tmp/metrics/reuse.prom"
+  expect "--check reuses a fresh clean sweep" "$(reused)" 1
+  expect "...and publishes its coverage" "$(grep -c '^scrub_guard_armed_total 1$' "$tmp/metrics/reuse.prom" 2>/dev/null)" 1
+  expect "a scoped --check never reuses" "$(guard_run --root "$bh" --check | grep -c 'reusing the clean sweep')" 0
+  expect "an expired receipt is not reused" "$(SCRUB_GUARD_RECEIPT_MAX_AGE=0 reused)" 0
+  expect "a due daily check walks everything" "$(SCRUB_GUARD_FULL_CHECK_EVERY=0 reused)" 0
+  rm -f "$bh/.local/state/shantytown-guard/last-full-check"
+  expect "a missing daily check walks everything" "$(reused)" 0
+  expect "...and that walk satisfies it" "$(reused)" 1
+  cp "$tmp/scrub-patterns.conf" "$tmp/conf.keep"; echo '# changed' >> "$tmp/scrub-patterns.conf"
+  expect "a changed config is not covered by the receipt" "$(reused)" 0
+  mv "$tmp/conf.keep" "$tmp/scrub-patterns.conf"
+  # A check that finds a gap disproves the receipt for every later check.
+  for scope in "" "--root $bh"; do
+    guard_run >/dev/null; rm -f "$hooks/pre-push"
+    # shellcheck disable=SC2086 # an empty scope must vanish
+    SCRUB_GUARD_RECEIPT_MAX_AGE=0 guard_run $scope --check >/dev/null
+    guard_run --check >/dev/null
+    expect "a failed ${scope:+scoped }--check withdraws the receipt" "$?" 1
+  done
+  # A sweep that dies must not leave the previous clean result behind.
+  guard_run >/dev/null; rm -f "$hooks/pre-push"; mkdir "$hooks/pre-push"; guard_run >/dev/null
+  expect "a failed sweep withdraws the earlier receipt" "$(scheduled)" PAGED
+
   EXCLUDE_PREFIXES=("$tmp/vendorland/")
   if is_excluded "$tmp/vendorland/plugin" && ! is_excluded "$tmp/outside/proj"; then
     echo "ok   exclusion matches its prefix and nothing else"
@@ -791,6 +891,17 @@ else
   source_current=1
 fi
 
+if [ "$SCOPED" -eq 0 ]; then
+  if [ "$CHECK" -eq 0 ]; then
+    rm -f "$RECEIPT"  # a sweep that dies part-way leaves nothing to reuse
+  elif [ "$source_current" -eq 1 ] && reusable_receipt; then
+    read -r _ at _ < "$RECEIPT"
+    echo "  reusing the clean sweep that finished $(( $(date +%s) - at ))s ago: every public repo verified armed"
+    tail -n +2 "$RECEIPT" | emit_metrics
+    exit 0
+  fi
+fi
+
 unarmed=0 armed=0 skipped=0 repos=0 checkouts=0 excluded=0 fixture_excluded=0
 persistent_repos=0 ephemeral_repos=0
 unarmed_labels=()
@@ -829,12 +940,12 @@ for ROOT in "${ROOTS[@]}"; do
     fi
     if [ "$CHECK" -eq 1 ]; then
       printf "  UNARMED  %s\n" "$name"
-      unarmed=$((unarmed+1)); unarmed_labels+=("$(repo_label "$dir")")
-    elif arm_one "$dir"; then
+      note_unarmed "$dir"
+    elif arm_one "$dir" && is_armed "$dir"; then
       printf "  armed    %s (installed)\n" "$name"; armed=$((armed+1))
     else
-      printf "  UNARMED  %s (arm FAILED)\n" "$name"
-      unarmed=$((unarmed+1)); unarmed_labels+=("$(repo_label "$dir")")
+      printf "  UNARMED  %s (arm FAILED, or did not take effect)\n" "$name"
+      note_unarmed "$dir"
     fi
   done < <(find_checkouts "$ROOT")
 done
@@ -860,7 +971,15 @@ echo "  public persistent: $persistent_repos   ephemeral producer clones (still 
 if [ "$SCOPED" -eq 1 ] && [ -z "${SCRUB_GUARD_TEXTFILE:-}" ]; then
   echo "  scoped run (--root): fleet coverage NOT published"
 else
-  emit_metrics
+  metrics="$(render_metrics)"
+  printf '%s\n' "$metrics" | emit_metrics
+fi
+if [ "$SCOPED" -eq 0 ] && [ "$unarmed" -eq 0 ] && [ "$source_current" -eq 1 ]; then
+  if [ "$CHECK" -eq 1 ]; then
+    date +%s | save_state "$FULL_CHECK_STAMP"
+  else
+    printf '#scrub-sweep/1 %s %s\n%s\n' "$(date +%s)" "$(sweep_key)" "$metrics" | save_state "$RECEIPT"
+  fi
 fi
 if [ "$CHECK" -eq 1 ] && { [ "$unarmed" -gt 0 ] || [ "$source_current" -eq 0 ]; }; then
   echo "  run without --check to arm them." >&2
