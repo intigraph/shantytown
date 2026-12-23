@@ -548,6 +548,8 @@ def ready_work_check(ev: dict, rows, state: State, stopped_crew) -> tuple[str, s
     `rows` is this drain's ready snapshot and `stopped_crew` the local crew
     names whose card has no live pane. An assignee is passed over only when
     they are in it; anyone else (live, on a peer host, unknown) owns the item."""
+    if "bound_members" in ev:
+        return "pending", "bound haul recruitment disabled"
     row = next((r for r in rows if r.get("id") == ev["item"]), None)
     if row is None:
         return "superseded", "item is not in the ready set now"

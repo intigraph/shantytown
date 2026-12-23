@@ -2439,3 +2439,20 @@ def test_forgejo_repeated_comments_only_defer_one_pr(store, tmp_path, monkeypatc
     assert not launched and not pe.attempted(root)
     assert {r["pr"] for r in pe.settled(root).values() if r["outcome"] == "held"} == (
         {8} if case != "transient" else {7, 8})
+
+
+def test_ready_haul_wire_and_order():
+    members = [dict(id="m-1", revision=2), dict(id="m-2", revision=3)]
+    wire = _ready("h-1", 7, bound_members=members,
+                  event_id="0b5783d7fa789050a382f594a1f331f354dd9d9f108536c7e9cc8d020e2df700")
+    parsed = pe.parse(json.dumps(wire))
+    assert parsed["bound_members"] == members
+    assert pe.parse(json.dumps(pe.ready_work_wire(parsed))) == parsed
+    changed = [members[0], dict(members[1], revision=4)]
+    assert pe.ready_haul_id("h-1", 7, changed) != wire["event_id"]
+    for bad in (None, [], members[:1], members[::-1], changed, members * 2,
+                [members[0], dict(members[1], revision=True)],
+                [members[0], dict(members[1], id="h-1")],
+                [members[0], dict(members[1], title="extra")]):
+        with pytest.raises(ValueError):
+            pe.parse(json.dumps(dict(wire, bound_members=bad)))
