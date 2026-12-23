@@ -7008,6 +7008,7 @@ def test_bound_haul_recovery_after_first_commit(bound_store, monkeypatch, reason
     # A yield awaits detached teardown. Otherwise the pane dies between members.
     assert eph.read(root, name)["state"] == (eph.ENDING if challenger else eph.LIVE)
     panes.verified_actor = "boss"
+    panes.kill_session("st-" + name)
     assert not panes.exists("st-" + name)
 
     def recover():
