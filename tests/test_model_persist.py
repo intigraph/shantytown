@@ -209,8 +209,8 @@ def test_provenance_survives_the_read_write_round_trip(tmp_path: Path):
 
 def test_an_old_card_with_no_provenance_reads_as_UNRECORDED_not_invented(tmp_path):
     r = _reg(tmp_path)
-    (r.root / "goldblum.json").write_text(json.dumps(
+    (r.root / "gale.json").write_text(json.dumps(
         {"role": "worker", "retired": True}))
-    after = r.get("goldblum")
+    after = r.get("gale")
     assert after.retired is True
     assert after.retired_by is None and after.retired_at is None

@@ -7,7 +7,9 @@ from rdflib import Graph, Literal, Namespace, RDF, XSD
 
 
 ROOT = Path(__file__).parents[1]
-A = Namespace("http://aegis.gastown.local/ontology/")
+SHAPES = Path(__file__).parents[1] / "docs/knowledge/crew-lane.shapes.ttl"
+# Validate against the namespace declared by the published shape.
+A = Namespace(dict(Graph().parse(SHAPES).namespaces())["a"])
 Q = Namespace("https://quipu.dev/ontology/")
 SH = Namespace("http://www.w3.org/ns/shacl#")
 
@@ -24,7 +26,7 @@ def lanes():
 
 
 def conforms(graph):
-    shapes = Graph().parse(ROOT / "docs/knowledge/crew-lane.shapes.ttl")
+    shapes = Graph().parse(SHAPES)
     assert (A.CrewLaneShape, SH.targetClass, A.CrewLane) in shapes
     return validate(graph, shacl_graph=shapes)[0]
 
@@ -58,7 +60,7 @@ def test_four_lanes_with_all_fields_and_provenance():
 def test_the_shape_is_core_only_and_loadable_by_quipu():
     # Quipu refuses these predicates at registry load (SHACL-SPARQL and
     # computed defaults); one of them would refuse the whole set.
-    shapes = Graph().parse(ROOT / "docs/knowledge/crew-lane.shapes.ttl")
+    shapes = Graph().parse(SHAPES)
     refused = {SH.sparql, SH.select, SH.ask, SH.defaultValue, SH.values, SH.condition}
     assert not {p for _, p, _ in shapes} & refused
 

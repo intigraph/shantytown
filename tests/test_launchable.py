@@ -91,7 +91,7 @@ def test_the_two_faults_that_decide_whether_an_agent_can_work(tmp_path):
     workspace and no `dangerous`. They arrived a day
     apart as separate incidents; they are one question, because `retired = true`
     conceals ANY launch fault and they surface together on re-arming."""
-    gaps = launchable.launch_gaps(Agent(name="goldblum", role="worker"))
+    gaps = launchable.launch_gaps(Agent(name="gale", role="worker"))
     assert [g.short for g in gaps] == ["no workspace", "MANUAL MODE"]
     # Each is independently detected — a card can have one and not the other.
     assert [g.short for g in launchable.launch_gaps(
@@ -109,7 +109,7 @@ def test_only_the_workspace_fault_may_refuse_a_command():
     that manual mode is impossible to want, it was that choosing it by accident
     was impossible to see."""
     gaps = {g.short: g for g in
-            launchable.launch_gaps(Agent(name="goldblum", role="worker"))}
+            launchable.launch_gaps(Agent(name="gale", role="worker"))}
     assert gaps["no workspace"].blocking is True
     assert gaps["MANUAL MODE"].blocking is False
 
@@ -120,10 +120,10 @@ def test_every_gap_says_it_twice_short_and_long():
     the refusal leaves the operator guessing — so the RULE is decided once and
     the LENGTH is the caller's, which is how `st crew` and `st fleet tend --unretire`
     are guaranteed to be talking about the same card."""
-    for gap in launchable.launch_gaps(Agent(name="goldblum", role="worker")):
+    for gap in launchable.launch_gaps(Agent(name="gale", role="worker")):
         assert len(gap.short) <= 16          # fits a column
         assert len(gap.why) > 80             # says the cost and the fix
-        assert "goldblum" in gap.why         # and which card it is about
+        assert "gale" in gap.why         # and which card it is about
 
 
 def test_a_well_formed_card_can_still_be_unlaunchable():
@@ -176,13 +176,13 @@ def test_unretire_still_refuses_the_workspace_fault(tmp_path, capsys):
     """The blocking half stays blocking, and the manual-mode
     warning does not soften it: a card with both faults is refused, and the
     refusal names the one that blocks."""
-    root = _card(tmp_path, "goldblum", retired=True)
-    assert cli._tend_retire(_RetireArgs(root, unretire="goldblum")) == cli.REFUSED
+    root = _card(tmp_path, "gale", retired=True)
+    assert cli._tend_retire(_RetireArgs(root, unretire="gale")) == cli.REFUSED
     err = capsys.readouterr().err
     assert "NO workspace" in err
     # AND IT DID NOT WRITE. A refusal that still mutated would be the worst of
     # both: the operator is told no and the card is re-armed anyway.
-    assert json.loads((root / "crew" / "goldblum.json").read_text())["retired"] is True
+    assert json.loads((root / "crew" / "gale.json").read_text())["retired"] is True
 
 
 def test_a_fully_healthy_card_is_warned_about_at_all(tmp_path, capsys):
@@ -199,22 +199,22 @@ def test_a_fully_healthy_card_is_warned_about_at_all(tmp_path, capsys):
 def test_retiring_reports_assigned_work_and_excludes_inbox(tmp_path, monkeypatch, capsys):
     """The retirement transition names real work, while delivered mail does not
     inflate the count that an operator has to triage."""
-    root = _card(tmp_path, "goldblum")
+    root = _card(tmp_path, "gale")
     rows = [
-        {"id": "a-1", "title": "rotate key", "status": "open", "assignee": "crew/goldblum"},
-        {"id": "a-2", "title": "blocked work", "status": "blocked", "assignee": "goldblum"},
-        {"id": "a-3", "title": "inbox: hello", "status": "open", "assignee": "goldblum"},
-        {"id": "a-4", "title": "finished", "status": "closed", "assignee": "goldblum"},
+        {"id": "a-1", "title": "rotate key", "status": "open", "assignee": "crew/gale"},
+        {"id": "a-2", "title": "blocked work", "status": "blocked", "assignee": "gale"},
+        {"id": "a-3", "title": "inbox: hello", "status": "open", "assignee": "gale"},
+        {"id": "a-4", "title": "finished", "status": "closed", "assignee": "gale"},
     ]
     monkeypatch.setattr(cli, "_tracker", lambda _a: _RowsTracker(rows))
     monkeypatch.setattr(cli.beads_mod, "rows", lambda trk: trk._rows)
-    assert cli._tend_retire(_RetireArgs(root, retire="goldblum")) == cli.OK
+    assert cli._tend_retire(_RetireArgs(root, retire="gale")) == cli.OK
     out = capsys.readouterr().out
-    assert "outstanding work assigned to goldblum (2)" in out
+    assert "outstanding work assigned to gale (2)" in out
     assert "a-1 [open] rotate key" in out and "a-2 [blocked] blocked work" in out
     assert "excluded 1 delivered inbox message" in out and "a-3 [" not in out
     assert "cannot see verbally routed threads" in out
-    assert json.loads((root / "crew" / "goldblum.json").read_text())["retired"] is True
+    assert json.loads((root / "crew" / "gale.json").read_text())["retired"] is True
 
 
 def test_retiring_empty_agent_prints_no_work_list(tmp_path, monkeypatch, capsys):
@@ -310,18 +310,18 @@ def test_crew_reports_posture_from_the_pane_not_the_card(tmp_path, monkeypatch, 
 
 
 def test_crew_flags_a_card_that_would_be_re_armed_badly(tmp_path, monkeypatch, capsys):
-    """The dormant half. goldblum is down and retired, so nothing is stalling —
+    """The dormant half. gale is down and retired, so nothing is stalling —
     but its card is what `st fleet tend --unretire` re-arms, and re-arming it
     manufactures the incident again. It stayed invisible for exactly this reason:
     a retired card is never launched, so its defect never becomes a symptom."""
     crew = tmp_path / "crew"; crew.mkdir()
-    (crew / "goldblum.json").write_text(json.dumps(
-        {"role": "worker", "pane": "p-goldblum", "retired": True}))
+    (crew / "gale.json").write_text(json.dumps(
+        {"role": "worker", "pane": "p-gale", "retired": True}))
     monkeypatch.setattr(cli, "Tmux", lambda *_a, **_k: _Panes({}))
 
     assert cli._cmd_crew(_CrewArgs(tmp_path)) == cli.OK
     out = capsys.readouterr().out
-    assert "CANNOT WORK" in out and "goldblum" in out
+    assert "CANNOT WORK" in out and "gale" in out
     assert "no workspace" in out and "MANUAL MODE" in out
 
 

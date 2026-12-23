@@ -301,20 +301,20 @@ def test_an_UNKNOWN_does_not_swallow_the_BROKEN_beside_it(tmp_path):
     """
     ags = [_workspace(tmp_path, "billy", stop_cmds=None),
            _workspace(tmp_path, "tim", stop_cmds=None),
-           _agent("goldblum", None)]
+           _agent("gale", None)]
     v, why = stats.capture_wiring(ags)
     assert v == stats.WIRING_UNKNOWN, "a fleet we cannot fully read is never ok"
     assert "do NOT register" in why, why      # the actionable half survives
     assert "billy" in why and "tim" in why
-    assert "goldblum" in why                  # ...and so does the unreadable half
+    assert "gale" in why                  # ...and so does the unreadable half
 
 
 def test_wired_agents_are_reported_even_when_some_are_unreadable(tmp_path):
     ags = [_workspace(tmp_path, "tim", stop_cmds=["p -m shantytown.stats capture"]),
-           _agent("goldblum", None)]
+           _agent("gale", None)]
     v, why = stats.capture_wiring(ags)
     assert v == stats.WIRING_UNKNOWN
-    assert "all 1 readable" in why and "goldblum" in why
+    assert "all 1 readable" in why and "gale" in why
 
 
 def test_the_action_outcome_hook_is_wired_on_BOTH_success_and_failure(tmp_path):

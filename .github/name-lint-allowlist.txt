@@ -1,5 +1,7 @@
 # Paths the deployment-configured name lint skips (scripts/lint-names.py).
 # Release notes and the docs book quote tracker text and operator rulings
-# verbatim; product source, scripts and tests are always scanned.
+# verbatim; keep fixture exceptions specific to verified bytes.
 CHANGELOG.md
 docs/*
+# Recruitment verifies the checksum of the exact served SHACL document.
+tests/fixtures/recruitment/shapes.ttl
