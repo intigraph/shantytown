@@ -532,12 +532,27 @@ def candidate(checkout, repo, base, api):
             "base_ref": base, "files": names}
 
 
-BEAD = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*$")
+# An ID is a prefix plus one or more hyphenated segments: some boards slug the
+# title into it (project-docs-page-2sv). Every segment must be non-empty.
+BEAD = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9]+)+(?:\.[A-Za-z0-9]+)*$")
 MENTION = re.compile(r"\b[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*\b")
 
 
 def family(bead):
     return bead.split(".", 1)[0]
+
+
+def mentioned(families, text):
+    """The FAMILIES that TEXT names.
+
+    MENTION stops at one hyphenated segment, so a branch such as project-new-fix
+    still names project-new. A longer family is matched whole: MENTION cannot
+    tell where a slugged ID ends and a suffix begins.
+    """
+    found = {family(b) for b in MENTION.findall(text)}
+    found |= {f for f in families if f.count("-") > 1
+              and re.search(rf"(?<![\w-]){re.escape(f)}(?!\w)", text)}
+    return families & found
 
 
 def report(candidate, pulls, bead, bead_families=()):
@@ -547,8 +562,8 @@ def report(candidate, pulls, bead, bead_families=()):
     matches = []
     for pull in pulls:
         same_files = sorted(set(candidate["files"]) & set(pull["files"]))
-        mentions = MENTION.findall(" ".join((pull["body"], pull["title"], pull["head_ref"])))
-        same_family = sorted(families & {family(b) for b in mentions})
+        same_family = sorted(mentioned(
+            families, " ".join((pull["body"], pull["title"], pull["head_ref"]))))
         if same_files or same_family:
             matches.append({"number": pull["number"], "head": pull["head"],
                             "title": pull["title"], "draft": pull["draft"],

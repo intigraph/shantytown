@@ -99,6 +99,21 @@ def test_read_surfaces_file_and_family_overlap_and_disjoint(candidate):
     assert not forge.writes
 
 
+def test_multi_hyphen_family_overlap_is_exact(candidate):
+    rows = ["project-docs-page.3", "wt/project-docs-page-fix", "project-docs-other",
+            "project-docs", "project-docs-pages", "my-project-docs-page"]
+    forge = Forge([pull(n, ("other.py",), text) for n, text in enumerate(rows, 1)])
+    result = p.run("unused", REPO, "main", "project-docs-page.2", "", "", [], api=forge)
+    assert [(r["number"], r["families"]) for r in result["overlaps"]] == [
+        (1, ["project-docs-page"]), (2, ["project-docs-page"])]
+
+
+def test_single_hyphen_family_still_matches_a_suffixed_mention(candidate):
+    forge = Forge([pull(1, ("other.py",), "wt/project-new-fix")])
+    result = p.run("unused", REPO, "main", "project-new.2", "", "", [], api=forge)
+    assert [r["families"] for r in result["overlaps"]] == [["project-new"]]
+
+
 def test_disjoint_positive_creates_once_and_records_primary(candidate):
     forge = Forge([pull(files=("other.py",))])
     result = create(forge)
