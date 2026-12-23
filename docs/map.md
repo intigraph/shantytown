@@ -61,6 +61,7 @@ every chapter; this page routes by task.
 | Quipu, Seeds, Bobbin and Yupana | [Integrations](integrations.md) |
 | Seeds reads, credentials and attribution | [Seeds commands](seeds-credentials.md), [read cache](seeds-read-cache.md), [read attribution](read-attribution.md) |
 | Review and merge automation | [Attended review enqueue](attended-review-enqueue.md), [PR queue policy](pr-queue-policy.md), [service admission](service-admission.md) |
+| Apply a signed operator choice and record the result | [Executing signed decisions](decision-execution.md) |
 
 ## Understand the design
 
