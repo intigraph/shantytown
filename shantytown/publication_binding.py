@@ -66,7 +66,16 @@ def publish(root, rec, additional):
                 or (original.get('result') or {}).get('verdict') != 'done'):
             raise eph.Refused('unproved branch owner')
     primary = original.get('item')
-    linked = items(primary, additional.get(f'{repo}:{primary}', []))
+    if original.get('bound_haul'):
+        from .bound_haul import completed
+        # Only delivered members enter the landing lifecycle. Seeds closes
+        # the grouping itself at finish, even after a partial run.
+        keys = [row['id'] for row in completed(original)]
+        if not keys:
+            raise eph.Refused('no completed bound haul members')
+        linked = items(keys[0], keys[1:])
+    else:
+        linked = items(primary, additional.get(f'{repo}:{primary}', []))
     document = dict(version=1, forge='github', repo=repo, pr=pr, branch=branch,
                     head=pub['head'], owner_job=owner, publisher_job=publisher,
                     items=linked, verified=True, final=True)

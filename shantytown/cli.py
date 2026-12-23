@@ -2330,6 +2330,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="local shared checkout to cut the worktree from "
                          "(default: $GT_ROOT/<name>, else a scratch dir)")
     # Validated against the job's bound JobSpec verdicts (legacy enum when absent).
+    sp.add_argument("--member", help="with --report, record one bound haul member without ending")
+    sp.add_argument("--begin-member", action="store_true", help="mark --member in progress")
     sp.add_argument("--verdict", default=None, metavar="VERDICT")
     sp_sum = sp.add_mutually_exclusive_group()
     sp_sum.add_argument("--summary", default=None,
@@ -5903,7 +5905,14 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
                 current.setdefault('exit_diagnostics', diagnostic)
                 eph.write(a.root, current)
     card_of, is_up, wake = _spawn_result_route(a, panes)
+    def finish_group(current, comment, outcome, reason, now):
+        from . import bound_haul
+        tracker = _tracker(a)
+        with _declared_actor(tracker, name):
+            return bound_haul.finish(a.root, current, tracker, comment, outcome, reason, now)
+
     rec, problems = eph.finish(a.root, name, verdict, summary, cause,
+                               finish_group=finish_group,
                                persist_event=events.persist,
                                comment=_spawn_item_comment(a, actor=name),
                                create_evidence=_spawn_result_evidence(a),
@@ -5964,6 +5973,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if a.dry_run:
             return REFUSED
         return OK if job_apply.execute() else REFUSED
+    member = getattr(a, "member", None)
+    begin = getattr(a, "begin_member", False)
+    if (member is not None and (not a.report or not member)) or (begin and not member):
+        print("bound haul member commands require --report --member ID", file=sys.stderr)
+        return REFUSED
     if a.report:
         from . import job_launch
         from .actor_identity import IdentityError
@@ -5972,6 +5986,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             bound = job_launch.local_job()
             if bound:
                 spec, digest = bound
+                if member:
+                    raise IdentityError("protected mailbox cannot report members")
                 if spec['root'] != str(Path(a.root).resolve()):
                     raise IdentityError('report root differs from protected job binding')
                 if not a.verdict:
@@ -6107,9 +6123,22 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                   else "--report is run by an ephemeral agent from its own pane")
             if claimed and claimed != me:
                 raise eph.Refused(f"this process runs inside {me}; it cannot report as {claimed}")
+            if member:
+                from . import bound_haul
+                if a.dry_run or getattr(a, "summary_file", None) or (begin and a.verdict):
+                    raise eph.Refused("use --begin-member or an inline member result")
+                tracker = _tracker(a)
+                with _declared_actor(tracker, me):
+                    print(bound_haul.record(a.root, me, tracker, _spawn_item_comment(a, actor=me),
+                                            member, begin, a.verdict, a.summary or ""))
+                return OK
             if not a.verdict:
                 raise eph.Refused("--report needs --verdict")
             job = eph.read(a.root, me) or {}
+            if job.get("bound_haul") and a.verdict == "done":
+                from . import bound_haul
+                if bound_haul.pending(job["bound_haul"]) or not bound_haul.completed(job):
+                    raise eph.Refused("finish eligible members before reporting the bound haul done")
             from . import job_tools
             try:
                 allowed = eph.job_verdicts(job, job_tools.selected(a.root, me))

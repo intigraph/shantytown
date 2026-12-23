@@ -113,3 +113,133 @@ def start(root, rec, tracker):
             current = eph.read(root, rec["name"])
             current["bound_haul"]["started"] = True
             eph.write(root, current)
+
+
+def measure(root, rec):
+    from . import context_hint, context_spend
+    observation = context_hint._load(Path(root) / "context_budget" / (rec["name"] + ".json"))
+    payload = observation.get("payload") or {}
+    if (observation.get("at", 0) >= rec["spawned_at"] and payload.get("session_id")
+            and payload.get("transcript_path")):
+        reading = context_spend.read(payload["transcript_path"], rec["max_context_k"] * 1000)
+        return reading.consumed
+
+
+def pending(group):
+    return next((m for m in group["members"] if "outcome" not in m), None)
+
+
+def completed(rec):
+    return [m for m in rec.get("bound_haul", {}).get("members", ()) if m.get("outcome") == "done"]
+
+
+def save(root, rec):
+    # Stop hooks may have counted turns while Seeds was answering.
+    with eph.lock(root):
+        current = eph.read(root, rec["name"])
+        current["bound_haul"] = rec["bound_haul"]
+        eph.write(root, current)
+
+
+def record(root, name, tracker, comment, key, begin, verdict, summary):
+    from . import pr_preflight
+    with eph.run_lock(root, name):
+        rec = eph.read(root, name)
+        group = (rec or {}).get("bound_haul") or {}
+        if (not group.get("started") or group.get("ending") or rec.get("result")
+                or rec["state"] not in (eph.LAUNCHING, eph.LIVE)):
+            raise eph.Refused("member report requires a running bound haul")
+        row = pending(group)
+        if not row or row["id"] != key:
+            raise eph.Refused("expected next bound haul member " + (row["id"] if row else "none"))
+        if begin == ("base" in row):
+            raise eph.Refused("member already started" if begin else "begin the member first")
+        if not begin and (verdict not in ("done", "blocked", "failed")
+                          or not all(part.strip() for part in summary.partition("->"))):
+            raise eph.Refused("member needs done|blocked|failed and --summary 'before -> after'")
+        try:
+            if begin:
+                base = pr_preflight.git(rec["workspace"], "rev-parse", "HEAD")
+                item, _ = tracker.show_with_comments(key)
+                if item.id != key or item.status in eph.CLOSED_STATUSES:
+                    raise eph.Refused(f"member {key} is closed or changed")
+                fields = {"if_revision": item.revision} if item.revision else {}
+                tracker.update(key, status="in_progress", **fields)
+                row["base"] = base
+                if (tokens := measure(root, rec)) is not None:
+                    row["context_before"] = tokens
+                save(root, rec)
+                return f"working on {key}"
+            if verdict == "done":
+                head = pr_preflight.git(rec["workspace"], "rev-parse", "HEAD")
+                if head == row["base"]:
+                    raise eph.Refused("completed member requires a new commit")
+                pr_preflight.git(rec["workspace"], "merge-base", "--is-ancestor", row["base"], head)
+                row["commit"] = head
+            if (tokens := measure(root, rec)) is not None:
+                row["context_after"] = tokens
+            row.update(outcome=verdict, summary=summary)
+            changed = [row]
+            unavailable = set()
+            for member in group["members"]:
+                deps = unavailable.intersection(member["dependencies"])
+                if deps and "outcome" not in member:
+                    member.update(outcome="blocked", summary="waiting on " + ", ".join(sorted(deps))
+                                  + " -> skipped without starting")
+                    changed.append(member)
+                if member.get("outcome") in ("blocked", "failed"):
+                    unavailable.add(member["id"])
+            save(root, rec)
+            for member in changed:
+                comment(member["id"], f"{name} {member['outcome']}: {member['summary']}")
+        except eph.Refused:
+            raise
+        except Exception as error:
+            raise eph.Refused(f"member transition unproved: {error}") from error
+        following = pending(group)
+        return "next member " + following["id"] if following else "no eligible members left"
+
+
+def finish(root, rec, tracker, comment, verdict, cause, now):
+    group = rec["bound_haul"]
+    group["ending"] = True
+    save(root, rec)
+    receipt = rec.get("publication") or {}
+    url = receipt.get("url") if receipt.get("verified") and receipt.get("pr") else None
+    problems = []
+    members = []
+    for row in group["members"]:
+        key = row["id"]
+        if "base" in row and "outcome" not in row:
+            row.update(outcome="failed", summary=f"in progress -> {cause}")
+            if (tokens := measure(root, rec)) is not None:
+                row["context_after"] = tokens
+            try:
+                comment(key, f"{rec['name']} failed: {row['summary']}")
+            except Exception as error:
+                problems.append(f"{key} result UNKNOWN ({error})")
+        if url and row.get("outcome") == "done":
+            try:
+                comment(key, f"Bound haul pull request: {url}")
+            except Exception as error:
+                problems.append(f"{key} PR link UNKNOWN ({error})")
+        members.append(dict(id=key, outcome=row.get("outcome", "not-started"),
+                            **{k: row[k] for k in ("context_before", "context_after") if k in row}))
+    actuals = dict(members=members, wall_seconds=max(0, int(now - rec["spawned_at"])),
+                   pr_urls=[url] if url else [])
+    group["actuals"] = actuals
+    save(root, rec)
+    states = {m["outcome"] for m in members}
+    args = ["--job", rec["name"], "--state"]
+    if cause == "report" and verdict == "done" and states == {"done"}:
+        args += ["done"]
+    else:
+        reason = "blocked" if cause == "report" and "failed" not in states else "failing"
+        args += ["handed-off", "--reason", reason]
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as stream:
+        json.dump(actuals, stream)
+        stream.flush()
+        command(tracker, "finish", rec["item"], *args, "--actuals-file", stream.name)
+    group["finished"] = True
+    save(root, rec)
+    return problems

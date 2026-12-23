@@ -212,6 +212,11 @@ def final_metadata(rec, head, summary):
     body = (declared_body or summary or '').strip()
     if not body:
         raise eph.Refused('DONE publication refused: the result summary is empty')
+    if rec.get("bound_haul"):
+        from .bound_haul import completed
+        # Public metadata must not include tracker identifiers.
+        body += "\n\nCompleted members\n" + "".join(
+            f"\n- {row['title']}" for row in completed(rec))
     return title, body
 
 

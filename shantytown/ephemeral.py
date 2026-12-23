@@ -5641,8 +5641,9 @@ def launch_requeued(result: dict) -> bool:
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
-           assignee_of=None, create_evidence=None) -> tuple[dict, list[str]]:
+           assignee_of=None, create_evidence=None, finish_group=None) -> tuple[dict, list[str]]:
     from .mini_dispatch import settle
+    group_problems = []
     with run_lock(root, name):
         current = read(root, name)
         if current and current.get('mini') and current.get('result') is None:
@@ -5705,6 +5706,16 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
+        if current and not current.get("result"):
+            group = current.get("bound_haul") or {}
+            if group.get("started") and not group.get("ending"):
+                try:
+                    group_problems = finish_group(current, comment, verdict, cause, now)
+                except Exception as error:
+                    group_problems = [f"bound haul finish UNKNOWN: {error}"]
+                if group_problems:
+                    summary += "\n" + "\n".join(group_problems)
+                    verdict = "blocked"
         from .job_evidence import authorship_failure
         if current and (failure := authorship_failure(current)):
             summary += f'\nauthorship {failure}; auto-merge will refuse'
@@ -5728,7 +5739,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             # A repeat ending must still name the first write's recorded cause.
             cause = (rec.get('report_evidence') or {}).get('error') or failure_class(error)
             evidence_problems.append(f"report evidence UNKNOWN ({cause}); inspect before retrying")
-    problems = evidence_problems + notify(rec, persist_event=persist_event, comment=comment,
+    problems = group_problems + evidence_problems + notify(rec, persist_event=persist_event, comment=comment,
                       card_of=card_of, is_up=is_up, wake=wake,
                       assignee_of=assignee_of)
     if create_evidence is None:
