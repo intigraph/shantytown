@@ -316,7 +316,8 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
     An existing PR title is replaced only with scope_change declared and a type
     at least as significant (kept_title); otherwise the title is kept and the
     receipt says why, while the body still updates."""
-    from . import task_publication
+    from . import read_only_job, task_publication
+    read_only_job.refuse_publication(rec)
     if title is None and body is None:
         return receipt
     if title is not None and not CONVENTIONAL.fullmatch(title):
@@ -440,7 +441,8 @@ def push_branch(rec, head, *, api, git=eph._git):
     origin's forge identity, and the public-text scan of every new commit
     against fresh main, on every forge. Never force, never main.
     """
-    from . import publication_text
+    from . import publication_text, read_only_job
+    read_only_job.refuse_publication(rec)
     ws = rec.get('workspace')
     if rec.get('job') != 'task' or not ws or not rec.get('repo'):
         raise eph.Refused('branch checkpoint requires a task job with a workspace')
@@ -565,7 +567,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     Any other ending pushes the job branch and opens nothing; an existing PR
     (a resumed one) keeps its state.
     """
-    from . import task_publication
+    from . import read_only_job, task_publication
+    read_only_job.refuse_publication(rec)
     final = verdict == 'done'
     if final:
         title, body = final_metadata(rec, head, summary)
@@ -661,6 +664,8 @@ def _bound_pr(rec, receipt):
 
 def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='', publication_items=None):
     """One attempt per ending; a refusal remains evidence, never a retry route."""
+    if rec.get('read_only'):
+        return ''  # Not even the snapshot commit; ephemeral.finish records the ending.
     if (rec.get('job') != 'task' or rec.get('uid_binding') or not rec.get('workspace')
             or not rec.get('repo') or not Path(rec['workspace']).is_dir()):
         return ''
@@ -762,7 +767,7 @@ def resume(root, rec):
     A PR it published is adopted (admission revalidates its actual head). A
     branch-only checkpoint (aegis-b3d9: unfinished work opens no PR) is named
     for the new job to fetch and merge; no PR exists to adopt."""
-    if rec.get('job') != 'task' or rec.get('pr') or rec.get('uid_binding'):
+    if rec.get('job') != 'task' or rec.get('pr') or rec.get('uid_binding') or rec.get('read_only'):
         return
     def saved(row):
         pub = row.get('publication') or {}

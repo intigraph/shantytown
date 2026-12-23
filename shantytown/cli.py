@@ -2321,13 +2321,20 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --job task: work without any PR, even one the item links "
                          "(watch or main-only work); without it a task job adopts the "
                          "item's unique open linked PR and says so")
+    sp.add_argument("--read-only", action=argparse.BooleanOptionalAction, default=None,
+                    help="with --job task and --summary: the job may only read and report; st refuses "
+                         "its publication and work-item writes and publishes nothing when it ends. "
+                         "--no-pr does not do this. --no-read-only answers a brief that only "
+                         "mentions read-only work")
     sp.add_argument("--checkout", type=Path, default=None,
                     help="local shared checkout to cut the worktree from "
                          "(default: $GT_ROOT/<name>, else a scratch dir)")
     # Validated against the job's bound JobSpec verdicts (legacy enum when absent).
     sp.add_argument("--verdict", default=None, metavar="VERDICT")
     sp_sum = sp.add_mutually_exclusive_group()
-    sp_sum.add_argument("--summary", default=None)
+    sp_sum.add_argument("--summary", default=None,
+                        help="with --report: the result. With --ephemeral --job task: the task brief, "
+                             "delivered to the job verbatim, also after queueing or a retry")
     sp_sum.add_argument("--summary-file", type=Path, default=None, help="file, or - for stdin")
     sp.add_argument("--json", action="store_true", help="with --list: machine-readable")
     sp.add_argument("-n", "--dry-run", action="store_true")
@@ -3333,6 +3340,11 @@ def _main(a, argv: list[str] | None = None) -> int:
             # not an agent and cannot use this exception to send/work as one.
             if not (os.geteuid() == 0 and a.cmd in {"new", "start", "cycle"}):
                 authenticated_actor()
+            # Needs the store resolved above to find the job's record.
+            from .read_only_job import command_refusal
+            if why := command_refusal(a):
+                print(f"  refused: {why}", file=sys.stderr)
+                return REFUSED
             a.registry = _registry_choice(a)
             return _run_command(a)
         except IdentityError as e:
@@ -6226,6 +6238,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec = eph.read(a.root, me)
             if a.dry_run:
                 raise eph.Refused("--publish has no dry-run mutation; inspect the PR head read-only")
+            from . import read_only_job
+            read_only_job.refuse_publication(rec)
             if rec.get('job') == 'task' and not rec.get('pr') and policy.task_publish_first:
                 from .task_checkpoint import publish
                 result = publish(rec, a.head, api=_publication_api(rec))
@@ -6429,6 +6443,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if req.forge == "github" and req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
                 import dataclasses
                 req = dataclasses.replace(req, repo=_spawn_canonical_repo(req.repo))
+        # Before any tracker, forge or ledger write: a restriction st cannot
+        # deliver and enforce refuses here, not after the job has started.
+        from . import read_only_job
+        given = (_spawn_summary(a) if getattr(a, "summary", None) is not None
+                 or getattr(a, "summary_file", None) is not None else None)
+        task_brief, read_only = read_only_job.intent(
+            req.job, given, getattr(a, "read_only", None), old=old if a.retry else None)
+        # Requeue and enqueue build tickets from `a`, as they do for --no-pr.
+        a._task_brief, a._read_only = task_brief, read_only
+        if read_only:
+            read_only_job.require_enforceable(eph.harness_for(req, policy), unattended=False)
         from . import spawn_preflight
         inherited_preflight = (ticket or {}).get("preflight_overrides", {})
         if a.retry:
@@ -6552,7 +6577,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if credential_unknown:
             print("  note: credential resolver payload presence UNKNOWN for "
                   + ", ".join(credential_unknown), file=sys.stderr)
-        if req.repo and eph.source_job({"job": req.job, "repo": req.repo, "pr": req.pr}):
+        if (req.repo and not read_only
+                and eph.source_job({"job": req.job, "repo": req.repo, "pr": req.pr})):
             publication_reason, publication_unknown = spawn_preflight.publication_readiness(
                 req, api=preflight_api, root=a.root)
             spawn_preflight.admit("publication", publication_reason, preflight_overrides)
@@ -6579,6 +6605,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                 binding=lambda item: _spawn_item_work_request(a, item))
         admin, admin_dangerous = _spawn_administrator(files, cfg)
         unattended = admin_dangerous if policy.unattended is None else policy.unattended
+        if read_only:
+            read_only_job.require_enforceable(eph.harness_for(req, policy), unattended=unattended)
         if (recruiter_scope is not None or recruitment is not None) and not unattended:
             raise eph.Refused('scoped recruitment requires a separate protected job UID, never attended identity sharing')
         if req.job == "apply" and not unattended:
@@ -6833,6 +6861,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or recruitment is not None or workflow is not None):
                     raise
                 return _spawn_enqueue(a, req, policy, actor, over)
+            if task_brief:
+                rec["task_brief"] = task_brief
+            if read_only:
+                # Admission may have picked another harness than the default.
+                read_only_job.require_enforceable(rec["harness"], unattended=unattended)
+                rec["read_only"] = True
             if findings:
                 rec["review_findings"] = [
                     {"head": r.get("head"), "summary": r["result"].get("summary")}
@@ -7028,6 +7062,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             authors, **shown_row))
         rec["item_context"] = item_ctx
         rec["quipu_context"] = graph_ctx
+        if task_brief or read_only:
+            _spawn_job_prompt(rec)  # Refuses here, before a worktree or a pane exists.
+        if read_only:
+            print("  read-only: st refuses this job's publication and work-item writes")
         if a.dry_run:
             from .grants import bind_job
             bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
@@ -7070,7 +7108,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["workspace"] = str(scratch)
         from .mini_dispatch import enroll
         try:
-            enroll(a.root, rec, policy.mini)
+            if not read_only:
+                enroll(a.root, rec, policy.mini)
         finally:
             if rec.get('mini'):
                 save_launch()
@@ -7341,6 +7380,9 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
         replacement["despite_blocker"] = blocker
     if rec.get("no_pr"):
         replacement["no_pr"] = True
+    for key in ("task_brief", "read_only"):
+        if rec.get(key):
+            replacement[key] = rec[key]
     if unverified:
         replacement["submission_retry"] = True
     eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session),
@@ -7354,6 +7396,12 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
 
 
 def _spawn_job_prompt(rec):
+    """The one prompt a dry run previews and a real startup delivers."""
+    from .read_only_job import require_delivered
+    return require_delivered(rec, _spawn_prompt_text(rec))
+
+
+def _spawn_prompt_text(rec):
     from . import investigate_alert
     if investigate_alert.alert_ticket(rec):
         from .alert_triage_job import frozen_prompt
@@ -7503,6 +7551,11 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
         ticket["despite_blocker"] = blocker   # replayed by the drain as --despite-blocker
     if getattr(a, "no_pr", False):
         ticket["no_pr"] = True          # replayed by the drain as --no-pr
+    # Replayed too: a queued job once launched without the request it was for.
+    if getattr(a, "_task_brief", None):
+        ticket["task_brief"] = a._task_brief
+    if getattr(a, "_read_only", False):
+        ticket["read_only"] = True
     if req.recruit is not None:
         ticket["recruit"] = dict(req.recruit)
         ticket["request_id"] = req.request_id
@@ -9282,6 +9335,13 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
                 argv += [flag, str(ticket[key])]
         if ticket.get("no_pr"):
             argv.append("--no-pr")
+        if ticket.get("task_brief"):
+            # One token: a brief may start with a dash.
+            argv.append("--summary=" + ticket["task_brief"])
+        if ticket.get("read_only"):
+            argv.append("--read-only")
+        elif ticket.get("task_brief"):
+            argv.append("--no-read-only")   # the question was settled when it was queued
         if carried := _spawn_carried_overrides(ticket):
             # The retry is re-evaluated with the caller's reasons, and says so.
             print(f"  queue: {ticket['id']}: launching with {carried}", file=sys.stderr)

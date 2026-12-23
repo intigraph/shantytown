@@ -54,6 +54,8 @@ def acceptance(row, rec, proof):
     precondition, so qualification must never be converted to an unguarded close.
     """
     from .ask_visibility import is_ask
+    if rec.get('read_only'):
+        return 'read-only-no-closure'
     labels = row.get('labels')
     if (not isinstance(labels, (list, tuple))
             or any((v.get('name') if isinstance(v, dict) else v) in
@@ -90,7 +92,7 @@ def verified_merge(rec, event, info):
     """Bind a fresh forge response to an explicit job/PR/item relation."""
     import re
     sha = re.compile('[0-9a-f]{40}')
-    if (not isinstance(info, dict) or rec.get('forge', 'github') != event.get('forge', 'github')
+    if (rec.get('read_only') or not isinstance(info, dict) or rec.get('forge', 'github') != event.get('forge', 'github')
             or any(rec.get(k) != event.get(k) for k in ('item', 'repo', 'pr', 'head'))
             or not rec.get('repo') or type(rec.get('pr')) is not int
             or info.get('number') != rec['pr'] or info.get('merged') is not True

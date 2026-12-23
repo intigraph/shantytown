@@ -2786,7 +2786,45 @@ the PR. For work that must not touch the linked PR, such as a watch of `main`,
 pass `--no-pr`. The job then has no PR binding at all: the linked PR is not read,
 a previous job's published PR is not resumed, and the ledger records `no_pr`.
 A queued ticket keeps the flag when the drain launches it. `--no-pr` with `--pr`,
-or on a job other than `task`, is refused before launch.
+or on a job other than `task`, is refused before launch. `--no-pr` chooses the
+PR binding only. The job may still publish a new branch and PR. To forbid that,
+use `--read-only`.
+
+#### Task briefs and read-only jobs
+
+`--summary BRIEF` (or `--summary-file FILE`) on a task launch is the task brief.
+The job receives it verbatim, and the ledger and the queue ticket keep it, so a
+dry run, a direct launch, a queued launch and a retry all deliver the same text.
+A brief over 6000 bytes is refused, never truncated. Other job kinds refuse
+`--summary` at launch. A retry keeps the original brief.
+
+`--read-only` needs a brief and makes the job read and report only:
+
+```bash
+st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --no-pr \
+  --read-only --summary 'Assess X offline and report the gaps.'
+```
+
+- The job gets a read-only prompt instead of the task prompt. The item is
+  background data, and its acceptance criteria are not the job.
+- st refuses `--publish`, PR creation, receipts and every other st command that
+  may write, from that job. Its ending makes no snapshot commit, pushes no branch
+  and opens no PR. Cleanup never pushes its commits to a rescue branch. Anything
+  it wrote stays in the worktree and the result names it.
+- Its verdicts are `done`, `blocked` and `failed`. The result never counts as
+  finishing the item: it does not hold later task jobs or recommend closure.
+- Claude jobs lose the edit tools and the usual `git`, `gh`, `st` and `sd` write
+  commands. Codex jobs get the same command rules and no writable Git directory.
+  Other harnesses and unattended jobs are refused before launch.
+- A linked PR is still bound for reading unless `--no-pr` is given.
+
+These controls stop a job that misreads its request. They are not a security
+boundary: an attended job shares its operator's credentials, and a command
+pattern cannot match every spelling of a write.
+
+A brief that says `read-only`, `no publication`, `no code changes` or `do not
+publish/push/commit` refuses to launch until the caller passes `--read-only` or
+`--no-read-only`. Use the second when the brief only mentions read-only work.
 
 If adoption would bind a PR, the launcher checks the item's description,
 notes and newest comment for phrases that exclude PR work. It skips the title.

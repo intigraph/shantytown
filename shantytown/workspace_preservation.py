@@ -165,6 +165,20 @@ def archive_untracked(root, owner, tree, files, run):
     return dict(archive=str(target), sha256=digest, kept=len(kept), dropped=len(dropped))
 
 
+def _may_push(root, owner, rec):
+    """A read-only job's commits are kept, never pushed to a rescue branch.
+
+    Several sweeps reach a tree without its record, so the ledger is asked. An
+    unreadable record keeps the tree local."""
+    from . import ephemeral as eph
+    if not eph.is_ephemeral_name(owner):
+        return True
+    try:
+        return not any((row or {}).get('read_only') for row in (rec, eph.read(root, owner)))
+    except (OSError, ValueError, eph.Refused):
+        return False
+
+
 def guard(root, owner, tree, *, run, rec=None, attempt_rescue=True, release=False):
     """Serialize rescue attempts and retain the path if receipts cannot be saved.
 
@@ -206,7 +220,7 @@ def _guard(root, owner, tree, *, run, rec, attempt_rescue, data, release=False):
         observed = inspect(tree, run)
         row.update(observed)
         reason = ', '.join(key for key, present in observed.items() if present)
-        if reason and attempt_rescue and observed['unpushed']:
+        if reason and attempt_rescue and observed['unpushed'] and _may_push(root, owner, rec):
             try:
                 head = run('-C', str(tree), 'rev-parse', 'HEAD')
                 if head.returncode:

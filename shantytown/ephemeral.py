@@ -55,6 +55,10 @@ def job_verdicts(rec: dict, spec: dict | None = None) -> tuple[str, ...]:
     `spec` is a hash-verified profile (job_tools.selected); without one the
     record's own binding is used, which st wrote at spawn.
     """
+    from . import read_only_job
+    if read_only_job.enabled(rec):
+        # "merged" or "approve" would claim a write this job was refused.
+        return read_only_job.VERDICTS
     if spec is None:
         bound = rec.get("jobspec") if isinstance(rec, dict) else None
         spec = bound.get("resolved") if isinstance(bound, dict) else None
@@ -586,6 +590,7 @@ def recent_blocked_end(root, item: str, now: float,
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
         ended = rec.get("ended_at")
         if (rec.get("job") != "task" or rec.get("item") != item or rec.get("state") != DONE
+                or rec.get("read_only")
                 or result.get("verdict") != "blocked" or not isinstance(ended, (int, float))
                 or now - ended > window_s or ended > now):
             continue
@@ -638,6 +643,8 @@ def landed_result(root, item: str, now: float) -> dict | None:
         if (rec.get("job") != "task" or rec.get("item") != item or rec.get("state") != DONE
                 or result.get("verdict") != "done" or result.get("cause") != "report"
                 or result.get("delivered_with_residuals")
+                # A read-only answer says nothing about the item's own work.
+                or rec.get("read_only")
                 # A published or pushed head is a change, however small.
                 or publication or rec.get("branch_checkpoint")
                 or end_state not in (None, "no-work")
@@ -722,6 +729,7 @@ def latest_task_report(root, item: str) -> dict | None:
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
         ended = rec.get("ended_at")
         if (rec.get("job") != "task" or rec.get("item") != item or rec.get("state") != DONE
+                or rec.get("read_only")
                 or result.get("cause") != "report" or isinstance(ended, bool)
                 or not isinstance(ended, (int, float))):
             continue
@@ -1920,7 +1928,8 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
                    f"{t.get('harness', '?')}  {track_of(t)}  "
                    f"P{p if p is not None else '?'}  by {t.get('requester')}  "
                    f"waiting {age}m" + ("  (launching)" if t.get("state") == CLAIMED else "")
-                   + ("  OVERDUE" if t.get("overdue_reported_at") else ""))
+                   + ("  OVERDUE" if t.get("overdue_reported_at") else "")
+                   + ("  read-only" if t.get("read_only") else ""))
     return out
 
 
@@ -2129,6 +2138,11 @@ _DENY = ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch",
 _TASK_DENY = ["Bash(gh pr merge:*)", "Bash(gh pr review:*)", "Bash(gh api:*)"]
 
 
+def _task_deny(rec: dict) -> list:
+    from . import read_only_job
+    return _TASK_DENY + (read_only_job.CLAUDE_DENY if read_only_job.enabled(rec) else [])
+
+
 def _attended_rules(rec: dict) -> dict | None:
     job, repo, pr = rec.get("job"), rec.get("repo"), rec.get("pr")
     if job not in ("review", "merge") or not repo or not pr:
@@ -2155,6 +2169,10 @@ def attended_settings(rec: dict, *, unattended: bool) -> dict | None:
     """The project-local Claude settings an attended job needs, or None."""
     if unattended or rec.get("harness") != "claude":
         return None
+    if rec.get("job") == "task" and rec.get("read_only"):
+        # Written before launch, so a job whose denies cannot be put back after
+        # provisioning is refused instead of starting without them.
+        return {"permissions": {"allow": [], "deny": sorted(_task_deny(rec))}}
     rules = _attended_rules(rec)
     return None if rules is None else {"permissions": rules}
 
@@ -2223,8 +2241,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
                      'justification="head-move-needs-controller: respawn at the approved head")')
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--read\"], "
                      "decision=\"allow\", justification=\"st job: controller-bound PR reads\")")
-        lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--publish\"], "
-                     "decision=\"allow\", justification=\"st job: guarded task publication\")")
+        if not rec.get("read_only"):
+            lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--publish\"], "
+                         "decision=\"allow\", justification=\"st job: guarded task publication\")")
     lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--report\"], "
                  "decision=\"allow\", justification=\"st job: report its verdict\")")
     item = str(rec.get("item") or "")
@@ -2237,7 +2256,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
         # `show` returns after the read and never consults update flags.
         lines.append(f"prefix_rule(pattern=[\"st\", \"work\", \"item\", \"show\", {q(item)}], "
                      "decision=\"allow\", justification=\"st job: read its own item\")")
-    for pattern in (_CODEX_TASK_FORBID if source_job(rec) else _CODEX_FORBID):
+    from . import read_only_job
+    for pattern in ((_CODEX_TASK_FORBID if source_job(rec) else _CODEX_FORBID)
+                    + (read_only_job.CODEX_FORBID if read_only_job.enabled(rec) else ())):
         lines.append(f"prefix_rule(pattern={q(list(pattern))}, decision=\"forbidden\", "
                      "justification=\"st job: not part of this job\")")
     return "\n".join(lines) + "\n"
@@ -2335,8 +2356,10 @@ def reapply_attended_settings(root, name) -> Path | None:
     wrote no settings for is left alone (None)."""
     rec = read(root, name)
     if not rec or not rec.get("kit_settings_sha256") or not rec.get("workspace"):
+        if rec and rec.get("read_only") and rec.get("harness") == "claude":
+            raise Refused(f"{name}: read-only permissions are unproved; not launching")
         return None
-    job = attended_settings(rec, unattended=False)
+    job = None if rec.get("job") == "task" else attended_settings(rec, unattended=False)
     # A Claude task keeps provisioning's allowlist and gains the task denies;
     # deny rules hold under --dangerously-skip-permissions as well.
     task = job is None and rec.get("job") == "task" and rec.get("harness") == "claude"
@@ -2359,7 +2382,7 @@ def reapply_attended_settings(root, name) -> Path | None:
     if task:
         allow = perms.get("allow") if isinstance(perms.get("allow"), list) else []
         cfg["permissions"] = {**perms, "allow": list(allow),
-                              "deny": sorted(set(deny) | set(_TASK_DENY))}
+                              "deny": sorted(set(deny) | set(_task_deny(rec)))}
     else:
         cfg["permissions"] = {"allow": list(job["permissions"]["allow"]),
                               "deny": sorted(set(deny) | set(job["permissions"]["deny"]))}
@@ -2694,7 +2717,8 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
         return None
     cache = Path(cache_home or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     roots = [str((cache / "shantytown" / "read-budget-v1").absolute())]
-    if rec.get("worktree_of"):
+    # A read-only job gets no writable git directory, so it cannot commit.
+    if rec.get("worktree_of") and not rec.get("read_only"):
         common = _git("rev-parse", "--path-format=absolute", "--git-common-dir",
                       cwd=rec["worktree_of"])
         if common.returncode != 0 or not common.stdout.strip():
@@ -2718,7 +2742,8 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
         roots.append(str(short))
     from .job_writable_tracked import writable_files
     try:
-        roots.extend(writable_files(rec.get("workspace"), rec.get("writable_tracked", [])))
+        if not rec.get("read_only"):
+            roots.extend(writable_files(rec.get("workspace"), rec.get("writable_tracked", [])))
     except (ValueError, OSError) as exc:
         raise Refused(str(exc)) from exc
     args = ["-c", 'sandbox_mode="workspace-write"',
@@ -3566,6 +3591,17 @@ def prompt(rec: dict) -> str:
              "existing report path without expanding permissions.\n\n")
     target = f" — {rec['repo']}#{rec['pr']}" if rec.get("repo") and rec.get("pr") else (
         f" — {rec['repo']}" if rec.get("repo") else "")
+    from . import read_only_job
+    if read_only_job.enabled(rec):
+        # A separate prompt, not a caveat on the task prompt: that one opens with
+        # publication steps, and a job followed them over a narrower request.
+        from .grants import briefing
+        from .job_context import render as render_context
+        fields = dict(rec, target=target, verdicts="|".join(job_verdicts(rec)),
+                      bounds=_bounds_prompt(rec))
+        return (first + _COMMON.format(**fields) + "\n" + read_only_job.job_text(rec)
+                + _item_block(rec) + render_context(rec.get("quipu_context"))
+                + ("\n\n" + briefing(rec["grant"]) if rec.get("grant") else ""))
     source = (f"Your worktree is a checkout of {rec['repo'] or rec.get('worktree_of')}; edit source there."
               if rec.get("worktree_of") else
               "You have NO source worktree (a scratch dir). If the work needs code, report "
@@ -3658,11 +3694,13 @@ The controller posts the verdict. Landing uses the native forge helper, which in
                                        "Report --verdict blocked.")
         return (first + metadata + "\n\n" + _SLIM_TASK.format(**fields).strip()
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
+                + read_only_job.brief_block(rec)
                 + "\n\n" + WORKER_READ_GUIDANCE + _SLIM_REPORT.format(**fields) + findings + grant_line)
     from .job_context import render as render_context
     if rec["job"] == "apply":
         return first + _COMMON.format(**fields) + job_prompt.format(**fields) + grant_line
     return (first + (metadata + "\n\n" + _COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
+            + read_only_job.brief_block(rec)
             + "\n\n" + WORKER_READ_GUIDANCE + _item_block(rec) + render_context(rec.get("quipu_context"))
             + findings + grant_line)
 
@@ -5013,6 +5051,8 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=Non
     ``expected`` is a commit the caller already scanned (aegis-b3d9). When given,
     exactly that commit is pushed and HEAD is never re-read, so a commit made
     after the caller's scan cannot reach the public branch."""
+    if rec.get("read_only"):
+        return ""
     if rec.get("job") == "triage":
         return _publish_stranded_triage(rec, git=git, gh=gh)
     ws, name = rec.get("workspace"), rec.get("name")
@@ -5491,7 +5531,11 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     policy, _error = config.load_or_default(Path(root))
     with run_lock(root, name):
         current = read(root, name)
-        if (current and current.get('result') is None and policy.ephemeral.task_publish_first
+        if current and current.get('read_only'):
+            if current.get('result') is None:
+                from . import read_only_job
+                summary = (summary + '\n' + read_only_job.ending(root, current)).strip()
+        elif (current and current.get('result') is None and policy.ephemeral.task_publish_first
                 and current.get('job') == 'task' and current.get('workspace')):
             from contextlib import contextmanager
 
@@ -5900,7 +5944,8 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
         if r["harness"] == "codex" and not turns:
             turns = "UNKNOWN"
         lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']}{target} · {r['harness']} · "
-                     f"{track_of(r)} · {r['state']} · turn {turns}/{r['max_turns']} · {_left(r, now)}")
+                     f"{track_of(r)} · {r['state']} · turn {turns}/{r['max_turns']} · {_left(r, now)}"
+                     + (" · read-only" if r.get("read_only") else ""))
     done = sorted((r for r in recs if r.get("state") == DONE),
                   key=lambda r: r.get("ended_at") or 0, reverse=True)[:recent]
     for r in done:
