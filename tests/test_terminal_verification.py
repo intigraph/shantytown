@@ -1,5 +1,8 @@
 """Offline controller lifecycle with a synthetic adapter and independent HOME."""
+import os
+from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -279,7 +282,6 @@ def test_unclean_teardown_is_not_released(root, phased):
     assert "final terminal" in ephemeral_archive.keep_reason(root, rec, 10**10)
     (root / "ephemeral" / "reconciliation-enabled").write_text("v1\n")
     assert terminal_reconciliation.consume(root, name, None) == "final-verification-pending"
-    import os
     directory = os.open(root / "ephemeral", os.O_RDONLY)
     try:
         assert submission_trace_retention._custody(
@@ -331,3 +333,26 @@ def test_adapter_that_only_accepts_done_never_loses_its_workspace(root, phased):
         teardown(root, name)
     assert eph.read(root, name)["state"] == eph.ENDING
     assert (root / "work" / "proof").exists()
+
+
+def test_detached_teardown_uses_user_site_install_not_the_job_checkout(tmp_path, monkeypatch):
+    base, checkout = tmp_path / "base", tmp_path / "checkout"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+    env["PYTHONUSERBASE"] = str(base)
+    # A virtual environment has no user site, so ask its base interpreter.
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    site = Path(subprocess.check_output(
+        [python, "-c", "import site; print(site.getusersitepackages())"],
+        env=env, text=True).strip())
+    for directory, marker in ((site, "installed"), (checkout, "untrusted")):
+        package = directory / "shantytown"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        (package / "ephemeral.py").write_text(f"print({marker!r})")
+    calls = []
+    with monkeypatch.context() as patch:
+        patch.setattr(eph.subprocess, "Popen", lambda argv, **kw: calls.append(argv))
+        eph.detached_teardown(tmp_path, "job", delay=0)
+    result = subprocess.run([python, *calls[0][1:]], cwd=checkout, env=env,
+                            capture_output=True, text=True)
+    assert result.stdout.strip() == "installed", result.stderr

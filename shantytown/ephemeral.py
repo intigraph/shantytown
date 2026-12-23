@@ -5590,8 +5590,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
 
 def detached_teardown(root, name: str, delay: float = 2.0) -> None:
     """Teardown from INSIDE the agent's own pane kills the process running it,
-    so it runs in its own session, after this command has printed and exited."""
-    subprocess.Popen([sys.executable, "-I", "-m", "shantytown.ephemeral", "teardown",
+    so it runs in its own session, after this command has printed and exited.
+
+    -P keeps the job's checkout, which is the working directory here, from
+    supplying the module. -I would also hide a user-site editable install, and
+    the import error would go to /dev/null with the job never torn down."""
+    subprocess.Popen([sys.executable, "-P", "-m", "shantytown.ephemeral", "teardown",
                       "--root", str(root), "--delay", str(delay), name],
                      start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
