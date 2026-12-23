@@ -9,8 +9,9 @@ import json
 import math
 from pathlib import Path
 
+from . import seeds_reader
 from .ask_visibility import is_ask
-from .backlog_rank import MAX_CANDIDATES, QUERY, deferral_observation, ordinary
+from .backlog_rank import MAX_CANDIDATES, QUERY, deferral_observation, ordinary, rank_proof
 from .crew_rules import ask
 from .deployment import deployment_default
 from .deferrals import parse_stamp
@@ -74,7 +75,7 @@ def observation(root, selected, total, proof, *, now, reader=None):
               "now": now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
     by_id = {row["id"]: row for row in selected}
     params.update({f"id{i:02}": ident for i, ident in enumerate(sorted(by_id))})
-    rows = (reader or ask)(root, QUERY, params, limit=MAX_CANDIDATES + 1, timeout=2)
+    rows = rank_proof(root, params, reader, timeout=2, legacy=ask)
     if not isinstance(rows, list) or len(rows) != len(by_id):
         raise ValueError("rank observation coverage UNKNOWN")
     seen, names, order = set(), [], []
@@ -137,8 +138,10 @@ def sweep(root, ready, store, *, log=print, reader=None, now=None):
         proof = store() if selected else None
         line, order = observation(root, selected, total, proof, now=now, reader=reader)
         if order:
-            write_json_atomic(target, {"at": stamp, "order": order,
-                                       "window": len(selected), "total": total})
+            record = {"at": stamp, "order": order, "window": len(selected), "total": total}
+            if seeds_reader.split():
+                record["routed"] = True
+            write_json_atomic(target, record)
         else:
             target.unlink(missing_ok=True)
     except BaseException:
@@ -164,6 +167,7 @@ def consumed_order(root, *, now=None):
     at = record.get("at") if isinstance(record, dict) else None
     order = record.get("order") if isinstance(record, dict) else None
     if (type(at) not in (int, float) or not math.isfinite(at) or at > stamp
+            or record.get("routed", False) is not seeds_reader.split()
             or not isinstance(order, list) or not order
             or not all(isinstance(i, str) and i for i in order)
             or len(set(order)) != len(order) or len(order) > MAX_CANDIDATES):

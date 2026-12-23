@@ -5,7 +5,7 @@ An unavailable link index means UNKNOWN, never a negative directive claim.
 """
 from __future__ import annotations
 
-from . import operator_policy
+from . import operator_policy, seeds_reader
 import json
 import re
 from urllib.parse import unquote
@@ -67,7 +67,12 @@ def link_query(onto, graph=None, *, policy):
                             + f'|| {has_children}) '
                             + shadow.replace('?t ', '?child ')
                             + 'BIND(CONCAT("parent:", STR(?child)) AS ?d) }')
-    return ("SELECT DISTINCT (STR(?d) AS ?directive) (STR(?t) AS ?target) ?kind WHERE { "
+    dataset = ""
+    if seeds_reader.split():
+        dataset = "FROM <urn:quipu:graph:root> "
+        if graph is not None:
+            dataset += f"FROM NAMED {_iri(graph)} FROM NAMED {_iri(ephemeral)} "
+    return ("SELECT DISTINCT (STR(?d) AS ?directive) (STR(?t) AS ?target) ?kind " + dataset + "WHERE { "
             + " UNION ".join(branches) + f" }} LIMIT {MAX_LINKS + 1}")
 
 
@@ -79,11 +84,14 @@ def read_links(root, *, proof=None):
     policy = operator_policy.current(root)
     query = link_query(onto, proof.graph if proof else None, policy=policy)
     with declared_query_identity("st-directive-links", operation="directive-links"):
-        raw = post((proof.quipu_url if proof else resolve_server(root=root)) + "/query",
+        server = proof.quipu_url if proof else resolve_server(root=root)
+        raw = post(server.rstrip("/") + "/query",
                    json.dumps({"query": query}),
-                   {"Content-Type": "application/json", "X-Quipu-Client": "st", **read_headers()},
+                   {"Content-Type": "application/json", "X-Quipu-Client": "st", **read_headers(), **seeds_reader.headers(server)},
                    timeout=LINKS_TIMEOUT, max_bytes=MAX_BYTES)
     result = json.loads(raw)
+    if seeds_reader.split():
+        seeds_reader.check(result)
     rows = result.get("rows") if isinstance(result, dict) else None
     if (not isinstance(result, dict) or result.get("error") or result.get("truncated") is not False
             or not isinstance(rows, list) or type(result.get("count")) is not int

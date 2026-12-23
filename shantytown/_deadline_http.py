@@ -26,7 +26,7 @@ def post(url, body, headers, *, timeout, max_bytes):
         raise ValueError("invalid bounded HTTP budget")
     deadline = time.monotonic() + timeout
     packet = json.dumps({"url": url, "body": body, "headers": headers,
-                         "timeout": timeout, "max_bytes": max_bytes, "refuse_redirects": False}).encode()
+                         "timeout": timeout, "max_bytes": max_bytes, "refuse_redirects": "Authorization" in headers}).encode()
     if len(packet) > MAX_REQUEST_BYTES:
         raise ValueError("HTTP request byte cap reached")
     if time.monotonic() >= deadline:

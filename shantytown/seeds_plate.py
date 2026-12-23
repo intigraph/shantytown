@@ -20,7 +20,7 @@ from .answer import Answer
 from . import operator_policy, owner_plate_metrics
 from .owner_display_cache import shared_owner_display
 from .query_identity import read_headers, declared_read_operation, declared_query_identity, seeds_read_client
-from . import seeds_read_cache, seeds_push_read, query_terms
+from . import seeds_reader, seeds_read_cache, seeds_push_read, query_terms
 
 SCHEMA = "https://schema.org/"
 SEEDS = "https://seeds.local/"
@@ -123,6 +123,8 @@ def _iri(value: str) -> str:
 
 def _query(proof, query: str, timeout: int, *, verbose: bool = False) -> dict:
     from .tend_read_reuse import query as reuse_query
+    if seeds_reader.split():
+        return _query_live(proof, query, timeout, verbose=verbose)
     if verbose:
         return _query_live(proof, query, timeout, verbose=True)
     return reuse_query(proof, query, timeout,
@@ -131,6 +133,10 @@ def _query(proof, query: str, timeout: int, *, verbose: bool = False) -> dict:
 
 def _query_live(proof, query: str, timeout: int, *, verbose: bool = False) -> dict:
     timeout = seeds_read_cache.projection_timeout(timeout)
+    if seeds_reader.split():
+        return seeds_read_cache.routed_read(
+            proof.quipu_url, lambda: _query_wire(proof, query, seeds_read_cache.projection_timeout(timeout),
+                                                 verbose=verbose))
     if not seeds_read_cache.primary_reads_required() and seeds_push_read.enabled():
         if verbose:
             raise ValueError("push read cannot provide primary profiling evidence")
@@ -162,7 +168,7 @@ def typed_cells_query(proof, query: str, timeout: int, *, verbose: bool = True) 
     with declared_query_identity("st-typed-cells", operation="typed-cells"):
         timeout = seeds_read_cache.projection_timeout(timeout)
         if query_terms.enabled():
-            if seeds_push_read.enabled():
+            if not seeds_reader.split() and seeds_push_read.enabled():
                 if seeds_read_cache.primary_reads_required():
                     raise ValueError("primary profiling unavailable on the projection")
                 result = seeds_push_read.read(proof, query, timeout, typed=True)
@@ -177,6 +183,8 @@ def root_context_query(proof, query: str, timeout: int, *, verbose: bool = True)
     """ROOT evidence is outside the board projection, regardless of its health."""
     if verbose is not True:
         raise ValueError("ROOT context requires the verbose wire representation")
+    if seeds_reader.split():
+        query = query.replace(" WHERE {", " FROM <urn:quipu:graph:root> WHERE {", 1)
     with declared_query_identity("st-context-root", operation="root-context"):
         return _query_wire(proof, query, seeds_read_cache.projection_timeout(timeout),
                            verbose=True, declared_agent="st-context-root")
@@ -186,6 +194,7 @@ def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
                 declared_agent: str | None = None, typed=False) -> dict:
     headers = {"Content-Type": "application/json", "X-Quipu-Client": seeds_read_client()}
     headers.update(read_headers())
+    headers.update(seeds_reader.headers(proof.quipu_url))
     if declared_agent is not None:
         if declared_agent not in ("st-typed-cells", "st-context-root"):
             raise ValueError("unsupported declared typed/ROOT reader")
@@ -204,7 +213,8 @@ def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
         method="POST",
     )
     from .quipu_read_budget import open_read
-    with open_read(proof.quipu_url, request, timeout=timeout, opener=urlopen) as response:
+    opener = seeds_reader.open_query if seeds_reader.split() else urlopen
+    with open_read(proof.quipu_url, request, timeout=timeout, opener=opener) as response:
         if response.status != 200:
             raise ValueError("plate query did not succeed")
         if typed and response.headers.get("Content-Type") != query_terms.MEDIA:
@@ -214,6 +224,8 @@ def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
         if len(body) > limit:
             raise ValueError("plate response byte budget reached")
         result = json.loads(body)
+    if seeds_reader.split():
+        seeds_reader.check(result)
     return _validate_query(result, query)
 
 
@@ -536,6 +548,8 @@ class RenderShapeReads:
 
     def check(self, proof, scope, *, timeout):
         names = frozenset(a.split("/")[-1] for a in scope) if isinstance(scope, tuple) else None
+        if seeds_reader.split():
+            return owner_shape_supported(proof, scope, timeout=timeout)
         for seen_proof, seen_names in self.supported:
             requested = names if names is not None else frozenset((scope.split("/")[-1],))
             if seen_proof == proof and requested <= seen_names:

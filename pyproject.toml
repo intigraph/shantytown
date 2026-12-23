@@ -37,4 +37,4 @@ timeout_method = "thread"
 pythonpath = ["."]
 
 [tool.setuptools.package-data]
-shantytown = ["primer.md"]
+shantytown = ["primer.md", "seeds_rank.rq"]

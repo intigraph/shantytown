@@ -1071,3 +1071,21 @@ then verifies the closed status, advanced revision, comment and child set.
 A lost acknowledgement triggers read-back only. Refused or uncertain updates
 stay unverified for manual review.
 
+
+## Split Seeds reads
+
+Leave both variables unset for the default single store. To read a board
+through a composed Quipu endpoint, set both environment variables.
+
+- `ST_SEEDS_READER_URL` must match the board's Quipu base URL.
+- `ST_SEEDS_READER_TOKEN_FILE` names a file containing the dedicated named
+  reader bearer. Use a protected transport and a credential restricted to reads.
+
+Setting either variable enables split reads. A missing credential, mismatched
+endpoint or incomplete reply fails the read. This does not configure CLI
+credentials or writes. Board queries name their graphs, context and directive
+queries select ROOT explicitly, and backlog rank sends the v2 query directly
+to the composed endpoint. Split reads bypass the local projection, cache,
+watermark and change feed. Multi-query owner projections repeat their queries
+to detect changed results. This costs additional requests and does not provide
+a pinned historical snapshot.
