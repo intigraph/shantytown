@@ -486,7 +486,11 @@ def review_history(root, items, targets):
 
 def live(root) -> list[dict]:
     """Every job not yet torn down. ENDING counts: its pane may still be up."""
-    return [r for r in records(root) if r.get("state") in (LAUNCHING, LIVE, ENDING)]
+    return live_jobs(records(root))
+
+
+def live_jobs(jobs):
+    return [r for r in jobs if r.get("state") in (LAUNCHING, LIVE, ENDING)]
 
 
 def unreserve(root, name: str) -> bool:
@@ -1789,7 +1793,9 @@ def release_usage_holds(queue, jobs, now):
         cause = (job.get("result") or {}).get("cause")
         # Reports arrive during the final turn, before its Stop hook. Transcript
         # turn counts alone also include starts that never got a response.
-        if cause == "usage limit" or (cause != "report" and not job.get("turns")):
+        turns = job.get("turns")
+        completed = type(turns) is int and turns > 0
+        if cause == "usage limit" or (cause != "report" and not completed):
             continue
         account = job["account"]
         latest[account] = max(latest.get(account, 0), job["spawned_at"])
@@ -1861,7 +1867,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     queue = [t for t in tickets(root) if selected(t)]
     for ticket in release_usage_holds(queue, jobs, now):
         _put(root, ticket)
-    candidates = route(queue, live(root), cap=cap,
+    candidates = route(queue, live_jobs(jobs), cap=cap,
                        harness_caps=harness_caps or {}, shares=shares or {},
                        job_caps=job_caps or {})
     for t in candidates:

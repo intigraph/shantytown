@@ -7500,8 +7500,9 @@ def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip) -> dict:
         return {}
     now, states = time.time(), {}
     queue = eph.tickets(a.root)
-    eph.release_usage_holds(queue, eph.records(a.root), now)
-    candidates = eph.route(queue, eph.live(a.root), cap=r["cap"],
+    jobs = eph.records(a.root)
+    eph.release_usage_holds(queue, jobs, now)
+    candidates = eph.route(queue, eph.live_jobs(jobs), cap=r["cap"],
                            harness_caps=r["harness_caps"], shares=r["shares"],
                            job_caps=r["job_caps"])
     for t in candidates:
