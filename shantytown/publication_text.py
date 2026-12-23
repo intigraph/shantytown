@@ -106,12 +106,11 @@ def _prefetch(item_exists, texts):
 
 
 def read_target(api, repo, *, forge):
-    from .pr_preflight import ForgejoAPI, GitHubError, github
+    from .pr_preflight import GitHubError
+    from .publication_providers import provider_for
 
     # A wrong client could send a private repository name to another forge.
-    if (forge not in ("github", "forgejo")
-            or isinstance(api, ForgejoAPI) and forge != "forgejo"
-            or api is github and forge != "github"):
+    if not provider_for(forge).accepts_client(api):
         raise Refused("publication refused: target forge mismatch")
     try:
         return api(f"repos/{repo}")
@@ -132,27 +131,8 @@ def public_target(api, repo, *, forge, configuration=None):
 
 
 def target_visibility(info, repo, *, forge, configuration=None):
-    if forge == "forgejo":
-        if (not isinstance(info, dict) or info.get("full_name") != repo
-                or type(info.get("private")) is not bool
-                or type(info.get("internal")) is not bool):
-            raise Refused("publication refused: target visibility unreadable")
-        if "visibility" in info and info["visibility"] != (
-                "private" if info["private"] else "internal" if info["internal"] else "public"):
-            raise Refused("publication refused: target visibility unreadable")
-        if info["private"] or info["internal"]:
-            return False
-        # A Forgejo instance is usually on a LAN host, where "public" means
-        # visible inside the estate. Treating that flag as world-public refused
-        # an internal repository's commit for carrying a tracker id. Only a
-        # deployment declaration proves a Forgejo repository is world-public.
-        return repo.lower() in (configuration if configuration is not None else policy()).publication_public_forgejo_repos
-    if isinstance(info, dict) and info.get("full_name", repo) != repo:
-        raise Refused("publication refused: target visibility unreadable")
-    visibility = info.get("visibility") if isinstance(info, dict) else None
-    if not isinstance(visibility, str) or visibility not in {"public", "private", "internal"}:
-        raise Refused("publication refused: target visibility unreadable")
-    return visibility == "public"
+    from .publication_providers import provider_for
+    return provider_for(forge).target_visibility(info, repo, configuration)
 
 
 # Workflow release pins are public integrity values, unlike opaque digests in

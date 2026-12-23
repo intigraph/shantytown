@@ -3312,7 +3312,12 @@ access rights or that a remote service will accept the credential; ordinary
 credential delivery still resolves and validates it at launch.
 
 For source jobs, the target-repository publication preflight loads the selected
-store's publication policy and reads the target's metadata once. An archived or
+store's publication policy and reads the target's metadata. On Forgejo it
+checks push permission separately with the job's declared forge credentials
+or its legacy forge token reference. The controller's push permission is
+irrelevant. The checkout origin and single push URL must match the configured
+forge and repository. Unavailable writer credentials or missing permission
+data leave readiness UNKNOWN. An archived or
 mirror target, explicit lack of push permission, or unreadable guard configuration
 refuses before allocation. Target visibility or transport failure is reported as
 UNKNOWN rather than mistaken for a deterministic content violation. Preflight

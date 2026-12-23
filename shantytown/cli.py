@@ -6580,7 +6580,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if (req.repo and not read_only
                 and eph.source_job({"job": req.job, "repo": req.repo, "pr": req.pr})):
             publication_reason, publication_unknown = spawn_preflight.publication_readiness(
-                req, api=preflight_api, root=a.root)
+                req, api=preflight_api, root=a.root,
+                checkout=(_spawn_checkout({"checkout": req.checkout, "repo": req.repo})
+                          if req.forge == "forgejo" else None))
             spawn_preflight.admit("publication", publication_reason, preflight_overrides)
             if publication_unknown:
                 print("  note: " + publication_unknown, file=sys.stderr)
