@@ -2300,6 +2300,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --draft-jobs: the forge the snapshot describes")
     sp.add_argument("--draft-jobs-outbox", type=Path, default=None, metavar="JSONL",
                     help="with --draft-jobs: the pr-lifecycle JSONL outbox the drain reads")
+    sp_mode.add_argument("--live-jobs", type=Path, default=None, metavar="JSON",
+                         help="atomically write one chaski.live-jobs/v1 snapshot of every live and "
+                              "queued job on every forge; valid for five minutes")
     sp_mode.add_argument("--pool", nargs="+", metavar="ACTION",
                          help="manage the ephemeral pool: status | size N|config | pause | "
                               "drain | resume")
@@ -6286,6 +6289,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_drain_events(a)
         if getattr(a, "draft_jobs", None) is not None:
             return _spawn_draft_jobs(a)
+        if getattr(a, "live_jobs", None) is not None:
+            return _spawn_live_jobs(a)
         if getattr(a, "approve_workflow", None):
             from . import workflow_approval
             from .actor_identity import authenticated_actor, IdentityError
@@ -8303,6 +8308,25 @@ def _spawn_draft_jobs(a) -> int:
     sd.write_atomic(a.draft_jobs, doc)
     print(f"  draft_jobs {forge}: {len(doc['jobs'])} job(s), {doc['recruits_last_hour']} "
           f"recruit(s) in the last hour, {len(doc['offered'])} offered")
+    return OK
+
+
+def _spawn_live_jobs(a) -> int:
+    """`st agent spawn --live-jobs FILE`: what holds a PR or item now, for chaski's
+    PR state backstop. Read-only over st's ledger; FILE is the only write."""
+    from . import live_jobs
+    try:
+        doc, why = live_jobs.publish(a.root, None if a.dry_run else a.live_jobs)
+    except OSError as error:
+        print(f"  live jobs UNKNOWN ({type(error).__name__}); nothing published", file=sys.stderr)
+        return CANNOT_TELL
+    if a.dry_run:
+        print(json.dumps(doc, sort_keys=True))
+    if why:
+        print(f"  live jobs UNKNOWN ({why}); complete=false", file=sys.stderr)
+        return CANNOT_TELL
+    if not a.dry_run:
+        print(f"  live jobs: {len(doc['jobs'])} hold(s), valid until {doc['expires_at']}")
     return OK
 
 

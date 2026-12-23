@@ -1342,6 +1342,29 @@ A hold notice uses the UTC day in place of the head.
 | `held` | one inbox message | the PR is open at that head |
 | `draft-or-stale` | refused as malformed | see [Stale draft finishers](#stale-draft-finishers) |
 
+**Job snapshot.** The backstop skips a PR or item that already has a job. It
+learns that from one `chaski.live-jobs/v1` file. Run this before each backstop
+tick, as the identity that runs the drain, and run the tick only if it exits 0:
+
+```bash
+st agent spawn --live-jobs /run/chaski/live-jobs.json
+```
+
+The file lists what every launching, live, ending, queued and claimed job holds,
+on both forges and for every job kind: its item, each haul member, and its PR,
+including one it published while running. A retained job still holds its item and
+PR after its slot is released. Under `[operator] repository_aliases` a GitHub
+repository is listed by both its old and new name; a rename that is not
+configured there cannot be seen.
+
+It is read once under the ledger lock, stamped with the time that read began, and
+expires after five minutes. An unreadable or ambiguous active record, a missing
+ledger or a bad configuration publishes `complete: false` and exits non-zero. No
+job is left out silently. If the file cannot be written, the previous one is
+removed. `--dry-run` prints the document instead. Chaski accepts this format from
+the version that requires it; deploy this command first. The per-forge
+`--draft-jobs` file is a separate contract and does not replace it.
+
 An action takes the ledger key of the lifecycle step it repeats. The two
 producers, a retry or a restart therefore launch at most one job per
 repository, PR, head and step. A condition that has cleared, or an unread one,
