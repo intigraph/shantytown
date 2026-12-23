@@ -1,0 +1,75 @@
+# Executing signed decisions
+
+An operator can sign a choice on a decision card. The signature proves what
+was chosen. It does not prove that anything was done. The decision executor
+applies one signed choice to its item and records the result, so a reader can
+show execution without guessing.
+
+**Status: built, switched off.** Without an enabled policy file the command
+refuses. This source installs no policy, key, writer, schedule or schema.
+
+```bash
+python -m shantytown.decision_execution urn:quipu:attest:<nonce>            # verify only
+python -m shantytown.decision_execution urn:quipu:attest:<nonce> --execute  # apply and record
+```
+
+## What it does
+
+1. Reads the exact receipt from Quipu's `/attest/receipt`.
+2. Checks the passkey signature itself, against the key pinned in the policy.
+   Quipu's own `verified` answer is also required, but is not enough.
+3. Requires the complete signed preconditions: request revision, empty
+   decision slot, item revision and open status.
+4. Adds the policy's label and one ruling comment to the item, in a single
+   write guarded by the signed item revision.
+5. Writes one `DecisionExecution` record and reads it back.
+
+| Outcome | Meaning | Exit |
+|---|---|---|
+| `succeeded` | The ruling is on the item, one revision after the signed one | 0 |
+| `refused-stale-revision` | The item changed after the card was signed; nothing was applied | 1 |
+| `failed` | The tracker refused the write with its own coded refusal | 1 |
+| no record | Unverified receipt (exit 1), or the result is unknown (exit 2) | 1 or 2 |
+
+A closed item, a signature or a delivered message never produces a record.
+Readers must show a missing record as unknown.
+
+Only a choice on an item is executed. "Later" and "comment" change nothing. A
+choice that settles linked work is refused here, because Seeds applies that as
+its own atomic transition (`sd ask-settle`).
+
+## Running it again
+
+A recorded outcome is final. A repeat returns the same record, and a refusal
+never becomes a success. After a crash or lost reply, run the command again:
+it looks for the ruling comment before it writes, so the choice is applied at
+most once. Use one host for one executor, because the lock is local.
+
+## Policy
+
+`/etc/shantytown/decision-executor.json` must be a root-owned regular file that
+group and others cannot write.
+
+| Field | Value |
+|---|---|
+| `schema`, `enabled` | `shantytown.decision-executor/v1`, `true` |
+| `server` | The Quipu URL; it must equal the tracker's |
+| `audience`, `origin`, `rp_id`, `actor`, `signer` | The enrolled signing identity |
+| `cose_key` | The enrolled public key, as hex |
+| `label` | The label the disposition adds |
+| `writer` | The only agent name allowed to execute |
+| `request_graph`, `answer_graph`, `item_graph`, `execution_graph` | Four different graphs |
+| `item_prefix`, `revision_predicate`, `status_predicate`, `open_status` | The item vocabulary the card signs |
+
+## Record
+
+The vocabulary and shape are in
+[`knowledge/decision-execution.shapes.ttl`](https://github.com/intigraph/shantytown/blob/main/docs/knowledge/decision-execution.shapes.ttl).
+A record binds the receipt, item, signed revision, changed predicate, outcome,
+resulting revision and time. All of its facts are written in one transaction,
+which Quipu's bounded receipt lookup requires.
+
+Before a deployment enables this, someone must accept the shape, choose the
+execution graph and its trusted writer, and authorize the read that shows the
+result. The writer name in the policy is a declared name. The proof of who
+wrote a record is the authenticated principal on its transaction.

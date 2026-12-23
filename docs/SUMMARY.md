@@ -111,6 +111,7 @@
   - [Review enqueue acceptance](review-enqueue-acceptance.md)
 - [PR queue policy prototype](pr-queue-policy.md)
 - [Merge-time service admission](service-admission.md)
+- [Executing signed decisions](decision-execution.md)
 - [Verified-wake recruitment adapter](recruitment-adapter.md)
   - [Controller endpoint client](recruit-controller-endpoint.md)
   - [Inherited controller listener](recruit-controller-receiver.md)
