@@ -1,6 +1,7 @@
 """Manual recovery of space from idle Cargo targets owned by finished jobs."""
 
 from contextlib import contextmanager, ExitStack
+from functools import lru_cache
 import fcntl
 import hashlib
 import json
@@ -14,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from . import config, disk, ephemeral as eph, event_cleanup, fleet_storage, work_item
+from . import config, disk, ephemeral as eph, event_cleanup, fleet_storage, session_budget, work_item
 
 
 def require(condition, reason):
@@ -22,7 +23,7 @@ def require(condition, reason):
         raise eph.Refused(reason)
 
 
-def _workspace_key(path, source):
+def _origin(source):
     # The workspace can already have been torn down. The router hashes its
     # original canonical path, even when we read origin from the shared repo.
     identity = subprocess.run(
@@ -30,6 +31,10 @@ def _workspace_key(path, source):
         capture_output=True, text=True, check=True, timeout=5,
     ).stdout.strip()
     require(identity, 'missing origin')
+    return identity
+
+
+def _workspace_key(path, identity):
     project = identity.rsplit('/', 1)[-1].removesuffix('.git')
     project = re.sub(r'[^A-Za-z0-9._-]+', '_', project).strip('_') or 'project'
     key = hashlib.sha256(f'{identity}\0{path}'.encode()).hexdigest()[:12]
@@ -61,9 +66,13 @@ def _claims(root, targets):
         prefix, _, suffix = target.rpartition('-')
         if eph.is_ephemeral_name(prefix) and re.fullmatch('[a-f0-9]{12}', suffix):
             clones.setdefault(prefix, set()).add(target)
+    # Many retired workspaces share a checkout. Cache only within this pass
+    # so the pre-delete scan still reads the current origin.
+    origin = lru_cache(maxsize=None)(_origin)
     for name, row in _records(root):
         owner = row.get('name')
-        matches = set(clones.get(name, ()))
+        owned = set(clones.get(name, ()))
+        matches = owned.copy()
         if isinstance(owner, str):
             matches.update(clones.get(owner, ()))
         workspace = row.get('workspace')
@@ -83,9 +92,11 @@ def _claims(root, targets):
                 matches.update(clones.get(path.name, ()))
                 source = path if path.is_dir() else tree.get('worktree_of')
                 if source and isinstance(source, (str, Path)) and Path(source).is_absolute():
-                    key = _workspace_key(path, source)
+                    key = _workspace_key(path, origin(Path(source)))
                     if key in claims:
                         matches.add(key)
+                        if path.name == name:
+                            owned.add(key)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, eph.Refused) as exc:
                 print(f'skipped workspace key for {name}: {exc}')
         ended = row.get('ended_at')
@@ -97,7 +108,7 @@ def _claims(root, targets):
                 print(f'skipped {name}: invalid or unproven ended job')
             ended = None
         for target in matches:
-            claims[target].append((name, ended))
+            claims[target].append((name, ended if target in owned else None))
     return claims
 
 
@@ -147,8 +158,9 @@ def _entry(fd, name):
     return os.stat(name, dir_fd=fd, follow_symlinks=False)
 
 
-def _walk(fd, mount, locks, snapshot, prefix=(), *, remove=False):
+def _walk(fd, mount, locks, held, snapshot, prefix=(), *, remove=False):
     names = os.listdir(fd)
+    device = os.fstat(fd).st_dev
     require('.git' not in names, 'worktree')
     if not prefix:
         require('CACHEDIR.TAG' in names and stat.S_ISREG(_entry(fd, 'CACHEDIR.TAG').st_mode),
@@ -156,7 +168,7 @@ def _walk(fd, mount, locks, snapshot, prefix=(), *, remove=False):
     for name in names:
         key = (*prefix, name)
         meta = _entry(fd, name)
-        require(meta.st_dev == os.fstat(fd).st_dev, 'cross-device entry')
+        require(meta.st_dev == device, 'cross-device entry')
         if remove:
             require(snapshot.get(key) == meta, 'changed since inspection')
         else:
@@ -164,7 +176,7 @@ def _walk(fd, mount, locks, snapshot, prefix=(), *, remove=False):
         if stat.S_ISDIR(meta.st_mode):
             with _directory(name, fd) as child:
                 require(os.fstat(child) == meta and _mount(child) == mount, 'nested mount or swap')
-                _walk(child, mount, locks, snapshot, key, remove=remove)
+                _walk(child, mount, locks, held, snapshot, key, remove=remove)
             if remove:
                 require(os.path.samestat(meta, _entry(fd, name)), 'directory replaced')
                 os.rmdir(name, dir_fd=fd)
@@ -177,30 +189,32 @@ def _walk(fd, mount, locks, snapshot, prefix=(), *, remove=False):
                 locks.callback(os.close, lock)
                 require(os.fstat(lock) == meta and _mount(lock) == mount, 'lock replaced')
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locks.held.add(lock)
+                held.add(lock)
 
 
-def _inspect(parent, path, claims, policy, *, planned=None):
+def _inspect(parent, path, claims, policy, *, planned=None, first=False):
     require(len(claims) == 1, 'missing or ambiguous job')
     job, ended = claims[0]
     require(ended, f'{job} not proven ended')
     mount = _mount(parent)
     with ExitStack() as locks, _directory(path.name, parent) as fd:
-        locks.held = {fd}
+        held = {fd}
         meta = os.fstat(fd)
         require(_mount(fd) == mount, 'target on another mount')
         snapshot = {}
-        _walk(fd, mount, locks, snapshot)
+        _walk(fd, mount, locks, held, snapshot)
         newest = max(m.st_mtime for m in [meta, *snapshot.values()])
         eligible = time.time() - max(ended, newest) - policy.build_idle_minutes * 60
         require(eligible > 0, 'recent write or job end')
+        if first:
+            require(eligible >= policy.build_stuck_minutes * 60, 'cleaner no longer overdue')
         row = dict(job=job, path=str(path), inode=meta.st_ino, eligible_seconds=int(eligible),
                    bytes=sum(m.st_blocks * 512 for m in [meta, *snapshot.values()]))
-        _check_processes(path, locks.held)
+        _check_processes(path, held)
         require(meta == _entry(parent, path.name), 'target changed')
         if planned:
             require(all(row[k] == planned[k] for k in ('inode', 'job', 'bytes')), 'plan changed')
-            _walk(fd, mount, locks, snapshot, remove=True)
+            _walk(fd, mount, locks, held, snapshot, remove=True)
             require(os.path.samestat(meta, _entry(parent, path.name)), 'target replaced')
             os.rmdir(path.name, dir_fd=parent)
         return row
@@ -235,7 +249,8 @@ def _apply(a, actor, tracker, policy, parent, plan, before):
         meta = os.fstat(fd)
         eph._trusted_file(meta)
         require(stat.S_IMODE(meta.st_mode) == 0o600, 'unsafe audit permissions')
-        _append(fd, dict(caller=actor, session=os.getsid(0), item=a.item,
+        _append(fd, dict(caller=actor, session=session_budget.current_session(root, actor)
+                         or f'os-{os.getsid(0)}', item=a.item,
                          reason=a.reason, free_before=before, plan=plan))
         with _directory(root) as directory:
             os.fsync(directory)
@@ -258,7 +273,7 @@ def _apply(a, actor, tracker, policy, parent, plan, before):
                     if not started:
                         require(entry['eligible_seconds'] >= policy.build_stuck_minutes * 60,
                                 'no remaining evidence of stalled cleaner')
-                    _inspect(parent, path, claims[path.name], policy, planned=entry)
+                    _inspect(parent, path, claims[path.name], policy, planned=entry, first=not started)
                     started = True
                     result['status'] = 'removed'
             except (eph.Refused, BlockingIOError) as exc:

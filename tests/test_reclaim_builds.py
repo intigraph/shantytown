@@ -173,3 +173,114 @@ def test_tracker_outage_after_check(case, monkeypatch, capsys):
     assert rb.command(case) != 0
     assert not case.path.exists() and 'removed' in case.audit.read_text()
     assert 'st work item comment' in capsys.readouterr().err
+
+
+def test_build_policy(tmp_path):
+    file = tmp_path / 'shantytown.toml'
+    file.write_text(f'[ephemeral]\nbuild_root = "{tmp_path}"\nbuild_idle_minutes = 10\n'
+                    'build_stuck_minutes = 45\nbuild_headroom_gb = 2\n')
+    policy = config.load(tmp_path).ephemeral
+    assert policy.build_root == str(tmp_path)
+    assert (policy.build_idle_minutes, policy.build_stuck_minutes, policy.build_headroom_gb) == (10, 45, 2)
+    for invalid in ('build_root = "."', 'build_idle_minutes = 0',
+                    'build_stuck_minutes = true', 'build_headroom_gb = -1'):
+        file.write_text(f'[ephemeral]\n{invalid}\n')
+        with pytest.raises(config.ConfigError):
+            config.load(tmp_path)
+
+
+@pytest.mark.parametrize('claim', ['none', 'primary', 'extra', 'ended', 'unknown'])
+def test_workspace_key(case, claim):
+    import hashlib
+    import subprocess
+
+    c = case
+    row = eph.read(c.root, c.name)
+    path = Path(row['workspace'])
+    path.mkdir(parents=True)
+    origin = 'https://example.org/sample.git'
+    subprocess.run(['git', 'init', '-q', str(path)], check=True)
+    subprocess.run(['git', '-C', str(path), 'remote', 'add', 'origin', origin], check=True)
+    key = hashlib.sha256((origin + '\0' + str(path)).encode()).hexdigest()[:12]
+    target = c.path.rename(c.path.parent / ('sample-' + key))
+    if claim != 'none':
+        args = dict(state={'ended': eph.DONE, 'unknown': 'unknown'}.get(claim, eph.LIVE))
+        if claim == 'primary':
+            args.update(workspace=str(path))
+        else:
+            args.update(worktrees=[dict(workspace=str(path))])
+        c.job(2, **args).rename(c.root / 'other')
+    assert (rb.command(c) == 0) == (claim == 'none')
+    assert target.exists() == (claim != 'none')
+
+
+def test_other_run_holds_root(case):
+    with rb._directory(case.path.parent) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        assert rb.command(case) != 0
+    assert case.path.exists() and not case.audit.exists()
+
+
+def test_lock_held_through_unlink(case, monkeypatch):
+    original = os.unlink
+    checked = []
+
+    def unlink(name, **kwargs):
+        if name == '.cargo-lock':
+            with case.lock.open('r+') as other, pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            checked.append(name)
+        return original(name, **kwargs)
+
+    monkeypatch.setattr(os, 'unlink', unlink)
+    assert rb.command(case) == 0
+    assert checked == ['.cargo-lock']
+
+
+def test_headroom_and_demo(case, monkeypatch):
+    c = case
+    targets = [c.path, c.job(2), c.job(3)]
+    original = os.rmdir
+
+    def remove(name, **kwargs):
+        original(name, **kwargs)
+        if name in {p.name for p in targets}:
+            c.free += 8192
+
+    c.free = 5 * disk.GB - 4096
+    monkeypatch.setattr(os, 'rmdir', remove)
+    print('before:', len(targets), 'temporary targets')
+    c.apply = False
+    assert rb.command(c) == 0
+    c.apply = True
+    # Cross the floor on the first removal and the headroom on the second.
+    start = c.free
+    def free(*args):
+        return c.free if c.free < start + 16384 else 6 * disk.GB
+    monkeypatch.setattr(rb, '_free', free)
+    assert rb.command(c) == 0
+    left = sum(p.exists() for p in targets)
+    print('after:', left, 'temporary targets')
+    assert left == 1 and 'free space restored' in c.comments[0]
+
+
+def test_exec_in_use(case, monkeypatch):
+    proc = case.root / 'process'
+    proc.mkdir()
+    (proc / 'fd').mkdir()
+    (proc / 'exe').symlink_to(case.path / 'debug/output')
+    (proc / 'cwd').symlink_to(case.root)
+    monkeypatch.setattr(rb, '_processes', lambda: [proc])
+    assert rb.command(case) != 0
+    assert case.path.exists()
+
+
+def test_recheck_idle_and_owner(case, monkeypatch):
+    original = rb._append
+    def append(fd, row):
+        original(fd, row)
+        if 'plan' in row:
+            eph.write(case.root, dict(eph.read(case.root, case.name), ended_at=time.time() - 1900))
+    monkeypatch.setattr(rb, '_append', append)
+    rb.command(case)
+    assert case.path.exists()
