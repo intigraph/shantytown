@@ -26,6 +26,7 @@ import fcntl
 import hashlib
 import json
 import os
+import math
 import re
 import secrets
 import shutil
@@ -1195,9 +1196,12 @@ def lane_state(root, repo: str, spacing_minutes: int, now: float) -> tuple[str, 
 _CONTROLLER_RUNTIME_KEYS = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 
 
-def _job_deadline(now: float, seconds: int) -> float | None:
+def _job_deadline(now: float, seconds: int, ceiling: int = 360) -> float:
+    if type(ceiling) is not int or not 1 <= ceiling <= 360:
+        raise Refused("invalid job lifetime ceiling")
+    seconds = min(seconds or ceiling * 60, ceiling * 60)
     if os.environ.get("SHANTY_JOB_RUNS") != "broker":
-        return now + seconds if seconds else None
+        return now + seconds
 
     # The signer accepts an absolute expiry. Count launch time against the
     # same budget so a slow start cannot extend either the job or its grant.
@@ -1215,7 +1219,7 @@ def _job_deadline(now: float, seconds: int) -> float | None:
 
 
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
-         role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None) -> dict:
+         role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None, ticket=None) -> dict:
     """Admit or refuse, and build the ledger record. Writes nothing."""
     validate(req)
     authority(actor, role_of, require_verified=policy.require_verified_identity,
@@ -1270,6 +1274,19 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
              and policy.max_turns == 40 else policy.max_turns)
     seconds = bounds["lifetime_minutes"] * 60 if "lifetime_minutes" in bounds else seconds
     max_turns = bounds.get("max_turns", turns)
+    deadline = _job_deadline(now, seconds, getattr(policy, "max_lifetime_minutes", 360))
+    scope = getattr(policy, "terminal_verifiers", {}).get(req.item) if req.job == "task" else None
+    if scope:
+        deadline = min(deadline, scope["end"])
+    if ticket and "deadline" in ticket:
+        prior = ticket["deadline"]
+        if type(prior) not in (int, float) or not math.isfinite(prior):
+            raise Refused("invalid queued job deadline")
+        deadline = min(deadline, prior)
+        if ticket.get("terminal_scope") and ticket["terminal_scope"] != scope:
+            raise Refused("queued terminal verification scope changed")
+    if deadline <= now:
+        raise Refused("job deadline expired")
     record = {
         "name": name, "job": req.job, "item": req.item, "repo": req.repo,
         "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "harness": harness,
@@ -1279,12 +1296,14 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "administrator": administrator, "spawned_by": actor or "operator",
         "host": host, "spawned_at": now,
         "controller_runtime_env": {key: os.environ.get(key) for key in _CONTROLLER_RUNTIME_KEYS},
-        "deadline": _job_deadline(now, seconds),
+        "deadline": deadline,
         "max_turns": max_turns, "max_context_k": policy.max_context_k,
         "turns": 0, "state": LAUNCHING, "attempt": attempt, "retry_of": retry_of,
         "workspace": None, "worktree_of": None, "result": None,
         "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
     }
+    if scope:
+        record["terminal_scope"] = dict(scope)
     if req.job == "apply":
         record.update(limit=req.limit, tags=req.tags)
     if req.recruit is not None:
@@ -1374,6 +1393,12 @@ def _put(root, ticket: dict) -> None:
     tmp = p.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(ticket, indent=2, sort_keys=True))
     os.replace(tmp, p)
+
+
+def carry_deadline(ticket, rec):
+    ticket["deadline"] = rec["deadline"]
+    if "terminal_scope" in rec:
+        ticket["terminal_scope"] = rec["terminal_scope"]
 
 
 def enqueue(root, ticket: dict) -> None:
@@ -5344,6 +5369,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             else:
                 # No DONE record between the reservation and its replacement.
                 # A concurrent pool fill must see one owner throughout.
+                carry_deadline(requeue, rec)
                 enqueue(root, requeue)
                 hold_name(root, rec)
                 _path(root, name).unlink()

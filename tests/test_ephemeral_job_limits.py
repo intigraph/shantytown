@@ -88,22 +88,22 @@ def test_bad_repo_limits_refuse_at_load(tmp_path, body):
 @pytest.mark.parametrize("scope", ["ephemeral", "ephemeral.limits.task",
                                    'ephemeral.repo_limits."owner/repo".task'])
 @pytest.mark.parametrize("minutes,turns", [(0, 0), (0, 2), (10, 0)])
-def test_zero_disables_only_selected_limits(tmp_path, scope, minutes, turns):
+def test_zero_lifetime_keeps_controller_ceiling(tmp_path, scope, minutes, turns):
     policy = _load(tmp_path, f"[{scope}]\nlifetime_minutes = {minutes}\nmax_turns = {turns}\n")
     rec = eph.plan(eph.Request(job="task", item="work-1", repo="owner/repo"),
                    root=tmp_path, policy=policy, actor=None, administrator="boss",
                    host=None, now=1000.0, role_of=lambda _: "administrator")
-    assert rec["deadline"] == (1000.0 + minutes * 60 if minutes else None)
+    assert rec["deadline"] == 1000.0 + (minutes or 360) * 60
     assert rec["max_turns"] == turns
     eph.write(tmp_path, rec)
     assert eph.on_stop(tmp_path, rec["name"], 1, 1001) == ""
     if minutes:
         assert eph.on_stop(tmp_path, rec["name"], 1, rec["deadline"]) == "timeout"
     elif turns:
-        assert eph.on_stop(tmp_path, rec["name"], 1, 10**10) == "turn budget"
+        assert eph.on_stop(tmp_path, rec["name"], 1, 1002) == "turn budget"
     else:
-        assert eph.on_stop(tmp_path, rec["name"], 1, 10**10) == ""
-        assert eph.on_stop(tmp_path, rec["name"], rec["max_context_k"], 10**10) == "context budget"
+        assert eph.on_stop(tmp_path, rec["name"], 1, 1002) == ""
+        assert eph.on_stop(tmp_path, rec["name"], rec["max_context_k"], 1003) == "context budget"
 
 
 @pytest.mark.parametrize("harness", ["claude", "codex", "opencode"])
@@ -117,7 +117,7 @@ def test_prompts_describe_only_enabled_bounds(harness, deadline, turns):
     assert ("1970-01-01T00:26 UTC" in text) == (deadline is not None)
 
 
-def test_unlimited_job_still_subject_to_idle_and_dead_pane_checks(tmp_path):
+def test_ceiling_only_job_still_subject_to_idle_and_dead_pane_checks(tmp_path):
     policy = _load(tmp_path, "[ephemeral]\nlifetime_minutes = 0\nmax_turns = 0\n")
     rec = eph.plan(eph.Request(job="task", item="work-1", repo="owner/repo"),
                    root=tmp_path, policy=policy, actor=None, administrator="boss",
@@ -127,6 +127,27 @@ def test_unlimited_job_still_subject_to_idle_and_dead_pane_checks(tmp_path):
     ended = []
     eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: ended.append(a), now=2800)
     assert ended.pop() == (rec["name"], "failed", "idle timeout")
-    assert "no deadline" in " ".join(eph.render([rec], 10**10))
-    eph.reap(tmp_path, pane_alive=lambda _: False, end=lambda *a: ended.append(a), now=10**10)
+    assert "no deadline" not in " ".join(eph.render([rec], 10**10))
+    eph.reap(tmp_path, pane_alive=lambda _: False, end=lambda *a: ended.append(a), now=3000)
     assert ended == [(rec["name"], "failed", "died")]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "361", "true", "1.5", '"30"'])
+def test_invalid_controller_ceiling(tmp_path, value):
+    with pytest.raises(config_mod.ConfigError, match="max_lifetime_minutes"):
+        _load(tmp_path, f"[ephemeral]\nmax_lifetime_minutes = {value}\n")
+
+
+def test_ceiling_and_absolute_requeue_deadline(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    policy = _load(tmp_path, "[ephemeral]\nmax_lifetime_minutes = 5\n"
+                             "[ephemeral.limits.task]\nlifetime_minutes = 10080\n")
+    def plan(now, ticket=None):
+        return eph.plan(eph.Request(job="task", item="work-1", repo="owner/repo"),
+                        root=tmp_path, policy=policy, actor=None, administrator="boss",
+                        host=None, now=now, role_of=lambda _: "administrator", ticket=ticket)
+    ticket = {}
+    eph.carry_deadline(ticket, plan(1000))
+    assert ticket["deadline"] == plan(1100, ticket)["deadline"] == 1300
+    with pytest.raises(eph.Refused, match="expired"):
+        plan(1300, ticket)

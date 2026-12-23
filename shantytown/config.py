@@ -162,6 +162,8 @@ class Ephemeral:
     # An explicitly configured class-default value must still beat a pack default.
     declared_bounds: tuple = field(default=(), kw_only=True)
     lifetime_minutes: int = 60
+    max_lifetime_minutes: int = field(default=360, kw_only=True)
+    terminal_verifiers: dict = field(default_factory=dict, kw_only=True, repr=False)
     max_turns: int = 40
     max_context_k: int = 300
     queue_jump_label: str | None = "critical-path"
@@ -1784,7 +1786,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1797,6 +1799,22 @@ EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     _refuse_unknown(path, "ephemeral", tbl, _EPHEMERAL_KEYS)
     values = {"declared_bounds": tuple(k for k in ("lifetime_minutes", "max_turns") if k in tbl)}
+    maximum = tbl.get("max_lifetime_minutes", 360)
+    if type(maximum) is not int or not 1 <= maximum <= 360:
+        raise ConfigError(f"{path}: ephemeral.max_lifetime_minutes must be an integer in 1..360")
+    values["max_lifetime_minutes"] = maximum
+    scopes = tbl.get("terminal_verifiers", {})
+    if not isinstance(scopes, dict):
+        raise ConfigError(f"{path}: ephemeral.terminal_verifiers must be a table")
+    for item, scope in scopes.items():
+        if (not item.strip() or not isinstance(scope, dict)
+                or set(scope) != {"adapter", "spec", "end"}
+                or type(scope["end"]) is not int or scope["end"] <= 0
+                or any(not isinstance(scope[k], str)
+                       or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", scope[k])
+                       for k in ("adapter", "spec"))):
+            raise ConfigError(f"{path}: invalid ephemeral.terminal_verifiers entry")
+    values["terminal_verifiers"] = scopes
     from .mini_dispatch import configuration
     try:
         values['mini'] = configuration(tbl.get('mini', {}))

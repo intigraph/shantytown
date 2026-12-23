@@ -231,10 +231,11 @@ def test_invalid_max_refuses_only_broker_jobs(tmp_path, monkeypatch, maximum):
         _rec(tmp_path)
     assert not eph.records(tmp_path)
     monkeypatch.setenv("SHANTY_JOB_RUNS", "none")
-    assert _rec(tmp_path, policy=_policy(lifetime_minutes=0))["deadline"] is None
+    rec = _rec(tmp_path, policy=_policy(lifetime_minutes=0))
+    assert rec["deadline"] == rec["spawned_at"] + 21600
     monkeypatch.setenv("SHANTY_JOB_RUNS", "shuttle")
     rec = _rec(tmp_path, policy=_policy(lifetime_minutes=10080))
-    assert rec["deadline"] == rec["spawned_at"] + 604800
+    assert rec["deadline"] == rec["spawned_at"] + 21600
 
 
 @pytest.mark.parametrize("repo_minutes,expected", [(1, 60), (10080, 601), (0, 601)])
