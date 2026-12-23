@@ -318,8 +318,11 @@ def _bounded_git(remaining):
         left = remaining()
         if left <= 0:
             raise subprocess.TimeoutExpired(['git', *map(str, args)], 0)
-        return subprocess.run(['git', *map(str, args)], capture_output=True,
-                              text=True, timeout=left)
+        # The timeout kills git with SIGKILL. A plain `git status` holds the
+        # optional index.lock while it lists untracked files, so each kill left
+        # a lock that refused the next write in that tree (aegis-xk2).
+        return subprocess.run(['git', '--no-optional-locks', *map(str, args)],
+                              capture_output=True, text=True, timeout=left)
     return run
 
 
