@@ -238,6 +238,63 @@ def _no_real_steam_appinfo(_guard_directories, monkeypatch):
                         str(_guard_directories["steam-isolated"] / "appinfo.vdf"))
 
 
+def _remove_job_tmpdir(path, fd):
+    """Empty the directory open at fd, then remove path if it is still that directory.
+
+    Contents go through the descriptor, so a directory that replaced ours keeps
+    its files. Nothing happens once path names anything else.
+    """
+    import os, shutil, stat
+    try:
+        if not os.path.samestat(os.fstat(fd), os.lstat(path)):
+            return
+        for name in os.listdir(fd):
+            if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                shutil.rmtree(name, dir_fd=fd)
+            else:
+                os.unlink(name, dir_fd=fd)
+        if os.path.samestat(os.fstat(fd), os.lstat(path)):
+            os.rmdir(path)  # never removes a directory that holds anything
+    except OSError:
+        pass  # gone, or no longer ours to remove
+
+
+@pytest.fixture(autouse=True)
+def _no_leftover_job_tmpdirs(monkeypatch):
+    """No test may leave its job's /tmp/stj-<hash> behind.
+
+    The path is fixed under /tmp to keep sockets short, so tmp_path does not
+    contain it. Tests that launch a job without tearing it down left 59,000 on
+    one host.
+
+    Only a directory whose own mkdir succeeded here is ours. One that was
+    already there, or that another process made first, may belong to a live job.
+    The open descriptor keeps the inode from being reused by a replacement.
+    """
+    import os
+    from shantytown import ephemeral
+    make, made = ephemeral.make_job_tmpdir, []
+
+    def recording(rec):
+        path = ephemeral.job_tmpdir(rec)
+        if path is not None:
+            try:
+                os.mkdir(path, 0o700)
+            except OSError:
+                pass  # not ours; the real call decides what that means
+            else:
+                made.append((path, os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)))
+        return make(rec)
+
+    monkeypatch.setattr(ephemeral, "make_job_tmpdir", recording)
+    yield
+    for path, fd in made:
+        try:
+            _remove_job_tmpdir(path, fd)
+        finally:
+            os.close(fd)
+
+
 @pytest.fixture(autouse=True)
 def _no_ambient_store_root(monkeypatch):
     """No test may see the operator's $SHANTY_ROOT — the OTHER leg of the same
