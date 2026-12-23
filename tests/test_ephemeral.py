@@ -4035,6 +4035,35 @@ def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
     assert not eph.tickets(root) and calls == ['run_begin']
 
 
+def test_an_unsettled_pane_scope_requeues_the_ticket_a_bounded_number_of_times(store, monkeypatch):
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
+
+    def unsettled(a):
+        a._pane_scope_unsettled = True
+        a._startup_failure = 'new pane scope is not exclusive'
+
+    panes.behaviour.update(rc=cli.CANNOT_TELL, delivered=False, during=unsettled)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1', '--priority', '1') == cli.OK
+    original, = eph.tickets(root)
+    for requeue in range(1, cli._SCOPE_REQUEUES_MAX + 1):
+        if requeue > 1:
+            assert _st(root, '--drain') == cli.OK
+        ticket, = eph.tickets(root)
+        assert ticket['scope_requeues'] == requeue
+        assert ticket['id'] == original['id'] and ticket['enqueued_at'] == original['enqueued_at']
+        assert ticket['last_reason'] == 'new pane scope is not exclusive'
+        assert eph.records(root) == []
+
+    _st(root, '--drain')
+    rec, = eph.records(root)
+    assert eph.tickets(root) == [] and len(launched) == cli._SCOPE_REQUEUES_MAX + 1
+    assert rec['result']['cause'] == 'launch failed'
+    assert 'new pane scope is not exclusive' in rec['result']['summary']
+
+
 def test_requeue_reserves_name_through_cleanup_without_mini(tmp_path, monkeypatch):
     from shantytown import task_order_projection
 
