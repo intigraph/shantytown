@@ -303,9 +303,13 @@ blocked result with status `UNKNOWN`. Neither case queues a second job.
 The plan selects Claude or Codex and supplies the per-job context budget.
 Plans within the pool default can run without an override entry up to 300k
 on Claude. Larger windows require a configured ceiling. The Claude
-auto-compact checks below also apply to a planned window. If the member
-descriptions and acceptance criteria exceed the inline allowance, the
-prompt points to the complete text in the job's private temporary directory.
+auto-compact checks below also apply to a planned window.
+
+Each member carries its own newest lead comments, selected and bounded as
+for a single task. A `NOTICE` names each member whose lead comments were
+omitted, cut or could not be read. If the member descriptions, acceptance
+criteria and lead comments exceed the inline allowance, the prompt keeps the
+notices and points to the text in the job's private temporary directory.
 
 Inside the job, begin each member when you reach it. Work on it, commit,
 test and record the result before moving on.

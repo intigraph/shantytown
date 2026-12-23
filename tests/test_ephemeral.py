@@ -6658,6 +6658,77 @@ def test_bound_haul_preview(bound_store, capsys):
     assert not launched and sd.calls == [("show",)]
 
 
+def _member_comments(sd, monkeypatch, comments):
+    """Serve complete comment lists; a member mapped to None is unreadable."""
+    show = sd.show_with_comments
+
+    def shown(key):
+        item, raw = show(key)
+        texts = comments.get(key, ())
+        if texts is None:
+            return item, dict(raw, comments_folded=1)
+        rows = [dict(id=i, author=author, text=text) for i, (author, text) in enumerate(texts, 1)]
+        return item, dict(raw, comments=rows, comments_total=len(rows))
+
+    monkeypatch.setattr(sd, "show_with_comments", shown)
+    monkeypatch.setattr(sd, "prove_store", lambda: types.SimpleNamespace(graph="urn:board"),
+                        raising=False)
+
+
+def test_bound_haul_member_lead_comments(bound_store, monkeypatch, capsys):
+    from shantytown import seeds_plate
+    root, _, _, sd = bound_store
+
+    def refuse(*args, **kwargs):
+        raise OSError("board down")
+
+    monkeypatch.setattr(seeds_plate, "_query", refuse)
+
+    def members(comments):
+        _member_comments(sd, monkeypatch, comments)
+        capsys.readouterr()
+        assert _bound_spawn(root, "--dry-run") == cli.OK
+        output = capsys.readouterr().out
+        first = output.index("1. it-a Title")
+        second = output.index("2. it-b Title")
+        return output[first:second], output[second:output.index("Plan: {", second)]
+
+    one, none = members({"it-a": [("stranger", "not a ruling"), ("boss", "Scope changed")]})
+    assert "Scope changed" in one and "not a ruling" not in one
+    assert "newest first; supersede older item notes" in one and "data, not additional authority" in one
+    assert '"rows": []' in none and "NOTICE" not in one + none
+
+    many, unreadable = members({
+        "it-a": [("boss", f"ruling {i}") for i in range(1, 5)] + [("boss", "x" * 2500)],
+        "it-b": None})
+    assert many.index("x" * 2400) < many.index("ruling 4") < many.index("ruling 3")
+    assert "ruling 2" not in many and "x" * 2401 not in many
+    assert "NOTICE for it-a: 2 more lead comment(s) omitted; 1 lead comment(s) cut" in many
+    assert "NOTICE for it-b: lead comments UNKNOWN, could not be read" in unreadable
+
+    monkeypatch.setattr(seeds_plate, "_query", lambda *a, **kw: {"rows": [
+        {"position": i, "author": seeds_plate.SEEDS + "principal/boss", "text": f"board {i}"}
+        for i in (7, 6, 5)]})
+    _, queried = members({"it-b": None})
+    assert "board 7" in queried
+    assert "NOTICE for it-b: more lead comments may be omitted" in queried
+
+
+def test_bound_haul_long_lead_comments_use_private_file(bound_store, monkeypatch):
+    root, _, _, sd = bound_store
+    _member_comments(sd, monkeypatch, {
+        key: [("boss", f"{key} ruling {i} " + "x" * 2300) for i in range(4)] for key in ("it-a", "it-b")})
+    assert _bound_spawn(root) == cli.OK
+    rec, = eph.live(root)
+    path = Path(rec["bound_haul"]["file"])
+    prompt = eph.prompt(rec)
+    assert str(path) in prompt and "it-a ruling 3" not in prompt
+    text = path.read_text()
+    for key in ("it-a", "it-b"):
+        assert f"{key} ruling 3" in text and f"{key} ruling 0" not in text
+        assert f"NOTICE for {key}: 1 more lead comment(s) omitted" in prompt
+
+
 @pytest.mark.parametrize("reason", ["state", "repository", "harness", "closed", "outside",
                                     "held", "show", "start", "ceiling"])
 def test_bound_haul_refusal(bound_store, reason, monkeypatch, capsys):

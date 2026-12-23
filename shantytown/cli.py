@@ -6835,7 +6835,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                             or event["repo"] != req.repo or event["event_id"] != req.request_id
                             or snapshot.revision != event["revision"]):
                         raise eph.Refused("queued ready haul disabled or changed")
-                req, a._bound_first, group = bound_haul.resolve(
+                req, a._bound_first, group, a._bound_shown = bound_haul.resolve(
                     _spawn_reader(a), req, policy, expected=expected)
                 if expected and (ticket.get("haul_plan") != group["plan"]
                                  or ticket["priority"] != a._bound_first.priority):
@@ -7279,6 +7279,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         item_ctx += job_context.render_lead_comments(job_context.lead_comments(
             lambda: _spawn_reader(a), req.item,
             authors, **shown_row))
+        if group:
+            bound_haul.add_lead_comments(rec, lambda: _spawn_reader(a), a._bound_shown, authors,
+                                         dispatcher=dispatcher, administrator=admin)
         rec["item_context"] = item_ctx
         rec["quipu_context"] = graph_ctx
         if task_brief or read_only:
