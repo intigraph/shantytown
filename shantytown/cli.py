@@ -5540,7 +5540,8 @@ def _spawn_governor_refusal(a, card) -> str:
         cfg, governors = _governors(a)
         from . import dream_admission
         rec = getattr(a, "_spawn_candidate_record", None)
-        item = getattr(a, "_spawn_item_snapshot", None) if rec is not None else None
+        item = (getattr(a, "_bound_first", None) or getattr(a, "_spawn_item_snapshot", None)
+                if rec is not None else None)
         dreaming = (item is not None and getattr(cfg, "dream", None) is not None
                     and dream_admission.candidate(item, cfg.dream.class_label))
         if not governors:
@@ -6642,8 +6643,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # A retried main-only job stays main-only.
             a.no_pr = True
 
+        from . import bound_haul
+        group = None
+        a._bound_first = None
+
         def check_holders():
             """Caller holds the ledger lock. A drain excludes its own ticket."""
+            for key in req.bound_members:
+                if owners := eph.task_holders(a.root, key, ticket=ticket["id"] if ticket else None):
+                    raise eph.Refused(f"bound haul member {key} held by {', '.join(owners)}")
             held = (eph.task_holders(a.root, req.item,
                                      ticket=ticket["id"] if ticket is not None else None,
                                      superseded=retry_of)
@@ -6657,12 +6665,22 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return held
 
         def read_spawn_item():
+            nonlocal req, group
             # Avoid a tracker read for duplicates and preserve the original lane
             # when a sibling prevents retry. Admission repeats this under lock.
             if (req.job == "task" or req.job == "triage" and req.pr) and not despite:
                 with eph.lock(a.root):
                     check_holders()
-            return _spawn_item_context(a, req.item)
+            context = _spawn_item_context(a, req.item)
+            snapshot = getattr(a, "_spawn_item_snapshot", None)
+            if req.job == "task" and getattr(snapshot, "issue_type", None) == "haul":
+                if read_only or unattended or req.pr:
+                    raise eph.Refused("bound haul requires a writable attended task with its own PR")
+                req, a._bound_first, group = bound_haul.resolve(_spawn_reader(a), req, policy)
+                a.priority = a._bound_first.priority
+            elif (ticket or {}).get("bound_members"):
+                raise eph.Refused("queued bound haul identity unproved")
+            return context
 
         # Signed requests are rechecked byte-for-byte. Ordinary spawns pin
         # the selection before UID binding, or at reservation for attended jobs.
@@ -6678,14 +6696,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 waiting = set()
                 admitted = recruit.admitted_harnesses(
                     _spawn_admits(a, cfg, admin, req.job, waiting=waiting),
-                    getattr(a, "_spawn_item_snapshot", None))
+                    a._bound_first or getattr(a, "_spawn_item_snapshot", None))
                 # Prefer a transient capacity wait over a terminal refusal.
                 # The reserved job still has to clear every launch gate.
                 enabled = {h for h in eph.BALANCE_HARNESSES if eph.harness_cap(policy, h) > 0}
                 admitted = (admitted & enabled) or (waiting & enabled)
-        a._auto_harness = auto and req.job == "task"
+        a._auto_harness = auto and not group and req.job == "task"
 
         def routed(request):
+            if request.bound_members:
+                return request
             # A claimed ticket precedes pending tickets in the drain order.
             # Counting them here can hide the only free live slot.
             queued = [] if ticket else eph.tickets(a.root)
@@ -6756,7 +6776,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused("--no-pr conflicts with --pr; pass one of them")
             print(f"  no PR binding (--no-pr): the job works {req.repo or 'its repo'} "
                   "without any linked PR")
-        elif not unattended:
+        elif not unattended and not group:
             req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx, cfg=cfg)
             if adopted_pr is not None:
                 # Never silent: the launcher passed no --pr, so say which PR the
@@ -6872,6 +6892,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 for flag in ("automatic_pr", "auto_harness"):
                     if getattr(a, "_" + flag, False) or (ticket or {}).get(flag):
                         rec[flag] = True
+            if group:
+                rec["bound_haul"] = group
+                rec["priority"] = a._bound_first.priority
             if task_brief:
                 rec["task_brief"] = task_brief
             if read_only:
@@ -7173,6 +7196,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["commit_lint"] = job_commit.install(rec["workspace"], public=rec["publication_public"])
             if rec["commit_lint"] != "installed":
                 print(f"  commit lint unavailable: {rec['commit_lint']}", file=sys.stderr)
+        if group:
+            bound_haul.prepare(rec)
         # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
         # report and a teardown, including a launch that is refused.
         if recruitment is not None:
@@ -7245,17 +7270,20 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_end(a, rec['name'], 'failed', a._startup_failure,
                            'launch refused', detached=False)
                 return rc
+        if group:
+            with _declared_actor(_spawn_reader(a), rec["name"]):
+                bound_haul.start(a.root, rec, _spawn_reader(a))
         rc = _launch(a, card, panes, _runtime(a, panes))
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
-        if rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
+        if not group and rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          str(a._capacity_wait), unverified=False)
-        if (not a._startup_delivered and getattr(a, "_startup_unverified", False)
+        if (not group and not a._startup_delivered and getattr(a, "_startup_unverified", False)
                 and not (ticket or {}).get("submission_retry")
                 and recruitment is None and recruiter_scope is None and not a.retry):
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=True)
-        if rc == REFUSED and getattr(a, "_admission_busy", False):
+        if not group and rc == REFUSED and getattr(a, "_admission_busy", False):
             # Another launch held the account admission lock. Nothing ran and
             # nothing is wrong with the item: queue it again like a capacity
             # wait. Ending it "failed" posted run evidence for a job that never

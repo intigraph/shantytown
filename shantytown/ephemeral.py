@@ -522,10 +522,11 @@ def task_holders(root, item: str, *, ticket: str | None = None,
     the ticket being drained and `superseded` the job a retry replaces: neither
     holds the item against its own launch. Caller holds lock()."""
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
-            if source_job(r) and r.get("item") == item
+            if source_job(r) and (r.get("item") == item or item in r.get("bound_members", ()))
             and r.get("name") != superseded]
     held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
-             if source_job(t) and t.get("item") == item and t.get("id") != ticket]
+             if source_job(t) and (t.get("item") == item or item in t.get("bound_members", ()))
+             and t.get("id") != ticket]
     return held
 
 
@@ -956,6 +957,7 @@ class Request:
     limit: str | None = None
     tags: str | None = None
     max_context_k: int | None = None
+    bound_members: tuple[str, ...] = ()
 
 
 def context_budget(req: Request, policy, harness: str) -> int:
@@ -967,6 +969,10 @@ def context_budget(req: Request, policy, harness: str) -> int:
     if type(requested) is not int or requested <= 0:
         raise Refused("--max-context-k must be a positive integer")
     ceiling = policy.max_context_k_override.get(harness)
+    if ceiling is None and req.bound_members:
+        # A plan may narrow the pool budget. Larger Claude windows still
+        # need an explicit ceiling even on pools with a high default.
+        ceiling = min(policy.max_context_k, 300) if harness == "claude" else policy.max_context_k
     if ceiling is None:
         raise Refused(f"--max-context-k is not enabled for {harness}")
     if requested > ceiling:
@@ -1381,6 +1387,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "max_turns": max_turns, "max_context_k": budget,
         "max_context_k_overridden": req.max_context_k is not None,
         "pool_max_context_k": policy.max_context_k,
+        **({"bound_members": list(req.bound_members)} if req.bound_members else {}),
         **compact_fields(req, harness),
         "turns": 0, "state": LAUNCHING, "attempt": attempt, "retry_of": retry_of,
         "workspace": None, "worktree_of": None, "result": None,
@@ -1463,6 +1470,7 @@ def ticket_for(req: Request, *, harness: str, priority: int | None,
                token: Callable[[], str] = lambda: secrets.token_hex(6)) -> dict:
     return {
         "id": f"{TICKET_PREFIX}{token()}", "job": req.job, "item": req.item,
+        **({"bound_members": list(req.bound_members)} if req.bound_members else {}),
         **compact_fields(req, harness),
         **({"max_context_k": req.max_context_k} if req.max_context_k is not None else {}),
         "repo": req.repo, "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "head": req.head,
@@ -3734,6 +3742,9 @@ def prompt(rec: dict) -> str:
                   else _PR_TRIAGE if rec["job"] == "triage" and source_job(rec)
                   else _JOBS["review_attended"] if attended_review(rec)
                   else _JOBS[rec["job"]])
+    if rec.get("bound_haul"):
+        from .bound_haul import instructions
+        first += instructions(rec)
     if rec.get("work_class") == "dream":
         job_prompt = """JOB: complete the bounded dream cycle described on the item.
 Produce measurements, proposals and at most one artifact in this scratch workspace.
