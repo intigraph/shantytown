@@ -308,6 +308,21 @@ def _group():
     return {"families": defaultdict(_bucket), "declared_tasks": set(), "calls": 0}
 
 
+def _weekly_records(root, start, end, errors):
+    from .ephemeral import ledger_dir
+    from .job_economics import iter_ledger
+
+    directory = ledger_dir(root)
+    if not directory.is_dir():
+        errors["ledger directory absent"] += 1
+        return
+    try:
+        for record, _ in iter_ledger(directory, start=start, end=end, errors=errors):
+            yield record
+    except OSError:
+        errors["ledger scan interrupted"] += 1
+
+
 def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
     """The week's stack calls by family and end state, per job and per crew agent.
 
@@ -317,29 +332,34 @@ def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
     start, end, label = week_window(week, now)
     store, rows, counted = _snapshot(root, start, end)
     scan_start = max(0.0, start - 2 * 86400)
-    if ledger is None:
-        from .ephemeral import ledger_dir
-        from .job_economics import read_ledger
-        directory = ledger_dir(root)
-        if directory.is_dir():
-            # Jobs that started up to two days before the week still run in it.
-            records, errors, _ = read_ledger(directory, start=scan_start, end=end)
-        else:
-            records, errors = [], {"ledger directory absent": 1}
-    else:
-        records, errors = ledger
     from .ephemeral import is_ephemeral_name
     from .job_economics import number
-    errors = Counter(errors)
+    if ledger is None:
+        errors = Counter()
+        source = _weekly_records(root, scan_start, end, errors)
+    else:
+        source, problems = ledger
+        errors = Counter(problems)
+    records = []
     by_name = defaultdict(list)
     in_window = set()
-    for index, rec in enumerate(records):
+    for rec in source:
         if (not isinstance(rec, dict) or not isinstance(rec.get("name"), str)
                 or not rec["name"] or not number(rec.get("spawned_at"))):
             errors["invalid job identity"] += 1
             continue
         if not scan_start <= rec["spawned_at"] < end:
             continue
+        # Keep only join keys and output fields. Spawn context can dominate
+        # the ledger and must never accumulate in memory with the cohort.
+        index = len(records)
+        result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        records.append({
+            "job": rec["name"], "spawned_at": rec["spawned_at"], "ended_at": rec.get("ended_at"),
+            "role": rec.get("job") or "UNKNOWN", "harness": rec.get("harness") or "UNKNOWN",
+            "item": rec.get("item"), "verdict": result.get("verdict") or "UNKNOWN",
+            "usage": _usage(rec), "injected_context": _injected(rec),
+        })
         if rec["spawned_at"] >= start:
             in_window.add(index)
         stop = rec.get("ended_at")
@@ -352,6 +372,7 @@ def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
     fam = {f: _bucket() for f in (*FAMILIES, OTHER)}
     jobs = defaultdict(_group)
     crew = defaultdict(_group)
+    unattributed = _group()
     unmatched_agents = set()
     den = Counter()
     for agent, fams, task, started, ended, state in rows:
@@ -375,7 +396,7 @@ def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
         elif is_ephemeral_name(agent) or agent in by_name:
             if matches:
                 den["ambiguous_job_calls"] += 1
-            group = crew["UNMATCHED-JOB"]
+            group = unattributed
             unmatched_agents.add(agent)
             den["calls_job_without_record"] += 1
         else:
@@ -394,39 +415,40 @@ def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
 
     job_rows = []
     cohort = set(jobs) | in_window
-    for index in sorted(cohort, key=lambda i: (records[i]["name"], records[i]["spawned_at"])):
+    for index in sorted(cohort, key=lambda i: (records[i]["job"], records[i]["spawned_at"])):
         rec = records[index]
         group = jobs.get(index)
-        result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
-        job_rows.append({
-            "job": rec["name"], "spawned_at": rec["spawned_at"],
-            "role": rec.get("job") or "UNKNOWN", "harness": rec.get("harness") or "UNKNOWN",
-            "item": rec.get("item"), "declared_tasks": sorted(group["declared_tasks"]) if group else [],
-            "verdict": result.get("verdict") or "UNKNOWN", "usage": _usage(rec),
-            "injected_context": _injected(rec),
-            "calls": group["calls"] if group else 0,
-            "families": families_of(group) if group else {},
-        })
-    crew_rows = [{"agent": k, "role": "UNKNOWN", "harness": "UNKNOWN",
-                  "declared_tasks": sorted(g["declared_tasks"]),
-                  "calls": g["calls"],
-                  **({"agents": len(unmatched_agents)} if k == "UNMATCHED-JOB" else {}),
-                  "families": families_of(g)} for k, g in sorted(crew.items())]
+        rec.pop("ended_at")
+        rec["declared_tasks"] = sorted(group["declared_tasks"]) if group else []
+        rec["calls"] = group["calls"] if group else 0
+        rec["families"] = families_of(group) if group else {}
+        job_rows.append(rec)
+
+    def agent_row(agent, group):
+        return {"agent": agent, "role": "UNKNOWN", "harness": "UNKNOWN",
+                "declared_tasks": sorted(group["declared_tasks"]), "calls": group["calls"],
+                "families": families_of(group)}
+
+    crew_rows = [agent_row(k, g) for k, g in sorted(crew.items())]
+    missing = agent_row("UNATTRIBUTED", unattributed)
+    missing["agents"] = len(unmatched_agents)
 
     injected = {f: Counter() for f in ("quipu", "seeds")}
     for row in job_rows:
         for f, state in row["injected_context"].items():
             injected[f][state] += 1
     total = len(rows)
-    crew_total = den["calls_crew"] + den["calls_job_without_record"] + den["calls_agent_unknown"]
+    crew_total = den["calls_crew"] + den["calls_agent_unknown"]
     # Family counts overlap, so compare each family with its own groups.
     grouped_families = Counter()
-    for row in job_rows + crew_rows:
+    for row in job_rows + crew_rows + [missing]:
         for family, bucket in row["families"].items():
             grouped_families[family] += bucket["calls"]
     balanced = (
         all(grouped_families[f] == bucket["calls"] for f, bucket in fam.items())
-        and counted == total == sum(totals.values()) == den["calls_joined_to_job"] + crew_total
+        and counted == total == sum(totals.values())
+        and total == den["calls_joined_to_job"] + crew_total + missing["calls"]
+        and missing["calls"] == den["calls_job_without_record"]
         and sum(row["calls"] for row in job_rows) == den["calls_joined_to_job"]
         and sum(row["calls"] for row in crew_rows) == crew_total
         and total == den["state_known"] + den["state_unknown"]
@@ -460,5 +482,5 @@ def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
             "fully_reconciled": balanced and not errors and not den["calls_job_without_record"]
                                 and not den["calls_agent_unknown"],
         },
-        "jobs": job_rows, "crew": crew_rows,
+        "jobs": job_rows, "crew": crew_rows, "unattributed": missing,
     }
