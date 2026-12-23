@@ -1,9 +1,9 @@
 """Ordered members of one ephemeral task. Only the controller writes Seeds."""
 import json
-from dataclasses import replace
-from pathlib import Path
 import os
 import tempfile
+from dataclasses import replace
+from pathlib import Path
 
 from . import ephemeral as eph
 from .work_item import opaque_id
@@ -52,7 +52,8 @@ def resolve(tracker, request, policy):
                 raise eph.Refused(f"bound haul member {key} blocked outside earlier members")
             if index == 0:
                 first = item
-            rows.append(dict(members[index], title=item.title, description=item.description or "",
+            rows.append(dict(id=key, position=index + 1, estimate_k=members[index].get("estimate_k"),
+                             title=item.title, description=item.description or "",
                              acceptance=raw.get("acceptance_criteria") or raw.get("acceptance") or "",
                              dependencies=deps))
         return req, first, dict(plan=plan, members=rows)
@@ -109,11 +110,18 @@ def start(root, rec, tracker):
         current = eph.read(root, rec["name"])
         if current["state"] != eph.LAUNCHING or current.get("result"):
             raise eph.Refused("bound haul launch reservation lost")
-        command(tracker, "start", rec["item"], "--job", rec["name"])
+        started = command(tracker, "start", rec["item"], "--job", rec["name"])
+        if (not isinstance(started, dict) or started.get("id") != rec["item"]
+                or started.get("job") != rec["name"] or started.get("state") != "running"):
+            raise eph.Refused("sd haul start acknowledgement UNKNOWN")
         with eph.lock(root):
             current = eph.read(root, rec["name"])
             current["bound_haul"]["started"] = True
             eph.write(root, current)
+        # A ready group can still be edited while checkout is prepared.
+        if (started.get("repository") != rec["repo"] or started.get("plan") != rec["bound_haul"]["plan"]
+                or [m.get("id") for m in started.get("members", [])] != rec["bound_members"]):
+            raise eph.Refused("bound haul changed during admission")
 
 
 def measure(root, rec):
@@ -210,8 +218,16 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary):
                 if member.get("outcome") in ("blocked", "failed"):
                     unavailable.add(member["id"])
             save(root, rec)
+            errors = []
             for member in changed:
-                result(rec, member, create, comment)
+                try:
+                    result(rec, member, create, comment)
+                    member["reported"] = True
+                except Exception as error:
+                    errors.append(f"{member['id']} result UNKNOWN ({error})")
+            save(root, rec)
+            if errors:
+                raise eph.Refused(", ".join(errors))
         except eph.Refused:
             raise
         except Exception as error:
@@ -226,7 +242,8 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
     save(root, rec)
     receipt = rec.get("publication") or {}
     url = receipt.get("url") if receipt.get("verified") and receipt.get("pr") else None
-    problems = []
+    problems = [f"{row['id']} result UNKNOWN" for row in group["members"]
+                if row.get("outcome") and not row.get("reported")]
     if completed(rec) and verdict == "done" and not url:
         problems.append("completed bound haul members lack a verified PR URL")
     members = []
@@ -261,7 +278,10 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as stream:
         json.dump(actuals, stream)
         stream.flush()
-        command(tracker, "finish", rec["item"], *args, "--actuals-file", stream.name)
+        ack = command(tracker, "finish", rec["item"], *args, "--actuals-file", stream.name)
+        if (not isinstance(ack, dict) or ack.get("id") != rec["item"]
+                or ack.get("job") != rec["name"] or ack.get("state") != args[3]):
+            raise eph.Refused("sd haul finish acknowledgement UNKNOWN")
     group["finished"] = True
     save(root, rec)
     return problems

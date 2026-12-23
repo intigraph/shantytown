@@ -872,8 +872,7 @@ class SdTracker(BrTracker):
         result = self._bd("haul", verb, item_id, *args, "--json")
         if result.returncode:
             raise RuntimeError(result.stderr.strip()[:300] or f"sd exited {result.returncode}")
-        if verb == "show":
-            return json.loads(result.stdout)
+        return json.loads(result.stdout)
 
     def show_with_comments(self, item_id):
         """(item, raw row) from ONE `sd show --all-comments` read.

@@ -3367,6 +3367,36 @@ REQUEST-CHANGES on any PR that adds another stack tool's names, shapes, connecto
 If the relevant row is unavailable, report the evidence gap as UNKNOWN. Never invent a citation."""
 
 
+_TASK_VALIDATION = """{source}
+Commit on your own branch. Run the focused tests BEFORE publishing. Never push to main.
+For repository-wide validation, run `{validate} -- just check`
+(or `{validate} -- pre-commit run --all-files`). Commit first:
+the runner checks that exact committed source without the projected job kit.
+{test_deps}
+For failing pytest suites, re-run the validation command with `--base-ref <PR/target branch>`
+before `--`. It replays the exact failing IDs at the merge-base in a disposable checkout.
+If every candidate failure reproduces at merge-base (base may have additional failures),
+publish and report done, not blocked for those failures. Include a "Pre-existing failures"
+section in the result and PR body with the exact IDs marked "pre-existing on base".
+Set the PR body (and a conventional title) through publication itself:
+`st agent spawn --publish --head <sha> --pr-body-file <file> [--pr-title "type(scope): summary"]`.
+`gh pr edit` and `gh api` are not available to jobs.
+New failures or UNKNOWN/missing/timed-out base evidence block publication.
+CI stays the judge; this does not waive CI or any publication gate.
+{pr_metadata}
+"""
+
+
+_BOUND_COMMON = """You are {name}, an ephemeral task agent for bound haul {item}{target}.
+{bounds}You report to {administrator}. Work only in your worktree and read the supplied member file if listed.
+Do not spawn agents or take other work. Record member results only through the controller.
+After the last eligible member, send one final job report. Run this command directly:
+st agent spawn --report --verdict <done|blocked|failed> --summary '<one quoted summary>'
+Report done for the combined delivery if at least one member succeeded and publication is eligible.
+If no member succeeded, report blocked or failed.
+"""
+
+
 _JOBS = {
     "apply": """JOB: scoped deployment of {repo} at {head}, limit={limit} tags={tags}.
 Run exactly once: st agent spawn --run-apply
@@ -3434,24 +3464,7 @@ for you for as long as you live; it is why no other merge can run beside you. Ne
    not a reason to request broader credentials or try an unrelated tool.
 4. Report --verdict done with the diagnosis and evidence, or blocked with the exact missing evidence.""",
     "task": """JOB: do {item}'s acceptance criteria. Read it with `st work item show {item}`.
-{source}
-Commit on your own branch. Run the focused tests BEFORE publishing. Never push to main.
-For repository-wide validation, run `{validate} -- just check`
-(or `{validate} -- pre-commit run --all-files`). Commit first:
-the runner checks that exact committed source without the projected job kit.
-{test_deps}
-For failing pytest suites, re-run the validation command with `--base-ref <PR/target branch>`
-before `--`. It replays the exact failing IDs at the merge-base in a disposable checkout.
-If every candidate failure reproduces at merge-base (base may have additional failures),
-publish and report done, not blocked for those failures. Include a "Pre-existing failures"
-section in the result and PR body with the exact IDs marked "pre-existing on base".
-Set the PR body (and a conventional title) through publication itself:
-`st agent spawn --publish --head <sha> --pr-body-file <file> [--pr-title "type(scope): summary"]`.
-`gh pr edit` and `gh api` are not available to jobs.
-New failures or UNKNOWN/missing/timed-out base evidence block publication.
-CI stays the judge; this does not waive CI or any publication gate.
-{pr_metadata}
-If this job already names a PR, repair that PR: after validation is publication eligible, run
+""" + _TASK_VALIDATION + """If this job already names a PR, repair that PR: after validation is publication eligible, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
 update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
 For an existing PR, read through `st agent spawn --read pr|pr-comments|review-comments|reviews`,
@@ -3742,9 +3755,12 @@ def prompt(rec: dict) -> str:
                   else _PR_TRIAGE if rec["job"] == "triage" and source_job(rec)
                   else _JOBS["review_attended"] if attended_review(rec)
                   else _JOBS[rec["job"]])
+    common, members = _COMMON, ""
     if rec.get("bound_haul"):
         from .bound_haul import instructions
-        first += instructions(rec)
+        common = _BOUND_COMMON
+        job_prompt = _TASK_VALIDATION
+        members = instructions(rec)
     if rec.get("work_class") == "dream":
         job_prompt = """JOB: complete the bounded dream cycle described on the item.
 Produce measurements, proposals and at most one artifact in this scratch workspace.
@@ -3785,7 +3801,8 @@ The controller posts the verdict. Landing uses the native forge helper, which in
     from .job_context import render as render_context
     if rec["job"] == "apply":
         return first + _COMMON.format(**fields) + job_prompt.format(**fields) + grant_line
-    return (first + (metadata + "\n\n" + _COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
+    return (first + (metadata + "\n\n" + common.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
+            + members
             + read_only_job.brief_block(rec)
             + "\n\n" + WORKER_READ_GUIDANCE + _item_block(rec) + render_context(rec.get("quipu_context"))
             + findings + grant_line)
@@ -5465,6 +5482,9 @@ def _usage_ticket(rec):
     from .investigate_alert import alert_ticket
 
     # Apply scopes and alert or recruiter identities require fresh authorization.
+    if rec.get("bound_haul"):
+        # Cleanup hands unfinished members back to Seeds. The grouping is closed.
+        return None
     if rec["job"] == "apply" or alert_ticket(rec) or rec.get("recruiter") or rec.get("workflow_run"):
         return None
     req = Request(job=rec["job"], item=rec["item"], repo=rec.get("repo"),
@@ -5719,7 +5739,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
         from .job_evidence import authorship_failure
         if current and (failure := authorship_failure(current)):
             summary += f'\nauthorship {failure}; auto-merge will refuse'
-    if residuals:
+    if residuals and not group_problems:
         verdict = "done"
     rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals)
     # The run ends on the RECORDED result: a second ending keeps the first story.

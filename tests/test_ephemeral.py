@@ -6369,7 +6369,8 @@ def bound_store(store, monkeypatch):
             self.fail = None
             self.data = dict(id="it-h", title="Two changes", repository="o/n", state="ready",
                              plan=dict(harness="codex", window_k=258, ceiling=3),
-                             members=[dict(id="it-a", position=1), dict(id="it-b", position=2)])
+                             members=[dict(id="it-a", position=1, estimate_k=30),
+                                      dict(id="it-b", position=2, estimate_k=30)])
             self.items = {key: WorkItem(key, title="Title " + key, priority=i,
                                         issue_type="haul" if i == 2 else "task",
                                         description="Description " + key)
@@ -6386,7 +6387,10 @@ def bound_store(store, monkeypatch):
             self.calls.append((verb, *args))
             if self.fail == verb:
                 raise RuntimeError("sd refused")
+            if verb == "start":
+                self.data.update(job=args[1], state="running")
             if verb == "finish":
+                self.data.update(state=args[3])
                 self.actuals = json.loads(Path(args[args.index("--actuals-file") + 1]).read_text())
             return self.data
 
@@ -6519,3 +6523,41 @@ def test_bound_haul_member_results(bound_store, monkeypatch):
         dict(id="it-b", outcome="blocked"),
         dict(id="it-c", outcome="done", context_before=500, context_after=700)]
     assert any(k == "it-c" and url in b for k, b in comments)
+
+
+def test_bound_haul_queue_uses_first_member(bound_store, monkeypatch):
+    root, _, launched, sd = bound_store
+    assert _st(root, "--pool", "pause") == cli.OK
+    assert _bound_spawn(root, "--priority", "4") == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket["priority"] == 0 and ticket["max_context_k"] == 258
+    assert eph.task_holders(root, "it-a") and eph.task_holders(root, "it-b")
+    assert not launched and sd.calls == [("show",)]
+
+
+def test_bound_haul_leaves_single_item_prompt_alone(bound_store, capsys):
+    root, _, _, sd = bound_store
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-a",
+               "--dry-run") == cli.OK
+    output = capsys.readouterr().out
+    assert "max_context_k=300" in output and "do it-a's acceptance criteria" in output
+    assert "--member" not in output and not sd.calls
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_bound_haul_measurement(tmp_path, harness):
+    from shantytown import bound_haul
+    rec = dict(name="job", harness=harness, spawned_at=5, max_context_k=300)
+    path = tmp_path / "session.jsonl"
+    folder = tmp_path / "context_budget"
+    folder.mkdir()
+    (folder / "job.json").write_text(json.dumps(dict(
+        at=6, payload=dict(session_id="current", transcript_path=str(path)))))
+    assert bound_haul.measure(tmp_path, rec) is None
+    if harness == "codex":
+        event = dict(type="event_msg", payload=dict(type="token_count", info=dict(
+            last_token_usage=dict(input_tokens=150), total_token_usage=dict(input_tokens=9000))))
+    else:
+        event = dict(message=dict(usage=dict(input_tokens=50, cache_read_input_tokens=100)))
+    path.write_text(json.dumps(event))
+    assert bound_haul.measure(tmp_path, rec) == 150
