@@ -14,7 +14,7 @@ from shantytown.task_attribution import environment
 
 
 @pytest.mark.parametrize('program', ['claude', 'codex', 'opencode', 'agy'])
-@pytest.mark.parametrize('job', [None, 'task', 'triage', 'review', 'merge'])
+@pytest.mark.parametrize('job', [None, 'task', 'triage', 'review', 'merge', 'apply'])
 @pytest.mark.parametrize('item', ['sample-1', None])
 def test_launch_task_environment(tmp_path, program, job, item):
     root = tmp_path / 'root'
@@ -31,6 +31,10 @@ def test_launch_task_environment(tmp_path, program, job, item):
     launch = get(program).launch(card, str(tmp_path / 'settings.json'), root=root)
     assignments = dict(token.split('=', 1) for token in shlex.split(launch)
                        if '=' in token and not token.startswith('-'))
+    assert '-u QUIPU_AGENT_CLASS' in launch
+    assert assignments.get('QUIPU_AGENT_CLASS') == (
+        f'eph-{job}' if job and job != 'apply' else None)
+    assert assignments['SHANTY_AGENT'] == name
     task = f'eph-{job}' + (f'-{item}' if item else '') if job else 'worker'
     assert {key: assignments[key] for key in ('SHANTY_TASK', 'QUIPU_TASK', 'QUIPU_AGENT')} == {
         'SHANTY_TASK': task, 'QUIPU_TASK': task, 'QUIPU_AGENT': name}

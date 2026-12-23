@@ -151,7 +151,7 @@ def make_harness(base):
                 env["ST_ROLE_DOMAIN"] = card.domain
             # Carry the exact launch selection to tools; absence must clear a
             # stale parent model rather than claim another card's provenance.
-            line = "env -u SHANTY_MODEL " + " ".join(
+            line = "env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS " + " ".join(
                 f"{k}={shlex.quote(v)}" for k, v in env.items())
             line += " opencode"
             if card.dangerous:

@@ -112,6 +112,7 @@ def read_context():
         task = command_task()
     return {k: v for k, v in {
         "QUIPU_AGENT": caller, "QUIPU_SESSION": session, "QUIPU_TASK": task,
+        "QUIPU_AGENT_CLASS": _key(env.get("QUIPU_AGENT_CLASS")),
         "QUIPU_HOST": _host(),
         "QUIPU_SOURCE": _command.get() or _key(env.get("QUIPU_SOURCE")) or _default_source(),
         "QUIPU_OPERATION": _key(env.get("QUIPU_OPERATION")) or _operation.get(),
@@ -175,7 +176,7 @@ def seeds_read_client():
 
 
 def read_headers():
-    return {"X-Quipu-" + key.removeprefix("QUIPU_").title(): value
+    return {"X-Quipu-" + key.removeprefix("QUIPU_").replace("_", "-").title(): value
             for key, value in read_context().items()}
 
 

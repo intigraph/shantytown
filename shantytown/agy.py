@@ -270,7 +270,7 @@ def make_harness(base):
                 env['ST_REPORTS_TO'] = card.reports_to
             if card.domain:
                 env['ST_ROLE_DOMAIN'] = card.domain
-            line = ('env -u SHANTY_MODEL -u QUIPU_SESSION -u QUIPU_MODEL -u QUIPU_HARNESS '
+            line = ('env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS -u QUIPU_SESSION -u QUIPU_MODEL -u QUIPU_HARNESS '
                     '-u CODEX_HOME -u CODEX_THREAD_ID -u CODEX_SESSION_ID '
                     '-u CLAUDECODE -u CLAUDE_CODE_SESSION_ID ') + options + credentials + ' '.join(
                 f'{k}={shlex.quote(v)}' for k, v in env.items())

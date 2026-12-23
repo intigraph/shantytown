@@ -544,7 +544,7 @@ class ClaudeHarness:
         # Isolation introduces a noninteractive shell: replace it after setup so
         # tmux observes the agent as the foreground process-group leader.
         launch = (
-            f"exec env -u SHANTY_MODEL {credential_options}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
+            f"exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
             f"claude {flags} --settings {settings_path}"
         )
@@ -1289,7 +1289,7 @@ class CodexHarness:
                 # is the same environment rail as SHANTY_AGENT, not independent
                 # corroboration.  Remove it from the daemon only; the attached
                 # TUI below still inherits its real pane marker from tmux.
-                f"env -u TMUX_PANE -u SHANTY_MODEL {credential_options}{identity_env}"
+                f"env -u TMUX_PANE -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{identity_env}"
                 f"{codex_mod().HOME_VAR}={daemon_home} "
                 "codex remote-control start "
                 f"{daemon_sandbox}{capture_flags + ' ' if capture_flags else ''}"
@@ -1377,7 +1377,7 @@ class CodexHarness:
         # the role set OPAQUELY (GitHub #37). None of that is Claude Code's; it
         # is how a shantytown agent knows who it is, whatever program it runs.
         launch = (
-            f"{daemon_start}exec env -u SHANTY_MODEL {credential_options}{identity_env}{codex_mod().HOME_VAR}={home} codex {flags}"
+            f"{daemon_start}exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{identity_env}{codex_mod().HOME_VAR}={home} codex {flags}"
         )
         # NO SECRET REACHES THE SESSION ENVIRONMENT (aegis-6qau3t). This used to
         # read `set -a; . <root>/provision/secrets.env; set +a;` so that codex

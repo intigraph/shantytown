@@ -495,7 +495,10 @@ def test_readiness_preserves_wire_and_values_budgets(monkeypatch):
         seeds_plate.unblocked_ids(PROOF, [{"id": "test-a", "status": "open"}])
 
 
-def test_attribution_uses_declared_headers_and_no_bearer(monkeypatch):
+@pytest.mark.parametrize("agent_class", [None, "eph-review"])
+def test_attribution_uses_declared_headers_and_no_bearer(monkeypatch, agent_class):
+    if agent_class:
+        monkeypatch.setenv("QUIPU_AGENT_CLASS", agent_class)
     # Wire-only fixture: every projection read observes one stable store.
     monkeypatch.setattr(seeds_plate.seeds_read_cache, "_watermark",
                         lambda *args: ("wire-fixture", 1))
@@ -509,6 +512,7 @@ def test_attribution_uses_declared_headers_and_no_bearer(monkeypatch):
 
     def send(request, timeout):
         assert request.get_header("X-quipu-agent") == "worker"
+        assert request.get_header("X-quipu-agent-class") == agent_class
         assert request.get_header("X-quipu-session") == "test-session"
         assert request.get_header("Authorization") is None
 
