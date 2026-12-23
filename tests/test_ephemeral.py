@@ -7091,6 +7091,12 @@ def test_bound_haul_pool_rank(running_haul, monkeypatch):
     message = report()
     assert "rank=UNKNOWN" in message and "continue" in message
     ticket.unlink()
+    malformed = eph.ledger_dir(root) / "eph-task-bad.json"
+    malformed.write_text("[]")
+    assert len(eph.live(root)) == 1
+    message = report()
+    assert "rank=UNKNOWN" in message and "continue" in message
+    malformed.unlink()
     rows[0]["assignee"] = "other"
     assert check() is None
     rows[0].update(assignee=None, priority=3)
