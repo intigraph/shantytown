@@ -61,6 +61,8 @@ class EventLog:
     #: event -> agent -> tool -> newest time. An event absent from the map has no
     #: record at all, which is different from an empty one.
     tools: dict[str, dict[str, dict[str, float]]] = field(default_factory=dict)
+    #: agent -> tool -> newest end of a call whose start was also recorded.
+    paired: dict[str, dict[str, float]] = field(default_factory=dict)
     #: agent -> [(first, last)] for each session, oldest first.
     sessions: dict[str, list[tuple[float, float]]] = field(default_factory=dict)
 
@@ -90,11 +92,14 @@ def read(root, agents, now: float) -> EventLog | None:
                 marks = ",".join("?" * len(agents))
                 for event in ("PreToolUse", "PostToolUseFailure"):
                     log.tools.setdefault(event, {})
-                for name, tool, at in conn.execute(
-                        "SELECT agent, tool, MAX(started) FROM tool_outcomes WHERE started>=?"
+                for name, tool, at, ended in conn.execute(
+                        "SELECT agent, tool, MAX(started), MAX(CASE WHEN ended<=? THEN ended END)"
+                        " FROM tool_outcomes WHERE started>=?"
                         f" AND started<=? AND agent IN ({marks}) GROUP BY agent, tool",
-                        (since, log.until, *agents)):
+                        (log.until, since, log.until, *agents)):
                     _put(log, "PreToolUse", name, [(tool, at)])
+                    if ended is not None:
+                        log.paired.setdefault(name, {})[tool] = float(ended)
                 # state='failed' also covers a completed call whose response reports an
                 # error. That one raised PostToolUse, and only then is there an events
                 # row, written with the same timestamp.
@@ -131,12 +136,25 @@ def matches(matcher: str | None, value: str) -> bool | None:
         return None
 
 
+def _selects(matcher: str | None, tool: str, harness: str | None) -> bool | None:
+    """`matches`, except where the recorded name may not be the one the harness tests.
+
+    Codex records every edit as `apply_patch`. Whether it also offers that call to a
+    matcher written for `Edit` or `Write` has not been measured (see codex.py), so
+    such a matcher not naming `apply_patch` does not show that the hook was not due."""
+    verdict = matches(matcher, tool)
+    if (verdict is False and harness == "codex" and tool == "apply_patch"
+            and any(matches(matcher, name) for name in ("Edit", "Write", "MultiEdit"))):
+        return None
+    return verdict
+
+
 def _all_match(matcher: str | None, values: tuple[str, ...]) -> bool:
     return all(matches(matcher, v) for v in values)
 
 
 def find(log: EventLog | None, event: str, matcher: str | None, agent: str,
-         launched_at: float | None, last_run: float | None):
+         launched_at: float | None, last_run: float | None, harness: str | None = None):
     """Opportunity, None or UNKNOWN: did `agent`'s RUNNING process raise `event`
     after `last_run` (None: the hook has never left a receipt)?
 
@@ -147,7 +165,7 @@ def find(log: EventLog | None, event: str, matcher: str | None, agent: str,
     since = max(launched_at if launched_at is not None else float("-inf"),
                 last_run + SKEW_S if last_run is not None else float("-inf"))
     if event in TOOL_EVENTS:
-        return _find_tool(log, event, matcher, agent, since)
+        return _find_tool(log, event, matcher, agent, since, harness)
     if event in SESSION_EVENTS:
         return _find_session(log, event, matcher, agent, launched_at, last_run)
     # No record of this event exists. An agent that has done nothing cannot have
@@ -159,9 +177,9 @@ def _worked(log: EventLog, agent: str, since: float) -> bool:
     return any(at > since for at in log.tools.get("PostToolUse", {}).get(agent, {}).values())
 
 
-def _find_tool(log, event, matcher, agent, since):
+def _find_tool(log, event, matcher, agent, since, harness):
     seen = {t: at for t, at in log.tools.get(event, {}).get(agent, {}).items() if at > since}
-    verdicts = {t: matches(matcher, t) for t in seen}
+    verdicts = {t: _selects(matcher, t, harness) for t in seen}
     hits = [t for t, v in verdicts.items() if v]
     if hits:
         tool = max(hits, key=seen.get)
@@ -170,9 +188,16 @@ def _find_tool(log, event, matcher, agent, since):
         return UNKNOWN
     # Calls are recorded complete but none is recorded starting: the start record is
     # missing for this agent, so an unmatched tool cannot be told from an unseen one.
-    if event != "PostToolUse" and _worked(log, agent, since):
+    # A call that began before `since` and ended after it is not that. Its start is on
+    # record, and calling it missing left an agent that edited, ran its tests and
+    # stopped at "cannot tell" for as long as it stayed idle.
+    if event != "PostToolUse":
         started = log.tools.get("PreToolUse", {}).get(agent, {}).values()
-        if not any(at > since for at in started):
+        ended = log.tools.get("PostToolUse", {}).get(agent, {})
+        paired = log.paired.get(agent, {})
+        if (not any(at > since for at in started)
+                and any(at > since and paired.get(t, float("-inf")) < at
+                        for t, at in ended.items())):
             return UNKNOWN
     return None
 

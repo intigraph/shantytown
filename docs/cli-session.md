@@ -123,7 +123,9 @@ not ended: `SessionEnd` is due once the same process has moved on to a later ses
 A session that ends because its process exits is not judged, since nothing is left
 running to carry the hook. st keeps no record of prompts, so `UserPromptSubmit` is
 still inferred from recent activity. For `PreCompact`, `Notification` and
-`SubagentStop`, old evidence on a working agent is `unknown`.
+`SubagentStop`, old evidence on a working agent is `unknown`. So is an `Edit` or `Write`
+hook on codex after an edit: codex records edits as `apply_patch`, and whether it
+offers them to such a matcher has not been measured.
 
 When evidence is not fresh, the JSON item adds `eligibility` (`observed`, `inferred`,
 `none` or `unknown`) and, for a `silent` item, `opportunity`: the agent, event, tool and

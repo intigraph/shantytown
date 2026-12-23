@@ -743,7 +743,8 @@ def apply_firing(res: CheckResult, reg: Registry, now: float | None = None,
             carriers = [r for r in (running or []) if _same_file(r.settings_file, item["file"])]
             age = (f"last ran {int(now - last)}s ago (allowed {h.evidence_max_age}s)"
                    if last is not None else f"no receipt of any run ({why})")
-            eligibility, hits = _eligible(h, carriers, last, now, last_active, last_stopped, log)
+            eligibility, hits = _eligible(
+                h, carriers, last, now, last_active, last_stopped, log, item["harness"])
             item["eligibility"] = eligibility
             if hits:
                 newest = max(hits, key=lambda o: o.at)
@@ -769,12 +770,13 @@ def apply_firing(res: CheckResult, reg: Registry, now: float | None = None,
 
 def _eligible(h: BundleHook, carriers: list[Running], last: float | None, now: float,
               last_active: dict[str, float] | None, last_stopped: dict[str, float] | None,
-              log: EventLog | None) -> tuple[str, list[Opportunity]]:
+              log: EventLog | None, harness: str) -> tuple[str, list[Opportunity]]:
     """(eligibility, the events this hook should have run for), over every carrier.
     One proven event is enough; without one, a single cannot-tell carrier keeps the
     answer unknown."""
     if h.event in hook_eligibility.EVENTS:
-        found = [hook_eligibility.find(log, h.event, h.matcher, r.agent, r.launched_at, last)
+        found = [hook_eligibility.find(log, h.event, h.matcher, r.agent, r.launched_at, last,
+                                      harness)
                  for r in carriers]
         hits = [o for o in found if isinstance(o, Opportunity)]
         return ("observed" if hits else

@@ -52,13 +52,14 @@ def raise_event(root, monkeypatch):
     return deliver
 
 
-def firing(root, event, matcher=None, last=None, why="", now=NOW, launched_at=LAUNCH, agents=("alice",)):
-    hook = {"event": event, "command": CMD, "harnesses": ["claude"],
+def firing(root, event, matcher=None, last=None, why="", now=NOW, launched_at=LAUNCH, agents=("alice",),
+           harness="claude"):
+    hook = {"event": event, "command": CMD, "harnesses": [harness],
             "evidence": {"command": EVIDENCE, "max_age_seconds": 3600}}
     if matcher:
         hook["matcher"] = matcher
     register(root, bundle(hooks=[hook]))
-    path = emit(root, "claude", "worker")
+    path = emit(root, harness, "worker")
     running = [hb.Running(a, str(path), launch_bytes=path.read_bytes(), launched_at=launched_at)
                for a in agents]
     res = hb.check(root)
@@ -198,6 +199,41 @@ def test_no_readable_record_is_unknown(root):
 def test_calls_recorded_without_their_start_are_unknown(root, raise_event):
     raise_event("PostToolUse", NOW - 100, "Bash", tool_response={})
     assert firing(root, "PreToolUse", EDIT, last=LAUNCH)[0]["firing"] == "unknown"
+
+
+@pytest.mark.parametrize("event", ["PreToolUse", "PostToolUseFailure"])
+def test_a_call_that_straddles_the_receipt_is_not_a_missing_start(root, raise_event, event):
+    """Edit, run the tests, stop: the tests began before the cutoff and ended after it."""
+    last = NOW - 9000
+    raise_event.tool("Edit", last)
+    raise_event("PreToolUse", last + 20, "Bash", call="long")
+    raise_event("PostToolUse", last + 80, "Bash", call="long", tool_response={"ok": True})
+    item, res = firing(root, event, EDIT, last=last)
+    assert (item["firing"], item["eligibility"]) == (hb.NOT_CHECKED, "none")
+    assert res.exit_code == 0
+    # Control: a later call whose start really was not recorded.
+    raise_event("PostToolUse", last + 90, "Bash", tool_response={"ok": True})
+    assert firing(root, event, EDIT, last=last)[0]["firing"] == "unknown"
+
+
+def test_a_call_that_straddles_the_receipt_does_not_hide_a_later_miss(root, raise_event):
+    last = NOW - 9000
+    raise_event("PreToolUse", last + 20, "Bash", call="long")
+    raise_event("PostToolUse", last + 80, "Bash", call="long", tool_response={"ok": True})
+    raise_event.tool("Edit", last + 200)
+    assert firing(root, "PreToolUse", EDIT, last=last)[0]["firing"] == "silent"
+
+
+def test_a_codex_edit_is_unknown_to_a_matcher_written_for_edit(root, raise_event):
+    raise_event.tool("Bash", NOW - 200)
+    assert firing(root, "PreToolUse", EDIT, last=LAUNCH, harness="codex")[0]["firing"] == hb.NOT_CHECKED
+    raise_event.tool("apply_patch", NOW - 100)
+    item, res = firing(root, "PreToolUse", EDIT, last=LAUNCH, harness="codex")
+    assert (item["firing"], item["eligibility"]) == ("unknown", "unknown") and res.exit_code == 2
+    # Controls: a matcher naming the recorded tool is decided, and so is one that
+    # selects no edit at all.
+    assert firing(root, "PreToolUse", "apply_patch", last=LAUNCH, harness="codex")[0]["firing"] == "silent"
+    assert firing(root, "PreToolUse", "Read", last=LAUNCH, harness="codex")[0]["firing"] == hb.NOT_CHECKED
 
 
 def test_a_matcher_that_cannot_be_evaluated_is_unknown(root, raise_event):
