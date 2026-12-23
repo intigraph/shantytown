@@ -8870,6 +8870,9 @@ def _drain_ready_context(a, ctx: dict) -> dict:
         if error:
             raise RuntimeError("configuration unproved")
         policy = cfg.ephemeral
+        if ctx.get("_haul") and not policy.ready_hauls:
+            ctx["error"] = "bound haul recruitment disabled"
+            return ctx
         if policy.ready_hauls:
             rows = recruit_mod.grouped_ready(_spawn_reader(a))
         else:
@@ -8918,7 +8921,7 @@ def _recheck_ready_haul(a, rec, ticket):
     from . import ephemeral as eph, pr_events, recruit
     from .priority_advisory import priority
     ev = pr_events.parse(json.dumps(ticket["ready_haul"]))
-    ctx = _drain_ready_context(a, {"_items": {rec["item"]}})
+    ctx = _drain_ready_context(a, {"_items": {rec["item"]}, "_haul": True})
     if ctx.get("error"):
         raise eph.Refused(ctx["error"])
     policy = ctx["policy"]
@@ -8928,8 +8931,7 @@ def _recheck_ready_haul(a, rec, ticket):
     # The reservation itself is visible here. Exclude only this launch and
     # its claimed ticket, so a conflicting holder still prevents start.
     with eph.lock(a.root):
-        jobs = eph.records(a.root, strict=True)
-        tickets = eph.tickets(a.root, strict=True)
+        jobs, tickets = recruit.occupancy(a.root, policy)
         ctx["state"].claimed = recruit.claimed(
             a.root, [j for j in jobs if j["name"] != rec["name"]],
             [t for t in tickets if t["id"] != ticket["id"]])
@@ -8948,10 +8950,15 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     from . import recruit as recruit_mod
     label = f"task {ev['item']}@r{ev['revision']}"
     grouped = "bound_members" in ev
-    ctx = _drain_ready_context(a, {"_items": {ev["item"]}} if grouped else ctx)
+    ctx = _drain_ready_context(a, {"_items": {ev["item"]}, "_haul": True} if grouped else ctx)
     if ctx.get("error"):
         _drain_event_pending(a, pe, ev, label, refused, counts, ctx["error"])
         return False
+    if grouped and ev["event_id"] in ctx["state"].haul_requests:
+        if not a.dry_run:
+            pe.settle(a.root, ev, "admitted", time.time(), "recovered existing haul admission")
+        counts["admitted"] += 1
+        return True
     reason = ev["reason"]
     verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"],
                                            ready_hauls=ctx["policy"].ready_hauls)
@@ -8966,10 +8973,6 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
                               forge="forgejo" if ev["repo"] in ctx["forgejo"] else "github")
             try:
                 bound = bound_haul.resolve(_spawn_reader(a), req, policy, expected=ev["bound_members"])
-                row = next(r for r in ctx["rows"] if r["id"] == ev["item"])
-                from .priority_advisory import priority
-                if bound[1].priority != priority(row):
-                    verdict = "pending", "first member priority changed"
             except eph.Refused as error:
                 verdict = "pending", str(error)
     if verdict is None and reason == "stale-blocker":
@@ -8998,9 +9001,13 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         counts["admitted"] += 1
         print(f"  would queue {label} ({recruit_mod.repo_of(row)})  ({reason})")
         return True
-    ticket, why = recruit_mod.enqueue_ready_work(a.root, ctx["policy"], ev, row,
-                                                 admits=ctx["admits"], balance=ctx.get("balance"),
-                                                 forgejo=ctx["forgejo"], bound=bound)
+    from . import ephemeral as eph
+    try:
+        ticket, why = recruit_mod.enqueue_ready_work(
+            a.root, ctx["policy"], ev, row, admits=ctx["admits"], balance=ctx.get("balance"),
+            forgejo=ctx["forgejo"], bound=bound)
+    except eph.Refused as error:
+        ticket, why = None, str(error)
     if ticket is None:
         _drain_event_pending(a, pe, ev, label, refused, counts, why)
         return False
@@ -9008,18 +9015,15 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     counts["admitted"] += 1
     print(f"  admitted {label}: queued {ticket['id']} ({ticket['harness']}, {ticket['repo']})")
     # A queue comment can advance the very revision the launch must prove.
-    if grouped:
-        eph.kick_drain(a.root)
-        return True
-    comment = _spawn_item_comment(a)
-    try:
-        comment(ev["item"], f"[pool] chaski {reason} event at revision {ev['revision']} queued "
-                            f"{ticket['id']} ({ticket['harness']}); the queue drain launches it "
-                            "as a task job.")
-    except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
-        print(f"  ready-work: {ev['item']}: item comment NOT written ({type(error).__name__})",
-              file=sys.stderr)
-    from . import ephemeral as eph
+    if not grouped:
+        comment = _spawn_item_comment(a)
+        try:
+            comment(ev["item"], f"[pool] chaski {reason} event at revision {ev['revision']} queued "
+                                f"{ticket['id']} ({ticket['harness']}); the queue drain launches it "
+                                "as a task job.")
+        except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
+            print(f"  ready-work: {ev['item']}: item comment NOT written ({type(error).__name__})",
+                  file=sys.stderr)
     eph.kick_drain(a.root)
     return True
 

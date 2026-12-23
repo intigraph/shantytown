@@ -1835,7 +1835,7 @@ class SdTracker(BrTracker):
         # the generation so no earlier answer is served again.
         from . import seeds_read_cache
         hit = publish = None
-        if verb in ("list", "ready"):
+        if verb in ("list", "ready") and "--hauls" not in translated:
             def _valid(value):
                 if not isinstance(value, str):
                     raise ValueError("cached sd stdout is not text")

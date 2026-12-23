@@ -6930,10 +6930,11 @@ def test_bound_haul_yield(running_haul, monkeypatch, capsys, unknown):
         assert _st(root, "--report", "--member", "it-b", "--begin-member") == cli.REFUSED
 
 
-def _committed_haul_member(bound_store, monkeypatch, challenger, *, existing=False, reject=False):
+def _committed_haul_member(bound_store, monkeypatch, challenger, *, existing=False, reject=False,
+                           queued=False):
     from shantytown import pr_preflight, publication_text
     root, panes, _, tracker = bound_store
-    assert _bound_spawn(root) == cli.OK
+    assert (_st(root, "--drain") if queued else _bound_spawn(root)) == cli.OK
     rec, = eph.live(root)
     name, ws = rec["name"], rec["workspace"]
     panes.verified_actor = name
@@ -7204,7 +7205,7 @@ def test_ready_haul_replay_and_restart(ready_haul):
     assert ticket["harness"] == "codex" and not eph.automatic_task(ticket)
     assert recruit.claimed(root) == {"it-h", "it-a", "it-b"}
     # Simulate a delivery replay after the ticket write but before settlement.
-    deliver()
+    assert deliver()
     assert eph.tickets(root) == [ticket]
     sd.wait = "busy"
     assert _st(root, "--drain") == cli.OK
@@ -7259,3 +7260,97 @@ def test_ready_haul_refuses_member_conflict(ready_haul):
     _rec(root, item="it-b", repo="o/n")
     assert not deliver()
     assert not eph.tickets(root) and not launched
+
+
+def test_ready_haul_partial_handoff_replay(ready_haul, bound_store, monkeypatch):
+    from shantytown import recruit
+    root, launched, sd, deliver = ready_haul
+    assert deliver()
+    name, *_ = _committed_haul_member(bound_store, monkeypatch, ("it-p0", True), queued=True)
+    assert _st(root, "--report", "--member", "it-a", "--verdict", "done",
+               "--summary", "missing -> fixed") == cli.OK
+    panes = bound_store[1]
+    panes.verified_actor = "boss"
+    panes.kill_session("st-" + name)
+    assert _st(root, "--reap") == cli.OK
+    assert sd.data["state"] == "handed-off"
+    assert [m["outcome"] for m in sd.actuals["members"]] == ["done", "not-started"]
+    assert not recruit.claimed(root)
+    sd.rows = [dict(sd.rows[0]["bound_members"][1], revision=3)]
+    assert deliver()
+    assert not eph.tickets(root)
+    for _ in range(2):
+        recruit.fill(root, _policy(max_agents=3, ready_hauls=True),
+                     read_ready=lambda: recruit.grouped_ready(sd),
+                     admits=lambda h: True, pr_heads=lambda repo: [])
+    assert [t["item"] for t in eph.tickets(root)] == ["it-b"]
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize("ordinary", ["event", "ranked"])
+def test_ready_haul_concurrent_member(ready_haul, monkeypatch, ordinary):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from shantytown import recruit
+    root, _, sd, deliver = ready_haul
+    path = root / "shantytown.toml"
+    path.write_text(path.read_text().replace("max_agents = 1", "max_agents = 4"))
+    policy = config.load_or_default(root)[0].ephemeral
+    member = sd.rows[0]["bound_members"][1]
+    # Both paths have selected their candidates before either enters the lock.
+    barrier = Barrier(2)
+    original = recruit.admitted_harnesses
+
+    def simultaneous(*args):
+        barrier.wait(timeout=10)
+        return original(*args)
+
+    monkeypatch.setattr(recruit, "admitted_harnesses", simultaneous)
+
+    def individual():
+        if ordinary == "event":
+            event = dict(item="it-b", revision=2, event_id="ordinary")
+            return recruit.enqueue_ready_work(root, policy, event, member, admits=lambda h: True)
+        return recruit.fill(root, policy, read_ready=lambda: [member], admits=lambda h: True,
+                            pr_heads=lambda repo: [])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(individual)
+        deliver()
+        future.result()
+    only, = eph.tickets(root)
+    assert only["item"] in ("it-h", "it-b")
+    assert len(eph.task_holders(root, "it-b")) == 1
+
+
+@pytest.mark.parametrize("reason", ["off", "unattended", "publish", "budget", "governor",
+                                    "member", "scope", "pr", "unreadable", "revision", "priority"])
+def test_ready_haul_no_ticket_when_unproved(ready_haul, monkeypatch, reason):
+    root, _, sd, deliver = ready_haul
+    path = root / "shantytown.toml"
+    if reason == "off":
+        path.write_text(path.read_text().split("[ephemeral.pool]")[0])
+    elif reason == "unattended":
+        path.write_text(path.read_text().replace("unattended = false", "unattended = true"))
+    elif reason == "publish":
+        path.write_text(path.read_text().replace("[ephemeral]", "[ephemeral]\ntask_publish_first = false"))
+    elif reason == "budget":
+        sd.data["plan"]["window_k"] = 10000
+    elif reason == "governor":
+        monkeypatch.setattr(cli, "_spawn_admits", lambda *_: lambda h: h == "claude")
+    elif reason == "member":
+        sd.data["members"][1]["id"] = "it-z"
+    elif reason == "scope":
+        sd.rows[0]["bound_members"][1]["labels"].append("repo:o/m")
+    elif reason == "pr":
+        monkeypatch.setattr(cli, "_recruit_forge_reader", lambda *_: (lambda _: "github", lambda _: ["it-b"]))
+    elif reason == "unreadable":
+        sd.rows = None
+    elif reason == "revision":
+        sd.rows[0]["bound_members"][0].pop("revision")
+    else:
+        path.write_text(path.read_text() + "recruit_max_priority = 0\n")
+    assert not deliver()
+    assert not eph.tickets(root)
+    if reason == "off":
+        assert not sd.calls

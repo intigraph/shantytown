@@ -65,6 +65,7 @@ class State:
     max_priority: int | None = None
     review_capped: frozenset = frozenset()
     blocked_reports: dict[str, tuple[float, str | None]] = field(default_factory=dict)
+    haul_requests: frozenset = frozenset()
 
 
 def repo_of(row) -> str | None:
@@ -321,6 +322,16 @@ def _live(recs) -> list[dict]:
     return [r for r in recs if r.get("state") in (eph.LAUNCHING, eph.LIVE, eph.ENDING)]
 
 
+def occupancy(root, policy):
+    if not policy.ready_hauls:
+        return eph.live(root), eph.tickets(root)
+    # A skipped ledger file could be the one holding the other members.
+    try:
+        return eph.live_jobs(eph.records(root, strict=True)), eph.tickets(root, strict=True)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        raise eph.Refused("pool occupancy UNKNOWN") from error
+
+
 def claimed(root, recs=None, queued=None) -> set:
     """Items a live job or a queued or claimed ticket already references."""
     recs = eph.records(root) if recs is None else recs
@@ -427,7 +438,11 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
             heads[repo] = None if got is None else [str(h) for h in got]
         except Exception:  # noqa: BLE001 — an unreadable PR list skips that repo
             heads[repo] = None
-    return State(max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
+    # A crash can lose the event settlement after persisting the ticket.
+    # Even a partial handoff consumes that event after its claims are released.
+    haul_requests = frozenset(r["request_id"] for r in (*recs, *queued)
+                              if r.get("bound_members") and r.get("request_id"))
+    return State(haul_requests=haul_requests, max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                  forgejo=frozenset(forgejo),
                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done),
                  blocked_reports=blocked, review_capped=capped)
@@ -486,7 +501,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     with eph.lock(root):
         # Recount under the lock that enqueues: the read above took time. One
         # read of the live jobs and the queue; the loop counts its own adds.
-        live_now, queued_now = eph.live(root), eph.tickets(root)
+        live_now, queued_now = occupancy(root, policy)
         room = free_slots(root, policy, live_now, queued_now)
         taken = claimed(root, live_now, queued_now)
         rooms = eph.harness_rooms(policy, live_now, queued_now)
@@ -649,12 +664,17 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
     from .priority_advisory import priority
     now = time.time() if now is None else now
     repo = repo_of(row)
-    if ("bound_members" in ev) != (bound is not None):
+    if (("bound_members" in ev) != (bound is not None)
+            or ("bound_members" in row or row.get("issue_type") == "haul") != (bound is not None)):
         return None, "unproved bound haul"
     if bound:
         req, first, group = bound
         if not policy.ready_hauls or not policy.task_publish_first or policy.unattended:
             return None, "bound haul recruitment disabled"
+        if (req.item != ev["item"] or req.repo != repo or repo != ev["repo"]
+                or req.bound_members != tuple(m["id"] for m in ev["bound_members"])
+                or first.priority != priority(row)):
+            return None, "bound haul changed"
         level = first.priority
         admitted = admitted_harnesses(admits, first) & {req.harness}
         default = req.harness
@@ -665,7 +685,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
     chase = ev.get("reason") == "stale-blocker"
     request_id = ev["producer_event_id"] if chase else ev["event_id"]
     with eph.lock(root):
-        live_now, queued_now = eph.live(root), eph.tickets(root)
+        live_now, queued_now = occupancy(root, policy)
         if any(t.get("request_id") == request_id for t in [*live_now, *queued_now]):
             return None, "already queued or live for this event"
         keys = {ev["item"], *(req.bound_members if bound else ())}
