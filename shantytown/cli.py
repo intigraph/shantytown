@@ -2206,6 +2206,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = leaf("spawn", help="ephemeral agent for one job (review, merge, triage, task, apply), "
                             "managed by the administrator or a lead; docs/ephemeral-agents.md")
     sp_mode = sp.add_mutually_exclusive_group(required=True)
+    from .panemem import byte_limit
+    sp.add_argument("--memory-max", type=byte_limit, metavar="SIZE",
+                    help="require a verified whole-job MemoryMax in bytes or K/M/G/T")
+    sp.add_argument("--memory-swap-max", type=byte_limit, metavar="SIZE",
+                    help="require a verified whole-job MemorySwapMax (0 disables swap)")
     sp.add_argument("--max-context-k", type=int, metavar="N",
                     help="task context budget in thousands of tokens, subject to the harness ceiling")
     sp_mode.add_argument("--ephemeral", action="store_true",
@@ -6051,6 +6056,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     from . import ephemeral as eph
     from .protocols import Agent
     from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
+    maximum = getattr(a, "memory_max", None)
+    swap = getattr(a, "memory_swap_max", None)
+    if (maximum is not None or swap is not None) and (not a.ephemeral or maximum == 0):
+        print("  refused: memory limits require --ephemeral and a positive MemoryMax if set", file=sys.stderr)
+        return REFUSED
     requested_context = getattr(a, "max_context_k", None)
     if requested_context is not None and (not a.ephemeral or a.job != "task"):
         print("  refused: --max-context-k requires --ephemeral --job task", file=sys.stderr)
@@ -6545,6 +6555,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                               checkout=old.get("checkout"), head=old.get("head"),
                               request_id=old.get("request_id"), track=old.get("track"), forge=old.get("forge", "github"),
                               recruit=old.get("recruit"),
+                              memory_max=old.get("memory_max"), memory_swap_max=old.get("memory_swap_max"),
                               max_context_k=old["max_context_k"] if old.get("max_context_k_overridden") else None)
             # A newly lowered ceiling must leave a live original running.
             eph.context_budget(req, policy, old["harness"])
@@ -6567,7 +6578,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused("use --ref for apply")
             head, request_id = a.head, None
             req = eph.Request(job=a.job, item=a.item, harness=a.harness, repo=a.pr_repo,
-                              max_context_k=requested_context,
+                              max_context_k=requested_context, memory_max=maximum, memory_swap_max=swap,
                               pr=a.pr, checkout=str(a.checkout) if a.checkout else None,
                               head=a.apply_ref if a.job == "apply" else head, request_id=request_id,
                               limit=getattr(a, "limit", None), tags=getattr(a, "tags", None),
@@ -7422,11 +7433,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_end(a, rec['name'], 'failed', a._startup_failure,
                            'launch refused', detached=False)
                 return rc
+        a._job_memory = req.memory_fields()
         a._bound_launch = rec if group else None
         try:
             rc = _launch(a, card, panes, _runtime(a, panes))
         finally:
             a._bound_launch = None
+            a._job_memory = None
         started = rec.get("bound_haul", {}).get("started")
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
         if not started and rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
@@ -9539,6 +9552,7 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
         for flag, key in (("--repo", "repo"), ("--pr", "pr"), ("--checkout", "checkout"),
                           ("--harness", "harness"), ("--head", "head"), ("--track", "track"),
                           ("--max-context-k", "max_context_k"),
+                          ("--memory-max", "memory_max"), ("--memory-swap-max", "memory_swap_max"),
                           ("--despite-live", "despite_live"),
                           ("--despite-blocker", "despite_blocker")):
             if key == "harness" and eph.automatic_task(ticket):
@@ -10383,6 +10397,28 @@ def _eph_refused():
     return Refused
 
 
+def _verify_job_memory(a, card, panes, session):
+    requested = getattr(a, "_job_memory", None)
+    if not requested:
+        return OK
+    import subprocess
+    from . import ephemeral as eph, panemem
+    try:
+        limits = panemem.JobLimits(requested.get("memory_max"), requested.get("memory_swap_max"))
+        result = panemem.cap_job(panes.pane_pid(session), limits)
+        with eph.lock(a.root):
+            job = eph.read(a.root, card.name)
+            if not job or job.get("state") != eph.LAUNCHING:
+                raise ValueError("launch record changed")
+            job["memory_scope"] = result
+            eph.write(a.root, job)
+        if not result["verified"]:
+            raise ValueError(f"read-back mismatch {result['observed']}")
+    except (AttributeError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        return _launch_refused(a, f"job memory cap unproved: {error}")
+    return OK
+
+
 def _launch(a, card, panes, runtime, *, dry_run: bool = False,
             window_restore: bool = False, reuse_session: bool = False) -> int:
     # Preserve the early quiet-time refusal even for callers without a card.
@@ -10669,6 +10705,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                 offload.prepare(Path(signal_path), panes, session)
         except (OSError, ValueError, config.ConfigError, subprocess.SubprocessError) as exc:
             return _launch_refused(a, f"offload preparation failed: {exc}")
+    if _verify_job_memory(a, card, panes, session) != OK:
+        return REFUSED
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)
     from .roster_events import mutation

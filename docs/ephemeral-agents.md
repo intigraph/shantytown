@@ -3100,6 +3100,15 @@ Claude job shells are not namespaced and run it as-is. These settings reach tool
 `shell_environment_policy.set`; Codex's own process and socket are unchanged.
 The launch allowlist accepts only the declared environment keys and path shapes.
 
+For a capped rehearsal, add `--memory-max 16G --memory-swap-max 0` to
+`st agent spawn --ephemeral`. **The cap covers the entire job pane. Reaching
+it can kill the agent too.** Each flag is optional. Sizes are integer bytes or
+binary K, M, G or T. Memory must be positive and zero swap disables swapping.
+Omitted properties retain their normal pane settings. The controller sets
+the requested properties on the exclusive scope before starting the runtime,
+then records the scope, requested values and read-back in `memory_scope`.
+An unavailable scope or unverified limit refuses the launch and tears it down.
+
 Ephemeral Codex jobs (including reviews) also receive `CARGO_PROFILE_DEV_DEBUG=0`
 and `CARGO_PROFILE_TEST_DEBUG=0` in their tool shells. `CARGO_BUILD_JOBS=2` and
 `RUST_TEST_THREADS=2` bound parallel compilation and Rust test threads per job,
