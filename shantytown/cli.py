@@ -7578,6 +7578,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         a._startup_delivered = False
         a._startup_failure = ""
         a._startup_unverified = False
+        a._pane_scope_unsettled = False
         a._capacity_wait = None
         if recruitment is not None:
             try:
@@ -7601,6 +7602,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if not started and rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          str(a._capacity_wait), unverified=False)
+        if (not started and getattr(a, "_pane_scope_unsettled", False)
+                and (ticket or {}).get("scope_requeues", 0) < _SCOPE_REQUEUES_MAX):
+            # A fresh pane did not get its own scope either. The job was never
+            # typed, so its ticket keeps the work. Ending it "failed" lost it:
+            # no recruiter re-offers a failed launch. Bounded, so a host that
+            # never moves panes ends in a named failure.
+            return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
+                                         a._startup_failure, unverified=False,
+                                         scope_unsettled=True)
         if (not started and not a._startup_delivered and getattr(a, "_startup_unverified", False)
                 and not (ticket or {}).get("submission_retry")
                 and recruitment is None and recruiter_scope is None and not a.retry):
@@ -7708,7 +7718,12 @@ def _spawn_carried_overrides(ticket) -> str:
     return "original override(s) " + ", ".join(parts) + f" (by {by})"
 
 
-def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified):
+# Requeues of one ticket whose panes never got a systemd scope of their own.
+_SCOPE_REQUEUES_MAX = 3
+
+
+def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified,
+                          scope_unsettled=False):
     from . import ephemeral as eph
     panes = _panes(a)
     name = rec["name"]
@@ -7761,6 +7776,8 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
             replacement[key] = rec[key]
     if unverified:
         replacement["submission_retry"] = True
+    if scope_unsettled:
+        replacement["scope_requeues"] = replacement.get("scope_requeues", 0) + 1
     eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session),
                  requeue=replacement, session_exists=panes.exists)
     a._ticket_requeued = True
@@ -11188,8 +11205,17 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     from . import mcp_limits
     try:
         if not uid_launch:
-            mcp_limits.prepare_launch(a.root, card.name, panes, session)
+            try:
+                mcp_limits.prepare_launch(a.root, card.name, panes, session)
+            except mcp_limits.PaneScopeUnsettled as exc:
+                # tmux moves a pane into its own scope once, when it forks it.
+                # Waiting longer on this one may never help, so replace it once.
+                # Nothing has been typed yet, so no job can run twice.
+                print(f"  {exc}; retrying once in a fresh pane", file=sys.stderr)
+                panes.respawn(session, cwd=card.workspace)
+                mcp_limits.prepare_launch(a.root, card.name, panes, session)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        a._pane_scope_unsettled = isinstance(exc, mcp_limits.PaneScopeUnsettled)
         # Queue drains discard stderr. Preserve this pre-runtime cause for the
         # job ledger instead of blaming an undelivered prompt (aegis-za4f.12).
         detail = (exc.stderr or exc.stdout or str(exc)

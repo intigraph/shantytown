@@ -868,6 +868,12 @@ submissions are never resent. An unverified startup submission is torn down and
 queued once in a fresh pane, ahead of its priority peers. A second unverified
 submission ends terminally. The original pane never receives a second body.
 
+**Pane without its own scope.** With MCP limits enabled, a launch is refused
+while its pane still shares a systemd scope. Nothing has been typed by then, so
+st replaces the pane once and checks again. If that pane has no scope of its
+own either, the ticket is queued again with its age and overrides, up to three
+times. After that the job ends as `launch failed` with the scope named.
+
 **Drain on job end, no poller.** Every end path frees its slot and kicks the
 queue: `--stop` and the reaper after their synchronous teardown, `--report`
 from its detached teardown once the pane is gone. The drain
