@@ -26,6 +26,7 @@ import fcntl
 import hashlib
 import json
 import os
+import math
 import re
 import secrets
 import shutil
@@ -1270,9 +1271,12 @@ def lane_state(root, repo: str, spacing_minutes: int, now: float) -> tuple[str, 
 _CONTROLLER_RUNTIME_KEYS = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 
 
-def _job_deadline(now: float, seconds: int) -> float | None:
+def _job_deadline(now: float, seconds: int, ceiling: int = 360) -> float:
+    if type(ceiling) is not int or not 1 <= ceiling <= 360:
+        raise Refused("invalid job lifetime ceiling")
+    seconds = min(seconds or ceiling * 60, ceiling * 60)
     if os.environ.get("SHANTY_JOB_RUNS") != "broker":
-        return now + seconds if seconds else None
+        return now + seconds
 
     # The signer accepts an absolute expiry. Count launch time against the
     # same budget so a slow start cannot extend either the job or its grant.
@@ -1290,7 +1294,7 @@ def _job_deadline(now: float, seconds: int) -> float | None:
 
 
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
-         role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None) -> dict:
+         role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None, ticket=None) -> dict:
     """Admit or refuse, and build the ledger record. Writes nothing."""
     validate(req)
     authority(actor, role_of, require_verified=policy.require_verified_identity,
@@ -1347,6 +1351,19 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
              and policy.max_turns == 40 else policy.max_turns)
     seconds = bounds["lifetime_minutes"] * 60 if "lifetime_minutes" in bounds else seconds
     max_turns = bounds.get("max_turns", turns)
+    deadline = _job_deadline(now, seconds, getattr(policy, "max_lifetime_minutes", 360))
+    scope = getattr(policy, "terminal_verifiers", {}).get(req.item) if req.job == "task" else None
+    if scope:
+        deadline = min(deadline, scope["end"])
+    if ticket and "deadline" in ticket:
+        prior = ticket["deadline"]
+        if type(prior) not in (int, float) or not math.isfinite(prior):
+            raise Refused("invalid queued job deadline")
+        deadline = min(deadline, prior)
+        if ticket.get("terminal_scope") and ticket["terminal_scope"] != scope:
+            raise Refused("queued terminal verification scope changed")
+    if deadline <= now:
+        raise Refused("job deadline expired")
     record = {
         "name": name, "job": req.job, "item": req.item, "repo": req.repo,
         "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "harness": harness,
@@ -1356,7 +1373,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "administrator": administrator, "spawned_by": actor or "operator",
         "host": host, "spawned_at": now,
         "controller_runtime_env": {key: os.environ.get(key) for key in _CONTROLLER_RUNTIME_KEYS},
-        "deadline": _job_deadline(now, seconds),
+        "deadline": deadline,
         "max_turns": max_turns, "max_context_k": budget,
         "max_context_k_overridden": req.max_context_k is not None,
         "pool_max_context_k": policy.max_context_k,
@@ -1365,6 +1382,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "workspace": None, "worktree_of": None, "result": None,
         "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
     }
+    if scope:
+        record["terminal_scope"] = dict(scope)
     if req.job == "apply":
         record.update(limit=req.limit, tags=req.tags)
     if req.recruit is not None:
@@ -1456,6 +1475,15 @@ def _put(root, ticket: dict) -> None:
     tmp = p.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(ticket, indent=2, sort_keys=True))
     os.replace(tmp, p)
+
+
+def carry_deadline(ticket, rec):
+    # Older reservations can lack a bound. Never clear an existing ticket's
+    # deadline when recovering one of those launches.
+    if rec.get("deadline") is not None:
+        ticket["deadline"] = min(ticket.get("deadline", rec["deadline"]), rec["deadline"])
+    if "terminal_scope" in rec:
+        ticket["terminal_scope"] = rec["terminal_scope"]
 
 
 def enqueue(root, ticket: dict) -> None:
@@ -5379,6 +5407,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     rec = read(root, name)
     if rec is None:
         raise Refused(f"no ledger entry for {name}")
+    if "terminal_scope" in rec and requeue is not None:
+        raise Refused("scoped launch requires a terminal result before disposal")
     if requeue is not None:
         # Keep the slot and item claimed until the ticket replaces the
         # reservation. An uncertain stop must never become a failed result.
@@ -5401,11 +5431,14 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     with mutation(root):
         card.unlink(missing_ok=True)
     # st's own per-agent runtime state (the published plate) under crew/<name>/.
-    shutil.rmtree(Path(root) / "crew" / name, ignore_errors=True)
+    if "terminal_scope" not in rec:
+        shutil.rmtree(Path(root) / "crew" / name, ignore_errors=True)
     try:
         kill_session(f"st-{name}")
     except Exception:  # noqa: BLE001 — an already-dead session is the goal state
         pass
+    if "terminal_scope" in rec and (session_exists is None or session_exists(f"st-{name}") is not False):
+        raise Refused("scoped job termination unproven; evidence retained")
     if requeue is not None and (session_exists is None or session_exists(f"st-{name}")):
         raise Refused("failed launch teardown is unproved; no replacement queued")
     # The report ends the run from inside the job's pane, after the result is
@@ -5430,6 +5463,13 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if snapshot.get("state") in (LAUNCHING, LIVE):
                 snapshot["state"] = ENDING
                 write(root, snapshot)
+        if "terminal_scope" in snapshot:
+            from .terminal_verification import finalize, verify
+            if snapshot["state"] == DONE:
+                finalize(root, snapshot)
+                return read(root, name)
+            verify(root, snapshot)
+            shutil.rmtree(Path(root) / "crew" / name, ignore_errors=True)
         # Freeze before waiting for a concurrent create. A snapshot taken
         # before the run lock can miss a capability still being registered.
         _destroy_run(root, name)
@@ -5458,9 +5498,15 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             else:
                 # No DONE record between the reservation and its replacement.
                 # A concurrent pool fill must see one owner throughout.
+                carry_deadline(requeue, rec)
                 enqueue(root, requeue)
                 hold_name(root, rec)
                 _path(root, name).unlink()
+        if "terminal_scope" in rec:
+            # A crash or refusal here leaves DONE without a final receipt;
+            # reap replays only this check, never the disposal above.
+            finalize(root, rec)
+            rec = read(root, name)
     if requeue is not None and rec.get("result"):
         raise Refused("job ended during teardown; no replacement queued")
     return rec
@@ -5596,8 +5642,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
 
 def detached_teardown(root, name: str, delay: float = 2.0) -> None:
     """Teardown from INSIDE the agent's own pane kills the process running it,
-    so it runs in its own session, after this command has printed and exited."""
-    subprocess.Popen([sys.executable, "-m", "shantytown.ephemeral", "teardown",
+    so it runs in its own session, after this command has printed and exited.
+
+    -P keeps the job's checkout, which is the working directory here, from
+    supplying the module. -I would also hide a user-site editable install, and
+    the import error would go to /dev/null with the job never torn down."""
+    subprocess.Popen([sys.executable, "-P", "-m", "shantytown.ephemeral", "teardown",
                       "--root", str(root), "--delay", str(delay), name],
                      start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -5866,8 +5916,16 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
             out.append(submission_trace_retention.summary(traces))
     except (OSError, ValueError, TypeError) as error:
         out.append(f'submission traces: retention UNKNOWN ({type(error).__name__}); retained')
-    for rec in live(root):
+    from .terminal_verification import finalized
+    for rec in records(root):
         name = rec["name"]
+        if rec.get("state") == DONE and not finalized(rec):
+            out.append(f"{name}: final terminal verification pending")
+            if not dry_run:
+                end(name, None, None)
+            continue
+        if rec.get("state") not in (LAUNCHING, LIVE, ENDING):
+            continue
         if not dry_run and rec['state'] in (LIVE, LAUNCHING):
             from .publication_receipt import merge
             try:
@@ -5984,7 +6042,13 @@ def main(argv: list[str] | None = None) -> int:
         time.sleep(a.delay)
     from .tmux import Tmux, declared_socket
     panes = Tmux(socket=declared_socket(a.root))
-    teardown(a.root, a.name, kill_session=panes.kill_session)
+    try:
+        teardown(a.root, a.name, kill_session=panes.kill_session, session_exists=panes.job_alive)
+    except Refused:
+        # A refused final check follows disposal, so the slot is already free.
+        if (read(a.root, a.name) or {}).get("state") == DONE:
+            account_slot_released(a.root, source=a.name)
+        raise
     # The report path's slot frees HERE, after the pane is gone (aegis-cui).
     account_slot_released(a.root, source=a.name)
     return 0

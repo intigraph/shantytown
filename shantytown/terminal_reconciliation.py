@@ -128,6 +128,9 @@ def consume(root, name, tracker, *, now=None):
             return out['state']
         if rec.get('state') != eph.DONE:
             return 'termination-pending'
+        from .terminal_verification import finalized
+        if not finalized(rec):
+            return 'final-verification-pending'
         out['attempted_at'] = time.time() if now is None else now
         try:
             row = tracker.terminal_read(rec['item'])

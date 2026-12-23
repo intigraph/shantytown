@@ -5881,7 +5881,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
         if detached:
             eph.detached_teardown(a.root, n)
         else:
-            eph.teardown(a.root, n, kill_session=kill)
+            eph.teardown(a.root, n, kill_session=kill, session_exists=getattr(panes, "job_alive", None))
     rec = eph.read(a.root, name)
     if rec is None:
         raise eph.Refused(f"no ephemeral job named {name}")
@@ -6843,7 +6843,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                administrator=admin, host=cfg.host_name, now=time.time(),
                                role_of=role_of, attempt=attempt, retry_of=retry_of,
                                name=uid_launch[0]['principal'] if uid_launch else None,
-                               recruiter_scope=recruiter_scope)
+                               recruiter_scope=recruiter_scope, ticket=ticket)
             except eph.OverCap as over:
                 if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
                     # The free lane may exclude this priority but admit the
@@ -6946,6 +6946,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # run without it. Before, they ran inside it and queued every spawn
             # and drain behind them: max 103 s measured 2026-12-13.
             if not a.dry_run:
+                if ticket is not None:
+                    # A crashed claimer or capacity wait can release this same ticket.
+                    eph.carry_deadline(ticket, rec)
+                    eph.enqueue(a.root, ticket)
                 eph.write(a.root, rec)
                 expected_launch = json.loads(json.dumps(rec))
                 if drain_budget.get() is not None:
@@ -6972,7 +6976,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         eph.release(a.root, ticket["id"])
                         a._ticket_requeued = True
                         return OK
-                    return _spawn_enqueue(a, req, policy, actor, refusal)
+                    return _spawn_enqueue(a, req, policy, actor, refusal, reservation=rec)
             raise eph.Refused(refusal)
         if policy.review_enqueue_enabled and eph.attended_review(rec) and rec.get("forge") != "forgejo":
             from . import review_enqueue
@@ -7340,6 +7344,10 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
     from . import ephemeral as eph
     panes = _panes(a)
     name = rec["name"]
+    if "terminal_scope" in rec:
+        # Even an uncertain delivery may have produced evidence in this tree.
+        _spawn_end(a, name, "failed", why, "launch failed", detached=False)
+        return REFUSED
     priority = a.priority
     if priority is None:
         try:
@@ -7507,7 +7515,7 @@ def _spawn_item_state(a, item) -> str:
     return "closed" if (found.status or "").lower() in CLOSED_STATUSES else "open"
 
 
-def _spawn_enqueue(a, req, policy, actor, over) -> int:
+def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
     """Over cap: queue a ticket instead of refusing. Caller holds the ledger lock."""
     from . import ephemeral as eph
     if req.job == "apply":
@@ -7540,6 +7548,8 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
     ticket = eph.ticket_for(req, harness=eph.harness_for(req, policy), priority=priority,
                             requester=actor, now=time.time(), despite_live=despite,
                             not_before=getattr(over, "not_before", None))
+    if reservation is not None:
+        eph.carry_deadline(ticket, reservation)
     if getattr(a, "_auto_harness", False):
         ticket["auto_harness"] = True
     if getattr(a, "_automatic_pr", False):

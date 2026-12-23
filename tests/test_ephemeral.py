@@ -4019,6 +4019,7 @@ def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
         if attempt > 1:
             assert _st(root, '--drain') == cli.OK
         ticket, = eph.tickets(root)
+        assert ticket['deadline'] == original['deadline']
         assert ticket['id'] == original['id']
         assert ticket['attempts'] == attempt
         assert ticket['last_reason'] == f'busy {attempt}'
@@ -4027,6 +4028,7 @@ def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
     panes.behaviour.update(rc=cli.OK, delivered=True, during=None)
     assert _st(root, '--drain') == cli.OK
     rec, = eph.records(root)
+    assert rec['deadline'] == original['deadline']
     assert rec['state'] == eph.LIVE and rec['ticket'] == original['id']
     assert not eph.tickets(root) and calls == ['run_begin']
 

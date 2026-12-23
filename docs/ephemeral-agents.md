@@ -264,7 +264,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Gap                         | Rule here |
 |-----------------------------|-----------|
 | No owner                    | The card's `reports_to` is the administrator, and only the administrator or a lead (or a human shell) may spawn, stop or retry (leads admitted by aegis-za4f; a worker is still refused). Scoped recruitment and the recruit controller keep the administrator-only boundary. An ephemeral agent cannot spawn another one. The check does not depend on `$SHANTY_AGENT`, which a pane can unset: a process whose working directory is inside a live job's workspace, or that descends from a job's tmux pane shell, *is* that job. |
-| Unbounded life              | Jobs have a deadline (`lifetime_minutes`) unless configured as `0` (unlimited). Broker jobs always have a deadline capped by `SHANTY_JOB_BROKER_MAX_TTL`. The agent's Stop hook and every `st fleet tend` pass enforce it. Neither one is an agent poll. |
+| Unbounded life              | Jobs have a deadline (`lifetime_minutes`) capped by `max_lifetime_minutes` even when configured as `0`. Broker jobs always have a deadline capped by `SHANTY_JOB_BROKER_MAX_TTL`. The agent's Stop hook and every `st fleet tend` pass enforce it. Neither one is an agent poll. |
 | Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. Task jobs may request a [per-job context budget](#per-job-context-budget). These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
@@ -1453,7 +1453,8 @@ retention reason; `--reap -n` previews without removing trees.
 ```toml
 [ephemeral]
 max_agents = 2              # live ephemeral agents per host; 0 disables spawning
-# lifetime_minutes = 60     # optional global override, 0 disables the job limit (broker cap still applies)
+# lifetime_minutes = 60     # optional global override, 0 uses the controller ceiling
+# max_lifetime_minutes = 360 # integer from 1 through 360
 max_turns = 40              # Stop-hook turns before the budget ends the job; 0 = unlimited
 max_context_k = 300         # pool default in thousands of tokens
 # max_context_k_override = {claude = 800}  # optional task ceilings by harness
@@ -1789,8 +1790,8 @@ Use positive whole seconds at or below the service's `--max-ttl`. The broker
 does not advertise this limit. Invalid values refuse broker job planning.
 
 At launch, st caps the effective lifetime after profile, global, job and
-repository overrides. Shorter limits still win and zero (unlimited) takes
-the broker maximum. The ledger deadline and capability expiry both count
+repository overrides. Shorter limits still win and zero takes the lower of
+the broker and controller ceilings. The ledger deadline and capability expiry both count
 from reservation, including startup time. Stop hooks and reap enforce that
 deadline. Changing the setting does not extend existing runs. A refusal stays on the
 ledger and never selects a crew key. The job token cannot sign a separate
@@ -3652,13 +3653,62 @@ history blocks creation until reconciled.
 The next twenty task endings must be inspected to measure the operational
 target of zero local-only endings; fixtures alone cannot establish that result.
 
-A zero `lifetime_minutes` or `max_turns` disables that limit at the global,
-job-type or repository level, with the same override precedence as positive
-values. In broker mode the signing lifetime still bounds the job, even when
-`lifetime_minutes` is zero. The prompt lists only enabled bounds and omits its Bounds sentence when
-both are unlimited. Existing jobs retain their recorded limits. Context limits,
+Every new job has a deadline. The controller caps global, job-type and
+repository lifetimes at `[ephemeral].max_lifetime_minutes` (1–360, default 360).
+Zero requests the ceiling. A shorter broker limit still applies. Launch time
+counts and a requeued launch keeps its earlier absolute deadline. An expired
+ticket cannot launch. Zero `max_turns` disables the turn limit.
+Existing jobs retain their recorded limits. Context limits,
 usage governor controls, dead-pane detection and unanswered approval detection
 remain active. Dream jobs retain their separate admission bounds.
+
+### Terminal evidence verification
+
+A controller can require a trusted verifier for task jobs on an exact item.
+For example, set the following in controller configuration with an absolute
+Unix end time in seconds.
+
+```toml
+[ephemeral.terminal_verifiers."sample-1"]
+adapter = "verify.py"
+spec = "sample.json"
+end = 1900000000
+```
+
+The deadline also respects `end`. The controller freezes this selection at
+reservation. Other items and job types need no adapter or spec. Install the
+standalone Python adapter in `/usr/local/libexec/shantytown/` with root-owned
+parents and no group or other write access. Keep the spec in the controller's
+`terminal-specs/` directory outside job workspaces. Both names are basenames.
+The adapter must treat evidence as data and support idempotent replay. The
+controller runs it with isolated Python, a minimal environment and arguments
+`terminal --ledger-root <root>/ephemeral --job <name> --spec <absolute-path>`.
+It runs twice, with the same arguments. The adapter tells the two checks apart
+by the `state` in the job's ledger row:
+
+1. `ending`: after pane termination and before worktree cleanup. The adapter
+   inspects the workspace proof, recorded result and reconciliation request.
+   Exit 0 permits disposal and is kept in the ledger as `terminal_verification`.
+2. `done`: after cleanup. The workspace is gone, so the adapter relies on that
+   receipt and inspects `torn_down_at` and `external_cleanup`. Exit 0 is kept
+   as `terminal_finalization`.
+
+An adapter that accepts only `done` rows returns pending at the first check, so
+its jobs are never disposed. The slot is freed once cleanup is recorded. Until
+the final check passes, the controller does not release the item's assignee,
+reconcile ownership, archive the ledger row or prune its submission trace. Reap
+retries only the final check and never repeats the disposal.
+
+Only exit 0 passes a check. Exit 2 records a flag for operator investigation.
+Exit 3 conflicts with the configured scope. Exit 4 is pending. Missing inputs,
+scope changes, timeouts after 30 seconds and unknown exits also fail it. A
+failed first check retains the workspace and slot. Existing reap passes retry unresolved checks. A recorded
+flag or successful verification for the same result is reused. A scoped
+launch with uncertain delivery ends as a failure for verification instead
+of discarding its workspace and starting over. Verification does not close
+the work item. Before rollback, reconcile retained cases and finish scoped
+jobs with the verifier installed. Then remove the configuration and revert
+the controller change.
 
 On task endings, including dead panes, stalled launches, timeouts and unanswered
 approval prompts, the controller attempts a source WIP commit and draft publication

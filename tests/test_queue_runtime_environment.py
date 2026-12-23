@@ -69,7 +69,8 @@ def test_teardown_names_the_ended_job_even_without_agent_environment(tmp_path, m
     from shantytown import tmux
     from types import SimpleNamespace
     monkeypatch.delenv('SHANTY_AGENT', raising=False)
-    monkeypatch.setattr(tmux, 'Tmux', lambda **kw: SimpleNamespace(kill_session=lambda n: None))
+    monkeypatch.setattr(tmux, 'Tmux', lambda **kw: SimpleNamespace(
+        kill_session=lambda n: None, job_alive=lambda n: False))
     monkeypatch.setattr(eph, 'teardown', lambda *a, **kw: None)
     calls = []
     monkeypatch.setattr(eph, 'kick_drain', lambda root, **kw: calls.append(kw))
