@@ -319,6 +319,32 @@ def test_job_links_keep_the_recorded_forge():
         "e": {("github", "o/r", 5)}, "f": {("forgejo", "o/r", 5)}, "g": {(None, "o/r", 5)}}
 
 
+def test_jobs_without_a_pr_add_no_link():
+    # One hot job with no `pr` key once crashed the pass before any census.
+    valid = {"item": "a", "repo": "o/r", "pr": 5, "forge": "github"}
+    records = [{"item": "a", "repo": "o/r"}, valid, {"item": "a", "repo": "o/r", "pr": None},
+               {"item": "b", "repo": "o/r"}, {"item": "c", "repo": None, "pr": None}, {},
+               {"repo": "o/r", "pr": 6}, {"item": None, "repo": "o/r", "pr": 6},
+               {"item": "", "repo": "o/r", "pr": 6}, {"item": ["a"], "repo": "o/r", "pr": 6}]
+    assert cli._velocity_links(records, {}) == {"a": {("github", "o/r", 5)}}
+
+
+@pytest.mark.parametrize("damage", [
+    {"pr": True}, {"pr": False}, {"pr": "5"}, {"pr": 5.0}, {"pr": 0}, {"pr": -5}, {"pr": [5]},
+    {"pr": {"number": 5}}, {"repo": None}, {"repo": ""}, {"repo": ["o/r"]}, {"forge": ["github"]},
+])
+def test_a_damaged_link_cannot_be_dropped_from_the_proof(world, damage):
+    world.gh.add("o/r", pull(1, merged=NOW, commit=B), pull(5, merged=NOW, commit=A))
+    valid = {"item": "a", "repo": "o/r", "pr": 5, "forge": "github"}
+    assert world.forges.merge_proof(cli._velocity_links([valid], {})["a"]).whole_scope
+    # Beside a merged PR, and alone: neither may read as merged or as unlinked.
+    for records in ([valid, valid | damage], [valid | damage]):
+        links = cli._velocity_links(records, {})
+        assert world.forges.merge_proof(links["a"]).state == "unknown"
+    absent = {k: v for k, v in valid.items() if k != "repo"}
+    assert world.forges.merge_proof(cli._velocity_links([absent], {})["a"]).state == "unknown"
+
+
 # ---------------------------------------------------------------- transport and budget
 
 def test_github_reads_are_pinned_to_the_host():
@@ -384,24 +410,27 @@ def test_spent_budget_stops_reading(world):
 
 # ---------------------------------------------------------------- the whole pass
 
-def _pass(tmp_path, monkeypatch, world, *, signal_lost=False):
+def _pass(tmp_path, monkeypatch, world, *, signal_lost=False, items=("w-1",),
+          repos=(f"{GH}/o/r", f"{FJ}/o/r", f"{FJ}/o/quiet"), real_ledger=False):
     from shantytown import ephemeral as eph
     (tmp_path / "shantytown.toml").write_text(
         f'[velocity]\ncensus = "{tmp_path / "v.json"}"\n'
-        f'repos = ["{GH}/o/r", "{FJ}/o/r", "{FJ}/o/quiet"]\n')
+        f'repos = {json.dumps(list(repos))}\n')
     cfg = config.load(tmp_path)
     recs = [{"item": "w-1", "repo": "o/r", "pr": 5, "forge": "forgejo", "name": "eph-1"}]
-    monkeypatch.setattr(eph, "records", lambda root, include_archive=False, where=None:
-                        [r for r in recs if where is None or where(r)])
-    monkeypatch.setattr(eph, "live", lambda root: [])
+    if not real_ledger:
+        monkeypatch.setattr(eph, "records", lambda root, include_archive=False, where=None:
+                            [r for r in recs if where is None or where(r)])
+        monkeypatch.setattr(eph, "live", lambda root: [])
     monkeypatch.setattr(vf, "forges", lambda api, budget: world.forges)
     monkeypatch.setattr(cv.time, "time", lambda: NOW)
     row = {"id": "w-1", "revision": 3, "status": "open", "labels": [], "dependencies": [],
            "dependents": [], "comments": []}
     monkeypatch.setattr(cli, "_tracker",
-                        lambda a, **k: SimpleNamespace(stranded_read=lambda _id: dict(row)))
+                        lambda a, **k: SimpleNamespace(stranded_read=lambda i: row | {"id": i}))
     monkeypatch.setattr(cli, "_priority_snapshot",
-                        lambda a, **kw: ([{"id": "w-1", "priority": 1, "assignee": "lead-a"}], []))
+                        lambda a, **kw: ([{"id": i, "priority": 1, "assignee": "lead-a"}
+                                           for i in items], []))
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {"base": 5})
     lead = SimpleNamespace(name="lead-a", role="lead", retired=False,
                            effective_roles=lambda: ("lead",))
@@ -440,6 +469,75 @@ def test_one_unreadable_forge_or_blind_governor_makes_the_pass_partial(tmp_path,
     census, _ = _pass(tmp_path, monkeypatch, world)
     assert census["complete"] is False and "repos" not in census
     assert "git.example/o/quiet" in census["why"]
+
+
+def _ledger(root):
+    """Real hot and archived records, as the tend pass finds them on disk."""
+    from shantytown import ephemeral as eph, ephemeral_archive as arc
+    (root / "ephemeral").mkdir()
+    jobs = [
+        ("hot", False, dict(item="w-hot", repo="o/hub0", pr=5, forge="github")),
+        ("archived", True, dict(item="w-archived", repo="o/forge0", pr=7, forge="forgejo")),
+        # A merged PR beside jobs that never had one, in both places.
+        ("mixed", False, dict(item="w-mixed", repo="o/hub0", pr=5, forge="github")),
+        ("mixedhot", False, dict(item="w-mixed", repo="o/hub0")),
+        ("mixedarchived", True, dict(item="w-mixed", repo="o/hub0")),
+        ("nonehot", False, dict(item="w-none", repo="o/hub0")),
+        ("nonenull", False, dict(item="w-none", repo=None, pr=None)),
+        ("nonearchived", True, dict(item="w-none", repo="o/hub0")),
+        # A merged PR beside an archived link nobody can read.
+        ("damaged", False, dict(item="w-damaged", repo="o/hub0", pr=5, forge="github")),
+        ("damagedarchived", True, dict(item="w-damaged", repo="o/hub0", pr=True, forge="github")),
+        ("legacy", True, dict(item="w-legacy", repo="o/hub0", pr=5)),
+    ]
+    for name, archived, link in jobs:
+        rec = dict(name=f"eph-task-{name}", job="task", state=eph.DONE, ended_at=NOW - 60, **link)
+        eph.write(root, rec)
+        if archived:
+            arc.move(root, rec)
+    eph.write(root, dict(name="eph-task-live", job="task", state=eph.LIVE, harness="claude",
+                         item="w-none", repo="o/hub0"))
+    assert len(eph.records(root)) == 7 and len(arc.archived_records(root)) == 5
+    return sorted({link["item"] for _, _, link in jobs})
+
+
+def test_tend_pass_reads_hot_and_archived_jobs_for_nineteen_repositories(
+        tmp_path, monkeypatch, world):
+    hub = [f"o/hub{n}" for n in range(10)]
+    forge = [f"o/forge{n}" for n in range(9)]
+    for name in hub:
+        world.gh.add(name)
+    for name in forge:
+        world.fj.add(name)
+    world.gh.add("o/hub0", pull(5, merged=NOW - 9, commit=A))
+    world.fj.add("o/forge0", pull(7, merged=NOW - 8, commit=B, comments=[(1, NOW - 3)]))
+    repos = [f"{GH}/{n}" for n in hub] + [f"{FJ}/{n}" for n in forge]
+    items = _ledger(tmp_path)
+
+    def run():
+        return _pass(tmp_path, monkeypatch, world, items=items, repos=repos, real_ledger=True)
+
+    # One unreadable quiet repository: a partial census, never eighteen rows.
+    world.fj.override = {r"o/forge8": RuntimeError("down")}
+    census, ledger = run()
+    assert census["complete"] is False and "repos" not in census and ledger == {}
+    assert "git.example/o/forge8" in census["why"]
+
+    world.fj.override = {}
+    census, ledger = run()
+    assert census["complete"] is True and len(census["repos"]) == 19
+    active = {n: (r["merges"], r["comments"]) for n, r in census["repos"].items()
+              if r["merges"] or r["comments"]}
+    assert active == {"o/hub0": ([NOW - 9], []), "o/forge0": ([NOW - 8], [NOW - 3])}
+    assert census["lanes"]["claude"]["live_eph"] == 1
+    hub_proof, forge_proof = f"github.com/o/hub0#5@{A}", f"git.example/o/forge0#7@{B}"
+    assert {i: (r["state"], r["why"], r.get("proof")) for i, r in ledger.items()} == {
+        "w-hot": ("unverified", "scope acceptance UNKNOWN", hub_proof),
+        "w-archived": ("unverified", "scope acceptance UNKNOWN", forge_proof),
+        "w-mixed": ("unverified", "scope acceptance UNKNOWN", hub_proof),
+        "w-damaged": ("unverified", "merge proof UNKNOWN", None),
+        "w-legacy": ("unverified", "merge proof UNKNOWN", None)}
+    assert census["merged_on_main"] == 0 and census["unverified"] == 5
 
 
 def test_legacy_link_cannot_borrow_another_items_forge(world):

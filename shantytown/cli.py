@@ -21667,15 +21667,28 @@ def _velocity_links(records, forge_by_repo) -> dict:
 
     A matching repository and PR number on another job cannot identify a
     legacy link, even when both jobs worked on the same item.
+
+    Every record is validated here: the ledger returns hot records unfiltered,
+    and one job without a PR once crashed the pass before any census. A job
+    that names no PR links nothing. A PR it names unusably is still a link, to
+    something unread, and dropping it would let the item's other merged PRs
+    pass for its whole scope. It keeps forge None, which no proof accepts.
     """
     links = {}
     for rec in records:
-        repo = rec["repo"]
+        item, repo, pr = rec.get("item"), rec.get("repo"), rec.get("pr")
+        if not (isinstance(item, str) and item) or pr is None:
+            continue
+        found = links.setdefault(item, set())
+        # `type`, not isinstance: True would otherwise read as PR 1.
+        if not (isinstance(repo, str) and repo) or type(pr) is not int or pr < 1:
+            found.add((None, str(repo), str(pr)))
+            continue
         declared = forge_by_repo.get(repo)
         forge = rec.get("forge") or declared
-        if declared and forge != declared:
+        if not isinstance(forge, str) or (declared and forge != declared):
             forge = None
-        links.setdefault(rec["item"], set()).add((forge, repo, rec["pr"]))
+        found.add((forge, repo, pr))
     return links
 
 
@@ -21754,7 +21767,9 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
 
     links = _velocity_links(
         eph.records(root, include_archive=True,
-                    where=lambda r: r.get("item") and r.get("repo") and type(r.get("pr")) is int),
+                    # Only skips opening files that name no PR. _velocity_links
+                    # judges the rest, so a damaged link is not lost here.
+                    where=lambda r: r.get("item") and r.get("pr") is not None),
         cfg.ephemeral.forge_by_repo if cfg.ephemeral else {})
     working = {r.get("item") for r in live}
 
