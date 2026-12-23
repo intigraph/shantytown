@@ -133,7 +133,7 @@ def test_no_doc_advertises_a_command_the_cli_does_not_have():
         for line in doc.read_text().splitlines():
             if _DISAVOWS.search(line):
                 continue
-            for m in re.finditer(r"`st ([a-z]+)(?: ([a-z]+))?", line):
+            for m in re.finditer(r"`st ([a-z]+)(?: ([a-z]+(?:-[a-z]+)*))?", line):
                 first, second = m.group(1), m.group(2)
                 if first not in wired:
                     # Since the regrouping this is also where `st agent cycle` (now
