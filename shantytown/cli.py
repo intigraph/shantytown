@@ -6222,6 +6222,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             a._drain_churn = lambda ev: _drain_churn(a, ev, policy, role_of)
             a._drain_alerts = lambda events: _drain_alerts(a, events, policy, role_of)
             a._drain_stale_drafts = lambda events: _drain_stale_drafts(a, events, policy, role_of)
+            a._drain_hold_notices = lambda events: _drain_hold_notices(a, events, policy, role_of)
             return _spawn_drain_events(a)
         if getattr(a, "draft_jobs", None) is not None:
             return _spawn_draft_jobs(a)
@@ -8329,6 +8330,86 @@ def _drain_stale_drafts(a, events, policy, role_of) -> int:
     return rc
 
 
+def _drain_hold_notices(a, events, policy, role_of) -> int:
+    """Chaski's daily "idle and held" notices: one inbox message to the PR's
+    lead per PR and UTC day, and nothing else.
+
+    No job, no label change and no forge write. The PR is re-read first, and
+    the recipient is recorded before the send, so a retry after a crash or a
+    lost reply binds the same inbox receipt."""
+    from . import ephemeral as eph, pr_events as pe, pr_state_backstop as backstop
+    from .pr_drain_budget import Exhausted
+    try:
+        verified = policy.require_verified_identity
+        eph.authority(_spawn_actor(require_verified=verified), role_of,
+                      require_verified=verified, admit=eph.JOB_MANAGERS)
+    except eph.Refused as error:
+        print(f"  holding {len(events)} hold notice(s): {error}", file=sys.stderr)
+        return CANNOT_TELL
+    rc = OK
+    counts = {"notified": 0, "superseded": 0, "pending": 0, "expired": 0}
+    done, refused = pe.settled(a.root), pe.first_refused(a.root)
+    intents = {r["event_id"]: r["detail"] for r in pe._ledger(a.root)
+               if r.get("outcome") == pe.NOTICE_INTENT and r.get("detail")}
+    day, seen = backstop.today(time.time()), set()
+    for ev in events:
+        eid = ev["event_id"]
+        if eid in seen or eid in done:
+            continue
+        seen.add(eid)
+        label = f"hold notice {ev.get('forge', 'github')} {ev['repo']}#{ev['pr']} ({ev['day']})"
+
+        def settle(outcome, why):
+            if not a.dry_run:
+                pe.settle(a.root, ev, outcome, time.time(), why)
+            counts[outcome] += 1
+            print(f"  {'would settle ' if a.dry_run else ''}{outcome} {label}: {why}")
+
+        if ev["day"] != day:
+            # The producer sends one a day while the hold lasts, so an old line
+            # is history. Without this a first drain would replay all of them.
+            settle("superseded", "its day has passed")
+            continue
+        try:
+            info = _lifecycle_api(ev)(f"repos/{ev['repo']}/pulls/{ev['pr']}")
+            if not isinstance(info, dict) or info.get("state") not in ("open", "closed"):
+                raise ValueError("PR state unread")
+        except Exhausted:
+            raise
+        except Exception as error:  # noqa: BLE001 - an unread PR is UNKNOWN, never a send
+            rc = CANNOT_TELL
+            _drain_event_pending(a, pe, ev, label, refused, counts,
+                                 f"PR read UNKNOWN ({type(error).__name__})")
+            continue
+        stale = pe.pr_state(ev, info) or (
+            "the named hold label is gone" if backstop.hold_lifted(ev, info) else "")
+        if stale:
+            settle("superseded", stale)
+            continue
+        if a.dry_run:
+            counts["notified"] += 1
+            print(f"  would notify the lead: {label}")
+            continue
+        key, text = backstop.notice(ev)
+        try:
+            lead = intents.get(eid)
+            if not lead:
+                lead = _drain_event_lead(a, ev)
+                pe.settle(a.root, ev, pe.NOTICE_INTENT, time.time(), lead)
+            _inbox(a, default="beads").deliver_once(lead, text, key, frm="pr-events")
+        except Exhausted:
+            raise
+        except Exception as error:  # noqa: BLE001 - an undelivered notice is UNKNOWN, never silent
+            rc = CANNOT_TELL
+            _drain_event_pending(a, pe, ev, label, refused, counts,
+                                 f"delivery UNKNOWN ({type(error).__name__}: {str(error)[:160]})")
+            continue
+        settle("notified", f"told {lead}")
+    print(f"  hold notices: {counts['notified']} notified, {counts['superseded']} superseded, "
+          f"{counts['pending']} pending, {counts['expired']} expired")
+    return rc
+
+
 def _drain_events(a, discovery=None) -> int:
     """`st agent spawn --drain-events <jsonl>` (aegis-za4f.21): chaski's
     pr-lifecycle emitter writes one line per PR step needed; each unseen
@@ -8396,6 +8477,17 @@ def _drain_events(a, discovery=None) -> int:
             events = [e for e in events if not pe.is_stale_draft(e)]
             if not events:
                 return rc
+        # A hold notice is information for a lead, never a job. It also parks
+        # that PR's repairs for the day (see held_today).
+        from . import pr_state_backstop as backstop
+        held_today = backstop.held_today(events, pe._ledger(a.root), pe.scope, time.time())
+        notices = [e for e in events if backstop.is_hold_notice(e)]
+        if notices:
+            if a._drain_hold_notices(notices) != OK:
+                rc = CANNOT_TELL
+            events = [e for e in events if not backstop.is_hold_notice(e)]
+            if not events:
+                return rc
         from . import pr_triage
         pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
                    and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
@@ -8454,7 +8546,8 @@ def _drain_events(a, discovery=None) -> int:
             r["event_id"] for r in repairs}
         retryable -= {r["event_id"] for r in repairs
                       if (r["repo"], r["pr"], r["head"]) in capped_heads}
-        settled = {k: v for k, v in settled.items() if k not in retryable}
+        reopened = retryable | pe.armed_reopens(settled, repairs, events)
+        settled = {k: v for k, v in settled.items() if k not in reopened}
         # A refused spawn ran nothing, so it is offered again, not latched.
         respawn = pe.spawn_refusals(a.root)
         active = [*eph.live(a.root), *eph.tickets(a.root)]
@@ -8521,7 +8614,7 @@ def _drain_events(a, discovery=None) -> int:
                                  else order.get(pe.scope(e), len(order)) if e.get("pr") else len(order))
             for event in ordered:
                 event_id = event["event_id"]
-                if event_id in seen:
+                if event_id in seen or event.get("backstop_id") in done:
                     continue
                 seen.add(event_id)
                 yield event
@@ -8581,6 +8674,13 @@ def _drain_events(a, discovery=None) -> int:
                     pe.settle(a.root, ev, "superseded", time.time(), "newer head observed")
                 counts["superseded"] += 1
                 print(f"  superseded {label}: the PR has a newer head")
+                continue
+            holder = held_today.get(pe.scope(ev))
+            if holder and (ev["job"] in ("task", "triage") or ev.get("backstop")):
+                # Nothing is written: the hold ends by itself when the day's
+                # notice does, and must not run down the event's pending clock.
+                counts["held"] += 1
+                print(f"  held {label}: hold notice today names {holder}; no job launched")
                 continue
             if ev["job"] in ("merge", "auto-merge"):
                 if (pe.scope(ev), ev["head"]) in refused_heads:
@@ -8764,10 +8864,22 @@ def _drain_events(a, discovery=None) -> int:
             if ev["job"] in ("task", "triage") and not thread and not main_red:
                 try:
                     why_held = _drain_event_held(a, pe, ev, pr_info)
+                except _ConditionGone as error:
+                    # Only the backstop's own key: a lifecycle event for this
+                    # head shares ev's key and may still have work to do.
+                    if not a.dry_run:
+                        pe.settle(a.root, backstop.own(ev), "superseded", time.time(), str(error))
+                    seen.discard(eid)
+                    counts["superseded"] += 1
+                    print(f"  superseded {label}: {error}; no spawn")
+                    continue
                 except _HoldUnknown as error:
                     rc = CANNOT_TELL
-                    _drain_event_pending(a, pe, ev, label, refused, counts,
-                                         f"hold check UNKNOWN: {error}")
+                    if ev.get("backstop"):
+                        seen.discard(eid)
+                    _drain_event_pending(
+                        a, pe, backstop.own(ev) if ev.get("backstop") else ev, label, refused, counts,
+                        str(error) if isinstance(error, _HoldWaiting) else f"hold check UNKNOWN: {error}")
                     continue
                 if why_held and "held by live job" in why_held:
                     # Transient: the job ends. Re-offered next drain (aegis-bmu3).
@@ -9245,6 +9357,14 @@ class _HoldUnknown(Exception):
     """The verdict comments could not be read; decide nothing (aegis-z1p)."""
 
 
+class _HoldWaiting(_HoldUnknown):
+    """A known reason to wait: a hold label, the merge queue or a live job."""
+
+
+class _ConditionGone(Exception):
+    """A backstop repair whose condition no longer holds at its own head."""
+
+
 def _drain_event_held(a, pe, ev, info) -> str:
     """Why this triage/fix event's job must not launch now, or "" (aegis-87h).
 
@@ -9254,11 +9374,15 @@ def _drain_event_held(a, pe, ev, info) -> str:
     budget exhaustion defers the drain. An unreadable item only skips
     the crew-claim part, noted on stderr. The live-job check is local."""
     from . import ephemeral as eph
-    red = _drain_event_red_required(ev, info) if info.get("auto_merge") else []
-    if info.get("auto_merge") and not red:
-        return pe.held(ev, info, [], [], None) or ""
-    if red:
-        print(f"  armed {ev['repo']}#{ev['pr']} is red on required {', '.join(red)}; "
+    blocked = ""
+    if info.get("auto_merge") or ev.get("backstop"):
+        blocked = _drain_event_blocked(a, ev, info)
+        if not blocked and ev.get("backstop"):
+            raise _ConditionGone(f"{ev['backstop']} is not proved at this head now")
+    if info.get("auto_merge"):
+        if not blocked:
+            return pe.held(ev, info, [], [], None) or ""
+        print(f"  armed {ev['repo']}#{ev['pr']} is {blocked}; "
               "auto-merge cannot fire, so the hold does not apply")
     comments = []
     if info:                       # the PR itself was readable
@@ -9294,18 +9418,84 @@ def _drain_event_held(a, pe, ev, info) -> str:
     except Exception as error:  # noqa: BLE001 - any tracker failure leaves the claim unread
         print(f"  note: {ev['item']} claim unreadable ({type(error).__name__}); "
               "crew-claim hold not checked", file=sys.stderr)
-    return pe.held(ev, info, comments, eph.live(a.root), claim, red_required=red) or ""
+    return pe.held(ev, info, comments, eph.live(a.root), claim, blocked=blocked) or ""
+
+
+def _drain_event_blocked(a, ev, info) -> str:
+    """Why this PR cannot land by itself, proved now at the event's head, or ""
+    when nothing proves it.
+
+    Arming and a producer's word are both set aside only on this proof, so it
+    also re-checks what they would have protected: the pinned head, a hold
+    label or draft, the merge queue, and a job already on the PR. Each of
+    those, or an unreadable fact, leaves the event pending."""
+    from . import ephemeral as eph, pr_triage, stale_draft
+    forge = ev.get("forge", "github")
+    reason = ev.get("reason")
+    if reason not in ("ci-red", "pr-dirty"):
+        return ""
+    if (info.get("head") or {}).get("sha") != ev["head"]:
+        raise _HoldUnknown("PR head unread")
+    if reason == "pr-dirty":
+        conflict = pr_triage.conflicted(info, forge=forge)
+        if conflict is None:
+            raise _HoldUnknown("the forge has not decided mergeability")
+        why = "conflicting with its base" if conflict else ""
+    else:
+        red = _drain_event_red_required(ev, info)
+        why = f"red on required {', '.join(red)}" if red else ""
+    if not why:
+        return ""
+    if not pr_triage.eligible(info, ev["repo"], forge=forge):
+        raise _HoldWaiting("repair needs an open internal in-repository PR without a draft or hold label")
+    # Discovery read the queue for its own triage events in this drain.
+    if forge == "github" and (ev["job"] != "triage" or ev.get("backstop")):
+        try:
+            queued = pr_triage.queue_state(ev["repo"], ev["pr"], ev["head"], gh=_lifecycle_api(ev))
+        except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+            raise _HoldUnknown(f"merge-queue state unreadable ({error})") from error
+        if queued in pr_triage.QUEUED:
+            raise _HoldWaiting(f"in the merge queue ({queued})")
+    if job := stale_draft.busy(ev, eph.live(a.root), eph.tickets(a.root)):
+        raise _HoldWaiting(f"PR or item held by live job {job}")
+    return why
+
+
+def _drain_fresh_failing(ev) -> list[str]:
+    """The names failing at the event's head, read now. An event's own list is
+    an observation from before a possible rerun, so it proves nothing here."""
+    from . import ci_red_notify, pr_triage
+    api = _lifecycle_api(ev)
+    if ev.get("forge", "github") == "forgejo":
+        return ["status:" + name for name in ci_red_notify.checks(ev, api)]
+    failing, contested = pr_triage.failing_checks(ev["repo"], ev["pr"], ev["head"], gh=api)
+    if contested:
+        raise ValueError(f"a newer run of {', '.join(sorted(contested))} is not judged yet")
+    return failing
 
 
 def _drain_event_red_required(ev, info) -> list[str]:
     """The event's failing checks that the PR's base branch requires.
 
-    Only a ci-red event names failing checks; any other armed event is held
-    as before. An unreadable requirement is UNKNOWN (_HoldUnknown), never
-    "nothing required": that would hold an undeliverable PR forever."""
-    if ev.get("reason") != "ci-red" or not ev.get("failing"):
+    A discovered triage carries the names this drain just read. A ci-red task
+    never did (the lifecycle emitter sends no list), so every armed one was
+    held as if nothing were red; its names are read here instead. An unreadable
+    requirement is UNKNOWN (_HoldUnknown), never "nothing required": that would
+    hold an undeliverable PR forever.
+
+    A branch that requires nothing lets auto-merge fire on red, so an armed PR
+    there stays held. Unarmed, any failure counts, as it does for the emitter."""
+    if ev.get("reason") != "ci-red":
         return []
     from . import ci_red_notify
+    failing = ev.get("failing")
+    if ev["job"] != "triage":
+        try:
+            failing = _drain_fresh_failing(ev)
+        except (RuntimeError, ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+            raise _HoldUnknown(f"current checks unreadable ({error})") from error
+    if not failing:
+        return []
     branch = (info.get("base") or {}).get("ref")
     if not isinstance(branch, str) or not branch:
         raise _HoldUnknown("base branch unproved; required checks unreadable")
@@ -9314,7 +9504,9 @@ def _drain_event_red_required(ev, info) -> list[str]:
         required = ci_red_notify.required_contexts(ev["repo"], branch, forge, _lifecycle_api(ev))
     except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
         raise _HoldUnknown(f"required checks unreadable ({error})") from error
-    names = [str(n).split(":", 1)[1] for n in ev["failing"] if ":" in str(n)]
+    names = [str(n).split(":", 1)[1] for n in failing if ":" in str(n)]
+    if not required and not info.get("auto_merge"):
+        return names
     return ci_red_notify.required_failing(names, required, forge)
 
 
@@ -9386,34 +9578,40 @@ def _drain_event_refusal_notice(a, pe, ev, label, why) -> bool:
     return _drain_event_lead_notice(a, ev, label, key, text, "refused-spawn notice")
 
 
-def _drain_event_lead_notice(a, ev, label, key, text, what) -> bool:
-    """Deliver `text` once under `key` to the lead of the item's owner (the
-    owner itself when it has no lead, else the administrator). False when
-    delivery is UNKNOWN, so the caller leaves the event to retry."""
+def _drain_event_lead(a, ev) -> str:
+    """The lead of the item's owner, the owner itself when it has no lead, else
+    the administrator. Raises when nobody can be told."""
     from . import ephemeral as eph, ci_red_notify
+    registry = _registry(a)
+    fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
+    owner = ci_red_notify.recipient(
+        ev, {}, registry=registry, jobs=eph.records(a.root),
+        assignee=lambda item: _tracker(a).get(item).assignee,
+        fallbacks=fallbacks if isinstance(fallbacks, dict) else {},
+        read=lambda name: eph.read(a.root, name))
+    lead = None
+    if owner:
+        reports_to = getattr(registry.get(owner), "reports_to", None)
+        try:
+            lead = registry.get(reports_to).name if reports_to else None
+        except (LookupError, ValueError, OSError):
+            lead = None
+        lead = lead or owner
+    if not lead:
+        cfg, _err = config.load_or_default(Path(a.root))
+        lead, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+    if not lead:
+        raise RuntimeError("no lead, owner or administrator to tell")
+    return lead
+
+
+def _drain_event_lead_notice(a, ev, label, key, text, what) -> bool:
+    """Deliver `text` once under `key` to the event's lead. False when delivery
+    is UNKNOWN, so the caller leaves the event to retry."""
     if a.dry_run:
         return True
     try:
-        registry = _registry(a)
-        fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
-        owner = ci_red_notify.recipient(
-            ev, {}, registry=registry, jobs=eph.records(a.root),
-            assignee=lambda item: _tracker(a).get(item).assignee,
-            fallbacks=fallbacks if isinstance(fallbacks, dict) else {},
-            read=lambda name: eph.read(a.root, name))
-        lead = None
-        if owner:
-            reports_to = getattr(registry.get(owner), "reports_to", None)
-            try:
-                lead = registry.get(reports_to).name if reports_to else None
-            except (LookupError, ValueError, OSError):
-                lead = None
-            lead = lead or owner
-        if not lead:
-            cfg, _err = config.load_or_default(Path(a.root))
-            lead, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
-        if not lead:
-            raise RuntimeError("no lead, owner or administrator to tell")
+        lead = _drain_event_lead(a, ev)
         _inbox(a, default="beads").deliver_once(lead, text, key, frm="pr-events")
     except Exception as error:  # noqa: BLE001 - an undelivered notice is UNKNOWN, never silent
         print(f"  ⚠ {what} for {label} NOT delivered "
