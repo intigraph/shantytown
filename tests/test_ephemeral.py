@@ -7048,6 +7048,31 @@ def test_bound_haul_yield(running_haul, monkeypatch, capsys, unknown):
         assert _st(root, "--report", "--member", "it-b", "--begin-member") == cli.REFUSED
 
 
+def _haul_forge(monkeypatch, name, fails=False):
+    """A forge that opens pull request 7 from the job branch and reads it back."""
+    from shantytown import forge_lifecycle, pr_preflight
+    created = []
+
+    def create(ws, repo, base, item, body, title, *args, **kwargs):
+        created.append(types.SimpleNamespace(title=title, body=body, draft=kwargs["draft"],
+                                             head=pr_preflight.git(ws, "rev-parse", "HEAD")))
+        if fails:
+            raise RuntimeError("forge down")
+        return dict(number=7, created="https://example.org/o/n/pull/7")
+
+    def request(path, *args, **kwargs):
+        if path != "repos/o/n/pulls/7":
+            raise RuntimeError("offline")
+        repo = {"full_name": "o/n"}
+        return dict(number=7, state="open", base=dict(ref="main", repo=repo),
+                    head=dict(ref="wt/" + name, sha=created[-1].head, repo=repo))
+
+    monkeypatch.setattr(pr_preflight, "run", create)
+    monkeypatch.setattr(pr_preflight, "record_authorship", lambda *a, **kw: None)
+    monkeypatch.setattr(forge_lifecycle, "api", lambda *a, **kw: request)
+    return created
+
+
 def _committed_haul_member(bound_store, monkeypatch, challenger, *, existing=False, reject=False,
                            queued=False):
     from shantytown import pr_preflight, publication_text
@@ -7091,6 +7116,7 @@ def test_bound_haul_yield_publication(bound_store, monkeypatch, existing, reject
     root, _, _, tracker = bound_store
     name, remote, base, head, comments = _committed_haul_member(
         bound_store, monkeypatch, ("it-p0", True), existing=existing, reject=reject)
+    created = _haul_forge(monkeypatch, name)
     ws = eph.read(root, name)["workspace"]
     assert _st(root, "--report", "--member", "it-a", "--verdict", "done",
                "--summary", "missing -> fixed") == (cli.CANNOT_TELL if reject else cli.OK)
@@ -7100,13 +7126,137 @@ def test_bound_haul_yield_publication(bound_store, monkeypatch, existing, reject
     if existing:
         assert pr_preflight.git(remote, "rev-parse", "topic") == base
     if reject:
-        assert ws in summary and head in summary
+        assert ws in summary and head in summary and not created
+        assert ended["result"]["verdict"] == "blocked"
+        assert not any(head in body for key, body in comments if key == "it-b")
         assert tracker.actuals["members"][0]["outcome"] == "blocked"
         assert not any(" done:" in body for key, body in comments if key == "it-a")
     else:
         assert pr_preflight.git(remote, "rev-parse", "wt/" + name) == head, summary
         assert tracker.actuals["members"][0]["outcome"] == "done"
-        assert head in summary
+        assert ended["result"]["verdict"] == "yielded" and len(created) == (not existing)
+        assert any(head in body for key, body in comments if key == "it-b")
+
+
+def _yielded_haul(bound_store, monkeypatch, *, subject=None, create_fails=False, comment_fails=()):
+    """Finish it-a of three members and yield, with a forge that can open a PR."""
+    from dataclasses import replace
+    from shantytown import pr_preflight
+    root, _, _, tracker = bound_store
+    tracker.items["it-c"] = replace(tracker.items["it-b"], id="it-c", title="Title it-c")
+    tracker.data["members"].append(dict(id="it-c", position=3, estimate_k=30))
+    name, remote, _, head, comments = _committed_haul_member(bound_store, monkeypatch, ("it-p0", True))
+    ws = eph.read(root, name)["workspace"]
+    if subject:
+        _git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--amend", "--allow-empty",
+             "-m", subject, cwd=ws)
+        head = pr_preflight.git(ws, "rev-parse", "HEAD")
+    created = _haul_forge(monkeypatch, name, create_fails)
+
+    def comment(key, body):
+        if key in comment_fails:
+            raise RuntimeError("tracker down")
+        comments.append((key, body))
+
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor=None: comment)
+    code = _st(root, "--report", "--member", "it-a", "--verdict", "done", "--summary", "missing -> fixed")
+    return types.SimpleNamespace(root=root, name=name, head=head, remote=remote, code=code,
+                                 comments=comments, created=created, tracker=tracker,
+                                 ended=eph.read(root, name))
+
+
+def test_bound_haul_yield_leaves_one_checkpoint_per_remaining_member(bound_store, monkeypatch):
+    from shantytown import work_context
+    run = _yielded_haul(bound_store, monkeypatch)
+
+    def notes(key):
+        return [body for k, body in run.comments if k == key]
+
+    for key in ("it-b", "it-c"):
+        note, = notes(key)
+        # A spawn prompt shows only the start of a comment that no lead wrote.
+        shown = note[:work_context.GIST]
+        assert f"wt/{run.name}" in shown and run.head in shown and "it-a" in shown
+        assert "https://example.org/o/n/pull/7" in note
+    before = list(run.comments)
+    cli._spawn_end(types.SimpleNamespace(root=run.root), run.name, "failed", "again", "timeout", detached=True)
+    assert [c for c in run.comments if c[0] in ("it-b", "it-c")] == [
+        c for c in before if c[0] in ("it-b", "it-c")]
+
+
+def test_bound_haul_yield_opens_one_pull_request(bound_store, monkeypatch):
+    from shantytown import pr_preflight, publication_binding
+    run = _yielded_haul(bound_store, monkeypatch)
+    pull, = run.created
+    assert run.code == cli.OK, run.ended["result"]["summary"]
+    assert pull.head == run.head == pr_preflight.git(run.remote, "rev-parse", "wt/" + run.name)
+    assert pull.title == "fix(example): finish first member" and pull.draft is False
+    done, _, left = pull.body.partition("Not finished here")
+    assert "missing -> fixed" in done and "Title it-a" in done
+    assert "Title it-b" in left and "Title it-c" in left and "Title it-a" not in left
+    # Controller diagnostics name other work and do not describe the change.
+    assert "it-p0" not in pull.body and "rank=" not in pull.body
+    assert run.tracker.actuals["pr_urls"] == ["https://example.org/o/n/pull/7"]
+    # The landing record is what closes the finished member after the merge.
+    binding = json.loads((eph.ledger_dir(run.root) / (run.name + eph.BINDING_SUFFIX)).read_text())
+    assert binding["items"] == ["it-a"] and binding["pr"] == 7
+
+
+@pytest.mark.parametrize("fault", ["title", "forge"])
+def test_bound_haul_yield_without_pull_request_is_blocked(bound_store, monkeypatch, fault):
+    from shantytown import pr_preflight
+    run = _yielded_haul(bound_store, monkeypatch, create_fails=fault == "forge",
+                        subject="first member" if fault == "title" else None)
+    # The push landed, so the next worker still gets its starting point.
+    assert pr_preflight.git(run.remote, "rev-parse", "wt/" + run.name) == run.head
+    assert run.tracker.actuals["members"][0]["outcome"] == "done"
+    assert any(k == "it-b" and run.head in body for k, body in run.comments)
+    assert run.code == cli.CANNOT_TELL
+    assert run.ended["result"]["verdict"] == "blocked"
+    assert "pull request" in run.ended["result"]["summary"]
+
+
+def test_bound_haul_yield_is_not_a_failure(bound_store, monkeypatch):
+    from shantytown import job_runs, pr_events, recruit
+    run = _yielded_haul(bound_store, monkeypatch)
+    root, name = run.root, run.name
+    assert run.ended["result"]["verdict"] == "yielded"
+    assert "YIELDED" in eph.report_head(run.ended)
+    assert "yielded" not in eph.job_verdicts(run.ended)  # Only the controller ends a job this way.
+    assert job_runs.ending_steps(job_runs.TASK, "claimed", "yielded", pr=True)[-1] == "report"
+    assert job_runs.ending_steps(job_runs.TASK, "claimed", "blocked") == ["fail"]
+    bound_store[1].verified_actor = "boss"
+    eph.teardown(root, name, kill_session=lambda _: None)
+    ended = eph.read(root, name)
+    now = ended["ended_at"] + 1
+    assert not pr_events.unsuccessful(ended)
+    assert not recruit.cooling(root, now) & {"it-h", "it-a", "it-b", "it-c"}
+    assert eph.recent_blocked_end(root, "it-h", now) is None
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-b") == cli.OK
+    assert [r["item"] for r in eph.live(root)] == ["it-b"]
+
+
+def test_bound_haul_yield_without_finished_work_opens_nothing(running_haul, monkeypatch):
+    root, rec, _ = running_haul
+    comments = []
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, actor: lambda *args: comments.append(args))
+    monkeypatch.setattr(cli, "_haul_challenger", lambda *_: ("it-p0", True))
+    assert _st(root, "--report", "--member", "it-a", "--begin-member") == cli.OK
+    assert _st(root, "--report", "--member", "it-a", "--verdict", "failed", "--summary", "red -> red") == cli.OK
+    ended = eph.read(root, rec["name"])
+    assert ended["result"]["verdict"] == "yielded" and not ended.get("pr")
+    note, = [body for key, body in comments if key == "it-b"]
+    assert "no finished member" in note and "wt/" not in note
+
+
+def test_bound_haul_yield_survives_a_failed_checkpoint_comment(bound_store, monkeypatch):
+    run = _yielded_haul(bound_store, monkeypatch, comment_fails={"it-b"})
+    assert "it-b checkpoint UNKNOWN" in run.ended["result"]["summary"]
+    assert run.ended["result"]["verdict"] == "yielded"
+    assert run.ended["state"] == eph.ENDING and run.ended["bound_haul"]["finished"]
+    assert run.code == cli.CANNOT_TELL
+    # One lost comment must not cost the next member its own.
+    assert any(k == "it-c" and run.head in body for k, body in run.comments)
 
 
 @pytest.mark.parametrize("reason", ["yield", "failing"])
@@ -7120,6 +7270,7 @@ def test_bound_haul_recovery_after_first_commit(bound_store, monkeypatch, reason
     tracker.data["members"].append(dict(id="it-c", position=3, estimate_k=30))
     challenger = ("it-p0", True) if reason == "yield" else None
     name, remote, _, head, comments = _committed_haul_member(bound_store, monkeypatch, challenger)
+    _haul_forge(monkeypatch, name)
     keys = ["it-a", "it-b", "it-c"]
     assert all(len(eph.task_holders(root, key)) == 1 for key in keys)
     assert _st(root, "--report", "--member", "it-a", "--verdict", "done",
@@ -7470,6 +7621,7 @@ def test_ready_haul_partial_handoff_replay(ready_haul, bound_store, monkeypatch)
     root, launched, sd, deliver = ready_haul
     assert deliver()
     name, *_ = _committed_haul_member(bound_store, monkeypatch, ("it-p0", True), queued=True)
+    _haul_forge(monkeypatch, name)
     assert _st(root, "--report", "--member", "it-a", "--verdict", "done",
                "--summary", "missing -> fixed") == cli.OK
     panes = bound_store[1]

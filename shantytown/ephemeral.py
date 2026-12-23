@@ -5883,11 +5883,15 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             if (group.get("started") or group.get("start_pending")) and not group.get("ending"):
                 try:
                     group_problems = finish_group(current, comment, verdict, cause, now)
+                    # A lost comment is reported, but nothing waits on it. Finished
+                    # work that nobody can review does need a person.
+                    stuck = verdict != "yielded" or group.get("undelivered")
                 except Exception as error:
-                    group_problems = [f"bound haul finish UNKNOWN: {error}"]
+                    group_problems, stuck = [f"bound haul finish UNKNOWN: {error}"], True
                 if group_problems:
                     summary += "\n" + "\n".join(group_problems)
-                    verdict = "blocked"
+                    if stuck:
+                        verdict = "blocked"
         from .job_evidence import authorship_failure
         if current and (failure := authorship_failure(current)):
             summary += f'\nauthorship {failure}; auto-merge will refuse'

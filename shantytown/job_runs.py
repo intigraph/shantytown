@@ -74,8 +74,8 @@ def ending_steps(defn: dict, current: str, verdict: str, *, pr: bool = False) ->
     """The steps a report walks from `current` to a terminal state.
 
     Only what the result evidences: a review's verdict IS its step; a task that
-    reports done passes `work` (and `open-pr` only when `pr` says the job opened
-    one), then `report`. A failed/blocked ending, or any verdict the definition has no
+    reports done, or a haul that yields, passes `work` (and `open-pr` only when
+    `pr` says the job opened one), then `report`. A failed/blocked ending, or any verdict the definition has no
     edge for, is `fail` — never a success path the job did not earn.
     """
     if current in defn["terminal"]:
@@ -86,7 +86,7 @@ def ending_steps(defn: dict, current: str, verdict: str, *, pr: bool = False) ->
                 "reject": ["reject"]}.get(verdict)
         if current == "approved" and verdict == "approve":
             path = ["report"]
-    elif verdict in ("done", "merged", "enqueued", "approve"):
+    elif verdict in ("done", "merged", "enqueued", "approve", "yielded"):
         path = {"claimed": ["work", "open-pr", "report"] if pr else ["work", "report"],
                 "worked": ["open-pr", "report"] if pr else ["report"],
                 "pr-open": ["report"]}.get(current)

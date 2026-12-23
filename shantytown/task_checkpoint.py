@@ -209,14 +209,22 @@ def final_metadata(rec, head, summary):
     if not CONVENTIONAL.fullmatch(title):
         raise eph.Refused('DONE publication refused: head commit subject is not a conventional '
                           'type(scope): summary title; commit the finished change with one')
+    from .bound_haul import completed, yielded
+    if finished := yielded(rec):
+        # This summary is the controller's boundary line. It ranks other work
+        # and says nothing about the change.
+        summary = '\n'.join(row['summary'] for row in finished)
     body = (declared_body or summary or '').strip()
     if not body:
         raise eph.Refused('DONE publication refused: the result summary is empty')
     if rec.get("bound_haul"):
-        from .bound_haul import completed
         # Public metadata must not include tracker identifiers.
         body += "\n\nCompleted members\n" + "".join(
             f"\n- {row['title']}" for row in completed(rec))
+        if finished:
+            # A failed member can leave commits here. Tell the reviewer.
+            body += "\n\nNot finished here\n" + "".join(
+                f"\n- {row['title']}" for row in rec["bound_haul"]["members"] if row not in finished)
     return title, body
 
 
@@ -576,7 +584,15 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     read_only_job.refuse_publication(rec)
     final = verdict == 'done'
     if final:
-        title, body = final_metadata(rec, head, summary)
+        try:
+            title, body = final_metadata(rec, head, summary)
+        except eph.Refused:
+            from .bound_haul import yielded
+            if yielded(rec):
+                # A yield ends inside the member report, so its worker cannot
+                # repair the title. Keep the work on the forge.
+                push_branch(rec, head, api=api, git=git)
+            raise
     else:
         title, body = WIP_TITLE, WIP_BODY
     if not rec.get('pr') and rec.get('job') == 'task' and rec.get('workspace'):
@@ -690,6 +706,12 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             _save(root, rec)
             return 'end publication: no-work'
         receipt = rec.get('publication') or {}
+        from .bound_haul import yielded
+        if yielded(rec) and not _bound_pr(rec, receipt):
+            # The haul is over and no later job owns this branch. A successor
+            # could not publish it either: two remaining members would each
+            # carry the same commits, and a dependent one waits for them to land.
+            verdict = 'done'
         if (receipt.get('verified') is True and receipt.get('head') == head and receipt.get('pr')
                 and verdict != 'done'):
             outcome = {'state': 'published', 'head': head, 'pr': receipt['pr']}
