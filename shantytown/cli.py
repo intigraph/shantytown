@@ -10808,8 +10808,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                 offload.prepare(Path(signal_path), panes, session)
         except (OSError, ValueError, config.ConfigError, subprocess.SubprocessError) as exc:
             return _launch_refused(a, f"offload preparation failed: {exc}")
-    if _verify_job_memory(a, card, panes, session) != OK:
-        return REFUSED
+    if (refused := _verify_job_memory(a, card, panes, session)) != OK:
+        return refused
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)
     from .roster_events import mutation
