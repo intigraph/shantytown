@@ -355,13 +355,16 @@ def test_an_approval_or_crew_claim_still_holds_an_armed_red_pr(drain):
     assert drain.launched == []
 
 
-def test_a_live_job_on_the_pr_blocks_a_second_repair(drain, monkeypatch):
+@pytest.mark.parametrize("job", ["task", "review"])
+def test_a_live_job_on_the_pr_blocks_a_second_repair(drain, monkeypatch, job):
     monkeypatch.setattr(eph, "kick_drain", lambda root: None)
     drain.pr["auto_merge"] = ARMED
     drain.conflict()
-    # The live job names another item, so only the PR itself shows the overlap.
     assert _st(drain.root, "--ephemeral", "--job", "task", "--repo", "o/n", "--pr", "7",
                "--item", "it-other") == cli.OK
+    # A review does not hold its item, so only the PR itself shows the overlap.
+    (rec,) = eph.records(drain.root)
+    eph.write(drain.root, dict(rec, job=job))
     assert drain(line("conflict-or-behind")) == cli.CANNOT_TELL
     assert len(drain.launched) == 1 and eph.tickets(drain.root) == []
 
