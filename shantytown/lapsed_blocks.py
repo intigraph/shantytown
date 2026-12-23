@@ -7,9 +7,24 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
+import time
 
 from .files import write_json_atomic
+
+
+# An open item whose gates have all lapsed keeps its unlock event pending, yet
+# matches neither the lapse shape (blocked) nor the ready shape (no gates). 37
+# of them each cost one exact read on every sweep, and re-reading an unchanged
+# item cannot change that verdict. Hold the verdict at the item's revision, and
+# re-read only this many unchanged items per sweep, oldest first, so a wrong
+# hold still expires. ST_UNLOCK_READ_HOLD=0 restores an exact read every sweep.
+HELD_REREADS = 5
+
+
+class NotCurrent(ValueError):
+    """An exact read answered, and the item does not match its pending unlock."""
 
 
 def _path(root):
@@ -51,6 +66,43 @@ def _lapse(row, gates):
     return None
 
 
+def _held(root):
+    """Retained verdicts. An unreadable file holds nothing: exact reads resume."""
+    if os.environ.get("ST_UNLOCK_READ_HOLD", "1").strip() == "0":
+        return None
+    try:
+        rows = json.loads(_path(root).with_name("unlock-held.json").read_text())
+        return {key: row for key, row in rows.items()
+                if type(row["revision"]) is int and isinstance(row["episode"], str)
+                and isinstance(row["reason"], str) and type(row["read_at"]) is float
+                # Rotation refreshes a pending item well within a day. An older
+                # row belongs to a retired event, or must be read again anyway.
+                and 0 <= time.time() - row["read_at"] < 86400}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _unchanged(tracker, latest, held, log):
+    """Held items that need no exact read this sweep. The rest are read afresh."""
+    same = [key for key, (_, event) in latest.items()
+            if key in held and held[key]["episode"] == event["episode"]]
+    if not same:
+        return set()
+    try:
+        # Without a batch projection there is no cheap proof of "unchanged".
+        if not tracker._use_remote_projection():
+            return set()
+        from .seeds_plate import item_revisions
+        current = item_revisions(tracker.prove_store(), same, timeout=tracker.timeout)
+    except Exception as exc:
+        # Not a proof of change either. The rotation below still reads some.
+        log(f"unlock revisions UNKNOWN ({type(exc).__name__}); rotating exact reads only")
+        current = {key: held[key]["revision"] for key in same}
+    same = sorted((key for key in same if current.get(key) == held[key]["revision"]),
+                  key=lambda key: (held[key]["read_at"], key))
+    return set(same[HELD_REREADS:])
+
+
 def project(root, tracker, events, reg, panes, log):
     # Only the newest pending generation can describe the current gate set.
     latest = {}
@@ -63,13 +115,24 @@ def project(root, tracker, events, reg, panes, log):
         return []
     duties = _read(root)
     routed = []
+    held = _held(root)
+    skip = _unchanged(tracker, latest, held, log) if held else set()
+    if skip:
+        reasons = sorted({held[key]["reason"] for key in skip})
+        log(f"unlock UNKNOWN for {len(skip)} unchanged items ({'; '.join(reasons)}), "
+            f"ACK held, exact read deferred: {', '.join(sorted(skip))}")
     for key, (_, event) in latest.items():
+        if key in skip:
+            continue
+        row = None
+        if held:
+            held.pop(key, None)
         try:
             row, gates = _state(tracker, key)
             at = _lapse(row, gates)
             if at:
                 if at > _time(event["observed_at"]) or type(row["priority"]) is not int:
-                    raise ValueError("unmatched lapse")
+                    raise NotCurrent("lapse does not match its event")
                 owner = row["assignee"]
                 card = None
                 if owner:
@@ -85,10 +148,20 @@ def project(root, tracker, events, reg, panes, log):
                 duties.pop(key, None)
                 routed.append(event)
             else:
-                raise ValueError("unlock no longer current")
+                states = "/".join(sorted({str(g["state"]) for g in gates})) or "no"
+                raise NotCurrent(f"{row['status']} item with {states} gates")
+        except NotCurrent as exc:
+            log(f"unlock {key} UNKNOWN (ValueError: {exc}), ACK held")
+            # An active gate lapses by time alone, with no new revision to see.
+            if (held is not None and type(row.get("revision")) is int
+                    and all(g["state"] == "lapsed" for g in gates)):
+                held[key] = dict(episode=event["episode"], revision=row["revision"],
+                                 reason=str(exc), read_at=time.time())
         except Exception as exc:
             log(f"unlock {key} UNKNOWN ({type(exc).__name__}), ACK held")
     write_json_atomic(_path(root), duties)
+    if held is not None:
+        write_json_atomic(_path(root).with_name("unlock-held.json"), held)
     return routed
 
 

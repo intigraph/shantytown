@@ -62,6 +62,19 @@ reconciliation after recovery. A confirmed lapse appears in the owner's anchor
 or in administrator ranking when the owner is down. No
 legacy/foreign backend is substituted.
 
+Each pending unlock needs an exact read of its item. An item that matches
+neither a ready item nor a lapsed block stays UNKNOWN and its ACK stays held;
+the log names the state found, such as `open item with lapsed gates`. That
+verdict is kept in `notify/unlock-held.json` with the event generation and the
+item's revision. Later sweeps read the revisions of all held items in one query
+per 50 items. A changed revision or a new generation gets an exact read in the
+same sweep. Up to five unchanged items, oldest read first, are also read
+exactly each sweep, so a held verdict expires without a revision change. If the
+revision query fails, only that rotation runs. Held verdicts never route or
+acknowledge an event. Failed reads and items with an active gate are not held.
+Set `ST_UNLOCK_READ_HOLD=0` to read every pending item exactly on every sweep.
+The held file can be deleted at any time; the next sweep reads the items again.
+
 The sender extracts the actual inbox receipt ID and verifies that exact item,
 recipient, inbox label and marker. If the known-ID read is unknown, the intent
 retains that ID for exact reconciliation instead of scanning all inbox history.
