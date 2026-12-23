@@ -6696,6 +6696,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if not auto:
             # A pinned retry can prove its UID before even creating a ledger lock.
             item_ctx = read_spawn_item()
+
         def check_window(request):
             if request.max_context_k is not None:
                 chosen = eph.harness_for(request, policy)

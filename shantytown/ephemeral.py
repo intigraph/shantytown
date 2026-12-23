@@ -999,7 +999,7 @@ def check_compaction(req, harness, cfg, spec=None):
         executable = argv[0]
         flags = [i for i, arg in enumerate(argv) if arg.split("=")[0] == "--autocompact"]
         if (Path(executable).name != "claude" or len(flags) != 1
-                or argv[flags[0]+1:flags[0]+2] != [f"{window}k"]
+                or argv[flags[0]:flags[0] + 2] != ["--autocompact", f"{window}k"]
                 or "--" in argv[:flags[0]]):
             raise Refused(f"protected Claude argv must pin --autocompact {window}k")
     try:

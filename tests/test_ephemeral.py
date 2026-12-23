@@ -6094,6 +6094,16 @@ def test_task_context_budget_queue_drain_and_retry(store, monkeypatch, capsys, c
     assert job["autocompact_k"] == 900
     line = harness.launch(launched[-1], "settings", root)
     assert " --autocompact 900k " in line
+    assert line.count("--autocompact") == 1
+    key = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+    refused = subprocess.run(["/bin/sh", "-c", line], env={**os.environ, key: "400000"},
+                             capture_output=True, text=True)
+    assert refused.returncode != 0 and key in refused.stderr
+    from shantytown.harness import Unsupported
+    settings = root / "extra-settings.json"
+    settings.write_text(json.dumps({"env": {key: "400000"}}))
+    with pytest.raises(Unsupported, match=key):
+        harness.launch(launched[-1], str(settings), root)
     assert job["max_context_k"] == 800
     assert eph.on_stop(root, job["name"], 300, job["spawned_at"] + 1) == ""
     assert eph.on_stop(root, job["name"], 800, job["spawned_at"] + 2) == "context budget"
