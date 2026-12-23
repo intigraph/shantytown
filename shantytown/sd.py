@@ -872,6 +872,15 @@ class SdTracker(BrTracker):
                                  graph=w.get("graph"))
         return self._proof
 
+    def ready_hauls(self):
+        result = self._bd("ready", "--hauls", "--json")
+        if result.returncode:
+            raise RuntimeError(f"sd ready --hauls exited {result.returncode}")
+        rows = json.loads(result.stdout)
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("malformed grouped ready answer")
+        return self.directive_rows(rows)
+
     def haul(self, verb, item_id, *args):
         result = self._bd("haul", verb, item_id, *args, "--json")
         if result.returncode:

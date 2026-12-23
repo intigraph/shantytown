@@ -6794,6 +6794,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                      ticket=ticket["id"] if ticket is not None else None,
                                      superseded=retry_of)
                     if req.job == "task" or req.job == "triage" and req.pr else [])
+            if held and despite and any(req.item in r.get("bound_members", ())
+                                        for r in (*eph.live(a.root), *eph.tickets(a.root))):
+                raise eph.Refused("bound haul member already reserved")
             if held and not despite:
                 detail = (f"{a.retry} was left running and nothing was launched." if a.retry
                           else "nothing was launched or queued. Wait for it to end, or")
@@ -6814,12 +6817,36 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if req.job == "task" and getattr(snapshot, "issue_type", None) == "haul":
                 if read_only or unattended or req.pr or not policy.task_publish_first:
                     raise eph.Refused("bound haul requires a writable attended task with publish-first and its own PR")
-                req, a._bound_first, group = bound_haul.resolve(_spawn_reader(a), req, policy)
+                expected = None
+                if ticket and ticket.get("requester") == pool_requester:
+                    from . import pr_events
+                    try:
+                        event = pr_events.parse(json.dumps(ticket["ready_haul"]))
+                        expected = event["bound_members"]
+                    except (ValueError, KeyError, TypeError) as error:
+                        raise eph.Refused("queued ready haul event UNKNOWN") from error
+                    if (not policy.ready_hauls or a.no_pr or event["item"] != req.item
+                            or event["repo"] != req.repo or event["event_id"] != req.request_id
+                            or snapshot.revision != event["revision"]):
+                        raise eph.Refused("queued ready haul disabled or changed")
+                req, a._bound_first, group = bound_haul.resolve(
+                    _spawn_reader(a), req, policy, expected=expected)
+                if expected and (ticket.get("haul_plan") != group["plan"]
+                                 or ticket["priority"] != a._bound_first.priority):
+                    raise eph.Refused("queued ready haul plan or priority changed")
                 if ticket and ticket.get("bound_members") != list(req.bound_members):
                     raise eph.Refused("queued bound haul membership changed")
                 a.priority = a._bound_first.priority
-            elif (ticket or {}).get("bound_members"):
+            elif (ticket or {}).get("bound_members") or "ready_haul" in (ticket or {}):
                 raise eph.Refused("queued bound haul identity unproved")
+            elif policy.ready_hauls and ticket and ticket.get("requester") == pool_requester:
+                from . import recruit
+                try:
+                    ready = recruit.grouped_ready(_spawn_reader(a))
+                except Exception as error:
+                    raise eph.Refused("grouped ready read UNKNOWN") from error
+                if not any(r["id"] == req.item and "bound_members" not in r for r in ready):
+                    raise eph.Refused("item no longer independently ready")
             return context
 
         # Signed requests are rechecked byte-for-byte. Ordinary spawns pin
@@ -8843,7 +8870,10 @@ def _drain_ready_context(a, ctx: dict) -> dict:
         if error:
             raise RuntimeError("configuration unproved")
         policy = cfg.ephemeral
-        rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
+        if policy.ready_hauls:
+            rows = recruit_mod.grouped_ready(_spawn_reader(a))
+        else:
+            rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise ValueError("malformed ready answer")
         forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
@@ -8853,7 +8883,10 @@ def _drain_ready_context(a, ctx: dict) -> dict:
 
         # Only the rows an event names need a PR list; the State is per drain.
         named = set(ctx.get("_items", ()))
-        state = recruit_mod.snapshot(a.root, [r for r in rows if r.get("id") in named],
+        selected = [r for r in rows if r.get("id") in named]
+        if policy.ready_hauls:
+            selected += [m for r in selected for m in r.get("bound_members", ())]
+        state = recruit_mod.snapshot(a.root, selected,
                                      pr_heads=pr_heads, focus=cfg.fleet.focus_epics,
                                      forgejo=forgejo, forge_token=has_credential,
                                      max_priority=policy.recruit_max_priority, forge_of=forge_of)
@@ -8862,7 +8895,7 @@ def _drain_ready_context(a, ctx: dict) -> dict:
         panes = _panes(a)
         stopped = {card.name for card in registry.all().exact()
                    if not (getattr(card, "pane", None) and panes.exists(card.pane))}
-        admin, _ = _spawn_administrator(registry, cfg)
+        admin, dangerous = _spawn_administrator(registry, cfg)
         if not admin:
             raise RuntimeError("no administrator card on this host; a recruit could never launch")
 
@@ -8872,11 +8905,40 @@ def _drain_ready_context(a, ctx: dict) -> dict:
             from . import disk as disk_mod
             return disk_mod.read(policy, a.root).refusal()
 
-        ctx.update(rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
+        unattended = dangerous if policy.unattended is None else policy.unattended
+        ctx.update(unattended=unattended, rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
                    admits=admits, balance=_spawn_balance(a, cfg), forgejo=forgejo, disk_hold=disk_hold)
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
         ctx["error"] = f"ready state UNKNOWN ({type(error).__name__}: {str(error)[:120]})"
     return ctx
+
+
+def _recheck_ready_haul(a, rec, ticket):
+    """Checkout can take minutes. Prove readiness again immediately before start."""
+    from . import ephemeral as eph, pr_events, recruit
+    from .priority_advisory import priority
+    ev = pr_events.parse(json.dumps(ticket["ready_haul"]))
+    ctx = _drain_ready_context(a, {"_items": {rec["item"]}})
+    if ctx.get("error"):
+        raise eph.Refused(ctx["error"])
+    policy = ctx["policy"]
+    if (not policy.ready_hauls or ctx["unattended"] or not policy.task_publish_first
+            or (rec["repo"] in ctx["forgejo"]) != (rec["forge"] == "forgejo")):
+        raise eph.Refused("ready haul launch policy changed")
+    # The reservation itself is visible here. Exclude only this launch and
+    # its claimed ticket, so a conflicting holder still prevents start.
+    with eph.lock(a.root):
+        jobs = eph.records(a.root, strict=True)
+        tickets = eph.tickets(a.root, strict=True)
+        ctx["state"].claimed = recruit.claimed(
+            a.root, [j for j in jobs if j["name"] != rec["name"]],
+            [t for t in tickets if t["id"] != ticket["id"]])
+    verdict = recruit.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"], ready_hauls=True)
+    if verdict:
+        raise eph.Refused(f"ready haul changed: {verdict[1]}")
+    row = next(r for r in ctx["rows"] if r["id"] == rec["item"])
+    if priority(row) != rec["priority"]:
+        raise eph.Refused("ready haul priority changed")
 
 
 def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
@@ -8885,12 +8947,31 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     settled cleanly (admitted or superseded), False when it stays pending."""
     from . import recruit as recruit_mod
     label = f"task {ev['item']}@r{ev['revision']}"
-    ctx = _drain_ready_context(a, ctx)
+    grouped = "bound_members" in ev
+    ctx = _drain_ready_context(a, {"_items": {ev["item"]}} if grouped else ctx)
     if ctx.get("error"):
         _drain_event_pending(a, pe, ev, label, refused, counts, ctx["error"])
         return False
     reason = ev["reason"]
-    verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"])
+    verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"],
+                                           ready_hauls=ctx["policy"].ready_hauls)
+    bound = None
+    if verdict is None and grouped:
+        from . import bound_haul, ephemeral as eph
+        policy = ctx["policy"]
+        if ctx["unattended"] or not policy.task_publish_first:
+            verdict = "pending", "bound haul requires attended publish-first tasks"
+        else:
+            req = eph.Request("task", ev["item"], repo=ev["repo"],
+                              forge="forgejo" if ev["repo"] in ctx["forgejo"] else "github")
+            try:
+                bound = bound_haul.resolve(_spawn_reader(a), req, policy, expected=ev["bound_members"])
+                row = next(r for r in ctx["rows"] if r["id"] == ev["item"])
+                from .priority_advisory import priority
+                if bound[1].priority != priority(row):
+                    verdict = "pending", "first member priority changed"
+            except eph.Refused as error:
+                verdict = "pending", str(error)
     if verdict is None and reason == "stale-blocker":
         from . import feed_check, stale_blocker
         candidate = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
@@ -8919,13 +9000,17 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         return True
     ticket, why = recruit_mod.enqueue_ready_work(a.root, ctx["policy"], ev, row,
                                                  admits=ctx["admits"], balance=ctx.get("balance"),
-                                                 forgejo=ctx["forgejo"])
+                                                 forgejo=ctx["forgejo"], bound=bound)
     if ticket is None:
         _drain_event_pending(a, pe, ev, label, refused, counts, why)
         return False
     pe.settle(a.root, ev, "admitted", time.time(), f"{reason} queued {ticket['id']} ({ticket['harness']})")
     counts["admitted"] += 1
     print(f"  admitted {label}: queued {ticket['id']} ({ticket['harness']}, {ticket['repo']})")
+    # A queue comment can advance the very revision the launch must prove.
+    if grouped:
+        eph.kick_drain(a.root)
+        return True
     comment = _spawn_item_comment(a)
     try:
         comment(ev["item"], f"[pool] chaski {reason} event at revision {ev['revision']} queued "
@@ -9419,6 +9504,8 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
 
     def read_ready():
         from . import feed_check
+        if policy.ready_hauls:
+            return [r for r in recruit_mod.grouped_ready(_spawn_reader(a)) if "bound_members" not in r]
         return feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
 
     admits = _spawn_admits(a, cfg, admin)
@@ -10600,6 +10687,9 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     if bound_job := getattr(a, "_bound_launch", None):
         from . import bound_haul
         tracker = _spawn_reader(a)
+        if "ready_haul" in (getattr(a, "_ticket", None) or {}):
+            _recheck_ready_haul(a, bound_job, a._ticket)
+            _check_admission(a)
         with _declared_actor(tracker, card.name):
             bound_haul.start(a.root, bound_job, tracker)
         # Admission can expire while the tracker is answering.

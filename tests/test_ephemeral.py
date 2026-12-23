@@ -7156,3 +7156,106 @@ def test_bound_haul_active_checkpoint(running_haul, monkeypatch):
     assert ended["deadline"] == rec["deadline"]
     assert ended["max_turns"] == rec["max_turns"]
     assert ended["max_context_k"] == rec["max_context_k"]
+
+
+@pytest.fixture
+def ready_haul(bound_store, monkeypatch):
+    from collections import Counter
+    from dataclasses import replace
+    from shantytown import pr_events as pe
+    root, _, launched, sd = bound_store
+    path = root / "shantytown.toml"
+    path.write_text(path.read_text() + "\n[ephemeral.pool]\nready_hauls = true\n")
+    for index, key in enumerate(sd.items):
+        sd.items[key] = replace(sd.items[key], revision=index + 1, labels=("repo:o/n",))
+    members = [dict(id="it-a", revision=1), dict(id="it-b", revision=2)]
+    ev = pe.parse(json.dumps(dict(item="it-h", revision=3, bound_members=members, repo="o/n",
+                                  reason="ready-work", job="task", pr=None,
+                                  observed_at="2026-01-01T00:00:00Z",
+                                  event_id=pe.ready_haul_id("it-h", 3, members))))
+    common = dict(status="open", labels=["repo:o/n"], assignee=None, rank="a")
+    sd.rows = [dict(common, id="it-h", issue_type="haul", revision=3, priority=0,
+                    bound_members=[dict(common, **m, issue_type="task", parent="ep-1", priority=i)
+                                   for i, m in enumerate(members)])]
+
+    def ready():
+        sd.calls.append(("ready",))
+        return sd.rows
+
+    sd.ready_hauls = ready
+    monkeypatch.setattr(cli, "_recruit_forge_reader", lambda *_: (lambda _: "github", lambda _: []))
+    monkeypatch.setattr(cli, "_spawn_admits", lambda *_a, **_k: lambda h: h == "codex")
+    monkeypatch.setattr(cli, "_spawn_balance", lambda *_: None)
+
+    def deliver():
+        args = types.SimpleNamespace(root=root, dry_run=False)
+        return cli._drain_ready_work(args, pe, ev, {}, Counter(), {})
+
+    return root, launched, sd, deliver
+
+
+def test_ready_haul_replay_and_restart(ready_haul):
+    from shantytown import recruit
+    root, launched, sd, deliver = ready_haul
+    assert deliver()
+    ticket, = eph.tickets(root)
+    assert ticket["item"] == "it-h" and ticket["bound_members"] == ["it-a", "it-b"]
+    assert ticket["priority"] == 0 and ticket["max_context_k"] == 258
+    assert ticket["harness"] == "codex" and not eph.automatic_task(ticket)
+    assert recruit.claimed(root) == {"it-h", "it-a", "it-b"}
+    # Simulate a delivery replay after the ticket write but before settlement.
+    deliver()
+    assert eph.tickets(root) == [ticket]
+    sd.wait = "busy"
+    assert _st(root, "--drain") == cli.OK
+    retry, = eph.tickets(root)
+    assert retry["ready_haul"] == ticket["ready_haul"] and not launched
+    sd.wait = None
+    assert _st(root, "--drain") == cli.OK
+    rec, = eph.live(root)
+    assert rec["request_id"] == ticket["request_id"]
+    assert recruit.claimed(root) == {"it-h", "it-a", "it-b"}
+    assert len(launched) == 1 and sd.calls.count(("ready",)) >= 3
+    assert [c[0] for c in sd.calls].count("start") == 1
+    assert not eph.tickets(root)
+
+
+@pytest.mark.parametrize("change", ["blocked", "stale", "absent", "unknown", "repo", "held",
+                                    "owner", "duplicate", "plan", "disabled", "unattended"])
+def test_ready_haul_refuses_changed_launch(ready_haul, change):
+    root, launched, sd, deliver = ready_haul
+    assert deliver()
+    head = sd.rows[0]["bound_members"][0]
+    if change == "blocked":
+        head["open_blockers"] = ["it-z"]
+    elif change == "stale":
+        head["revision"] += 1
+    elif change == "absent":
+        sd.rows = []
+    elif change == "unknown":
+        sd.rows = None
+    elif change == "repo":
+        head["labels"] = ["repo:o/x"]
+    elif change == "held":
+        head["labels"] = ["repo:o/n", "hold"]
+    elif change == "owner":
+        head["assignee"] = "unknown"
+    elif change == "duplicate":
+        sd.rows.append(head)
+    elif change == "plan":
+        sd.data["plan"]["window_k"] -= 1
+    else:
+        path = root / "shantytown.toml"
+        key = "ready_hauls = true" if change == "disabled" else "unattended = false"
+        path.write_text(path.read_text().replace(key, key.split("=")[0] + "= " +
+                                                ("false" if change == "disabled" else "true")))
+    _st(root, "--drain")
+    assert not launched and not any(c[0] == "start" for c in sd.calls)
+    assert not eph.live(root)
+
+
+def test_ready_haul_refuses_member_conflict(ready_haul):
+    root, launched, sd, deliver = ready_haul
+    _rec(root, item="it-b", repo="o/n")
+    assert not deliver()
+    assert not eph.tickets(root) and not launched
