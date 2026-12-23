@@ -6377,3 +6377,33 @@ def test_spawn_floor_skips_unsafe_and_repairs_legacy(store, tmp_path, monkeypatc
     lines = captured.err.splitlines()
     assert sum(bad.name in line and "skipped" in line for line in lines) == 1
     assert sum(legacy.name in line and "repaired" in line for line in lines) == 1
+
+
+def test_scheduled_reap_skips_unsafe_before_orphan_and_settings_cleanup(tmp_path, monkeypatch):
+    from shantytown import ephemeral_worktrees, workspace_preservation
+
+    trees = [tmp_path / name for name in ("eph-task-bad", "eph-task-old")]
+    for tree in trees:
+        tree.mkdir()
+        _rec(tmp_path, name=tree.name, state=eph.DONE)
+    bad, old = [eph.record_path(tmp_path, tree.name) for tree in trees]
+    (tmp_path / "alias").hardlink_to(bad)
+    old.chmod(0o664)
+    checked, retired = [], []
+
+    def guard(root, name, *args, **kwargs):
+        checked.append(name)
+        return "held"
+
+    def retire(root, rec, *, dry_run):
+        if not dry_run:
+            retired.append(rec["name"])
+        return "retired"
+
+    monkeypatch.setattr(ephemeral_worktrees, "inventory", lambda: trees)
+    monkeypatch.setattr(workspace_preservation, "guard", guard)
+    monkeypatch.setattr(eph, "retire_settings", retire)
+    eph.reap(tmp_path, pane_alive=lambda _: False, end=lambda *a: None, now=NOW)
+    assert checked == retired == [old.stem]
+    assert eph.read(tmp_path, old.stem)["settings_teardown"] == "retired"
+    assert "settings_teardown" not in eph.read(tmp_path, bad.stem)

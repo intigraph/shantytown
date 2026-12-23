@@ -5977,8 +5977,8 @@ def _settings_candidates(root) -> list[dict]:
 
     Read-only and unlocked: retire_settings(dry_run=True) only inspects. A record
     that changes between this scan and the locked re-read is re-judged there."""
-    return [rec for rec in records(root)
-            if rec.get("state") == DONE and retire_settings(root, rec, dry_run=True) != "none"]
+    return [rec for rec in records(root, ended=True)
+            if retire_settings(root, rec, dry_run=True) != "none"]
 
 
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
@@ -6005,14 +6005,17 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
         if dry_run:
             result = retire_settings(root, seen, dry_run=True)
         else:
-            with lock(root):
-                rec = read(root, seen["name"])
-                if rec is None or rec.get("state") != DONE:
-                    continue
-                result = retire_settings(root, rec, dry_run=False)
-                if result != "none" and rec.get("settings_teardown") != result:
-                    rec["settings_teardown"] = result
-                    write(root, rec)
+            path = _path(root, seen["name"])
+            try:
+                with lock(root):
+                    rec = _read_ended(root, path, repair=True)
+                    result = retire_settings(root, rec, dry_run=False)
+                    if result != "none" and rec.get("settings_teardown") != result:
+                        rec["settings_teardown"] = result
+                        write(root, rec)
+            except _RECORD_ERRORS as error:
+                _skip_record(path, error)
+                continue
         if result in ("retired", "would retire") or result.startswith(("kept", "removed", "would remove")):
             out.append(f"{seen['name']}: settings {result}")
         # Build storage is reclaimed at the completion event, not by a
