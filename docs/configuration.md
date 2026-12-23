@@ -1085,6 +1085,9 @@ The PR is read from the forge the job recorded. An older record without one
 requires an explicit `[ephemeral.forge_by_repo]` mapping. A missing mapping for
 a legacy link or a conflict with the recorded forge leaves the item `unverified`.
 Another job with the same repository and PR number cannot supply the forge.
+A job that records no PR adds no link. A job that records a malformed PR number,
+or a PR without its repository, leaves the item `unverified` even when another
+job's PR merged.
 Every linked PR must have merged into `main` with an exact merge commit.
 A partial merge remains `unverified`. A design or implementation PR alone
 cannot prove that pending decisions or operational acceptance are complete.
