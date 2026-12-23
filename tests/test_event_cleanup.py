@@ -1294,9 +1294,15 @@ def test_a_refresh_killed_mid_status_leaves_no_index_lock(repo, monkeypatch):
     lock = _index_lock(tree)
 
     # Control: the fixture must stall a status that holds the lock.
-    with pytest.raises(subprocess.TimeoutExpired):
-        subprocess.run(['git', '-C', str(tree), 'status', '--porcelain', '--untracked-files=all'],
-                       capture_output=True, timeout=1)
+    plain = subprocess.Popen(['git', '-C', str(tree), 'status', '--porcelain', '--untracked-files=all'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        waited = time.monotonic() + 60
+        while not lock.exists() and plain.poll() is None and time.monotonic() < waited:
+            time.sleep(0.01)
+    finally:
+        plain.kill()
+        plain.wait()
     assert lock.stat().st_size == 0
     lock.unlink()
 
