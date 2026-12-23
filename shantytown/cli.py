@@ -8610,6 +8610,8 @@ def _drain_events(a, discovery=None) -> int:
         terminal_heads = {(j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
                           if j.get("job") == "triage" and pe.terminal_triage(j)}
         capped_heads = pe.blocked_triage_caps(jobs) | terminal_heads
+        from . import repair_retry
+        spent_heads = repair_retry.spent_heads(jobs)
         for repair in repairs:
             if (repair["repo"], repair["pr"], repair["head"]) not in capped_heads:
                 continue
@@ -8619,14 +8621,22 @@ def _drain_events(a, discovery=None) -> int:
                       else "retry cap reached")
             if settled.get(eid, {}).get("outcome") != "capped":
                 print(f"  capped triage {repair['repo']}#{repair['pr']}: {detail}")
-                if not a.dry_run:
+                if not a.dry_run and (
+                        not spent_heads[repair["repo"], repair["pr"], repair["head"]]
+                        or _drain_retry_exhausted(a, repair, "its triage allowance")):
                     pe.settle(a.root, repair, "capped", time.time(), detail)
             settled[eid] = dict(repair, outcome="capped")
         retryable = pe.blocked_triages(a.root, jobs) & {
             r["event_id"] for r in repairs}
         retryable -= {r["event_id"] for r in repairs
                       if (r["repo"], r["pr"], r["head"]) in capped_heads}
-        reopened = retryable | pe.armed_reopens(settled, repairs, events)
+        # One more offer for a repair that ended and left the head as it was.
+        extra = repair_retry.decide(a.root, [*repairs, *events], settled)
+        again = {ev["event_id"]: settled[ev["event_id"]].get("at", 0) for ev in [*repairs, *events]
+                 if ev["event_id"] in extra}
+        again.update({ev["backstop_id"]: again[ev["event_id"]] for ev in events
+                      if ev["event_id"] in extra and ev.get("backstop_id")})
+        reopened = retryable | set(extra) | pe.armed_reopens(settled, repairs, events)
         settled = {k: v for k, v in settled.items() if k not in reopened}
         # A refused spawn ran nothing, so it is offered again, not latched.
         respawn = pe.spawn_refusals(a.root)
@@ -8651,7 +8661,7 @@ def _drain_events(a, discovery=None) -> int:
                             (e.get("forge") == "forgejo" or (e["repo"], e["pr"]) not in repairing and
                              not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
         done = settled
-        refused = pe.first_refused(a.root)
+        refused = pe.first_refused(a.root, after=again)
         tried = pe.attempted(a.root)
         heads = observed_heads
         rounds = pe.review_rounds(a.root)
@@ -8943,8 +8953,15 @@ def _drain_events(a, discovery=None) -> int:
                 continue
             if ev["job"] in ("task", "triage") and not thread and not main_red:
                 try:
-                    why_held = _drain_event_held(a, pe, ev, pr_info)
+                    why_held = _drain_event_held(a, pe, ev, pr_info, retry=eid in extra)
                 except _ConditionGone as error:
+                    if eid in extra:
+                        # The step already ran here and nothing is left to repair.
+                        if not a.dry_run:
+                            pe.settle(a.root, ev, "superseded", time.time(), str(error))
+                        counts["superseded"] += 1
+                        print(f"  superseded {label}: {error}; no extra repair")
+                        continue
                     # Only the backstop's own key: a lifecycle event for this
                     # head shares ev's key and may still have work to do.
                     if not a.dry_run:
@@ -8977,6 +8994,16 @@ def _drain_events(a, discovery=None) -> int:
                     counts["held"] += 1
                     print(f"  held {label}: {why_held}; no {ev['job']} job launched")
                     continue
+                if eid in extra and extra[eid][0] == "exhausted":
+                    counts["capped"] += 1
+                    if a.dry_run:
+                        print(f"  would raise {label}: repairs exhausted")
+                    elif _drain_retry_exhausted(a, ev, extra[eid][1]):
+                        pe.settle(a.root, ev, "capped", time.time(),
+                                  f"repairs exhausted after {extra[eid][1]}")
+                    else:
+                        rc = CANNOT_TELL
+                    continue
             if (ev["job"] == "triage" and ev["reason"] == "ci-red" and not thread
                     and not main_red and ev.get("forge", "github") == "github"):
                 fixed = _drain_event_title_fixed(a, pe, ev, label, pr_info)
@@ -9000,8 +9027,9 @@ def _drain_events(a, discovery=None) -> int:
                 counts["admitted"] += 1
                 print(f"  would spawn {' '.join(spawn)}  ({ev['reason']})")
                 continue
-            if eid not in tried or eid in retryable or eid in respawn:
-                pe.settle(a.root, ev, "spawning", time.time())
+            retry_of = extra[eid][1] if eid in extra else None
+            if eid not in tried or eid in retryable or eid in respawn or retry_of:
+                pe.settle(a.root, ev, "spawning", time.time(), retry_of=retry_of)
             before = {r.get("name") for r in eph.records(a.root)}
             ns, out, detail = None, CANNOT_TELL, ""
             try:
@@ -9021,7 +9049,7 @@ def _drain_events(a, discovery=None) -> int:
             except TriagePreflightDeferred:
                 # These preflight reads precede any launch or enqueue. Keep the
                 # intent for crashes or an indeterminate launch downstream.
-                if eid not in tried or eid in retryable:
+                if eid not in tried or eid in retryable or retry_of:
                     pe.settle(a.root, ev, "preflight-deferred", time.time())
                 raise
             except Exhausted:
@@ -9037,7 +9065,7 @@ def _drain_events(a, discovery=None) -> int:
                     latency = jobs[-1].get("event_to_spawn_s") if jobs else None
                     detail += " event_to_spawn_s=" + (str(latency) if latency is not None else "UNKNOWN" if jobs else "PENDING-QUEUED")
                     print("  " + detail)
-                pe.settle(a.root, ev, "admitted", time.time(), detail)
+                pe.settle(a.root, ev, "admitted", time.time(), detail, retry_of=retry_of)
                 if ev["job"] == "review":
                     reviewed.add(ev["head"])
                 counts["admitted"] += 1
@@ -9445,7 +9473,7 @@ class _ConditionGone(Exception):
     """A backstop repair whose condition no longer holds at its own head."""
 
 
-def _drain_event_held(a, pe, ev, info) -> str:
+def _drain_event_held(a, pe, ev, info, *, retry=False) -> str:
     """Why this triage/fix event's job must not launch now, or "" (aegis-87h).
 
     Unreadable verdict comments raise _HoldUnknown: the caller leaves this one
@@ -9455,10 +9483,10 @@ def _drain_event_held(a, pe, ev, info) -> str:
     the crew-claim part, noted on stderr. The live-job check is local."""
     from . import ephemeral as eph
     blocked = ""
-    if info.get("auto_merge") or ev.get("backstop"):
+    if info.get("auto_merge") or ev.get("backstop") or retry:
         blocked = _drain_event_blocked(a, ev, info)
-        if not blocked and ev.get("backstop"):
-            raise _ConditionGone(f"{ev['backstop']} is not proved at this head now")
+        if not blocked and (ev.get("backstop") or retry):
+            raise _ConditionGone(f"{ev.get('backstop') or ev['reason']} is not proved at this head now")
     if info.get("auto_merge"):
         if not blocked:
             return pe.held(ev, info, [], [], None) or ""
@@ -9743,6 +9771,16 @@ def _drain_event_capped(a, pe, ev, label, rounds, counts) -> None:
         pe.settle(a.root, ev, "capped", time.time(), text)
     else:
         counts["pending"] += 1
+
+
+def _drain_retry_exhausted(a, ev, last) -> bool:
+    """Raise a head whose repairs are used up, once: the key names the head."""
+    where = f"{ev.get('forge', 'github')} {ev['repo']}#{ev['pr']}"
+    return _drain_event_raise(
+        a, ev, "repair-exhausted",
+        f"{where} at {ev['head'][:12]} still needs repair ({ev['reason']}) and its automatic repairs "
+        f"are used up (last: {last}). No job will be started for this head. Repair or close it.",
+        f"pr-events:{where}:{ev['head']}:{ev['job']}:repair-exhausted")
 
 
 def _drain_event_raise(a, ev, outcome, text, key) -> bool:

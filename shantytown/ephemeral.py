@@ -5723,6 +5723,17 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         # Freeze before waiting for a concurrent create. A snapshot taken
         # before the run lock can miss a capability still being registered.
         _destroy_run(root, name)
+        # Disposal removes the checkout, so read it first and keep the reading
+        # if the disposal is interrupted. A replay never replaces it, and a job
+        # that finished before this record existed never gains one.
+        from . import repair_retry
+        if (snapshot["state"] != DONE and repair_retry.FIELD not in snapshot and requeue is None) and (
+                seen := repair_retry.observe(snapshot, git=git, now=now)):
+            with lock(root):
+                current = read(root, name) or snapshot
+                current.setdefault(repair_retry.FIELD, seen)
+                write(root, current)
+            snapshot[repair_retry.FIELD] = seen
         done = _teardown_io(root, name, snapshot, git=git)
         # Replacing the reservation frees the name for immediate reuse. Finish
         # all name-based cleanup first, or we could unlink a successor's lock.
@@ -5825,6 +5836,10 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             summary = (summary + "\n" + note).strip()
     except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
         summary += "\npublication receipt retained: " + str(error)[:180]
+        with lock(root):
+            if (current := read(root, name)) and current.get("result") is None:
+                current["publication_receipt_error"] = str(error)[:180] or type(error).__name__
+                write(root, current)
     # Delivery is judged on the job's OWN publication, before end publication
     # can checkpoint a blocked job's work as a WIP draft. End publication then
     # still runs on the job's own verdict, so a delivered draft keeps its
