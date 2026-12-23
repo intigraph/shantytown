@@ -2456,3 +2456,13 @@ def test_ready_haul_wire_and_order():
                 [members[0], dict(members[1], title="extra")]):
         with pytest.raises(ValueError):
             pe.parse(json.dumps(dict(wire, bound_members=bad)))
+
+
+def test_ready_haul_rejects_ambiguous_wire():
+    members = [dict(id="m-1", revision=2), dict(id="m-2", revision=3)]
+    wire = _ready("h-1", 7, bound_members=members, event_id=pe.ready_haul_id("h-1", 7, members))
+    with pytest.raises(ValueError, match="duplicate"):
+        pe.parse(json.dumps(wire).replace('"revision": 2', '"revision": 9, "revision": 2'))
+    for changes in (dict(reason="stale-blocker"), dict(repo=None), dict(job="review")):
+        with pytest.raises(ValueError):
+            pe.parse(json.dumps(dict(wire, **changes)))

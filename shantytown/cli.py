@@ -8910,7 +8910,8 @@ def _drain_ready_context(a, ctx: dict) -> dict:
 
         unattended = dangerous if policy.unattended is None else policy.unattended
         ctx.update(unattended=unattended, rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
-                   admits=admits, balance=_spawn_balance(a, cfg), forgejo=forgejo, disk_hold=disk_hold)
+                   admits=admits, balance=None if ctx.get("_haul") else _spawn_balance(a, cfg),
+                   forgejo=forgejo, disk_hold=disk_hold)
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
         ctx["error"] = f"ready state UNKNOWN ({type(error).__name__}: {str(error)[:120]})"
     return ctx
@@ -8947,7 +8948,7 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     """One chaski ready-work event (aegis-fh6.1.2). The event is a hint; the
     live re-check (recruit.ready_work_check) decides. True when the event was
     settled cleanly (admitted or superseded), False when it stays pending."""
-    from . import recruit as recruit_mod
+    from . import ephemeral as eph, recruit as recruit_mod
     label = f"task {ev['item']}@r{ev['revision']}"
     grouped = "bound_members" in ev
     ctx = _drain_ready_context(a, {"_items": {ev["item"]}, "_haul": True} if grouped else ctx)
@@ -8964,7 +8965,7 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
                                            ready_hauls=ctx["policy"].ready_hauls)
     bound = None
     if verdict is None and grouped:
-        from . import bound_haul, ephemeral as eph
+        from . import bound_haul
         policy = ctx["policy"]
         if ctx["unattended"] or not policy.task_publish_first:
             verdict = "pending", "bound haul requires attended publish-first tasks"
@@ -9001,7 +9002,6 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         counts["admitted"] += 1
         print(f"  would queue {label} ({recruit_mod.repo_of(row)})  ({reason})")
         return True
-    from . import ephemeral as eph
     try:
         ticket, why = recruit_mod.enqueue_ready_work(
             a.root, ctx["policy"], ev, row, admits=ctx["admits"], balance=ctx.get("balance"),

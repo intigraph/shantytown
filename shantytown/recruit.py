@@ -560,6 +560,7 @@ _SUPERSEDING = frozenset({"closed", "done-reported", "held", "blocked", "parked"
 
 def grouped_ready(tracker):
     """Reject incomplete or overlapping projections before selecting any ordinary row."""
+    from .protocols import rank_order
     rows = tracker.ready_hauls()
     if not isinstance(rows, list):
         raise ValueError("expected a grouped ready list")
@@ -571,6 +572,7 @@ def grouped_ready(tracker):
                 or (haul and len(members) < 2)):
             raise ValueError("unproved grouped ready membership")
         for candidate in (row, *members):
+            rank_order(candidate.get("rank"), candidate.get("due_at"), candidate.get("created_at"))
             key = candidate.get("id")
             if not isinstance(key, str) or not key or key in seen:
                 raise ValueError("ambiguous grouped ready identity")
@@ -580,6 +582,7 @@ def grouped_ready(tracker):
 
 def _haul_check(ev, row, state, stopped):
     from .priority_advisory import priority
+    from .refill import ordered
     members = row.get("bound_members")
     if row.get("issue_type") != "haul" or not isinstance(members, list):
         return "pending", "bound haul identity UNKNOWN"
@@ -601,10 +604,15 @@ def _haul_check(ev, row, state, stopped):
                 or repo_of(candidate) != ev["repo"]):
             return "pending", "bound haul repository UNKNOWN"
         if (candidate.get("status") != "open" or "assignee" not in candidate
+                or not isinstance(candidate.get("title", ""), str)
                 or priority(candidate) not in range(5)):
             return "pending", "bound haul readiness UNKNOWN"
         if verdict := _ownership_check(candidate, state, stopped):
             return verdict
+        # Ownership above allows a stopped local worker. Keep the ranked
+        # pool's other exclusions, including deferrals and manual-only work.
+        if not ordered([dict(candidate, assignee=None)]):
+            return "pending", "bound haul contains non-dispatchable work"
     return None
 
 

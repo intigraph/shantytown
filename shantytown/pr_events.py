@@ -225,6 +225,13 @@ def ready_work_id(item: str, revision: int) -> str:
     return hashlib.sha256(f"chaski.ready-work/v1\n{item}|{revision}|task".encode()).hexdigest()
 
 
+def _unique_haul_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate ready haul field")
+    return obj
+
+
 def ready_haul_id(item, revision, members):
     if not isinstance(members, list) or len(members) < 2:
         raise ValueError("expected ordered bound members")
@@ -391,6 +398,10 @@ def parse(line: str) -> dict:
         raise ValueError(f"not JSON ({e.msg})") from None
     if not isinstance(ev, dict):
         raise ValueError("not a JSON object")
+    if "bound_members" in ev:
+        if ev.get("reason") != READY_WORK:
+            raise ValueError("bound_members requires ready-work")
+        ev = json.loads(line, object_pairs_hook=_unique_haul_fields)
     if ev.get("job") == "lead" or ev.get("reason") == "review-churn":
         from . import review_churn
         return review_churn.parse(json.loads(line, object_pairs_hook=review_churn.unique_fields))

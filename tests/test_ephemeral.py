@@ -7174,7 +7174,7 @@ def ready_haul(bound_store, monkeypatch):
                                   reason="ready-work", job="task", pr=None,
                                   observed_at="2026-01-01T00:00:00Z",
                                   event_id=pe.ready_haul_id("it-h", 3, members))))
-    common = dict(status="open", labels=["repo:o/n"], assignee=None, rank="a")
+    common = dict(status="open", labels=["repo:o/n"], assignee=None, rank="1.5")
     sd.rows = [dict(common, id="it-h", issue_type="haul", revision=3, priority=0,
                     bound_members=[dict(common, **m, issue_type="task", parent="ep-1", priority=i)
                                    for i, m in enumerate(members)])]
@@ -7324,7 +7324,8 @@ def test_ready_haul_concurrent_member(ready_haul, monkeypatch, ordinary):
 
 
 @pytest.mark.parametrize("reason", ["off", "unattended", "publish", "budget", "governor",
-                                    "member", "scope", "pr", "unreadable", "revision", "priority"])
+                                    "member", "scope", "pr", "unreadable", "revision", "priority",
+                                    "manual", "rank", "deferred"])
 def test_ready_haul_no_ticket_when_unproved(ready_haul, monkeypatch, reason):
     root, _, sd, deliver = ready_haul
     path = root / "shantytown.toml"
@@ -7348,6 +7349,12 @@ def test_ready_haul_no_ticket_when_unproved(ready_haul, monkeypatch, reason):
         sd.rows = None
     elif reason == "revision":
         sd.rows[0]["bound_members"][0].pop("revision")
+    elif reason == "rank":
+        sd.rows[0]["bound_members"][1]["rank"] = "a"
+    elif reason == "manual":
+        sd.rows[0]["bound_members"][1]["labels"] = ["repo:o/n", "feed:manual"]
+    elif reason == "deferred":
+        sd.rows[0]["bound_members"][1]["defer_until"] = "2099-01-01T00:00:00Z"
     else:
         path.write_text(path.read_text() + "recruit_max_priority = 0\n")
     assert not deliver()
