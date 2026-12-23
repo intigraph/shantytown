@@ -1823,7 +1823,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         # the spawn drain sweeps them (investigate_alert.stale_reason).
         if not selected(t) or alert_ids is not None:
             continue
-        if t.get("state") == QUEUED and now - t["enqueued_at"] >= QUEUE_TTL_S:
+        if t.get("state") == QUEUED and now - t.get("capacity_ready_at", t["enqueued_at"]) >= QUEUE_TTL_S:
             lines.append(drop(root, t["id"], "expired after 24h", now))
     pool = pool_state(root)
     if pool["paused"] or pool["draining"]:
@@ -4755,6 +4755,9 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 rec["result"].update(delivered_with_residuals=True, reported_verdict="blocked")
             rec["state"] = ENDING
             rec["ended_at"] = now
+            if cause == "usage limit":
+                rec["capacity_retry"] = _usage_ticket(rec)
+                rec["result"].update(rec.get("usage_limit", {}))
             from .terminal_reconciliation import request
             outbox = request(rec)
             if outbox is not None:
@@ -5412,6 +5415,36 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     return out
 
 
+def _usage_ticket(rec):
+    from .investigate_alert import alert_ticket
+
+    # Apply scopes and alert or recruiter identities require fresh authorization.
+    if rec["job"] == "apply" or alert_ticket(rec) or rec.get("recruiter") or rec.get("workflow_run"):
+        return None
+    req = Request(job=rec["job"], item=rec["item"], repo=rec.get("repo"),
+                  pr=rec.get("pr"), forge=rec["forge"], checkout=rec.get("checkout"),
+                  head=rec.get("head"), track=rec.get("track"),
+                  max_context_k=rec["max_context_k"] if rec.get("max_context_k_overridden") else None)
+    now = rec["ended_at"]
+    reset = rec.get("usage_limit", {}).get("reset_at")
+    # A drain runs immediately on slot release. Avoid a hot loop when the
+    # provider omits the reset, and give long waits the full queue TTL.
+    ready = reset if reset and reset > now else now + 300
+    ticket = ticket_for(req, harness=rec["harness"], priority=rec.get("priority"),
+                        requester=rec["spawned_by"], now=now, not_before=ready)
+    ticket.update(capacity_ready_at=ready, attempt=rec.get("attempt", 1),
+                  last_reason="usage limit")
+    for key in ("request_id", "recruit", "main_red_event", "external_thread",
+                "preflight_overrides", "preflight_override_by", "task_brief",
+                "read_only", "no_pr", "automatic_pr", "auto_harness"):
+        if rec.get(key):
+            ticket[key] = rec[key]
+    for key in ("despite_live", "despite_blocker"):
+        if rec.get(key):
+            ticket[key] = rec[key]["reason"]
+    return ticket
+
+
 def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None,
              requeue: dict | None = None, session_exists=None) -> dict:
     """Card first, then pane, then worktree. In that order so a tend pass that
@@ -5501,6 +5534,12 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         # set meanwhile (a recorded result, a delivery) is kept.
         with lock(root):
             rec = read(root, name) or snapshot
+            # Persist the ticket identity with the result so interrupted teardown
+            # can resume without creating a second claim or replacing an active one.
+            if ticket := rec.pop("capacity_retry", None):
+                if not read_ticket(root, ticket["id"]):
+                    enqueue(root, ticket)
+                rec["capacity_ticket"] = ticket["id"]
             rec.update(done)
             rec["state"] = DONE
             rec["settings_teardown"] = retire_settings(root, rec)
@@ -5963,6 +6002,18 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                  else "died" if not pane_alive(f"st-{name}")
                  else "launch stalled" if rec["state"] == LAUNCHING else "")
         verdict = "failed"
+        if rec["state"] == LIVE and rec.get("harness") == "codex":
+            from .job_usage import codex_usage_limit
+            limit = codex_usage_limit(rec, root)
+            if limit is not None:
+                cause = "usage limit"
+                if not dry_run:
+                    with lock(root):
+                        current = read(root, name)
+                        if not current or current["state"] != LIVE or current.get("result"):
+                            continue
+                        current["usage_limit"] = limit
+                        write(root, current)
         if not cause and not launching and rec["state"] == LIVE and prompting is not None:
             waiting = prompting(f"st-{name}")
             since = rec.get("prompt_since")

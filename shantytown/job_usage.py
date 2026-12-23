@@ -190,3 +190,64 @@ def collect(rec: dict, *, home: Path | None = None, state_base: Path | None = No
     return dict(out, state="known" if not unknown else "partial",
                 sessions=sessions, totals=totals,
                 truncated=len(found) > MAX_SESSIONS)
+
+
+def _limit_reset(error):
+    from datetime import datetime
+    import re
+
+    reset = error.get("resets_at", error.get("reset_at"))
+    if type(reset) in (float, int) and 0 < reset < 253402300800:
+        return {"reset_at": reset}
+    if not isinstance(reset, str):
+        message = error.get("message")
+        if not isinstance(message, str) or "try again at " not in message.lower():
+            return {}
+        reset = re.split("try again at ", message, flags=re.I)[-1].strip().rstrip(".")[:100]
+    clean = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", reset).replace(" at ", " ")
+    for fmt in (None, "%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p"):
+        try:
+            date = datetime.strptime(clean, fmt) if fmt else datetime.fromisoformat(clean)
+            return {"reset_at": date.timestamp(), "reset_text": reset}
+        except (ValueError, OverflowError, OSError):
+            continue
+    return {"reset_text": reset}
+
+
+def codex_usage_limit(rec, root):
+    """Return reset details (possibly empty) only for a terminal usage error."""
+    if rec.get("harness") != "codex" or not rec.get("workspace"):
+        return None
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    try:
+        paths = {p.resolve() for base in _codex_bases(rec, state, root)
+                 for p in base.glob("*/*/*/*.jsonl")}
+        for path in sorted(paths, key=lambda p: p.stat().st_mtime_ns, reverse=True):
+            # Every supervision pass visits every live job. Bound the read even
+            # when a single tool response spans megabytes.
+            with path.open("rb") as stream:
+                meta = json.loads(stream.readline(256 * 1024))
+                if (meta.get("type") != "session_meta"
+                        or meta["payload"].get("cwd") != str(rec["workspace"])):
+                    continue
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - 256 * 1024))
+                lines = stream.read(256 * 1024).splitlines()
+            for line in reversed(lines):
+                event = json.loads(line)
+                if event.get("type") == "turn_context":
+                    return None
+                if event.get("type") != "event_msg":
+                    continue
+                payload = event["payload"]
+                if payload.get("type") in ("task_started", "turn_started", "turn_aborted"):
+                    return None
+                if payload.get("type") == "task_complete":
+                    error = payload.get("error")
+                    if isinstance(error, dict) and error.get("codex_error_info") == "usage_limit_exceeded":
+                        return _limit_reset(error)
+                    return None
+            return None  # An older session cannot speak for the newest one.
+    except (OSError, ValueError, RuntimeError, AttributeError, KeyError, TypeError):
+        return None
+    return None

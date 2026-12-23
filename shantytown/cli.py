@@ -6381,7 +6381,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return OK
         from . import investigate_alert
         alert_bound = ticket is not None and investigate_alert.alert_ticket(ticket)
-        retry_of, attempt = None, 1
+        retry_of, attempt = None, (ticket or {}).get("attempt", 1)
         if a.retry:
             old = eph.read(a.root, a.retry)
             if old is None:
@@ -6863,6 +6863,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or recruitment is not None or workflow is not None):
                     raise
                 return _spawn_enqueue(a, req, policy, actor, over)
+            if rec["harness"] == "codex":
+                priority = (ticket or {}).get("priority", a.priority)
+                if priority is not None:
+                    rec["priority"] = priority
+                for flag in ("automatic_pr", "auto_harness"):
+                    if getattr(a, "_" + flag, False) or (ticket or {}).get(flag):
+                        rec[flag] = True
             if task_brief:
                 rec["task_brief"] = task_brief
             if read_only:
