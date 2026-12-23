@@ -44,7 +44,7 @@ def observe(rec: dict, *, git, now: float | None = None) -> dict | None:
     lease, ws = rec.get("publication_binding"), rec.get("workspace")
     head = rec.get("head")
     if (not isinstance(lease, dict) or not eph._SHA.fullmatch(str(head or "")) or lease.get("head") != head
-            or lease.get("repo", rec["repo"]) != rec["repo"] or lease.get("pr", rec["pr"]) != rec["pr"]):
+            or lease.get("repo") != rec["repo"] or lease.get("pr") != rec["pr"]):
         return unproved("the launch lease does not name this job's repository, PR and head")
     if not ws or Path(ws).is_symlink() or not Path(ws).is_dir():
         return unproved("checkout missing")

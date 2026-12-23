@@ -324,6 +324,24 @@ def test_any_other_checkout_is_unproved(checkout, fault, tmp_path):
     assert rr.observe(rec, git=git)["state"] == "unproved"
 
 
+@pytest.mark.parametrize("change,want", [
+    ({}, "retry"),
+    ({"repo": None}, None), ({"pr": None}, None), ({"head": None}, None),
+    ({"repo": "o/other"}, None), ({"pr": 8}, None), ({"head": "f" * 40}, None),
+])
+def test_a_retry_needs_a_lease_that_names_repository_pr_and_head(checkout, change, want):
+    """None deletes the field: a partial lease must not borrow it from the job."""
+    rec, _, run = checkout
+    ev = pe.parse(json.dumps(CONFLICT))
+    lease = {"repo": ev["repo"], "pr": ev["pr"], "branch": "fix", "head": rec["head"], **change}
+    ev["head"] = rec["head"]
+    rec = triage_record(1, "diagnosed", request_id=ev["event_id"], head=rec["head"], workspace=rec["workspace"],
+                        publication_binding={k: v for k, v in lease.items() if v is not None})
+    rec[rr.FIELD] = rr.observe(rec, git=run)
+    assert rec[rr.FIELD]["state"] == (rr.SKIPPED if want else "unproved")
+    assert rr._judge(ev, None, [rec]) == (want and (want, rec["name"]))
+
+
 @pytest.mark.parametrize("over", [dict(job="task"), dict(job="review"), dict(pr=None)])
 def test_only_pr_triage_is_observed(checkout, over):
     rec, _, run = checkout
