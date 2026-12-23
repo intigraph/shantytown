@@ -1317,9 +1317,11 @@ def _dispatch_gate(a):
                 print(f"  ⚠ {mem.warning}", file=sys.stderr)
         # CPU pressure holds only a target that would have to be STARTED. Handing
         # an item to a running agent starts nothing.
-        if cfg.hostcpu.active and not (card.pane and _panes(a).exists(card.pane)):
+        cpu_limits = getattr(cfg, "hostcpu", None)
+        if (cpu_limits is not None and cpu_limits.active
+                and not (card.pane and _panes(a).exists(card.pane))):
             from . import hostcpu
-            if busy := hostcpu.check(cfg.hostcpu).refusal:
+            if busy := hostcpu.check(cpu_limits).refusal:
                 return f"{agent} is stopped and starting it adds load: {busy}"
 
         if not governors:
@@ -9110,7 +9112,7 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         return False
     if hold := ctx["disk_hold"]():
         _drain_event_pending(a, pe, ev, label, refused, counts,
-                             f"held by the {'disk floor' if hold.startswith('disk') else 'host'} ({hold})")
+                             f"held by the {'host' if hold.startswith('host') else 'disk floor'} ({hold})")
         return False
     row = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
     if a.dry_run:
