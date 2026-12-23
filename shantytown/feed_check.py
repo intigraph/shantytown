@@ -503,7 +503,7 @@ def haul_filter(root, log):
                 held, unknown, unreadable = None, {}, []
                 reason = f"live job UNKNOWN ({type(exc).__name__})"
             for name in unreadable:
-                log(f"haul: job record {name} unreadable; no item to hold, others proceed")
+                log(f"haul: job record {name} unreadable; it holds only the items it names, others proceed")
             if unreadable:
                 _count_unreadable(root, unreadable, log)
             holds = ({item: f"live job UNKNOWN ({why})" for item, why in unknown.items()}

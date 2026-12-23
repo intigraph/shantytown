@@ -6783,6 +6783,22 @@ def test_bound_haul_queue_uses_first_member(bound_store, monkeypatch):
     assert not launched and sd.calls == [("show",)]
 
 
+@pytest.mark.parametrize("queued", [True, False])
+def test_despite_live_never_overrides_a_reserved_haul_member(bound_store, capsys, queued):
+    root, _, launched, _ = bound_store  # ready_hauls is at its default, off
+    if queued:
+        assert _st(root, "--pool", "pause") == cli.OK
+    assert _bound_spawn(root) == cli.OK
+    assert len(eph.tickets(root)) == queued and len(launched) == (not queued)
+    if queued:
+        assert _st(root, "--pool", "resume") == cli.OK
+    capsys.readouterr()
+    before = eph.tickets(root), eph.live(root)
+    assert _task(root, "it-b", "--despite-live", "parallel slice") == cli.REFUSED
+    assert "bound haul member already reserved" in capsys.readouterr().err
+    assert (eph.tickets(root), eph.live(root)) == before
+
+
 def test_bound_haul_leaves_single_item_prompt_alone(bound_store, capsys):
     root, _, _, sd = bound_store
     assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-a",

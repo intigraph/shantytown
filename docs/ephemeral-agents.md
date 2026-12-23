@@ -682,6 +682,12 @@ retry refused for a sibling job leaves the original running. A retry of a job
 launched with `--despite-live` carries that reason over, since the slice it
 was launched beside is still live.
 
+A bound haul reserves its members as well as itself, from its queued ticket
+until its job ends. Stop-hook delivery serves none of them to crew, and a task
+spawn on a member is refused. `--despite-live` does not override that refusal:
+the haul job will work the member itself, so there is no separate slice to run
+beside it. This holds for operator-spawned hauls too, whatever `ready_hauls` says.
+
 `--harness` pins a job to the requested harness. Otherwise, spawn and pool
 recruitment favor the governor’s preferred lane when it admits the job and
 has room. With no usable preference (balanced, stale or unrated readings),

@@ -936,6 +936,44 @@ def test_task_ticket_holds_the_item_like_the_spawn_guard(tmp_path, state):
     assert any("queued task ticket q-" + "a" * 12 in m for m in messages)
 
 
+@pytest.mark.parametrize("state", ["queued", "claimed", "launching", "live", "ending"])
+def test_bound_haul_holds_its_members_until_done(tmp_path, monkeypatch, capsys, state):
+    from shantytown import ephemeral, feed_check
+    req = ephemeral.Request(job="task", item="it-h", bound_members=("it-a", "it-b"))
+    if state in ("queued", "claimed"):
+        ticket = ephemeral.ticket_for(req, harness="codex", priority=None, requester=None,
+                                      now=1.0, token=lambda: "a" * 12)
+        ephemeral.enqueue(tmp_path, dict(ticket, state=state))
+    else:
+        job = dict(name="eph-task-123456", item="it-h", job="task",
+                   bound_members=["it-a", "it-b"], state=state)
+        ephemeral.write(tmp_path, job)
+    rows = [dict(id=i, assignee="billy") for i in ("it-h", "it-a", "it-b", "other")]
+    messages = []
+    assert feed_check.hauls(rows, root=tmp_path, log=messages.append) == {"billy": ["other"]}
+    assert any("it-b held by" in m for m in messages)
+    codex = Agent(name="billy", role="worker", pane="p-b", harness="codex")
+    claims = []
+    _haul_at(monkeypatch, capsys, tmp_path, reg=_Reg([codex]), ready=[rows[2]], claims=claims)
+    assert not claims
+    if state == "live":
+        ephemeral.write(tmp_path, dict(job, state="done"))
+        assert feed_check.hauls(rows, root=tmp_path) == {"billy": ["it-h", "it-a", "it-b", "other"]}
+
+
+def test_unjudgeable_bound_haul_record_holds_the_members_it_names(tmp_path, capsys):
+    from shantytown import ephemeral, feed_check
+    rows = [dict(id=i, assignee="billy") for i in ("it-a", "it-b", "other")]
+    job = dict(name="eph-task-123456", item="it-h", job="task",
+               bound_members=["it-a", "it-b"], state="exploded")
+    ephemeral.write(tmp_path, job)
+    assert feed_check.hauls(rows, root=tmp_path) == {"billy": ["other"]}
+    assert "haul: it-b live job UNKNOWN" in capsys.readouterr().err
+    ephemeral.write(tmp_path, dict(job, state="live", bound_members=["it-a", None]))
+    assert feed_check.hauls(rows, root=tmp_path) == {"billy": ["it-b", "other"]}
+    assert "eph-task-123456.json unreadable" in capsys.readouterr().err
+
+
 def test_one_stop_reads_the_ledger_and_judges_each_item_once(tmp_path, monkeypatch):
     from shantytown import ephemeral, feed_check, quiet_waits
     reads, judged = [], []
