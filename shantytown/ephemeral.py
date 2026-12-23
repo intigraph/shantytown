@@ -517,7 +517,7 @@ def _skip_record(path, error):
     print(f"ledger: skipped {path.name!r} ({type(error).__name__})", file=sys.stderr)
 
 
-def records(root, *, include_archive: bool = False, where=None, ended=False) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False) -> list[dict]:
     """Hot ledger records: every job not yet archived (aegis-wye3.2).
 
     History readers pass include_archive=True. `where(row)` then narrows the
@@ -531,7 +531,11 @@ def records(root, *, include_archive: bool = False, where=None, ended=False) -> 
             rec = _read_ended(root, p) if ended else _read_record(root, p)
             if isinstance(rec, dict):
                 out.append(rec)
+            elif strict and not ended:
+                raise ValueError("invalid ledger record")
         except _RECORD_ERRORS as error:
+            if strict:
+                raise
             if ended:
                 _skip_record(p, error)
     if include_archive:
@@ -1578,13 +1582,15 @@ def _order(t: dict):
             0 if t.get("submission_retry") else 1, t.get("enqueued_at") or 0, t["id"])
 
 
-def tickets(root) -> list[dict]:
+def tickets(root, *, strict=False) -> list[dict]:
     """Every ticket, in drain order: priority (0 first), then age."""
     out = []
     for p in queue_dir(root).glob(f"{TICKET_PREFIX}*.json"):
         try:
             out.append(json.loads(p.read_text()))
         except (OSError, ValueError):
+            if strict:
+                raise
             continue
     return sorted(out, key=_order)
 
@@ -2397,6 +2403,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
                          "decision=\"allow\", justification=\"st job: guarded task publication\")")
     lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--report\"], "
                  "decision=\"allow\", justification=\"st job: report its verdict\")")
+    if rec.get("bound_haul") and rec["job"] == "task":
+        lines.append('prefix_rule(pattern=["st", "haul", "handoff", "--reason"], '
+                     'decision="allow", justification="st job: checkpoint its bound haul")')
     item = str(rec.get("item") or "")
     if source_job(rec) and _ITEM.fullmatch(item):
         # aegis-kxu: the task prompt's first instruction is this exact read, and

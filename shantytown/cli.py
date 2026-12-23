@@ -1,7 +1,7 @@
-"""st — the CLI. Eight verbs, five groups, forty-seven grouped commands: fifty-five, and the count is load-bearing: each earns its slot.
+"""st — the CLI. Nine verbs, five groups, forty-seven grouped commands: fifty-six, and the count is load-bearing: each earns its slot.
 
     task · go · sling · inbox [--count] · crew [--count|--governor]
-    · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start]
+    · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start] · haul handoff
     work  → item · recheck · repool · defer · hold-feed [--until|--clear|--status] · cost [--sync] · dream [--run] · triage
             · jobs [list|check|run|history] · directive [list|mark|dismiss|track|flush|reclassify] · grant [show|assign|clear|stats|replay]
     agent → new · spawn [--ephemeral|--list|--stop|--retry|--report|--reap|--drain] · stop · harness · account · cycle [--self|--allow-loss] · advise [--related|--decision]
@@ -1867,6 +1867,11 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_alias(name, p)
         return p
 
+    haul = sub.add_parser("haul", help="checkpoint and end a running bound haul")
+    haul.add_argument("operation", choices=("handoff",))
+    haul.add_argument("--reason", required=True, choices=("context", "oversize", "blocked", "failing"))
+    haul.add_argument("--note", action="append", nargs=3, metavar=("ID", "DONE", "LEFT"), default=[])
+
     hy = leaf("hygiene", help="find work missing from repository remotes")
     hy.add_argument("paths", nargs="*", type=Path)
     hy.add_argument("--roots", action="store_true", help="scan configured roots and agent workspaces")
@@ -3581,6 +3586,8 @@ def _run_command(a) -> int:
         return stats_mod.stats_report(a.root, a.agent, since_h=a.since)
     if a.cmd == "new":
         return _cmd_new(a)
+    if a.cmd == "haul":
+        return _cmd_haul(a)
     if a.cmd == "spawn":
         return _cmd_spawn(a)
     if a.cmd == "harness":
@@ -5944,6 +5951,98 @@ def _spawn_summary(a) -> str:
     return a.summary or ""
 
 
+def _report_identity(a, policy, actor, inside):
+    from . import ephemeral as eph
+    me = inside
+    claimed = os.environ.get("SHANTY_AGENT") or actor
+    if not me or (policy.require_verified_identity and actor != me) or not eph.is_ephemeral(a.root, me):
+        raise eph.Refused("--report requires its verified job identity" if policy.require_verified_identity
+                  else "--report is run by an ephemeral agent from its own pane")
+    if claimed and claimed != me:
+        raise eph.Refused(f"this process runs inside {me}; it cannot report as {claimed}")
+    return me
+
+
+def _end_haul(a, me, summary):
+    _, problems = _spawn_end(a, me, "blocked", summary, "report", detached=True)
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    return CANNOT_TELL if problems else OK
+
+
+def _cmd_haul(a):
+    from . import bound_haul, ephemeral as eph
+    try:
+        cfg, error = config.load_or_default(Path(a.root))
+        if error:
+            raise eph.Refused(str(error))
+        policy = cfg.ephemeral
+        actor = _spawn_actor(require_verified=policy.require_verified_identity)
+        inside = _spawn_inside(a, principal=actor if policy.require_verified_identity else None)
+        me = _report_identity(a, policy, actor, inside)
+        summary = bound_haul.handoff(a.root, me, _tracker(a), a.reason, a.note)
+        print("stop — haul handoff requested", flush=True)
+        return _end_haul(a, me, summary)
+    except eph.Refused as error:
+        print(f"handoff refused: {error}", file=sys.stderr)
+        return REFUSED
+
+
+def _haul_challenger(a, cfg, policy, tracker, rec, following):
+    """Return the higher-ranked item and whether releasing this slot lets it start."""
+    from functools import cache
+    from types import SimpleNamespace
+    from . import ephemeral as eph, feed_check, recruit
+    from .priority_advisory import priority
+    from .protocols import rank_order
+
+    rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
+    with eph.lock(a.root):
+        live = eph.live_jobs(eph.records(a.root, strict=True))
+        queued = eph.tickets(a.root, strict=True)
+        others = [job for job in live if job["name"] != rec["name"]]
+        if len(others) + 1 != len(live) or any(not job.get("harness") for job in (*live, *queued)):
+            raise ValueError("pool occupancy UNKNOWN")
+        slots = recruit.free_slots(a.root, policy, live, queued)
+        released = recruit.free_slots(a.root, policy, others, queued)
+    held = {rec["item"], *rec["bound_members"]}
+    for job in (*live, *queued):
+        held.update(job.get("bound_members", ()))
+    rows = [row for row in rows if row["id"] not in held]
+    if not rows:
+        return None
+    item, target = tracker.show_with_comments(following["id"])
+    if item.id != following["id"] or target["id"] != item.id or item.priority is None:
+        raise ValueError("next rank unavailable")
+    target, = tracker.directive_rows([target])
+    forge_of, heads = _recruit_forge_reader(policy, cfg)
+    state = recruit.snapshot(a.root, rows, pr_heads=heads, focus=cfg.fleet.focus_epics,
+                             forge_token=_recruit_forge_token(policy, cfg), forge_of=forge_of,
+                             max_priority=policy.recruit_max_priority)
+    by_id = {row["id"]: row for row in [*rows, target]}
+    def order(row, level):
+        return (level, recruit.TIERS.index(recruit.tier(row, state.focus, by_id)),
+                rank_order(row.get("rank"), row.get("due_at"), row.get("created_at")))
+
+    rooms = eph.harness_rooms(policy, live, queued)
+    after = eph.harness_rooms(policy, others, queued)
+    free = None
+    admits = cache(_spawn_admits(a, cfg, rec["administrator"]))
+    for pick in recruit.rank(rows, state):
+        row = by_id[pick["item"]]
+        if order(row, pick["priority"]) >= order(target, item.priority):
+            continue
+        lanes = recruit.admitted_harnesses(admits, SimpleNamespace(**dict(row, priority=pick["priority"])))
+        if slots > 0 and any(rooms[h] > 0 for h in lanes):
+            free = free or (row["id"], False)
+        elif released > 0 and any(after[h] > 0 for h in lanes):
+            return row["id"], True
+    if free:
+        return free
+    if any(priority(r) is None or recruit.skip_reason(r, state) == "pr-unknown" for r in rows):
+        raise ValueError("pool eligibility UNKNOWN")
+
+
 def _cmd_spawn(a, *, recruitment=None) -> int:
     """`st agent spawn` — ephemeral, administrator-managed agents. Rules and the
     lifecycle are in ephemeral.py and docs/ephemeral-agents.md; this wires them
@@ -6125,29 +6224,29 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if a.report:
             # Migrated hosts require the verified job principal. Compatibility
             # mode retains the workspace/ancestry and matching-claim checks.
-            me = inside
-            claimed = os.environ.get("SHANTY_AGENT") or actor
-            if not me or (policy.require_verified_identity and actor != me) or not eph.is_ephemeral(a.root, me):
-                raise eph.Refused("--report requires its verified job identity" if policy.require_verified_identity
-                                  else "--report is run by an ephemeral agent from its own pane")
-            if claimed and claimed != me:
-                raise eph.Refused(f"this process runs inside {me}; it cannot report as {claimed}")
+            me = _report_identity(a, policy, actor, inside)
             if member:
                 from . import bound_haul
                 if a.dry_run or getattr(a, "summary_file", None) or (begin and a.verdict):
                     raise eph.Refused("use --begin-member or an inline member result")
                 tracker = _tracker(a)
                 with _declared_actor(tracker, me):
-                    print(bound_haul.record(a.root, me, tracker, _spawn_result_evidence(a),
-                                            _spawn_item_comment(a, actor=me),
-                                            member, begin, a.verdict, a.summary or ""))
+                    message, reason = bound_haul.record(
+                        a.root, me, tracker, _spawn_result_evidence(a), _spawn_item_comment(a, actor=me),
+                        member, begin, a.verdict, a.summary or "",
+                        lambda rec, row: _haul_challenger(a, cfg, policy, tracker, rec, row))
+                print(message, flush=True)
+                if reason:
+                    return _end_haul(a, me, message)
                 return OK
             if not a.verdict:
                 raise eph.Refused("--report needs --verdict")
             job = eph.read(a.root, me) or {}
-            if job.get("bound_haul") and a.verdict == "done":
+            if job.get("bound_haul"):
                 from . import bound_haul
-                if bound_haul.pending(job["bound_haul"]) or not bound_haul.completed(job):
+                if bound_haul.pending(job["bound_haul"]) and not job.get("bound_warned"):
+                    raise eph.Refused("finish eligible members or checkpoint with st haul handoff")
+                if a.verdict == "done" and (bound_haul.pending(job["bound_haul"]) or not bound_haul.completed(job)):
                     raise eph.Refused("finish eligible members before reporting the bound haul done")
             from . import job_tools
             try:
