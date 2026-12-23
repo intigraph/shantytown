@@ -259,21 +259,23 @@ def archive_pass(root, now: float, *, skip=frozenset(), dry_run: bool = False,
     records with settings still to retire this pass."""
     from . import ephemeral as eph
     deadline = time.monotonic() + budget_s
-    chosen = [r["name"] for r in eph.records(root)
+    chosen = [r["name"] for r in eph.records(root, ended=True)
               if r.get("name") not in skip and keep_reason(root, r, now) is None]
     if not chosen:
         return []
     if dry_run:
         return [f"ledger archive: would move {len(chosen)} finished records"]
     moved = 0
-    for name in chosen[:batch]:
-        if time.monotonic() >= deadline:
+    for name in chosen:
+        if moved >= batch or time.monotonic() >= deadline:
             break
         try:
             with eph.lock(root):
                 try:
-                    rec = eph._read_record(root, eph._path(root, name))
-                except FileNotFoundError:
+                    path = eph._path(root, name)
+                    rec = eph._read_ended(root, path, repair=True)
+                except eph._RECORD_ERRORS as error:
+                    eph._skip_record(path, error)
                     continue
                 if keep_reason(root, rec, now) is not None:
                     continue

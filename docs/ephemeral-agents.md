@@ -1462,6 +1462,13 @@ most eight trees per pass, least recently tried first, so trees that stay held
 go to the back instead of taking every pass. When free space is below the floor
 plus 80 GiB, the tend pass also reaps ended jobs' storage, prioritizing
 trees on the pressured filesystem and then the least recently tried.
+Before cleanup or archival, the controller checks each ended job against its
+ledger filename. For a valid, singly linked regular file owned by the current
+user, it removes legacy group and other write permissions through the open
+descriptor and reports the repair. It names and skips unsafe records without
+using a batch slot or touching their trees. Spawn admission still uses the
+disk reading after cleanup.
+
 Both the storage inventory and ended-job cleanup aim to restore 50 GiB
 above the admission floor plus 30 GiB for a measured 29.7 GiB build burst.
 For a 50 GiB floor, cleanup starts below 130 GiB and stops at 130 GiB.
