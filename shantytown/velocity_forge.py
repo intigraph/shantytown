@@ -70,6 +70,7 @@ class Provider:
     # Whether a page shorter than requested is the last one.
     short_page_ends = False
     pulls_filter = ""
+    pull_path = "pulls"
 
     def __init__(self, host: str, hosts: Iterable[str], get: Callable, budget: Budget):
         self.host, self.hosts = host, frozenset(h.lower() for h in hosts)
@@ -78,12 +79,15 @@ class Provider:
     def read(self, repo: str, tail: str = ""):
         timeout = self.budget.timeout()
         try:
-            return self._get(f"repos/{repo}{tail}", timeout=timeout)
+            result = self._get(f"repos/{repo}{tail}", timeout=timeout)
         except Exception as exc:  # noqa: BLE001 — never echo a forge error body
             self.budget.timeout()  # a request cut short by the deadline says so
             status = getattr(exc, "status", None)
             raise Unknown(f"{self.host}/{repo}: {self.forge} read failed "
                           f"({status or type(exc).__name__})") from None
+
+        self.budget.timeout()
+        return result
 
     def pages(self, repo: str, tail: str) -> list[dict]:
         """Every row of a listing, or Unknown; never a capped prefix.
@@ -118,6 +122,24 @@ class Provider:
             raise Unknown(f"{self.host}/{repo}: response names another repository")
         return url.path
 
+    def check_pull(self, repo: str, row: dict, number: int | None = None) -> None:
+        # GitHub links to its API from a web review. Forgejo uses web
+        # links for both fields. Neither link may contradict the other.
+        path = self.bound(repo, row)
+        prefix = f"/{repo}/{self.pull_path}/"
+        match = re.fullmatch(re.escape(prefix) + r"([1-9][0-9]*)(?:/files)?", path, re.I)
+        if not match or (number is not None and match[1] != str(number)):
+            raise Unknown(f"{self.host}/{repo}: pull request link mismatch")
+        if "pull_request_url" in row:
+            link = row["pull_request_url"]
+            url = urlsplit(link if isinstance(link, str) else "")
+            hosts, root = self.hosts, ""
+            if self.forge == "github":
+                hosts, root = {"api.github.com"}, "/repos"
+            expected = f"{root}/{repo}/pulls/{match[1]}"
+            if url.hostname not in hosts or url.path.lower() != expected.lower():
+                raise Unknown(f"{self.host}/{repo}: pull request URL mismatch")
+
     def identity(self, repo: str) -> None:
         """Prove the repository exists here. A quiet one has only empty lists."""
         info = self.read(repo)
@@ -145,7 +167,7 @@ class Provider:
             if not isinstance(pull, dict) or "merged_at" not in pull or type(
                     row.get("number")) is not int:
                 raise Unknown(f"{self.host}/{repo}: malformed pull request row")
-            self.bound(repo, row)
+            self.check_pull(repo, row, row["number"])
             if pull["merged_at"]:
                 merges.append(_stamp(pull["merged_at"]))
             if _stamp(row.get("updated_at")) > window:
@@ -160,8 +182,9 @@ class Provider:
         reviews = [(number, row) for number in active
                    for row in self.pages(repo, f"/pulls/{number}/reviews")
                    if row.get("state") not in _NOT_SUBMITTED]
-        comments += [(f"review:{row['id']}", _stamp(row.get("submitted_at")))
-                     for _number, row in reviews]
+        for number, row in reviews:
+            self.check_pull(repo, row, number)
+            comments.append((f"review:{row['id']}", _stamp(row.get("submitted_at"))))
         comments += [(f"inline:{row['id']}", _stamp(row.get("created_at")))
                      for row in self.inline_comments(repo, reviews, recent)]
         return repo_row(since, merges, comments, cutoff) | {"forge": self.forge,
@@ -175,7 +198,7 @@ class Provider:
                 or type(row.get("merged")) is not bool or not isinstance(base.get("ref"), str)
                 or str((base.get("repo") or {}).get("full_name")).lower() != repo.lower()):
             raise Unknown(f"{self.host}/{repo}#{number}: pull request identity unproved")
-        self.bound(repo, row)
+        self.check_pull(repo, row, number)
         if not row["merged"] or base["ref"] != "main":
             return None
         commit = row.get("merge_commit_sha")
@@ -186,12 +209,13 @@ class Provider:
 
 class GitHub(Provider):
     forge = "github"
+    pull_path = "pull"
     short_page_ends = True
 
     def inline_comments(self, repo, reviews, since):
         rows = self.pages(repo, f"/pulls/comments?sort=created&direction=asc&since={since}")
         for row in rows:
-            self.bound(repo, row)
+            self.check_pull(repo, row)
         return rows
 
 
@@ -218,6 +242,10 @@ class Forgejo(Provider):
             if not isinstance(rows, list) or len(rows) < count or not all(
                     isinstance(r, dict) and type(r.get("id")) is int for r in rows):
                 raise Unknown(f"{self.host}/{repo}#{number}: inline comments incomplete")
+            for row in rows:
+                self.check_pull(repo, row, number)
+                if row.get("pull_request_review_id", review["id"]) != review["id"]:
+                    raise Unknown(f"{self.host}/{repo}#{number}: inline review mismatch")
             out += rows
         return out
 

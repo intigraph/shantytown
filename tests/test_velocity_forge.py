@@ -90,12 +90,18 @@ class Forge:
             return {"number": pull["number"], "html_url": f"{web}/{word}/{pull['number']}",
                     "merged": bool(pull["merged"]), "merge_commit_sha": pull["commit"],
                     "base": {"ref": pull["base"], "repo": {"full_name": repo}}}
+        link = f"{web}/{word}/{pull['number']}"
+        target = (f"https://api.github.com/repos/{repo}/pulls/{pull['number']}"
+                  if self.host == GH else link)
         if len(tail) == 3:
             return [{"id": r["id"], "state": r["state"], "comments_count": len(r["inline"]),
+                     "html_url": f"{link}#review-{r['id']}", "pull_request_url": target,
                      "submitted_at": cv._iso(r["at"])} for r in pull["reviews"]]
         assert self.host != GH
         review = next(r for r in pull["reviews"] if r["id"] == int(tail[3]))
-        return [{"id": i, "created_at": cv._iso(t)} for i, t in review["inline"]]
+        return [{"id": i, "created_at": cv._iso(t), "html_url": f"{link}/files#comment-{i}",
+                 "pull_request_url": target, "pull_request_review_id": review["id"]}
+                for i, t in review["inline"]]
 
 
 def pull(number, *, merged=None, updated=None, commit=None, base="main", comments=(), reviews=()):
@@ -308,7 +314,7 @@ def test_job_links_keep_the_recorded_forge():
                rec("d", 4, "github", "o/declared"), rec("e", 5, "github"), rec("f", 5, "forgejo"),
                rec("g", 5)]
     assert cli._velocity_links(records, {"o/declared": "forgejo"}) == {
-        "a": {("forgejo", "o/r", 1)}, "b": {(None, "o/r", 2)},
+        "a": {("forgejo", "o/r", 1), (None, "o/r", 1)}, "b": {(None, "o/r", 2)},
         "c": {("forgejo", "o/declared", 3)}, "d": {(None, "o/declared", 4)},
         "e": {("github", "o/r", 5)}, "f": {("forgejo", "o/r", 5)}, "g": {(None, "o/r", 5)}}
 
@@ -395,7 +401,7 @@ def _pass(tmp_path, monkeypatch, world, *, signal_lost=False):
     monkeypatch.setattr(cli, "_tracker",
                         lambda a, **k: SimpleNamespace(stranded_read=lambda _id: dict(row)))
     monkeypatch.setattr(cli, "_priority_snapshot",
-                        lambda a: ([{"id": "w-1", "priority": 1, "assignee": "lead-a"}], []))
+                        lambda a, **kw: ([{"id": "w-1", "priority": 1, "assignee": "lead-a"}], []))
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {"base": 5})
     lead = SimpleNamespace(name="lead-a", role="lead", retired=False,
                            effective_roles=lambda: ("lead",))
@@ -434,3 +440,50 @@ def test_one_unreadable_forge_or_blind_governor_makes_the_pass_partial(tmp_path,
     census, _ = _pass(tmp_path, monkeypatch, world)
     assert census["complete"] is False and "repos" not in census
     assert "git.example/o/quiet" in census["why"]
+
+
+def test_legacy_link_cannot_borrow_another_items_forge(world):
+    world.gh.add("o/r", pull(5, merged=NOW, commit=A))
+    records = [{"item": "legacy", "repo": "o/r", "pr": 5},
+               {"item": "explicit", "repo": "o/r", "pr": 5, "forge": "github"}]
+    links = cli._velocity_links(records, {})
+    assert world.forges.merge_proof(links["explicit"]).whole_scope
+    assert world.forges.merge_proof(links["legacy"]).state == "unknown"
+    conflict = cli._velocity_links(records, {"o/r": "forgejo"})
+    assert world.forges.merge_proof(conflict["explicit"]).state == "unknown"
+
+
+@pytest.mark.parametrize("side,inline", [("gh", False), ("fj", False), ("fj", True)])
+@pytest.mark.parametrize("field,url", [
+    ("html_url", None),
+    ("html_url", "https://elsewhere.example/o/r/{word}/1"),
+    ("html_url", "https://{host}/other/o/r/{word}/1"),
+    ("html_url", "https://{host}/o/r/{word}/11"),
+    ("pull_request_url", "https://{api}/o/r/pulls/11"),
+])
+def test_foreign_review_or_inline_is_unknown(world, side, inline, field, url):
+    forge = getattr(world, side).add("o/r", pull(1, reviews=[review(2, NOW - 5, (3, NOW - 5))]))
+    entry = f"{forge.host}/o/r"
+    assert len(rows(world, entry)["o/r"]["comments"]) == 2
+    path = "repos/o/r/pulls/1/reviews" + ("/2/comments" if inline else "")
+    batch = forge(path, timeout=1)
+    batch[0][field] = url and url.format(host=forge.host, word="pull" if side == "gh" else "pulls",
+                                         api="api.github.com/repos" if side == "gh" else FJ)
+    forge.override = {path + (r"$" if inline else r"\?[^&]+&page=1$"): batch}
+    with pytest.raises(cv.Unknown, match="repository|mismatch"):
+        rows(world, entry)
+
+
+def test_late_success_cannot_prove_merge(world):
+    now = [0]
+    budget = vf.Budget(clock=lambda: now[0])
+    now[0] = 89
+    world.gh.add("o/r", pull(5, merged=NOW, commit=A))
+
+    def late(path, *, timeout):
+        assert timeout == 1
+        now[0] = 100
+        return world.gh(path, timeout=timeout)
+
+    with pytest.raises(cv.BudgetSpent):
+        vf.github(budget, get=late).merged_commit("o/r", 5)

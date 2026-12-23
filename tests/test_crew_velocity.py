@@ -503,7 +503,7 @@ def test_tend_binding_is_observe_only_and_governed(tmp_path, monkeypatch):
             writes.append((a, k))
     monkeypatch.setattr(cli, "_tracker", lambda a, **k: Tracker())
     monkeypatch.setattr(cli, "_priority_snapshot",
-                        lambda a: ([{"id": "w-1", "priority": 1, "assignee": "owen"}], []))
+                        lambda a, **kw: ([{"id": "w-1", "priority": 1, "assignee": "owen"}], []))
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {"base": 5})
     monkeypatch.setattr(vf.Forges, "repo_events",
                         lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
@@ -571,7 +571,7 @@ def _bind(tmp_path, monkeypatch, tracker, *, close_stale, live=(), accepted=()):
     monkeypatch.setattr(eph, "live", lambda root: [dict(r) for r in live])
     monkeypatch.setattr(cli, "_tracker", lambda a, **k: tracker)
     monkeypatch.setattr(cli, "_priority_snapshot",
-                        lambda a: ([{"id": "w-1", "priority": 0, "assignee": "lead-a"}], []))
+                        lambda a, **kw: ([{"id": "w-1", "priority": 0, "assignee": "lead-a"}], []))
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
     monkeypatch.setattr(vf.Forges, "repo_events",
                         lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
@@ -868,3 +868,46 @@ def test_sd_open_children_requires_every_parent_for_exact_counts(monkeypatch):
     assert partial.at_least() == {"e-1": 0}
     with pytest.raises(PartialAnswer):
         partial.exact()
+
+
+@pytest.mark.parametrize("late", ["children", "item", "publication"])
+def test_tracker_deadline_invalidates_success(tmp_path, monkeypatch, late):
+    now = [0]
+    budget = vf.Budget(clock=lambda: now[0])
+    monkeypatch.setattr(vf, "Budget", lambda: budget)
+    now[0] = 89
+    seen = []
+
+    class Tracker(SeedsLike):
+        timeout = 20
+
+        def open_children(self, parents):
+            seen.append(("children", self.timeout))
+            if late == "children":
+                now[0] = 100
+            return self
+
+        def exact(self):
+            return {"w-1": 0}
+
+        def stranded_read(self, item_id):
+            seen.append(("item", self.timeout))
+            if late == "item":
+                now[0] = 100
+            return super().stranded_read(item_id)
+
+    original = cv.census
+
+    def build(**kwargs):
+        data = original(**kwargs)
+        if late == "publication":
+            now[0] = 100
+        return data
+
+    monkeypatch.setattr(cv, "census", build)
+    tracker = Tracker(True)
+    result = _bind(tmp_path, monkeypatch, tracker, close_stale=late != "publication")
+    assert seen == ([("children", 1)] if late == "children" else [("children", 1), ("item", 1)])
+    assert not tracker.closes
+    assert result["complete"] is False and "budget" in result["why"]
+    assert not (tmp_path / "velocity" / "idle.json").exists()

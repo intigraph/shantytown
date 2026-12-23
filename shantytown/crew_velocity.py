@@ -339,6 +339,7 @@ class StaleReady:
     fences_children: bool = False
     log: Callable[[str], None] = lambda _msg: None
     scope_accepted: Callable[[ItemRead, MergeProof], bool] | None = None
+    check_budget: Callable = lambda: None
     _state: dict = field(default_factory=dict, init=False)
 
     def __post_init__(self):
@@ -463,10 +464,14 @@ class StaleReady:
         body, fence = close_body(proof), item.revision
         # Record the intent BEFORE the write: a crash after the send must make
         # the next pass read back, never send a second close.
+        self.check_budget()
         self._state[item_id] = dict(record, state="closing", body=body, fence=fence)
         self._save()
         try:
             self.close(item_id, body, fence, item.closed_children)
+        except BudgetSpent:
+            # Preserve the intent for read-back if the send outlasted the pass.
+            raise
         except CloseConflict:
             # The item moved after our read. A previous pass may have closed it.
             after = self._landed(item_id, body, fence)
@@ -550,6 +555,7 @@ class Sources:
     repo_events: Callable[[object, int], dict]  # (source, cutoff) -> row
     repos: Callable[[], dict]           # -> {census name: source}
     stale: Callable[[list], dict]       # ready rows -> stale counts
+    check_budget: Callable = lambda: None
 
 
 def tend_callback(root: Path, census_path: Path, sources: Sources, *,
@@ -579,6 +585,7 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
             inventory.values(), lambda source: sources.repo_events(source, stamp))))
         data = census(timestamp=stamp, lanes=lanes, ready=ready_priority(rows),
                       idle=idle, repos=repos, stale=sources.stale(rows))
+        sources.check_budget()
     except Exception as exc:  # noqa: BLE001 — partial reads invalidate the pass
         why = str(exc) if isinstance(exc, Unknown) else type(exc).__name__
         return f"census PARTIAL ({why}); " + publish(census_path, partial(stamp, why),

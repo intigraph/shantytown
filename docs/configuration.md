@@ -1068,8 +1068,9 @@ A count that disagrees with the full item read leaves that candidate unverified.
 
 A stale-ready candidate is a ready item with a PR recorded by one of its jobs.
 The PR is read from the forge the job recorded. An older record without one
-takes it from `[ephemeral.forge_by_repo]` or another job's record of the same
-PR; otherwise, or when the two disagree, the item is `unverified`.
+requires an explicit `[ephemeral.forge_by_repo]` mapping. A missing mapping for
+a legacy link or a conflict with the recorded forge leaves the item `unverified`.
+Another job with the same repository and PR number cannot supply the forge.
 Every linked PR must have merged into `main` with an exact merge commit.
 A partial merge remains `unverified`. A design or implementation PR alone
 cannot prove that pending decisions or operational acceptance are complete.

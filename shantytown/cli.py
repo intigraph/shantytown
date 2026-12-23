@@ -14356,9 +14356,9 @@ def _go_on_host(a, note: str | None, *, recipient=None) -> int | None:
     return CANNOT_TELL
 
 
-def _priority_snapshot(a):
+def _priority_snapshot(a, *, tracker=None):
     from .br import BrTracker, ready, in_progress
-    trk = _tracker(a)
+    trk = _tracker(a) if tracker is None else tracker
     if isinstance(trk, BrTracker):
         return ready(trk), in_progress(trk)
     if isinstance(trk, FilesTracker):
@@ -21565,19 +21565,14 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
 def _velocity_links(records, forge_by_repo) -> dict:
     """{item: {(forge, repo, pr)}} from job records, forge None when unproven.
 
-    Older records name no forge. The same PR on another record, or the
-    operator's forge_by_repo entry, says which one; the owner/name alone does not.
+    A matching repository and PR number on another job cannot identify a
+    legacy link, even when both jobs worked on the same item.
     """
-    records = list(records)
-    known = {}
-    for rec in records:
-        if rec.get("forge"):
-            known.setdefault((rec["repo"], rec["pr"]), set()).add(rec["forge"])
     links = {}
     for rec in records:
-        repo, declared = rec["repo"], forge_by_repo.get(rec["repo"])
-        seen = known.get((repo, rec["pr"]), set())
-        forge = rec.get("forge") or declared or (next(iter(seen)) if len(seen) == 1 else None)
+        repo = rec["repo"]
+        declared = forge_by_repo.get(repo)
+        forge = rec.get("forge") or declared
         if declared and forge != declared:
             forge = None
         links.setdefault(rec["item"], set()).add((forge, repo, rec["pr"]))
@@ -21619,8 +21614,21 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
 
     snapshot = {}
 
+    tracker = _tracker(a)
+
+    def tracker_call(operation, *args, **kwargs):
+        # This pass owns its tracker. Remote backends use its timeout for
+        # both projection queries and subprocesses.
+        remaining = budget.timeout()
+        if hasattr(tracker, "timeout"):
+            tracker.timeout = min(tracker.timeout, remaining)
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            budget.timeout()
+
     def ready_rows():
-        snapshot["rows"] = list(_priority_snapshot(a)[0])
+        snapshot["rows"] = list(tracker_call(_priority_snapshot, a, tracker=tracker)[0])
         return snapshot["rows"]
 
     def leads():
@@ -21630,7 +21638,6 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
         return cv.lead_observations(names, snapshot["rows"], records,
                                     {r.get("name") for r in live})
 
-    tracker = _tracker(a)
     full_read = getattr(tracker, "stranded_read", None)
 
     def read_item(item_id):
@@ -21674,13 +21681,14 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
         counts = None
         if callable(lookup) and candidates:
             try:
-                counts = lookup(candidates).exact()
+                counts = tracker_call(lookup, candidates).exact()
+            except cv.BudgetSpent:
+                raise
             except Exception:  # An unavailable projection proves no child counts.
                 counts = {}
 
         def read(item_id):
-            budget.timeout()
-            item = read_item(item_id)
+            item = tracker_call(read_item, item_id)
             # A partial graph read must never corroborate an empty show row.
             # The transaction still checks exact membership at write time.
             if counts is not None:
@@ -21691,9 +21699,9 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
 
         checker = cv.StaleReady(
             root / "velocity" / "stale-ready.json", read, proof,
-            scope_accepted=scope_accepted,
-            close=(lambda item_id, body, fence, children: closer(
-                item_id, revision=fence, comment=body, closed_children=children))
+            scope_accepted=scope_accepted, check_budget=budget.timeout,
+            close=(lambda item_id, body, fence, children: tracker_call(
+                closer, item_id, revision=fence, comment=body, closed_children=children))
             if callable(closer) else None,
             fences_children=getattr(tracker, "close_fence_covers_children", False) is True,
             log=lambda msg: print(f"  {msg}", file=sys.stderr))
@@ -21701,7 +21709,8 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
 
     sources = cv.Sources(lanes=lanes, ready_rows=ready_rows, leads=leads,
                          repo_events=forges.repo_events,
-                         repos=lambda: forges.inventory(cfg.velocity_repos), stale=stale)
+                         repos=lambda: forges.inventory(cfg.velocity_repos), stale=stale,
+                         check_budget=budget.timeout)
     return "crew velocity: " + cv.tend_callback(root, Path(cfg.velocity_census), sources,
                                                 writer=cfg.velocity_writer or None)
 

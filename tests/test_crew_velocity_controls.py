@@ -84,7 +84,7 @@ def _binding(tmp_path, monkeypatch, tracker, toml=""):
     monkeypatch.setattr(eph, "live", lambda root: [])
     monkeypatch.setattr(cli, "_tracker", lambda a, **k: tracker)
     monkeypatch.setattr(cli, "_priority_snapshot",
-                        lambda a: ([{"id": "w-1", "priority": 1, "assignee": "lead-a"}], []))
+                        lambda a, **kw: ([{"id": "w-1", "priority": 1, "assignee": "lead-a"}], []))
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {"base": 0})
     monkeypatch.setattr(vf.Forges, "repo_events",
                         lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
