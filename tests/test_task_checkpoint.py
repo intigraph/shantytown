@@ -245,7 +245,10 @@ def test_timeout_publication_receives_declared_job_credentials(source, monkeypat
     assert 'synthetic-job-token' not in json.dumps(saved)
 
 
-@pytest.mark.parametrize('item', [None, '', 'invalid', 'project-one two', 42])
+@pytest.mark.parametrize('item', [None, '', 'invalid', 'project-one two', 42,
+                                  'project-', 'project--one', 'project-one-', '-project-one',
+                                  'project-one-.2', 'project-one-two.', 'project-one-two\n',
+                                  'project-one/two-three'])
 def test_checkpoint_rejects_invalid_item_before_io(source, monkeypatch, item):
     _, ws, rec = source
     head = git(ws, 'rev-parse', 'HEAD')
@@ -260,7 +263,7 @@ SUMMARY = 'Finished the module change; focused tests pass.'
 
 @pytest.mark.parametrize('forge', ['github', 'forgejo'])
 @pytest.mark.parametrize('ending', [False, True])
-@pytest.mark.parametrize('item', ['project-new', 'project-new.2'])
+@pytest.mark.parametrize('item', ['project-new', 'project-new.2', 'project-docs-page-2sv'])
 @pytest.mark.parametrize('fault', [None, 'existing', 'auth', 'forbidden', 'rate', 'transport', 'malformed', 'base', 'origin', 'repo', 'changed', 'lost'])
 def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monkeypatch, forge, ending, item, fault, guard_case=None, done=False, untracked_instructions=False):
     import json
