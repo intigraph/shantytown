@@ -1750,8 +1750,8 @@ Use positive whole seconds at or below the service's `--max-ttl`. The broker
 does not advertise this limit. Invalid values refuse broker job planning.
 
 At launch, st caps the effective lifetime after profile, global, job and
-repository overrides. Shorter limits still win and zero (unlimited) takes
-the broker maximum. The ledger deadline and capability expiry both count
+repository overrides. Shorter limits still win and zero takes the lower of
+the broker and controller ceilings. The ledger deadline and capability expiry both count
 from reservation, including startup time. Stop hooks and reap enforce that
 deadline. Changing the setting does not extend existing runs. A refusal stays on the
 ledger and never selects a crew key. The job token cannot sign a separate
@@ -3583,6 +3583,41 @@ ticket cannot launch. Zero `max_turns` disables the turn limit.
 Existing jobs retain their recorded limits. Context limits,
 usage governor controls, dead-pane detection and unanswered approval detection
 remain active. Dream jobs retain their separate admission bounds.
+
+### Terminal evidence verification
+
+A controller can require a trusted verifier for task jobs on an exact item.
+For example, set the following in controller configuration with an absolute
+Unix end time in seconds.
+
+```toml
+[ephemeral.terminal_verifiers."sample-1"]
+adapter = "verify.py"
+spec = "sample.json"
+end = 1900000000
+```
+
+The deadline also respects `end`. The controller freezes this selection at
+reservation. Other items and job types need no adapter or spec. Install the
+standalone Python adapter in `/usr/local/libexec/shantytown/` with root-owned
+parents and no group or other write access. Keep the spec in the controller's
+`terminal-specs/` directory outside job workspaces. Both names are basenames.
+The adapter must treat evidence as data, support idempotent replay and inspect
+the recorded result and reconciliation request while the job is still
+`ending`. After pane termination and before worktree cleanup, the controller
+runs the adapter with isolated Python, a minimal environment and arguments
+`terminal --ledger-root <root>/ephemeral --job <name> --spec <absolute-path>`.
+
+Only exit 0 permits disposal. Exit 2 records a flag for operator investigation.
+Exit 3 conflicts with the configured scope. Exit 4 is pending. Missing inputs,
+scope changes, timeouts after 30 seconds and unknown exits also retain the
+workspace and slot. Existing reap passes retry unresolved checks. A recorded
+flag or successful verification for the same result is reused. A scoped
+launch with uncertain delivery ends as a failure for verification instead
+of discarding its workspace and starting over. Verification does not close
+the work item. Before rollback, reconcile retained cases and finish scoped
+jobs with the verifier installed. Then remove the configuration and revert
+the controller change.
 
 On task endings, including dead panes, stalled launches, timeouts and unanswered
 approval prompts, the controller attempts a source WIP commit and draft publication

@@ -5290,6 +5290,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     rec = read(root, name)
     if rec is None:
         raise Refused(f"no ledger entry for {name}")
+    if "terminal_scope" in rec and requeue is not None:
+        raise Refused("scoped launch requires a terminal result before disposal")
     if requeue is not None:
         # Keep the slot and item claimed until the ticket replaces the
         # reservation. An uncertain stop must never become a failed result.
@@ -5312,11 +5314,14 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     with mutation(root):
         card.unlink(missing_ok=True)
     # st's own per-agent runtime state (the published plate) under crew/<name>/.
-    shutil.rmtree(Path(root) / "crew" / name, ignore_errors=True)
+    if "terminal_scope" not in rec:
+        shutil.rmtree(Path(root) / "crew" / name, ignore_errors=True)
     try:
         kill_session(f"st-{name}")
     except Exception:  # noqa: BLE001 — an already-dead session is the goal state
         pass
+    if "terminal_scope" in rec and (session_exists is None or session_exists(f"st-{name}") is not False):
+        raise Refused("scoped job termination unproven; evidence retained")
     if requeue is not None and (session_exists is None or session_exists(f"st-{name}")):
         raise Refused("failed launch teardown is unproved; no replacement queued")
     # The report ends the run from inside the job's pane, after the result is
@@ -5341,6 +5346,12 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if snapshot.get("state") in (LAUNCHING, LIVE):
                 snapshot["state"] = ENDING
                 write(root, snapshot)
+        if "terminal_scope" in snapshot:
+            if snapshot["state"] == DONE:
+                return snapshot
+            from .terminal_verification import verify
+            verify(root, snapshot)
+            shutil.rmtree(Path(root) / "crew" / name, ignore_errors=True)
         # Freeze before waiting for a concurrent create. A snapshot taken
         # before the run lock can miss a capability still being registered.
         _destroy_run(root, name)
@@ -5505,7 +5516,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
 def detached_teardown(root, name: str, delay: float = 2.0) -> None:
     """Teardown from INSIDE the agent's own pane kills the process running it,
     so it runs in its own session, after this command has printed and exited."""
-    subprocess.Popen([sys.executable, "-m", "shantytown.ephemeral", "teardown",
+    subprocess.Popen([sys.executable, "-I", "-m", "shantytown.ephemeral", "teardown",
                       "--root", str(root), "--delay", str(delay), name],
                      start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -5891,7 +5902,7 @@ def main(argv: list[str] | None = None) -> int:
         time.sleep(a.delay)
     from .tmux import Tmux, declared_socket
     panes = Tmux(socket=declared_socket(a.root))
-    teardown(a.root, a.name, kill_session=panes.kill_session)
+    teardown(a.root, a.name, kill_session=panes.kill_session, session_exists=panes.job_alive)
     # The report path's slot frees HERE, after the pane is gone (aegis-cui).
     account_slot_released(a.root, source=a.name)
     return 0

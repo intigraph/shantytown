@@ -5867,7 +5867,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
         if detached:
             eph.detached_teardown(a.root, n)
         else:
-            eph.teardown(a.root, n, kill_session=kill)
+            eph.teardown(a.root, n, kill_session=kill, session_exists=getattr(panes, "job_alive", None))
     rec = eph.read(a.root, name)
     if rec is None:
         raise eph.Refused(f"no ephemeral job named {name}")
@@ -7283,6 +7283,10 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
     from . import ephemeral as eph
     panes = _panes(a)
     name = rec["name"]
+    if "terminal_scope" in rec:
+        # Even an uncertain delivery may have produced evidence in this tree.
+        _spawn_end(a, name, "failed", why, "launch failed", detached=False)
+        return REFUSED
     priority = a.priority
     if priority is None:
         try:
