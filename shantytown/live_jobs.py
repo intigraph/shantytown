@@ -11,6 +11,7 @@ no expiry, and a job it cannot describe is left out.
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from pathlib import Path
@@ -26,6 +27,19 @@ _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 class Unknown(ValueError):
     """What the pool holds could not be established."""
+
+
+def _unique(pairs):
+    # A plain load keeps the last of two values, so a second "state" could hide a holder.
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise Unknown("repeated field")
+    return obj
+
+
+def _read(root, path):
+    with eph._open_record(root, path) as (stream, _meta):
+        return json.load(stream, object_pairs_hook=_unique)
 
 
 def _names(repo: str, forge: str, aliases) -> list[str]:
@@ -53,15 +67,19 @@ def _rows(rec: dict, state: str, aliases) -> list[dict]:
     if members and not items:
         raise Unknown("haul item missing")
     repo, forge = rec.get("repo"), rec.get("forge")
-    if repo is not None and (not isinstance(repo, str) or not _REPO.fullmatch(repo) or forge not in FORGES):
-        raise Unknown("repository or forge unreadable")
+    if forge is not None and (not isinstance(forge, str) or forge not in FORGES):
+        raise Unknown("forge unreadable")
+    if repo is not None and (not isinstance(repo, str) or not _REPO.fullmatch(repo) or forge is None):
+        raise Unknown("repository or its forge unreadable")
     published = rec.get("publication")
     if published is not None and not isinstance(published, dict):
         raise Unknown("publication unreadable")
     # A job launched without a PR can publish one while it runs.
-    prs = {n for n in (rec.get("pr"), (published or {}).get("pr")) if n is not None}
-    if not all(type(n) is int and n > 0 for n in prs) or (prs and repo is None):
+    # Check each value before the set: it needs hashable members, and True == 1.
+    raw = [n for n in (rec.get("pr"), (published or {}).get("pr")) if n is not None]
+    if not all(type(n) is int and n > 0 for n in raw) or (raw and repo is None):
         raise Unknown("PR unreadable")
+    prs = set(raw)
     if not prs and not items:
         raise Unknown("holds neither an item nor a PR")
     named = {"item": items[0]} if items else {}
@@ -85,7 +103,7 @@ def _held(root, aliases) -> list[dict]:
             if path.name.endswith(eph.BINDING_SUFFIX):
                 continue
             try:
-                rec = eph._read_record(root, path)
+                rec = _read(root, path)
                 if not isinstance(rec, dict):
                     raise Unknown("not a record")
                 if rec.get("state") in idle:
@@ -93,7 +111,7 @@ def _held(root, aliases) -> list[dict]:
                 if rec.get("state") not in holding or rec.get(identity) != path.stem:
                     raise Unknown("state or identity unreadable")
                 out += [row for row in _rows(rec, state, aliases) if row not in out]
-            except eph._RECORD_ERRORS as error:
+            except Exception as error:  # noqa: BLE001 - whatever went wrong, this record is unknown
                 why = str(error) if isinstance(error, Unknown) else type(error).__name__
                 raise Unknown(f"{path.name}: {why}") from error
     return out

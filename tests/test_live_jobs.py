@@ -107,6 +107,63 @@ def test_one_ambiguous_holder_makes_the_snapshot_incomplete(root, fields, queued
     assert (doc["complete"], doc["jobs"]) == (False, []) and why
 
 
+INVALID = [[], {}, "7", 7.0, True, False, 0, -7]
+
+
+@pytest.mark.parametrize("fields, reason", [
+    *[(dict(repo="o/n", pr=bad), "PR") for bad in INVALID],
+    *[(dict(repo="o/n", pr=None, publication=dict(pr=bad)), "PR") for bad in INVALID],
+    # True == 1, so a set would keep one of the two and hide the other.
+    (dict(repo="o/n", pr=1, publication=dict(pr=True)), "PR"),
+    (dict(repo="o/n", pr=True, publication=dict(pr=1)), "PR"),
+    *[(dict(repo=repo, pr=pr, forge=bad), "forge") for bad in ([], {}, 1, True, "", "gitlab")
+      for repo, pr in (("o/n", 7), (None, None))],
+    *[(dict(repo=bad), "repository") for bad in ([], {}, True, "")],
+    *[(dict(item=bad), "item") for bad in ([], {}, True)],
+    *[(dict(bound_members=bad), "haul") for bad in ({}, None, True)],
+    *[(dict(bound_members=[bad]), "item") for bad in ([], {}, None)],
+    *[(dict(publication=bad), "publication") for bad in ([], "", False)],
+    *[(dict(state=bad), "state") for bad in ([], {}, True)],
+])
+@pytest.mark.parametrize("queued", [False, True])
+def test_a_field_of_the_wrong_type_is_named_and_incomplete(root, fields, reason, queued):
+    if queued:
+        eph.enqueue(root, ticket(root) | fields)
+    else:
+        rec = _rec(root)
+        eph._path(root, rec["name"]).write_text(json.dumps(rec | fields))
+    doc, why = read(root)
+    assert (doc["complete"], doc["jobs"]) == (False, []) and reason in why and "unreadable" in why
+
+
+def duplicate(path, extra):
+    """Append raw JSON fields, which may repeat a key, to a stored object."""
+    path.write_text(path.read_text().rstrip().removesuffix("}") + f", {extra}}}")
+
+
+@pytest.mark.parametrize("extra", [
+    '"state": "done"', '"state": "live"', '"pr": 8', '"item": "it-2"', '"repo": "o/other"', '"forge": "forgejo"',
+    '"new": {"pr": 7, "pr": 8}', '"new": [{"deep": {"a": 1, "a": 1}}]',
+])
+@pytest.mark.parametrize("held", ["job", "queued", "ended"])
+def test_a_repeated_field_never_hides_a_holder(root, extra, held):
+    if held == "queued":
+        path = eph._ticket_path(root, ticket(root, repo="o/n", pr=7)["id"])
+    else:
+        path = eph._path(root, _rec(root, repo="o/n", pr=7, state=eph.DONE if held == "ended" else eph.LIVE)["name"])
+    assert read(root)[1] is None
+    duplicate(path, extra)
+    doc, why = read(root)
+    assert (doc["complete"], doc["jobs"]) == (False, []) and "repeated field" in why
+
+
+def test_an_unforeseen_record_error_is_incomplete_not_a_crash(root, monkeypatch):
+    _rec(root)
+    monkeypatch.setattr(lj, "_rows", lambda *a: (_ for _ in ()).throw(TypeError("shape")))
+    doc, why = read(root)
+    assert doc["complete"] is False and "TypeError" in why
+
+
 @pytest.mark.parametrize("where", ["eph-task-abcdef", "queue/q-0123456789ab"])
 @pytest.mark.parametrize("content", ["{", "[]", '{"state": "live", "name": "eph-task-000000"}', None])
 def test_an_unreadable_record_makes_the_snapshot_incomplete(root, where, content):
@@ -199,13 +256,18 @@ def test_command_replaces_the_file_privately_and_changes_nothing_else(store, tmp
     assert not (tmp_path / "no.json").exists()
 
 
-@pytest.mark.parametrize("broken", ["record", "config", "ledger"])
+@pytest.mark.parametrize("broken", ["record", "config", "ledger", "repeated", "pr"])
 def test_command_replaces_an_earlier_success_with_incomplete(store, tmp_path, broken):
     root, _panes, _launched = store
-    _rec(root, repo="o/n", pr=7)
+    rec = _rec(root, repo="o/n", pr=7, state=eph.LIVE)
+    path = eph._path(root, rec["name"])
     out = tmp_path / "live.json"
     assert _st(root, "--live-jobs", str(out)) == cli.OK
-    if broken == "record":
+    if broken == "repeated":
+        duplicate(path, '"state": "done"')
+    elif broken == "pr":
+        path.write_text(json.dumps(rec | dict(pr=[])))
+    elif broken == "record":
         (root / "ephemeral" / "eph-task-abcdef.json").write_text("{")
     elif broken == "ledger":
         (root / "ephemeral").rename(root / "moved")
