@@ -331,7 +331,8 @@ def claimed(root, recs=None, queued=None) -> set:
 def _finished_tasks(recs):
     for rec in recs:
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
-        if eph.launch_requeued(result):
+        # A read-only "done" would retire the item's own unfinished work for good.
+        if eph.launch_requeued(result) or rec.get("read_only"):
             continue
         ended = rec.get("ended_at")
         if (rec.get("job") == "task" and rec.get("item") and rec.get("state") == eph.DONE
