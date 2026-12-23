@@ -74,6 +74,9 @@ def _custody(directory, name, job, pane_alive, now):
         return 'active-or-inflight', None
     if 'submission_unverified' in record or record.get('retain_submission_traces'):
         return 'incident-retained', None
+    from .terminal_verification import finalized
+    if not finalized(record):
+        return 'final-verification-pending', None
     stamps = [record.get(key) for key in ('ended_at', 'torn_down_at')]
     if any(type(v) not in (float, int) or not math.isfinite(v) or not 0 < v <= now
            for v in stamps):

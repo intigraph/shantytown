@@ -166,6 +166,10 @@ def keep_reason(root, rec: dict, now: float) -> str | None:
     mini = rec.get("mini_outcome") if isinstance(rec.get("mini_outcome"), dict) else {}
     if rec.get("mini") and mini.get("phase") != "retired":
         return "mini not retired"
+    from .terminal_verification import finalized
+    if not finalized(rec):
+        # Reap retries the final check from the hot directory only.
+        return "final terminal verification pending"
     outbox = rec.get("terminal_reconciliation")
     if isinstance(outbox, dict) and outbox.get("state") in ("pending", "unknown"):
         return "terminal reconciliation pending"

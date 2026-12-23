@@ -79,7 +79,7 @@ def test_verification_precedes_cleanup_and_survives_crash(root, monkeypatch, cau
         teardown(root, name)
     assert teardown(root, name)["state"] == eph.DONE
     assert teardown(root, name)["state"] == eph.DONE
-    assert calls == ["verify", "cleanup", "cleanup"]
+    assert calls == ["verify", "cleanup", "cleanup", "verify"]
 
 
 @pytest.mark.parametrize("code,state", [(0, "verified"), (2, "flagged"), (3, "not-admitted"),
@@ -103,7 +103,7 @@ assert "UNRELATED_SECRET" not in os.environ
 assert sys.argv[1:] == ["terminal", "--ledger-root", "{root}/ephemeral",
                        "--job", "{name}", "--spec", "{spec}"]
 row = json.loads(Path(sys.argv[3], sys.argv[5] + ".json").read_text())
-assert row["state"] == "ending" and row["result"] == row["terminal_reconciliation"]["result"]
+assert row["state"] in ("ending", "done") and row["result"] == row["terminal_reconciliation"]["result"]
 Path("{root}/called").touch()
 sys.exit({code})
 """)
@@ -177,7 +177,8 @@ def test_expiry_calls_verifier_before_disposal_and_replays_pending(root, monkeyp
     assert eph.read(root, name)["terminal_verification"]["state"] == "pending"
     eph.reap(root, now=1201, pane_alive=lambda _: False, end=end)
     assert eph.read(root, name)["state"] == eph.DONE
-    assert len(calls) == 2 and calls[0] == calls[1]
+    # Pending, verified, then the final check, all bound to one result.
+    assert len(calls) == 3 and len(set(calls)) == 1
 
 
 def test_worktree_adapter_symlink_is_never_executed(root, monkeypatch):
@@ -206,3 +207,127 @@ def test_flag_replay_and_scope_removal_retain_evidence(root, monkeypatch):
     monkeypatch.setattr(tv, "_invoke", lambda *_: pytest.fail("duplicate flag"))
     with pytest.raises(eph.Refused, match="flagged"):
         teardown(root, name)
+
+
+PHASED = """
+import json, sys
+from pathlib import Path
+row = json.loads(Path(sys.argv[3], sys.argv[5] + ".json").read_text())
+proof = Path(row["workspace"], "proof")
+with open("{root}/phases", "a") as log:
+    log.write(row["state"] + "\\n")
+if row["state"] == "ending":
+    sys.exit(0 if proof.exists() else 4)
+receipt = row["terminal_verification"]
+clean = row.get("torn_down_at") and row["external_cleanup"] == []
+sys.exit(0 if receipt["state"] == "verified" and not proof.exists() and clean else 4)
+"""
+
+
+@pytest.fixture
+def phased(root, monkeypatch):
+    """A real subprocess adapter that needs the proof first and the teardown second."""
+    adapters = root / "adapters"
+    adapters.mkdir()
+    (adapters / "check.py").write_text(PHASED.format(root=root))
+    (root / "terminal-specs").mkdir()
+    (root / "terminal-specs" / "sample.json").write_text("{}")
+    monkeypatch.setattr(tv, "ADAPTERS", adapters)
+    monkeypatch.setattr(tv, "_trusted", lambda _: True)
+    leftovers = []
+
+    def cleanup(root, name, rec, **kwargs):
+        (root / "work" / "proof").unlink()
+        (root / "work").rmdir()
+        return {"external_cleanup": list(leftovers)}
+    monkeypatch.setattr(eph, "_teardown_io", cleanup)
+    (root / "work").mkdir()
+    (root / "work" / "proof").touch()
+
+    def start(cause):
+        name = ended(root, cause)
+        rec = eph.read(root, name)
+        rec["workspace"] = str(root / "work")
+        eph.write(root, rec)
+        return name
+    return start, leftovers, lambda: (root / "phases").read_text().split()
+
+
+@pytest.mark.parametrize("cause", ["report", "timeout"])
+def test_proof_then_teardown_evidence_and_replay(root, phased, cause):
+    start, _, phases = phased
+    name = start(cause)
+    rec = teardown(root, name)
+    assert rec["state"] == eph.DONE and tv.finalized(rec)
+    assert rec["terminal_verification"]["state"] == "verified"
+    assert rec["terminal_finalization"]["binding"]["torn_down_at"] == rec["torn_down_at"]
+    assert teardown(root, name) == rec
+    eph.reap(root, now=1300, pane_alive=lambda _: False,
+             end=lambda *_: pytest.fail("finalized job replayed"))
+    assert phases() == ["ending", "done"]
+
+
+def test_unclean_teardown_is_not_released(root, phased):
+    from shantytown import ephemeral_archive, submission_trace_retention, terminal_reconciliation
+    start, leftovers, phases = phased
+    leftovers.append({"reason": "cleanup unknown"})
+    name = start("report")
+    with pytest.raises(eph.Refused, match="finalization pending"):
+        teardown(root, name)
+    rec = eph.read(root, name)
+    assert rec["state"] == eph.DONE and not tv.finalized(rec)
+    assert "final terminal" in ephemeral_archive.keep_reason(root, rec, 10**10)
+    (root / "ephemeral" / "reconciliation-enabled").write_text("v1\n")
+    assert terminal_reconciliation.consume(root, name, None) == "final-verification-pending"
+    import os
+    directory = os.open(root / "ephemeral", os.O_RDONLY)
+    try:
+        assert submission_trace_retention._custody(
+            directory, name, name, lambda _: False, 10**10)[0] == "final-verification-pending"
+    finally:
+        os.close(directory)
+    # Reap replays the final check only; disposal would fail on the absent proof.
+    rec["external_cleanup"] = []
+    eph.write(root, rec)
+    lines = eph.reap(root, now=1300, pane_alive=lambda _: False,
+                     end=lambda name, *_: teardown(root, name))
+    assert any("final terminal verification pending" in line for line in lines)
+    assert tv.finalized(eph.read(root, name))
+    assert phases() == ["ending", "done", "done"]
+
+
+def test_crash_before_finalization_is_recovered(root, phased, monkeypatch):
+    start, _, phases = phased
+    name = start("report")
+    real = tv.finalize
+    def crash(*_):
+        raise OSError("interrupted")
+    monkeypatch.setattr(tv, "finalize", crash)
+    with pytest.raises(OSError, match="interrupted"):
+        teardown(root, name)
+    monkeypatch.setattr(tv, "finalize", real)
+    assert eph.read(root, name)["state"] == eph.DONE
+    assert tv.finalized(teardown(root, name))
+    assert phases() == ["ending", "done"]
+
+
+def test_final_check_needs_the_pre_disposal_receipt(root, phased):
+    start, _, phases = phased
+    name = start("report")
+    rec = eph.read(root, name)
+    rec.update(state=eph.DONE, torn_down_at=1150)
+    eph.write(root, rec)
+    with pytest.raises(eph.Refused, match="pre-disposal receipt"):
+        teardown(root, name)
+    assert not (root / "phases").exists()
+
+
+def test_adapter_that_only_accepts_done_never_loses_its_workspace(root, phased):
+    start, _, _ = phased
+    (root / "adapters" / "check.py").write_text(
+        PHASED.format(root=root).replace("0 if proof.exists() else 4", "4"))
+    name = start("report")
+    with pytest.raises(eph.Refused, match="verification pending"):
+        teardown(root, name)
+    assert eph.read(root, name)["state"] == eph.ENDING
+    assert (root / "work" / "proof").exists()

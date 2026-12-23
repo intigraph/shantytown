@@ -1,4 +1,4 @@
-"""Verify a scoped task's terminal evidence while the frozen workspace still exists."""
+"""Verify a scoped task's evidence before disposal, then its teardown before release."""
 from pathlib import Path
 import subprocess
 import sys
@@ -48,10 +48,41 @@ def _binding(rec):
 
 
 def verify(root, snapshot):
-    """Caller holds the per-job teardown lock, never the fleet lock during I/O."""
+    """Before disposal: caller holds the per-job teardown lock, never the fleet lock."""
+    from . import ephemeral as eph
+    _check(root, snapshot, "terminal_verification", eph.ENDING, _binding(snapshot))
+
+
+def finalize(root, snapshot):
+    """After disposal: verify the teardown evidence that only a DONE row can hold.
+
+    One check cannot do both jobs. Before disposal there is no teardown to
+    inspect, and after it the workspace proof is gone. The first receipt stays
+    in the ledger as the proof that survives, and this check never replaces it.
+    """
     from . import ephemeral as eph
     binding = _binding(snapshot)
-    receipt = snapshot.get("terminal_verification") or {}
+    receipt = snapshot.get("terminal_verification")
+    if (not binding or not isinstance(receipt, dict) or receipt.get("state") != "verified"
+            or receipt.get("binding") != binding):
+        raise eph.Refused("pre-disposal receipt missing or invalid; job not released")
+    if type(snapshot.get("torn_down_at")) not in (int, float):
+        raise eph.Refused("teardown evidence missing; job not released")
+    _check(root, snapshot, "terminal_finalization", eph.DONE,
+           dict(binding, torn_down_at=snapshot["torn_down_at"]))
+
+
+def finalized(rec):
+    """Unscoped jobs have nothing to finalize."""
+    if "terminal_scope" not in rec:
+        return True
+    receipt = rec.get("terminal_finalization")
+    return isinstance(receipt, dict) and receipt.get("state") == "verified"
+
+
+def _check(root, snapshot, field, phase, binding):
+    from . import ephemeral as eph
+    receipt = snapshot.get(field) or {}
     if not binding or not isinstance(receipt, dict):
         raise eph.Refused("terminal result binding missing or invalid; evidence retained")
     if receipt.get("binding") == binding and receipt.get("state") in ("verified", "flagged"):
@@ -63,9 +94,12 @@ def verify(root, snapshot):
             state = "unknown"
         with eph.lock(root):
             current = eph.read(root, snapshot["name"])
-            if not current or current["state"] != eph.ENDING or _binding(current) != binding:
+            expected = _binding(current) if current else None
+            if expected and phase == eph.DONE:
+                expected["torn_down_at"] = current.get("torn_down_at")
+            if not current or current["state"] != phase or expected != binding:
                 raise eph.Refused("terminal result changed; evidence retained")
-            current["terminal_verification"] = dict(binding=binding, state=state)
+            current[field] = dict(binding=binding, state=state)
             eph.write(root, current)
     if state != "verified":
-        raise eph.Refused(f"terminal verification {state}; evidence retained")
+        raise eph.Refused(f"{field.replace('_', ' ')} {state}; evidence retained")

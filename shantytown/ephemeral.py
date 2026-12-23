@@ -5412,9 +5412,10 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 snapshot["state"] = ENDING
                 write(root, snapshot)
         if "terminal_scope" in snapshot:
+            from .terminal_verification import finalize, verify
             if snapshot["state"] == DONE:
-                return snapshot
-            from .terminal_verification import verify
+                finalize(root, snapshot)
+                return read(root, name)
             verify(root, snapshot)
             shutil.rmtree(Path(root) / "crew" / name, ignore_errors=True)
         # Freeze before waiting for a concurrent create. A snapshot taken
@@ -5449,6 +5450,11 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 enqueue(root, requeue)
                 hold_name(root, rec)
                 _path(root, name).unlink()
+        if "terminal_scope" in rec:
+            # A crash or refusal here leaves DONE without a final receipt;
+            # reap replays only this check, never the disposal above.
+            finalize(root, rec)
+            rec = read(root, name)
     if requeue is not None and rec.get("result"):
         raise Refused("job ended during teardown; no replacement queued")
     return rec
@@ -5854,8 +5860,16 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
             out.append(submission_trace_retention.summary(traces))
     except (OSError, ValueError, TypeError) as error:
         out.append(f'submission traces: retention UNKNOWN ({type(error).__name__}); retained')
-    for rec in live(root):
+    from .terminal_verification import finalized
+    for rec in records(root):
         name = rec["name"]
+        if rec.get("state") == DONE and not finalized(rec):
+            out.append(f"{name}: final terminal verification pending")
+            if not dry_run:
+                end(name, None, None)
+            continue
+        if rec.get("state") not in (LAUNCHING, LIVE, ENDING):
+            continue
         if not dry_run and rec['state'] in (LIVE, LAUNCHING):
             from .publication_receipt import merge
             try:
@@ -5972,7 +5986,13 @@ def main(argv: list[str] | None = None) -> int:
         time.sleep(a.delay)
     from .tmux import Tmux, declared_socket
     panes = Tmux(socket=declared_socket(a.root))
-    teardown(a.root, a.name, kill_session=panes.kill_session, session_exists=panes.job_alive)
+    try:
+        teardown(a.root, a.name, kill_session=panes.kill_session, session_exists=panes.job_alive)
+    except Refused:
+        # A refused final check follows disposal, so the slot is already free.
+        if (read(a.root, a.name) or {}).get("state") == DONE:
+            account_slot_released(a.root, source=a.name)
+        raise
     # The report path's slot frees HERE, after the pane is gone (aegis-cui).
     account_slot_released(a.root, source=a.name)
     return 0

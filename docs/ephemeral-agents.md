@@ -3664,16 +3664,29 @@ reservation. Other items and job types need no adapter or spec. Install the
 standalone Python adapter in `/usr/local/libexec/shantytown/` with root-owned
 parents and no group or other write access. Keep the spec in the controller's
 `terminal-specs/` directory outside job workspaces. Both names are basenames.
-The adapter must treat evidence as data, support idempotent replay and inspect
-the recorded result and reconciliation request while the job is still
-`ending`. After pane termination and before worktree cleanup, the controller
-runs the adapter with isolated Python, a minimal environment and arguments
+The adapter must treat evidence as data and support idempotent replay. The
+controller runs it with isolated Python, a minimal environment and arguments
 `terminal --ledger-root <root>/ephemeral --job <name> --spec <absolute-path>`.
+It runs twice, with the same arguments. The adapter tells the two checks apart
+by the `state` in the job's ledger row:
 
-Only exit 0 permits disposal. Exit 2 records a flag for operator investigation.
+1. `ending`: after pane termination and before worktree cleanup. The adapter
+   inspects the workspace proof, recorded result and reconciliation request.
+   Exit 0 permits disposal and is kept in the ledger as `terminal_verification`.
+2. `done`: after cleanup. The workspace is gone, so the adapter relies on that
+   receipt and inspects `torn_down_at` and `external_cleanup`. Exit 0 is kept
+   as `terminal_finalization`.
+
+An adapter that accepts only `done` rows returns pending at the first check, so
+its jobs are never disposed. The slot is freed once cleanup is recorded. Until
+the final check passes, the controller does not release the item's assignee,
+reconcile ownership, archive the ledger row or prune its submission trace. Reap
+retries only the final check and never repeats the disposal.
+
+Only exit 0 passes a check. Exit 2 records a flag for operator investigation.
 Exit 3 conflicts with the configured scope. Exit 4 is pending. Missing inputs,
-scope changes, timeouts after 30 seconds and unknown exits also retain the
-workspace and slot. Existing reap passes retry unresolved checks. A recorded
+scope changes, timeouts after 30 seconds and unknown exits also fail it. A
+failed first check retains the workspace and slot. Existing reap passes retry unresolved checks. A recorded
 flag or successful verification for the same result is reused. A scoped
 launch with uncertain delivery ends as a failure for verification instead
 of discarding its workspace and starting over. Verification does not close
