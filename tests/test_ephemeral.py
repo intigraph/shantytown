@@ -6495,6 +6495,42 @@ def test_bound_haul_hands_off_after_start(bound_store, monkeypatch, failure):
     assert sd.started_under_lock
 
 
+@pytest.mark.parametrize("code, landed", [(8, True), (8, False), (5, False), (9, True)])
+def test_bound_haul_start_exit(bound_store, monkeypatch, code, landed):
+    import subprocess
+    from shantytown.sd import SdTracker
+
+    root, _, launched, sd = bound_store
+    fake = sd.haul
+    observed = []
+
+    def run(*argv):
+        verb = argv[1]
+        observed.append(verb)
+        if verb == "start":
+            if landed:
+                fake(*argv[1:-1])
+            return subprocess.CompletedProcess(argv, code, "", "start failed")
+        if verb == "finish" and sd.data["state"] != "running":
+            return subprocess.CompletedProcess(argv, 5, "", "haul has not started")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(fake(*argv[1:-1])), "")
+
+    monkeypatch.setattr(sd, "_bd", run, raising=False)
+    monkeypatch.setattr(sd, "haul", SdTracker.haul.__get__(sd))
+    assert _bound_spawn(root) == cli.REFUSED
+    assert not launched
+    if code == 5:
+        assert observed == ["show", "start"]
+        return
+    assert observed == ["show", "start", "finish"]
+    if landed:
+        assert sd.data["state"] == "handed-off"
+    else:
+        rec, = eph.records(root)
+        assert rec["result"]["verdict"] == "blocked"
+        assert "bound haul finish UNKNOWN" in rec["result"]["summary"]
+
+
 def test_bound_haul_lost_start_finish_refused(bound_store, monkeypatch):
     root, _, launched, sd = bound_store
     sd.fail = "lost"

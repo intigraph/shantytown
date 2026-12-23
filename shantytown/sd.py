@@ -875,7 +875,10 @@ class SdTracker(BrTracker):
     def haul(self, verb, item_id, *args):
         result = self._bd("haul", verb, item_id, *args, "--json")
         if result.returncode:
-            error = HaulRefused if result.returncode > 0 else RuntimeError
+            # Only a definite rejection can cancel pending cleanup. Even busy
+            # (9) can come from the read-back after an update without counts.
+            refused = result.returncode in {2, 3, 4, 5, 6, 20, 21}
+            error = HaulRefused if refused else RuntimeError
             raise error(result.stderr.strip()[:300] or f"sd exited {result.returncode}")
         return json.loads(result.stdout)
 
