@@ -5506,7 +5506,7 @@ def test_pressure_batch_counts_hourly_receipts_and_rotates(tmp_path, monkeypatch
     jobs = [dict(name=f'eph-task-{i:06d}', state=eph.DONE, worktree_of='repo',
                  workspace=str(tmp_path), torn_down_at=now - 864000,
                  last_reap_at=0 if i == 0 else now - 5) for i in range(4)]
-    monkeypatch.setattr(eph, 'records', lambda root: jobs)
+    monkeypatch.setattr(eph, 'records', lambda root, **kw: jobs)
     monkeypatch.setattr(eph, 'PRESSURE_BATCH', 2)
     def reap(root, rec, trigger, **kwargs):
         rec['last_reap_at'] = kwargs['now']
@@ -6309,6 +6309,104 @@ def test_usage_limit_drain_preserves_attempt_and_priority(store, monkeypatch):
     replacement, = eph.live(root)
     assert replacement["attempt"] == 2
     assert replacement["priority"] == 0
+
+
+@pytest.mark.parametrize("unsafe", ["hardlink", "symlink", "foreign", "invalid", "mismatch", "denied"])
+def test_spawn_floor_skips_unsafe_and_repairs_legacy(store, tmp_path, monkeypatch, capsys, unsafe):
+    from shantytown import event_cleanup, fleet_storage
+
+    root, _, launched = store
+    with (root / "shantytown.toml").open("a") as config_file:
+        config_file.write("disk_floor_gb = 50\n")
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    names = ["eph-task-first", "eph-task-old", "eph-task-next"]
+    for i, name in enumerate(names):
+        tree = tmp_path / name
+        tree.mkdir()
+        _rec(root, name=name, state=eph.DONE, workspace=str(tree),
+             worktree_of=str(tmp_path), torn_down_at=i + 1)
+    bad, legacy, good = [eph.record_path(root, name) for name in names]
+    legacy.chmod(0o664)
+    bad.chmod(0o666)
+    if unsafe == "hardlink":
+        os.link(bad, tmp_path / "alias")
+    elif unsafe == "symlink":
+        bad.symlink_to(bad.rename(tmp_path / "target"))
+    elif unsafe == "foreign":
+        original, inode = os.fstat, bad.stat().st_ino
+
+        def foreign_stat(fd):
+            meta = original(fd)
+            if meta.st_ino == inode:
+                return types.SimpleNamespace(st_mode=meta.st_mode, st_nlink=1, st_uid=os.geteuid() + 1)
+            return meta
+        monkeypatch.setattr(os, "fstat", foreign_stat)
+    elif unsafe == "denied":
+        chmod, inode = os.fchmod, bad.stat().st_ino
+
+        def deny_repair(fd, mode):
+            if os.fstat(fd).st_ino == inode:
+                raise PermissionError
+            return chmod(fd, mode)
+        monkeypatch.setattr(os, "fchmod", deny_repair)
+    elif unsafe == "invalid":
+        bad.write_text("{")
+    else:
+        bad.write_text(json.dumps(dict(json.loads(bad.read_text()), name=names[2])))
+    before = bad.read_bytes()
+    touched = []
+
+    def cleanup(root, name, trees, **kwargs):
+        touched.append(name)
+        return []
+
+    monkeypatch.setattr(event_cleanup, "cleanup", cleanup)
+    monkeypatch.setattr(fleet_storage, "event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: None)
+    monkeypatch.setattr(eph, "SWEEP_BATCH", 1)
+    monkeypatch.setattr(eph, "PRESSURE_BATCH", 2)
+    _disk(monkeypatch, 10)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2") == cli.OK
+    captured = capsys.readouterr()
+    assert "QUEUED q-" in captured.out and "disk below floor: 10G free" in captured.out
+    assert not launched and len(eph.tickets(root)) == 1
+    assert touched == names[1:]
+    assert bad.read_bytes() == before and bad.stat().st_mode & 0o022 == 0o022
+    assert not legacy.stat().st_mode & 0o022
+    assert json.loads(good.read_text())["last_reap_at"]
+    lines = captured.err.splitlines()
+    assert sum(bad.name in line and "skipped" in line for line in lines) == 1
+    assert sum(legacy.name in line and "repaired" in line for line in lines) == 1
+
+
+def test_scheduled_reap_skips_unsafe_before_orphan_and_settings_cleanup(tmp_path, monkeypatch):
+    from shantytown import ephemeral_worktrees, workspace_preservation
+
+    trees = [tmp_path / name for name in ("eph-task-bad", "eph-task-old")]
+    for tree in trees:
+        tree.mkdir()
+        _rec(tmp_path, name=tree.name, state=eph.DONE)
+    bad, old = [eph.record_path(tmp_path, tree.name) for tree in trees]
+    (tmp_path / "alias").hardlink_to(bad)
+    old.chmod(0o664)
+    checked, retired = [], []
+
+    def guard(root, name, *args, **kwargs):
+        checked.append(name)
+        return "held"
+
+    def retire(root, rec, *, dry_run):
+        if not dry_run:
+            retired.append(rec["name"])
+        return "retired"
+
+    monkeypatch.setattr(ephemeral_worktrees, "inventory", lambda: trees)
+    monkeypatch.setattr(workspace_preservation, "guard", guard)
+    monkeypatch.setattr(eph, "retire_settings", retire)
+    eph.reap(tmp_path, pane_alive=lambda _: False, end=lambda *a: None, now=NOW)
+    assert checked == retired == [old.stem]
+    assert eph.read(tmp_path, old.stem)["settings_teardown"] == "retired"
+    assert "settings_teardown" not in eph.read(tmp_path, bad.stem)
 
 
 @pytest.mark.parametrize("case", ["completed", "other-account", "other-harness", "older",

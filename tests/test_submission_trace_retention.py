@@ -174,8 +174,6 @@ def test_existing_reaper_dry_run_reports_inventory(tmp_path, monkeypatch):
     from shantytown import ephemeral, ephemeral_worktrees
     path = trace(tmp_path)
     monkeypatch.setattr(ephemeral_worktrees, 'reap_worktrees', lambda *a, **kw: [])
-    monkeypatch.setattr(ephemeral, 'records', lambda _: [])
-    monkeypatch.setattr(ephemeral, 'live', lambda _: [])
     result = ephemeral.reap(tmp_path, pane_alive=lambda _: False,
                             end=lambda *a: pytest.fail('unexpected teardown'), now=NOW, dry_run=True)
     assert path.exists()

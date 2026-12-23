@@ -31,7 +31,7 @@ from urllib.request import Request
 from urllib.error import HTTPError, URLError
 
 from .query_identity import read_headers, seeds_read_client
-from . import quipu_busy
+from . import quipu_busy, seeds_reader
 from .quipu_read_budget import open_read, ReadBudgetRefused
 
 _LIMIT = 1024 * 1024
@@ -209,7 +209,7 @@ def _stale_fence_age() -> float:
     marks (invalidate_stale), so the next read observes again.
     """
     ttl = _STALE_TTL.get()
-    if (ttl <= 0 or _DIRECT_READS.get() or _PROJECTION.get() is not None
+    if (seeds_reader.split() or ttl <= 0 or _DIRECT_READS.get() or _PROJECTION.get() is not None
             or _READ_SNAPSHOT.get()[0] or os.environ.get("ST_SEEDS_READ_CACHE") == "0"):
         return 0.0
     return min(ttl, _cap())
@@ -222,7 +222,7 @@ def stale_lookup(parts, validate, *, ttl=None, owner_display=False):
     generation since this lookup.
     """
     ttl = _STALE_TTL.get() if ttl is None else ttl
-    if (ttl <= 0 or _DIRECT_READS.get() or _PROJECTION.get() is not None
+    if (seeds_reader.split() or ttl <= 0 or _DIRECT_READS.get() or _PROJECTION.get() is not None
             or _READ_SNAPSHOT.get()[0] or os.environ.get("ST_SEEDS_READ_CACHE") == "0"
             or stale_ttl() <= 0):
         return None, None
@@ -301,6 +301,25 @@ def _projection_mark(mark):
     scope["mark"] = mark if previous is None else (mark[0], min(previous[1], mark[1]))
 
 
+def _observation(result):
+    # Unordered SELECT results may arrive in a different order on replay.
+    rows = sorted(json.dumps(row, sort_keys=True) for row in result.get("rows", ()))
+    return hashlib.sha256(json.dumps([result.get("result"), rows]).encode()).digest()
+
+
+def routed_read(server, fetch):
+    """Local feed cursors cannot certify the attached board."""
+    scope = _projection_check(server)
+    if scope is not None:
+        if scope["mark"] is not None:
+            raise StoreChanged("Seeds route changed during projection")
+        scope["server"] = server.rstrip("/")
+    result = fetch()
+    if scope is not None:
+        scope.setdefault("routed", []).append((fetch, _observation(result)))
+    return result
+
+
 def certify_projection(server, graphs, entities, membership, timeout, opener):
     """Prove no relevant scoped changes since ANY query/cache observation.
 
@@ -309,6 +328,17 @@ def certify_projection(server, graphs, entities, membership, timeout, opener):
     The source change log retains whole transactions, including retractions.
     """
     scope = _projection_check(server)
+    if scope is not None and (seeds_reader.split() or "routed" in scope):
+        if scope["mark"] is not None or not seeds_reader.split():
+            raise StoreChanged("Seeds route changed during projection")
+        # A single central request already has one authorized view. Recheck
+        # multi-request selection and fields before returning a combined answer.
+        reads = scope.get("routed", ())
+        if len(reads) > 1:
+            for fetch, expected in reads:
+                if _observation(fetch()) != expected:
+                    raise WatermarkMoved("routed Seeds projection changed")
+        return
     if scope is None or scope["mark"] is None:
         return  # Explicit query-only admission (or an entirely injected reader).
     store, since = scope["mark"]
@@ -692,6 +722,8 @@ def _publish(directory: Path, path: Path, watermark, result):
 
 
 def read(server: str, query: str, timeout: int, *, opener, fetch, validate):
+    if seeds_reader.split():
+        return routed_read(server, fetch)
     # aegis-jve J3: inside stale_ok(), a fresh-enough answer costs no request.
     hit, publish = stale_lookup([server, query], validate)
     if hit is not None:

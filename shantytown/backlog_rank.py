@@ -45,6 +45,15 @@ def deferral_observation(proof, *, now):
         raise ValueError("rank deferral observation is in the future")
     return count
 
+def rank_proof(root, params, reader, timeout, legacy):
+    from . import seeds_reader
+    from .quipu import resolve_server
+    if reader is None and seeds_reader.split():
+        return seeds_reader.rank_rows(resolve_server(root=root), params,
+                                      timeout=timeout, limit=MAX_CANDIDATES + 1)
+    return (reader or legacy)(root, QUERY, params, limit=MAX_CANDIDATES + 1, timeout=timeout)
+
+
 def ordered(root, candidates, *, owner, board, reader=None, now=None):
     """Reorder an exact candidate set using a fresh, bounded stored-query proof.
 
@@ -73,7 +82,7 @@ def ordered(root, candidates, *, owner, board, reader=None, now=None):
               "now": now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
     # Fixed indexed parameters, not interpolated SPARQL or arbitrary query text.
     params.update({f"id{i:02}": ident for i, ident in enumerate(sorted(by_id))})
-    rows = (reader or ask)(root, QUERY, params, limit=MAX_CANDIDATES + 1, timeout=8)
+    rows = rank_proof(root, params, reader, timeout=8, legacy=ask)
     if not isinstance(rows, list) or len(rows) != len(by_id):
         raise ValueError("pickup rank coverage UNKNOWN")
     result, seen = [], set()

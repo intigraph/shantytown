@@ -152,12 +152,12 @@ def _claim(root, name, orphan):
     import time
     from . import ephemeral as eph
     with eph.lock(root):
-        current = eph.read(root, name)
         if orphan:
-            if current is not None:
+            if eph.read(root, name) is not None:
                 raise ValueError('ledger record appeared')
             return
-        if current is None or current.get('state') != eph.DONE or current.get('uid_binding'):
+        current = eph._read_ended(root, eph.record_path(root, name), repair=True)
+        if current.get('uid_binding'):
             raise ValueError('job state changed')
         mark = current.get('worktree_reaping') or {}
         if mark.get('pid') not in (None, os.getpid()) and eph._pid_alive(mark.get('pid')):
@@ -238,12 +238,20 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
     deadline = clock() + budget_s
     attempted = 0
     for tree in trees:
-        rec = eph.read(root, tree.name)
         label = f'{tree.name}: orphan worktree {tree}'
-        orphan = rec is None
-        if orphan:
+        # Only a missing file can authorize the orphan path. A refused
+        # record must never look like a job with no ledger history.
+        orphan = False
+        try:
+            path = eph.record_path(root, tree.name)
+            rec = eph._read_ended(root, path)
+        except FileNotFoundError:
+            orphan = True
             rec = {'name': tree.name}
-        if not orphan and (rec.get('state') != eph.DONE or rec.get('uid_binding')):
+        except eph._RECORD_ERRORS as error:
+            out.append(label + f': skipped ({type(error).__name__})')
+            continue
+        if rec is None or rec.get('uid_binding'):
             out.append(label + ': kept (live or bound job)')
             continue
         last = tried.get(str(tree))
@@ -259,6 +267,11 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                 raise ValueError('pane termination uncertain')
             if (Path(root) / 'crew' / (tree.name + '.json')).exists():
                 raise ValueError('crew card present')
+            if not orphan and not dry_run:
+                with eph.lock(root):
+                    rec = eph._read_ended(root, path, repair=True)
+                    if rec.get('uid_binding'):
+                        raise ValueError('job binding changed')
             from .workspace_preservation import guard, retire
             refusal = guard(root, tree.name, tree, run=event_cleanup.git, rec=rec,
                             attempt_rescue=not dry_run)
@@ -299,16 +312,16 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             try:
                 _settle(root, tree.name, orphan, None if pruned.returncode else dict(
                     workspace=str(tree), worktree_of=str(primary), result='removed orphan'))
-            except (OSError, ValueError) as error:
+            except eph._RECORD_ERRORS as error:
                 line += f'; ledger not updated ({error})'
             out.append(line)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+        except (*eph._RECORD_ERRORS, subprocess.SubprocessError) as error:
             out.append(label + ': kept (' + str(error) + ')')
         finally:
             if claimed:
                 try:
                     _settle(root, tree.name, orphan)
-                except (OSError, ValueError) as error:
+                except eph._RECORD_ERRORS as error:
                     out.append(label + f': reaping mark not cleared ({error})')
     if not dry_run:
         try:

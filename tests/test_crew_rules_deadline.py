@@ -44,7 +44,7 @@ def endpoint(tmp_path, monkeypatch):
                     else:
                         if mode == "stall_headers":
                             state.release.wait(2)
-                        self.send_response(200)
+                        self.send_response(206 if mode == "partial" else 200)
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                     if mode == "stall_body":
@@ -248,3 +248,16 @@ def test_helper_startup_consumes_the_same_deadline(monkeypatch):
         _deadline_http.post("https://graph.example/ask", "{}", {},
                             timeout=.2, max_bytes=512)
     assert clock.killed and clock.reaped
+
+
+def test_split_rank_rejects_partial_http_even_with_complete_json(endpoint, tmp_path, monkeypatch):
+    from shantytown import directive_rank, quipu
+    state = endpoint("partial")
+    token = tmp_path / "reader"
+    token.write_text("fixture-reader")
+    monkeypatch.setenv("ST_SEEDS_READER_URL", quipu.resolve_server(root=tmp_path))
+    monkeypatch.setenv("ST_SEEDS_READER_TOKEN_FILE", str(token))
+    monkeypatch.setattr(quipu, "resolve_onto", lambda **kw: "urn:test:")
+    with pytest.raises(OSError):
+        directive_rank.read_links(tmp_path)
+    assert state.headers["Authorization"] == "Bearer fixture-reader"

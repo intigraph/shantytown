@@ -153,13 +153,13 @@ def test_reuses_only_independently_verified_bundle(project):
 
 
 @pytest.mark.parametrize('state,bound', [(eph.LIVE, False), (eph.LAUNCHING, False), (eph.DONE, True)])
-def test_live_or_bound_ledger_is_not_released(project, monkeypatch, state, bound):
+def test_live_or_bound_ledger_is_not_released(project, state, bound):
     root, _, tree = project
     stash(tree)
     record = dict(name=tree.name, state=state)
     if bound:
         record['uid_binding'] = {'uid': 12345}
-    monkeypatch.setattr(eph, 'read', lambda *a: record)
+    eph.write(root, record)
     assert 'kept (live or bound job)' in ew.reap_worktrees(root, pane_alive=lambda _: False)[0]
     assert tree.exists() and not (root / 'retained-stashes').exists()
 
