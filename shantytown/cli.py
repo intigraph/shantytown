@@ -3338,6 +3338,11 @@ def _main(a, argv: list[str] | None = None) -> int:
             # not an agent and cannot use this exception to send/work as one.
             if not (os.geteuid() == 0 and a.cmd in {"new", "start", "cycle"}):
                 authenticated_actor()
+            # Needs the store resolved above to find the job's record.
+            from .read_only_job import command_refusal
+            if why := command_refusal(a):
+                print(f"  refused: {why}", file=sys.stderr)
+                return REFUSED
             a.registry = _registry_choice(a)
             return _run_command(a)
         except IdentityError as e:
@@ -3365,10 +3370,6 @@ def _main(a, argv: list[str] | None = None) -> int:
 
 
 def _run_command(a) -> int:
-    from .read_only_job import command_refusal
-    if why := command_refusal(a):
-        print(f"  refused: {why}", file=sys.stderr)
-        return REFUSED
     if a.cmd == "hygiene":
         from .hygiene import command
         return command(a, _registry(a) if not a.paths and a.storage is None else None)
