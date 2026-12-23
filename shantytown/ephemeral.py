@@ -1464,6 +1464,7 @@ def release(root, tid: str, *, recovered: bool = False,
     claiming it again before then."""
     t = read_ticket(root, tid)
     if t is not None:
+        t.pop("claim_id", None)
         n = (t.get("recoveries") or 0) + (1 if recovered else 0)
         _put(root, dict(t, state=QUEUED, claimed_by=None, claimed_at=None, recoveries=n,
                         not_before=not_before))

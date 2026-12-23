@@ -7345,7 +7345,7 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
         replacement["auto_harness"] = True
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
-                            if k not in ("state", "claimed_by", "claimed_at")})
+                            if k not in ("state", "claimed_by", "claimed_at", "claim_id")})
     if getattr(a, "_automatic_pr", False):
         replacement["automatic_pr"] = True
     replacement["attempts"] = replacement.get("attempts", 0) + 1
