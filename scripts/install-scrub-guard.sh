@@ -99,6 +99,13 @@ is_recent() { # <epoch> <max age>; a future or malformed time is not recent
   [ "$age" -ge 0 ] && [ "$age" -lt "$2" ]
 }
 
+# Any run that sees an unguarded repo, scoped or not, disproves the clean receipt.
+# Withdraw it at once, so an interrupted walk cannot leave it behind either.
+note_unarmed() {
+  rm -f "$RECEIPT"
+  unarmed=$((unarmed+1)); unarmed_labels+=("$(repo_label "$1")")
+}
+
 reusable_receipt() {
   local magic at key full=""
   [ -f "$RECEIPT" ] && [ -O "$RECEIPT" ] || return 1
@@ -404,6 +411,7 @@ is_armed() {
 if [ "${1:-}" = "--selftest" ]; then
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
   export SCRUB_GUARD_TEXTFILE="$tmp/metrics/scrub_guard.prom"
+  export SCRUB_GUARD_STATE_DIR="$tmp/state"  # never the host's own receipt
   mkdir -p "$tmp/metrics"
   # HERMETIC, OR IT IS NOT A TEST YOU CAN WIRE INTO CI (aegis-n5b1rd).
   # The in-process arms below pass their own `re`, but every SUB-INVOCATION
@@ -672,6 +680,14 @@ if [ "${1:-}" = "--selftest" ]; then
   cp "$tmp/scrub-patterns.conf" "$tmp/conf.keep"; echo '# changed' >> "$tmp/scrub-patterns.conf"
   expect "a changed config is not covered by the receipt" "$(reused)" 0
   mv "$tmp/conf.keep" "$tmp/scrub-patterns.conf"
+  # A check that finds a gap disproves the receipt for every later check.
+  for scope in "" "--root $bh"; do
+    guard_run >/dev/null; rm -f "$hooks/pre-push"
+    # shellcheck disable=SC2086 # an empty scope must vanish
+    SCRUB_GUARD_RECEIPT_MAX_AGE=0 guard_run $scope --check >/dev/null
+    guard_run --check >/dev/null
+    expect "a failed ${scope:+scoped }--check withdraws the receipt" "$?" 1
+  done
   # A sweep that dies must not leave the previous clean result behind.
   guard_run >/dev/null; rm -f "$hooks/pre-push"; mkdir "$hooks/pre-push"; guard_run >/dev/null
   expect "a failed sweep withdraws the earlier receipt" "$(scheduled)" PAGED
@@ -924,12 +940,12 @@ for ROOT in "${ROOTS[@]}"; do
     fi
     if [ "$CHECK" -eq 1 ]; then
       printf "  UNARMED  %s\n" "$name"
-      unarmed=$((unarmed+1)); unarmed_labels+=("$(repo_label "$dir")")
+      note_unarmed "$dir"
     elif arm_one "$dir" && is_armed "$dir"; then
       printf "  armed    %s (installed)\n" "$name"; armed=$((armed+1))
     else
       printf "  UNARMED  %s (arm FAILED, or did not take effect)\n" "$name"
-      unarmed=$((unarmed+1)); unarmed_labels+=("$(repo_label "$dir")")
+      note_unarmed "$dir"
     fi
   done < <(find_checkouts "$ROOT")
 done
