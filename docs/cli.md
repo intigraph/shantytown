@@ -967,8 +967,9 @@ recovery. The positive integer settings `build_idle_minutes` (30) and
 starts at the later of job completion and the newest write. Recovery stops at
 the floor plus `build_headroom_gb` (1 GiB). Linux mount information and process
 ownership must be readable. Visible process use blocks removal. Unreadable
-processes of other users are counted once per plan. Unidentified or potentially
-active job processes of the caller with unreadable state block removal.
+processes owned by the caller block removal if event cleanup identifies their
+executable as a potential job tool. The plan counts other unreadable processes
+once per PID, separately for the caller and other users.
 Skipped ledger records are summarized by reason. Shared caches and worktrees are outside this command's scope.
 
 Apply appends the plan and results to `reclaim-builds.jsonl` under the st root

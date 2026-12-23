@@ -145,7 +145,7 @@ def _processes():
     return (p for p in Path('/proc').iterdir() if p.name.isdecimal())
 
 
-def _check_processes(path, ignored, foreign=None):
+def _check_processes(path, ignored, counts=None):
     manager = event_cleanup.user_manager_pid()
     for process in _processes():
         try:
@@ -158,7 +158,7 @@ def _check_processes(path, ignored, foreign=None):
         # Check every visible link even when another one is private.
         unreadable = False
         try:
-            for link in chain([process / 'exe'], event_cleanup.process_links(process)):
+            for link in chain([process / 'exe', process / 'root'], event_cleanup.process_links(process)):
                 if (process.name in ('self', str(os.getpid())) and link.parent.name == 'fd'
                         and int(link.name) in ignored):
                     continue
@@ -176,16 +176,14 @@ def _check_processes(path, ignored, foreign=None):
             unreadable = True
         if unreadable:
             try:
+                blocks = owned and event_cleanup.unreadable_blocks(process)
+                # The PID may have exited while we were identifying its executable.
                 process.stat()
             except (FileNotFoundError, ProcessLookupError):
                 continue
-            if not owned:
-                if foreign is not None:
-                    foreign.add(process.name)
-            else:
-                require(event_cleanup.process_exe(process) is not None
-                        and not event_cleanup.unreadable_blocks(process),
-                        f'unreadable process {process}')
+            require(not blocks, f'unreadable process {process}')
+            if counts is not None:
+                counts['owned' if owned else 'foreign'].add(process.name)
 
 
 @contextmanager
@@ -258,7 +256,7 @@ def _walk(fd, mount, locks, held, snapshot, prefix=(), *, unlinked=None):
                 held.add(lock)
 
 
-def _inspect(parent, path, claims, policy, *, foreign=None, planned=None, first=False):
+def _inspect(parent, path, claims, policy, *, counts=None, planned=None, first=False):
     require(len(claims) == 1, 'missing or ambiguous job')
     job, ended = claims[0]
     require(ended, f'{job} not proven ended')
@@ -277,7 +275,7 @@ def _inspect(parent, path, claims, policy, *, foreign=None, planned=None, first=
         blocks = {m.st_ino: m.st_blocks for m in chain([meta], snapshot.values())}
         row = dict(job=job, path=str(path), inode=meta.st_ino, eligible_seconds=int(eligible),
                    bytes=sum(blocks.values()) * 512)
-        _check_processes(path, held, foreign)
+        _check_processes(path, held, counts)
         require(_signature(meta) == _signature(_entry(parent, path.name)), 'target changed')
         if planned:
             require(all(row[k] == planned[k] for k in ('inode', 'job', 'bytes')), 'plan changed')
@@ -396,14 +394,15 @@ def command(a):
             require(before < policy.disk_floor_gb * disk.GB, 'free space at or above launch floor')
             print(f'free bytes {before}, floor {policy.disk_floor_gb * disk.GB}')
             plan = []
-            foreign = set()
+            counts = {'foreign': set(), 'owned': set()}
             for name, claims in _claims(root, builds, sorted(os.listdir(parent))).items():
                 try:
-                    plan.append(_inspect(parent, builds / name, claims, policy, foreign=foreign))
+                    plan.append(_inspect(parent, builds / name, claims, policy, counts=counts))
                 except (eph.Refused, OSError) as exc:
                     print(f'skipped {name}: {exc}')
-            if foreign:
-                print(f'unreadable foreign processes: {len(foreign)}')
+            for owner, pids in counts.items():
+                if pids:
+                    print(f'unreadable {owner} processes: {len(pids)}')
             plan.sort(key=lambda r: -r['eligible_seconds'])
             require(plan and plan[0]['eligible_seconds'] >= policy.build_stuck_minutes * 60,
                     f'no eligible target overdue by {policy.build_stuck_minutes} minutes')

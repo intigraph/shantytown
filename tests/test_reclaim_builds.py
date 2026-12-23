@@ -64,7 +64,7 @@ def case(tmp_path, monkeypatch):
     'worker', 'anonymous', 'ephemeral', 'enough', 'unknown', 'not stuck', 'closed',
     'missing item', 'blank reason', 'live', 'pid', 'extra worktree', 'open file',
     'cwd', 'cargo lock', 'recent', 'link', 'outside', 'shared', 'ambiguous',
-    'audit unavailable', 'untrusted', 'unknown process', 'worktree', 'bad suffix',
+    'audit unavailable', 'untrusted', 'unknown ownership', 'worktree', 'bad suffix',
 ])
 def test_refuses_without_deletion(case, rule, monkeypatch):
     c = case
@@ -118,8 +118,10 @@ def test_refuses_without_deletion(case, rule, monkeypatch):
         c.audit.mkdir()
     elif rule == 'untrusted':
         eph.record_path(c.root, c.name).chmod(0o666)
-    elif rule == 'unknown process':
-        monkeypatch.setattr(rb, '_processes', lambda: [c.root])
+    elif rule == 'unknown ownership':
+        def inaccessible():
+            raise PermissionError
+        monkeypatch.setattr(rb, '_processes', lambda: [SimpleNamespace(stat=inaccessible)])
     elif rule == 'worktree':
         (path / '.git').touch()
         age(path)
@@ -321,13 +323,35 @@ def test_new_process_after_plan(case, monkeypatch):
             stream.close()
 
 
-def test_private_processes_and_visible_use(case, monkeypatch, capsys):
+def test_process_exits_during_identification(case, monkeypatch, capsys):
+    process = case.root / '123'
+    process.mkdir()
+    (process / 'exe').symlink_to('/usr/bin/cargo')
+    identify = rb.event_cleanup.unreadable_blocks
+
+    def exit_after_read(pid):
+        blocks = identify(pid)
+        (pid / 'exe').unlink()
+        pid.rmdir()
+        return blocks
+
+    monkeypatch.setattr(rb.event_cleanup, 'unreadable_blocks', exit_after_read)
+    monkeypatch.setattr(rb, '_processes', lambda: [process])
+    case.apply = False
+    assert rb.command(case) == 0
+    assert not process.exists()
+    assert 'unreadable' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('tool', ['cargo', 'python3.11'])
+def test_private_processes_and_visible_use(case, monkeypatch, capsys, tool):
     proc = case.root / 'proc'
     foreign, own, reader = [proc / str(i) for i in range(1, 4)]
     for p in (foreign, own, reader):
         (p / 'fd').mkdir(parents=True)
         (p / 'cwd').symlink_to('/')
-        (p / 'exe').symlink_to('/usr/bin/cargo')
+        (p / 'root').symlink_to('/')
+        (p / 'exe').symlink_to('/usr/bin/' + tool)
     original_stat = Path.stat
     original_iter = Path.iterdir
 
@@ -347,14 +371,29 @@ def test_private_processes_and_visible_use(case, monkeypatch, capsys):
     case.apply = False
     assert rb.command(case) != 0
     assert f'unreadable process {own}' in capsys.readouterr().out
-    monkeypatch.setattr(rb, '_processes', lambda: [foreign, reader])
+    original_readlink = os.readlink
+    private = {own / 'exe', own / 'cwd'}
+
+    def readlink(path, **kwargs):
+        if path in private:
+            raise PermissionError(path)
+        return original_readlink(path, **kwargs)
+
+    monkeypatch.setattr(os, 'readlink', readlink)
+    (own / 'root').unlink()
+    (own / 'root').symlink_to(case.path)
+    assert rb.command(case) != 0
+    assert f'in use by {own}' in capsys.readouterr().out
+    private.add(own / 'root')
     link = reader / 'fd/3'
     link.symlink_to(case.path / 'debug/output')
     assert rb.command(case) != 0
     assert f'in use by {reader}' in capsys.readouterr().out
     link.unlink()
     assert rb.command(case) == 0
-    assert capsys.readouterr().out.count('unreadable foreign processes: 1') == 1
+    output = capsys.readouterr().out
+    assert output.count('unreadable foreign processes: 1') == 1
+    assert output.count('unreadable owned processes: 1') == 1
 
 
 def linked_output(path):
