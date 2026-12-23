@@ -504,6 +504,7 @@ def test_a_stale_hold_notice_is_not_sent(drain, change, detail):
 
 
 def test_an_old_days_notice_is_history(drain):
+    drain.pr["labels"] = [dict(name="hold")]       # still held: only the day is stale
     assert drain(held(day="2026-12-22")) == cli.OK
     assert drain.inbox.sent == {} and set(drain.outcomes().values()) == {"superseded"}
 
