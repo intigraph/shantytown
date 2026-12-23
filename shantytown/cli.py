@@ -4403,7 +4403,8 @@ def _spawn_api(rec, cfg):
     from . import credentials, forge_lifecycle
     from tempfile import TemporaryDirectory
 
-    rows = _spawn_forge_files(cfg) if providers.for_record(rec).job_token else []
+    provider = providers.lookup(rec.get("forge", providers.DEFAULT))
+    rows = _spawn_forge_files(cfg) if provider and provider.job_token else []
     if not rows:
         return _lifecycle_api(rec)
 
@@ -4431,17 +4432,17 @@ def _request_forge(req, policy=None, *, cfg=None):
     from .workspace import git_origin
     checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
     remote = parse_remote(git_origin(checkout) or "") if checkout else None
+    origin = providers.from_host(remote[0]) if remote else None
     if configured:
         if remote:
-            actual = providers.from_host(remote[0]).name
-            if actual != configured or "/".join(remote[1:]).lower() != (req.repo or '').lower():
+            if origin.name != configured or "/".join(remote[1:]).lower() != (req.repo or '').lower():
                 raise Refused('configured forge does not match checkout repository')
         return configured
-    if remote and providers.from_host(remote[0]).job_token:
+    if origin and origin.job_token:
         if "/".join(remote[1:]).lower() != (req.repo or "").lower():
             from .ephemeral import Refused
             raise Refused("forge checkout repository mismatch")
-        return "forgejo"
+        return origin.name
     if not checkout and providers.provider_for(req.forge).legacy_origin and req.repo:
         from .deployment_values import forge_value
         from .ephemeral import Refused, _REPO
@@ -4452,7 +4453,7 @@ def _request_forge(req, policy=None, *, cfg=None):
             # A repo-only launch has no origin to distinguish the two forges.
             # Only a confirmed missing repository permits the GitHub fallback.
             try:
-                canonical_identity(_spawn_api({"forge": "forgejo"}, cfg), req.repo)
+                canonical_identity(_spawn_api({"forge": providers.SELF_HOSTED}, cfg), req.repo)
             except ForgejoError as error:
                 if error.status != 404:
                     raise Refused(binding_read_failure(error)) from error
@@ -4461,8 +4462,8 @@ def _request_forge(req, policy=None, *, cfg=None):
             except (RuntimeError, ValueError, OSError) as error:
                 raise Refused(binding_read_failure(error)) from error
             else:
-                return "forgejo"
-    return "github" if remote else req.forge
+                return providers.SELF_HOSTED
+    return origin.name if origin else req.forge
 
 
 def _spawn_drop_landed_resume(rec, *, cfg=None):

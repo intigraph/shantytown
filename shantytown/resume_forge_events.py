@@ -119,17 +119,13 @@ def _rows(read, forge, repo, path, key=None):
 
 
 def _ci(forge, repo, sha, read):
+    provider = providers.provider_for(forge)
     runs = _rows(read, forge, repo, 'actions/runs?head_sha=' + sha, 'workflow_runs')
     latest = {}
     for row in runs:
         if row.get('head_sha', row.get('commit_sha')) != sha:
             raise ValueError('workflow event names a different head')
-        # Forgejo's event is a legacy payload field, sometimes empty or
-        # 'push' for a scheduled/dispatched run. trigger_event is its native
-        # run identity; GitHub uses event. Retain legacy fixture/API support
-        # only when the native field is absent, never when malformed.
-        event = (row.get('trigger_event', row.get('event'))
-                 if providers.provider_for(forge).trigger_event else row.get('event'))
+        event = provider.workflow_event(row)
         workflow = row.get('workflow_id')
         if (type(row.get('id')) is not int
                 or type(workflow) not in (str, int) or not workflow
@@ -141,12 +137,7 @@ def _ci(forge, repo, sha, read):
     active, count = False, 0
     for row in latest.values():
         count += 1
-        state = row.get('status')
-        conclusion = row.get('conclusion')
-        if providers.provider_for(forge).status_conclusions and state in ('success', 'failure', 'cancelled', 'skipped'):
-            conclusion, state = state, 'completed'
-        if providers.provider_for(forge).status_conclusions and state == 'running':
-            state = 'in_progress'
+        state, conclusion = provider.workflow_state(row)
         if state not in ('completed', 'queued', 'in_progress', 'waiting', 'pending', 'requested'):
             raise ValueError('workflow state is unreadable')
         if state == 'completed' and (not isinstance(conclusion, str) or not conclusion):
@@ -159,7 +150,7 @@ def _ci(forge, repo, sha, read):
         return False, 'exact-head CI is still active'
     statuses = _rows(read, forge, repo, 'commits/' + sha + '/statuses')
     checks = (_rows(read, forge, repo, 'commits/' + sha + '/check-runs?filter=latest', 'check_runs')
-              if providers.provider_for(forge).check_runs else [])
+              if provider.check_runs else [])
     seen_checks = set()
     for row in checks:
         if row.get('head_sha') != sha or type(row.get('id')) is not int or row['id'] in seen_checks:

@@ -71,7 +71,8 @@ def read(rec, kind, identifier=None, *, request=get, root=None):
     import json
     provider = providers.lookup((rec or {}).get("forge", "github"))
     event = main_red_binding(rec)
-    if (not rec or not (eph.source_job(rec) or provider and provider.bound_review and eph.attended_review(rec)) or rec.get('uid_binding')
+    if (not rec or rec.get('uid_binding')
+            or not (eph.source_job(rec) or provider and provider.bound_review and eph.attended_review(rec))
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', str(rec.get('repo', '')))
             or not (event or type(rec.get('pr')) is int and rec['pr'] >= 1)):

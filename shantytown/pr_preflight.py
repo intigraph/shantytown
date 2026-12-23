@@ -173,12 +173,12 @@ def canonical_identity(api, repo):
 
 def pages(api, path, *, maximum=3200):
     rows = []
-    bounded_pages = providers.for_client(api).short_page_terminal
+    short_page_terminal = providers.for_client(api).short_page_terminal
     seen = set()
-    comments = {} if not bounded_pages and urlsplit(path).path.endswith("/comments") else None
+    comments = {} if not short_page_terminal and urlsplit(path).path.endswith("/comments") else None
     # Forgejo may cap limit below 100; only an empty page proves exhaustion.
     # Allow even one-row pages, but bound requests and refuse repeated pages.
-    page_bound = maximum + 1 if not bounded_pages else maximum // 100 + 1
+    page_bound = maximum + 1 if not short_page_terminal else maximum // 100 + 1
     for page in range(1, page_bound + 1):
         join = "&" if "?" in path else "?"
         for _ in range(3):
@@ -205,7 +205,7 @@ def pages(api, path, *, maximum=3200):
                 break
         else:
             raise Refused("inventory repeated a page; cannot prove completeness")
-        if not bounded_pages and comments is None and batch:
+        if not short_page_terminal and comments is None and batch:
             fingerprint = json.dumps(batch, sort_keys=True)
             if fingerprint in seen:
                 raise Refused("inventory repeated a page; cannot prove completeness")
@@ -213,7 +213,7 @@ def pages(api, path, *, maximum=3200):
         rows.extend(batch)
         if len(rows) >= maximum:
             raise Refused("inventory reached its coverage bound; cannot prove completeness")
-        if not batch or bounded_pages and len(batch) < 100:
+        if not batch or short_page_terminal and len(batch) < 100:
             return rows
     raise Refused("inventory pagination did not terminate")
 

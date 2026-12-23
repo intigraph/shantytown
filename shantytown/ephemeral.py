@@ -1140,7 +1140,6 @@ def validate(req: Request) -> None:
 # (a deployment repository). The forge is knowable before
 # anything is cut, so the refusal belongs at admission (aegis-maw).
 GITHUB_ONLY_JOBS = ("merge",)
-_GITHUB_HOSTS = ("github.com", "www.github.com")
 
 
 def forge_refusal(job: str, repo: str | None, remote_url: str | None,
@@ -1155,7 +1154,7 @@ def forge_refusal(job: str, repo: str | None, remote_url: str | None,
         return ""
     from .forgejo import parse_remote
     parsed = parse_remote(remote_url)
-    if parsed is None or parsed[0].lower() in _GITHUB_HOSTS:
+    if parsed is None or providers.from_host(parsed[0]).cli_transport:
         return ""
     return foreign_forge_line(job, repo, parsed[0], pr, head)
 
@@ -3703,7 +3702,7 @@ def public_source(rec: dict) -> bool:
             remote = parse_remote(result.stdout.strip()) if result.returncode == 0 else None
         if remote:
             try:
-                if remote[0].lower() not in _GITHUB_HOSTS:
+                if providers.from_host(remote[0]).job_token:
                     public = rec["repo"].lower() in publication_text.policy().publication_public_forgejo_repos
                 else:
                     public = publication_text.public_target(github, rec["repo"], forge=rec.get("forge", "github"))

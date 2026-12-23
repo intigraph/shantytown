@@ -1,6 +1,5 @@
 """Opt-in, durable CI notices after PR event admission has finished."""
 from . import publication_providers as providers
-import fnmatch
 import hashlib
 import json
 import re
@@ -160,11 +159,12 @@ def required_contexts(repo, branch, forge, api):
     readable branch that requires nothing gives the empty set. Raises when
     the set cannot be read: that is UNKNOWN, never "all checks" and never
     "none" (aegis-xkx)."""
+    provider = providers.provider_for(forge)
     ref = quote(branch, safe='')
     info = api(f"repos/{repo}/branches/{ref}")
     if not isinstance(info, dict) or info.get('name') != branch:
         raise ValueError('branch protection unproved')
-    if providers.provider_for(forge).inline_protection:
+    if provider.inline_protection:
         if not info.get('protected') or not info.get('enable_status_check'):
             return frozenset()
         names = info.get('status_check_contexts')
@@ -196,9 +196,8 @@ def required_contexts(repo, branch, forge, api):
 
 def required_failing(failing, required, forge):
     """The failing names that a required context matches, in order."""
-    if providers.provider_for(forge).context_globs:
-        return [n for n in failing if any(fnmatch.fnmatchcase(n, p) for p in required)]
-    return [n for n in failing if n in required]
+    provider = providers.provider_for(forge)
+    return [name for name in failing if provider.required(name, required)]
 
 def bounded(value, limit):
     return ' '.join(str(value).split()).encode('utf-8')[:limit].decode('utf-8', errors='ignore')

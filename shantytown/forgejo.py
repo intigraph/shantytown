@@ -184,7 +184,7 @@ def _bare(assignee: str) -> str:
 # anything else is treated as Forgejo over its REST API. When we cannot tell, we
 # say we cannot tell — see the return contract.
 
-_GH_HOSTS = ("github.com", "www.github.com")
+GITHUB_HOSTS = ("github.com", "www.github.com")
 
 
 def parse_remote(url: str) -> "tuple[str, str, str] | None":
@@ -226,7 +226,7 @@ def open_pulls(remote_url: str, gh_run=None, http_get=None,
         return None, f"could not parse a forge out of the remote {remote_url!r}"
     host, owner, name = parsed
 
-    if host in _GH_HOSTS:
+    if host in GITHUB_HOSTS:
         run = gh_run or (lambda argv: subprocess.run(
             argv, capture_output=True, text=True, timeout=30))
         try:

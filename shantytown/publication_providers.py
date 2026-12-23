@@ -2,6 +2,7 @@
 
 # arming: library -- selected by publication guards and spawn preflight.
 """
+import fnmatch
 import os
 import subprocess
 from typing import Protocol
@@ -9,8 +10,11 @@ from typing import Protocol
 from . import publication_text
 
 
-
 class PublicationProvider(Protocol):
+    name: str
+    page_size: int
+    page_query: str
+    commit_endpoint: str
     apply: bool
     associations: bool
     bound_links: bool
@@ -21,7 +25,6 @@ class PublicationProvider(Protocol):
     combined_status: bool
     comment_approvals: bool
     compare_merge_base: bool
-    context_globs: bool
     dismissed_flag: bool
     green_landing: bool
     inline_protection: bool
@@ -36,16 +39,19 @@ class PublicationProvider(Protocol):
     queue: bool
     result_urls: bool
     short_page_terminal: bool
-    status_conclusions: bool
     synthetic_node: bool
     title_drafts: bool
     title_recheck: bool
-    trigger_event: bool
     whole_comments: bool
-    name: str
-    page_size: int
-    page_query: str
-    commit_endpoint: str
+    review_states: frozenset[str]
+
+    def event_repo(self, repo): ...
+
+    def workflow_state(self, row): ...
+
+    def workflow_event(self, row): ...
+
+    def required(self, name, contexts): ...
 
     def close_superseded(self, api, comments, path, reason): ...
 
@@ -76,7 +82,6 @@ class GitHub:
     combined_status = False
     comment_approvals = True
     compare_merge_base = True
-    context_globs = False
     dismissed_flag = False
     green_landing = False
     inline_protection = False
@@ -91,16 +96,27 @@ class GitHub:
     queue = True
     result_urls = True
     short_page_terminal = True
-    status_conclusions = False
     synthetic_node = False
     title_drafts = False
     title_recheck = True
-    trigger_event = False
     whole_comments = False
+    review_states = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"})
     name = "github"
     page_size = 100
     page_query = "per_page=100"
     commit_endpoint = "commits"
+
+    def event_repo(self, repo):
+        return repo
+
+    def workflow_event(self, row):
+        return row.get("event")
+
+    def workflow_state(self, row):
+        return row.get("status"), row.get("conclusion")
+
+    def required(self, name, contexts):
+        return name in contexts
 
     def close_superseded(self, api, comments, path, reason):
         api(comments, '-X', 'POST', '-f', f'body={reason}')
@@ -183,7 +199,6 @@ class Forgejo:
     combined_status = True
     comment_approvals = False
     compare_merge_base = False
-    context_globs = True
     dismissed_flag = True
     green_landing = True
     inline_protection = True
@@ -198,16 +213,32 @@ class Forgejo:
     queue = False
     result_urls = False
     short_page_terminal = False
-    status_conclusions = True
     synthetic_node = True
     title_drafts = True
     title_recheck = False
-    trigger_event = True
     whole_comments = True
+    review_states = frozenset({"APPROVED", "REQUEST_CHANGES", "COMMENT", "PENDING", "REQUEST_REVIEW"})
     name = "forgejo"
     page_size = 50
     page_query = "limit=50"
     commit_endpoint = "git/commits"
+
+    def event_repo(self, repo):
+        return f"{self.name}:{repo}"
+
+    def workflow_event(self, row):
+        # Legacy event can report push for a scheduled run. Fall back only
+        # when the native field is absent, never when it is malformed.
+        return row.get("trigger_event", row.get("event"))
+
+    def workflow_state(self, row):
+        state = row.get("status")
+        if state in ("success", "failure", "cancelled", "skipped"):
+            return "completed", state
+        return ("in_progress" if state == "running" else state), row.get("conclusion")
+
+    def required(self, name, contexts):
+        return any(fnmatch.fnmatchcase(name, pattern) for pattern in contexts)
 
     def close_superseded(self, api, comments, path, reason):
         api(comments, {'body': reason}, method='POST')
@@ -264,9 +295,11 @@ class Forgejo:
 _PROVIDERS: dict[str, PublicationProvider] = {p.name: p for p in (GitHub(), Forgejo())}
 SUPPORTED = tuple(_PROVIDERS)
 DEFAULT = GitHub.name
+SELF_HOSTED = Forgejo.name
 
 
-def lookup(forge):
+def lookup(forge) -> PublicationProvider | None:
+    """Use at admission boundaries that own their refusal type or UNKNOWN result."""
     return _PROVIDERS.get(forge) if isinstance(forge, str) else None
 
 
@@ -277,7 +310,8 @@ def provider_for(forge: str) -> PublicationProvider:
     return provider
 
 
-def for_record(record):
+def for_record(record) -> PublicationProvider:
+    """Only an omitted field gets the legacy default. Never coerce a bad value."""
     return provider_for(record.get("forge", DEFAULT))
 
 
@@ -286,8 +320,8 @@ def for_repo(repo, token_repos):
 
 
 def from_host(host):
-    from .forgejo import _GH_HOSTS
-    return provider_for(DEFAULT if host.lower() in _GH_HOSTS else Forgejo.name)
+    from .forgejo import GITHUB_HOSTS
+    return provider_for(DEFAULT if host.lower() in GITHUB_HOSTS else Forgejo.name)
 
 
 def for_client(api):
@@ -297,5 +331,5 @@ def for_client(api):
 
 def origin_client(host):
     from .pr_preflight import ForgejoAPI, github
-    from .forgejo import _GH_HOSTS
-    return github if host in _GH_HOSTS else ForgejoAPI(host)
+    from .forgejo import GITHUB_HOSTS
+    return github if host in GITHUB_HOSTS else ForgejoAPI(host)

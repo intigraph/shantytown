@@ -163,7 +163,10 @@ def is_main_red(ev: dict) -> bool:
 
 
 def scope(ev: dict) -> tuple:
-    return (ev["repo"], "branch", ev["branch"]) if is_main_red(ev) else (("forgejo", ev["repo"], ev["pr"]) if providers.for_record(ev).namespaced_events else (ev["repo"], ev["pr"]))
+    if is_main_red(ev):
+        return ev["repo"], "branch", ev["branch"]
+    provider = providers.for_record(ev)
+    return (provider.name, ev["repo"], ev["pr"]) if provider.namespaced_events else (ev["repo"], ev["pr"])
 
 
 def main_red_wire(ev: dict) -> dict:
@@ -420,10 +423,11 @@ def parse(line: str) -> dict:
         raise ValueError("triage failing checks are invalid")
     base_id = (triage_id(repo, pr, head, failing) if failing is not None
                else event_id(repo, pr, head, job))
-    prefixed = providers.provider_for(forge).namespaced_events and failing is None
+    provider = providers.provider_for(forge)
+    prefixed = provider.namespaced_events and failing is None
     want = base_id
     if prefixed:
-        want = event_id(f"forgejo:{repo}", pr, head, job)
+        want = event_id(provider.event_repo(repo), pr, head, job)
     if eid != want:
         # A mismatched id would let one line defeat idempotency for another.
         if prefixed:
@@ -431,10 +435,10 @@ def parse(line: str) -> dict:
         raise ValueError("event_id is not sha256(repo|pr|head|job)")
     out = {"event_id": eid, "repo": repo, "pr": pr, "head": head, "job": job,
            "item": item, "reason": reason, "observed_at": ev.get("observed_at")}
-    if providers.provider_for(forge).namespaced_events:
+    if provider.namespaced_events:
         out["forge"] = forge
         # Keep the pre-prefix ledger key so upgrades cannot repeat a settled landing.
-        out["event_id"] = hashlib.sha256(("forgejo\n" + base_id).encode()).hexdigest()
+        out["event_id"] = hashlib.sha256((provider.name + "\n" + base_id).encode()).hexdigest()
     if failing is not None:
         out["failing"] = sorted(set(failing))
     return out
@@ -899,10 +903,11 @@ def landing_repairs(settled, heads):
     """Replay confirmed merge refusals through the normal per-head triage ledger."""
     repairs = {}
     for rec in settled.values():
-        if (not providers.for_record(rec).native_landing or rec.get("outcome") != LANDING_REFUSED
+        provider = providers.lookup(rec.get("forge"))
+        if (not provider or not provider.native_landing or rec.get("outcome") != LANDING_REFUSED
                 or not rec.get("triage") or heads.get(scope(rec)) != rec["head"]):
             continue
-        eid = event_id("forgejo:" + rec["repo"], rec["pr"], rec["head"], "triage")
+        eid = event_id(provider.event_repo(rec["repo"]), rec["pr"], rec["head"], "triage")
         repairs[scope(rec), rec["head"]] = parse(json.dumps(dict(
             rec, job="triage", reason="pr-blocked", event_id=eid)))
     return repairs

@@ -59,7 +59,7 @@ _STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 def producer_id(forge: str, repo: str, pr: int, head: str) -> str:
     """Chaski's id: the job component is the reason, so a later fix task at the
     same head keeps its own id."""
-    identity = repo if providers.provider_for(forge).legacy_origin else f"{forge}:{repo}"
+    identity = providers.provider_for(forge).event_repo(repo)
     return hashlib.sha256(f"{identity}|{pr}|{head}|{REASON}".encode()).hexdigest()
 
 
@@ -115,7 +115,7 @@ def wire(ev: dict) -> dict:
     out = {k: ev[k] for k in ("repo", "pr", "head", "job", "item", "reason", "observed_at")}
     out.update(event_id=ev["producer_event_id"], task=FINISH_TASK)
     if providers.for_record(ev).namespaced_events:
-        out["forge"] = "forgejo"
+        out["forge"] = ev["forge"]
     return out
 
 
