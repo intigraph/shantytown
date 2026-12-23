@@ -130,3 +130,22 @@ def test_unlimited_job_still_subject_to_idle_and_dead_pane_checks(tmp_path):
     assert "no deadline" in " ".join(eph.render([rec], 10**10))
     eph.reap(tmp_path, pane_alive=lambda _: False, end=lambda *a: ended.append(a), now=10**10)
     assert ended == [(rec["name"], "failed", "died")]
+
+
+@pytest.mark.parametrize("value", ["800", "{claude = true}", "{claude = 0}", "{claude = 1.5}"])
+def test_invalid_context_override_ceiling(tmp_path, value):
+    with pytest.raises(config_mod.ConfigError, match="max_context_k_override"):
+        _load(tmp_path, f"[ephemeral]\nmax_context_k_override = {value}\n")
+
+
+def test_mailbox_uses_task_context_override(tmp_path):
+    policy = _load(tmp_path, "[ephemeral]\nmax_context_k_override = {claude = 800}\n")
+    request = eph.Request("task", "work-1", harness="claude", repo="owner/repo", max_context_k=800)
+    rec = eph.plan(request, root=tmp_path, policy=policy, actor=None, administrator="boss",
+                   host=None, now=1000, role_of=lambda _: "administrator")
+    rec["uid_binding"] = {"uid": 51001, "sha256": "a" * 64}
+    eph.write(tmp_path, rec)
+    state = {"version": 1, **rec["uid_binding"], "turns": {"b" * 64: 300}, "result": None}
+    assert eph.apply_mailbox(tmp_path, rec["name"], state, 1001)[1] == ""
+    state["turns"]["c" * 64] = 800
+    assert eph.apply_mailbox(tmp_path, rec["name"], state, 1002)[1] == "context budget"

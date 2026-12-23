@@ -2201,6 +2201,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = leaf("spawn", help="ephemeral agent for one job (review, merge, triage, task, apply), "
                             "managed by the administrator or a lead; docs/ephemeral-agents.md")
     sp_mode = sp.add_mutually_exclusive_group(required=True)
+    sp.add_argument("--max-context-k", type=int, metavar="N",
+                    help="task context budget in thousands of tokens, subject to the harness ceiling")
     sp_mode.add_argument("--ephemeral", action="store_true",
                          help="spawn one: needs --job and --item")
     sp_mode.add_argument("--list", action="store_true", help="live and recent jobs, and the queue")
@@ -5931,6 +5933,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     from . import ephemeral as eph
     from .protocols import Agent
     from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
+    requested_context = getattr(a, "max_context_k", None)
+    if requested_context is not None and (not a.ephemeral or a.job != "task"):
+        print("  refused: --max-context-k requires --ephemeral --job task", file=sys.stderr)
+        return REFUSED
     reservation = None
     expected_launch = None
 
@@ -6009,8 +6015,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if a.json:
                 # A queued ticket is a job in state "queued" whose name is its
                 # ticket id: the list stays one list of jobs for its readers.
-                print(json.dumps(recs + [dict(t, name=t["id"]) for t in queued],
-                                 indent=2, sort_keys=True))
+                rows = [dict(t, name=t["id"], max_context_k=t.get("max_context_k", policy.max_context_k))
+                        for t in queued]
+                print(json.dumps(recs + rows, indent=2, sort_keys=True))
             else:
                 lines = eph.render(recs, time.time())
                 lines += eph.render_tickets(queued, time.time())
@@ -6389,7 +6396,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                               repo=old.get("repo"), pr=old.get("pr"),
                               checkout=old.get("checkout"), head=old.get("head"),
                               request_id=old.get("request_id"), track=old.get("track"), forge=old.get("forge", "github"),
-                              recruit=old.get("recruit"))
+                              recruit=old.get("recruit"),
+                              max_context_k=old["max_context_k"] if old.get("max_context_k_overridden") else None)
+            # A newly lowered ceiling must leave a live original running.
+            eph.context_budget(req, policy, old["harness"])
             retry_of = a.retry
         else:
             if not a.ephemeral or not a.job or not a.item:
@@ -6409,6 +6419,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused("use --ref for apply")
             head, request_id = a.head, None
             req = eph.Request(job=a.job, item=a.item, harness=a.harness, repo=a.pr_repo,
+                              max_context_k=requested_context,
                               pr=a.pr, checkout=str(a.checkout) if a.checkout else None,
                               head=a.apply_ref if a.job == "apply" else head, request_id=request_id,
                               limit=getattr(a, "limit", None), tags=getattr(a, "tags", None),
@@ -7057,7 +7068,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 return OK
             print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
                   f"{rec['harness']}, worktree of {shared or 'scratch'}, "
-                  f"reports to {rec['administrator']})")
+                  f"max_context_k={rec['max_context_k']}, reports to {rec['administrator']})")
             if req.job == "apply":
                 print(f"  ephemeral.unattended_uid_ready={str(policy.unattended_uid_ready).lower()} "
                       "(operator declaration, matching slot found, native UID check skipped)")
@@ -7549,6 +7560,7 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
     p = "?" if priority is None else priority
     if a.dry_run:
         print(f"would queue {req.job} on {req.item} (P{p}, {ticket['harness']}, {ticket['track']}, "
+              f"max_context_k={ticket.get('max_context_k', policy.max_context_k)}, "
               f"requested by {ticket['requester']}) at position {ahead + 1}: {over}")
         return OK
     eph.enqueue(a.root, ticket)
@@ -9254,8 +9266,8 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
                 print(f"  {reason}")
         print(f"would drain {len(order)} of {len(queued)} queued ticket(s) "
               f"into {free} free slot(s)")
-        for line in eph.render_tickets(order, time.time()):
-            print("  " + line)
+        for ticket, line in zip(order, eph.render_tickets(order, time.time()), strict=True):
+            print(f"  {line}  max_context_k={ticket.get('max_context_k', policy.max_context_k)}")
         return OK
     rc = OK
     seen = set()
@@ -9303,6 +9315,7 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
                 "--job", ticket["job"], "--item", ticket["item"]]
         for flag, key in (("--repo", "repo"), ("--pr", "pr"), ("--checkout", "checkout"),
                           ("--harness", "harness"), ("--head", "head"), ("--track", "track"),
+                          ("--max-context-k", "max_context_k"),
                           ("--despite-live", "despite_live"),
                           ("--despite-blocker", "despite_blocker")):
             if key == "harness" and eph.automatic_task(ticket):
