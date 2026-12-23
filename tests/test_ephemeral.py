@@ -6153,6 +6153,7 @@ def test_context_budget_preview_requires_opt_in(store, capsys, claude_window):
     assert "max_context_k=650" in capsys.readouterr().out
     assert not launched and not eph.records(root)
 
+
 @pytest.mark.parametrize("case,reason", [
     ("small", "exceeds Claude context window"),
     ("unknown", "declared session_budget"),
@@ -6196,6 +6197,37 @@ def test_context_budget_only_overridden_claude(store, monkeypatch, capsys):
     assert _task(root, "it-1", "--harness", "claude") == cli.OK
     from shantytown.harness import ClaudeHarness
     assert "autocompact" not in ClaudeHarness().launch(launched[-1], "settings", root)
+
+
+@pytest.mark.parametrize("name", ["claude", "codex"])
+def test_context_budget_default_command_is_unchanged(store, monkeypatch, name):
+    """Only a raised Claude budget may change the command a job starts with."""
+    from shantytown.harness import ClaudeHarness, CodexHarness
+    root, _, launched = store
+    assert _task(root, "it-1", "--harness", name) == cli.OK
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    job, = eph.live(root)
+    assert job["max_context_k_overridden"] is False and "autocompact_k" not in job
+    harness = {"claude": ClaudeHarness, "codex": CodexHarness}[name]()
+
+    def line(**fields):
+        record = {key: value for key, value in job.items()
+                  if key not in ("max_context_k_overridden", "pool_max_context_k")} | fields
+        monkeypatch.setattr(eph, "read", lambda *_: record)
+        return harness.launch(launched[-1], "settings", root)
+
+    # A record written before per-job budgets existed gives the old command.
+    before = line()
+    assert line(max_context_k_overridden=False, pool_max_context_k=300) == before
+    raised = line(max_context_k_overridden=True, max_context_k=800, autocompact_k=900)
+    if name == "codex":
+        assert raised == before
+    else:
+        assert raised != before
+        prefix, command = raised.split("} && exec env ", 1)
+        start = before.index("exec env ")
+        assert prefix.startswith(before[:start])
+        assert "exec env " + command.replace(" --autocompact 900k", "", 1) == before[start:]
 
 
 def test_context_budget_protected_argv(store, claude_window):
