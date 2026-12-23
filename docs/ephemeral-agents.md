@@ -3021,6 +3021,15 @@ Local deadlines default to one hour for review and merge, two hours for
 triage and six hours for task jobs. Registry profiles supply their own defaults.
 An explicit global lifetime overrides these defaults.
 
+On the next pass after a Codex turn completes with the structured error
+`usage_limit_exceeded`, the reaper ends the job with cause `usage limit`.
+A later turn clears the error. Quoting the message has no effect. For jobs
+eligible for the capacity queue, teardown returns the job at the same attempt
+number. The ticket waits until the reported reset, or five minutes if no
+future reset can be parsed. Its 24-hour expiry starts when the wait ends.
+Apply jobs, alert jobs and jobs tied to recruiter or workflow authorization
+require fresh admission.
+
 The reaper also ends a live job as failed with cause `idle timeout` after
 30 minutes without a completed turn or a write to a nonempty job transcript.
 The clock starts at spawn. With no readable transcript, only completed turns

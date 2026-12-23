@@ -6241,3 +6241,52 @@ def test_context_budget_protected_argv(store, claude_window):
     spec["environment"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "400000"
     with pytest.raises(eph.Refused, match="CLAUDE_CODE_AUTO_COMPACT_WINDOW"):
         eph.check_compaction(req, "claude", cfg, spec)
+
+
+@pytest.mark.parametrize("case", ["limit", "started", "context", "quote", "foreign", "other"])
+def test_codex_usage_limit_supervision(tmp_path, monkeypatch, case):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    ws = str(tmp_path / "workspace")
+    rec = _rec(tmp_path, state=eph.LIVE, workspace=ws, harness="codex", repo="o/n",
+               attempt=2, task_brief="check the parser", read_only=True)
+    name = rec["name"]
+    base = tmp_path / "settings/codex" / f"agent-{name}" / "sessions/2027/01/15"
+    base.mkdir(parents=True)
+    message = "You've hit your usage limit. Please try again at 2027-01-17T08:00:00Z."
+    error = {"codex_error_info": "usage_limit_exceeded", "message": message}
+    if case == "other":
+        error["codex_error_info"] = "server_error"
+    rows = [{"type": "session_meta", "payload": {"cwd": "elsewhere" if case == "foreign" else ws}},
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "one"}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "error": error}}]
+    if case == "quote":
+        rows[-1]["payload"] = {"type": "agent_message", "message": json.dumps(error)}
+    if case == "started":
+        rows.append({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "two"}})
+    if case == "context":
+        rows.append({"type": "turn_context", "payload": {}})
+    (base / "session.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    def end(job, verdict, cause):
+        eph.record_result(tmp_path, job, verdict, "ended", cause, NOW + 1)
+        eph.teardown(tmp_path, job, kill_session=lambda _: None)
+
+    eph.reap(tmp_path, pane_alive=lambda _: True, end=end, now=NOW + 1, dry_run=True)
+    assert eph.read(tmp_path, name) == rec
+    eph.reap(tmp_path, pane_alive=lambda _: True, end=end, now=NOW + 1)
+    current = eph.read(tmp_path, name)
+    if case != "limit":
+        assert current["state"] == eph.LIVE
+        assert not eph.tickets(tmp_path)
+        return
+    assert current["state"] == eph.DONE
+    assert current["result"]["cause"] == "usage limit"
+    reset = NOW + 2 * 86400
+    assert current["result"]["reset_at"] == reset
+    ticket, = eph.tickets(tmp_path)
+    assert ticket["attempt"] == 2 and ticket["read_only"]
+    assert ticket["task_brief"] == rec["task_brief"]
+    assert ticket["not_before"] == reset
+    for now in (reset - 1, reset):
+        claimed, _ = eph.claim_next(tmp_path, cap=1, item_state=lambda _: "open", now=now)
+        assert bool(claimed) == (now == reset)
