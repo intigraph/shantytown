@@ -3027,7 +3027,11 @@ On the next pass after a Codex turn completes with the structured error
 A later turn clears the error. Quoting the message has no effect. For jobs
 eligible for the capacity queue, teardown returns the job at the same attempt
 number. The ticket waits until the reported reset, or five minutes if no
-future reset can be parsed. Its 24-hour expiry starts when the wait ends.
+future reset can be parsed. The next drain releases the hold early if a Codex
+job started after the hold on the same account has completed a turn or reported
+a result without hitting the limit. The drain uses local job records only.
+Tickets without a recorded account keep their original wait. The 24-hour
+expiry starts when the wait ends.
 Apply jobs, alert jobs and jobs tied to recruiter or workflow authorization
 require fresh admission.
 
