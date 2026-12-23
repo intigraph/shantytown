@@ -77,12 +77,15 @@ st agent                      one agent
   spawn --ephemeral --job apply --item <id> --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS
   spawn --run-apply  # inside the protected apply job only
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
+        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead:
                               own worktree, deadline + turn/context budget, counted in the cap
                               and the governor, reports its verdict to the administrator and the
                               item, then is torn down. Over cap it QUEUES a ticket (--priority N)
                               that the job end paths drain, routed by harness cap and --track
-                              share. A task job REFUSES without --repo OWNER/NAME (also when
+                              share. Tasks can request --max-context-k N in thousands of tokens
+                              up to the harness ceiling in [ephemeral.max_context_k_override].
+                              A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
                               nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME
                               · --report (by the agent) · --reap (tend) · --drain

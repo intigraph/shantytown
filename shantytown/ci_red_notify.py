@@ -2,6 +2,7 @@
 import fnmatch
 import hashlib
 import json
+import re
 import time
 from urllib.parse import quote
 
@@ -37,16 +38,90 @@ def recipient(ev, info, *, registry, jobs, assignee, fallbacks, read=None):
     return owner or resolve(branch.split('/')[0]) or resolve(fallbacks.get(ev['repo']))
 
 
-def checks(ev, api):
-    """One bounded status read; None means the read cannot establish names."""
-    if ev.get('forge', 'github') == 'forgejo':
-        status = api(f"repos/{ev['repo']}/commits/{ev['head']}/status")
-        if status.get('sha') != ev['head']:
+_FAILED = ('failure', 'error')
+
+
+def _status_state(row):
+    state = row.get('state', row.get('status'))
+    if state not in (*_FAILED, 'success', 'pending', 'warning') or (
+            row.get('status', state) != state):
+        raise ValueError('status state unproved')
+    return state
+
+
+def _forgejo_statuses(ev, api):
+    # The default page can omit the only failure. Keep the 100-row budget
+    # even on servers that cap each request at 50.
+    head = ev['head']
+    if not isinstance(head, str) or not re.fullmatch('[0-9a-fA-F]{40}', head):
+        raise ValueError('status head unproved')
+    path = f"repos/{ev['repo']}/commits/{head}/status"
+    aggregates = []
+    rows = []
+    for page in (1, 2):
+        doc = api(f'{path}?limit=50&page={page}')
+        if not isinstance(doc, dict) or doc.get('sha') != head:
             raise ValueError('status head unproved')
-        rows = status['statuses']
-        if not isinstance(rows, list) or len(rows) > 100:
+        if 'state' in doc or 'status' in doc:
+            aggregates.append(_status_state(doc))
+        batch = doc.get('statuses')
+        if not isinstance(batch, list) or len(batch) > 50:
             raise ValueError('status coverage unknown')
-        return sorted({r['context'] for r in rows if r.get('state') in ('failure', 'error')})
+        if page == 1:
+            # Keep compact responses with only sha and statuses. A full
+            # page or a combined verdict needs explicit coverage.
+            total = doc.get('total_count')
+            if set(doc) == {'sha', 'statuses'} and len(batch) < 50:
+                total = len(batch)
+            if type(total) is not int or not 0 <= total <= 100:
+                raise ValueError('status coverage unknown')
+        elif type(doc.get('total_count')) is not int or doc['total_count'] != total:
+            raise ValueError('status count changed')
+        if len(batch) != min(50, total - len(rows)):
+            raise ValueError('status coverage incomplete')
+        rows.extend(batch)
+        if len(rows) == total:
+            return rows, aggregates
+    raise ValueError('status coverage incomplete')
+
+
+def _forgejo_checks(ev, api):
+    rows, aggregates = _forgejo_statuses(ev, api)
+    head = ev['head']
+    latest = {}
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get('sha', head) != head:
+            raise ValueError('status head unproved')
+        name = row.get('context')
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('status context unproved')
+        state = _status_state(row)
+        # A rerun can supersede a failure. Response order alone cannot
+        # establish which result is current.
+        ident = row.get('id')
+        if 'id' in row:
+            if type(ident) is not int or ident <= 0 or ident in seen:
+                raise ValueError('status identity unproved')
+            seen.add(ident)
+        if name in latest:
+            previous, _ = latest[name]
+            if ident is None or previous is None:
+                raise ValueError('status order unproved')
+            if ident < previous:
+                continue
+        latest[name] = ident, state
+
+    names = sorted(name for name, (_, state) in latest.items() if state in _FAILED)
+    if aggregates and any(state in _FAILED for state in aggregates) != bool(names):
+        raise ValueError('combined status unproved')
+    return names
+
+
+def checks(ev, api):
+    """Return proven failing names or raise when the bounded read is inconclusive."""
+    if ev.get('forge', 'github') == 'forgejo':
+        return _forgejo_checks(ev, api)
     owner, name = ev['repo'].split('/')
     query = ('query { repository(owner:' + json.dumps(owner) + ',name:' + json.dumps(name)
              + ') { object(oid:' + json.dumps(ev['head']) + ') { ... on Commit { oid '

@@ -228,6 +228,8 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     A lost reply is UNKNOWN and is never retried here. The caller must inspect
     the remote before deciding whether another action is needed.
     """
+    from . import read_only_job
+    read_only_job.refuse_publication(rec)
     if (not rec or not eph.source_job(rec) or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
             or rec.get('uid_binding') or not rec.get('repo') or not rec.get('pr')):
         raise eph.Refused('publication requires a live attended task job repairing its own PR')

@@ -265,7 +265,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 |-----------------------------|-----------|
 | No owner                    | The card's `reports_to` is the administrator, and only the administrator or a lead (or a human shell) may spawn, stop or retry (leads admitted by aegis-za4f; a worker is still refused). Scoped recruitment and the recruit controller keep the administrator-only boundary. An ephemeral agent cannot spawn another one. The check does not depend on `$SHANTY_AGENT`, which a pane can unset: a process whose working directory is inside a live job's workspace, or that descends from a job's tmux pane shell, *is* that job. |
 | Unbounded life              | Jobs have a deadline (`lifetime_minutes`) capped by `max_lifetime_minutes` even when configured as `0`. Broker jobs always have a deadline capped by `SHANTY_JOB_BROKER_MAX_TTL`. The agent's Stop hook and every `st fleet tend` pass enforce it. Neither one is an agent poll. |
-| Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
+| Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. Task jobs may request a [per-job context budget](#per-job-context-budget). These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
 | Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, or the fix round was refused. A lifecycle job that FAILED goes to the administrator, and so does any lifecycle result whose item record could not be written. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
@@ -273,6 +273,29 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
 | Merging around the lane     | A merge job holds its repo's serialized merge lane for its whole life: one merge job per repo at a time, with `merge_spacing_minutes` between them. It merges only through `st agent spawn --merge --head SHA`. That command checks in code, against fresh forge reads, that the caller is a live merge job (review, triage and task jobs are refused) and that the PR is its own. It also checks that the head equals the verified SHA and the head the item pins, the PR is not a draft, the author is crew or an admitted release bot (never a real outside contribution), there is a non-author approval on that head (a GitHub APPROVE, or a signed Quipu verdict record from an agent other than the author agent; see [Signed verdicts](#signed-verdicts-one-github-account)) unless the exact head qualifies for the documentation-only exemption or Quipu's stored query `repo_review_mode` says that repo's review mode is `none` (a missing fact, an unknown value or an unreadable query is `non-author`: fail closed; a policy change is a graph write, never a deploy), and no outstanding change request, and every check run is green. Only then does it call `gh pr merge --match-head-commit`. The agent's own gh credentials remain the residual gap. |
+
+## Per-job context budget
+
+The pool default is 300 thousand tokens. To allow a task to request up to
+800 thousand tokens on Claude, set `max_context_k_override = {claude = 800}`
+in `[ephemeral]`. For example, preview a task with the full allowance.
+
+```sh
+st agent spawn --ephemeral --job task --item example-1 --repo owner/repo \
+  --harness claude --max-context-k 800 --dry-run
+```
+
+The value must be a positive integer within the selected harness's ceiling.
+Omit the flag to use the pool default. A missing table or harness entry disables
+overrides. The preview and `--list --json` show `max_context_k`. Job records also
+show `pool_max_context_k` and `max_context_k_overridden`. Drain and retry check
+the original request against the current ceiling for the launch harness.
+If it no longer qualifies, launch is refused.
+
+This budget controls when the supervisor ends a job. The harness can compact
+earlier according to its own settings. Roll back by removing the override table.
+New jobs without the flag use the pool default, pending overrides are refused,
+and running jobs keep their recorded budgets.
 
 ## Signed controller launch bridge
 
@@ -1417,7 +1440,8 @@ max_agents = 2              # live ephemeral agents per host; 0 disables spawnin
 # lifetime_minutes = 60     # optional global override, 0 uses the controller ceiling
 # max_lifetime_minutes = 360 # integer from 1 through 360
 max_turns = 40              # Stop-hook turns before the budget ends the job; 0 = unlimited
-max_context_k = 300         # context ceiling in k tokens
+max_context_k = 300         # pool default in thousands of tokens
+# max_context_k_override = {claude = 800}  # optional task ceilings by harness
 merge_spacing_minutes = 10  # minimum gap between merge jobs on one repo
 queue_jump_label = "critical-path"  # empty disables label eligibility
 queue_jump_priority = 0             # empty string disables priority eligibility
@@ -2747,7 +2771,45 @@ the PR. For work that must not touch the linked PR, such as a watch of `main`,
 pass `--no-pr`. The job then has no PR binding at all: the linked PR is not read,
 a previous job's published PR is not resumed, and the ledger records `no_pr`.
 A queued ticket keeps the flag when the drain launches it. `--no-pr` with `--pr`,
-or on a job other than `task`, is refused before launch.
+or on a job other than `task`, is refused before launch. `--no-pr` chooses the
+PR binding only. The job may still publish a new branch and PR. To forbid that,
+use `--read-only`.
+
+#### Task briefs and read-only jobs
+
+`--summary BRIEF` (or `--summary-file FILE`) on a task launch is the task brief.
+The job receives it verbatim, and the ledger and the queue ticket keep it, so a
+dry run, a direct launch, a queued launch and a retry all deliver the same text.
+A brief over 6000 bytes is refused, never truncated. Other job kinds refuse
+`--summary` at launch. A retry keeps the original brief.
+
+`--read-only` needs a brief and makes the job read and report only:
+
+```bash
+st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --no-pr \
+  --read-only --summary 'Assess X offline and report the gaps.'
+```
+
+- The job gets a read-only prompt instead of the task prompt. The item is
+  background data, and its acceptance criteria are not the job.
+- st refuses `--publish`, PR creation, receipts and every other st command that
+  may write, from that job. Its ending makes no snapshot commit, pushes no branch
+  and opens no PR. Cleanup never pushes its commits to a rescue branch. Anything
+  it wrote stays in the worktree and the result names it.
+- Its verdicts are `done`, `blocked` and `failed`. The result never counts as
+  finishing the item: it does not hold later task jobs or recommend closure.
+- Claude jobs lose the edit tools and the usual `git`, `gh`, `st` and `sd` write
+  commands. Codex jobs get the same command rules and no writable Git directory.
+  Other harnesses and unattended jobs are refused before launch.
+- A linked PR is still bound for reading unless `--no-pr` is given.
+
+These controls stop a job that misreads its request. They are not a security
+boundary: an attended job shares its operator's credentials, and a command
+pattern cannot match every spelling of a write.
+
+A brief that says `read-only`, `no publication`, `no code changes` or `do not
+publish/push/commit` refuses to launch until the caller passes `--read-only` or
+`--no-read-only`. Use the second when the brief only mentions read-only work.
 
 If adoption would bind a PR, the launcher checks the item's description,
 notes and newest comment for phrases that exclude PR work. It skips the title.
