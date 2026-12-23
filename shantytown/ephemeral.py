@@ -969,6 +969,56 @@ def context_budget(req: Request, policy, harness: str) -> int:
     return requested
 
 
+def compact_fields(req, harness):
+    if harness != "claude" or req.max_context_k is None:
+        return {}
+    # Claude can compact about 33k before the selected window. Leave room
+    # for that reserve and for work between supervisor Stop observations.
+    return {"autocompact_k": req.max_context_k + 100}
+
+
+def budget_preview(row, policy):
+    text = f"max_context_k={row.get('max_context_k', policy.max_context_k)}"
+    if "autocompact_k" in row:
+        text += f", autocompact_k={row['autocompact_k']}"
+    return text
+
+
+def check_compaction(req, harness, cfg, spec=None):
+    if not (fields := compact_fields(req, harness)):
+        return
+    window = fields["autocompact_k"]
+    env = spec["environment"] if spec else {**os.environ, **cfg.env}
+    if "CLAUDE_CODE_AUTO_COMPACT_WINDOW" in env:
+        raise Refused("CLAUDE_CODE_AUTO_COMPACT_WINDOW overrides --autocompact")
+    limits = cfg.session_budget.context_for("worker", harness=harness)
+    if not limits or not limits.window:
+        raise Refused("Claude override requires a declared session_budget context_window")
+    capacity = min(limits.window, 1_000_000)
+    if env.get("CLAUDE_CODE_DISABLE_1M_CONTEXT", "").lower() in ("1", "true"):
+        capacity = min(capacity, 200_000)
+    if window * 1000 > capacity:
+        raise Refused(f"--autocompact {window}k exceeds Claude context window of {capacity} tokens")
+    executable = "claude"
+    if spec:
+        # Protected launches execute only the operator-pinned argv. Never
+        # rewrite that capability or assume the ordinary harness will run.
+        argv = spec["argv"]
+        executable = argv[0]
+        flags = [i for i, arg in enumerate(argv) if arg.split("=")[0] == "--autocompact"]
+        if (Path(executable).name != "claude" or len(flags) != 1
+                or argv[flags[0]:flags[0] + 2] != ["--autocompact", f"{window}k"]
+                or "--" in argv[:flags[0]]):
+            raise Refused(f"protected Claude argv must pin --autocompact {window}k")
+    try:
+        help_text = subprocess.run([executable, "--help"], capture_output=True, text=True,
+                                   check=True, timeout=10, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise Refused("cannot verify Claude --autocompact support") from None
+    if not re.search(r"(?m)^\s*--autocompact\s", help_text):
+        raise Refused("installed Claude Code lacks --autocompact")
+
+
 def validate(req: Request) -> None:
     if req.forge not in ("github", "forgejo"):
         raise Refused("unknown forge")
@@ -1310,6 +1360,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "max_turns": max_turns, "max_context_k": budget,
         "max_context_k_overridden": req.max_context_k is not None,
         "pool_max_context_k": policy.max_context_k,
+        **compact_fields(req, harness),
         "turns": 0, "state": LAUNCHING, "attempt": attempt, "retry_of": retry_of,
         "workspace": None, "worktree_of": None, "result": None,
         "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
@@ -1389,6 +1440,7 @@ def ticket_for(req: Request, *, harness: str, priority: int | None,
                token: Callable[[], str] = lambda: secrets.token_hex(6)) -> dict:
     return {
         "id": f"{TICKET_PREFIX}{token()}", "job": req.job, "item": req.item,
+        **compact_fields(req, harness),
         **({"max_context_k": req.max_context_k} if req.max_context_k is not None else {}),
         "repo": req.repo, "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "head": req.head,
         "harness": harness, "track": req.track or DEFAULT_TRACK, "priority": priority,

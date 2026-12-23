@@ -447,6 +447,21 @@ class ClaudeHarness:
         harness_options.warn_unsupported(card, self.name)
         chrome = "--chrome" if harness_options.chrome(card) else "--no-chrome"
         flags = chrome
+        from . import ephemeral
+        job = ephemeral.read(root, card.name) if root and ephemeral.is_ephemeral_name(card.name) else None
+        overridden = job and job.get("max_context_k_overridden")
+        if overridden:
+            # The final per-agent settings can add environment values after
+            # admission, and Claude gives the environment priority over argv.
+            settings = Path(settings_path)
+            env = json.loads(settings.read_text()).get("env", {}) if settings.is_file() else {}
+            key = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+            if key in os.environ or key in env:
+                raise Unsupported(f"{key} overrides --autocompact")
+            window = job.get("autocompact_k")
+            if type(window) is not int or window <= job["max_context_k"]:
+                raise ValueError("missing or invalid Claude auto-compact window")
+            flags += f" --autocompact {window}k"
         from .job_tools import selected as job_profile
         profile = job_profile(root, card.name)
         from .workspace_kit import mcp_path
@@ -548,6 +563,12 @@ class ClaudeHarness:
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
             f"claude {flags} --settings {settings_path}"
         )
+        if overridden:
+            # A long-lived tmux server can have a different environment
+            # from the dispatcher that admitted the job.
+            launch = ('{ test -z "${CLAUDE_CODE_AUTO_COMPACT_WINDOW+x}" || '
+                      '{ echo "CLAUDE_CODE_AUTO_COMPACT_WINDOW conflicts with job budget" >&2; false; }; '
+                      '} && ' + launch)
         # Launch IN the agent's workspace so Claude Code auto-loads its .mcp.json +
         # CLAUDE.md from there — the launcher wires the agent's servers + charter
         # WITHOUT ever reading their (secret-bearing) contents. cd prefix, so the
