@@ -977,6 +977,50 @@ def _account_launch_refusal(a, card, *, replacing=False):
 
 
 
+def _peer_item_refusal(a, item, *, members=(), recruit=False) -> str:
+    """Refuse a task item another declared host already holds as a job.
+
+    The local guard reads only this host's ledger, so two hosts ranking one
+    board admitted the same item twice. This reads the peer censuses the
+    launch's account admission already collects (`_governors`), never a second
+    channel. An UNKNOWN peer refuses a recruit pick; an explicit launch prints
+    the unknown once and proceeds."""
+    from . import peer_items
+    cfg, err = config.load_or_default(Path(a.root))
+    if err or not cfg.host_peers or getattr(a, 'local', False):
+        return ''
+    try:
+        _governors(a)
+        fleet = getattr(a, '_account_governor', None)
+    except Exception as exc:  # noqa: BLE001 - a census that cannot be built is UNKNOWN
+        fleet, why = None, f'peer census could not be built ({type(exc).__name__})'
+    else:
+        why = 'peer census could not be built'
+    if fleet is None:
+        refusal, warning = ((f'{item}: peer job holdings UNKNOWN ({why}); a recruit pick '
+                             'is refused while a peer may hold it'), '') if recruit else (
+            '', f'peer job holdings UNKNOWN ({why}); launching {item} on an explicit '
+                'request without that check')
+    else:
+        refusal, warning = peer_items.admission(fleet, item, members=members, recruit=recruit)
+    if warning and item not in getattr(a, '_peer_item_warned', ()):
+        print('  ⚠ ' + warning, file=sys.stderr)
+        a._peer_item_warned = {*getattr(a, '_peer_item_warned', ()), item}
+    return refusal
+
+
+def _peer_job_refusal(a, card) -> str:
+    """The cross-host item check for an ephemeral source job's own launch."""
+    from . import ephemeral as eph
+    if not eph.is_ephemeral_name(getattr(card, 'name', None)):
+        return ''
+    rec = eph.read(a.root, card.name)
+    if not rec or not eph.source_job(rec) or rec.get('despite_live') or not rec.get('item'):
+        return ''
+    return _peer_item_refusal(a, rec['item'], members=rec.get('bound_members') or (),
+                              recruit=bool(rec.get('recruit') or rec.get('recruiter')))
+
+
 def _governor_windows(g) -> dict:
     """Per window: (pct, next_at, reset_seconds), or None when not published.
 
@@ -6984,6 +7028,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if (req.job == "task" or req.job == "triage" and req.pr) and not despite:
                 with eph.lock(a.root):
                     check_holders()
+                # Before a worktree or ticket exists; the launch checks again
+                # under the admission lock. Outside the ledger lock: SSH.
+                recruit_pick = bool(recruitment is not None or recruiter_scope is not None
+                                    or getattr(req, "recruit", None)
+                                    or (ticket or {}).get("requester") == pool_requester)
+                if refusal := _peer_item_refusal(a, req.item, members=req.bound_members,
+                                                 recruit=recruit_pick):
+                    raise eph.Refused(refusal)
             context = _spawn_item_context(a, req.item)
             snapshot = getattr(a, "_spawn_item_snapshot", None)
             if req.job == "task" and getattr(snapshot, "issue_type", None) == "haul":
@@ -11186,6 +11238,10 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     if not window_restore and (rc := _window_launch_gate(a)) is not None:
         return rc
     if refusal := _account_launch_refusal(a, card, replacing=reuse_session):
+        return _launch_refused(a, refusal)
+    # Under the admission lock, on the census just read: a peer's job is
+    # visible here even when it was launched after this spawn's early check.
+    if not administrator and not reuse_session and (refusal := _peer_job_refusal(a, card)):
         return _launch_refused(a, refusal)
     if not administrator and not window_restore and not reuse_session:
         host_cfg, _err = config.load_or_default(Path(a.root))

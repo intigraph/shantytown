@@ -700,6 +700,18 @@ requester and the jobs it overrode are recorded on the ledger record as
 merge and triage jobs keep their own rules, and `--despite-live` is refused for
 them.
 
+With declared `[host.peers]`, the check also covers the other hosts. Each
+host's governor census (`st crew --governor --json --local`, the census launch
+admission already reads from its peers) carries an `item_jobs` list: its live,
+launching and ending task jobs and its queued or claimed task tickets. A task
+spawn refuses an item a peer holds, naming the host, job and state, both before
+any worktree or ticket exists and again at launch under the admission lock. A
+job that ended on the peer drops out of its census and holds nothing. A peer
+whose holdings cannot be read (unreachable, an invalid census, or an older `st`
+whose census has no `item_jobs`) is UNKNOWN: a recruit pick is refused, and an
+explicit `--item` launch proceeds with one warning naming the unknown peer.
+`--despite-live REASON` overrides a peer holder as it does a local one.
+
 `--retry` of a task job runs the same check before it ends the original, so a
 retry refused for a sibling job leaves the original running. A retry of a job
 launched with `--despite-live` carries that reason over, since the slice it
