@@ -4102,7 +4102,11 @@ START_LOOKS = 15     # ~6s per Enter for the turn to start
 # key both arrive). The wait continues only while the box rows keep changing,
 # ends after STALL_LOOKS unchanged looks, and never runs past GROW_LOOKS.
 GROW_LOOKS = 225     # ~90s cap on a still-filling box
-STALL_LOOKS = 10     # ~4s with no new text in the box ends the wait
+# A starved Claude Code can stop half way through a redraw. Replaying its own
+# output in small steps shows a wrapped paste label without its second row
+# ("[Pasted text #15 +7"), and, for more cuts, no composer frame at all. A still
+# box is therefore not yet a finished box: ~4s was too short on a loaded host.
+STALL_LOOKS = 75     # ~30s with no change in the box ends the wait
 _PROMPT = "\u276f"   # the Claude Code composer glyph
 _BORDER = set("\u2500\u2501")
 #: A Claude Code spinner line, e.g. "✶ Roosting…" or "· Finagling… (1s · thinking)".
@@ -4414,12 +4418,14 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
         # end of the wait, and Enter is pressed only on a frame that is OURS.
         if state == OURS:
             break
-    if state in (PARTIAL, FOREIGN):
+    if state != OURS:
         # On a loaded host a frame read mid-redraw can show half of a paste token
         # ("lines]" alone) or no box at all. One such frame proves nothing, so
         # only a box that has stopped changing is judged.
         rows, still = _box_rows(screen), 0
         for _ in range(grow_looks):
+            if alive() is False:
+                return False, "the agent exited to the shell; Enter withheld"
             sleep(look_s)
             screen = capture()
             state = box_state(screen, text)
