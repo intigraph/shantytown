@@ -11,8 +11,8 @@ FIXTURE = Path(__file__).parent / 'fixtures/job-definitions/agent-types.ttl'
 
 @pytest.fixture(autouse=True)
 def fixture_namespace(monkeypatch):
-    # The published fixture uses this namespace; production has no instance default.
-    monkeypatch.setenv("SHANTY_ONTO_NS", "http://aegis.gastown.local/ontology/")
+    # The test fixture uses this namespace; production has no instance default.
+    monkeypatch.setenv("SHANTY_ONTO_NS", "https://example.org/ontology/")
 
 
 def plan(tmp_path, kind='task', policy=None):

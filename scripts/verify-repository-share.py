@@ -56,7 +56,7 @@ def verify(folder, tag, revision):
             # Every member is a flat allowlisted regular file; no path, link or device extraction.
             for member in members:
                 (stage / member.name).write_bytes(tar.extractfile(member).read())
-        publisher.check_share(stage)
+        publisher.check_share(stage, namespace=publisher.published_namespace())
         if proof.get("alignments_sha256") != publisher.alignment_digest(stage):
             raise ValueError("alignment provenance differs from the verified member")
     return expected

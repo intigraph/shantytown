@@ -1168,7 +1168,7 @@ def test_review_mode_rows_fail_closed():
     """Missing fact, unknown value or conflict -> non-author; only a unanimous none waives."""
     f = eph.review_mode_from_rows
     assert f([{"mode": "none"}]) == "none"
-    assert f([{"mode": "http://aegis.gastown.local/ontology/none"}]) == "none"
+    assert f([{"mode": "https://example.org/ontology/none"}]) == "none"
     assert f([{"mode": {"type": "literal", "value": "none"}}]) == "none"
     for rows in ([], None, [{"mode": "non-author"}], [{"mode": "off"}], [{}],
                  [{"mode": "none"}, {"mode": "non-author"}], "none"):

@@ -17,6 +17,10 @@ import sys
 # Release source must stay clean when modules load.
 sys.dont_write_bytecode = True
 
+import publish_repository_share as publisher
+
+# This suite renders the real reviewed subjects, including in child processes.
+os.environ["SHANTY_ONTO_NS"] = publisher.published_namespace()
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("knowledge", ROOT / "scripts/build-repository-knowledge.py")
 module = importlib.util.module_from_spec(spec)

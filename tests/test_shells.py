@@ -23,7 +23,7 @@ from shantytown.tmux import NullPanes
 # weaver, mid-flight, status line (in-turn form)
 LIVE_STATUS = (
     "  ⏵⏵ bypass permissions on · 1 shell · esc to interrupt · ← for agents · ↓ to…")
-# goldblum, turn just ended, shell still live (the form that matters)
+# gale, turn just ended, shell still live (the form that matters)
 TURN_END = (
     "✻ Crunched for 7m 56s · 1 shell still running\n"
     "\n"

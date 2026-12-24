@@ -170,7 +170,7 @@ def test_env_override_absent_is_none(monkeypatch):
 def test_the_floor_and_the_prometheus_rules_agree():
     """Two enforcement points that disagree about 'full' are worse than either
     alone. If BUILD_GIB or MIN_TOTAL_GIB move here, the alert thresholds in
-    goldblum's agent-host-memory-alerts.yml must move in the same commit."""
+    the infrastructure repository's agent-host-memory-alerts.yml must move in the same commit."""
     assert hostmem.BUILD_GIB == 12.0
     assert hostmem.MIN_TOTAL_GIB == 24.0
 

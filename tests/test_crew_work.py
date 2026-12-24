@@ -205,24 +205,24 @@ def test_a_pane_in_a_permission_mode_is_recognised_as_ready():
 def test_crew_NAMES_a_duplicate_running_under_a_retired_naming_scheme(
         tmp_path, monkeypatch, capsys):
     """MEASURED 2026-08-01. A boot-time autostart left enabled through the
-    shanty-* rename brought up six agents under the old aegis-crew-* names, and
+    shanty-* rename brought up six agents under the old legacy-crew-* names, and
     this command reported 19 agents and ZERO faults beside them — every check it
     owns is addressed by a pane name off a card, so a session under a name no
     card carries could not be looked at, let alone judged.
 
     The `down` in the assertion is the sharp end: st did not merely stay quiet,
-    it reported goldblum DOWN while goldblum was running one socket over.
+    it reported gale DOWN while gale was running one socket over.
     """
-    root = _roster(tmp_path, {"goldblum": "shanty-goldblum", "ian": "shanty-ian"})
+    root = _roster(tmp_path, {"gale": "shanty-gale", "ian": "shanty-ian"})
     panes = _Panes({"shanty-ian": BUSY_SCREEN,
-                    "aegis-crew-goldblum": BUSY_SCREEN})   # the twin; card pane down
+                    "legacy-crew-gale": BUSY_SCREEN})   # the twin; card pane down
     monkeypatch.setattr(cli, "Tmux", lambda *_a, **_k: panes)
 
     assert cli._cmd_crew(_Args(root)) == cli.OK
     out = capsys.readouterr().out
 
-    assert "aegis-crew-goldblum" in out, "the duplicate was not NAMED"
-    assert "→ goldblum" in out, "named the session but not the agent it doubles"
+    assert "legacy-crew-gale" in out, "the duplicate was not NAMED"
+    assert "→ gale" in out, "named the session but not the agent it doubles"
     assert "card says DOWN" in out, \
         "did not say the card contradicts the socket — the whole tell"
     assert "at the next boot" in out, \
@@ -357,11 +357,11 @@ def test_an_agent_alive_under_another_namespace_is_not_reported_as_plain_down():
     from shantytown.protocols import Agent
 
     agents = [Agent(name="muldoon", pane="shanty-muldoon")]
-    panes = _SessPanes(live=[], sessions=["aegis-crew-muldoon", "shanty-ellie"])
+    panes = _SessPanes(live=[], sessions=["legacy-crew-muldoon", "shanty-ellie"])
 
     note = _alive_elsewhere_note(agents, panes)
     assert "ALIVE ELSEWHERE" in note
-    assert "muldoon" in note and "aegis-crew-muldoon" in note
+    assert "muldoon" in note and "legacy-crew-muldoon" in note
     assert "st agent new" in note, "said the problem without the recovery"
 
 
@@ -396,7 +396,7 @@ def test_an_UP_agent_is_never_flagged_even_if_its_name_appears_elsewhere():
 
     agents = [Agent(name="muldoon", pane="shanty-muldoon")]
     panes = _SessPanes(live=["shanty-muldoon"],
-                       sessions=["shanty-muldoon", "aegis-crew-muldoon"])
+                       sessions=["shanty-muldoon", "legacy-crew-muldoon"])
     assert _alive_elsewhere_note(agents, panes) == ""
 
 

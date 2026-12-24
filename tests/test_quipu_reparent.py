@@ -43,12 +43,12 @@ class Recorder(QuipuRegistry):
 
 
 def test_reparent_retracts_the_old_edge_before_asserting_the_new_one():
-    r = Recorder([Agent(name="dearing", role="worker", reports_to="goldblum"),
+    r = Recorder([Agent(name="dearing", role="worker", reports_to="gale"),
                   Agent(name="sattler", role="administrator")])
 
     r.set(Agent(name="dearing", role="lead", reports_to="sattler"))
 
-    assert r.retracts == [("dearing", "reports_to", "goldblum")], \
+    assert r.retracts == [("dearing", "reports_to", "gale")], \
         "the stale supervisor edge must be retracted, or dearing has two leads"
     assert any("a:dearing a:reports_to a:sattler" in t for t in r.knots)
 
@@ -75,18 +75,18 @@ def test_new_agent_retracts_nothing():
 def test_promotion_to_root_retracts_the_old_edge_and_asserts_none():
     """administrator = no reports_to edge at all. The old edge must still go, or
     the new root keeps a supervisor and is not a root."""
-    r = Recorder([Agent(name="sattler", role="worker", reports_to="goldblum")])
+    r = Recorder([Agent(name="sattler", role="worker", reports_to="gale")])
 
     r.set(Agent(name="sattler", role="administrator", reports_to=None))
 
-    assert r.retracts == [("sattler", "reports_to", "goldblum")]
+    assert r.retracts == [("sattler", "reports_to", "gale")]
     assert not any("a:reports_to" in t for t in r.knots)
 
 
 def test_still_refuses_an_orphan_and_writes_nothing():
     """The pre-existing guards must survive the change — and critically, a refusal
     must not have already retracted the old edge on its way to raising."""
-    r = Recorder([Agent(name="dearing", role="worker", reports_to="goldblum")])
+    r = Recorder([Agent(name="dearing", role="worker", reports_to="gale")])
 
     with pytest.raises(ValueError, match="orphan"):
         r.set(Agent(name="dearing", role="worker", reports_to=None))
@@ -95,7 +95,7 @@ def test_still_refuses_an_orphan_and_writes_nothing():
 
 
 def test_still_refuses_a_self_cycle_and_writes_nothing():
-    r = Recorder([Agent(name="dearing", role="worker", reports_to="goldblum")])
+    r = Recorder([Agent(name="dearing", role="worker", reports_to="gale")])
 
     with pytest.raises(ValueError, match="cycle"):
         r.set(Agent(name="dearing", role="worker", reports_to="dearing"))
@@ -160,11 +160,11 @@ def test_retract_raises_when_it_removed_nothing(monkeypatch):
     _patch_http(monkeypatch, reg)
 
     with pytest.raises(QuipuWriteRejected, match="retracted NOTHING"):
-        reg._retract("dearing", "reports_to", "goldblum")
+        reg._retract("dearing", "reports_to", "gale")
 
 
 def test_retract_accepts_a_real_removal(monkeypatch):
     reg = Raw({"entity": "x", "retracted": 3, "tx_id": 544})
     _patch_http(monkeypatch, reg)
 
-    reg._retract("dearing", "reports_to", "goldblum")   # no exception
+    reg._retract("dearing", "reports_to", "gale")   # no exception

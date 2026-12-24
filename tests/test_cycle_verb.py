@@ -421,7 +421,7 @@ def _unpushed(n=2):
 
 def test_unpushed_with_an_UNREACHABLE_remote_does_not_refuse():
     """The bug. Measured-unreachable means the advised remedy is impossible."""
-    v = assess("dearing", ["/w/goldblum-wt"], CHECKPOINT, _unpushed(),
+    v = assess("dearing", ["/w/infra-wt"], CHECKPOINT, _unpushed(),
                reachable=lambda _t: False)
     assert v.ok is True
     assert v.risks == []
@@ -432,10 +432,10 @@ def test_the_stranded_notice_still_says_to_push_them():
     """Not refusing must not mean going quiet. Untracked strays are reported with
     no instruction to commit them; these are the opposite — real commits that
     MUST be pushed later — so the notice carries the instruction."""
-    v = assess("dearing", ["/w/goldblum-wt"], CHECKPOINT, _unpushed(),
+    v = assess("dearing", ["/w/infra-wt"], CHECKPOINT, _unpushed(),
                reachable=lambda _t: False)
     text = "\n".join(v.notice_lines())
-    assert "/w/goldblum-wt" in text
+    assert "/w/infra-wt" in text
     assert "PUSH THESE" in text and "st repo push" in text
 
 
