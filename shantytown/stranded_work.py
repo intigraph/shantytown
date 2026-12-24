@@ -28,6 +28,12 @@ T1 = T2 = 3600  # Legacy attention/library defaults; fleet release uses owner pr
 # generation. Unbounded resends of two undeliverable notices spent the whole
 # pass budget every pass and starved a deliverable third record indefinitely.
 MAX_NOTICE_ATTEMPTS = 3
+# Read-backs have their own seconds, apart from sends and releases. On one
+# shared 60s budget, two read-backs that each failed at a 30s client timeout
+# left nothing for a third, deliverable owner on any pass.
+READBACK_BUDGET = 60  # Uncertain notices, at most MAX_READBACKS per pass.
+RECONCILE_BUDGET = 30  # Earlier releases whose outcome is unknown.
+MAX_READBACKS = 20
 _UNCERTAIN = frozenset({'attempting', 'unknown'})
 
 
@@ -132,7 +138,8 @@ class StrandedWork:
              budget=5, max_intents=4, clock=time.monotonic, operator_release_only=False,
              operator_budget=60, max_operator_releases=40, max_operator_notices=10,
              priority_tiered=False, census=None, confirm=None,
-             max_notice_attempts=MAX_NOTICE_ATTEMPTS):
+             max_notice_attempts=MAX_NOTICE_ATTEMPTS,
+             readback_budget=READBACK_BUDGET, reconcile_budget=RECONCILE_BUDGET):
         """One complete, bounded snapshot; no retries or ownership guesses.
 
         read/release are revision-aware adapter seams, NOT generic update.
@@ -140,9 +147,15 @@ class StrandedWork:
         is never submitted again, even if this process died before its reply.
         An uncertain operator-stop notice is the one bounded exception: the
         keyed inbox makes a resend idempotent, so it is first read back through
-        confirm (when given), then resent at most once per pass and at most
-        max_notice_attempts times per marker, after first deliveries had their
-        turn. Release still requires a proven delivery.
+        confirm (when given), then resent at most once per pass, after first
+        deliveries had their turn. One marker is sent at most
+        max_notice_attempts times in total, the first send included. Release
+        still requires a proven delivery.
+
+        Time spent on read-backs is not charged to the send and release
+        budgets. Each budget stops new work, never a call in flight, so a pass
+        starts its last remote call within reconcile_budget + readback_budget +
+        operator_budget seconds plus one overrunning read per read budget.
         """
         now = _time(time.time() if now is None else now)
         if any(not math.isfinite(v) or v < 0 for v in (t1, t2)) or t2 < t1:
@@ -153,21 +166,27 @@ class StrandedWork:
                 or type(max_operator_releases) is not int or not 0 < max_operator_releases <= 100
                 or type(max_operator_notices) is not int or not 0 < max_operator_notices <= 20):
             raise ValueError('invalid operator-stop pass bounds')
+        if any(not math.isfinite(v) or not 0 < v <= 120 for v in (readback_budget, reconcile_budget)):
+            raise ValueError('invalid stranded-owner read-back bounds')
         if type(max_notice_attempts) is not int or not 0 < max_notice_attempts <= 10:
             raise ValueError('invalid stranded-owner notice retry bound')
         start = clock()
-        deadline, intents = start + budget, 0
+        intents = 0
         # A recorded operator stop with proven process absence releases a whole
         # owner's work in ONE pass (aegis-byt): one keyed notice per owner and
         # stop generation, and a separate release cap. Under the inferred-class
         # bounds (two intents per item, four per pass) 32 items took 16 passes.
-        operator_deadline, operator_releases, operator_notices = start + operator_budget, 0, 0
+        operator_releases, operator_notices = 0, 0
         # Per-pass outcome per marker, failures included: an owner marker
         # shared by several items is sent at most once in a pass.
         pass_notices = {}
         retries = {}
-        self.last_pass = timing = dict(delivery_s=0.0, sends=0, readbacks=0,
+        self.last_pass = timing = dict(delivery_s=0.0, sends=0, readback_s=0.0, readbacks=0,
+                                       readbacks_deferred=0, reconcile_s=0.0,
                                        release_s=0.0, retries_deferred=0)
+        def spent():
+            """Seconds charged to sends and releases: all but the read-backs."""
+            return clock() - start - timing['readback_s'] - timing['reconcile_s']
         if len(rows) > 5000 or len(cards) > 100:
             raise ValueError('stranded-owner census exceeds bounds')
         if len({r['id'] for r in rows}) != len(rows):
@@ -183,7 +202,8 @@ class StrandedWork:
             census.update(self.snapshot())
         with (self.locked() if census is None else nullcontext(census)) as data:
             if census is None:
-                result.extend(self._reconcile(data, read, now))
+                result.extend(self._reconcile(data, read, now, clock=clock,
+                                              budget=reconcile_budget, timing=timing))
             def save():
                 write_json_atomic(self.root / 'attention.json', data)
             ledger = self._notice_ledger(now) if census is None else {}
@@ -211,18 +231,31 @@ class StrandedWork:
                 save()
                 save_ledger()
                 return outcome
-            def read_back(destination, body, marker):
-                """Exact keyed read-back; any failure leaves the notice UNKNOWN."""
-                if not callable(confirm) or not destination or timing['readbacks'] >= 20:
+            def read_back(name, destination, body, marker):
+                """Exact keyed read-back; any failure leaves the notice UNKNOWN.
+
+                None means this pass had no room to ask. That is not an
+                answer, so the caller must not resend on it.
+                """
+                if not callable(confirm) or not destination:
                     return False
+                if timing['readbacks'] >= MAX_READBACKS or timing['readback_s'] >= readback_budget:
+                    timing['readbacks_deferred'] += 1
+                    return None
                 timing['readbacks'] += 1
+                # Recorded first: a pass killed here must not ask the same
+                # unanswered notice first again on every restart. A notice older
+                # than this ledger gets an entry too, or it would keep first turn.
+                ledger.setdefault(marker, dict(owner=name, attempts=0, recipient=destination,
+                                               outcome='unknown'))['last_readback_at'] = now
+                save_ledger()
                 began = clock()
                 try:
                     return confirm(destination, body, marker) is True
                 except Exception:
                     return False
                 finally:
-                    timing['delivery_s'] += clock() - began
+                    timing['readback_s'] += clock() - began
             for identity, previous in data.items():
                 if identity not in active:
                     row = seen.get(identity)
@@ -241,8 +274,9 @@ class StrandedWork:
                 (pair[1]['priority'] if operator_release_only
                  and type(pair[1].get('priority')) is int else 0),
                 data.get(pair[0], {}).get('checked_at', -1), pair[0]))
+            due, uncertain = [], {}
             for identity, row in ordered:
-                if clock() >= deadline and not operator_release_only:
+                if spent() >= budget and not operator_release_only:
                     result.append((identity, 'pass budget exhausted; remaining evidence unchanged'))
                     break
                 name = _agent(owner(row))
@@ -321,6 +355,20 @@ class StrandedWork:
                 # UNKNOWN notice refuses release forever.
                 if len(body.encode()) > 480:
                     raise ValueError('stranded-owner pointer exceeds inbox bound')
+                due.append((identity, row, name, observation, operator_stopped, previous, marker, body))
+                record = ledger.get(marker) or {}
+                if (record.get('outcome') in _UNCERTAIN
+                        or previous['notice'] in _UNCERTAIN and record.get('outcome') != 'delivered'):
+                    uncertain.setdefault(marker, (
+                        name, previous.get('recipient') or record.get('recipient'), body))
+            # Read back before any send, least recently asked first: when the
+            # read budget covers only some notices, the others go first next pass.
+            def last_asked(marker):
+                entry = ledger.get(marker, {})
+                return entry.get('last_readback_at', entry.get('last_attempt_at', -1)), marker
+            proofs = {marker: read_back(*uncertain[marker], marker)
+                      for marker in sorted(uncertain, key=last_asked)}
+            for identity, row, name, observation, operator_stopped, previous, marker, body in due:
                 record = ledger.get(marker) or {}
                 if previous['notice'] != 'delivered' and marker in pass_notices:
                     outcome, destination = pass_notices[marker]
@@ -332,7 +380,7 @@ class StrandedWork:
                     previous.update(notice='delivered', recipient=record.get('recipient'))
                 elif previous['notice'] in _UNCERTAIN or record.get('outcome') in _UNCERTAIN:
                     destination = previous.get('recipient') or record.get('recipient')
-                    if read_back(destination, body, marker):
+                    if proofs.get(marker):
                         previous.update(notice='delivered', recipient=destination)
                         if marker in ledger:
                             ledger[marker]['outcome'] = 'delivered'
@@ -341,7 +389,10 @@ class StrandedWork:
                         result.append((identity, 'error delivery reconciled: delivered'))
                     else:
                         previous['notice'] = 'unknown'
-                        if operator_stopped and record.get('attempts', 0) < max_notice_attempts:
+                        if operator_stopped and proofs.get(marker) is None:
+                            pass_notices[marker] = ('unknown', destination)
+                            result.append((identity, 'error delivery UNKNOWN; read-back deferred, not resent'))
+                        elif operator_stopped and record.get('attempts', 0) < max_notice_attempts:
                             # Resend after this pass's first deliveries, so an
                             # uncertain notice cannot spend their budget.
                             pass_notices[marker] = ('retry', destination)
@@ -353,8 +404,8 @@ class StrandedWork:
                     save()
                 if previous['notice'] == 'pending':
                     exhausted = (operator_notices >= max_operator_notices
-                                 or clock() >= operator_deadline) if operator_stopped else (
-                                 intents >= max_intents or clock() >= deadline)
+                                 or spent() >= operator_budget) if operator_stopped else (
+                                 intents >= max_intents or spent() >= budget)
                     if exhausted:
                         result.append((identity, 'attention retained; intent budget exhausted'))
                         continue
@@ -382,8 +433,8 @@ class StrandedWork:
                 if self.unresolved_release(name):
                     result.append((identity, 'earlier release UNKNOWN; no new intent'))
                     continue
-                if (operator_releases >= max_operator_releases or clock() >= operator_deadline
-                        if operator_stopped else intents >= max_intents or clock() >= deadline):
+                if (operator_releases >= max_operator_releases or spent() >= operator_budget
+                        if operator_stopped else intents >= max_intents or spent() >= budget):
                     result.append((identity, 'release due; pass budget exhausted'))
                     continue
                 # The sanctioned launch/stop paths share this lock. Recheck
@@ -439,7 +490,7 @@ class StrandedWork:
             for marker, job in sorted(retries.items(), key=lambda pair: (
                     ledger.get(pair[0], {}).get('last_attempt_at', -1), pair[0])):
                 identities = [identity for identity, _ in job['items']]
-                if operator_notices >= max_operator_notices or clock() >= operator_deadline:
+                if operator_notices >= max_operator_notices or spent() >= operator_budget:
                     timing['retries_deferred'] += 1
                     result.extend((identity, 'error delivery retry deferred; pass budget exhausted')
                                   for identity in identities)
@@ -471,7 +522,8 @@ class StrandedWork:
                 or not isinstance(entry.get('last_attempt_at'), (int, float))
                 or now - entry['last_attempt_at'] < keep}
 
-    def _reconcile(self, data, read, now, limit=20):
+    def _reconcile(self, data, read, now, limit=20, *, clock=time.monotonic,
+                   budget=RECONCILE_BUDGET, timing=None):
         """Settle earlier 'attempting'/'unknown' releases by exact read-back.
 
         The release CAS writes its preservation comment atomically, so that
@@ -480,21 +532,31 @@ class StrandedWork:
         been claimed by a live agent from the pool, which is the point of
         releasing it, so "no assignee" is NOT required (Muldoon, aegis-byt).
         Anything else (comment absent, still the stopped owner's, unreadable)
-        stays unknown and keeps fencing. No write is made here.
+        stays unknown and keeps fencing. No board write is made here.
+
+        Least recently read first, within budget seconds, so reads that keep
+        failing cannot hide a later release that would settle.
         """
         path = self.root / 'release-intents.json'
         journal = json.loads(path.read_text()) if path.exists() else {}
         if not isinstance(journal, dict) or not callable(read):
             return []
-        settled, reads = [], 0
-        for marker, entry in sorted(journal.items()):
-            if entry.get('outcome') not in {'attempting', 'unknown'} or reads >= limit:
-                continue
-            reads += 1
+        pending = [entry for _, entry in sorted(journal.items(), key=lambda pair: (
+                       pair[1].get('last_read_at', -1), pair[0]))
+                   if entry.get('outcome') in {'attempting', 'unknown'}]
+        settled, timing = [], dict(reconcile_s=0.0) if timing is None else timing
+        for entry in pending[:limit]:
+            if timing['reconcile_s'] >= budget:
+                break
+            entry['last_read_at'] = now
+            write_json_atomic(path, journal)
+            began = clock()
             try:
                 current = read(entry['item'])
             except Exception:
                 continue
+            finally:
+                timing['reconcile_s'] += clock() - began
             comments = current.get('comments')
             if (owner(current) != entry.get('owner') and isinstance(comments, list)
                     and any(isinstance(c, dict) and c.get('text') == entry.get('comment')
