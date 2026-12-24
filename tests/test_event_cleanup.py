@@ -1591,10 +1591,32 @@ def test_symlink_loop_at_log_storage_refuses_instead_of_raising(repo, name, dry_
     assert 'loop' in rows[0]['reason'].lower()
 
 
-def _lsof(stdout, returncode=0):
+def _probe_fd(path):
+    # The descriptor lsof_in_use holds on the root while lsof runs.
+    want = os.stat(path)
+    for fd in range(3, 4096):
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino):
+            return fd
+    raise AssertionError('no probe descriptor open on the root')
+
+
+def _lsof(stdout, returncode=0, path=None, probe=True, pids=None, stderr=b''):
+    """A ps and lsof pair; the listing gets our own probe line unless told not to."""
     def run(argv, **kw):
+        if argv[0] == 'ps':
+            listed = pids if pids is not None else {1, 2, os.getpid()}
+            return subprocess.CompletedProcess(
+                argv, 0, ''.join(f'{p}\n' for p in sorted(listed)).encode(), b'')
         assert '-u' in argv and argv[argv.index('-u') + 1] == str(os.getuid())
-        return subprocess.CompletedProcess(argv, returncode, stdout, '')
+        assert '-w' not in argv and 'f' in argv[argv.index('-F') + 1]
+        out = stdout.encode() if isinstance(stdout, str) else stdout
+        if probe and path is not None:
+            out += f'p{os.getpid()}\nf{_probe_fd(path)}\nn{path}\n'.encode()
+        return subprocess.CompletedProcess(argv, returncode, out, stderr)
     return run
 
 
@@ -1602,16 +1624,83 @@ def test_lsof_reads_use_and_never_reads_a_failed_listing_as_idle(tmp_path):
     target = tmp_path / 'tree' / 'target'
     target.mkdir(parents=True)
     held = f'p1\nfcwd\nn/\np2\nf4\nn{target}/debug/build.lock\n'
-    assert c.lsof_in_use(target, run=_lsof(held)) is True
-    assert c.lsof_in_use(target, run=_lsof(f'p1\nfcwd\nn{tmp_path}\n')) is False
+    assert c.lsof_in_use(target, run=_lsof(held, path=target)) is True
+    assert c.lsof_in_use(target, run=_lsof(f'p1\nfcwd\nn{tmp_path}\np2\nfcwd\nn/\n',
+                                           path=target)) is False
     # A sibling whose name only shares the prefix is not inside the target.
-    assert c.lsof_in_use(target, run=_lsof(f'p1\nfcwd\nn{target}-old\n')) is False
-    assert c.lsof_in_use(target, run=_lsof(held, returncode=1)) is None
-    assert c.lsof_in_use(target, run=_lsof('')) is None
+    assert c.lsof_in_use(target, run=_lsof(f'p1\nfcwd\nn{target}-old\np2\nfcwd\nn/\n',
+                                           path=target)) is False
+    assert c.lsof_in_use(target, run=_lsof(held, returncode=1, path=target)) is None
+    assert c.lsof_in_use(target, run=_lsof('', probe=False)) is None
 
     def broken(argv, **kw):
         raise subprocess.TimeoutExpired(argv, 30)
     assert c.lsof_in_use(target, run=broken) is None
+
+
+@pytest.mark.parametrize('error', ['FD info error: Operation not permitted',
+                                   'cwd info error: No such process',
+                                   'rtd info error: Operation not permitted'])
+def test_lsof_process_it_could_not_read_is_unknown(tmp_path, error):
+    # macOS lsof prints the error where the path goes and still exits 0.
+    target = tmp_path / 'target'
+    target.mkdir()
+    listing = f'p1\nfcwd\nn/\np2\nfcwd\nn{error}\n'
+    assert c.lsof_in_use(target, run=_lsof(listing, path=target)) is None
+
+
+def test_lsof_process_left_out_of_the_listing_is_unknown(tmp_path):
+    # lsof skips a process it may not inspect (EPERM) without a word.
+    target = tmp_path / 'target'
+    target.mkdir()
+    listing = f'p1\nfcwd\nn/\n'
+    assert c.lsof_in_use(target, run=_lsof(listing, path=target)) is None
+    # A process seen by only one ps pass started or ended around lsof.
+    calls = []
+
+    def run(argv, **kw):
+        if argv[0] == 'ps':
+            calls.append(argv)
+            extra = {2} if len(calls) == 1 else set()
+            return _lsof('', pids={1, os.getpid()} | extra)(argv, **kw)
+        return _lsof(listing, path=target)(argv, **kw)
+    assert c.lsof_in_use(target, run=run) is False
+    # A warning lsof writes reaches the log instead of being hidden by -w.
+    seen = []
+    assert c.lsof_in_use(target, run=_lsof(listing, path=target, pids={1, os.getpid()},
+                                           stderr=b'lsof: WARNING: can\'t stat()\n'),
+                         log=seen.append) is False
+    assert seen and 'WARNING' in seen[0]
+
+
+def test_lsof_path_spelled_another_way_is_unknown(tmp_path):
+    # lsof escapes a backslash and some letters, so a file held below the
+    # root is not found under our spelling; nor then is our own probe.
+    target = tmp_path / 'back\\slash'
+    target.mkdir()
+    escaped = str(target).replace('\\', '\\x5c')
+    fd = None
+
+    def run(argv, **kw):
+        nonlocal fd
+        if argv[0] == 'ps':
+            return _lsof('')(argv, **kw)
+        fd = _probe_fd(target)
+        out = (f'p1\nfcwd\nn/\np2\nf4\nn{escaped}/x\n'
+               f'p{os.getpid()}\nf{fd}\nn{escaped}\n').encode()
+        return subprocess.CompletedProcess(argv, 0, out, b'')
+    assert c.lsof_in_use(target, run=run) is None
+    # The probe descriptor alone is not use.
+    assert c.lsof_in_use(target, run=_lsof('p1\nfcwd\nn/\np2\nfcwd\nn/\n', path=target)) is False
+
+
+def test_lsof_listing_that_is_not_utf8_is_read_not_raised(tmp_path):
+    target = tmp_path / 'target'
+    target.mkdir()
+    listing = b'p1\nfcwd\nn/caf\xe9\np2\nfcwd\nn/\n'
+    assert c.lsof_in_use(target, run=_lsof(listing, path=target)) is False
+    held = b'p1\nfcwd\nn/caf\xe9\np2\nf4\nn' + os.fsencode(target) + b'/\xff\n'
+    assert c.lsof_in_use(target, run=_lsof(held, path=target)) is True
 
 
 def test_host_without_procfs_reads_lsof_only_on_macos(tmp_path, monkeypatch):

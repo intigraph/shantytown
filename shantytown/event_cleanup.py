@@ -292,34 +292,90 @@ def in_use(path, proc=None):
     return None if unknown else False
 
 
-def lsof_in_use(path, run=subprocess.run):
+def owned_pids(run):
+    """Our own PIDs from ps, or None when the table cannot be read."""
+    try:
+        result = run(['ps', '-U', str(os.getuid()), '-o', 'pid='],
+                     capture_output=True, timeout=30)
+        pids = {int(word) for word in result.stdout.split()}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return pids if result.returncode == 0 and pids else None
+
+
+def lsof_in_use(path, run=subprocess.run, log=None):
     """In use by one of our processes, read from lsof where there is no procfs.
 
     Every cwd, text and descriptor path of the executor's own processes, one
     pass. A failed, refused or timed-out listing is UNKNOWN, never idle: an
-    unreadable process table must keep the tree, as on Linux.
+    unreadable process table must keep the tree, as on Linux. So is any doubt
+    the listing itself shows: an unreadable process, a process left out, or a
+    path spelled so that our own descriptor on it is not found.
     """
     lsof = shutil.which('lsof') or '/usr/sbin/lsof'
-    try:
-        result = run([lsof, '-n', '-P', '-w', '-u', str(os.getuid()), '-F', 'pn'],
-                     capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    # lsof also exits 1 when it lists nothing, and we are one of our own
-    # processes, so an empty listing is a failed read too.
-    if result.returncode != 0 or not result.stdout.strip():
-        return None
     roots = {Path(path).absolute()}
     try:
         roots.add(Path(path).resolve())
     except OSError:
         pass
-    for line in result.stdout.splitlines():
-        if not line.startswith('n/'):
-            continue
-        opened = Path(line[1:].removesuffix(' (deleted)'))
-        if any(inside(opened, root) for root in roots):
-            return True
+    try:
+        # lsof prints paths escaped (a backslash, a non-ASCII name under
+        # LC_ALL=C) or under another spelling; a file held below such a path
+        # read as idle. Our own descriptor on the root must be listed at the
+        # root itself, which proves this listing spells the path as we do.
+        probe = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        before = owned_pids(run)
+        # No -w: a warning about a process lsof could not read stays visible.
+        result = run([lsof, '-n', '-P', '-u', str(os.getuid()), '-F', 'pfn'],
+                     capture_output=True, timeout=30)
+        after = owned_pids(run)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        os.close(probe)
+    if result.stderr and result.stderr.strip():
+        (log or (lambda s: print(s, file=sys.stderr)))(
+            'lsof: ' + os.fsdecode(result.stderr).strip())
+    # lsof also exits 1 when it lists nothing, and we are one of our own
+    # processes, so an empty listing is a failed read too.
+    if result.returncode != 0 or not result.stdout.strip() or before is None or after is None:
+        return None
+    me, probe_fd = os.getpid(), str(probe)
+    listed, seen_probe, used = set(), False, False
+    pid = fd = None
+    # Bytes, decoded as the file system does: a name lsof prints in another
+    # encoding raised UnicodeDecodeError and ended the cleanup run.
+    for line in os.fsdecode(result.stdout).splitlines():
+        kind, value = line[:1], line[1:]
+        if kind == 'p':
+            pid, fd = (int(value) if value.isdecimal() else None), None
+            listed.add(pid)
+        elif kind == 'f':
+            fd = value
+        elif kind == 'n':
+            # macOS lsof puts its error where the path goes when it cannot
+            # read a process: that process's use is unknown, not absent.
+            if 'info error: ' in value:
+                return None
+            if not value.startswith('/'):
+                continue
+            opened = Path(value.removesuffix(' (deleted)'))
+            if pid == me and fd == probe_fd:
+                seen_probe = seen_probe or opened in roots
+                continue
+            if any(inside(opened, root) for root in roots):
+                used = True
+    if used:
+        return True
+    if not seen_probe:
+        return None
+    # lsof skips a process it may not inspect (EPERM) without a word; one we
+    # saw running before and after the listing but missing from it is unknown.
+    if (before & after) - listed:
+        return None
     return False
 
 

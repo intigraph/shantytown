@@ -666,7 +666,10 @@ ignored cargo target/`.
 Every removal first checks that none of the executor's own processes has a cwd,
 text or descriptor path inside it. Linux reads `/proc`; macOS has no `/proc`, so
 it reads one `lsof -u <uid>` listing, and a failed or empty listing counts as
-unknown and keeps the path. Before this, every macOS `target/` read "process state
+unknown and keeps the path. So does any doubt in the listing: a process lsof
+could not read (`info error`), one of our processes that `ps` shows before and
+after but the listing leaves out, or a path lsof spells differently, which shows
+when the descriptor st holds open on the path itself is not listed at that path. Before this, every macOS `target/` read "process state
 unknown" and stayed until the disk filled. A macOS host that runs Rust jobs should
 also set `disk_floor_gb` (15 is enough for one build burst on a 228 GB volume)
 and point `disk_path` at the worktree volume.
