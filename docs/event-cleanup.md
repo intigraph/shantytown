@@ -36,6 +36,10 @@ Git state is checked again immediately before removal. Branch refs are retained.
 Wholly ignored `target`, `node_modules`, `.venv`, `__pycache__`, `dist` and `build`
 directories are reclaimable only after the containing repository passes the
 preservation guard. Dirty workspaces retain their build output as well.
+When a whole ended job worktree is judged, an ignored `<name>.egg-info` directory
+also counts as generated, if a `pyproject.toml`, `setup.py` or `setup.cfg` is
+beside it and it holds only the files that setuptools writes. It is never
+removed from a tree that stays, because an editable install still reads it.
 Tracked files, symlink escapes and nested filesystems are refused. An allocation
 measurement refusal retains that path and logs the error with zero reclaimed
 bytes; cleanup continues with the other independently admitted paths. Open file

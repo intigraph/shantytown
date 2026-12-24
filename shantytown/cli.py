@@ -2328,6 +2328,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--ephemeral", action="store_true",
                          help="spawn one: needs --job and --item")
     sp_mode.add_argument("--list", action="store_true", help="live and recent jobs, and the queue")
+    sp_mode.add_argument("--startup-failures", action="store_true",
+                         help="launches whose Codex submission was not verified, once each, "
+                              "including requeued ones, and what became of the work")
     sp_mode.add_argument("--drain", action="store_true",
                          help="launch queued tickets into free slots (the job end paths run this)")
     sp_mode.add_argument("--recruit", action="store_true",
@@ -6060,8 +6063,9 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
     a detached one kicks it from the teardown process once the pane is gone."""
-    from . import ephemeral as eph
+    from . import drain_log, ephemeral as eph
     from .events import FilesEvents
+    from .job_evidence import NEVER_RAN
     events = FilesEvents(Path(a.root) / "events")
     panes = _panes(a)
 
@@ -6084,6 +6088,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
         lane = _spawn_lane_release(a, current) if 'uid_binding' in current else ''
         released = _spawn_release_assignee(a, current)
         return current, [p for p in (lane, released) if p]
+    if cause in NEVER_RAN:
+        summary += drain_log.failure(name, cause)
     if rec["state"] == eph.LAUNCHING and not rec.get("shuttle_run"):
         eph.run_begin(a.root, name)
     if verdict in ('failed', 'blocked') and rec.get('result') is None:
@@ -6255,7 +6261,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     lifecycle are in ephemeral.py and docs/ephemeral-agents.md; this wires them
     to the real launcher, panes, tracker and event store."""
     import subprocess
-    from . import ephemeral as eph
+    from . import drain_log, ephemeral as eph
     from .protocols import Agent
     from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
     maximum = getattr(a, "memory_max", None)
@@ -6334,7 +6340,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return REFUSED
     cfg, err = config.load_or_default(Path(a.root))
     if err:
-        print(f"  refused: {err}", file=sys.stderr)
+        draining = getattr(a, "drain", False) and not a.dry_run
+        with drain_log.keep(a.root) if draining else contextlib.nullcontext():
+            print(f"  refused: {err}", file=sys.stderr)
         return REFUSED
     # The administrator's runtime pool size (aegis-za4f.3) applies to every
     # cap read below: admission, queue routing and --drain alike.
@@ -6367,6 +6375,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 print("\n".join("  " + line for line in lines) if lines
                       else "  no ephemeral jobs.")
             return OK
+        if getattr(a, "startup_failures", False):
+            from . import launch_failures
+            rows, unreadable = launch_failures.failures(a.root)
+            if a.json:
+                print(json.dumps({"failures": rows, "unreadable": unreadable},
+                                 indent=2, sort_keys=True))
+            else:
+                print("\n".join("  " + line for line in launch_failures.render(rows, unreadable)))
+            return CANNOT_TELL if unreadable else OK
         if getattr(a, "pool", None) == ["status"]:
             # A read, like --list: anyone may see the pool; changing it needs authority.
             return _spawn_pool(a, cfg, None)
@@ -7560,9 +7577,21 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         item_ctx += job_context.render_lead_comments(job_context.lead_comments(
             lambda: _spawn_reader(a), req.item,
             authors, **shown_row))
+
+        @functools.cache
+        def haul_pull(repo, forge, pr):
+            return _spawn_api({"forge": forge}, cfg)(f"repos/{repo}/pulls/{pr}")
+
+        def pull(source, pr):
+            return haul_pull(source["repo"], source.get("forge") or "github", pr)
+
         if group:
-            bound_haul.add_lead_comments(rec, lambda: _spawn_reader(a), a._bound_shown, authors,
-                                         dispatcher=dispatcher, administrator=admin)
+            bound_haul.add_comments(a.root, rec, lambda: _spawn_reader(a), a._bound_shown, authors,
+                                    pull=pull, dispatcher=dispatcher, administrator=admin)
+        else:
+            item_ctx += job_context.render_haul_checkpoint(job_context.haul_checkpoint(
+                a.root, lambda: _spawn_reader(a), req.item, snapshot=shown_row.get("snapshot"),
+                comments=graph_ctx["comments"], pull=pull))
         rec["item_context"] = item_ctx
         rec["quipu_context"] = graph_ctx
         if task_brief or read_only:
@@ -10360,9 +10389,11 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
 
     Every drain used to stop at a held queue, and nothing announces that pressure
     cleared, so free slots stayed empty until the next tend tick."""
-    rc = _spawn_drain_pass(a, policy, alert_readers=alert_readers)
-    if not a.dry_run:
-        from . import queue_wake
+    if a.dry_run:
+        return _spawn_drain_pass(a, policy, alert_readers=alert_readers)
+    from . import drain_log, queue_wake
+    with drain_log.keep(a.root):
+        rc = _spawn_drain_pass(a, policy, alert_readers=alert_readers)
         queue_wake.start_if_held(a.root)
     return rc
 
@@ -10372,7 +10403,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
     end paths through eph.kick_drain; there is no poller. Each ticket goes
     through the full spawn path as its requester; see ephemeral.py for the
     crash semantics."""
-    from . import ephemeral as eph
+    from . import drain_log, ephemeral as eph
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
     from . import host_admission
@@ -10513,6 +10544,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 # Refused before its ledger record: it can never launch as asked.
                 why = crash or "launch refused: " + (getattr(ns, "_ticket_refused", None)
                                                      or f"spawn returned {out}")
+                why += drain_log.failure(ticket["id"], "ticket dropped")
                 print(f"  queue: {eph.drop(a.root, ticket['id'], why, time.time(), lost=bool(crash))}",
                       file=sys.stderr)
         for dropped in eph.dropped(a.root, time.time()):
@@ -12009,7 +12041,7 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
         if job is not None and isinstance(e, PaneSubmissionUnverified):
             from .codex_submission_trace import record_unverified
             record_unverified(a.root, card.name, panes, session,
-                              text=attribute(prompt, "st startup"))
+                              text=attribute(prompt, "st startup"), error=e)
         a._startup_unverified = isinstance(e, PaneSubmissionUnverified)
         a._startup_failure = f"startup delivery failed ({type(e).__name__}: {str(e)[:120]})"
         print(f"  ⚠ startup inbox delivery failed for {card.name} "

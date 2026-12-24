@@ -62,8 +62,13 @@ def publish(root, rec, additional):
     if publisher != owner:
         # A repair lease proves the new head, never which item opened the PR.
         original = eph._read_record(root, eph.record_path(root, owner), trusted=True)
+        group = original.get('bound_haul') or {}
+        # A haul that hands over ends as blocked, but _final proves that its
+        # finished members were delivered in this pull request.
+        delivered = group.get('handoff') and not group.get('undelivered')
         if (not _final(original, owner, repo, pr, branch)
-                or (original.get('result') or {}).get('verdict') not in ('done', 'yielded')):
+                or not delivered
+                and (original.get('result') or {}).get('verdict') not in ('done', 'yielded')):
             raise eph.Refused('unproved branch owner')
     primary = original.get('item')
     if original.get('bound_haul'):

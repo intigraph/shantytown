@@ -313,9 +313,11 @@ auto-compact checks below also apply to a planned window.
 
 Each member carries its own newest lead comments, selected and bounded as
 for a single task. A `NOTICE` names each member whose lead comments were
-omitted, cut or could not be read. If the member descriptions, acceptance
-criteria and lead comments exceed the inline allowance, the prompt keeps the
-notices and points to the text in the job's private temporary directory.
+omitted, cut or could not be read. A member that an earlier haul left
+unfinished also carries its newest haul checkpoint, described below. If the
+member descriptions, acceptance criteria, lead comments and checkpoints exceed
+the inline allowance, the prompt keeps the notices and points to the text in
+the job's private temporary directory.
 
 Inside the job, begin each member when you reach it. Work on it, commit,
 test and record the result before moving on.
@@ -338,25 +340,47 @@ A `yield` ends the job with the result `yielded`, which only the controller
 can record. It is neither a failure nor a block. It starts no recruitment
 backoff, and the remaining members can be dispatched at once.
 
-Although unfinished work otherwise stays on a branch, the controller here opens
-one ready pull request from the job branch for the finished members. The title comes from `--publish --pr-title` or from the
-most significant conventional commit, and the body from the member
-summaries. The pull request opens at the yield because no later job can be
-relied on to open it. Two remaining members would each carry the same
-commits, and a member that depends on finished work waits until it lands.
-A job already bound to a pull request keeps that PR's head unchanged and
-checkpoints on its own branch.
+Although unfinished work otherwise stays on a branch, a yield and every
+`st haul handoff` that has finished members open one pull request from the job
+branch. Without a finished member nothing is opened. The title comes from
+`--publish --pr-title` or from the most significant conventional commit. The
+body comes from `--pr-body-file` or from the summaries of the finished members,
+and lists the finished and the unfinished members by title. The pull request
+opens at the handoff because no later job can be relied on to open it. Two
+remaining members would each carry the same commits, and a member that depends
+on finished work waits until it lands. It is ready for review, with two
+exceptions: after `--reason failing`, and when the member that was open at the
+handoff already has commits. Unfinished commits can then be on the branch, so
+the pull request opens as a draft and a person decides when it is ready.
 
-Each member without a result gets one comment with the branch, the full
-commit, the finished members and the pull request. If that comment cannot be
-written, the result says `checkpoint UNKNOWN` for the member and the job
+A job already bound to a pull request opens no second one and keeps that PR's
+head unchanged. On a yield it checkpoints on its own branch.
+
+Each member without a result gets one comment that starts with
+`Haul checkpoint:`. It has the branch, the full commit, the finished members,
+the pull request and the note for that member. If that comment cannot be
+written, the result says `checkpoint UNKNOWN` for the member. A yielded job
 still ends as `yielded`.
 
-The result is `blocked` when finished work did not reach review. If the push
-cannot be verified, affected members are recorded as blocked and the result
+The result is `blocked` when finished work did not reach review. If a yield
+cannot verify the push, affected members are recorded as blocked and the result
 names the local commits and worktree. If only the pull request failed, for
-example because no commit has a conventional title, the branch stays pushed
-and the comments still name it.
+example because no commit has a conventional title, the branch stays pushed.
+The result and a comment on each finished member name the branch and commit.
+
+The next job for a member, alone or in a new haul, gets the newest of these
+checkpoints under its own heading. Up to 4000 UTF-8 bytes are shown, and the
+prompt says when the text was cut. It is data. Lead comments and the
+description win. The prompt also names the pull request with the finished work,
+reads its state from the forge at launch (`UNKNOWN` if unreadable) and tells the
+job to start from main without repeating or changing that work.
+
+Only a comment that st posted counts. Its author must be the haul's job, and
+its text must match the copy in that job's ledger record. Any other comment
+with the same first words, a checkpoint from another host's ledger and one
+posted before st kept this copy appear only in the usual short form. The check
+reuses the comments that the launch already read. If the item read had no
+complete comment list, only the newest three comments are considered.
 
 The work allowance is the plan fraction less the reserve, capped by the
 session guard's hard threshold. For example, a 1M window with an 85% plan,
@@ -367,7 +391,8 @@ no longer fits, stop taking members and checkpoint.
 Commit and test your changes, publish the current head through the job's
 usual publication command, then run the following inside the job. Repeat
 `--note` once for each member without a successful result, including skipped
-members. Each note names the member, work done and work left.
+members. Each note names the member, work done and work left, and goes to the
+next job for that member.
 
 ```sh
 st haul handoff --reason context --note example-two "Added regression" "Fix parser and rerun tests"
@@ -759,6 +784,7 @@ Stop count still governs the turn budget.
 ```
 st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12 [--checkout PATH]
 st agent spawn --list [--json]          # live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
+st agent spawn --startup-failures [--json]   # Codex launches whose submission was not verified, once each
 st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 highest (default: the item's)
 st agent spawn --ephemeral ... --track ops    # work track for queue shares: ops | short-term | roadmap | backlog (default roadmap)
 st agent spawn --drain [-n]             # launch queued tickets into free slots (the end paths run this)
@@ -962,6 +988,21 @@ that error as its reason, and a second time ends as failed. In both cases the
 drain goes on to the next ticket: one bad ticket never ends a drain.
 Tickets dropped in the last 24h show
 on `--list` as `failed` with their reason.
+
+**The drain's log.** A drain is detached, so nobody sees what it prints. Every
+`--drain` therefore also appends its stderr lines to
+`<root>/ephemeral/queue-drain.log`: a refused trust prompt, a prompt st does not
+recognise, each refusal and requeue. When a queued launch ends as `launch failed`
+or `launch refused`, or its ticket is dropped at launch, the notice ends with
+`launcher log: <path>`. Look for the job name or ticket id in that file, and in
+`queue-drain.log.1` if it has rotated. If the log could not be written, the
+notice says so instead of naming a file.
+
+The log is readable by its owner only. It holds at most 1 MiB, plus one older
+segment of the same size. Credential-shaped text is masked before a line is
+stored, and lines are cut at 4096 characters. Only st's own stderr is kept: not
+stdout, and not the raw output of child processes. An error that stops the
+drain before it reads its configuration is still not recorded.
 A retry's superseded job does not drain: that slot is the retry's.
 
 ## The pool recruits from ready work
@@ -3028,6 +3069,27 @@ body in characters and UTF-8 bytes), and `readiness_marker_seen` (the Codex
 composer/footer frame).
 Unavailable observations remain null, with capture errors recorded by type.
 Diagnostic storage errors warn without replacing the original delivery failure.
+
+A launch that fails this way is normally requeued once, and the requeue removes its
+job ledger. Each unverified launch therefore also writes one private (0600) receipt,
+`ephemeral/launch-failures/<job>.<launch time in ms>.json`, when the failure is
+observed. It holds the job, item, attempt and ticket, the elapsed time, the prompt
+size, `readiness_marker_seen`, the trace's file name when there is one, and:
+
+- `stage`: `before-typing`, `before-enter`, `after-enter` or `unknown`.
+- `enter_sent`: true, false, or null when neither the trace nor the error tells.
+
+A receipt never holds the pane tail, prompt, error text, environment or any other
+terminal text. A repeated observation of the same launch keeps the first receipt.
+
+`st agent spawn --startup-failures [--json]` lists every unverified startup once,
+with what became of the work: the later job's verdict or state, or `queued`,
+`dropped` or `cancelled` for a ticket that has not launched again. That disposition
+is read from tickets and ledgers at the time, so it is `unknown` once those are gone.
+A failure without a receipt is still counted from its ledger, or from its ticket
+when the requeue happened before receipts existed; that row says so. The command
+exits non-zero when a receipt cannot be read, because the count is then incomplete.
+The reaper removes receipts older than 90 days and keeps at most the newest 1024.
 
 Codex ephemeral submissions retain default-on, private diagnostic traces under
 `ephemeral/<job>.submission-<random-id>.jsonl` in the configured runtime root.

@@ -1085,6 +1085,9 @@ class IdleFleetAlerter:
             if census_only:
                 raise
             return []                              # detector broke -> stay quiet
+        # Delivery can continue on partial inputs, but replacing the census
+        # with a smaller observed subset would manufacture an idle count.
+        census_complete = True
         # Read anchors before the idle ledger: an idle Codex continuation is
         # deliberately absent from free_feedable_workers (it already owns
         # work), but is exactly the state this fallback must recover.
@@ -1104,6 +1107,7 @@ class IdleFleetAlerter:
             self._audit.record(window_id, leg="anchor", backend=backend,
                                attempted=True, refused=True,
                                reason=f"{type(exc).__name__}: {exc}")
+            census_complete = False
             active = []
         resumable = feed_check.idle_resumable_codex(
             self._reg, self._panes, self._runtime, active,
@@ -1128,6 +1132,7 @@ class IdleFleetAlerter:
         except Exception:                 # noqa: BLE001 — fail-open like `free`
             if census_only:
                 raise
+            census_complete = False
             lead_haulers = []
         from .ephemeral import is_ephemeral_name
         observed_idle = sorted(w for w in set(free) | set(resumable) | set(lead_haulers)
@@ -1147,8 +1152,9 @@ class IdleFleetAlerter:
 
         if not observed_idle:
             from .idle_work import observe
-            observe(self._root, {}, self._reg, self._panes, push=None if census_only else self._push,
-                    log=self._log)
+            if census_complete:
+                observe(self._root, {}, self._reg, self._panes,
+                        push=None if census_only else self._push, log=self._log)
             if not census_only:
                 self._save([], heads={})
             return []
@@ -1237,8 +1243,9 @@ class IdleFleetAlerter:
         # delivery fails or the process stops before recording the send.
         self._save(sorted(already), heads=heads)
         from .idle_work import observe
-        observe(self._root, heads, self._reg, self._panes, push=self._push,
-                log=self._log)
+        if census_complete:
+            observe(self._root, heads, self._reg, self._panes, push=self._push,
+                    log=self._log)
         newly = [w for w in observed_idle if w not in already]
         if not newly:
             self._save(already, heads=heads)
