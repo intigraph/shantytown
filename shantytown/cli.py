@@ -9018,11 +9018,15 @@ def _drain_events(a, discovery=None) -> int:
                 except ReviewRequired as error:
                     # Reuse review admission so replay, caps and stale-head
                     # checks also govern a review discovered by the merge gate.
-                    original_eid = eid
+                    original_eid, merge_ev, merge_label = eid, ev, label
                     ev = {**ev, "job": "review", "reason": "new-head-unreviewed",
                           "event_id": pe.event_id(ev["repo"], ev["pr"], ev["head"], "review")}
                     eid = ev["event_id"]
                     if eid in done or eid in seen and eid != original_eid:
+                        _drain_event_review_awaited(
+                            a, pe, merge_ev, merge_label, refused, counts,
+                            f"{error}; review step at this head: "
+                            + (done[eid]["outcome"] if eid in done else "offered in this drain"))
                         continue
                     seen.add(eid)
                     label = f"review {ev['repo']}#{ev['pr']}@{ev['head'][:12]}"
@@ -10015,10 +10019,47 @@ def _drain_event_raise(a, ev, outcome, text, key) -> bool:
     return True
 
 
+def _drain_event_review_awaited(a, pe, ev, label, refused, counts, why) -> None:
+    """Record why a merge event waits for a review the drain cannot recruit
+    again. The event stays unsettled, so the next drain asks the merge gate
+    afresh. One ledger line per reason: the file is append-only and a wait for
+    a person can last days."""
+    counts["pending"] += 1
+    print(f"  waiting {label}: {why}; offered again next drain")
+    if a.dry_run:
+        return
+    timed = refused.pop(ev["event_id"], None) is not None
+    if timed or pe.review_waits(a.root).get(ev["event_id"]) != why[:300]:
+        pe.settle(a.root, ev, pe.REVIEW_AWAITED, time.time(), why)
+
+
+def _drain_event_hold_seconds(ev, start, end) -> float | None:
+    """How long a GitHub PR carried a hold label in this window, or None when
+    its label history cannot be read. Other events have no such history here."""
+    from .pr_drain_budget import Exhausted
+    from . import pr_events as pe, pr_preflight
+    if not ev.get("pr") or ev.get("forge", "github") != "github":
+        return 0.0
+    try:
+        rows = pr_preflight.pages(_gh_json, f"repos/{ev['repo']}/issues/{ev['pr']}/events")
+        return pe.hold_seconds(rows, start, end)
+    except Exhausted:
+        raise                       # a budget stop defers the drain
+    except Exception as error:  # noqa: BLE001 - an unread history may be the hold
+        print(f"  note: {ev['repo']}#{ev['pr']} label history unreadable "
+              f"({type(error).__name__})", file=sys.stderr)
+        return None
+
+
 def _drain_event_pending(a, pe, ev, label, refused, counts, why, *, execution=None) -> None:
     """Leave an event pending, or expire it once it has been pending for
     pe.PENDING_TTL_S. The first refusal is dated in the ledger so the clock
-    survives across drains; the expiry is printed and recorded, never silent."""
+    survives across drains; the expiry is printed and recorded, never silent.
+
+    Time on hold does not count: a request that expired under a hold label was
+    lost, because nothing offers it again when the label comes off. The history
+    is read only when the event would otherwise expire. Unreadable is UNKNOWN
+    and expires nothing."""
     now = time.time()
     first = refused.get(ev["event_id"])
     if a.dry_run:
@@ -10028,7 +10069,13 @@ def _drain_event_pending(a, pe, ev, label, refused, counts, why, *, execution=No
     if first is None:
         pe.settle(a.root, ev, "refused", now, why, execution=execution)
         first = refused[ev["event_id"]] = now
-    if now - first >= pe.PENDING_TTL_S:
+    expire = now - first >= pe.PENDING_TTL_S
+    if expire:
+        on_hold = _drain_event_hold_seconds(ev, first, now)
+        if on_hold is None:
+            why += "; hold label state UNKNOWN, not expired"
+        expire = on_hold is not None and now - first - on_hold >= pe.PENDING_TTL_S
+    if expire:
         pe.settle(a.root, ev, "expired", now, f"pending since {first:.0f}: {why}",
                   execution=execution)
         counts["expired"] += 1

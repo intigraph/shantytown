@@ -1107,12 +1107,16 @@ A mode-none repository's old review event also takes the direct path.
 Auto-merge and queue admission refuse a PR with the `hold` label or an
 unreadable label set. The existing merge gate also retains `do-not-merge`.
 A refused event remains pending for the next drain (within the normal pending
-TTL); removing the label lets that pass retry at the same pinned head. Internal
+TTL, which does not count time on hold); removing the label lets that pass retry
+at the same pinned head. Internal
 mode-none PRs ordinarily need no review. If the merge gate specifically requires
 an exact-head review (including workflow changes), the drain instead recruits
 one review job pinned to that head. Replaying the event reuses the review's
 idempotency ledger; review-round caps, stale-head checks and spawn refusals still
-apply. Unknown evidence and other merge refusals do not recruit reviewers.
+apply. When that review step is already settled or offered, the merge event waits:
+the drain prints `waiting` and writes one `review-awaited` ledger line per reason.
+The wait settles nothing and does not count towards the pending expiry, and every
+drain asks the merge gate again. Unknown evidence and other merge refusals do not recruit reviewers.
 Workflow changes still require attended lead approval after review.
 Every arm uses `--match-head-commit`.
 After GitHub has admitted a PR, adding a label requires an explicit dequeue or
@@ -1282,7 +1286,10 @@ incomplete, the original stays open.
 - **Expired** (settled): still pending 24h after its first refusal
   (`pr_events.PENDING_TTL_S`). It is printed and recorded, then never offered
   again, so a permanent refusal (a pin mismatch, a closed PR) cannot hold exit 2
-  forever. A new head re-arms the step.
+  forever. A new head re-arms the step. For a GitHub PR, time with the `hold` or
+  `do-not-merge` label does not count. The drain reads the PR's label history
+  before it expires an event; an unreadable history is UNKNOWN and expires
+  nothing. Label holds on Forgejo PRs still count towards the 24h.
 - **Already in flight** (settled as admitted): a live job or queued ticket
   already has this job, repo and PR, and either the exact head (merge records
   keep it) or, for head-less review and task records, a spawn or enqueue time

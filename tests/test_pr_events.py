@@ -818,6 +818,8 @@ def test_a_permanent_refusal_expires_so_the_drain_can_go_clean(store, tmp_path, 
     assert len(pe.first_refused(root)) == 1        # dated once, not once per drain
     capsys.readouterr()
     _age_first_refusal(root, pe.PENDING_TTL_S + 1)
+    offline = cli._gh_json
+    monkeypatch.setattr(cli, "_gh_json", lambda path: [] if "/issues/7/events?" in path else offline(path))
     assert _st(root, "--drain-events", str(events)) == cli.CANNOT_TELL   # the expiry itself is loud
     assert "expired task o/n#7" in capsys.readouterr().err
     assert [r["outcome"] for r in pe.settled(root).values()] == ["expired"]
