@@ -282,7 +282,8 @@ at = 95
 action = "drain"
 ''')
     marker = tmp_path / 'ready'
-    program = Path(sys.executable).name
+    # The pane reports the executed file; a venv's `python` is a link to it.
+    program = {Path(sys.executable).name, Path(os.path.realpath(sys.executable)).name}
     launch = shlex.join([sys.executable, '-c',
         'import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(30)',
         str(marker)])
@@ -323,7 +324,7 @@ action = "drain"
         assert marker.exists(), tmux('capture-pane', '-p', '-t', 'fixture').stdout
         assert prepared.exists() == account
         current = tmux('display-message', '-p', '-t', 'fixture', '#{pane_current_command}', check=True)
-        assert current.stdout.strip() == program, current.stdout
+        assert current.stdout.strip() in program, current.stdout
     finally:
         tmux('kill-server')
         socket_dir.cleanup()
@@ -453,6 +454,12 @@ def test_real_launch_chain_foregrounds_agent(tmp_path, monkeypatch, program, mod
     # A native executable has its own comm, unlike a shebang script. Keep the
     # harness's real setup/cd/env/exec syntax and substitute only the agent CLI.
     stub = tmp_path / 'stubagent'
+    if sys.platform == 'darwin':
+        # A macOS interpreter loads libpython from @executable_path/../lib, so a
+        # bare copy cannot start; give the copy that layout beside it.
+        stub = tmp_path / 'bin' / 'stubagent'
+        stub.parent.mkdir()
+        (tmp_path / 'lib').symlink_to(Path(sys.base_prefix) / 'lib', target_is_directory=True)
     shutil.copyfile(sys.executable, stub)
     stub.chmod(0o700)
     launch = harness.get(program).launch(card, str(tmp_path / 'settings.json'), root=tmp_path)
