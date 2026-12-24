@@ -3266,6 +3266,13 @@ and teardown removes it even when the worktree is retained. Uncertain cleanup
 preserves the directory and records that result. The worktree scratch is excluded
 from the clean-tree check.
 
+`scripts/clean-job-tmpdirs.py --root <st root>` counts leftover directories, such as
+those from test runs before the suite cleaned up after itself. `--apply` removes them.
+Name every st root on the host. It removes only a directory that is empty or holds
+nothing but the `run` links described below, has not changed for a day, belongs to no
+unfinished job and is not named or opened by a running process. It never deletes
+recursively, so a directory with files in it always stays.
+
 `XDG_RUNTIME_DIR` is `/tmp/stj-<16 hex digits>/run` (0700). Its `bus` and
 `systemd` entries are symlinks to the same names in `/run/user/<uid>`, so
 `systemctl --user` and `systemd-run --user` can find the user manager. systemd
