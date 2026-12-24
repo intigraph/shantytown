@@ -69,6 +69,7 @@ for the restrictions.
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
 | `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew repository as `host/owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it requires a child-aware backend and an exact `accepted_scope` entry. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
+| `[[doctor.local_checks]]` | host-declared status commands (`name`, `command`, `timeout`, `hint`) that `st ops doctor` and `st anchor` report when they fail | [Local checks](#local-checks-doctorlocal_checks) below |
 | `[checkouts]` | `roots`: the absolute directories that hold shared checkouts, searched in order for a bare repository name. Empty means `$GT_ROOT` (`~/gt`) | [Shared checkout roots](#shared-checkout-roots) below |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[directives.<key>]` | operator directives bound to a compliance check (`excerpt`, `check`, `action`); one without `check` is reported UNCHECKED | [Directive compliance](cli-supervision.md#directive-compliance) |
@@ -1052,6 +1053,44 @@ sweeps also scan these roots.
 Absent or empty, the only root is `$GT_ROOT` (default `~/gt`), as before. The
 list replaces that default rather than adding to it: list `$GT_ROOT`'s directory
 too if some checkouts stay there.
+
+### Local checks (`[[doctor.local_checks]]`)
+
+A host's own small scheduled jobs (a nightly publish, a backup) often report a
+failed or stale run only through a status command that exits non-zero, and
+nothing runs that command by itself. Declare each such command here, and `st ops
+doctor` and `st anchor` run it and show it when it fails:
+
+```toml
+[[doctor.local_checks]]
+name    = "nightly-publish"                         # shown in every row
+command = ["/usr/local/bin/publish-status", "--quiet"]
+timeout = 10                                        # seconds; default 10, at most 60
+hint    = "read the publish log"                    # optional, shown beside a failure
+```
+
+A check passes when its command exits 0. A non-zero exit, a timeout, a command
+that is not found or cannot be run is a failing check. `st ops doctor` (a full
+run, no tool named) prints a `LOCAL CHECKS` section with one row per failing
+check (its name, the exit status and the first line of its output) and one
+`N of M passing` count line, and exits 1 when a check fails. `st anchor` prints
+one `LOCAL CHECK FAILING: <name>: ...` line per failing check and nothing when
+all pass. The anchor caches nothing, so it runs the checks itself within a
+shared budget of 3 seconds; a check that the budget cuts short is shown as
+`LOCAL CHECK UNKNOWN`, never as passing.
+
+**Security.** The command comes only from this root's own `shantytown.toml`. It
+runs as the same user as `st`, as an argument list and never through a shell,
+with stdin closed; a timeout kills its whole process group. Its output is
+treated as untrusted text: control and format characters are removed and the
+shown line is capped at 120 characters. Do not declare a command you would not
+run by hand on this host.
+
+`name` (1-64 letters, digits, `.`, `_` or `-`, unique) and `command` (a
+nonempty list of strings; a single string is refused because it would mean a
+shell line) are required. An unknown key, a malformed row or a `timeout` outside
+(0, 60] is refused at config load like any other table. With no table, nothing
+runs and the doctor and the anchor print exactly what they printed before.
 
 ## Velocity census (`[velocity]`)
 
