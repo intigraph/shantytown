@@ -69,6 +69,7 @@ for the restrictions.
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
 | `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew repository as `host/owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it requires a child-aware backend and an exact `accepted_scope` entry. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
+| `[checkouts]` | `roots`: the absolute directories that hold shared checkouts, searched in order for a bare repository name. Empty means `$GT_ROOT` (`~/gt`) | [Shared checkout roots](#shared-checkout-roots) below |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[directives.<key>]` | operator directives bound to a compliance check (`excerpt`, `check`, `action`); one without `check` is reported UNCHECKED | [Directive compliance](cli-supervision.md#directive-compliance) |
 | `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
@@ -1030,6 +1031,27 @@ invocations. `forgejo_hosts` lists trusted Forgejo hostnames, without scheme or
 port; GitHub-only remotes do not meet the policy. No host is guessed from a URL's
 name. With remotes present and no configured hosts, classification is UNKNOWN.
 Exemptions are globs against absolute paths; they are not read from dotfiles.
+
+### Shared checkout roots
+
+```toml
+[checkouts]
+roots = ["~/src", "/srv/checkouts"]
+```
+
+A bare repository name (`--repo owner/name` on a queued or recruited job,
+`st repo worktree name`) resolves to a shared checkout under these directories,
+searched in order. In each root, `<name>` wins when it carries its own `.git`
+marker, then `<name>-src`; the first root that has either is used. A name found in
+no root resolves to the first root's `<name>`, which then refuses as "resolved no
+local checkout" unless `--checkout` names one. Each root must be absolute (`~` is
+expanded); a relative root is refused because a bare name never resolves against
+the current directory. Job worktrees are cut beside the checkout, so the cleanup
+sweeps also scan these roots.
+
+Absent or empty, the only root is `$GT_ROOT` (default `~/gt`), as before. The
+list replaces that default rather than adding to it: list `$GT_ROOT`'s directory
+too if some checkouts stay there.
 
 ## Velocity census (`[velocity]`)
 

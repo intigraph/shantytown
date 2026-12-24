@@ -2454,7 +2454,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "mentions read-only work")
     sp.add_argument("--checkout", type=Path, default=None,
                     help="local shared checkout to cut the worktree from "
-                         "(default: $GT_ROOT/<name>, else a scratch dir)")
+                         "(default: <name> under the [checkouts] roots, or "
+                         "$GT_ROOT/<name>; else a scratch dir)")
     # Validated against the job's bound JobSpec verdicts (legacy enum when absent).
     sp.add_argument("--member", help="with --report, record one bound haul member without ending")
     sp.add_argument("--begin-member", action="store_true", help="mark --member in progress")
@@ -18109,7 +18110,10 @@ def _cmd_project(a) -> int:
 
 
 def _resolve_repo(repo: str) -> Path:
-    """A shared repo, as a path OR a bare name under $GT_ROOT (~/gt).
+    """A shared repo, as a path OR a bare name under a checkout root.
+
+    The checkout roots are the store config's ``[checkouts] roots``, searched in
+    order, else ``$GT_ROOT`` (~/gt). Below, "$GT_ROOT" means each such root.
 
     A bare name normally means ``$GT_ROOT/<name>``. When that path exists but is
     a Gas Town rig rather than a checkout, and ``$GT_ROOT/<name>-src`` carries
@@ -18148,12 +18152,23 @@ def _resolve_repo(repo: str) -> Path:
     p = Path(repo).expanduser()
     if p.is_absolute() or "/" in repo:
         return p
-    root = Path(os.environ.get("GT_ROOT", Path.home() / "gt"))
-    direct = root / repo
-    source = root / f"{repo}-src"
-    if not (direct / ".git").exists() and (source / ".git").exists():
-        return source
-    return direct
+    roots = _checkout_roots()
+    # Each root is searched with the same own-marker rule, in declared order.
+    # A name found nowhere keeps its legacy answer, the first root's <name>, so
+    # callers that test for .git still report "no local checkout".
+    for root in roots:
+        direct = root / repo
+        source = root / f"{repo}-src"
+        if (direct / ".git").exists():
+            return direct
+        if (source / ".git").exists():
+            return source
+    return roots[0] / repo
+
+
+def _checkout_roots() -> list[Path]:
+    from .workspace import checkout_roots
+    return checkout_roots()
 
 
 def _resolve_push_worktree(repo: str, agent: str) -> Path:

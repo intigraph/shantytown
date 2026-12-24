@@ -115,3 +115,92 @@ def test_push_follows_source_alias_not_archived_same_name_worktree(
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path / "workspace"))
 
     assert _resolve_push_worktree("hank", "grant") == active
+
+
+# --- [checkouts] roots: a host whose checkouts are not under $GT_ROOT -------
+
+def _store(tmp_path, monkeypatch, body: str) -> Path:
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / "shantytown.toml").write_text(body)
+    monkeypatch.setenv("SHANTY_ROOT", str(store))
+    return store
+
+
+def test_without_the_key_a_checkout_outside_gt_root_is_not_found(
+        gt_root, monkeypatch, tmp_path):
+    """The reported failure, kept red without the key: the checkout exists, but
+    only $GT_ROOT is searched, so the job has nothing to cut from."""
+    (tmp_path / "src" / "quipu" / ".git").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    got = _resolve_repo("quipu")
+    assert got == gt_root / "quipu" and not (got / ".git").exists()
+
+
+def test_declared_roots_find_a_checkout_outside_gt_root(gt_root, monkeypatch, tmp_path):
+    from shantytown.cli import _spawn_checkout
+    src = tmp_path / "src"
+    (src / "quipu" / ".git").mkdir(parents=True)
+    _store(tmp_path, monkeypatch, f'[checkouts]\nroots = ["{tmp_path / "empty"}", "{src}"]\n')
+    monkeypatch.chdir(tmp_path)
+    assert _resolve_repo("quipu") == src / "quipu"
+    assert _spawn_checkout({"repo": "intigraph/quipu"}) == src / "quipu"
+
+
+def test_declared_roots_keep_the_source_suffix_and_root_order(gt_root, monkeypatch, tmp_path):
+    first, second = tmp_path / "a", tmp_path / "b"
+    (first / "hank").mkdir(parents=True)                  # no own marker: not a checkout
+    (first / "hank-src" / ".git").mkdir(parents=True)
+    (second / "hank" / ".git").mkdir(parents=True)
+    _store(tmp_path, monkeypatch, f'[checkouts]\nroots = ["{first}", "{second}"]\n')
+    monkeypatch.chdir(tmp_path)
+    assert _resolve_repo("hank") == first / "hank-src"
+
+
+def test_declared_roots_replace_gt_root_and_an_unfound_name_stays_unfound(
+        gt_root, monkeypatch, tmp_path):
+    from shantytown.cli import _spawn_checkout
+    (gt_root / "quipu" / ".git").mkdir(parents=True)
+    src = tmp_path / "src"
+    src.mkdir()
+    _store(tmp_path, monkeypatch, f'[checkouts]\nroots = ["{src}"]\n')
+    monkeypatch.chdir(tmp_path)
+    assert _resolve_repo("quipu") == src / "quipu"
+    assert _spawn_checkout({"repo": "intigraph/quipu"}) is None
+
+
+def test_the_running_commands_root_is_read_before_the_environment(
+        gt_root, monkeypatch, tmp_path):
+    """`--root` names the store; an inherited SHANTY_ROOT must not override it."""
+    from shantytown.deployment import BY_FLAG, command_environment
+    src = tmp_path / "src"
+    (src / "quipu" / ".git").mkdir(parents=True)
+    store = tmp_path / "flagged"
+    store.mkdir()
+    (store / "shantytown.toml").write_text(f'[checkouts]\nroots = ["{src}"]\n')
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv("SHANTY_ROOT", str(other))
+    monkeypatch.chdir(tmp_path)
+    with command_environment(store, BY_FLAG):
+        assert _resolve_repo("quipu") == src / "quipu"
+    assert _resolve_repo("quipu") == gt_root / "quipu"
+
+
+@pytest.mark.parametrize("body", [
+    '[checkouts]\nroots = ["relative/dir"]\n',
+    '[checkouts]\nroots = "/one/path"\n',
+    '[checkouts]\nroots = [""]\n',
+    '[checkouts]\nroot = ["/x"]\n',
+])
+def test_the_key_refuses_what_could_resolve_cwd_relative_or_be_misread(tmp_path, body):
+    from shantytown.config import ConfigError, load
+    (tmp_path / "shantytown.toml").write_text(body)
+    with pytest.raises(ConfigError, match="checkouts"):
+        load(tmp_path)
+
+
+def test_the_key_accepts_home_relative_roots(tmp_path):
+    from shantytown.config import load
+    (tmp_path / "shantytown.toml").write_text('[checkouts]\nroots = ["~/src", "/srv/c", "~/src"]\n')
+    assert load(tmp_path).checkout_roots == ("~/src", "/srv/c")
