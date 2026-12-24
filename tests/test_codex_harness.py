@@ -215,6 +215,38 @@ def test_codex_remote_control_refuses_a_socket_beyond_sun_len(tmp_path, monkeypa
         CODEX.launch(Agent(name="ellie", role="worker"), str(cfg), root=root)
 
 
+@pytest.mark.parametrize("platform,refused", [("linux", False), ("darwin", True)])
+def test_codex_remote_control_socket_ceiling_is_the_platforms(tmp_path, monkeypatch,
+                                                               platform, refused):
+    """macOS sun_path holds 104 bytes, not Linux's 108: a 105-byte path passed the
+    Linux ceiling there and left a daemon that could never bind its socket."""
+    root = tmp_path / ".shanty"
+    root.mkdir()
+    (root / "shantytown.toml").write_text(
+        '[env]\nSHANTY_REMOTE_CONTROL = "true"\n')
+    cfg = root / "settings" / "codex" / "worker" / "config.toml"
+    managed = cfg.parent / "packages" / "standalone" / "current" / "codex"
+    managed.parent.mkdir(parents=True)
+    managed.write_text("")
+    suffix = "/shantytown/codex/ellie/app-server-control/app-server-control.sock"
+    # Below the suite's short private runtime directory: tmp_path alone is
+    # already longer than the whole budget on macOS.
+    parent = Path(os.environ["XDG_RUNTIME_DIR"])
+    runtime = parent / ("r" * (105 - len(suffix) - len(str(parent)) - 1))
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    assert len(str(runtime) + suffix) == 105
+    monkeypatch.setattr(harness_mod.sys, "platform", platform)
+    if refused:
+        with pytest.raises(harness_mod.Unsupported, match="maximum 103"):
+            CODEX.launch(Agent(name="ellie", role="worker"), str(cfg), root=root)
+    else:
+        try:
+            CODEX.launch(Agent(name="ellie", role="worker"), str(cfg), root=root)
+        except harness_mod.Unsupported as error:
+            assert "too long" not in str(error)
+
+
 def test_codex_remote_control_absence_does_not_add_a_binary_prerequisite(tmp_path):
     root = tmp_path / ".shanty"
     root.mkdir()

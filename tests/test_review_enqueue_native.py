@@ -13,6 +13,8 @@ from test_review_enqueue import custody, retain  # noqa: F401
 from shantytown import config, review_enqueue, review_enqueue_native as adapter
 from shantytown.actor_identity import IdentityError
 
+LINUX_ONLY = pytest.mark.linux_only('enqueue custody on directory FDs')
+
 REAL_APPROVAL = adapter.gate_verdict.approval
 
 
@@ -62,6 +64,7 @@ def case(custody, monkeypatch):
         verdict=verdict, pr=pr, calls=calls, write=write, execute=execute, candidate=candidate, spec=spec, q=q)
 
 
+@LINUX_ONLY
 def test_exact_current_signed_review_reaches_only_native_enqueue(case):
     result = case.execute()
     assert result == dict(schema='review-enqueue-action/v1', intent=case.request['intent'],
@@ -74,6 +77,7 @@ def test_exact_current_signed_review_reaches_only_native_enqueue(case):
     assert 'merge' not in argv  # Never mint a native content review or use a merge verb.
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('fault', ['request-attempt', 'record-head', 'record-repo', 'one-way',
     'missing-author', 'self-author', 'boolean-version', 'binding-record', 'binding-mode', 'binding-symlink', 'off', 'controller', 'revoked',
     'changes', 'author', 'review-record', 'reviewer', 'pr-node', 'pr-head', 'pr-closed'])
@@ -114,6 +118,7 @@ def test_unproved_identity_or_approval_never_reaches_native_queue(case, monkeypa
     assert all(argv[:2] == ['gh','api'] for argv in case.calls)
 
 
+@LINUX_ONLY
 def test_helper_failure_is_unknown_not_a_retryable_refusal(case, monkeypatch):
     calls=[]
     def failed(argv, **kw):
@@ -126,6 +131,7 @@ def test_helper_failure_is_unknown_not_a_retryable_refusal(case, monkeypatch):
     assert len(calls)==2
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('fault', ['record', 'head', 'entry', 'lost-reply'])
 def test_post_mutation_reply_is_never_inferred_success(case, fault):
     calls=[]
@@ -166,6 +172,7 @@ def test_actual_operator_path_reader_accepts_root_binary_and_refuses_writable_an
     with pytest.raises(IdentityError):adapter._operator_file(path)
 
 
+@LINUX_ONLY
 def test_adapter_rechecks_real_scoped_signature_and_quipu_revocation(case, monkeypatch):
     from shantytown import job_review
     _, pin = job_review.policy(case.spec)

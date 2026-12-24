@@ -60,12 +60,19 @@ done
 copied=0; skipped=0; bytes=0; failed=0
 ARCHIVE_HELPER="$(dirname "${BASH_SOURCE[0]}")/history_archive.py"
 
+# GNU `stat -c` exits 1 on the BSD userland (macOS): the skip test then compared
+# two empty strings, so an unchanged transcript was captured again every run.
+# GNU is tried first, so a Linux host runs exactly the command it ran before.
+size_of() {   # <stat flags...> <path>
+  stat "${@:1:$#-1}" -c %s -- "${!#}" 2>/dev/null || stat "${@:1:$#-1}" -f %z -- "${!#}" 2>/dev/null
+}
+
 capture() {   # <agent> <harness> <src>
   local agent="$1" harness="$2" src="$3"
   [ -n "$ONLY_AGENT" ] && [ "$agent" != "$ONLY_AGENT" ] && return
   local base; base="$(basename "$src")"
   local dir="$DEST/$agent"; local dst="$dir/$base"
-  if [ -f "$dst" ] && [ "$(stat -L -c %s "$dst" 2>/dev/null)" -ge "$(stat -c %s "$src" 2>/dev/null)" ]; then
+  if [ -f "$dst" ] && [ "$(size_of -L "$dst")" -ge "$(size_of "$src")" ]; then
     skipped=$((skipped+1)); return
   fi
   [ "$DRY" = 1 ] && { say "WOULD capture $agent/$harness/$base"; copied=$((copied+1)); return; }
@@ -81,7 +88,7 @@ capture() {   # <agent> <harness> <src>
   if ! python3 "$ARCHIVE_HELPER" "$src" "$dst"; then
     failed=$((failed+1)); return
   fi
-  local sz; sz="$(stat -L -c %s "$dst" 2>/dev/null || echo 0)"
+  local sz; sz="$(size_of -L "$dst" || echo 0)"
   bytes=$((bytes+sz)); copied=$((copied+1))
   # One manifest line per capture. Append-only: the history of a session's growth
   # is itself evidence, and rewriting it would lose when a session was first seen.

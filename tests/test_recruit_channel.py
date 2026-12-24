@@ -13,6 +13,10 @@ from shantytown import recruit_request as rr, recruit_store as rs, recruit_hando
 from test_recruit_handoff import ctx  # noqa: F401
 from test_recruit_store import private_store  # noqa: F401
 
+# The whole file: off Linux the controller refuses before reading, so a client
+# blocks in sendall until the suite's timeout ends the run.
+pytestmark = pytest.mark.linux_only('the recruit controller state store (directory FDs) and SO_PEERCRED')
+
 
 def connected(ctx, *, kwargs=None, timeout=1):
     client, server = socket.socketpair()

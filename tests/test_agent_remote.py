@@ -15,6 +15,8 @@ import pytest
 from shantytown import agent_remote as remote, cli, codex_daemon, codex_shells
 from shantytown.protocols import Agent, Answer
 
+LINUX_ONLY = pytest.mark.linux_only('/proc daemon identity and SO_PEERCRED')
+
 
 class Registry:
     def get(self, name):
@@ -201,6 +203,7 @@ def wire(monkeypatch):
         listener.close()
 
 
+@LINUX_ONLY
 def test_wrong_socket_peer_refused_before_protocol(wire, monkeypatch):
     monkeypatch.setattr(codex_shells, "control_binding", lambda _: dict(pid=os.getpid()+1, endpoint=wire.getsockname()))
     with pytest.raises(ValueError, match="foreign RPC peer"):
@@ -208,6 +211,7 @@ def test_wrong_socket_peer_refused_before_protocol(wire, monkeypatch):
             pytest.fail("wrong daemon accepted")
 
 
+@LINUX_ONLY
 def test_unresponsive_socket_is_bounded(wire):
     # A listener exists with a proven peer, but it sends no handshake response.
     with pytest.raises(TimeoutError):
@@ -215,6 +219,7 @@ def test_unresponsive_socket_is_bounded(wire):
             pytest.fail("unresponsive daemon accepted")
 
 
+@LINUX_ONLY
 def test_real_unix_websocket_status_transport(wire):
     requests = []
     errors = []

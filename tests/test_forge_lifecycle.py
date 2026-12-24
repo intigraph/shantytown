@@ -865,7 +865,14 @@ def test_no_hold_for_this_repository_lands_unchanged(holds, tmp_path, directory)
     if directory == 'missing':
         holds.rmdir()
     elif directory == 'unrelated':
-        for name in ('forgejo-owner-other', 'forgejo-owner-repo2', 'github-owner-repo', 'all'):
+        names = ['forgejo-owner-other', 'forgejo-owner-repo2', 'github-owner-repo', 'all']
+        (holds / 'case-probe').touch()
+        if (holds / 'CASE-PROBE').exists():
+            # A case-insensitive filesystem (macOS default) opens `all` as the ALL
+            # hold, so lower case cannot be unrelated there; the rest still are.
+            names.remove('all')
+        (holds / 'case-probe').unlink()
+        for name in names:
             (holds / name).touch()
     lane = Lane(tmp_path)
     assert lane.land()[0] == 'merged'

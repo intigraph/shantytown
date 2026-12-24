@@ -7,6 +7,8 @@ import pytest
 from shantytown import cli, crew_display as display, crew_display_cache as cache, fleet
 from shantytown.config import HostPeer
 
+LINUX_ONLY = pytest.mark.linux_only('prctl parent-death signal')
+
 def payload():
     return dict(version=1, scope='local', host='box', complete=True, agents=[dict(
         name='worker', role='worker', state='up', work='idle', posture='auto',
@@ -90,6 +92,7 @@ def test_expired_local_observation_after_peer_delay_is_unknown(monkeypatch, tmp_
     assert capsys.readouterr().out == 'UNKNOWN display snapshot\n'
 
 
+@LINUX_ONLY
 def test_real_producer_and_local_v2_cli_on_an_empty_private_registry(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache-home'))
     args = SimpleNamespace(root=tmp_path / 'store', backend='files', registry='files',
