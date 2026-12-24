@@ -1589,3 +1589,60 @@ def test_symlink_loop_at_log_storage_refuses_instead_of_raising(repo, name, dry_
     assert len(rows) == 1
     assert rows[0]['reason'].startswith(f'cleanup refused: {name} path unresolvable: ')
     assert 'loop' in rows[0]['reason'].lower()
+
+
+def _lsof(stdout, returncode=0):
+    def run(argv, **kw):
+        assert '-u' in argv and argv[argv.index('-u') + 1] == str(os.getuid())
+        return subprocess.CompletedProcess(argv, returncode, stdout, '')
+    return run
+
+
+def test_lsof_reads_use_and_never_reads_a_failed_listing_as_idle(tmp_path):
+    target = tmp_path / 'tree' / 'target'
+    target.mkdir(parents=True)
+    held = f'p1\nfcwd\nn/\np2\nf4\nn{target}/debug/build.lock\n'
+    assert c.lsof_in_use(target, run=_lsof(held)) is True
+    assert c.lsof_in_use(target, run=_lsof(f'p1\nfcwd\nn{tmp_path}\n')) is False
+    # A sibling whose name only shares the prefix is not inside the target.
+    assert c.lsof_in_use(target, run=_lsof(f'p1\nfcwd\nn{target}-old\n')) is False
+    assert c.lsof_in_use(target, run=_lsof(held, returncode=1)) is None
+    assert c.lsof_in_use(target, run=_lsof('')) is None
+
+    def broken(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 30)
+    assert c.lsof_in_use(target, run=broken) is None
+
+
+def test_host_without_procfs_reads_lsof_only_on_macos(tmp_path, monkeypatch):
+    monkeypatch.setattr(c, 'PROC', tmp_path / 'no-proc')
+    monkeypatch.setattr(c, 'lsof_in_use', lambda path: 'lsof')
+    monkeypatch.setattr(c.sys, 'platform', 'darwin')
+    assert c.in_use(tmp_path) == 'lsof'
+    # An explicit procfs that is missing stays UNKNOWN on every platform.
+    assert c.in_use(tmp_path, tmp_path / 'missing') is None
+    monkeypatch.setattr(c.sys, 'platform', 'linux')
+    assert c.in_use(tmp_path) is None
+
+
+@pytest.mark.skipif(c.PROC.is_dir() or not c.shutil.which('lsof'),
+                    reason='the host check without procfs (macOS)')
+def test_ended_job_without_procfs_loses_its_target_and_keeps_its_branch(repo):
+    # Unpushed work holds the tree; its cargo build cache is rebuildable and goes.
+    root, primary, tree = repo
+    (tree / 'source').write_text('job edit\n')
+    git('-C', tree, 'commit', '-am', 'job work')
+    (tree / 'Cargo.toml').write_text('[package]\nname = "fixture"\n')
+    git('-C', tree, 'add', 'Cargo.toml')
+    git('-C', tree, 'commit', '-m', 'crate')
+    head = git('-C', tree, 'rev-parse', 'HEAD')
+    target = tree / 'target'
+    (target / 'debug').mkdir(parents=True)
+    (target / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+    (target / 'debug/blob').write_bytes(b'x' * 65536)
+    assert c.in_use(target) is False
+    rows = c.cleanup(root, 'worker', [tree], primary=[primary], trigger='ephemeral',
+                     dry_run=False, log=lambda s: None)
+    assert not target.exists(), rows
+    assert git('-C', primary, 'rev-parse', 'worker') == head
+    assert any(row['path'] == str(target) and row['bytes'] > 0 for row in rows)

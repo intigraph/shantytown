@@ -663,6 +663,13 @@ directory git reports as wholly ignored, named `target`, carrying cargo's
 deleted. Tracked files and untracked files that are not ignored are never
 touched. When this happens the outcome reads `kept (holds work): … ; cleared N
 ignored cargo target/`.
+Every removal first checks that none of the executor's own processes has a cwd,
+text or descriptor path inside it. Linux reads `/proc`; macOS has no `/proc`, so
+it reads one `lsof -u <uid>` listing, and a failed or empty listing counts as
+unknown and keeps the path. Before this, every macOS `target/` read "process state
+unknown" and stayed until the disk filled. A macOS host that runs Rust jobs should
+also set `disk_floor_gb` (15 is enough for one build burst on a 228 GB volume)
+and point `disk_path` at the worktree volume.
 
 Worktrees provisioned later by `st repo worktree` or `st go --worktree` for an
 active job are recorded in its ledger before creation. Teardown checks these

@@ -241,9 +241,19 @@ def process_links(process):
     yield from (process / 'fd').iterdir()
 
 
-def in_use(path, proc=Path('/proc')):
+PROC = Path('/proc')
+
+
+def in_use(path, proc=None):
     """Check owned processes; unreadable state blocks only identified crew tools."""
+    host = proc is None
+    proc = PROC if host else proc
     if not proc.is_dir():
+        # 2026-12-24 the Mac pool filled its data volume (0.1 GiB free): with
+        # no procfs every ended job's target/ read "process state unknown",
+        # so job-end cleanup kept 20 GiB of build caches it reaps on Linux.
+        if host and sys.platform == 'darwin':
+            return lsof_in_use(path)
         return None
     unknown = False
     manager = user_manager_pid()
@@ -280,6 +290,37 @@ def in_use(path, proc=Path('/proc')):
             if not owned or unreadable_blocks(process):
                 unknown = True
     return None if unknown else False
+
+
+def lsof_in_use(path, run=subprocess.run):
+    """In use by one of our processes, read from lsof where there is no procfs.
+
+    Every cwd, text and descriptor path of the executor's own processes, one
+    pass. A failed, refused or timed-out listing is UNKNOWN, never idle: an
+    unreadable process table must keep the tree, as on Linux.
+    """
+    lsof = shutil.which('lsof') or '/usr/sbin/lsof'
+    try:
+        result = run([lsof, '-n', '-P', '-w', '-u', str(os.getuid()), '-F', 'pn'],
+                     capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # lsof also exits 1 when it lists nothing, and we are one of our own
+    # processes, so an empty listing is a failed read too.
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    roots = {Path(path).absolute()}
+    try:
+        roots.add(Path(path).resolve())
+    except OSError:
+        pass
+    for line in result.stdout.splitlines():
+        if not line.startswith('n/'):
+            continue
+        opened = Path(line[1:].removesuffix(' (deleted)'))
+        if any(inside(opened, root) for root in roots):
+            return True
+    return False
 
 
 def ignored_directories(tree, run=git):
