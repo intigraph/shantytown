@@ -290,6 +290,86 @@ def test_proof_lists_every_host_qualified_commit(world):
     assert got.whole_scope and got.proof == f"git.example/o/r#7@{B}, github.com/o/r#5@{A}"
 
 
+def _fresh(world):
+    """The same forges in a later pass, which has only what was kept on disk."""
+    return vf.Forges(world.forges._factories)
+
+
+def test_only_a_proven_merge_is_kept_between_passes(tmp_path, world):
+    world.gh.add("o/r", pull(5, merged=NOW, commit=A), pull(6), pull(7, merged=NOW, commit="short"),
+                 pull(8, merged=NOW, commit=B, base="side"))
+    world.fj.add("o/r", pull(5))
+    kept, links = tmp_path / "velocity" / "merged-prs.json", [
+        ("github", "o/r", 5), ("github", "o/r", 6), ("github", "o/r", 7), ("github", "o/r", 8),
+        ("forgejo", "o/r", 5), (None, "o/r", 5)]
+
+    def one_pass():
+        forges = _fresh(world)
+        forges.remember(kept)
+        world.gh.calls.clear(), world.fj.calls.clear()
+        forges.prefetch(links)
+        return ([forges.merge_proof([link]).state for link in links],
+                sorted(c.rpartition("/")[2] for c in world.gh.calls), len(world.fj.calls))
+    states = ["merged", "none", "unknown", "none", "none", "unknown"]
+    assert one_pass() == (states, ["5", "6", "7", "8"], 1)
+    assert list(json.loads(kept.read_text())) == [f"github:{GH}/o/r#5"]
+    assert kept.stat().st_mode & 0o777 == 0o600
+    # The merged PR is not read again. The Forgejo namesake still is, and is open.
+    assert one_pass() == (states, ["6", "7", "8"], 1)
+    # An open PR that merges later is seen on the next pass.
+    world.gh.add("o/r", pull(5, merged=NOW, commit=A), pull(6, merged=NOW, commit=B),
+                 pull(7, merged=NOW, commit="short"), pull(8, merged=NOW, commit=B, base="side"))
+    assert one_pass()[0][1] == "merged"
+    assert one_pass()[1] == ["7", "8"]
+
+
+@pytest.mark.parametrize("content", [
+    "{", "[]", "null", json.dumps({"k": [A, NOW]}), json.dumps({f"github:{GH}/o/r#5": A}),
+    json.dumps({f"github:{GH}/o/r#5": ["short", NOW]}),
+    json.dumps({f"github:{GH}/o/r#5": [B, str(NOW)]}),
+    json.dumps({f"github:{GH}/o/r#5": [B, NOW + 60]}),                # from the future
+    json.dumps({f"github:{GH}/o/r#5": [B, NOW - 12 * 86400]}),        # 7 + 5 days: expired
+    json.dumps({f"forgejo:{GH}/o/r#5": [B, NOW]}),                    # another forge
+])
+def test_an_unusable_kept_merge_is_read_again(tmp_path, monkeypatch, world, content):
+    monkeypatch.setattr(vf.time, "time", lambda: NOW)
+    world.gh.add("o/r", pull(5, merged=NOW, commit=A))
+    kept = tmp_path / "merged-prs.json"
+    kept.write_text(content)
+    world.forges.remember(kept)
+    assert world.forges.merge_proof([("github", "o/r", 5)]).ref == A
+    # The control: a usable entry of the same shape is trusted and not read.
+    kept.write_text(json.dumps({f"github:{GH}/o/r#5": [B, NOW - 12 * 86400 + 1]}))
+    forges = _fresh(world)
+    forges.remember(kept)
+    world.gh.calls.clear()
+    assert forges.merge_proof([("github", "o/r", 5)]).ref == B and not world.gh.calls
+
+
+def test_a_pass_that_ran_out_of_time_keeps_what_it_proved(tmp_path, world, monkeypatch):
+    monkeypatch.setattr(vf, "WORKERS", 1)
+    world.gh.add("o/r", pull(5, merged=NOW, commit=A), pull(6, merged=NOW, commit=B))
+    kept, links = tmp_path / "merged-prs.json", [("github", "o/r", 5), ("github", "o/r", 6)]
+
+    def spent(_number):
+        raise cv.BudgetSpent("spent")
+    forges = _fresh(world)
+    real = vf.Provider.merged_commit
+    monkeypatch.setattr(vf.Provider, "merged_commit",
+                        lambda self, repo, n: spent(n) if n == 6 else real(self, repo, n))
+    forges.remember(kept)
+    with pytest.raises(cv.BudgetSpent):
+        forges.prefetch(links)
+    assert list(json.loads(kept.read_text())) == [f"github:{GH}/o/r#5"]
+
+
+def test_an_unwritable_file_does_not_stop_the_census(tmp_path, world):
+    world.gh.add("o/r", pull(5, merged=NOW, commit=A))
+    (tmp_path / "file").write_text("")
+    world.forges.remember(tmp_path / "file" / "merged-prs.json")
+    assert world.forges.merge_proof([("github", "o/r", 5)]).state == "merged"
+
+
 @pytest.mark.parametrize("change", [
     {"merge_commit_sha": "abc"}, {"merge_commit_sha": None}, {"number": 6}, {"merged": None},
     {"base": {"ref": "main", "repo": {"full_name": "o/other"}}}, {"base": None},

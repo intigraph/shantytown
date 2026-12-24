@@ -820,9 +820,39 @@ def test_open_children_counts_exact_open_children_with_a_labelled_bounded_query(
     assert plate.open_children(_Proof(), ["e-1", "e-2", "e-1"]) == {"e-1": 2, "e-2": 0}
     (text, operation), = seen
     assert operation == "velocity-open-children"
-    assert f"<{ITEM}e-1> <{ITEM}e-2>" in text
+    # Exact subjects: with the parents in VALUES the query timed out under load.
+    assert "VALUES" not in text
+    for ident in ("e-1", "e-2"):
+        assert f"{{ <{ITEM}{ident}> a <" in text and f"isPartOf> <{ITEM}{ident}> ." in text
     assert f"GRAPH <{G}>" in text and f"GRAPH <{G}#seeds-ephemeral>" in text
     assert text.rstrip().endswith(f"LIMIT {plate.CHILD_ROW_LIMIT}")
+
+
+def test_open_children_query_finds_the_rows_in_both_graphs(monkeypatch):
+    rdflib = pytest.importorskip("rdflib")
+    from shantytown.seeds_plate import SCHEMA, SEEDS
+    store, uri = rdflib.Dataset(), rdflib.URIRef
+
+    def add(graph, ident, parent=None, status=None):
+        where = store.graph(uri(graph))
+        where.add((uri(ITEM + ident), rdflib.RDF.type, uri(SCHEMA + "Action")))
+        if parent:
+            where.add((uri(ITEM + ident), uri(SCHEMA + "isPartOf"), uri(ITEM + parent)))
+        if status:
+            where.add((uri(ITEM + ident), uri(SEEDS + "ontology/status"), rdflib.Literal(status)))
+    for ident in ("e-1", "e-2", "e-3", "other"):
+        add(G, ident)
+    add(G, "c-1", "e-1", "open"), add(G, "c-2", "e-1", "closed")
+    add(G + "#seeds-ephemeral", "c-3", "e-1", "in_progress")
+    add(G, "c-4", "e-2", "closed"), add(G, "c-5", "e-3"), add(G, "c-6", "other", "open")
+
+    def rows(text):
+        found = store.query(text)
+        return [{str(k): str(v) for k, v in row.asdict().items()} for row in found]
+    plate, _ = _children(monkeypatch, rows)
+    # e-3 has a child without a status; e-9 does not exist. Both are UNKNOWN.
+    assert plate.open_children(_Proof(), ["e-1", "e-2", "e-3", "e-9"]) == {
+        "e-1": 2, "e-2": 0, "e-3": None, "e-9": None}
 
 
 @pytest.mark.parametrize("rows", [
