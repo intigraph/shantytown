@@ -5,12 +5,104 @@ from pathlib import Path
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 from .pr_preflight import Refused, require_clean_source
+
+
+# Complete suites measured 1027 s and 1346 s with 8 workers on a shared laptop;
+# the old 900 s cut them at about 93% and never produced a result. Twice the
+# slowest measured run leaves room for a busier host.
+DEFAULT_TIMEOUT = 2700
+# The exit status timeout(1) uses, so a cut run never reads as a test failure
+# (1) or an unproved validation (2).
+LIMIT_EXIT = 124
+# How long the check's process group gets to exit on TERM before KILL.
+_GRACE = 5.0
+
+
+class LimitReached(Refused):
+    """A validation run hit its limit; nothing it produced is a test outcome."""
+
+    def __init__(self, stage, limit):
+        super().__init__(
+            f"validation limit reached: {stage} ran past {limit:g} seconds and its whole "
+            "process tree was ended; no test outcome is taken from a cut run. Raise the "
+            "limit with --timeout SECONDS or `timeout` under [tool.shantytown.validation] "
+            "in pyproject.toml")
+        self.limit = limit
+
+
+def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # macOS answers EPERM for a group whose only members are zombies.
+        return False
+    return True
+
+
+def _signal_group(pgid, sig):
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _end_group(process):
+    """End every process in the check's own group, then reap the leader.
+
+    subprocess.run(timeout=...) ends only the direct child. pytest and its
+    workers below it kept running in a clone the caller then deleted, filling
+    the log with FileNotFoundError and holding CPU on a shared host."""
+    pgid = process.pid
+    if process.poll() is not None and not _group_alive(pgid):
+        return
+    _signal_group(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + _GRACE
+    while time.monotonic() < deadline:
+        if process.poll() is not None and not _group_alive(pgid):
+            return
+        time.sleep(0.05)
+    _signal_group(pgid, signal.SIGKILL)
+    process.wait()
+
+
+def _run_bounded(command, *, timeout, stage, **kwargs):
+    # A new session makes the command lead its own process group, so the group
+    # can be ended as a whole on Linux and macOS alike.
+    process = subprocess.Popen(command, start_new_session=True, **kwargs)
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise LimitReached(stage, timeout) from None
+    finally:
+        # On every exit path (the limit, an interrupt, a normal exit that left
+        # workers behind) nothing of the check may outlive the clone it runs in.
+        _end_group(process)
+
+
+def _declared_limit(checkout):
+    manifest = checkout / "pyproject.toml"
+    if not manifest.exists():
+        return None
+    try:
+        value = tomllib.loads(manifest.read_text()).get("tool", {}).get(
+            "shantytown", {}).get("validation", {}).get("timeout")
+    except (ValueError, AttributeError) as error:
+        raise Refused(f"invalid repository validation configuration: {error}") from error
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise Refused("validation timeout must be a positive number of seconds")
+    return value
 
 
 # Let the wrapper finish its other checks while retaining pytest failures in a
@@ -43,7 +135,7 @@ def pytest_sessionfinish(session, exitstatus):
 '''
 
 
-def _run_checks(command, checkout, scratch, *, ids=None, timeout=900, prepare=None):
+def _run_checks(command, checkout, scratch, *, ids=None, timeout=DEFAULT_TIMEOUT, prepare=None):
     env = dict(os.environ)
     if prepare is None:
         manifest = checkout / "pyproject.toml"
@@ -59,12 +151,12 @@ def _run_checks(command, checkout, scratch, *, ids=None, timeout=900, prepare=No
         environment = scratch / "environment.json"
         # A separate receipt prevents an early `exit 0` from skipping the checks.
         dump = "import json, os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps(dict(os.environ)))"
-        prepared = subprocess.run(
+        prepared = _run_bounded(
             ["sh", "-ec", prepare + '\nexec "$@"', "validation-prepare",
              sys.executable, "-c", dump, str(environment)],
-            cwd=checkout, env=env, timeout=timeout)
-        if prepared.returncode:
-            return prepared.returncode, set(), set(), False
+            cwd=checkout, env=env, timeout=timeout, stage="preparation")
+        if prepared:
+            return prepared, set(), set(), False
         if not environment.is_file():
             raise Refused("validation UNKNOWN: preparation did not export its environment")
         env = json.loads(environment.read_text())
@@ -76,7 +168,7 @@ def _run_checks(command, checkout, scratch, *, ids=None, timeout=900, prepare=No
     env["PYTEST_PLUGINS"] = ",".join(filter(None, [env.get("PYTEST_PLUGINS"), "st_validation_receipt"]))
     env["ST_VALIDATION_RECEIPTS"] = str(receipts)
     env["ST_VALIDATION_IDS"] = json.dumps(ids)
-    result = subprocess.run(command, cwd=checkout, env=env, timeout=timeout)
+    returncode = _run_bounded(command, cwd=checkout, env=env, timeout=timeout, stage="the check command")
     records = [json.loads(path.read_text()) for path in receipts.glob("*.json")]
     failures = {r["id"] for record in records for r in record["reports"] if r["outcome"] == "failed"}
     # A filtered base session may select nothing; coverage is proved across all
@@ -86,16 +178,19 @@ def _run_checks(command, checkout, scratch, *, ids=None, timeout=900, prepare=No
                  (record["status"] != 1 or any(r["outcome"] == "failed" for r in record["reports"]))
                  for record in records)
     calls = {r["id"] for record in records for r in record["reports"] if r["when"] == "call"}
-    return result.returncode, failures, calls, proved
+    return returncode, failures, calls, proved
 
 
-def validate(workspace, command, *, base_ref=None, timeout=900, prepare=None):
+def validate(workspace, command, *, base_ref=None, timeout=None, prepare=None):
     """Validate the exact candidate in a disposable local clone, preserving failures.
 
     Provisioned hooks may be read-only and instruction blocks need not satisfy
     a repository's prose lint. Neither belongs to the candidate being checked.
     A clone retains tracked harness files from the candidate itself, so those
     files still receive the repository's ordinary checks.
+
+    The limit per run is `timeout` when given, else the candidate's declared
+    [tool.shantytown.validation] timeout, else DEFAULT_TIMEOUT.
     """
     workspace = Path(workspace).resolve()
     if not command:
@@ -116,7 +211,10 @@ def validate(workspace, command, *, base_ref=None, timeout=900, prepare=None):
                         str(workspace), str(checkout)], check=True)
         subprocess.run(["git", "-C", str(checkout), "checkout", "--quiet", "--detach", head],
                        check=True)
-        print(f"Validating committed source {head} (projected kit excluded)", flush=True)
+        if timeout is None:
+            timeout = _declared_limit(checkout) or DEFAULT_TIMEOUT
+        print(f"Validating committed source {head} (projected kit excluded, limit {timeout:g} s)",
+              flush=True)
         candidate_scratch = Path(directory) / "candidate-receipts"
         candidate_scratch.mkdir()
         options = {"prepare": prepare} if prepare is not None else {}
@@ -167,7 +265,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-ref", help="PR base/target branch (compare at merge-base)")
     parser.add_argument("--prepare", help="shell command to prepare dependencies and export check environment")
-    parser.add_argument("--timeout", type=float, default=900, help="seconds per validation run")
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="seconds per validation run (default: the repository's "
+                             f"[tool.shantytown.validation] timeout, else {DEFAULT_TIMEOUT})")
     parser.add_argument('--focused', action='store_true',
                         help='publish a draft checkpoint immediately after passing focused checks')
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -184,6 +284,9 @@ def main(argv=None):
             return subprocess.run(['st', 'agent', 'spawn', '--publish', '--head', head],
                                   check=False).returncode
         return status
+    except LimitReached as error:
+        print(f"validation unproved: {error}", file=sys.stderr)
+        return LIMIT_EXIT
     except (Refused, OSError, subprocess.SubprocessError) as error:
         print(f"validation unproved: {error}", file=sys.stderr)
         return 2
