@@ -7,6 +7,7 @@ board snapshot and the forge are substituted.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 from types import SimpleNamespace
@@ -235,10 +236,90 @@ def test_unreadable_dispatch_evidence_is_unknown_not_idle(world, damage):
     assert census["complete"] is False and "dispatch receipt" in census["why"]
 
 
+@pytest.mark.parametrize("proof", [
+    {"assignment": "assigned"},
+    {"submission": True},
+    {"submission": {"kind": "other", "at": NOW + 900}},
+    {"submission": {"kind": "adapter-exact-body"}},
+    {"submission": {"kind": "adapter-exact-body", "at": True}},
+    {"submission": {"kind": "adapter-exact-body", "at": float("nan")}},
+])
+def test_assigned_state_requires_both_proofs(world, proof):
+    world.at(0).idle()
+    world.at(15).go()
+    _rewrite(**proof)(*world.receipt())
+    assert world.at(21).tend()["complete"] is False
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_failed_scan_invalidates_census(world, monkeypatch, partial):
+    world.at(0).idle()
+    world.at(15).go()
+    scan = cv.os.scandir
+    receipt, _ = world.receipt()
+
+    def interrupted():
+        yield receipt
+        raise OSError("scan interrupted")
+
+    def denied(path):
+        if path == world.ledger:
+            if partial:
+                return nullcontext(interrupted())
+            raise PermissionError("cannot list receipts")
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cv.os, "scandir", denied)
+        census = world.at(21).tend()
+    assert census["complete"] is False and "dispatch receipt" in census["why"]
+    assert world.at(22).idle() == 420
+
+
+@pytest.mark.parametrize("field, value", [
+    ("receipt", "0" * 32),
+    ("revision", None),
+    ("revision", True),
+    ("revision", "3"),
+    ("revision", 3.0),
+    ("revision", 0),
+])
+def test_invalid_assignment_proof_is_unknown(world, field, value):
+    world.at(0).idle()
+    world.at(15).go()
+    path, row = world.receipt()
+    row["assignment"][field] = value
+    path.write_text(json.dumps(row))
+    assert world.at(21).tend()["complete"] is False
+
+
+def test_assignment_must_advance_the_receipt_revision(world):
+    world.at(0).idle()
+    world.at(15).go()
+    path, row = world.receipt()
+    row["assignment"]["revision"] = row["revision"]
+    path.write_text(json.dumps(row))
+    assert world.at(21).tend()["complete"] is False
+
+
 def test_ledger_past_its_bound_is_unknown(world, monkeypatch):
     world.at(15).go()
     monkeypatch.setattr(cv, "RECEIPT_LIMIT", 0)
     assert world.at(21).tend()["complete"] is False
+
+
+def test_ledger_scan_stops_at_first_excess_receipt(world, monkeypatch):
+    world.at(15).go()
+    path, _ = world.receipt()
+
+    def entries():
+        yield path
+        pytest.fail("read past the first excess receipt")
+
+    monkeypatch.setattr(cv, "RECEIPT_LIMIT", 0)
+    monkeypatch.setattr(cv.os, "scandir", lambda path: nullcontext(entries()))
+    with pytest.raises(cv.Unknown, match="dispatch receipt"):
+        cv.crew_dispatches(world.root)
 
 
 # ---------------------------------------------------------------- preserved behaviour

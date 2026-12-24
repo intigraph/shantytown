@@ -1074,8 +1074,11 @@ a replay or a late reconciliation does not move it. Messages, dry runs,
 unverified sends, uncertain claims and sending an item again to its last
 recipient do not count. Crew dispatches do not change the lane utilization rows.
 
-An empty receipt directory means nothing was dispatched. A missing directory or
-an unreadable receipt makes the census incomplete. The directory appears with
+A readable, empty receipt directory means nothing was dispatched. A missing
+directory, a failed scan or an unreadable receipt makes the census incomplete.
+An assigned receipt must record an observed submission and an assignment
+proof naming that receipt with a newer integer revision. Invalid proof also
+makes the census incomplete. The directory appears with
 the first `st go` on a `files` or `seeds` board; other backends write no
 receipts, so their census stays incomplete. Two kinds of handoff leave no
 receipt here and are not counted: an assignee set without `st go`, and a
