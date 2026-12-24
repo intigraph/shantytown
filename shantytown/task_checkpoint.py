@@ -209,8 +209,8 @@ def final_metadata(rec, head, summary):
     if not CONVENTIONAL.fullmatch(title):
         raise eph.Refused('DONE publication refused: head commit subject is not a conventional '
                           'type(scope): summary title; commit the finished change with one')
-    from .bound_haul import completed, yielded
-    if finished := yielded(rec):
+    from .bound_haul import completed, draft, handed_off
+    if finished := handed_off(rec):
         # This summary is the controller's boundary line. It ranks other work
         # and says nothing about the change.
         summary = '\n'.join(row['summary'] for row in finished)
@@ -225,6 +225,9 @@ def final_metadata(rec, head, summary):
             # A failed member can leave commits here. Tell the reviewer.
             body += "\n\nNot finished here\n" + "".join(
                 f"\n- {row['title']}" for row in rec["bound_haul"]["members"] if row not in finished)
+            if draft(rec):
+                body += ("\n\nThis is a draft because work on a member kept failing. "
+                         "Its commits can be on this branch.")
     return title, body
 
 
@@ -587,10 +590,10 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
         try:
             title, body = final_metadata(rec, head, summary)
         except eph.Refused:
-            from .bound_haul import yielded
-            if yielded(rec):
-                # A yield ends inside the member report, so its worker cannot
-                # repair the title. Keep the work on the forge.
+            from .bound_haul import handed_off
+            if handed_off(rec):
+                # The handoff ends the job, so its worker cannot repair the
+                # title. Keep the work on the forge.
                 push_branch(rec, head, api=api, git=git)
             raise
     else:
@@ -622,6 +625,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     if branch != f"wt/{rec['name']}":
         raise eph.Refused('checkpoint source branch differs from job binding')
     redacted = []
+    from .bound_haul import draft
+    as_draft = not final or draft(rec)
     if final:
         values, _, redacted = _sanitize(api, rec['repo'], rec.get('forge', 'github'),
                                         [('PR title', title), ('PR body', body)])
@@ -629,7 +634,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     reconcile_resumed_pr(rec, api)
     try:
         result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
-                               create=True, draft=not final, api=api)
+                               create=True, draft=as_draft, api=api)
     except Exception:
         # The forge may have created the PR and lost only the reply: its
         # existence is UNKNOWN, never absent, until a forge read settles it.
@@ -655,6 +660,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
         receipt['redacted'] = redacted
     if note := record_author(root, rec, result):
         receipt['authorship'] = note
+    if final and as_draft:
+        receipt['draft'] = True
     return {**receipt, 'final': True} if final else receipt
 
 
@@ -707,8 +714,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             _save(root, rec)
             return 'end publication: no-work'
         receipt = rec.get('publication') or {}
-        from .bound_haul import yielded
-        if yielded(rec) and not _bound_pr(rec, receipt):
+        from .bound_haul import handed_off
+        if handed_off(rec) and not _bound_pr(rec, receipt):
             # The haul is over and no later job owns this branch. A successor
             # could not publish it either: two remaining members would each
             # carry the same commits, and a dependent one waits for them to land.
@@ -759,6 +766,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
                 outcome['final'] = True
             if receipt.get('draft_kept'):
                 outcome['draft_kept'] = True
+            if receipt.get('draft'):
+                outcome['draft'] = True
             if receipt.get('redacted'):
                 outcome['redacted'] = receipt['redacted']
         if receipt.get('authorship'):
@@ -801,6 +810,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
         where += '; ' + warning
     if outcome.get('draft_kept'):
         where += '; PR kept as a draft (parked before this job)'
+    if outcome.get('draft'):
+        where += '; PR opened as a draft (a haul member kept failing)'
     if left:
         where += '; left uncommitted (st tooling block only): ' + ', '.join(left)
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')

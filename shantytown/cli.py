@@ -7559,9 +7559,21 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         item_ctx += job_context.render_lead_comments(job_context.lead_comments(
             lambda: _spawn_reader(a), req.item,
             authors, **shown_row))
+
+        @functools.cache
+        def haul_pull(repo, forge, pr):
+            return _spawn_api({"forge": forge}, cfg)(f"repos/{repo}/pulls/{pr}")
+
+        def pull(source, pr):
+            return haul_pull(source["repo"], source.get("forge") or "github", pr)
+
         if group:
-            bound_haul.add_lead_comments(rec, lambda: _spawn_reader(a), a._bound_shown, authors,
-                                         dispatcher=dispatcher, administrator=admin)
+            bound_haul.add_comments(a.root, rec, lambda: _spawn_reader(a), a._bound_shown, authors,
+                                    pull=pull, dispatcher=dispatcher, administrator=admin)
+        else:
+            item_ctx += job_context.render_haul_checkpoint(job_context.haul_checkpoint(
+                a.root, lambda: _spawn_reader(a), req.item, snapshot=shown_row.get("snapshot"),
+                comments=graph_ctx["comments"], pull=pull))
         rec["item_context"] = item_ctx
         rec["quipu_context"] = graph_ctx
         if task_brief or read_only:
