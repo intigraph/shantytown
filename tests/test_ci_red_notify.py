@@ -374,7 +374,7 @@ def test_a_new_head_on_the_same_pr_is_a_new_red(harness):
     pe.settle(root, later, 'refused', 1, 'pool capped')
     options = harness[3]
     api = options['api_for'](None)
-    options['api_for'] = lambda e: (lambda path: api(path) if '/pulls/' in path
-                                    else dict(sha=new, statuses=[dict(context='lint', state='failure')]))
+    rows = [dict(id=1, context='lint', status='failure', url='https://forge.example/statuses/' + new)]
+    options['api_for'] = lambda e: (lambda path, **kwargs: api(path) if '/pulls/' in path else (rows, 1))
     run(harness, [later])
-    assert len(notices) == 2
+    assert len(notices) == 2 and all('failing lint' in n[1] for n in notices)
