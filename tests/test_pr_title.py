@@ -31,23 +31,40 @@ def test_refuses_unparseable_titles(title):
     assert not policy.valid(title)
 
 
+TRACKERS = 'example, ticket demo'
+
+
 @pytest.mark.parametrize('title', [
-    'fix: a change (aegis-abc123)', 'feat!: a change [hq-abc123.2.10]',
-    'docs: qp-abcdefghij', 'fix(scope): gassy-abc123',
+    'fix: a change (example-abc123)', 'feat!: a change [ticket-abc123.2.10]',
+    'docs: demo-abcdefghij', 'fix(scope): ticket-abc123',
 ])
-def test_tracker_titles_are_refused_without_rewrite(title):
+def test_tracker_titles_are_refused_without_rewrite(title, monkeypatch):
+    monkeypatch.setenv('SHANTY_TRACKER_ID_PREFIXES', TRACKERS)
     assert not policy.valid(title)
 
 
-def test_public_refs_and_near_matches_are_preserved():
-    assert policy.valid('fix: keep #42 and model-v2 and not-aegis-abc123')
-    assert policy.valid('fix: keep aegis-abc123.2suffix and aegis-abc123.label')
+def test_no_tracker_prefix_is_built_in(monkeypatch):
+    # A fresh install names no deployment's tracker: only the shape is judged.
+    monkeypatch.delenv('SHANTY_TRACKER_ID_PREFIXES', raising=False)
+    assert policy.tracker_id() is None
+    assert policy.valid('fix: a change (example-abc123)')
+
+
+def test_a_malformed_prefix_list_refuses_every_title(monkeypatch):
+    monkeypatch.setenv('SHANTY_TRACKER_ID_PREFIXES', 'example (.*)')
+    assert not policy.valid('fix: a change')
+
+
+def test_public_refs_and_near_matches_are_preserved(monkeypatch):
+    monkeypatch.setenv('SHANTY_TRACKER_ID_PREFIXES', TRACKERS)
+    assert policy.valid('fix: keep #42 and model-v2 and not-example-abc123')
+    assert policy.valid('fix: keep example-abc123.2suffix and example-abc123.label')
 
 
 @pytest.mark.parametrize('payload,accepted', [
     ({'pull_request': {'title': 'fix: a change'}}, True),
     ({'pull_request': {'title': 'Unparseable title'}}, False),
-    ({'pull_request': {'title': 'fix: a change [aegis-abc123]'}}, False),
+    ({'pull_request': {'title': 'fix: a change [example-abc123]'}}, False),
     ({'pull_request': {}}, False), ({}, False), ([], False),
 ])
 def test_actual_event_cli(tmp_path, monkeypatch, payload, accepted):
@@ -55,6 +72,7 @@ def test_actual_event_cli(tmp_path, monkeypatch, payload, accepted):
     event.write_text(json.dumps(payload))
     monkeypatch.setenv('GITHUB_EVENT_NAME', 'pull_request')
     monkeypatch.setenv('GITHUB_EVENT_PATH', str(event))
+    monkeypatch.setenv('SHANTY_TRACKER_ID_PREFIXES', TRACKERS)
     run = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True)
     assert (run.returncode == 0) is accepted
     assert 'Traceback' not in run.stderr

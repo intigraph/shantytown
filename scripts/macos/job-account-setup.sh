@@ -23,7 +23,7 @@ export PATH
 die() { echo "refused: $*" >&2; exit 1; }
 say() { echo "setup: $*"; }
 
-[ "$(uname -s)" = Darwin ] || die "this script is for macOS; Linux slots come from the goldblum role"
+[ "$(uname -s)" = Darwin ] || die "this script is for macOS; Linux slots come from the deployment's own provisioning"
 [ "$(id -u)" = 0 ] || die "run it with sudo; it changes local accounts"
 case $PRINCIPAL in ''|*[!a-z0-9-]*) die "principal must be lowercase letters, digits and dashes" ;; esac
 

@@ -139,6 +139,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_SERIAL_AUTO_ENQUEUE` | Set to `1` to rank and enqueue one waiting Quipu approval per PR event drain. See [serial landing](serial-landing.md). | off |
 | `SHANTY_SERIAL_METRICS_URL` | Existing metrics server for Quipu serial auto-arm admission. Missing coordinates hold admission; see [serial landing](serial-landing.md). | unset |
 | `SHANTY_SERIAL_HOLD_FILE` | Existing operator hold file for Quipu serial admission. Missing declaration holds admission; an existing file refuses it. | unset |
+| `SHANTY_TRACKER_ID_PREFIXES` | Tracker-ID prefixes (space or comma separated lowercase identifiers, such as `example`) that a pull request title must not contain. `scripts/check-pr-title.py` and the drain's title-fixed check read the same value; a malformed list refuses every title. Unset checks only the conventional shape. | unset |
 | `SHANTY_SD_PREFIX` | REQUIRED for the seeds backend: the id prefix the seeds store must report (`sd where`). Unset or a mismatch refuses. | none (required) |
 | `SHANTY_SD_BIN` | the `sd` executable used by the `seeds` backend (`SHANTY_BACKEND="seeds"`, opt-in). | `sd` |
 | `SHANTY_BEADS_REPOS_EXTRA` | ADDITIONAL bead stores to read plates and hauls from, beyond `SHANTY_BEADS_REPO`. A `,`/newline/`os.pathsep`-separated list (a JSON array is also accepted). **In `shantytown.toml` write a STRING, not a TOML array** — `deployment_default()` is `str | None`, so an array value is silently dropped and the setting appears to do nothing. Set this when an agent's work lives in a repo's own embedded store: without it that agent can never **self-feed**, because `hauls()` cannot see its queue, so it never advances at its own stop *and* reads as having no work — landing back on the coordinator for a hand dispatch every cycle. Reads are unioned and **raise** if any listed store is unreadable (a partial union is indistinguishable from "no work"). Writes and the inbox still go to the primary store only. A malformed value degrades to single-store rather than failing. | none (single store) |
@@ -631,7 +632,9 @@ Stop can ingest it. Codex and OpenCode receive no generated-writeback adapter.
 select the controller UID and an existing private custody directory for attended
 reviews. The directory and its `intents` and `bindings` children need mode 0700
 and clean ancestry. `review_enqueue_enabled` defaults false and requires an
-absolute `review_enqueue_command` when enabled. See [attended review reports
+absolute `review_enqueue_command` when enabled. `review_enqueue_controller_policy`
+names the root-owned native controller policy file (absolute path; default
+`/etc/shantytown/service-admission-controller.json`). See [attended review reports
 and enqueue](attended-review-enqueue.md) for enrollment, the ordinary native
 adapter, refusal behavior and the separate protected-job policy contract.
 

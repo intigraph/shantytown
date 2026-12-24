@@ -95,11 +95,27 @@ def test_redaction_covers_all_shadowed_sources(tmp_path, monkeypatch):
     monkeypatch.setenv('QUIPU_AUTH_TOKEN', 'inline-secret-fixture-value')
     values = []
     for relative, value in [('.config/quipu/token', 'canonical-secret-fixture-value'),
-                            ('.config/aegis/quipu_token', 'legacy-secret-fixture-value'),
-                            ('explicit', 'explicit-secret-fixture-value')]:
+                            ('explicit', 'explicit-secret-fixture-value'),
+                            ('.config/example/quipu_token', 'legacy-secret-fixture-value')]:
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(value)
         values.append(value.encode())
     monkeypatch.setenv('QUIPU_AUTH_TOKEN_FILE', str(tmp_path / 'explicit'))
+    monkeypatch.setenv('QUIPU_TOKEN_FILE', str(tmp_path / '.config/example/quipu_token'))
     assert set(_known_quipu_bearers()) >= set(values + [b'inline-secret-fixture-value'])
+
+
+def test_redaction_names_no_deployment_token_path(tmp_path, monkeypatch):
+    # A deployment-specific token file is masked only once configured: a fresh
+    # install has no built-in path under another deployment's config directory.
+    from shantytown.stats import _known_quipu_bearers
+    monkeypatch.setenv('HOME', str(tmp_path))
+    for name in ('QUIPU_AUTH_TOKEN', 'QUIPU_AUTH_TOKEN_FILE', 'QUIPU_TOKEN_FILE'):
+        monkeypatch.delenv(name, raising=False)
+    private = tmp_path / '.config/example/quipu_token'
+    private.parent.mkdir(parents=True)
+    private.write_text('deployment-secret-fixture-value')
+    assert _known_quipu_bearers() == ()
+    monkeypatch.setenv('QUIPU_AUTH_TOKEN_FILE', str(private))
+    assert _known_quipu_bearers() == (b'deployment-secret-fixture-value',)

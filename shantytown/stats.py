@@ -110,7 +110,6 @@ _DURATION = re.compile(r"^[0-9]+(\.[0-9]+)?[smhd]?$")
 _NAVIGATION = ("cd", "pushd", "popd", "source", ".", "true", ":")
 _SEGMENT_SPLIT = ("&&", "||", ";", "|", "&")
 
-_QUIPU_TOKEN_FILE = Path(".config/aegis/quipu_token")
 _SCRUB_TAIL_BYTES = 1024 * 1024
 # THE HEADER FORM IS NOT THE ONLY FORM, AND THE JSON ONE IS THE DANGEROUS ONE
 # (aegis-nbworj, wu 2026-09-11). This matched `Authorization: Bearer <tok>` and
@@ -457,7 +456,9 @@ def _known_quipu_bearers() -> tuple[bytes, ...]:
     if env_value:
         values.append(env_value)
     # Mask shadowed sources too: redaction is broader than writer resolution.
-    paths = {Path.home() / _QUIPU_TOKEN_FILE, Path.home() / '.config/quipu/token'}
+    # A deployment-specific token path is named through QUIPU_AUTH_TOKEN_FILE
+    # (or QUIPU_TOKEN_FILE), not built in: a fresh install has no such file.
+    paths = {Path.home() / '.config/quipu/token'}
     for name in ('QUIPU_TOKEN_FILE', 'QUIPU_AUTH_TOKEN_FILE'):
         if os.environ.get(name):
             paths.add(Path(os.environ[name]))

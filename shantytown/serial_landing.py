@@ -284,10 +284,14 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
     serving_url = os.environ.get('QUIPU_SERVER', '').rstrip('/')
     metrics_url = os.environ.get('SHANTY_SERIAL_METRICS_URL', '').rstrip('/')
     password_file = os.environ.get('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE', '')
+    # The Basic user name pairs with that password file, as the governor's own
+    # push does; it has no built-in default, so an unset one holds admission.
+    metrics_user = os.environ.get('ST_GOVERNOR_PUSHGATEWAY_USER', '').strip()
     hold_file = os.environ.get('SHANTY_SERIAL_HOLD_FILE', '')
     missing = [key for key, value in (
         ('QUIPU_SERVER', serving_url), ('SHANTY_SERIAL_METRICS_URL', metrics_url),
         ('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE', password_file),
+        ('ST_GOVERNOR_PUSHGATEWAY_USER', metrics_user),
         ('SHANTY_SERIAL_HOLD_FILE', hold_file),
     ) if not value]
     if missing:
@@ -330,7 +334,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
     credential = Path(password_file).expanduser().read_text().strip()
     if not credential:
         raise EvidenceUnknown('metrics credential UNKNOWN')
-    authorization = 'Basic ' + base64.b64encode(('aegis:' + credential).encode()).decode()
+    authorization = 'Basic ' + base64.b64encode((metrics_user + ':' + credential).encode()).decode()
     def sample(query, at):
         payload = get(metrics_url + '/api/v1/query?' + urllib.parse.urlencode(
             {'query': query, 'time': at}), authorization=authorization)

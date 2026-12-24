@@ -21,7 +21,6 @@ from .actor_identity import IdentityError
 from .recruit_store import _directory
 
 MAX_BINDING = 2 * 1024 * 1024
-CONTROLLER_POLICY = Path('/etc/aegis/service-admission-controller.json')
 
 
 def _read(directory, name, *, owner, maximum):
@@ -60,10 +59,12 @@ def _operator_file(path):
         os.close(parent)
 
 
-def controller_ready():
+def controller_ready(policy=None):
     # Native queue transport otherwise preserves its legacy behavior when this
     # policy is absent. The new adapter must never take that fallback.
-    with os.fdopen(_operator_file(CONTROLLER_POLICY), 'rb') as stream:
+    if policy is None:
+        policy = config.Ephemeral.review_enqueue_controller_policy
+    with os.fdopen(_operator_file(policy), 'rb') as stream:
         if os.fstat(stream.fileno()).st_size > 4096:
             raise IdentityError('controller policy exceeds bound')
         value = json.loads(stream.read(4097), object_pairs_hook=custody._unique)
@@ -85,7 +86,7 @@ def checked_attempt(request, root):
     cfg, error = config.load_or_default(Path(root))
     if error or not cfg.ephemeral.review_enqueue_enabled:
         raise IdentityError('native Action configuration absent, off or unproved')
-    controller_ready()
+    controller_ready(cfg.ephemeral.review_enqueue_controller_policy)
     with custody.Store(root) as store:
         intent = store.read(request['intent'])
     if (intent is None or intent['state'] != 'attempting'

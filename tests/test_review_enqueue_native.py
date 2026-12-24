@@ -35,7 +35,7 @@ def case(custody, monkeypatch):
     write(binding, '.binding.json'); write(record, '.record.json')
     monkeypatch.setattr(adapter.config, 'load_or_default', lambda _: (
         SimpleNamespace(ephemeral=config.Ephemeral(review_enqueue_enabled=True)), None))
-    monkeypatch.setattr(adapter, 'controller_ready', lambda: None)
+    monkeypatch.setattr(adapter, 'controller_ready', lambda *_: None)
     monkeypatch.setattr(adapter, '_operator_file', lambda _: os.open('/dev/null', os.O_RDONLY))
     monkeypatch.setattr(adapter.native_source_pin, 'policy', lambda *a: {})
     @contextmanager
@@ -101,7 +101,7 @@ def test_unproved_identity_or_approval_never_reaches_native_queue(case, monkeypa
         monkeypatch.setattr(adapter.config, 'load_or_default', lambda _: (SimpleNamespace(
             ephemeral=config.Ephemeral()), None))
     elif fault == 'controller':
-        monkeypatch.setattr(adapter, 'controller_ready', lambda: (_ for _ in ()).throw(IdentityError('absent')))
+        monkeypatch.setattr(adapter, 'controller_ready', lambda *_: (_ for _ in ()).throw(IdentityError('absent')))
     elif fault == 'revoked': monkeypatch.setattr(adapter.gate_verdict, 'trusted_signers', lambda: {})
     elif fault == 'changes': case.verdict['approved'] = False
     elif fault == 'author': case.verdict['author_agent'] = 'other'
@@ -196,3 +196,30 @@ def test_process_entrypoint_refuses_bad_input_without_binding_or_native_effect(t
     assert result.stderr.startswith('native Action unproved: ')
     assert str(tmp_path) not in result.stderr
     assert not list(tmp_path.iterdir())
+
+
+def test_controller_policy_path_default_is_neutral_and_configured_path_is_read(tmp_path, monkeypatch):
+    # The protected file's location is deployment detail: a fresh install names
+    # a neutral path, and a configured one is the path the reader opens.
+    assert config.Ephemeral().review_enqueue_controller_policy == '/etc/shantytown/service-admission-controller.json'
+    (tmp_path / 'shantytown.toml').write_text(
+        '[ephemeral]\nreview_enqueue_controller_policy = "/etc/example/controller.json"\n')
+    assert config.load(tmp_path).ephemeral.review_enqueue_controller_policy == '/etc/example/controller.json'
+    opened = []
+    def operator_file(path):
+        opened.append(str(path))
+        raise IdentityError('absent')
+    monkeypatch.setattr(adapter, '_operator_file', operator_file)
+    with pytest.raises(IdentityError):
+        adapter.controller_ready('/etc/example/controller.json')
+    with pytest.raises(IdentityError):
+        adapter.controller_ready()
+    assert opened == ['/etc/example/controller.json', '/etc/shantytown/service-admission-controller.json']
+
+
+@pytest.mark.parametrize('value', ['relative/controller.json', '/etc/../controller.json', 7])
+def test_controller_policy_path_must_be_absolute(tmp_path, value):
+    (tmp_path / 'shantytown.toml').write_text(
+        f'[ephemeral]\nreview_enqueue_controller_policy = {json.dumps(value)}\n')
+    with pytest.raises(config.ConfigError):
+        config.load(tmp_path)
