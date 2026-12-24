@@ -78,6 +78,7 @@ def _binding(tmp_path, monkeypatch, tracker, toml=""):
     with cfg_path.open("a") as stream:
         stream.write(f'accepted_scope."w-1" = {{ revision = 3, proof = "{WHOLE.proof}", children = [] }}\n')
     cfg = config.load(tmp_path)
+    (tmp_path / "dispatch-receipts").mkdir(exist_ok=True)
     record = {"item": "w-1", "repo": "o/r", "pr": 5, "name": "eph-x", "forge": "github"}
     monkeypatch.setattr(eph, "records", lambda root, include_archive=False, where=None:
                         [r for r in [record] if where is None or where(r)])

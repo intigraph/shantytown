@@ -104,17 +104,92 @@ def ready_priority(rows: Iterable[dict]) -> tuple[int, int]:
 class LeadObservation:
     ready: int                  # ready items assigned to this lead
     live_jobs: int              # live ephemeral jobs this lead dispatched
-    last_dispatch: float | None  # newest spawn by this lead, if any
+    last_dispatch: float | None  # newest spawn or crew dispatch by this lead, if any
+
+
+# The dispatch path refuses to mint past this many receipts, so a larger ledger
+# no longer covers new dispatches.
+RECEIPT_LIMIT = 4096
+
+
+@dataclass(frozen=True)
+class Dispatch:
+    """One item handed to one crew member, proven by its dispatch receipt."""
+    id: str
+    lead: str
+    recipient: str
+    item: str
+    at: float
+
+
+def crew_dispatches(root: Path) -> list[Dispatch]:
+    """Every proven `st go` that moved an item to a new recipient, oldest first.
+
+    Only ephemeral spawns used to count, so a lead who handed ready work to crew
+    was paged as idle. The receipt ledger is the evidence because a message, a
+    dry run or a refused send never reaches `assigned` there: that state needs
+    both an observed submission and the tracker's own read-back.
+
+    `created` is the time used. A late reconciliation stamps its own time on the
+    submission, and that would make an old send look like a new dispatch.
+
+    A second receipt sending an item back to its last recipient is the same
+    handoff repeated, whoever sent it, so only a changed recipient counts.
+
+    An empty ledger is a healthy fleet that dispatched nothing. A missing one,
+    or one row that cannot be trusted, is UNKNOWN: skipping the row could page
+    the very lead who made that dispatch.
+    """
+    from .dispatch_binding import digest
+    from .dispatch_receipts import ReceiptStore
+    store = ReceiptStore(root)
+    if not store.root.is_dir():
+        raise Unknown("no dispatch receipt ledger")
+    found = []
+    try:
+        idents = [path.stem for path in store.root.glob("*.json")]
+        if len(idents) > RECEIPT_LIMIT:
+            raise ValueError("ledger bound exceeded")
+        for ident in idents:
+            row = store.read(ident)
+            if row["state"] != "assigned":
+                continue
+            request, created = row["request"], row["created"]
+            if not (row["submission"] and row["assignment"]
+                    and digest(request) == row["scope_sha256"]
+                    and type(created) in (int, float)
+                    # Also refuses NaN. A future time would hold the clock at zero.
+                    and 0 < created <= time.time()):
+                raise ValueError("assigned receipt lacks proof")
+            found.append(Dispatch(id=ident, lead=request["sender"] or "",
+                                  recipient=row["worker"], item=row["item"], at=created))
+    except Exception as exc:  # noqa: BLE001 — any unreadable row is missing coverage
+        raise Unknown(f"dispatch receipts unreadable ({type(exc).__name__})") from None
+    out, holder = [], {}
+    for event in sorted(found, key=lambda e: (e.at, e.id)):
+        if holder.get(event.item) != event.recipient:
+            out.append(event)
+        holder[event.item] = event.recipient
+    return out
 
 
 def lead_observations(leads: Iterable[str], ready_rows: Iterable[dict],
-                      eph_records: Iterable[dict], live_names: set[str]) -> dict:
+                      eph_records: Iterable[dict], live_names: set[str],
+                      dispatches: Iterable[Dispatch]) -> dict:
+    """What each lead has ready, running and last dispatched.
+
+    Crew dispatches feed only `last_dispatch`. `live_jobs` and the lane rows stay
+    ephemeral, because utilization is a separate signal.
+    """
     ready_rows, eph_records = list(ready_rows), list(eph_records)
+    dispatches = list(dispatches)
     out = {}
     for lead in sorted(set(leads)):
         mine = [r for r in eph_records if r.get("spawned_by") == lead]
         stamps = [r["spawned_at"] for r in mine
                   if isinstance(r.get("spawned_at"), (int, float))]
+        # A lead picking up its own item has dispatched nobody.
+        stamps += [d.at for d in dispatches if d.lead == lead != d.recipient]
         out[lead] = LeadObservation(
             ready=sum(1 for r in ready_rows if r.get("assignee") == lead),
             live_jobs=sum(1 for r in mine if r.get("name") in live_names),
