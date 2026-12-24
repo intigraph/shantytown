@@ -14,6 +14,8 @@ from shantytown.actor_identity import IdentityError
 from test_recruit_launch import native, ctx, private_store  # noqa: F401
 from test_recruit_channel_launch import HANG_GUARD, event_driven_budget
 
+LINUX_ONLY = pytest.mark.linux_only('the recruit controller state store (directory FDs) and SO_PEERCRED')
+
 REAL_PEER_UID = recruit_channel._peer_uid
 
 
@@ -66,6 +68,7 @@ def request(native, listener, *, envelope=None, raw=False):
     return result
 
 
+@LINUX_ONLY
 def test_real_listener_signed_request_launches_once_and_keeps_listener(native, listening):
     listener, _ = listening
     assert request(native, listener)['state'] == 'launched'
@@ -99,6 +102,7 @@ def test_wrong_listener_refuses_before_nonce(native, listening, change):
     assert not native.launched and not list(native.directory.iterdir())
 
 
+@LINUX_ONLY
 def test_no_connection_times_out_without_nonce(native, listening):
     listener, _ = listening
     with pytest.raises(IdentityError, match='expired before accept'):
@@ -106,6 +110,7 @@ def test_no_connection_times_out_without_nonce(native, listening):
     assert not native.launched and not list(native.directory.iterdir())
 
 
+@LINUX_ONLY
 def test_socket_replacement_after_accept_refuses_before_nonce(native, listening, monkeypatch):
     listener, _ = listening
     calls = iter([('before',), ('after',)])
@@ -115,6 +120,7 @@ def test_socket_replacement_after_accept_refuses_before_nonce(native, listening,
     assert not native.launched and not list(native.directory.iterdir())
 
 
+@LINUX_ONLY
 def test_actual_wrong_peer_is_refused_before_nonce(native, listening, monkeypatch):
     listener, _ = listening
     monkeypatch.setattr(recruit_channel, '_peer_uid', REAL_PEER_UID)
@@ -123,6 +129,7 @@ def test_actual_wrong_peer_is_refused_before_nonce(native, listening, monkeypatc
     assert not native.launched
 
 
+@LINUX_ONLY
 def test_merge_request_never_launches(native, listening, monkeypatch):
     listener, _ = listening
     seen = []
@@ -146,6 +153,7 @@ def test_invalid_budget_refuses_before_descriptor(native, monkeypatch, budget):
     assert not native.launched
 
 
+@LINUX_ONLY
 def test_binding_change_after_accept_refuses(native, listening, monkeypatch):
     listener, _ = listening
     pins = iter([native.pin, replace(native.pin, uid=native.pin.uid + 1)])
@@ -155,6 +163,7 @@ def test_binding_change_after_accept_refuses(native, listening, monkeypatch):
     assert not native.launched and not list(native.directory.iterdir())
 
 
+@LINUX_ONLY
 def test_lost_response_keeps_durable_launch_without_retry(native, listening):
     listener, _ = listening
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:

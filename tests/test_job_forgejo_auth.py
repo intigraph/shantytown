@@ -11,6 +11,8 @@ from shantytown import account_auth, config, forgejo_auth, job_forgejo_auth as a
 from shantytown.pr_preflight import ForgejoAPI, Refused
 from shantytown.protocols import Agent
 
+LINUX_ONLY = pytest.mark.linux_only('setpriv UID isolation')
+
 SENTINEL = 'synthetic-job-token-never-persist'
 
 
@@ -335,6 +337,7 @@ action = "drain"
     ('github.com', 'example/project', False),
     ('forge.example', 'example/other', False),
 ])
+@LINUX_ONLY
 @pytest.mark.parametrize('program', ['claude', 'codex'])
 def test_runtime_resolves_before_isolation(tmp_path, monkeypatch, host, repo, projected, program):
     import shlex

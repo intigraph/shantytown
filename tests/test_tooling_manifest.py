@@ -10,6 +10,8 @@ from shantytown.answer import Answer
 from shantytown.protocols import Agent
 from shantytown.quipu import QuipuUnreachable, QuipuQueryRejected
 
+LINUX_ONLY = pytest.mark.linux_only('/proc process inspection for Codex home custody')
+
 
 IRI = "urn:example:tooling"
 DATA = {
@@ -448,6 +450,7 @@ def codex_task(kit, monkeypatch):
     return root, worker, home, source
 
 
+@LINUX_ONLY
 def test_codex_task_projects_only_selected_manifest_skills(codex_task, codex_process_namespace):
     from shantytown import ephemeral
 

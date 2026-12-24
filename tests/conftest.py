@@ -49,6 +49,35 @@ def pytest_configure(config):
         "markers",
         "real_store: this test may shell out to `bd` against a real store.",
     )
+    config.addinivalue_line(
+        "markers",
+        "linux_only(facility): skipped off Linux; name the Linux facility it needs.",
+    )
+
+
+def linux_only_skip(item, platform=None):
+    """The skip reason for a linux_only test on this platform, else None.
+
+    A Mac run had 270 red tests, most of them product code refusing a facility
+    the Mac lacks (/proc, SO_PEERCRED, setpriv). A regression hid among them.
+    The reason must name the facility, so a skip is never a bare "not Linux".
+    """
+    import sys
+    marker = item.get_closest_marker("linux_only")
+    if marker is None:
+        return None
+    facility = marker.args[0] if marker.args else marker.kwargs.get("facility")
+    if not isinstance(facility, str) or not facility.strip():
+        raise pytest.UsageError(f"{item.nodeid}: linux_only needs the facility it lacks")
+    if (platform or sys.platform).startswith("linux"):
+        return None
+    return "Linux-only: " + facility
+
+
+def pytest_runtest_setup(item):
+    reason = linux_only_skip(item)
+    if reason:
+        pytest.skip(reason)
 
 
 @pytest.fixture(autouse=True)

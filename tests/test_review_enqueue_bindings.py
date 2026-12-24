@@ -15,6 +15,8 @@ from test_review_enqueue_native import case, REAL_APPROVAL  # noqa: F401
 from shantytown import config, job_review, review_enqueue_bindings as producer
 from shantytown.actor_identity import IdentityError
 
+LINUX_ONLY = pytest.mark.linux_only('enqueue custody on directory FDs')
+
 
 @pytest.fixture
 def prepared(case):
@@ -51,6 +53,7 @@ def kinds(prepared):
     return [('classify' if 'classify' in a else 'enqueue') for a in prepared.calls if a[:2]!=['gh','api']]
 
 
+@LINUX_ONLY
 def test_automatic_classification_and_native_enqueue_each_happen_once(prepared):
     assert prepared.execute()['state']=='queued'
     assert kinds(prepared)==['classify','enqueue']
@@ -63,6 +66,7 @@ def test_automatic_classification_and_native_enqueue_each_happen_once(prepared):
     assert len(list(prepared.directory.glob('*.prepare.json')))==1
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('fault',['unenrolled','relative','extra','version','readable','symlink','off','source'])
 def test_unenrolled_or_unprotected_configuration_does_not_spend_or_enqueue(prepared,monkeypatch,fault):
     p=prepared.repositories
@@ -86,6 +90,7 @@ def test_unenrolled_or_unprotected_configuration_does_not_spend_or_enqueue(prepa
     assert not list(prepared.directory.glob('*.prepare.json'))
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('fault',['head','author','readable','partial','missing','revoked','late-head'])
 def test_failed_classification_or_changed_truth_preserves_claim_without_enqueue(prepared,monkeypatch,fault):
     def change(path):
@@ -109,6 +114,7 @@ def test_failed_classification_or_changed_truth_preserves_claim_without_enqueue(
     assert len(list(prepared.directory.glob('*.prepare.json')))==1
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('phase',['classify','enqueue'])
 def test_lost_process_reply_never_repeats_budget_or_mutation(prepared,phase):
     base=prepared.run
@@ -125,6 +131,7 @@ def test_lost_process_reply_never_repeats_budget_or_mutation(prepared,phase):
     assert kinds(prepared)==expected
 
 
+@LINUX_ONLY
 def test_parallel_delivery_has_one_exclusive_preparation(prepared, monkeypatch):
     # Custody reads use a nonblocking lock and may safely refuse both deliveries
     # when one overlaps the winner's final read. Isolate the preparation claim
@@ -159,6 +166,7 @@ def test_parallel_delivery_has_one_exclusive_preparation(prepared, monkeypatch):
     assert kinds(prepared)==['classify','enqueue']
 
 
+@LINUX_ONLY
 def test_classification_budget_leaves_time_for_outer_unknown_receipt(prepared,monkeypatch):
     clock=[0]
     monkeypatch.setattr(producer.time,'monotonic',lambda:clock[0])
@@ -167,6 +175,7 @@ def test_classification_budget_leaves_time_for_outer_unknown_receipt(prepared,mo
     assert kinds(prepared)==['classify']
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('revoked',[False,True])
 def test_real_scoped_approval_is_checked_again_after_native_preparation(prepared,monkeypatch,revoked):
     _,pin=job_review.policy(prepared.case.spec)
@@ -184,6 +193,7 @@ def test_real_scoped_approval_is_checked_again_after_native_preparation(prepared
         print('Verified signed APPROVE: queued; process calls:', kinds(prepared))
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('fault',['nonzero','no-output','late-off'])
 def test_failed_native_classification_never_writes_a_binding_or_enqueues(prepared,monkeypatch,fault):
     base=prepared.run

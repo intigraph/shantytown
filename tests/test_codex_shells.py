@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import pytest
 from shantytown import codex_shells as shells, notify, cli
 
+LINUX_ONLY = pytest.mark.linux_only('SO_PEERCRED peer credentials')
+
 THREAD = '00000000-0000-0000-0000-000000000001'
 
 
@@ -134,6 +136,7 @@ def exact(sock, size):
     return data
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('rows', [[], [terminal('42')]])
 def test_actual_unix_websocket_wire(tmp_path, rows):
     # Reuse the suite's existing private short runtime fixture: guarded
@@ -240,6 +243,7 @@ def test_nonregular_identity_never_blocks_or_authorizes(tmp_path, kind):
     with pytest.raises((OSError, ValueError)): shells._json(path)
 
 
+@LINUX_ONLY
 def test_unsupported_peer_identity_is_unknown_without_binding(monkeypatch):
     monkeypatch.delattr(socket, 'SO_PEERCRED')
     monkeypatch.setattr(shells, '_binding', lambda *a: pytest.fail('unsupported platform must stay UNKNOWN'))

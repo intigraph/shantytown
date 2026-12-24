@@ -10,6 +10,8 @@ import pytest
 
 from shantytown import event_cleanup as c
 
+LINUX_ONLY = pytest.mark.linux_only('/proc open-file inspection')
+
 
 def git(*args):
     p = subprocess.run(['git', *map(str, args)], capture_output=True, text=True)
@@ -348,6 +350,7 @@ def test_unreadable_process_owner_remains_unknown(tmp_path, monkeypatch):
     assert c.in_use(tmp_path / 'target', proc) is None
 
 
+@LINUX_ONLY
 def test_live_worktree_process_is_in_use_and_preserved(repo):
     import sys
     root, _, tree = repo
