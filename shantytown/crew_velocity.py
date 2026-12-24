@@ -141,25 +141,32 @@ def crew_dispatches(root: Path) -> list[Dispatch]:
     the very lead who made that dispatch.
     """
     from .dispatch_binding import digest
-    from .dispatch_receipts import ReceiptStore
+    from .dispatch_receipts import ReceiptStore, validate_assignment_proof
     store = ReceiptStore(root)
-    if not store.root.is_dir():
-        raise Unknown("no dispatch receipt ledger")
     found = []
     try:
-        idents = [path.stem for path in store.root.glob("*.json")]
-        if len(idents) > RECEIPT_LIMIT:
-            raise ValueError("ledger bound exceeded")
+        # glob can silently turn a failed scan into an empty or partial ledger.
+        idents = []
+        with os.scandir(store.root) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json"):
+                    if len(idents) >= RECEIPT_LIMIT:
+                        raise ValueError("ledger bound exceeded")
+                    idents.append(entry.name[:-5])
         for ident in idents:
             row = store.read(ident)
             if row["state"] != "assigned":
                 continue
             request, created = row["request"], row["created"]
-            if not (row["submission"] and row["assignment"]
+            validate_assignment_proof(row, row["assignment"])
+            submission = row["submission"]
+            if not (isinstance(submission, dict)
+                    and submission.get("kind") == "adapter-exact-body"
+                    and type(submission.get("at")) in (int, float)
                     and digest(request) == row["scope_sha256"]
                     and type(created) in (int, float)
-                    # Also refuses NaN. A future time would hold the clock at zero.
-                    and 0 < created <= time.time()):
+                    # Late reconciliation proves the send but never moves its time.
+                    and 0 < created <= submission["at"] <= time.time()):
                 raise ValueError("assigned receipt lacks proof")
             found.append(Dispatch(id=ident, lead=request["sender"] or "",
                                   recipient=row["worker"], item=row["item"], at=created))
