@@ -212,6 +212,16 @@ def valid_children(parent, ids):
             and len(set(ids)) == len(ids))
 
 
+def valid_edges(item_id, rows):
+    """One item may be linked by several edge types, such as `blocks` and
+    `related`. The same edge twice, or one item with two statuses, is not a
+    consistent read."""
+    statuses = {r["id"]: r["status"] for r in rows}
+    return (valid_children(item_id, tuple(statuses))
+            and len({(r["id"], r["dependency_type"]) for r in rows}) == len(rows)
+            and all(statuses[r["id"]] == r["status"] for r in rows))
+
+
 def item_from_row(row: dict, item_id: str) -> ItemRead:
     """An ItemRead from one full `show --json --all-comments` row.
 
@@ -245,7 +255,7 @@ def item_from_row(row: dict, item_id: str) -> ItemRead:
                 or row.get(key + "_complete", True) is not True
                 or any(row.get(key + suffix, False) is not False
                        for suffix in ("_partial", "_truncated", "_has_more"))
-                or not valid_children(item_id, tuple(r["id"] for r in rows))):
+                or not valid_edges(item_id, rows)):
             return None
         return rows
 
@@ -362,7 +372,13 @@ class StaleReady:
         self.log(f"stale-ready {item_id}: UNVERIFIED for manual review ({why})")
 
     def sweep(self, candidates: Iterable[str]) -> dict:
-        """Return {"merged_on_main", "unverified", "closed"} for this pass."""
+        """Return {"merged_on_main", "unverified", "closed"} for this pass.
+
+        `merged_on_main` counts only items whose merge, whole scope and
+        children are proven, including one whose close then went wrong.
+        A partial merge or an unknown is not finished work: it is counted in
+        `unverified` alone.
+        """
         merged = closed = 0
         candidates = set(candidates)
         # Unverified rows outlive the ready queue: they wait for manual review,
@@ -425,12 +441,12 @@ class StaleReady:
                 return "unverified"
             if proof.state == "partial" and not exclusion(item):
                 self._unverified(item_id, f"partial merge ({proof.proof})")
-                return "unverified-merged"
+                return "unverified"
             self._state.pop(item_id, None)
             return "none"
         if not (proof.repo and proof.ref and proof.proof):
             self._unverified(item_id, "merged without an exact ref")
-            return "unverified-merged"
+            return "unverified"
         if row.get("state") == "unverified" and row.get("proof") != proof.proof:
             # New merge evidence; reconcile from scratch.
             row = {}
@@ -439,7 +455,7 @@ class StaleReady:
                   "ref": proof.ref, "proof": proof.proof}
         if excluded == "children UNKNOWN":
             self._unverified(item_id, excluded, **record)
-            return "unverified-merged"
+            return "unverified"
         if excluded:
             # A parent awaiting children or a post-merge acceptance is open on
             # purpose; counting it would hold the stale signal above zero forever.
@@ -456,7 +472,7 @@ class StaleReady:
             return "unverified-merged"
         if not proof.whole_scope:
             self._unverified(item_id, "whole scope not proven", **record)
-            return "unverified-merged"
+            return "unverified"
         if not self.fences_children:
             self._unverified(item_id, "close fence does not cover children", **record)
             return "unverified-merged"
