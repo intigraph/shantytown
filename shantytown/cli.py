@@ -4576,12 +4576,12 @@ def _spawn_api(rec, cfg):
     if not rows:
         return _lifecycle_api(rec)
 
-    def read(path):
+    def read(path, **kwargs):
         # Never resolve unrelated job secrets or export a token to the controller.
         # Keep the file alive through the request, including lazy authentication.
         with TemporaryDirectory(prefix='shantytown-credentials-') as home:
             env = _spawn_forge_env(cfg, rows, home)
-            return forge_lifecycle.api(rec, _gh_json, environ=env)(path)
+            return forge_lifecycle.api(rec, _gh_json, environ=env)(path, **kwargs)
 
     return read
 

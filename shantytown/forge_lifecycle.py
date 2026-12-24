@@ -29,6 +29,7 @@ def api(rec, github, *, environ=None):
 _REVIEW_STATE = {'APPROVED': 'APPROVED', 'REQUEST_CHANGES': 'CHANGES_REQUESTED'}
 _PAGE = 50
 _STATUS_PAGES = 40
+_STATUS_STATES = ('success', 'pending', 'warning', 'failure', 'error')
 
 
 def _complete(rows, what):
@@ -60,8 +61,8 @@ def commit_status(repo, head, request):
             raise eph.Refused('forge status inventory is unreadable or uncounted')
         for row in batch:
             if (not isinstance(row, dict) or type(row.get('id')) is not int or row['id'] in seen
-                    or not isinstance(row.get('context'), str) or not row['context']
-                    or not isinstance(row.get('status'), str) or not row['status']
+                    or not isinstance(row.get('context'), str) or not row['context'].strip()
+                    or row.get('status') not in _STATUS_STATES
                     or not str(row.get('url', '')).endswith('/statuses/' + head)):
                 raise eph.Refused('forge status row is repeated or unproved')
             seen.add(row['id'])
