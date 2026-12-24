@@ -9,8 +9,10 @@ dedup, the re-arm on progress, and fail-open.
 """
 from __future__ import annotations
 
-from shantytown.answer import Answer
+import pytest
 
+from shantytown.answer import Answer
+from shantytown.ask_visibility import refuse_deferral
 from shantytown.notify import StalledAlerter
 from shantytown.protocols import Agent
 
@@ -117,6 +119,47 @@ def test_a_decision_labeled_anchor_is_NEVER_nudged(tmp_path):
     clock["t"] += 60 * 60                         # an hour frozen
     assert mk().sweep(reg.all().exact()) == {"nudged": [], "escalated": []}
     assert panes.sent == []                       # never nudged, never escalated
+
+
+ASKS = [
+    {"labels": ["needs-operator"]},
+    {"labels": ["desk"]},
+    {"title": "ASK operator: approve the plan"},
+    {"issue_type": "ask"},
+    {"blocker_kind": "blocked:human"},
+]
+
+
+@pytest.mark.parametrize("fields", ASKS)
+def test_an_ask_that_defer_refuses_is_never_nudged(tmp_path, fields):
+    """The nudge named `st work defer`, which refuses every ask, so its holder
+    had no way to comply and heard it again every window."""
+    ask = {"id": "item-ask", "title": "Choose", "assignee": "weaver", **fields}
+    with pytest.raises(ValueError):              # the remedy really is refused
+        refuse_deferral(ask, {"status": "deferred"})
+    reg, panes, clock, mk = _world(tmp_path, held=[ask])
+    for _ in range(4):
+        assert mk().sweep(reg.all().exact()) == {"nudged": [], "escalated": []}
+        clock["t"] += 60 * 60
+    assert panes.sent == []
+
+
+@pytest.mark.parametrize("fields", ASKS)
+def test_a_holder_of_an_ask_and_ordinary_work_hears_only_about_the_work(tmp_path, fields):
+    ask = {"id": "item-ask", "title": "Choose", "assignee": "weaver", **fields}
+    work = {"id": "item-work", "title": "Discuss ASK operator syntax",
+            "assignee": "weaver", "issue_type": "task", "labels": ["desk-notes"]}
+    refuse_deferral(work, {"status": "deferred"})  # ordinary: defer accepts it
+    reg, panes, clock, mk = _world(tmp_path, held=[ask, work])
+    mk().sweep(reg.all().exact())
+    clock["t"] += 16 * 60
+    assert mk().sweep(reg.all().exact())["nudged"] == ["weaver"]
+    clock["t"] += 16 * 60
+    assert mk().sweep(reg.all().exact())["escalated"] == ["weaver"]
+    nudge, escalation = (text for _, text in panes.sent)
+    assert "idle holding item-work with no progress" in nudge
+    assert "st work defer item-work <kind> --reason-file <file>" in nudge
+    assert "item-ask" not in nudge + escalation
 
 
 def test_a_background_shell_does_not_suppress_idle_continuation(tmp_path):
