@@ -1571,7 +1571,10 @@ def test_busy_admission_observes_idle_before_publication(tmp_path, monkeypatch, 
         panes._screens["p-w"] = "" if unavailable == "pane" else IDLE
         assert cli._tend_once(args) == cli.CANNOT_TELL
         assert path.read_bytes() == previous
-    assert published[-2] == published[-3] and published[-1] == ""
+    assert published[-2] == published[-3]
+    assert "idle_ready_timestamp_seconds 2620\n" in published[-1]
+    assert "idle_ready_over_15m 1\n" in published[-1]
+    assert "idle_ready_coverage_seconds_24h" not in published[-1]
 
     unavailable = None
     ready.clear()
