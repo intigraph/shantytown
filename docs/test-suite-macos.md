@@ -42,7 +42,11 @@ differences fixed so far:
 
 | test | cause |
 |---|---|
-| `test_ephemeral.py::test_ready_haul_concurrent_member` (2) | race: on macOS one of two concurrent `O_CREAT` opens of the ledger lock returns `ENOENT` |
 | `test_job_run_export.py` (3), `test_job_runs.py` (2) | they use the `shuttle` found on `PATH`; an older installed `shuttle` lacks the features they test |
+
+On macOS (APFS), a process that loses a race to create the same file through
+`openat(dir_fd, O_CREAT)` can get `ENOENT` although nothing removed the file or
+its folder. The ledger lock retries that open a few times;
+`tests/test_ledger_lock.py` takes the lock from many processes at once to show it.
 
 A test that also fails on Linux CI is a real failure, wherever you see it.

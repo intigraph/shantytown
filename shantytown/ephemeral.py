@@ -371,13 +371,31 @@ def _write_record(root, path, data):
                 pass
 
 
+# On macOS (APFS), when several processes create the same file at once through
+# openat(dir_fd, O_CREAT), a loser can get ENOENT although nothing removed the file
+# or its directory: measured with a fresh directory and no unlink anywhere, while the
+# same open by full path never failed. One retry opened the file every time in 8,000
+# tries. Lost lock opens were lost launches and reports. The directory stays pinned
+# by its fd, so a retry cannot be redirected; a real ENOENT still fails after a few.
+_LOCK_CREATE_ATTEMPTS = 4
+
+
+def _create_lock(filename, directory):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    for attempt in range(_LOCK_CREATE_ATTEMPTS):
+        try:
+            return os.open(filename, flags, 0o600, dir_fd=directory)
+        except FileNotFoundError:
+            if attempt == _LOCK_CREATE_ATTEMPTS - 1:
+                raise
+
+
 @contextmanager
 def _lock_file(root, filename):
     if Path(filename).name != filename:
         raise Refused("invalid ledger lock name")
     with _ledger_directory(root, ledger_dir(root), create=True) as directory:
-        fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                     0o600, dir_fd=directory)
+        fd = _create_lock(filename, directory)
         with os.fdopen(fd, "w") as stream:
             meta = os.fstat(fd)
             if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1:
