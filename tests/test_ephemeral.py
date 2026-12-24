@@ -5294,6 +5294,47 @@ def _synced(tmp_path, name):
     return primary, tree
 
 
+
+def test_end_of_job_pass_waits_for_the_killed_jobs_processes_to_exit(tmp_path, monkeypatch):
+    # On macOS the pane was killed and the probe read the exiting job's own
+    # processes at once: "process state unknown", and the tree stayed.
+    from shantytown import event_cleanup
+    answers = iter([None, True])
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: next(answers, False))
+    monkeypatch.setattr(eph, "EXIT_WAITS_S", (0, 0, 0), raising=False)
+    state = tmp_path / "st"
+    primary, tree = _synced(tmp_path, "eph-task-exiting")
+    rec = _ended(state, tree, primary, "done", time.time())
+    assert eph.remove_workspace(rec, state) == "removed"
+    assert not tree.exists()
+
+
+def test_end_of_job_wait_is_bounded_and_a_held_tree_stays(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    probes = []
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: probes.append(p) or None)
+    pauses = []
+    assert eph.await_exit(tmp_path, waits=(0.5, 1.0), sleep=pauses.append) is None
+    assert pauses == [0.5, 1.0] and len(probes) == 3
+    monkeypatch.setattr(eph, "EXIT_WAITS_S", (0,))
+    state = tmp_path / "st"
+    primary, tree = _synced(tmp_path, "eph-task-heldopen")
+    teardown = eph.remove_workspace(_ended(state, tree, primary, "done", time.time()), state)
+    assert tree.exists() and "process state unknown" in teardown
+
+
+def test_list_shows_the_later_sweep_result_not_the_stored_end_of_job_text(tmp_path):
+    ws = str(tmp_path / "shantytown-wt" / "eph-task-swept")
+    rec = dict(name="eph-task-swept", job="task", item="it-1", state=eph.DONE, ended_at=NOW,
+               workspace=ws, result=dict(verdict="done", cause="report"),
+               workspace_teardown="kept (holds work): " + ws + "; worktree in use or process state unknown",
+               worktree_teardowns=[dict(workspace=str(tmp_path / "other"), result="removed"),
+                                   dict(workspace=ws, worktree_of=str(tmp_path), result="removed orphan")])
+    line = eph.render([rec], NOW)[-1]
+    assert "worktree removed orphan (later sweep)" in line and "process state unknown" not in line
+    rec.pop("worktree_teardowns")
+    assert "process state unknown" in eph.render([rec], NOW)[-1]
+
 def test_sweep_rotates_past_trees_that_stay_held(tmp_path, monkeypatch):
     # aegis-wye3 12-12: the 8 oldest ended records were held trees retried every
     # hour, so 1896 due records (270G) never got a turn. Least recently tried first.
