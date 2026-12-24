@@ -2850,9 +2850,11 @@ The existing duty metrics publisher exports
 `shantytown_ephemeral_codex_unreaped_bytes` (allocated regular-file bytes) for all
 remaining ephemeral homes, including live and unknown jobs and homes detached
 for retirement. The census skips symlinks and special files inside homes without
-opening them. Retirement still applies its separate custody checks. An unowned
-entry, a hard-linked regular file, a directory change during traversal or an
-unreadable directory makes the census incomplete.
+opening them. Retirement still applies its separate custody checks. The byte count
+is a point-in-time figure: files and directories that a live job adds, grows or
+removes during the scan do not make the census incomplete. An unowned entry, a
+hard-linked regular file, a directory replaced by another one, an unreadable
+directory, or a home created, retired or renamed during the scan does.
 `shantytown_ephemeral_codex_census_complete` is zero on an incomplete census,
 and count/byte samples are omitted. These metrics use the existing configured
 governor Pushgateway; without it they are not published.
