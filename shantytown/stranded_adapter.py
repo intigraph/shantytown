@@ -188,8 +188,10 @@ def _sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False, ce
         # latency; this split shows which one a slow pass actually spent.
         timing = detector.last_pass
         print(f"  stranded-owner delivery_s={timing['delivery_s']:.3f} "
+              f"readback_s={timing['readback_s']:.3f} reconcile_s={timing['reconcile_s']:.3f} "
               f"release_s={timing['release_s']:.3f} sends={timing['sends']} "
-              f"readbacks={timing['readbacks']} retries_deferred={timing['retries_deferred']}",
+              f"readbacks={timing['readbacks']} readbacks_deferred={timing['readbacks_deferred']} "
+              f"retries_deferred={timing['retries_deferred']}",
               file=sys.stderr)
     result = duty_findings + item_findings
     if census_only:
