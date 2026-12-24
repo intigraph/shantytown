@@ -29,6 +29,21 @@ OLD = """ Do you trust the files in this folder?
  ❯ 1. Yes, I trust this folder
    2. No, exit
 """
+# Claude Code 2.1.358 in a linked worktree, captured from an isolated run.
+REPO_NO = """────────────────────────────────────────
+ Trust this repository?
+ /work/geo
+ Opened from /work/geo-wt/eph-task-b10264
+ Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions
+ ❯ No, exit
+   Yes, I trust this repository
+ enter to confirm · esc to cancel
+"""
+REPO_YES = REPO_NO.replace(" ❯ No, exit", "   No, exit").replace(
+    "   Yes, I trust this repository", " ❯ Yes, I trust this repository")
+# Wording shipped in the same version; the layout is assumed to match.
+REPO_AND_HOME = REPO_NO.replace("Trust this repository?", "Trust this repository and your home folder?").replace(
+    "Yes, I trust this repository", "Yes, I trust this repository and my home folder")
 READY = " Claude Code v2.1.330\n❯ \n  ? for shortcuts\n"
 
 
@@ -94,6 +109,50 @@ def test_enter_is_never_pressed_off_the_trust_row(monkeypatch):
     assert panes.screen == NEW_NO
 
 
+def test_repository_dialog_asks_the_guard_then_moves_down_and_enters(monkeypatch):
+    no_sleep(monkeypatch)
+    panes, asked = ScriptedPanes(REPO_NO, moves_to=REPO_YES), []
+    assert cli._observe_live(runtime(), panes, "job", trust_guard=lambda: asked.append(1) or "")
+    assert asked == [1]
+    assert panes.selects == ["job"] and panes.submits == ["job"]
+    assert "1" not in sent_text(panes)
+
+
+def test_repository_dialog_refused_by_the_guard_presses_nothing(monkeypatch, capsys):
+    no_sleep(monkeypatch)
+    panes = ScriptedPanes(REPO_NO, moves_to=REPO_YES)
+    assert not cli._observe_live(runtime(), panes, "job", trust_guard=lambda: "planted hook")
+    assert "first-run TRUST prompt in job — REFUSED: planted hook. Nothing pressed." in capsys.readouterr().err
+    assert not getattr(panes, "selects", []) and not getattr(panes, "submits", [])
+    assert not sent_text(panes)
+
+
+def test_a_wider_grant_than_the_repository_is_never_answered(monkeypatch):
+    """Same opening words, but it also trusts the home folder."""
+    no_sleep(monkeypatch)
+    panes, asked = ScriptedPanes(REPO_AND_HOME), []
+    assert not cli._observe_live(runtime(), panes, "job", trust_guard=lambda: asked.append(1) or "")
+    assert not asked and not getattr(panes, "selects", []) and not getattr(panes, "submits", [])
+    r = ClaudeRuntime.__new__(ClaudeRuntime)
+    assert r.awaiting_answer(REPO_AND_HOME)
+    assert "and your home folder?" in r.unknown_prompt(REPO_AND_HOME)
+
+
+def test_only_an_unknown_chooser_is_described():
+    r = ClaudeRuntime.__new__(ClaudeRuntime)
+    asked = r.unknown_prompt("""$ claude
+ Update the workspace index?
+ https://example.com/secret-link
+ ❯ Not now
+   Update
+ Enter to confirm · Esc to cancel
+""")
+    assert asked == "'Update the workspace index?', with 'Not now' selected"
+    for screen in (REPO_NO, REPO_YES, NEW_NO, OLD, READY, "", "$ \n",
+                   REPO_AND_HOME + "\n".join(["an agent at work"] * 5)):
+        assert r.unknown_prompt(screen) == "", screen
+
+
 def test_a_dialog_that_vanishes_gets_no_enter(monkeypatch):
     no_sleep(monkeypatch)
     panes = ScriptedPanes(NEW_NO, moves_to="")
@@ -116,6 +175,8 @@ def test_runtime_reads_both_renderings():
     assert not r.trust_numbered(NEW_NO) and r.trust_numbered(OLD)
     assert not r.trust_selected(NEW_NO) and r.trust_selected(NEW_YES)
     assert not r.trust_prompt(READY)
+    assert r.trust_prompt(REPO_NO) and not r.trust_numbered(REPO_NO)
+    assert not r.trust_selected(REPO_NO) and r.trust_selected(REPO_YES)
 
 
 # --- the trust guard: accept only main's bytes plus st's own kit (aegis-e579) --
@@ -483,3 +544,49 @@ def test_provisioning_records_the_mcp_bytes_it_published_for_its_own_job(tmp_pat
     (ws / ".mcp.json").write_text(body + " ")
     provision._record_job_mcp(card, root, ws, body)
     assert not eph.read(root, name).get("kit_mcp_sha256")
+
+
+# A real first-run question st has no answer for, same version, key shortened.
+API_KEY = """────────────────────────────────────────
+  Detected a custom API key in your environment
+  ANTHROPIC_API_KEY: sk-ant-...example
+  Do you want to use this API key?
+    Yes
+  ❯ No (recommended)
+  enter to confirm · esc to cancel
+"""
+
+
+@pytest.mark.parametrize("screen,known", [
+    (API_KEY, False),
+    ("$ \n", True),
+])
+def test_a_launch_blocked_by_an_unknown_prompt_says_so(tmp_path, monkeypatch, capsys, screen, known):
+    from shantytown import job_launch
+    from shantytown.protocols import Agent
+    monkeypatch.setattr(cli.quiet_time_mod, "read", lambda *a: SimpleNamespace(held=False))
+    monkeypatch.setattr(job_launch, "for_card", lambda *a: ("private fixture",))
+    for name, value in (("_administrator_launch", True), ("_window_launch_gate", None),
+                        ("_account_launch_refusal", ""), ("_despite_hold", False),
+                        ("_session_for", "job"), ("_observe_live", False)):
+        monkeypatch.setattr(cli, name, lambda *a, _v=value, **k: _v)
+    monkeypatch.setattr(cli.harness_mod, "require_role_harness", lambda *a, **k: None)
+    monkeypatch.setattr(cli.harness_mod, "name_for", lambda *a, **k: "claude")
+    pressed = []
+    reader = ClaudeRuntime.__new__(ClaudeRuntime)
+    rt = SimpleNamespace(compose=lambda *a: "never executed", start=lambda *a: None,
+                         settings_path=lambda *a: None, waiting_for_human=lambda s: False,
+                         trust_prompt=reader.trust_prompt, unknown_prompt=reader.unknown_prompt)
+    panes = SimpleNamespace(new_session=lambda *a, **k: None, respawn=lambda *a, **k: None,
+                            capture=lambda *a: screen, send=lambda *a, **k: pressed.append(a),
+                            submit=lambda *a, **k: pressed.append(a))
+    a = SimpleNamespace(root=tmp_path)
+    result = cli._launch_admitted(a, Agent("operator", role="administrator", harness="claude"),
+                                  panes, rt, dry_run=False, reuse_session=False)
+    err = capsys.readouterr().err
+    assert result == cli.CANNOT_TELL and pressed == []
+    assert ("BLOCKED ON A PROMPT st does not recognise" in err) is (not known), err
+    if not known:
+        assert "'Do you want to use this API key?', with 'No (recommended)' selected" in err
+        assert "sk-ant" not in err
+        assert "does not recognise: 'Do you want to use this API key?'" in a._startup_failure
