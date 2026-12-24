@@ -39,9 +39,11 @@ def raise_event(root, monkeypatch):
             payload |= {"tool_name": tool, "tool_input": {},
                         "tool_use_id": call or f"c{next(calls)}"}
         monkeypatch.setenv("SHANTY_AGENT", agent)
-        # A named token file keeps the capture's masking refusal out of these
-        # verdicts; that refusal has its own tests.
-        monkeypatch.setenv("QUIPU_AUTH_TOKEN_FILE", "/nonexistent/fixture-token")
+        # A named, readable token file keeps the capture's masking refusal out
+        # of these verdicts; that refusal has its own tests.
+        token = root / "fixture-token"
+        token.write_text("fixture-token-value-not-a-secret\n")
+        monkeypatch.setenv("QUIPU_AUTH_TOKEN_FILE", str(token))
         monkeypatch.setattr(stats.time, "time", lambda: at)
         monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
         stats.main(["capture", "--root", str(root)])
