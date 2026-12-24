@@ -1553,3 +1553,129 @@ def test_multi_repo_budget_bounds_live_wait_even_when_first_action_exhausts_quot
     assert max(first_action["o/n", n] for n in live) < 60
     assert ("o/n", 1753) in first_action and ("o/n", 1754) in first_action
     assert ("o/00", 1) in first_action
+
+
+def _event_file(tmp_path, job, reason):
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, job), repo="o/n", pr=7,
+                 head=HEAD, job=job, item="it-1", reason=reason)
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(event) + "\n")
+    return event, str(path)
+
+
+@pytest.mark.parametrize("outcome", ["admitted", "capped"])
+def test_settled_review_records_why_the_auto_merge_event_waits(
+        store, tmp_path, monkeypatch, capsys, outcome):
+    """The merge gate still wants an approval, and the review it would recruit
+    is already settled. That skip left nothing in the ledger or the output."""
+    from test_ephemeral import _st
+    root, panes, launched = store
+    event, path = _event_file(tmp_path, "auto-merge", "review-satisfied")
+    eid = event["event_id"]
+    review = {**event, "job": "review", "event_id": pe.event_id("o/n", 7, HEAD, "review")}
+    pe.settle(root, event, "refused", 1, "an earlier refusal")  # long past the TTL
+    pe.settle(root, review, outcome, 2)
+    approved = []
+    def arm(*a):
+        if not approved:
+            raise auto.ReviewRequired("no non-author APPROVE on the current head: none")
+        return "auto-merge", "armed"
+    monkeypatch.setattr(cli, "_gh_json", no_open_prs)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", arm)
+    waits = lambda: [r for r in pe._ledger(root) if r["outcome"] == "review-awaited"]
+    assert _st(root, "--drain-events", path, "--dry-run") == cli.OK
+    assert not waits()
+    for _ in range(2):
+        assert _st(root, "--drain-events", path) == cli.OK
+        assert "waiting auto-merge o/n#7" in capsys.readouterr().out
+    assert len(waits()) == 1, "one record per reason, not one per drain"
+    assert waits()[0]["event_id"] == eid
+    assert "no non-author APPROVE" in waits()[0]["detail"] and outcome in waits()[0]["detail"]
+    # Waiting for a review is not a refusal: its clock stops.
+    assert eid not in pe.settled(root) and eid not in pe.first_refused(root)
+    assert not launched
+    approved.append(True)
+    assert _st(root, "--drain-events", path) == cli.OK
+    assert pe.settled(root)[eid]["outcome"] == "admitted"
+
+
+HOUR = 3600
+T0 = 1_800_000_000
+
+
+def _label(event, hours, name="hold"):
+    from datetime import datetime, timezone
+    at = datetime.fromtimestamp(T0 + hours * HOUR, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"event": event, "label": {"name": name}, "created_at": at}
+
+
+@pytest.mark.parametrize("job,reason", [("auto-merge", "review-satisfied"),
+                                        ("review", "new-head-unreviewed")])
+@pytest.mark.parametrize("case", ["held", "lifted", "short-hold", "other-label", "unreadable"])
+def test_time_on_hold_does_not_expire_a_pending_event(
+        store, tmp_path, monkeypatch, capsys, job, reason, case):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    event, path = _event_file(tmp_path, job, reason)
+    eid = event["event_id"]
+    rows = {"held": [_label("labeled", 1)],
+            "lifted": [_label("labeled", 1), _label("unlabeled", 29)],
+            "short-hold": [_label("labeled", 1), _label("unlabeled", 2)],
+            "other-label": [_label("labeled", 1, "bug")],
+            "unreadable": None}[case]
+    def gh(path):
+        if path.startswith("repos/o/n/issues/7/events?"):
+            if rows is None:
+                raise RuntimeError("HTTP 502")
+            return rows
+        return no_open_prs(path)
+    clock = [T0]
+    monkeypatch.setattr(cli.time, "time", lambda: clock[0])
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **k: "none")
+    ready = []
+    def arm(*a):
+        if not ready:
+            raise eph.Refused("not admitted yet")
+        return "auto-merge", "armed"
+    monkeypatch.setattr(cli, "_spawn_auto_merge", arm)
+    assert _st(root, "--drain-events", path) == cli.CANNOT_TELL
+    clock[0] = T0 + 30 * HOUR
+    capsys.readouterr()
+    assert _st(root, "--drain-events", path) == cli.CANNOT_TELL
+    err = capsys.readouterr().err
+    if case in ("short-hold", "other-label"):
+        # The clock still has a bound: 29 h or more off hold is past the TTL.
+        assert pe.settled(root)[eid]["outcome"] == "expired"
+        return
+    assert eid not in pe.settled(root), err
+    assert ("hold label state UNKNOWN" in err) == (case == "unreadable")
+    if case == "lifted":
+        # 28 h on hold: 24 h off hold is reached at hour 52, not before.
+        clock[0] = T0 + 51 * HOUR
+        assert _st(root, "--drain-events", path) == cli.CANNOT_TELL
+        assert eid not in pe.settled(root)
+        clock[0] = T0 + 52 * HOUR
+        assert _st(root, "--drain-events", path) == cli.CANNOT_TELL
+        assert pe.settled(root)[eid]["outcome"] == "expired"
+        return
+    ready.append(True)
+    assert _st(root, "--drain-events", path) == cli.OK
+    assert pe.settled(root)[eid]["outcome"] == "admitted"
+
+
+def test_hold_seconds_joins_overlapping_labels_and_clips_to_the_wait():
+    rows = [_label("unlabeled", 9, "do-not-merge"), _label("labeled", -5, "HOLD"),
+            _label("labeled", 2, "do-not-merge"), _label("unlabeled", 4, "HOLD"),
+            {"event": "closed"}, _label("labeled", 12)]
+    assert pe.hold_seconds(rows, T0, T0 + 15 * HOUR) == 12 * HOUR
+    assert pe.hold_seconds([], T0, T0 + HOUR) == 0
+
+
+@pytest.mark.parametrize("row", [None, {}, {"event": "labeled"}, {"event": "labeled", "label": {}},
+                                 {"event": "unlabeled", "label": {"name": "hold"}, "created_at": "soon"}])
+def test_hold_seconds_refuses_a_malformed_history(row):
+    with pytest.raises(ValueError):
+        pe.hold_seconds([row], T0, T0 + HOUR)
