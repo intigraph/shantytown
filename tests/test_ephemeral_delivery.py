@@ -648,6 +648,48 @@ def test_a_box_that_stops_filling_short_of_the_job_gets_no_enter():
     assert pane.looks < 4 + 50
 
 
+def _tear(pane, at, rows):
+    """Show `rows` in the box for look number `at` only: a frame read mid-redraw."""
+    real = pane.capture
+
+    def capture():
+        screen = real()
+        if pane.looks != at:
+            return screen
+        head, box = screen.rsplit(f"{FG}❯", 1)
+        return head + f"{FG}❯\xa0\x1b[39m" + "\n  ".join(rows) + "\n" + BORDER + box.split(BORDER, 1)[1]
+    pane.capture = capture
+
+
+@pytest.mark.parametrize("at", [5, 7])          # 5: last look of the first window; 7: while filling
+def test_one_torn_frame_while_the_box_fills_does_not_refuse_the_job(at):
+    """Seen on a loaded host: the tail of a wrapped paste token, "lines]", read
+    without its head. The next look is whole again."""
+    pane = FillingPane()
+    _tear(pane, at, ["line 0: do the job's acceptance criteria.", "lines]"])
+    states = []
+    real = pane.capture
+    pane.capture = lambda: states.append(eph.box_state(s := real(), _job(n_lines=8))) or s
+    ok, why = _deliver(pane, _job(n_lines=8), show_looks=4)
+    assert states.count(eph.FOREIGN) == 1       # the torn frame really was seen
+    assert ok and pane.submits == 1, why
+
+
+def test_foreign_text_that_stays_while_the_box_fills_gets_no_enter():
+    pane = FillingPane()
+    real = pane.capture
+
+    def capture():
+        if pane.looks >= 6:
+            pane._lines, pane.composer = [], ["line 0: do the job's acceptance criteria.", "lines]"]
+        return real()
+    pane.capture = capture
+    ok, why = _deliver(pane, _job(n_lines=8), show_looks=4, stall_looks=3, grow_looks=50)
+    assert not ok and pane.submits == 0
+    assert "first foreign row: 'lines]'" in why
+    assert pane.looks < 4 + 50                  # refused once it settled, not at the cap
+
+
 def test_the_wait_for_a_filling_box_is_bounded():
     pane = FillingPane()
     ok, why = _deliver(pane, _job(n_lines=8), show_looks=1, grow_looks=3, stall_looks=99)
