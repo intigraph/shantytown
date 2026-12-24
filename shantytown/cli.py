@@ -6054,8 +6054,9 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
     a detached one kicks it from the teardown process once the pane is gone."""
-    from . import ephemeral as eph
+    from . import drain_log, ephemeral as eph
     from .events import FilesEvents
+    from .job_evidence import NEVER_RAN
     events = FilesEvents(Path(a.root) / "events")
     panes = _panes(a)
 
@@ -6078,6 +6079,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
         lane = _spawn_lane_release(a, current) if 'uid_binding' in current else ''
         released = _spawn_release_assignee(a, current)
         return current, [p for p in (lane, released) if p]
+    if cause in NEVER_RAN:
+        summary += drain_log.failure(name, cause)
     if rec["state"] == eph.LAUNCHING and not rec.get("shuttle_run"):
         eph.run_begin(a.root, name)
     if verdict in ('failed', 'blocked') and rec.get('result') is None:
@@ -6249,7 +6252,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     lifecycle are in ephemeral.py and docs/ephemeral-agents.md; this wires them
     to the real launcher, panes, tracker and event store."""
     import subprocess
-    from . import ephemeral as eph
+    from . import drain_log, ephemeral as eph
     from .protocols import Agent
     from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
     maximum = getattr(a, "memory_max", None)
@@ -6328,7 +6331,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return REFUSED
     cfg, err = config.load_or_default(Path(a.root))
     if err:
-        print(f"  refused: {err}", file=sys.stderr)
+        draining = getattr(a, "drain", False) and not a.dry_run
+        with drain_log.keep(a.root) if draining else contextlib.nullcontext():
+            print(f"  refused: {err}", file=sys.stderr)
         return REFUSED
     # The administrator's runtime pool size (aegis-za4f.3) applies to every
     # cap read below: admission, queue routing and --drain alike.
@@ -10354,9 +10359,11 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
 
     Every drain used to stop at a held queue, and nothing announces that pressure
     cleared, so free slots stayed empty until the next tend tick."""
-    rc = _spawn_drain_pass(a, policy, alert_readers=alert_readers)
-    if not a.dry_run:
-        from . import queue_wake
+    if a.dry_run:
+        return _spawn_drain_pass(a, policy, alert_readers=alert_readers)
+    from . import drain_log, queue_wake
+    with drain_log.keep(a.root):
+        rc = _spawn_drain_pass(a, policy, alert_readers=alert_readers)
         queue_wake.start_if_held(a.root)
     return rc
 
@@ -10366,7 +10373,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
     end paths through eph.kick_drain; there is no poller. Each ticket goes
     through the full spawn path as its requester; see ephemeral.py for the
     crash semantics."""
-    from . import ephemeral as eph
+    from . import drain_log, ephemeral as eph
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
     from . import host_admission
@@ -10507,6 +10514,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 # Refused before its ledger record: it can never launch as asked.
                 why = crash or "launch refused: " + (getattr(ns, "_ticket_refused", None)
                                                      or f"spawn returned {out}")
+                why += drain_log.failure(ticket["id"], "ticket dropped")
                 print(f"  queue: {eph.drop(a.root, ticket['id'], why, time.time(), lost=bool(crash))}",
                       file=sys.stderr)
         for dropped in eph.dropped(a.root, time.time()):
