@@ -8810,6 +8810,9 @@ def _drain_events(a, discovery=None) -> int:
         landing_repairs = pe.landing_repairs(settled, observed_heads)
         repairs.extend(landing_repairs.values())
         refused_heads = set(landing_repairs)
+        # Refusals settled before, or whose handoff failed, on an earlier drain.
+        if not _drain_landing_handoffs(a, pe, observed_heads):
+            rc = CANNOT_TELL
         # Triage caps and terminal refusals are per head, for the PR's life: read
         # archived triage records too (aegis-wye3.2).
         jobs = eph.records(a.root, include_archive=True,
@@ -9076,6 +9079,8 @@ def _drain_events(a, discovery=None) -> int:
                                       triage=error.triage)
                             if error.triage:
                                 refused_heads.add((pe.scope(ev), ev["head"]))
+                            elif not _drain_landing_handoffs(a, pe, observed_heads, only=ev):
+                                rc = CANNOT_TELL
                         counts["landing"] += 1
                         print(f"  {error.outcome} {label}: {error}", file=sys.stderr)
                         continue
@@ -9329,6 +9334,50 @@ def _drain_events(a, discovery=None) -> int:
           f"mint-capped {counts['mint-capped']}"
           + (f", landing refused or unknown {counts['landing']}" if counts["landing"] else ""))
     return rc
+
+
+def _drain_landing_handoffs(a, pe, heads, *, only=None) -> bool:
+    """Put each terminal landing refusal on the board once, owned by the
+    administrator. False while any of them has no visible decision; the next
+    drain retries the handoff and never the landing."""
+    from . import landing_handoff as handoff
+    waiting = handoff.pending(a.root, heads)
+    if only is not None:
+        waiting = [r for r in waiting if handoff.identity(r) == handoff.identity(only)]
+    missing = 0
+    for rec in waiting:
+        label = f"{rec['repo']}#{rec['pr']}@{rec['head'][:12]}"
+        try:
+            info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+            if (not isinstance(info, dict) or info.get("number") != rec["pr"]
+                    or info.get("state") not in ("open", "closed")
+                    or not (info.get("head") or {}).get("sha")):
+                raise RuntimeError("PR state unreadable")
+            stale = pe.pr_state(rec, info)
+            if stale:
+                # A closed PR can be reopened at this head, so only a merge is final.
+                if stale == "pr-merged" and not a.dry_run:
+                    pe.settle(a.root, rec, handoff.MOOT, time.time(), stale)
+                continue
+            if a.dry_run:
+                print(f"  would hand off refused landing {label}")
+                continue
+            cfg, _err = config.load_or_default(Path(a.root))
+            owner, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+            if not owner:
+                raise RuntimeError("no administrator card on this host")
+            item, how = handoff.hand_off(a.root, rec, tracker=_tracker(a), owner=owner,
+                                         now=time.time(), url=info.get("html_url"))
+            print(f"  refused landing {label}: decision {item} ({how})")
+        except _drain_budget_exhausted():
+            raise
+        except Exception as error:  # noqa: BLE001 - one board fault must not end the drain
+            missing += 1
+            print(f"  ⚠ refused landing {label} has NO visible decision "
+                  f"({type(error).__name__}: {str(error)[:160]})", file=sys.stderr)
+    if missing:
+        print(f"  refused landings without a visible decision: {missing}", file=sys.stderr)
+    return not missing
 
 
 def _drain_ci_red_notices(a, events, *, retries=False, skip=()) -> bool:
