@@ -196,8 +196,10 @@ class Ephemeral:
     review_enqueue_attended_uid: int | None = None
     review_enqueue_attended_dir: str = ""
     # Root-owned native controller policy. The path is deployment detail;
-    # the file must still pass the protected-ancestry read either way.
-    review_enqueue_controller_policy: str = "/etc/shantytown/service-admission-controller.json"
+    # the file must still pass the protected-ancestry read either way. Empty
+    # means unset: review_enqueue_native resolves [env] and then a neutral
+    # default, because an older st refuses this key and so cannot carry it.
+    review_enqueue_controller_policy: str = ""
     harness_by_job: dict = field(default_factory=dict)
     # aegis-jsp0: the model a job runs, {harness: model}. Spawn copies it onto
     # the job card, so the launch passes --model AND exports SHANTY_MODEL from
@@ -2012,9 +2014,10 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f"{path}: attended enqueue needs an explicit UID and absolute private state path")
     values['review_enqueue_attended_uid'] = attended_uid
     values['review_enqueue_attended_dir'] = attended_dir
-    controller_policy = tbl.get('review_enqueue_controller_policy',
-                                Ephemeral.review_enqueue_controller_policy)
-    if (not isinstance(controller_policy, str) or len(controller_policy) > 4096
+    controller_policy = tbl.get('review_enqueue_controller_policy', None)
+    if controller_policy is None:
+        controller_policy = Ephemeral.review_enqueue_controller_policy
+    elif (not isinstance(controller_policy, str) or len(controller_policy) > 4096
             or any(c in controller_policy for c in '\r\n\0')
             or not Path(controller_policy).is_absolute() or '..' in Path(controller_policy).parts):
         raise ConfigError(f"{path}: ephemeral.review_enqueue_controller_policy must be an absolute path")

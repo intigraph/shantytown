@@ -149,8 +149,15 @@ across invocations. If persistence is unavailable or there is no session ID,
 the diagnostic names the process-only limitation. Repair the credential and start
 a new session. `st ops doctor` reports a disabled session without resetting it;
 its existing empty-episode probe tests authorization, not storage commits.
-Transcript redaction covers canonical, explicit and former credential files,
-including values shadowed by an environment override.
+Transcript redaction masks `QUIPU_AUTH_TOKEN`, `~/.config/quipu/token` and every
+file named by `QUIPU_AUTH_TOKEN_FILE` or `QUIPU_TOKEN_FILE`, read from both the
+process environment and `[env]` in `<root>/shantytown.toml`, so a shared file
+stays masked when an agent's own credential overrides the variable. No other
+path is built in: a token file at any other location is not masked. When neither
+key is set anywhere, the capture hook prints one refusal line on every firing,
+and `st ops hooks check` names the agent (`TOKEN-FILE`) and exits 1. The check
+reads back, per agent, which source supplied each key, as the capture last saw
+it; it shows key names and sources, never paths or values.
 
 ### Lead mini lifecycle
 

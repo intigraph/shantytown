@@ -31,3 +31,26 @@ def ontology_base(root=None):
     from .deployment import deployment_default
     return (deployment_default(root or os.environ.get('SHANTY_ROOT'), 'SHANTY_ONTO_NS')
             or 'http://shantytown.example/ontology/')
+
+
+FLEET_SCRIPTS_ENV = 'SHANTY_FLEET_SCRIPTS'
+
+
+def fleet_scripts_dir(environ=None):
+    """The deployment's script checkout (holds scripts/...), or None when unset.
+
+    Its location used to be built in under one deployment's own directory name.
+    It is now named by SHANTY_FLEET_SCRIPTS, an absolute path; there is no
+    default, so each consumer says what it does without the helpers. A relative
+    value raises ValueError: it would resolve against whatever cwd the caller
+    happened to run in.
+    """
+    env = os.environ if environ is None else environ
+    value = (env.get(FLEET_SCRIPTS_ENV) or '').strip()
+    if not value:
+        return None
+    from pathlib import Path
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f'{FLEET_SCRIPTS_ENV} must be an absolute path')
+    return path

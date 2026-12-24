@@ -116,7 +116,7 @@ KNOWN = "K" * 32
 
 def _known(monkeypatch):
     import shantytown.stats as stats
-    monkeypatch.setattr(stats, "_known_quipu_bearers", lambda: (KNOWN.encode(),))
+    monkeypatch.setattr(stats, "_known_quipu_bearers", lambda root=None: (KNOWN.encode(),))
 
 
 def _bare_at_cut(cut: int, keep: int = 10) -> str:

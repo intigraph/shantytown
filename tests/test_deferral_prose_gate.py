@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from shantytown import deferrals
 
 # The item prefix is configured (publication.item_prefix), never built in.
@@ -122,3 +124,17 @@ def test_the_item_prefix_is_read_from_publication_config(tmp_path):
     [finding] = deferrals.evaluate([row], NOW, is_closed=lambda bead: bead == "example-qbl",
                                    root=tmp_path)
     assert finding.prose_gate == "example-qbl"
+
+
+@pytest.mark.parametrize("text", ['[publication\nitem_prefix = "x-"\n',
+                                  '[publication]\nitem_prefix = 7\n'])
+def test_malformed_config_reports_no_prefix_and_says_so(tmp_path, capsys, text):
+    # Report-only gate: "" rather than an exception, but never silently.
+    (tmp_path / "shantytown.toml").write_text(text)
+    assert deferrals.configured_item_prefix(tmp_path) == ""
+    assert "publication.item_prefix treated as unset" in capsys.readouterr().err
+
+
+def test_absent_config_reports_no_prefix_quietly(tmp_path, capsys):
+    assert deferrals.configured_item_prefix(tmp_path) == ""
+    assert capsys.readouterr().err == ""

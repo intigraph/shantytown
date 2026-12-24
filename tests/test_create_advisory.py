@@ -27,7 +27,7 @@ def payload(command):
     ("br create 'fix connection leak'", 'fix connection leak', ''),
     ("br --db /tmp/test.db create 'same work' -d 'more detail' -p 2", 'same work', 'more detail'),
     ("/bin/br create --title='same work' --description=detail --json", 'same work', 'detail'),
-    ("env A=foo command br-aegis create 'same work'", 'same work', ''),
+    ("env A=foo command br create 'same work'", 'same work', ''),
 ])
 def test_literal_create(agent, command, title, description):
     request = a.hook_request(payload(command))
@@ -285,3 +285,14 @@ def test_task_uses_resolved_tracker_store(agent, monkeypatch, tmp_path):
     assert cli.main(['--root',str(tmp_path/'root'),'task','test']) == 0
     assert seen[0]['cwd'] == str(tmp_path/'configured-store')
     assert seen[0]['skip'] is None
+
+
+def test_wrapper_name_comes_from_the_br_setting(agent, monkeypatch):
+    command = "env A=foo command br-wrapper create 'same work'"
+    monkeypatch.delenv('SHANTY_BR_BIN', raising=False)
+    assert a.hook_request(payload(command)) is None  # unset: plain br only
+    monkeypatch.setenv('SHANTY_BR_BIN', '/opt/tools/br-wrapper')
+    assert a.hook_request(payload(command))['title'] == 'same work'
+    monkeypatch.setenv('SHANTY_BR_BIN', '   ')  # malformed (blank): plain br only
+    assert a.hook_request(payload(command)) is None
+    assert a.hook_request(payload("br create 'plain'"))['title'] == 'plain'

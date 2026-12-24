@@ -89,3 +89,13 @@ def test_title_edit_rechecks_already_required_jobs():
     assert 'types: [opened, synchronize, reopened, edited, ready_for_review]' in workflow
     test_job = workflow.split('  test:', 1)[1].split('\n  order-independence:', 1)[0]
     assert 'python scripts/check-pr-title.py' in test_job
+
+
+def test_ci_title_step_passes_the_prefix_variable_with_a_neutral_fallback():
+    # Without it, merging the configurable rule would drop the tracker-ID
+    # refusal in CI: the variable is read from repository settings, not code.
+    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+    step = workflow.split('- name: Conventional squash title', 1)[1].split('\n      - ', 1)[0]
+    assert ("SHANTY_TRACKER_ID_PREFIXES: ${{ vars.SHANTY_TRACKER_ID_PREFIXES || '' }}"
+            in step)
+    assert 'python scripts/check-pr-title.py' in step

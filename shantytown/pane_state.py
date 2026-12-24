@@ -49,9 +49,16 @@ class JevUnavailable(RuntimeError):
 
 def _credential_masker():
     """The fleet's tested masker; missing protection refuses external inference."""
-    base = Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share')))
-    path = Path(os.environ.get('SHANTY_PANE_MASKER', str(base / 'aegis-exec-src/scripts/mask-secrets.py')))
     try:
+        configured = os.environ.get('SHANTY_PANE_MASKER')
+        if configured:
+            path = Path(configured)
+        else:
+            from .deployment_values import fleet_scripts_dir
+            scripts = fleet_scripts_dir()
+            if scripts is None:
+                raise ValueError('masker missing')
+            path = scripts / 'scripts/mask-secrets.py'
         spec = importlib.util.spec_from_file_location('_st_pane_masker', path)
         if spec is None or spec.loader is None:
             raise ValueError('masker missing')
@@ -61,7 +68,8 @@ def _credential_masker():
             raise ValueError('masker missing')
         return module.mask
     except Exception as exc:
-        raise JevUnavailable('credential masker unavailable') from exc
+        raise JevUnavailable('credential masker unavailable (set SHANTY_PANE_MASKER '
+                             'or SHANTY_FLEET_SCRIPTS)') from exc
 
 
 def tail(text):

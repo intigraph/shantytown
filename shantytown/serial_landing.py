@@ -294,6 +294,10 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
         ('ST_GOVERNOR_PUSHGATEWAY_USER', metrics_user),
         ('SHANTY_SERIAL_HOLD_FILE', hold_file),
     ) if not value]
+    # A colon cannot be told from the separator in Basic credentials, and a
+    # control character would forge a header line; refuse rather than send.
+    if metrics_user and (':' in metrics_user or any(not c.isprintable() for c in metrics_user)):
+        raise EvidenceUnknown('ST_GOVERNOR_PUSHGATEWAY_USER is malformed (no colon or control characters)')
     if missing:
         raise EvidenceUnknown('missing reader coordinates: ' + ', '.join(missing))
     if any(urllib.parse.urlsplit(url).scheme not in ('http', 'https')

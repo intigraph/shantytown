@@ -30,7 +30,8 @@ set -uo pipefail
 # So: this file holds the MECHANISM, the config holds the NAMES, and the config
 # lives outside the public repo.
 #
-#   $SCRUB_PATTERNS_FILE, else ~/.config/aegis/scrub-patterns.conf
+#   $SCRUB_PATTERNS_FILE, else $XDG_CONFIG_HOME/shantytown/scrub-patterns.conf
+#   (XDG_CONFIG_HOME defaults to ~/.config; the default names no deployment)
 #   two lines:  internal_host_re=...      the forge that may receive them
 #               patterns=...              ERE alternation of forbidden names
 #
@@ -43,7 +44,7 @@ set -uo pipefail
 # removed the same day. Loud on stderr, exit 0, so "the guard did not run" is at
 # least visible rather than silent.
 
-CONF="${SCRUB_PATTERNS_FILE:-$HOME/.config/aegis/scrub-patterns.conf}"
+CONF="${SCRUB_PATTERNS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/shantytown/scrub-patterns.conf}"
 INTERNAL_HOST_RE=""
 PATTERNS=""
 # Ticket IDs (aegis-9cr1). Projected SEPARATELY from block-tier names because they

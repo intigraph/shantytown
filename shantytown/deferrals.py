@@ -208,15 +208,22 @@ def configured_item_prefix(root) -> str:
     """The deployment's item id prefix, `publication.item_prefix`; "" without one.
 
     The prefix used to be built in, so every install read prose gates as one
-    deployment's ids. An unreadable config reports no prefix: prose gates are
-    report-only, and a bare token still reaches the caller's lookup.
+    deployment's ids. A malformed or unreadable config ALSO returns "", and
+    that is deliberate: prose gates are report-only, so the cost of no prefix
+    is a bare token looked up as itself (usually reporting nothing), while
+    raising would take the whole deferral alert down with it. It is not
+    silent: one line on stderr names the failure, because a config that
+    stopped parsing otherwise reads exactly like one that never set a prefix.
     """
     if root is None:
         return ""
     from . import config
     try:
         return config.load(root).publication_item_prefix
-    except (config.ConfigError, OSError):
+    except (config.ConfigError, OSError) as exc:
+        import sys
+        print(f"prose gates: config unreadable ({type(exc).__name__}); "
+              "publication.item_prefix treated as unset", file=sys.stderr)
         return ""
 
 

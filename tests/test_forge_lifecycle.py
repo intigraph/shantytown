@@ -14,6 +14,7 @@ SHA = 'a' * 40
 def holds(tmp_path, monkeypatch):
     """Every landing here reads this empty hold directory, never the host's."""
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('SHANTY_FLEET_SCRIPTS', str(tmp_path / 'fleet'))
     directory = tmp_path / 'home/.local/state/merge-hold'
     directory.mkdir(parents=True)
     return directory

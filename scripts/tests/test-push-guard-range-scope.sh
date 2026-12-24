@@ -36,7 +36,7 @@ PUBLIC_URL='https://github.com/example/shantytown.git'
 # ⛔ DO NOT "simplify" this to a reserved name such as forge.invalid. It looks like
 # the obvious scrub and it SILENTLY INVERTS the assertion at the bottom of this file.
 # The guard classifies a remote as internal with internal_host_re taken from the
-# DEPLOYED config (~/.config/aegis/scrub-patterns.conf), which this test does not
+# DEPLOYED config ($SCRUB_PATTERNS_FILE or its default), which this test does not
 # synthesise — so, measured 2026-08-07 against that real config:
 #     the assembled host below     -> INTERNAL   (guard allows: what we assert)
 #     ssh://git@forge.invalid/…    -> public     (guard scans and REFUSES)

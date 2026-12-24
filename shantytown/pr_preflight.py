@@ -356,8 +356,14 @@ def verify_origin(checkout, repo, api):
     origin = "/".join(parsed[1:])
     # Optional deployment helper: exact origins work without it. Never widen an
     # unknown mapping into an owner-name heuristic (aegis-udp).
-    data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
-    helper = data / "aegis-exec-src/scripts/lib/stack_repos.py"
+    from .deployment_values import FLEET_SCRIPTS_ENV, fleet_scripts_dir
+    try:
+        scripts = fleet_scripts_dir()
+    except ValueError as error:
+        raise Refused(f"{error}; {fix}") from error
+    if scripts is None:
+        raise Refused(f"{fix} (no {FLEET_SCRIPTS_ENV} set, so no repository mapping helper)")
+    helper = scripts / "scripts/lib/stack_repos.py"
     try:
         mapping = subprocess.run([sys.executable, str(helper), "canonical", origin],
                                  capture_output=True, text=True, timeout=5)

@@ -59,7 +59,7 @@
 # is reported separately instead of looking like persistent coverage loss.
 set -uo pipefail
 
-CONF="${SCRUB_PATTERNS_FILE:-$HOME/.config/aegis/scrub-patterns.conf}"
+CONF="${SCRUB_PATTERNS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/shantytown/scrub-patterns.conf}"
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUARD="$SELF/pre-push-scrub-guard.sh"
 SOURCE_DIR="${SCRUB_GUARD_SOURCE_DIR:-$HOME/.local/share/shantytown-guard}"
@@ -417,7 +417,7 @@ if [ "${1:-}" = "--selftest" ]; then
   # The in-process arms below pass their own `re`, but every SUB-INVOCATION
   # re-reads the config from $HOME and REFUSES when internal_host_re is absent —
   # arming nothing and reporting it politely. So this selftest passed on a
-  # developer box purely because ~/.config/aegis/scrub-patterns.conf happened to
+  # developer box purely because the deployed scrub-patterns.conf happened to
   # exist there, and failed three assertions under `env -i` with a clean HOME.
   # Measured before wiring it into CI, which is the only reason it was found:
   # the whole point of adding it to CI is that it runs somewhere I do not control.

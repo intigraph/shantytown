@@ -224,9 +224,12 @@ def test_forgejo_alias_does_not_follow_api_redirect(monkeypatch, status):
             thread.join()
 
 
-@pytest.mark.parametrize('declared,expected', [('120', 600), ('900', 960)])
+@pytest.mark.parametrize('declared,expected', [(None, 600), ('120', 600), ('900', 960)])
 def test_push_budget_covers_declared_hook(monkeypatch, declared, expected):
-    monkeypatch.setenv('AEGIS_PREPUSH_LINT_TIMEOUT', declared)
+    if declared is None:
+        monkeypatch.delenv('SHANTY_PREPUSH_LINT_TIMEOUT', raising=False)
+    else:
+        monkeypatch.setenv('SHANTY_PREPUSH_LINT_TIMEOUT', declared)
     calls = []
     monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: calls.append(kw))
     eph._git('push', 'origin', 'feature')
@@ -236,7 +239,7 @@ def test_push_budget_covers_declared_hook(monkeypatch, declared, expected):
 
 
 def test_invalid_hook_budget_never_pushes(monkeypatch):
-    monkeypatch.setenv('AEGIS_PREPUSH_LINT_TIMEOUT', 'unbounded')
+    monkeypatch.setenv('SHANTY_PREPUSH_LINT_TIMEOUT', 'unbounded')
     monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: pytest.fail('dispatched push'))
     with pytest.raises(ValueError):
         eph._git('push', 'origin', 'feature')

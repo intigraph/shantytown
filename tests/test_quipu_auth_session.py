@@ -13,7 +13,7 @@ def test_resolver_and_shadowed_files(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.delenv('QUIPU_AUTH_TOKEN', raising=False)
     monkeypatch.delenv('QUIPU_AUTH_TOKEN_FILE', raising=False)
-    legacy = tmp_path / '.config/aegis/quipu_token'
+    legacy = tmp_path / '.config/example-legacy/quipu_token'
     legacy.parent.mkdir(parents=True)
     legacy.write_text('legacy')
     assert quipu_auth.token() == ''
@@ -119,3 +119,142 @@ def test_redaction_names_no_deployment_token_path(tmp_path, monkeypatch):
     assert _known_quipu_bearers() == ()
     monkeypatch.setenv('QUIPU_AUTH_TOKEN_FILE', str(private))
     assert _known_quipu_bearers() == (b'deployment-secret-fixture-value',)
+
+
+# The capture hook runs as its own process and never had the CLI fold [env]
+# into its environment, so a token file named only there stayed in the
+# transcript. These drive the real hook entry with fixture tokens only.
+SHARED_FIXTURE = 'shared-fixture-token-0123456789abcdef'
+AGENT_FIXTURE = 'agent-fixture-token-fedcba9876543210'
+
+
+def _hook_env(home):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(('QUIPU_', 'SHANTY_', 'ST_'))}
+    env['HOME'] = str(home)
+    return env
+
+
+def _run_capture(root, home, transcript, env, event='PostToolUse'):
+    import json
+    payload = {'hook_event_name': event, 'session_id': 's1',
+               'transcript_path': str(transcript)}
+    if event == 'PostToolUse':
+        payload.update(tool_name='Bash', tool_input={'command': 'echo'})
+    return subprocess.run(
+        [sys.executable, '-m', 'shantytown.stats', 'capture', '--root', str(root)],
+        input=json.dumps(payload), capture_output=True, text=True, env=env,
+        cwd=str(Path(__file__).resolve().parents[1]), timeout=60)
+
+
+def _fixture(tmp_path, env_table):
+    root, home = tmp_path / 'root', tmp_path / 'home'
+    root.mkdir(parents=True)
+    home.mkdir()
+    shared = tmp_path / 'shared-token'
+    shared.write_text(SHARED_FIXTURE + '\n')
+    agent = tmp_path / 'agent-token'
+    agent.write_text(AGENT_FIXTURE + '\n')
+    lines = ['[env]'] + [f'{k} = "{v}"' for k, v in env_table(shared).items()]
+    (root / 'shantytown.toml').write_text('\n'.join(lines) + '\n')
+    transcript = tmp_path / 'session.jsonl'
+    transcript.write_text('{"out": "shared=%s agent=%s"}\n' % (SHARED_FIXTURE, AGENT_FIXTURE))
+    return root, home, agent, transcript
+
+
+def test_capture_masks_token_file_named_only_in_config_env(tmp_path):
+    for key in ('QUIPU_AUTH_TOKEN_FILE', 'QUIPU_TOKEN_FILE'):
+        sub = tmp_path / key
+        sub.mkdir()
+        root, home, _agent, transcript = _fixture(sub, lambda shared: {key: str(shared)})
+        result = _run_capture(root, home, transcript, _hook_env(home))
+        assert result.returncode == 0
+        assert SHARED_FIXTURE not in transcript.read_text(), key
+        assert SHARED_FIXTURE not in result.stderr + result.stdout
+
+
+def test_capture_masks_shared_file_when_agent_has_own_credential(tmp_path):
+    root, home, agent, transcript = _fixture(
+        tmp_path, lambda shared: {'QUIPU_AUTH_TOKEN_FILE': str(shared)})
+    env = _hook_env(home)
+    env['QUIPU_AUTH_TOKEN_FILE'] = str(agent)  # the per-agent override
+    result = _run_capture(root, home, transcript, env)
+    assert result.returncode == 0
+    text = transcript.read_text()
+    assert SHARED_FIXTURE not in text and AGENT_FIXTURE not in text
+
+
+def test_capture_without_config_env_still_masks_process_env_file(tmp_path):
+    # Control: the masking under test can fail. With the key nowhere, the
+    # fixture token survives, so the two tests above are not vacuous.
+    root, home, agent, transcript = _fixture(tmp_path, lambda shared: {})
+    result = _run_capture(root, home, transcript, _hook_env(home))
+    assert SHARED_FIXTURE in transcript.read_text()
+    env = _hook_env(home)
+    env['QUIPU_AUTH_TOKEN_FILE'] = str(agent)
+    assert _run_capture(root, home, transcript, env).returncode == 0
+    assert AGENT_FIXTURE not in transcript.read_text()
+    assert result.returncode == 0
+
+
+def _hooks_check(root, home, json_output=True):
+    import json
+    env = _hook_env(home)
+    env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1])
+    result = subprocess.run(
+        [sys.executable, '-c', 'from shantytown.cli import main; raise SystemExit(main())',
+         '--root', str(root), 'ops', 'hooks', 'check'] + ['--json'] * json_output,
+        cwd='/', env=env, capture_output=True, text=True, timeout=60)
+    return result, json.loads(result.stdout) if json_output else None
+
+
+def test_capture_with_no_key_anywhere_refuses_and_hooks_check_names_it(tmp_path):
+    # Decision: refuse, not guess. With no key the capture cannot know which
+    # file holds a token, so every firing says so in one line; bearer-shaped
+    # output is still masked by pattern, and the hooks check fails on it.
+    root, home, _agent, transcript = _fixture(tmp_path, lambda shared: {})
+    with transcript.open('a') as fh:
+        fh.write('{"out": "Authorization: Bearer %s"}\n' % SHARED_FIXTURE)
+    env = _hook_env(home)
+    env['SHANTY_AGENT'] = 'fixture-agent'
+    for event in ('PostToolUse', 'Stop'):
+        result = _run_capture(root, home, transcript, env, event=event)
+        assert result.returncode == 0
+        refusals = [line for line in result.stderr.splitlines() if 'REFUSED token-file masking' in line]
+        assert len(refusals) == 1, result.stderr
+        assert SHARED_FIXTURE not in result.stderr + result.stdout
+    assert 'Bearer ' + SHARED_FIXTURE not in transcript.read_text()
+    check, doc = _hooks_check(root, home)
+    assert check.returncode == 1
+    assert doc['capture_refusals'] == ['fixture-agent']
+    assert doc['capture_sources']['fixture-agent']['sources'] == {
+        'QUIPU_AUTH_TOKEN_FILE': [], 'QUIPU_TOKEN_FILE': [], 'config': 'read'}
+    assert SHARED_FIXTURE not in check.stdout + check.stderr
+    text, _doc = _hooks_check(root, home, json_output=False)
+    assert 'TOKEN-FILE  fixture-agent: QUIPU_AUTH_TOKEN_FILE: unset; QUIPU_TOKEN_FILE: unset' in text.stdout
+
+
+def test_hooks_check_reads_back_each_key_and_source_from_a_real_capture(tmp_path):
+    root, home, agent, transcript = _fixture(
+        tmp_path, lambda shared: {'QUIPU_AUTH_TOKEN_FILE': str(shared),
+                                  'QUIPU_TOKEN_FILE': str(shared)})
+    env = _hook_env(home)
+    env.update(SHANTY_AGENT='fixture-agent', QUIPU_AUTH_TOKEN_FILE=str(agent))
+    result = _run_capture(root, home, transcript, env)
+    assert result.returncode == 0 and 'REFUSED' not in result.stderr
+    check, doc = _hooks_check(root, home)
+    assert doc['capture_refusals'] == []
+    assert doc['capture_sources']['fixture-agent']['sources'] == {
+        'QUIPU_AUTH_TOKEN_FILE': ['environment', 'config [env]'],
+        'QUIPU_TOKEN_FILE': ['config [env]'], 'config': 'read'}
+    # Names and sources only: no path and no value reaches the report.
+    assert str(agent) not in check.stdout and AGENT_FIXTURE not in check.stdout
+    assert SHARED_FIXTURE not in check.stdout
+
+
+def test_capture_with_unreadable_config_says_env_files_are_not_masked(tmp_path):
+    root, home, _agent, transcript = _fixture(tmp_path, lambda shared: {})
+    (root / 'shantytown.toml').write_text('[env\n')
+    result = _run_capture(root, home, transcript, _hook_env(home), event='Stop')
+    assert result.returncode == 0
+    assert 'shantytown.toml unreadable' in result.stderr

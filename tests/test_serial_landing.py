@@ -626,6 +626,11 @@ def test_metrics_basic_user_is_configured_not_built_in(tmp_path, monkeypatch):
     with pytest.raises(serial.EvidenceUnknown, match='ST_GOVERNOR_PUSHGATEWAY_USER'):
         serial.machine_read(gh=unread, run=unread, get=unread, home=tmp_path)
 
+    for malformed in ('metrics:reader', 'metrics\x01reader'):
+        monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_USER', malformed)
+        with pytest.raises(serial.EvidenceUnknown, match='malformed'):
+            serial.machine_read(gh=unread, run=unread, get=unread, home=tmp_path)
+
     monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_USER', 'metrics-reader')
     merge = 'b' * 40
     def gh(path):

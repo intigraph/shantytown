@@ -60,6 +60,14 @@ CREATE TABLE IF NOT EXISTS tokens (
     output_toks  INTEGER NOT NULL DEFAULT 0,
     updated      REAL NOT NULL
 );
+-- Where the capture found each token-file key, per agent: names and sources
+-- only, never a path or a value. `st ops hooks check` reads it back, because
+-- the check's own environment is not the agent's.
+CREATE TABLE IF NOT EXISTS token_sources (
+    agent    TEXT PRIMARY KEY,
+    ts       REAL NOT NULL,
+    sources  TEXT NOT NULL          -- JSON, see token_file_sources()
+);
 """
 
 
@@ -444,7 +452,71 @@ def _transcript_tokens(path: str) -> tuple[int, int]:
     return inp, out
 
 
-def _known_quipu_bearers() -> tuple[bytes, ...]:
+_TOKEN_FILE_KEYS = ('QUIPU_AUTH_TOKEN_FILE', 'QUIPU_TOKEN_FILE')
+
+
+def _config_env(root) -> tuple[dict, bool]:
+    """The raw [env] table of <root>/shantytown.toml, and whether it was read.
+
+    The capture hook runs as its own process, so the CLI never folded [env]
+    into its environment: a token file named only there stayed unmasked in the
+    transcript. Read the table directly rather than through config.load, which
+    refuses a whole file for one unknown key elsewhere; masking must not depend
+    on every other table being valid.
+    """
+    if root is None:
+        return {}, True
+    import tomllib
+    from .config import config_path
+    try:
+        data = tomllib.loads(config_path(root).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, True
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        return {}, False
+    table = data.get("env")
+    if not isinstance(table, dict):
+        return {}, True
+    return {k: v for k, v in table.items() if isinstance(v, str)}, True
+
+
+ENV_SOURCE, CONFIG_SOURCE = "environment", "config [env]"
+
+
+def token_file_sources(root=None) -> dict:
+    """{key: [sources]} for both token-file keys, plus whether [env] was read.
+
+    The four values the hook resolves (two keys, two sources) are reported by
+    name and source only, so a read-back can prove them without a path or a
+    token ever leaving the process.
+    """
+    configured, readable = _config_env(root)
+    out = {name: [label for label, source in ((ENV_SOURCE, os.environ),
+                                               (CONFIG_SOURCE, configured))
+                  if (source.get(name) or '').strip()]
+           for name in _TOKEN_FILE_KEYS}
+    out["config"] = "read" if readable else "unreadable"
+    return out
+
+
+def _token_file_paths(root=None) -> set[Path]:
+    """Every token file to mask: the default one and both keys from both sources.
+
+    An agent with its own credential has QUIPU_AUTH_TOKEN_FILE replaced in its
+    environment, while the shared file is still named in [env]; either may
+    appear in output, so both are masked.
+    """
+    paths = {Path.home() / '.config/quipu/token'}
+    configured, _readable = _config_env(root)
+    for source in (os.environ, configured):
+        for name in _TOKEN_FILE_KEYS:
+            value = (source.get(name) or '').strip()
+            if value:
+                paths.add(Path(value).expanduser())
+    return paths
+
+
+def _known_quipu_bearers(root=None) -> tuple[bytes, ...]:
     """Return bearer values without ever rendering them in hook output.
 
     Read both sources: a session can retain the pre-rotation environment value
@@ -458,11 +530,7 @@ def _known_quipu_bearers() -> tuple[bytes, ...]:
     # Mask shadowed sources too: redaction is broader than writer resolution.
     # A deployment-specific token path is named through QUIPU_AUTH_TOKEN_FILE
     # (or QUIPU_TOKEN_FILE), not built in: a fresh install has no such file.
-    paths = {Path.home() / '.config/quipu/token'}
-    for name in ('QUIPU_TOKEN_FILE', 'QUIPU_AUTH_TOKEN_FILE'):
-        if os.environ.get(name):
-            paths.add(Path(os.environ[name]))
-    for token_file in paths:
+    for token_file in _token_file_paths(root):
         try:
             file_value = token_file.read_text(encoding="utf-8").strip()
         except (OSError, UnicodeError):
@@ -474,15 +542,96 @@ def _known_quipu_bearers() -> tuple[bytes, ...]:
     return tuple(dict.fromkeys(v.encode() for v in values if len(v) >= 16))
 
 
+TOKEN_FILE_REFUSAL = ("stats capture: REFUSED token-file masking: neither "
+                      "QUIPU_AUTH_TOKEN_FILE nor QUIPU_TOKEN_FILE is set in the "
+                      "environment or [env]; a token kept in a file is NOT masked")
+
+
+def token_file_notice(sources: dict) -> str:
+    """One line when masking cannot cover a deployment token file; "" otherwise.
+
+    With no key set anywhere the capture cannot know which file holds a token,
+    so it refuses to claim masking, on every firing, rather than leave an
+    unmasked transcript in silence. Known values (QUIPU_AUTH_TOKEN,
+    ~/.config/quipu/token) and bearer-shaped output are still masked. An
+    unreadable config is said too: it hides [env] keys the operator set.
+    """
+    if sources.get("config") == "unreadable":
+        return ("stats capture: shantytown.toml unreadable; token files named in "
+                "[env] are NOT masked")
+    if not any(sources.get(name) for name in _TOKEN_FILE_KEYS):
+        return TOKEN_FILE_REFUSAL
+    return ""
+
+
+def _record_token_sources(conn, agent: str, sources: dict, now: float) -> None:
+    conn.execute("INSERT INTO token_sources(agent, ts, sources) VALUES (?,?,?) "
+                 "ON CONFLICT(agent) DO UPDATE SET ts=excluded.ts, sources=excluded.sources",
+                 (agent, now, json.dumps(sources, sort_keys=True)))
+
+
+def token_file_missing(records: dict | None) -> list[str]:
+    """Agents whose last capture refused: no key in either source, or [env]
+    unreadable. An unparseable record counts too: it proves nothing."""
+    out = []
+    for agent, rec in (records or {}).items():
+        src = rec.get("sources")
+        if (not isinstance(src, dict) or src.get("config") == "unreadable"
+                or not any(src.get(name) for name in _TOKEN_FILE_KEYS)):
+            out.append(agent)
+    return sorted(out)
+
+
+def token_source_lines(records: dict | None) -> list[str]:
+    """One line per agent for `st ops hooks check`: key names and sources only."""
+    if records is None:
+        return ["token-file  no capture has recorded its sources (UNKNOWN)"]
+    missing = set(token_file_missing(records))
+    lines = []
+    for agent, rec in sorted(records.items()):
+        src = rec.get("sources") if isinstance(rec.get("sources"), dict) else {}
+        said = "; ".join(f"{name}: {', '.join(src.get(name) or []) or 'unset'}"
+                         for name in _TOKEN_FILE_KEYS)
+        flag = "TOKEN-FILE" if agent in missing else "token-file"
+        lines.append(f"{flag:11} {agent}: {said}; config {src.get('config', 'UNKNOWN')}")
+    return lines
+
+
+def recorded_token_sources(root: Path) -> dict[str, dict] | None:
+    """{agent: {"ts", "sources"}} as the capture last saw them, READ-ONLY.
+
+    None when no store or no table: no capture has recorded anything, which is
+    UNKNOWN, not a missing key.
+    """
+    p = Path(root) / "stats.sqlite"
+    if not p.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=3)
+        try:
+            rows = conn.execute("SELECT agent, ts, sources FROM token_sources").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    out = {}
+    for agent, ts, raw in rows:
+        try:
+            out[agent] = {"ts": float(ts), "sources": json.loads(raw)}
+        except (TypeError, ValueError):
+            out[agent] = {"ts": float(ts or 0), "sources": None}
+    return out
+
+
 def _mask(length: int) -> bytes:
     marker = b"[REDACTED]"
     return (marker + b"*" * length)[:length]
 
 
-def _redact_bearer_output(data: bytes) -> tuple[bytes, int]:
+def _redact_bearer_output(data: bytes, root=None) -> tuple[bytes, int]:
     """Redact credential-shaped OUTPUT while preserving every byte offset."""
     count = 0
-    for secret in _known_quipu_bearers():
+    for secret in _known_quipu_bearers(root):
         hits = data.count(secret)
         if hits:
             data = data.replace(secret, _mask(len(secret)))
@@ -496,7 +645,7 @@ def _redact_bearer_output(data: bytes) -> tuple[bytes, int]:
     return _BEARER_OUTPUT.sub(redact_match, data), count
 
 
-def _scrub_transcript(path: str, *, full: bool = False) -> int:
+def _scrub_transcript(path: str, *, full: bool = False, root=None) -> int:
     """Scrub a transcript in place; PostToolUse tails, Stop checks all of it.
 
     Equal-length replacement preserves JSONL validity, offsets, and the inode a
@@ -505,11 +654,11 @@ def _scrub_transcript(path: str, *, full: bool = False) -> int:
     """
     with open(path, "r+b") as fh:
         size = fh.seek(0, os.SEEK_END)
-        overlap = max((len(v) for v in _known_quipu_bearers()), default=256)
+        overlap = max((len(v) for v in _known_quipu_bearers(root)), default=256)
         start = 0 if full else max(0, size - _SCRUB_TAIL_BYTES - overlap)
         fh.seek(start)
         before = fh.read()
-        after, count = _redact_bearer_output(before)
+        after, count = _redact_bearer_output(before, root)
         if count:
             fh.seek(start)
             fh.write(after)
@@ -517,12 +666,12 @@ def _scrub_transcript(path: str, *, full: bool = False) -> int:
         return count
 
 
-def _safe_scrub_transcript(path: object, *, full: bool = False) -> None:
+def _safe_scrub_transcript(path: object, *, full: bool = False, root=None) -> None:
     """Best-effort wrapper preserving capture's fail-open hook contract."""
     if not isinstance(path, str) or not os.path.isfile(path):
         return
     try:
-        count = _scrub_transcript(path, full=full)
+        count = _scrub_transcript(path, full=full, root=root)
         if count:
             print(f"stats capture: redacted {count} credential occurrence(s)",
                   file=sys.stderr)
@@ -549,6 +698,14 @@ def capture(root: Path, payload: dict) -> None:
             print("liveness heartbeat UNKNOWN", file=sys.stderr)
     conn = _db(root)
     try:
+        try:
+            sources = token_file_sources(root)
+            notice = token_file_notice(sources)
+            if notice:
+                print(notice, file=sys.stderr)
+            _record_token_sources(conn, agent, sources, now)
+        except Exception:
+            print("stats capture: token-file sources UNKNOWN", file=sys.stderr)
         from . import task_order
         capture_ok = True
         try:
@@ -592,7 +749,7 @@ def capture(root: Path, payload: dict) -> None:
             # Inspect RESULT CONTENT, not command text. The five motivating
             # leaks were stdout shaped like `token present: yes<bearer>`; a
             # command-text guard would have caught zero of them (aegis-02k5sq).
-            _safe_scrub_transcript(payload.get("transcript_path"))
+            _safe_scrub_transcript(payload.get("transcript_path"), root=root)
             ti = payload.get("tool_input") or {}
             tool = payload.get("tool_name") or "?"
             # `detail` holds the invoked binary for Bash, so CLI-via-Bash usage
@@ -614,7 +771,7 @@ def capture(root: Path, payload: dict) -> None:
             )
             tp = payload.get("transcript_path")
             if tp and os.path.isfile(tp):
-                _safe_scrub_transcript(tp, full=True)
+                _safe_scrub_transcript(tp, full=True, root=root)
                 inp, out = _transcript_tokens(tp)
                 conn.execute(
                     "INSERT INTO tokens(session, agent, input_toks, output_toks,"

@@ -59,12 +59,45 @@ def _operator_file(path):
         os.close(parent)
 
 
+CONTROLLER_POLICY_KEY = 'ephemeral.review_enqueue_controller_policy'
+CONTROLLER_POLICY_ENV = 'SHANTY_REVIEW_ENQUEUE_CONTROLLER_POLICY'
+DEFAULT_CONTROLLER_POLICY = '/etc/shantytown/service-admission-controller.json'
+
+
+def controller_policy_path(configured='', env=None):
+    """The policy file: the config key, else [env]/environment, else a neutral default.
+
+    The config key cannot be the only way in: an st older than the key refuses
+    a config that holds it, so a host must be able to name the path before it
+    upgrades. [env] keys are open to every version, so the same value is also
+    read from there. A malformed value refuses; it never falls through to the
+    default, which would read another file than the operator named.
+    """
+    if configured:
+        return Path(configured)
+    env = os.environ if env is None else env
+    value = env.get(CONTROLLER_POLICY_ENV)
+    if value is None or value == '':
+        return Path(DEFAULT_CONTROLLER_POLICY)
+    path = Path(value)
+    if (len(value) > 4096 or any(c in value for c in '\r\n\0')
+            or not path.is_absolute() or '..' in path.parts):
+        raise IdentityError(f'{CONTROLLER_POLICY_ENV} must be an absolute path')
+    return path
+
+
 def controller_ready(policy=None):
     # Native queue transport otherwise preserves its legacy behavior when this
     # policy is absent. The new adapter must never take that fallback.
     if policy is None:
-        policy = config.Ephemeral.review_enqueue_controller_policy
-    with os.fdopen(_operator_file(policy), 'rb') as stream:
+        policy = controller_policy_path()
+    try:
+        fd = _operator_file(policy)
+    except OSError as exc:
+        raise IdentityError(
+            f'native controller policy {policy} unreadable ({type(exc).__name__}); '
+            f'name it with {CONTROLLER_POLICY_KEY} or {CONTROLLER_POLICY_ENV}') from exc
+    with os.fdopen(fd, 'rb') as stream:
         if os.fstat(stream.fileno()).st_size > 4096:
             raise IdentityError('controller policy exceeds bound')
         value = json.loads(stream.read(4097), object_pairs_hook=custody._unique)
@@ -86,7 +119,8 @@ def checked_attempt(request, root):
     cfg, error = config.load_or_default(Path(root))
     if error or not cfg.ephemeral.review_enqueue_enabled:
         raise IdentityError('native Action configuration absent, off or unproved')
-    controller_ready(cfg.ephemeral.review_enqueue_controller_policy)
+    controller_ready(controller_policy_path(cfg.ephemeral.review_enqueue_controller_policy,
+                                            {**os.environ, **cfg.env}))
     with custody.Store(root) as store:
         intent = store.read(request['intent'])
     if (intent is None or intent['state'] != 'attempting'

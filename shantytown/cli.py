@@ -1795,10 +1795,16 @@ def _cmd_hooks(a) -> int:
                         Path(root), kind="stop", until=now - hook_eligibility.SKEW_S),
                     log=hook_eligibility.read(root, [r.agent for r in running], now))
     hb.apply_in_use(res, _hooks_in_use(a, cards, running))
+    # Read back what the capture itself resolved: this check's environment is
+    # not the agent's, so only the hook's own record can name its sources.
+    res.capture_sources = _stats.recorded_token_sources(Path(root))
+    res.capture_refusals = _stats.token_file_missing(res.capture_sources)
     if a.json:
         print(json.dumps(res.to_json(root=root, host=local_host(root)), indent=2))
         return res.exit_code
     s = res.summary()
+    for line in _stats.token_source_lines(res.capture_sources):
+        print(line)
     for e in res.registry_errors:
         print(f"REGISTRY {e['file']}: {e['reason']}")
     for i in res.items:
@@ -2653,7 +2659,7 @@ def build_parser() -> argparse.ArgumentParser:
     ib.add_argument("--json", action="store_true", help="with broadcast: per-recipient durable receipts")
     ib.add_argument("-d", "--durable", action="store_true",
                     help="must-survive: deliver to the recipient's INBOX (an item "
-                         "on the aegis store with the configured backend), then "
+                         "on the deployment's store with the configured backend), then "
                          "best-effort live send. Default is ephemeral send-keys.")
     ib.add_argument("--routine", action="store_true",
                     help="with -d only: opt-in batchable progress; scoped admin "
