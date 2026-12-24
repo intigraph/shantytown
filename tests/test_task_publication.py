@@ -1172,3 +1172,167 @@ def test_requeued_launch_keeps_its_despite_landed_reason(store, repair, monkeypa
     else:
         assert not eph.records(root) and not eph.tickets(root)
         assert 'has an approved head' in err and '--despite-landed REASON' in err
+
+
+# --- the receipt's boolean title outcome, through the real --publish command --
+
+REAL = 'feat(module): the real scope'
+WANT = 'fix(module): finish it'
+
+
+@pytest.fixture
+def title_cli(repair, monkeypatch, capsys, tmp_path):
+    """Run --publish against a real repository and a fake forge."""
+    from types import SimpleNamespace
+    from shantytown import cli, publication_receipt, publication_text as guard
+    from test_ephemeral import _st
+    rec, head, info, run, calls, remote, _ = repair
+    rec.update(head=info['head']['sha'], item='it-1')
+    info.update(labels=[], draft=False, title=REAL, body='old')
+    root = Path(rec['workspace']).parent / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    eph.write(root, rec)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+    monkeypatch.setattr(guard, 'policy', lambda: SimpleNamespace(
+        publication_denylist={'tracker-id': r'example-ticket'}, publication_item_prefix='',
+        publication_public_forgejo_repos=()))
+    monkeypatch.setattr(guard, 'item_checker', lambda: None)
+    repo = dict(id=1, full_name='o/n', visibility='private', private=True, internal=False)
+
+    def api(path, body=None, *, method=None):
+        if path == 'repos/o/n':
+            return repo
+        if body is not None:
+            info.update(body)
+        info['head']['sha'] = git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip()
+        return info
+    monkeypatch.setattr(cli, '_publication_api', lambda _: api)
+    publish = pub.publish
+    monkeypatch.setattr(pub, 'publish', lambda *a, **k: publish(*a, **k, git=run))
+
+    def configure(on):
+        (root / 'shantytown.toml').write_text(
+            f'[ephemeral]\nreceipt_title_kept = {str(on).lower()}\n')
+
+    def go(*args, body=None, at=None):
+        if body is not None:
+            (tmp_path / 'body.md').write_text(body)
+            args = (*args, '--pr-body-file', str(tmp_path / 'body.md'))
+        capsys.readouterr()
+        assert _st(root, '--publish', '--head', at or head, *args) == cli.OK
+        printed = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        path = Path(rec['workspace']) / publication_receipt.FILE
+        return printed, json.loads(path.read_text())['publication']
+    configure(True)
+    return SimpleNamespace(rec=rec, head=head, info=info, repo=repo, root=root, api=api,
+                           go=go, configure=configure)
+
+
+ABSENT = object()
+SEVEN = {
+    # outcome: (existing title, command arguments, body, title_kept in the receipt)
+    'placeholder-replaced': ('wip(task): x', ('--pr-title', WANT), None, False),
+    'scope-change-applied': (REAL, ('--pr-title', 'feat(module): rescope', '--pr-scope-change'), None, False),
+    'kept': (REAL, ('--pr-title', WANT), 'new body', True),
+    'already-equal': (WANT, ('--pr-title', WANT), None, False),
+    'body-only': (REAL, (), 'new body', ABSENT),
+    'no-metadata': (REAL, (), None, ABSENT),
+    'title-refused': (REAL, ('--pr-title', 'not conventional'), None, ABSENT),
+}
+
+
+@pytest.mark.parametrize('emit', [True, False])
+@pytest.mark.parametrize('outcome', SEVEN)
+def test_each_publish_outcome_has_its_own_receipt(title_cli, outcome, emit):
+    """Seven different outcomes used to leave seven identical receipts."""
+    title, args, body, want = SEVEN[outcome]
+    title_cli.info['title'] = title
+    title_cli.configure(emit)
+    printed, receipt = title_cli.go(*args, body=body)
+    plain = dict(repo='o/n', pr=7, branch='feature/fix', head=title_cli.head, verified=True)
+    if emit and want is not ABSENT:
+        assert receipt == {**plain, 'title_kept': want} and type(receipt['title_kept']) is bool
+    else:
+        assert receipt == plain
+    # The command's own answer keeps its sentence, and only when a title was kept.
+    if outcome == 'kept':
+        assert printed['title_kept'].startswith('existing PR title kept: ')
+        assert title_cli.info['title'] == REAL
+    else:
+        assert 'title_kept' not in printed
+    assert ('metadata_refused' in printed) == (outcome == 'title-refused')
+
+
+def test_emission_is_off_until_it_is_configured(title_cli):
+    (title_cli.root / 'shantytown.toml').unlink()
+    assert 'title_kept' not in title_cli.go('--pr-title', WANT)[1]
+
+
+def test_a_redacted_title_is_not_reported_as_the_requested_one(title_cli):
+    title_cli.info['title'] = 'wip(task): x'
+    title_cli.repo.update(visibility='public', private=False)
+    printed, receipt = title_cli.go('--pr-title', 'fix(module): finish example-ticket')
+    assert title_cli.info['title'] == 'fix(module): finish [redacted]'
+    assert printed['redacted'] == ['configured-tracker-id'] and 'title_kept' not in receipt
+    # Redaction elsewhere says nothing about the title.
+    assert title_cli.go('--pr-title', 'feat(module): rescope', '--pr-scope-change',
+                        body='Fixed example-ticket.')[1]['title_kept'] is False
+
+
+@pytest.mark.parametrize('kept', [True, False])
+@pytest.mark.parametrize('later', ['no-metadata', 'body-only'])
+def test_a_later_publish_without_a_title_keeps_the_outcome(title_cli, kept, later):
+    """The focused runner publishes again on its own and used to erase it."""
+    title_cli.info['title'] = REAL if kept else 'wip(task): x'
+    assert title_cli.go('--pr-title', WANT)[1]['title_kept'] is kept
+    body = 'new body' if later == 'body-only' else None
+    printed, receipt = title_cli.go(body=body)
+    assert receipt['title_kept'] is kept and 'title_kept' not in printed
+
+
+def test_a_refused_title_clears_the_earlier_outcome_for_good(title_cli):
+    title_cli.go('--pr-title', WANT)
+    assert 'title_kept' not in title_cli.go('--pr-title', 'not conventional')[1]
+    # The ledger may still hold the earlier outcome; it must not come back.
+    title_cli.rec['publication'] = dict(repo='o/n', pr=7, branch='feature/fix', verified=True,
+                                        head=title_cli.head, title_kept=True)
+    eph.write(title_cli.root, title_cli.rec)
+    assert 'title_kept' not in title_cli.go()[1]
+
+
+def test_a_later_publish_at_a_moved_head_drops_the_outcome(title_cli):
+    assert title_cli.go('--pr-title', WANT)[1]['title_kept'] is True
+    ws = title_cli.rec['workspace']
+    (Path(ws) / 'source').write_text('more tested work')
+    assert git('-C', ws, 'commit', '-am', 'more').returncode == 0
+    moved = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    receipt = title_cli.go(at=moved)[1]
+    assert receipt['head'] == moved and 'title_kept' not in receipt
+
+
+@pytest.mark.parametrize('change', [{'pr': 8}, {'head': 'b' * 40}, {'title_kept': None},
+                                    {'title_kept': 1}, {'title_kept': 0}, {'title_kept': 'kept'}])
+def test_only_a_valid_outcome_of_this_pr_and_head_is_carried(title_cli, change):
+    receipt = title_cli.go('--pr-title', WANT)[1]
+    # The ledger names the pushed head, so the lease gate still admits the next
+    # publish although the receipt file no longer describes it.
+    title_cli.rec['publication'] = {k: v for k, v in receipt.items() if k != 'title_kept'}
+    eph.write(title_cli.root, title_cli.rec)
+    path = Path(title_cli.rec['workspace']) / '.work' / 'publication-receipt.json'
+    path.write_text(json.dumps({'version': 1, 'job': title_cli.rec['name'],
+                                'publication': {**receipt, **change}}))
+    assert 'title_kept' not in title_cli.go()[1]
+
+
+def test_an_emitted_outcome_reaches_the_ledger(title_cli, monkeypatch):
+    from shantytown import pr_preflight, publication_receipt
+    receipt = title_cli.go('--pr-title', WANT)[1]
+    # Only the URL is fake: the fixture's origin is a local directory.
+    monkeypatch.setattr(pr_preflight, 'parse_remote', lambda url: ('github.com', 'o', 'n'))
+    monkeypatch.setattr(pr_preflight, 'verify_origin', lambda *a, **k: None)
+    assert publication_receipt.merge(title_cli.root, title_cli.rec['name'],
+                                     api=title_cli.api) == 'publication recorded'
+    assert eph.read(title_cli.root, title_cli.rec['name'])['publication'] == receipt
+    assert receipt['title_kept'] is True

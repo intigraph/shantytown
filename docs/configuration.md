@@ -750,6 +750,19 @@ branch or published PR for the same item and repository. Unfinished work never
 opens a pull request; the PR opens when the job reports done. Set it to `false` to disable these automatic checkpoints and resume
 selection. Publication refusals retain their gates and local work is kept.
 
+`[ephemeral] receipt_title_kept` defaults to `false`. When it is `true`, a job's
+`--publish` on an existing PR writes the boolean `title_kept` in its publication
+receipt (see [ephemeral agents](ephemeral-agents.md)). A supervisor that cannot
+read the field refuses the whole receipt, and a version that does not know this
+key refuses the configuration file, so enable it in this order:
+
+1. Install a version that reads the field on every host that uses this root.
+2. Restart every long-lived `st` process that started on the older version.
+3. Set `receipt_title_kept = true`.
+
+To go back to an older version, reverse the order. Remove the key, wait until
+the jobs that published while it was set have ended, and then downgrade.
+
 For a verified GitHub DONE publication on a task branch, the controller writes
 `<root>/ephemeral/<branch-job>.binding-v1.json` beside the job records. The
 directory is owner-only (0700) and new records and bindings use 0600. Repairs

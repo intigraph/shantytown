@@ -26,7 +26,7 @@ def _title_outcome_valid(receipt):
         type(receipt['title_kept']) is bool and receipt.get('branch_only') is not True)
 
 
-def receipt_of(result):
+def receipt_of(result, title_kept=None):
     """The publication fields of a --publish result, without its diagnostics.
 
     The result also reports metadata outcomes (title_kept, redacted, ...). Two
@@ -34,7 +34,28 @@ def receipt_of(result):
     though the push succeeded, because a kept-title note rode into the receipt."""
     # title_kept in a result is that note, a sentence for the job to read. The
     # receipt field of the same name is a boolean, so the note is never copied.
-    return {key: value for key, value in result.items() if key in KEYS and key != 'title_kept'}
+    # The caller passes the boolean, and None (unknown) writes no field at all.
+    receipt = {key: value for key, value in result.items() if key in KEYS and key != 'title_kept'}
+    return receipt if title_kept is None else {**receipt, 'title_kept': title_kept}
+
+
+def same_target(prior, receipt):
+    """Whether two receipts describe one PR at one head."""
+    return all(prior.get(key) == receipt.get(key) for key in ('repo', 'pr', 'head'))
+
+
+def carried_title(rec, receipt):
+    """The title outcome of this job's previous --publish, for one that asks for no title.
+
+    Every --publish replaces the receipt file, so the focused runner's automatic
+    publish erased the outcome of the correction just before it. The file always
+    holds the job's newest receipt: the ledger can lag behind it, and reading the
+    ledger could bring back an outcome that a refused title has since cleared."""
+    from .task_publication import pending_receipt
+    prior = pending_receipt(rec, rec['workspace'])
+    if prior is None or not same_target(prior, receipt) or not _title_outcome_valid(prior):
+        return None
+    return prior.get('title_kept')
 
 
 def _bound_api(rec):

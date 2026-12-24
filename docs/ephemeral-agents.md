@@ -3303,6 +3303,14 @@ the outcome is unknown. The reader accepts only a JSON boolean and refuses
 null, numbers and strings, and it refuses the field on a branch-only receipt. When
 the supervisor records a later head than the tested one, it drops the field.
 
+A job's `--publish` writes the field only when `[ephemeral] receipt_title_kept` is
+`true`; see [configuration](configuration.md) for the rollout order. It writes no
+value when a title was refused or changed by redaction. A `--publish` that asks for
+no title keeps the previous value for the same PR and head, and so does a `done`
+ending that leaves the title alone. A different PR or head drops it. The command's
+own output is unchanged: there, `title_kept` is the sentence that says why the
+title was kept.
+
 The supervisor clears any earlier publication refusal only when it records the
 verified receipt; the publishing job does not mutate the controller ledger after
 a successful push. Pending receipt delivery alone does not make a verified
