@@ -422,6 +422,7 @@ def _pass(tmp_path, monkeypatch, world, *, signal_lost=False, items=("w-1",),
         monkeypatch.setattr(eph, "records", lambda root, include_archive=False, where=None:
                             [r for r in recs if where is None or where(r)])
         monkeypatch.setattr(eph, "live", lambda root: [])
+    (tmp_path / "dispatch-receipts").mkdir(exist_ok=True)
     monkeypatch.setattr(vf, "forges", lambda api, budget: world.forges)
     monkeypatch.setattr(cv.time, "time", lambda: NOW)
     row = {"id": "w-1", "revision": 3, "status": "open", "labels": [], "dependencies": [],

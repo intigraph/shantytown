@@ -1044,6 +1044,21 @@ failed read writes `complete: false` instead, so the consumer drops the sample
 rather than alerting on a number nobody could read. The idle clock only
 advances on complete passes.
 
+A lead's idle clock restarts on an empty ready queue, a live ephemeral job, a
+new ephemeral spawn, or a crew dispatch. A crew dispatch is an `st go` whose
+receipt in `dispatch-receipts/` reached `assigned`, with that lead as sender and
+somebody else as recipient. It counts from the time the receipt was created, so
+a replay or a late reconciliation does not move it. Messages, dry runs,
+unverified sends, uncertain claims and sending an item again to its last
+recipient do not count. Crew dispatches do not change the lane utilization rows.
+
+An empty receipt directory means nothing was dispatched. A missing directory or
+an unreadable receipt makes the census incomplete. The directory appears with
+the first `st go` on a `files` or `seeds` board; other backends write no
+receipts, so their census stays incomplete. Two kinds of handoff leave no
+receipt here and are not counted: an assignee set without `st go`, and a
+dispatch relayed to another host, whose receipt stays on that host.
+
 Each repository names its source host, and is read only from there:
 
 ```toml

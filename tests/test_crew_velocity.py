@@ -81,7 +81,7 @@ def test_lead_observations_count_only_own_work():
     rows = [{"id": "a", "assignee": "owen"}, {"id": "b", "assignee": "grant"}]
     recs = [{"name": "eph-1", "spawned_by": "owen", "spawned_at": NOW - 10},
             {"name": "eph-2", "spawned_by": "grant", "spawned_at": NOW - 5}]
-    obs = cv.lead_observations(["owen"], rows, recs, {"eph-2"})
+    obs = cv.lead_observations(["owen"], rows, recs, {"eph-2"}, [])
     assert obs == {"owen": cv.LeadObservation(ready=1, live_jobs=0, last_dispatch=NOW - 10)}
 
 
@@ -493,6 +493,7 @@ def test_tend_binding_is_observe_only_and_governed(tmp_path, monkeypatch):
     from shantytown.protocols import WorkItem
     cfg = _load(tmp_path, '[velocity]\ncensus = "%s"\nrepos = ["github.com/o/r"]\n'
                 % (tmp_path / "out" / "v.json"))
+    (tmp_path / "dispatch-receipts").mkdir()
     writes = []
 
     class Tracker:
@@ -564,6 +565,7 @@ def _bind(tmp_path, monkeypatch, tracker, *, close_stale, live=(), accepted=()):
     if close_stale:
         body += "close_stale = true\n"
     cfg = _load(tmp_path, body)
+    (tmp_path / "dispatch-receipts").mkdir(exist_ok=True)
     records = [{"name": "eph-1", "item": "w-1", "repo": "o/r", "pr": 5,
                 "forge": "github"}]
     monkeypatch.setattr(eph, "records", lambda root, include_archive=False, where=None:
