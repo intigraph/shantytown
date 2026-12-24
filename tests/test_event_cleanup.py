@@ -263,7 +263,9 @@ def test_receipt_matches_allocated_du_for_removed_output(repo):
     output = tree / 'build'
     output.mkdir()
     (output / 'blob').write_bytes(b'x' * 19001)
-    measured = int(subprocess.check_output(['du', '-s', '-B1', str(output)], text=True).split()[0])
+    # BSD du (macOS) has no byte block size: `-B1` prints 512-byte blocks
+    # there. `-k` means KiB to both, and allocation comes in whole KiB.
+    measured = int(subprocess.check_output(['du', '-s', '-k', str(output)], text=True).split()[0]) * 1024
     rows = sweep(repo)
     assert next(row['bytes'] for row in rows if row['path'] == str(output)) == measured
     assert not output.exists() and not tree.exists()
