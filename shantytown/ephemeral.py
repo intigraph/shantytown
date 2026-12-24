@@ -4067,7 +4067,8 @@ The controller posts the verdict. Landing uses the native forge helper, which in
 #      No start -> press Enter again, but only while the box still holds just
 #      the job, a bounded number of times; then "launch failed".
 
-PASTE_TOKEN = re.compile(r"\[Pasted text #\d+(?: \+\d+ lines)?\]")
+#: Claude Code writes "+1 line" when the folded piece holds one newline, "+N lines" otherwise.
+PASTE_TOKEN = re.compile(r"\[Pasted text #\d+(?: \+\d+ lines?)?\]")
 #: A paste token cut by the composer's row wrap: the row ends inside `[Pasted ...`.
 _PASTE_OPEN = re.compile(r"\[Pasted[^\]]*$")
 SUBMIT_ATTEMPTS = 3
