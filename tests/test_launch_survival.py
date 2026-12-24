@@ -113,10 +113,10 @@ def test_a_dead_launcher_puts_the_job_back_at_once(quiet, capsys, settle):
 def test_a_job_that_keeps_killing_launchers_ends_with_that_reason(quiet):
     root, panes, launched, _ = quiet
     _kill_launch(root, panes, *TASK, "it-1")
-    for _ in range(eph.LAUNCHER_REQUEUES_MAX):
+    for _ in range(eph.MAX_RECOVERIES):
         _kill_launch(root, panes, "--drain")
     assert _st(root, "--drain") == cli.OK
-    assert eph.tickets(root) == [] and len(launched) == eph.LAUNCHER_REQUEUES_MAX + 1
+    assert eph.tickets(root) == [] and len(launched) == eph.MAX_RECOVERIES + 1
     assert eph.live(root) == []
     (rec,) = eph.records(root)
     assert rec["result"]["verdict"] == "failed" and rec["result"]["cause"] == "launcher died"
