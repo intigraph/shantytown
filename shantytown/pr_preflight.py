@@ -124,7 +124,9 @@ class ForgejoAPI:
         if host.lower() not in self.origin_hosts:
             raise Refused("forge API URL does not match origin host")
 
-    def __call__(self, path, body=None, *, method=None, raw=False, timeout=45):
+    def __call__(self, path, body=None, *, method=None, raw=False, timeout=45, counted=False):
+        """`counted` returns (value, total): the forge's own row count for a
+        paged list, from X-Total-Count, or None when it sends no usable one."""
         parsed = urlsplit(path)
         params = [("limit" if k == "per_page" else k, v)
                   for k, v in parse_qsl(parsed.query)]
@@ -149,7 +151,11 @@ class ForgejoAPI:
                     if len(data) > 4 * 1024 * 1024:
                         raise Refused("forge diff exceeds read bound; response UNKNOWN")
                     return data.decode('utf-8')
-                return json.load(response)
+                value = json.load(response)
+                if not counted:
+                    return value
+                total = response.headers.get("X-Total-Count") or ""
+                return value, int(total) if re.fullmatch(r"[0-9]{1,9}", total) else None
         except urllib.error.HTTPError as error:
             raise ForgejoError(request.method, path, 1, error.code, "forge request rejected") from None
         except (ValueError, OSError) as error:
