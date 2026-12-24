@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 import json
+from pathlib import Path
 import re
 import subprocess
 import threading
@@ -25,7 +26,7 @@ from typing import Callable, Iterable
 from urllib.parse import urlsplit
 
 from .crew_velocity import (COMMENT_COVERAGE_S, MERGE_COVERAGE_S, BudgetSpent, MergeProof,
-                            Unknown, _iso, _stamp, repo_row)
+                            Unknown, _iso, _stamp, repo_row, write_private_json)
 
 GITHUB_HOST = "github.com"
 # The consumer expires a census after 15 minutes and tend runs every 12. The
@@ -34,6 +35,10 @@ CENSUS_BUDGET_S = 90
 REQUEST_TIMEOUT_S = 30
 WORKERS = 6
 MAX_PAGES = 60
+# A merge into main does not change, so a proven one is read again only after
+# this many days. The PR number adds up to six more, so that the entries of one
+# pass do not all expire in the same later pass.
+MERGE_KEPT_DAYS = 7
 _OID = re.compile(r"[0-9a-f]{40}")
 _THREAD = re.compile(r"/(pull|pulls|issues)/\d+")
 # A draft review is not submitted, and Forgejo lists review REQUESTS as reviews.
@@ -275,6 +280,33 @@ class Forges:
         self._factories, self._built = factories, {}
         self._lock = threading.Lock()
         self._proofs: dict[tuple, str | None | Unknown] = {}
+        self._kept_path: Path | None = None
+        self._kept: dict[str, list] = {}
+
+    def remember(self, path: Path) -> None:
+        """Keep proven merges in `path` from one pass to the next.
+
+        Only a merge with its exact commit is kept. An open, closed or
+        unreadable PR is read on every pass. The file saves reads and nothing
+        else: a missing or damaged one, or a damaged entry, means those PRs
+        are read again.
+        """
+        now, kept = time.time(), {}
+        try:
+            rows = json.loads(Path(path).read_text())
+        except (OSError, ValueError):
+            rows = {}
+        for key, row in (rows.items() if isinstance(rows, dict) else ()):
+            number = key.rpartition("#")[2]
+            if (not number.isdecimal() or not isinstance(row, list) or len(row) != 2
+                    or not isinstance(row[0], str) or not _OID.fullmatch(row[0])
+                    or type(row[1]) is not int):
+                continue
+            days = MERGE_KEPT_DAYS + int(number) % 7
+            if 0 <= now - row[1] < days * 86400:
+                kept[key] = row
+        with self._lock:
+            self._kept_path, self._kept = Path(path), kept
 
     def provider(self, forge: str) -> Provider:
         with self._lock:
@@ -324,7 +356,18 @@ class Forges:
     def _commit(self, link):
         forge, repo, number = link
         try:
-            return self.provider(forge).merged_commit(repo, number)
+            provider = self.provider(forge)
+            # The host is part of the key: a namesake elsewhere proves nothing.
+            key = f"{forge}:{provider.host}/{repo}#{number}"
+            with self._lock:
+                known = self._kept.get(key)
+            if known:
+                return known[0]
+            commit = provider.merged_commit(repo, number)
+            if commit is not None and self._kept_path:
+                with self._lock:
+                    self._kept[key] = [commit, int(time.time())]
+            return commit
         except BudgetSpent:
             raise
         except Unknown as exc:
@@ -333,8 +376,17 @@ class Forges:
     def prefetch(self, links: Iterable[tuple]) -> None:
         """Read linked PRs concurrently; one at a time they outlast the budget."""
         todo = sorted(set(links) - set(self._proofs), key=str)
-        for link, commit in zip(todo, each(todo, self._commit)):
-            self._proofs[link] = commit
+        before = len(self._kept)
+        try:
+            for link, commit in zip(todo, each(todo, self._commit)):
+                self._proofs[link] = commit
+        finally:
+            # Also when the budget ran out: the next pass then starts further on.
+            if self._kept_path and len(self._kept) != before:
+                try:
+                    write_private_json(self._kept_path, self._kept)
+                except OSError:
+                    pass  # The next pass reads these PRs again.
 
     def merge_proof(self, links: Iterable[tuple[str | None, str, int]]) -> MergeProof:
         """Merge state over ALL of an item's linked (forge, repo, PR) links.

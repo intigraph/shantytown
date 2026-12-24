@@ -22206,6 +22206,7 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
     """
     from . import crew_velocity as cv, ephemeral as eph
     root = Path(a.root)
+    forges.remember(root / "velocity" / "merged-prs.json")
     records = eph.records(root)
     live = eph.live(root)
 

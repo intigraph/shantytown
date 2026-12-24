@@ -437,18 +437,20 @@ def open_children(proof, parents, *, limit: int = CHILD_ROW_LIMIT,
                 if not isinstance(identifier, str) or not identifier.strip():
                     raise ValueError("empty parent identifier")
                 iris[SEEDS + "item/" + quote(identifier, safe="")] = identifier
-            values = " ".join(_iri(iri) for iri in iris)
+            # Each parent is named in its own branches. The same query with the
+            # parents in VALUES took seconds and often timed out on a busy
+            # server, which made every candidate of the pass UNKNOWN.
             branches = []
-            for graph in graphs:
-                bind = f"BIND({json.dumps(graph)} AS ?graph) "
-                branches.append(f"{{ GRAPH {_iri(graph)} {{ ?parent a <{SCHEMA}Action> }} "
-                                f'{bind}BIND("parent" AS ?kind) }}')
-                branches.append(f"{{ GRAPH {_iri(graph)} {{ ?child <{SCHEMA}isPartOf> ?parent . "
-                                f"OPTIONAL {{ ?child <{SEEDS}ontology/status> ?status }} }} "
-                                f'{bind}BIND("child" AS ?kind) }}')
-            result = _query(proof, f"SELECT ?kind ?parent ?graph ?child ?status WHERE {{ "
-                          f"VALUES ?parent {{ {values} }} " + " UNION ".join(branches)
-                          + f" }} LIMIT {int(limit)}", timeout)
+            for iri in iris:
+                for graph in graphs:
+                    bind = f"BIND({_iri(iri)} AS ?parent) BIND({json.dumps(graph)} AS ?graph) "
+                    branches.append(f"{{ GRAPH {_iri(graph)} {{ {_iri(iri)} a <{SCHEMA}Action> }} "
+                                    f'{bind}BIND("parent" AS ?kind) }}')
+                    branches.append(f"{{ GRAPH {_iri(graph)} {{ ?child <{SCHEMA}isPartOf> {_iri(iri)} . "
+                                    f"OPTIONAL {{ ?child <{SEEDS}ontology/status> ?status }} }} "
+                                    f'{bind}BIND("child" AS ?kind) }}')
+            result = _query(proof, "SELECT ?kind ?parent ?graph ?child ?status WHERE { "
+                          + " UNION ".join(branches) + f" }} LIMIT {int(limit)}", timeout)
             if (result.get("partial", False) is not False
                     or result.get("complete", True) is not True
                     or result.get("has_more", False) is not False):
