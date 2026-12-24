@@ -5197,10 +5197,13 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     if number is None:
         return req, None
     sources = [label for label, text in labelled if number in pr_links(req.repo, text, host)]
-    # What the job is told to do NOW: the description, the notes and the newest
-    # comment (a relaunch brief). An old job-result comment linking the PR is
-    # exactly what bound two watch jobs to a PR they were told to leave alone.
-    current = [("the description", description), ("the notes", notes)]
+    # What the job is told to do NOW: the launcher's own --summary, the
+    # description, the notes and the newest comment (a relaunch brief). An old
+    # job-result comment linking the PR is exactly what bound two watch jobs to
+    # a PR they were told to leave alone, and their main-only instruction was in
+    # the --summary, which this check did not read.
+    current = [("the task brief", getattr(a, "_task_brief", None)),
+               ("the description", description), ("the notes", notes)]
     if len(labelled) > 3:
         current.append(labelled[-1])
     for where, text in current:

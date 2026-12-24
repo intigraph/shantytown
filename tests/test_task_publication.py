@@ -1046,6 +1046,50 @@ def test_the_main_only_item_that_bound_silently_now_refuses(store, repair, monke
     assert launched == [] and eph.records(root) == []
 
 
+@pytest.mark.parametrize('how', ['--summary', '--summary-file'])
+def test_a_main_only_task_brief_refuses_the_items_linked_pr(store, repair, monkeypatch, capsys,
+                                                            tmp_path, how):
+    """The two watch jobs had their main-only instruction in the launcher's brief,
+    on an item whose own text said nothing about it."""
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    _linked_item(monkeypatch, repair[2], [], link='Earlier work: https://github.com/o/n/pull/7')
+    brief = 'This is main-only: watch the next run and report.'
+    if how == '--summary-file':
+        path = tmp_path / 'brief.txt'
+        path.write_text(brief)
+        brief = str(path)
+    launch = ['--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1', how, brief]
+    assert _st(root, *launch) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "the task brief excludes PR work ('main-only')" in err, err
+    assert 'o/n#7' in err and '--no-pr' in err and '--pr 7' in err, err
+    assert launched == [] and eph.records(root) == [] and eph.tickets(root) == []
+
+    assert _st(root, *launch, '--no-pr') == cli.OK
+    rec, = eph.records(root)
+    assert rec.get('pr') is None and rec['no_pr'] is True and len(launched) == 1
+
+
+@pytest.mark.parametrize('brief, extra', [
+    ('There is no PR yet for the docs part; write it.', []),
+    ('This is main-only: watch the next run.', ['--pr', '7']),
+])
+def test_a_task_brief_that_does_not_exclude_or_an_explicit_pr_still_binds(
+        store, repair, monkeypatch, brief, extra):
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    info = repair[2]
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', repair[5], info['head']['sha']).returncode == 0
+    _linked_item(monkeypatch, info, [], link='Earlier work: https://github.com/o/n/pull/7')
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1',
+               '--summary', brief, *extra) == cli.OK
+    rec, = eph.records(root)
+    assert rec['pr'] == 7 and len(launched) == 1
+
+
 def test_names_item_matches_the_whole_id_only():
     assert pub.names_item('Repairs x-1.', 'x-1')
     assert pub.names_item('fix/x-1', 'x-1')

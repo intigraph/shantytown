@@ -3291,8 +3291,9 @@ A brief that says `read-only`, `no publication`, `no code changes` or `do not
 publish/push/commit` refuses to launch until the caller passes `--read-only` or
 `--no-read-only`. Use the second when the brief only mentions read-only work.
 
-If adoption would bind a PR, the launcher checks the item's description,
-notes and newest comment for phrases that exclude PR work. It skips the title.
+If adoption would bind a PR, the launcher checks the task brief (`--summary` or
+`--summary-file`) and the item's description, notes and newest comment for
+phrases that exclude PR work. It skips the title.
 A match in the description or notes blocks implicit adoption on every launch
 until you remove the phrase, even if it appears in an example. A match in a
 comment lasts only until the next comment, including an automated job result.
