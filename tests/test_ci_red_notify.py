@@ -23,11 +23,11 @@ def harness(tmp_path):
                 raise LookupError(name)
             return SimpleNamespace(name=name)
 
-    def api(path):
+    def api(path, **kwargs):
         reads.append(path)
         if '/pulls/' in path:
             return info
-        return dict(sha=HEAD, statuses=[dict(context='lint', state='failure')])
+        return [dict(id=1, context='lint', status='failure', url='https://forge.example/statuses/' + HEAD)], 1
 
     options = dict(registry=Registry(), jobs=[], assignee=lambda item: None,
                    fallbacks={}, api_for=lambda ev: api,
@@ -95,7 +95,7 @@ def test_check_read_failure_keeps_notice(harness):
     _, _, _, options, notices, _ = harness
     api = options['api_for'](None)
 
-    def unavailable(path):
+    def unavailable(path, **kwargs):
         if '/status' in path:
             raise RuntimeError('unavailable')
         return api(path)
@@ -152,7 +152,7 @@ def test_unknown_head_suppresses_notice(harness):
 def test_non_red_status_suppresses_notice(harness):
     _, _, _, options, notices, _ = harness
     api = options['api_for'](None)
-    options['api_for'] = lambda ev: lambda path: (dict(sha=HEAD, statuses=[])
+    options['api_for'] = lambda ev: lambda path, **kwargs: (([], 0)
                                                 if '/status' in path else api(path))
     run(harness)
     assert notices == []
@@ -374,7 +374,7 @@ def test_a_new_head_on_the_same_pr_is_a_new_red(harness):
     pe.settle(root, later, 'refused', 1, 'pool capped')
     options = harness[3]
     api = options['api_for'](None)
-    options['api_for'] = lambda e: (lambda path: api(path) if '/pulls/' in path
-                                    else dict(sha=new, statuses=[dict(context='lint', state='failure')]))
+    rows = [dict(id=1, context='lint', status='failure', url='https://forge.example/statuses/' + new)]
+    options['api_for'] = lambda e: (lambda path, **kwargs: api(path) if '/pulls/' in path else (rows, 1))
     run(harness, [later])
-    assert len(notices) == 2
+    assert len(notices) == 2 and all('failing lint' in n[1] for n in notices)

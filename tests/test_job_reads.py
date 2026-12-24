@@ -251,14 +251,16 @@ def test_discovery_foreign_job(discovery):
 @pytest.mark.parametrize('wrong_head', [False, True])
 def test_discovery_forgejo_combined_status(discovery, wrong_head):
     rec, responses, calls, request = discovery
-    status = dict(sha='b' * 40 if wrong_head else SHA, state='pending', statuses=[])
-    responses[f'repos/owner/repo/commits/{SHA}/status'] = status
+    row = dict(id=1, context='lint', status='pending',
+               url='https://forge.example/statuses/' + ('b' * 40 if wrong_head else SHA))
+    counted = lambda path, counted: ([row], 1)
     if wrong_head:
-        with pytest.raises(eph.Refused, match='combined status'):
-            reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=request)
+        with pytest.raises(eph.Refused, match='unproved'):
+            reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=request, counted=counted)
     else:
-        assert json.loads(reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA,
-                                    request=request)) == status
+        assert json.loads(reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=request,
+                                    counted=counted)) == dict(
+            sha=SHA, state='pending', total_count=1, statuses=[row])
     assert not any('/actions/' in path for path in calls)
 
 
@@ -645,15 +647,11 @@ def test_transport_projects_before_capture(monkeypatch):
 
 def test_forgejo_status_read_refuses_head_movement(discovery):
     rec, responses, calls, request = discovery
-    responses[f'repos/owner/repo/commits/{SHA}/status'] = dict(
-        sha=SHA, state='success', statuses=[])
-    def moving(path):
-        raw = request(path)
-        if path.endswith('/status'):
-            responses['repos/owner/repo/pulls/7']['head']['sha'] = 'b' * 40
-        return raw
+    def moving(path, counted):
+        responses['repos/owner/repo/pulls/7']['head']['sha'] = 'b' * 40
+        return [], 0
     with pytest.raises(eph.Refused, match='head moved'):
-        reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=moving)
+        reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=request, counted=moving)
 
 
 def _forge_reviews(responses, reviews, comments):
