@@ -164,3 +164,105 @@ def test_tested_branch_still_requires_exact_remote_proof(tmp_path, monkeypatch, 
     with pytest.raises(eph.Refused, match='remote head'):
         receipts.merge(tmp_path, rec['name'], api=lambda path: info)
     assert 'publication' not in eph.read(tmp_path, rec['name'])
+
+
+# --- the optional title outcome in a receipt ---------------------------------
+
+NOT_BOOLEANS = [None, 0, 1, 'existing PR title kept', '', [], {}]
+
+
+def _forge(monkeypatch, receipt, tip=HEAD):
+    """A forge and checkout that agree the PR's head is `tip`."""
+    from shantytown import pr_preflight as preflight
+    monkeypatch.setattr(preflight, 'git', lambda ws, *args:
+                        'https://github.com/owner/repo.git' if args[0] == 'remote' else
+                        receipt['branch'] if args[0] == 'symbolic-ref' else tip)
+    return lambda path: {'number': 7, 'head': {'sha': tip, 'ref': receipt['branch'],
+                                               'repo': {'full_name': 'owner/repo'}}}
+
+
+def _write(workspace, name, receipt):
+    """A receipt file as another version of the job command could have written it."""
+    path = workspace / receipts.FILE
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({'version': 1, 'job': name, 'publication': receipt}))
+
+
+@pytest.mark.parametrize('kept', [True, False])
+def test_reader_records_a_boolean_title_outcome(tmp_path, monkeypatch, kept):
+    rec, receipt, workspace = fixture(tmp_path)
+    receipt['title_kept'] = kept
+    receipts.submit(tmp_path, rec['name'], receipt, workspace)
+    api = _forge(monkeypatch, receipt)
+    assert receipts.merge(tmp_path, rec['name'], api=api) == 'publication recorded'
+    assert eph.read(tmp_path, rec['name'])['publication'] == receipt
+    assert receipts.merge(tmp_path, rec['name'], api=api) is None          # idempotent
+
+
+def test_reader_replaces_a_legacy_row_with_the_reported_outcome(tmp_path, monkeypatch):
+    """Absent stays absent: a legacy receipt never becomes true or false."""
+    rec, receipt, workspace = fixture(tmp_path)
+    api = _forge(monkeypatch, receipt)
+    receipts.submit(tmp_path, rec['name'], receipt, workspace)
+    receipts.merge(tmp_path, rec['name'], api=api)
+    assert 'title_kept' not in eph.read(tmp_path, rec['name'])['publication']
+    receipts.submit(tmp_path, rec['name'], {**receipt, 'title_kept': False}, workspace)
+    receipts.merge(tmp_path, rec['name'], api=api)
+    assert eph.read(tmp_path, rec['name'])['publication']['title_kept'] is False
+
+
+@pytest.mark.parametrize('value', NOT_BOOLEANS)
+def test_only_a_real_boolean_is_a_title_outcome(tmp_path, monkeypatch, value):
+    """0 == False and 1 == True in Python, so membership in {True, False} is not a check."""
+    rec, receipt, workspace = fixture(tmp_path)
+    receipt['title_kept'] = value
+    with pytest.raises(eph.Refused, match='invalid publication receipt'):
+        receipts.submit(tmp_path, rec['name'], receipt, workspace)
+    assert not (workspace / receipts.FILE).exists()
+    _write(workspace, rec['name'], receipt)
+    with pytest.raises(eph.Refused, match='title outcome is not a boolean'):
+        receipts.merge(tmp_path, rec['name'], api=_forge(monkeypatch, receipt))
+    assert 'publication' not in eph.read(tmp_path, rec['name'])
+
+
+@pytest.mark.parametrize('kept', [True, False])
+def test_a_branch_checkpoint_has_no_title_outcome(tmp_path, monkeypatch, kept):
+    rec, receipt, workspace = fixture(tmp_path)
+    receipt.update(pr=None, branch_only=True, title_kept=kept)
+    with pytest.raises(eph.Refused, match='invalid publication receipt'):
+        receipts.submit(tmp_path, rec['name'], receipt, workspace)
+    _write(workspace, rec['name'], receipt)
+    with pytest.raises(eph.Refused, match='branch checkpoint receipt'):
+        receipts.merge(tmp_path, rec['name'], api=_forge(monkeypatch, receipt))
+    assert 'branch_checkpoint' not in eph.read(tmp_path, rec['name'])
+
+
+def test_the_envelope_still_refuses_a_title_outcome(tmp_path, monkeypatch):
+    rec, receipt, workspace = fixture(tmp_path)
+    (workspace / '.work').mkdir()
+    (workspace / receipts.FILE).write_text(json.dumps(
+        {'version': 1, 'job': rec['name'], 'publication': receipt, 'title_kept': True}))
+    with pytest.raises(eph.Refused, match='receipt job differs'):
+        receipts.merge(tmp_path, rec['name'], api=_forge(monkeypatch, receipt))
+
+
+@pytest.mark.parametrize('kept', [True, False])
+def test_a_title_outcome_does_not_follow_a_moved_head(tmp_path, monkeypatch, kept):
+    """The title was read back at the tested head; nobody read it at the later one."""
+    rec, receipt, workspace = fixture(tmp_path)
+    later = 'b' * 40
+    receipts.submit(tmp_path, rec['name'], {**receipt, 'title_kept': kept}, workspace)
+    monkeypatch.setattr(receipts, 'head_delta', lambda ws, tested, published: dict(
+        tested_head=tested, published_head=published, delta_commits=1, delta_files=['docs/a.md'],
+        docs_only=True))
+    api = _forge(monkeypatch, receipt, tip=later)
+    assert 'publication recorded' in receipts.merge(tmp_path, rec['name'], api=api)
+    row = eph.read(tmp_path, rec['name'])['publication']
+    assert row['head'] == later and row['tested_head'] == HEAD and 'title_kept' not in row
+    assert receipts.merge(tmp_path, rec['name'], api=api) is None
+
+
+def test_the_reader_alone_never_emits_a_title_outcome():
+    """--publish answers with a reason string; it must not reach the receipt."""
+    result = dict(repo='owner/repo', pr=7, head=HEAD, title_kept='existing PR title kept: ...')
+    assert receipts.receipt_of(result) == dict(repo='owner/repo', pr=7, head=HEAD)
