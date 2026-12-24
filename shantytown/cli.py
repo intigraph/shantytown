@@ -7571,9 +7571,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             authors = [assignee, getattr(lead, "reports_to", None), admin]
         if not item_ctx:
             item_ctx = "UNKNOWN: st could not read the item at spawn (this is not an empty item)."
-        item_ctx += job_context.render_lead_comments(job_context.lead_comments(
-            lambda: _spawn_reader(a), req.item,
-            authors, **shown_row))
+        else:
+            # Added after PR adoption, so a PR named only in the acceptance field never binds.
+            item_ctx += job_context.render_acceptance(
+                shown_row.get("snapshot"), getattr(snapshot, "description", None))
+        item_ctx += job_context.render_comments(
+            job_context.lead_comments(lambda: _spawn_reader(a), req.item, authors, **shown_row),
+            job_context.other_comments(lambda: _spawn_reader(a), req.item, authors,
+                                       snapshot=shown_row.get("snapshot")))
 
         @functools.cache
         def haul_pull(repo, forge, pr):

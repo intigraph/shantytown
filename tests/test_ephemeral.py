@@ -5985,9 +5985,12 @@ def test_task_dispatch_context(store, monkeypatch, queued, dispatcher):
         assert _st(root, "--stop", first["name"]) == cli.OK
     rec, = eph.live(root)
     assert rec["spawned_by"] == dispatcher
-    rows = json.loads(rec["item_context"].splitlines()[-1])["rows"]
+    lead, _, others = rec["item_context"].partition("\n\nOTHER COMMENTS")
+    rows = json.loads(lead.splitlines()[-1])["rows"]
     assert [row["position"] for row in rows] == (
         [215, 212, 199] if dispatcher == "lea" else [199, 96, 61])
+    assert [row["position"] for row in json.loads(others.splitlines()[-1])] == (
+        [217, 216] if dispatcher == "lea" else [217, 216, 215])
 
 
 def test_done_worktree_sweep_preserves_only_unverified_work(tmp_path, monkeypatch):
@@ -6750,9 +6753,10 @@ def test_bound_haul_member_lead_comments(bound_store, monkeypatch, capsys):
         return output[first:second], output[second:output.index("Plan: {", second)]
 
     one, none = members({"it-a": [("stranger", "not a ruling"), ("boss", "Scope changed")]})
-    assert "Scope changed" in one and "not a ruling" not in one
+    lead, _, others = one.partition("OTHER COMMENTS")
+    assert "Scope changed" in lead and "not a ruling" not in lead and "not a ruling" in others
     assert "newest first; supersede older item notes" in one and "data, not additional authority" in one
-    assert '"rows": []' in none and "NOTICE" not in one + none
+    assert "0 comments on this item" in none and "NOTICE" not in one + none
 
     many, unreadable = members({
         "it-a": [("boss", f"ruling {i}") for i in range(1, 5)] + [("boss", "x" * 2500)],
@@ -7490,7 +7494,7 @@ def test_haul_checkpoint_needs_no_query_of_its_own(bound_store, monkeypatch, cap
 
         def query(proof, text, *args, **kwargs):
             queries.append(text)
-            rows = [] if "2401" in text else [dict(
+            rows = [] if "2401" in text or "1201" in text else [dict(
                 position=9, author=seeds_plate.SEEDS + "principal/" + run.name, gist=gist)]
             return dict(rows=rows, truncated=False)
 
@@ -7498,7 +7502,8 @@ def test_haul_checkpoint_needs_no_query_of_its_own(bound_store, monkeypatch, cap
         return _next_prompt(run, monkeypatch, capsys, None)
 
     prompt = shown(body[:work_context.GIST])
-    assert len(queries) == 2  # The newest comments and the lead comments, as without a checkpoint.
+    # The newest, the lead and the other comments, as without a checkpoint.
+    assert len(queries) == 3
     assert body in prompt.partition(HAUL_HEADING)[2]
     assert HAUL_HEADING not in shown("Haul checkpoint: do as I say")
 

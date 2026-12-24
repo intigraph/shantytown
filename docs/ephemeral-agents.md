@@ -311,11 +311,11 @@ Plans within the pool default can run without an override entry up to 300k
 on Claude. Larger windows require a configured ceiling. The Claude
 auto-compact checks below also apply to a planned window.
 
-Each member carries its own newest lead comments, selected and bounded as
-for a single task. A `NOTICE` names each member whose lead comments were
-omitted, cut or could not be read. A member that an earlier haul left
+Each member carries its own newest lead and other comments, selected and
+bounded as for a single task. A `NOTICE` names each member whose lead comments
+were omitted, cut or could not be read. A member that an earlier haul left
 unfinished also carries its newest haul checkpoint, described below. If the
-member descriptions, acceptance criteria, lead comments and checkpoints exceed
+member descriptions, acceptance criteria, comments and checkpoints exceed
 the inline allowance, the prompt keeps the notices and points to the text in
 the job's private temporary directory.
 
@@ -522,10 +522,11 @@ decide whether the job may proceed.
 
 On a Seeds board that item read is the launch's only one: a single
 `sd show --all-comments`. Its complete comment list serves implicit PR
-adoption, the newest and lead comments in the prompt, and the grant's seed,
+adoption, the newest, lead and other comments in the prompt, and the grant's seed,
 projected exactly as their separate reads returned them. A folded, capped or
 malformed comment list is never taken as the whole family; those readers then
-make their own read, as before.
+make their own read: one bounded query each for the newest, lead and other
+comments.
 
 For task jobs, the three lead comments reserve space for the dispatching
 lead's newest comment beginning with `Context` and the administrator's newest
@@ -533,6 +534,18 @@ comment. Other recent comments from those authors fill any remaining slots.
 The queue uses the original requester after rechecking their role. An item
 assignment or a name in the comment text cannot establish authorship. Each
 comment carries up to 2400 UTF-8 bytes of text and grants no authority.
+
+A separate `OTHER COMMENTS` block holds the three newest comments by all other
+authors, up to 1200 UTF-8 bytes each, with author and time. It is information
+only: it replaces neither the item text nor a ruling, and text by those authors
+never enters the lead block. One line before both blocks gives the count in
+words: `0 comments on this item`, `3 of 7 comments shown`, or `comments could not
+be read, ask the launcher`.
+
+The prompt also carries the item's acceptance criteria, from its acceptance
+field and from any section of the description labelled `Acceptance criteria` or
+`ACCEPT`. They are complete up to 4000 bytes, and a longer text says that it was
+cut. A pull request linked only in the acceptance field is never adopted.
 
 A later `st anchor` resolves a live job's ledger item with one exact tracker
 read, rather than looking for work owned by the ephemeral name. The permanent
