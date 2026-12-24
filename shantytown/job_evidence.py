@@ -61,7 +61,12 @@ def summary(rec, evidence):
     parts = [f"Ephemeral {rec['job']}: {result['verdict'].upper()}."]
     if result.get('cause') in NEVER_RAN:
         parts.append(NEVER_RAN_NOTE.format(cause=result['cause'].capitalize()))
-    if repo and pr:
+    kept = ephemeral.work_kept(rec)
+    if kept:
+        # Carries its own branch and commit, and says whether they were pushed.
+        parts.append(f"Ended by {result['cause']}; {kept}.")
+        head = None
+    elif repo and pr:
         parts.append(f'PR: {repo}#{pr}.')
     elif checkpoint.get('branch') and checkpoint.get('head'):
         # A failed final push can leave only the earlier verified head recoverable.

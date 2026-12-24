@@ -696,6 +696,7 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
     rec['end_publication'] = outcome
     _save(root, rec)
     left = []
+    head = None
     try:
         head = snapshot(rec, left=left)
         if rec.get('publication_refusal'):
@@ -764,6 +765,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             outcome['authorship'] = receipt['authorship']
     except Exception as error:  # Ending and retention must survive failed publication.
         outcome['reason'] = f'{type(error).__name__}: {error}'[:300]
+        if head and head != rec.get('worktree_base_sha'):
+            # Not `head`: readers of the ledger take that key as a pushed commit.
+            outcome['local_head'] = head
     if left:
         # Reported, never committed: provisioning's block is not the job's source.
         outcome['uncommitted'] = list(left)
