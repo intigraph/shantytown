@@ -1225,7 +1225,7 @@ def main(argv=None) -> int:
 
 
 def _masking_refusals_main(argv) -> int:
-    """`python -m shantytown.stats masking-refusals --root <shanty>`.
+    """`python -m shantytown.stats masking-refusals [--root <shanty>]`.
 
     The gate a transcript-derived transfer off the host asks first: exit 0 when
     every recorded capture masked its token files, 1 naming each agent whose
@@ -1235,9 +1235,10 @@ def _masking_refusals_main(argv) -> int:
     try:
         import argparse
         ap = argparse.ArgumentParser(prog="shantytown.stats masking-refusals")
-        ap.add_argument("--root", required=True)
+        ap.add_argument("--root")
         a = ap.parse_args(argv)
-        records = recorded_token_sources(Path(a.root))
+        from .deployment import resolve_root
+        records = recorded_token_sources(resolve_root(a.root)[0])
         if records is None:
             print("masking UNKNOWN: no capture has recorded its token-file sources")
             return 2

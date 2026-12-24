@@ -147,10 +147,10 @@ chmod -R go-rwx "$OUT" 2>/dev/null || true
 # the host: ask the capture's own record first, and skip the sync, loudly, when
 # any agent's last capture refused or nothing proves masking either way.
 if [ -n "${ST_HISTORY_CORPUS_SYNC_DEST:-}" ]; then
-    stats_root="${SHANTY_ROOT:-$HOME/gt/shantytown/.shanty}"
+    # No --root: st's own resolution (SHANTY_ROOT, walk-up, the root pointer).
     source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
     verdict=$(PYTHONPATH="$source_dir${PYTHONPATH:+:$PYTHONPATH}" \
-        python3 -m shantytown.stats masking-refusals --root "$stats_root" 2>&1)
+        python3 -m shantytown.stats masking-refusals 2>&1)
     rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "corpus: sync to $ST_HISTORY_CORPUS_SYNC_DEST SKIPPED: $(printf '%s' "$verdict" | tr '\n' ';') (see st ops hooks check)" >&2

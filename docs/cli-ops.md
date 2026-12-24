@@ -161,7 +161,7 @@ credential while `[env]` names no shared token file. `st ops hooks check` then
 names the agent (`TOKEN-FILE`), lists the reason, and exits 1. The check reads
 back, per agent, which source supplied each key, as the capture last saw it; it
 shows key names, sources and file states, never paths or values.
-`python -m shantytown.stats masking-refusals --root <root>` asks the same record
+`python -m shantytown.stats masking-refusals [--root <root>]` asks the same record
 (exit 0 covered, 1 names refused agents, 2 unknown); `scripts/st-history-corpus.sh`
 asks it before syncing to `ST_HISTORY_CORPUS_SYNC_DEST` and, unless it exits 0,
 skips the transfer off the host and says so.
