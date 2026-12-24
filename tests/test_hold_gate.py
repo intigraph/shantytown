@@ -20,7 +20,7 @@ import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/hold-gate.yml"
 
-# The stub answers the two endpoints the step calls, from a JSON fixture. A
+# The stub answers the endpoints the step calls, from a JSON fixture. A
 # GraphQL call is answered by running the step's own --jq filter through the
 # real jq over the fixture's response, so the filter itself is under test.
 STUB = r"""#!/usr/bin/env python3
@@ -41,6 +41,13 @@ if path == "graphql":
                          capture_output=True, text=True)
     sys.stdout.write(out.stdout)
     sys.exit(out.returncode)
+elif "/compare/" in path:
+    base, head = path.split("/compare/", 1)[1].split("...")
+    assert args[args.index("--jq") + 1] == ".status", args
+    answers = fixture.get("compare", {})
+    if base not in answers:
+        sys.exit("404 Not Found")
+    print(answers[base])
 elif path.endswith("/labels"):
     number = path.split("/")[-2]
     if number not in fixture["labels"]:
@@ -52,6 +59,8 @@ else:
 """
 
 HEAD = "b" * 40
+# "a"*40 is a group head below HEAD (an entry ahead); "c"*40 one built on it.
+AHEAD_AND_BEHIND = {"a" * 40: "ahead", "c" * 40: "behind"}
 
 
 def queue(*entries, total=None):
@@ -76,7 +85,7 @@ def step_script():
 
 
 class HoldGate(unittest.TestCase):
-    def run_gate(self, env, labels, graphql=None, graphql_fail=None):
+    def run_gate(self, env, labels, graphql=None, graphql_fail=None, compare=None):
         script, declared = step_script()
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -84,7 +93,7 @@ class HoldGate(unittest.TestCase):
             gh.write_text(STUB)
             gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
             fixture = tmp / "fixture.json"
-            data = {"labels": labels, "graphql": graphql}
+            data = {"labels": labels, "graphql": graphql, "compare": compare or {}}
             if graphql_fail is not None:
                 data["graphql_fail"] = graphql_fail
             fixture.write_text(json.dumps(data))
@@ -141,7 +150,8 @@ class HoldGate(unittest.TestCase):
         # Held #19 sits ahead of unheld #20; nothing about #19 depends on a
         # commit subject naming it (a merge commit or custom squash need not).
         q = queue((1, "a" * 40, 19), (2, HEAD, 20), (3, "c" * 40, 21))
-        result, calls = self.run_gate(group(20), {"19": ["hold"], "20": [], "21": ["hold"]}, q)
+        result, calls = self.run_gate(group(20), {"19": ["hold"], "20": [], "21": ["hold"]}, q,
+                                      compare=AHEAD_AND_BEHIND)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("#19 carries", result.stdout)
         self.assertNotIn("PASS", result.stdout)
@@ -149,17 +159,63 @@ class HoldGate(unittest.TestCase):
 
     def test_entries_behind_the_group_do_not_block_it(self):
         q = queue((1, "a" * 40, 19), (2, HEAD, 20), (3, "c" * 40, 21))
-        result, calls = self.run_gate(group(20), {"19": [], "20": [], "21": ["hold"]}, q)
+        result, calls = self.run_gate(group(20), {"19": [], "20": [], "21": ["hold"]}, q,
+                                      compare=AHEAD_AND_BEHIND)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(calls, ["graphql", "repos/o/r/issues/19/labels",
-                                 "repos/o/r/issues/20/labels"])
+        self.assertEqual(calls, ["graphql", f"repos/o/r/compare/{'a' * 40}...{HEAD}",
+                                 f"repos/o/r/compare/{'c' * 40}...{HEAD}",
+                                 "repos/o/r/issues/19/labels", "repos/o/r/issues/20/labels"])
+
+    def test_membership_follows_ancestry_not_queue_position(self):
+        # The queue's position numbers once put an entry still waiting for its
+        # head at or ahead of a built group. Only ancestry says what lands: a
+        # head that is not an ancestor of the group head is out of scope
+        # whatever its position, and one that is an ancestor is in scope.
+        q = queue((1, "c" * 40, 21), (2, HEAD, 20), (3, "a" * 40, 19))
+        result, calls = self.run_gate(group(20), {"19": [], "20": [], "21": ["hold"]}, q,
+                                      compare=AHEAD_AND_BEHIND)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("repos/o/r/issues/21/labels", calls)
+        result, _ = self.run_gate(group(20), {"19": ["hold"], "20": [], "21": []}, q,
+                                  compare=AHEAD_AND_BEHIND)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("#19 carries", result.stdout)
+
+    def test_entry_without_head_reported_ahead_does_not_fail_the_group(self):
+        # The red main merge group: a waiting entry listed at the front.
+        for waiting in (1, 2):
+            with self.subTest(position=waiting):
+                data = queue((waiting, None, 21), (2 if waiting == 1 else 1, HEAD, 20))
+                result, calls = self.run_gate(group(20), {"20": [], "21": []}, data)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("PASS", result.stdout)
+                self.assertFalse(any("/compare/" in c for c in calls), calls)
+
+    def test_held_entry_without_head_fails_closed(self):
+        # Its place in the group cannot be shown yet, so its hold still counts.
+        data = queue((1, None, 19), (2, HEAD, 20))
+        result, _ = self.run_gate(group(20), {"19": ["hold"], "20": []}, data)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("#19 carries", result.stdout)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_compare_failure_or_unknown_status_fails_closed(self):
+        q = queue((1, "a" * 40, 19), (2, HEAD, 20))
+        for name, compare in {"api error": {}, "unknown status": {"a" * 40: "weird"}}.items():
+            with self.subTest(name):
+                result, calls = self.run_gate(group(20), {"19": [], "20": []}, q,
+                                              compare=compare)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertNotIn("PASS", result.stdout)
+                self.assertFalse(any(c.endswith("/labels") for c in calls), calls)
 
     def test_pending_later_head_does_not_hide_a_known_group(self):
         data = queue((1, HEAD, 20), (2, None, 21))
         data["data"]["repository"]["mergeQueue"]["entries"]["nodes"][1]["headCommit"] = None
-        result, calls = self.run_gate(group(20), {"20": []}, data)
+        result, calls = self.run_gate(group(20), {"20": [], "21": []}, data)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(calls, ["graphql", "repos/o/r/issues/20/labels"])
+        self.assertEqual(calls, ["graphql", "repos/o/r/issues/20/labels",
+                                 "repos/o/r/issues/21/labels"])
 
     def test_queue_read_failure_fails_closed_even_if_ref_pr_unheld(self):
         result, calls = self.run_gate(group(20), {"19": ["hold"], "20": []},
@@ -171,9 +227,7 @@ class HoldGate(unittest.TestCase):
 
     def test_incomplete_queue_answer_fails_closed(self):
         cases = {
-            "missing earlier head": queue((1, None, 19), (2, HEAD, 20)),
             "duplicate group head": queue((1, HEAD, 19), (2, HEAD, 20)),
-            "duplicate position": queue((1, HEAD, 20), (1, "a" * 40, 21)),
             "duplicate PR": queue((1, HEAD, 20), (2, "a" * 40, 20)),
             "truncated page": queue((1, HEAD, 20), total=2),
             "over one page": queue((1, HEAD, 20), total=101),

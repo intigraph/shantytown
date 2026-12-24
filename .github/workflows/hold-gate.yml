@@ -13,9 +13,9 @@ name: Hold gate
 # merge_group: the queue builds a temporary branch
 # gh-readonly-queue/<base>/pr-<N>-<sha>. The job reads the base branch's merge
 # queue, finds the entry whose head commit is this group's head (it must be PR
-# N), and checks that entry plus every entry ahead of it (a batched group
-# carries them). Commit subjects are never trusted to name the members. Any
-# incomplete or inconsistent answer fails the group.
+# N), and checks every entry whose head commit is an ancestor of that head: those
+# are exactly the PRs this group lands. Commit subjects are never trusted to name
+# the members. Any incomplete or inconsistent answer fails the group.
 #
 # A hold added after the group's run has already passed is not caught here;
 # hold-dequeue.yml removes the PR from the queue and disarms auto-merge when the
@@ -67,10 +67,7 @@ jobs:
               fi
               # Membership comes from the queue itself, never from commit
               # subjects: a merge commit or a customised squash subject need
-              # not name its PR. The group built for an entry contains every
-              # entry ahead of it, so find this group's entry by its head
-              # commit and take every entry at or ahead of its position. Any
-              # gap in that answer fails the group.
+              # not name its PR. Find this group's entry by its head commit.
               base_branch="${QUEUE_BASE_REF#refs/heads/}"
               if ! entries="$(gh api graphql \
                 -F owner="${REPO%%/*}" -F name="${REPO#*/}" -f branch="$base_branch" \
@@ -100,9 +97,9 @@ jobs:
                 exit 1
               fi
               # A later queue entry may still be waiting for its synthetic head.
-              # Positions and PR identities must nevertheless be unambiguous.
-              if ! awk 'seen_pos[$1]++ || seen_pr[$3]++ {exit 1}' <<<"$rows"; then
-                echo "::error::Duplicate queue position or pull request."
+              # PR identities must nevertheless be unambiguous.
+              if ! awk 'seen_pr[$3]++ {exit 1}' <<<"$rows"; then
+                echo "::error::Duplicate pull request in the queue."
                 exit 1
               fi
               if ! [[ "$QUEUE_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
@@ -114,16 +111,38 @@ jobs:
                 echo "::error::No single queue entry has head $QUEUE_HEAD; the group is stale or unknown."
                 exit 1
               fi
-              read -r position _ entry_pr <<<"$mine"
+              read -r _ _ entry_pr <<<"$mine"
               if [ "$entry_pr" != "$ref_pr" ]; then
                 echo "::error::Queue entry for $QUEUE_HEAD is #$entry_pr, but the ref names #$ref_pr."
                 exit 1
               fi
-              if ! awk -v p="$position" '$1 <= p && $2 == "null" {exit 1}' <<<"$rows"; then
-                echo "::error::An entry in this group has no head yet."
-                exit 1
-              fi
-              prs="$(printf '%s\n' "$rows" | awk -v p="$position" '$1 <= p {print $3}' | sort -un)" ;;
+              # The queue's position numbers are not a safe membership test:
+              # it has reported an entry still waiting for its head at a
+              # position at or ahead of a built group, which failed every
+              # group behind it. What this group lands is its head's history,
+              # so an entry is in scope when its head is an ancestor of
+              # QUEUE_HEAD. An entry without a head yet is checked as well,
+              # so a gap in the answer can only add a PR, never drop one.
+              prs="$entry_pr"
+              while read -r _ oid pr; do
+                [ "$pr" = "$entry_pr" ] && continue
+                if [ "$oid" = "null" ]; then
+                  prs="$prs $pr"
+                  continue
+                fi
+                if ! status="$(gh api "repos/$REPO/compare/$oid...$QUEUE_HEAD" --jq '.status')"; then
+                  echo "::error::Cannot compare queue entry #$pr ($oid) with $QUEUE_HEAD."
+                  exit 1
+                fi
+                case "$status" in
+                  ahead|identical) prs="$prs $pr" ;;
+                  behind|diverged) ;;
+                  *)
+                    echo "::error::Unexpected compare status '$status' for queue entry #$pr."
+                    exit 1 ;;
+                esac
+              done <<<"$rows"
+              prs="$(printf '%s\n' $prs | sort -un)" ;;
             *)
               echo "::error::Unexpected event '$EVENT'."
               exit 1 ;;

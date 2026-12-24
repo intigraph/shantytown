@@ -64,9 +64,13 @@ live queue entry, a protected job UID or canonical runtime admission.
 ## Holding a pull request
 
 The `hold-gate` check reads current GitHub labels when a pull request changes
-or a merge group is built. It checks the group's head and every earlier queue
-entry. A later entry can still be waiting for its head. An unreadable label
-list, an ambiguous group, or a queue with more than 100 entries fails the check.
+or a merge group is built. It checks the group's own pull request and every
+queue entry whose head commit is an ancestor of the group's head, since those
+are the pull requests the group lands. Queue positions are not used: the queue
+has listed an entry still waiting for its head ahead of a built group. An entry
+without a head yet is checked too, so its hold still counts. An unreadable label
+list or comparison, an ambiguous group, or a queue with more than 100 entries
+fails the check.
 
 A maintainer must make `hold-gate` a required GitHub Actions check on the
 target branch for it to block landing. First verify a successful unheld
