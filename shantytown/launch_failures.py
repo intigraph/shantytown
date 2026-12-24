@@ -137,22 +137,6 @@ def requeued(root, rec, ticket_id, *, now) -> None:
               f'({type(exc).__name__})', file=sys.stderr)
 
 
-def _tickets(root):
-    """Every ticket still on disk, by id, with where it is."""
-    from . import ephemeral as eph
-    out = {}
-    for where, place in (('queued', eph.queue_dir(root)),
-                         ('cancelled', eph.removed_dir(root)),
-                         ('dropped', eph.queue_dir(root) / 'dropped')):
-        for path in place.glob(f'{eph.TICKET_PREFIX}*.json'):
-            try:
-                ticket = json.loads(path.read_text())
-                out[ticket['id']] = (where, ticket)
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
-    return out
-
-
 def _ended(rec):
     verdict = (rec.get('result') or {}).get('verdict')
     return {'disposition': verdict or rec.get('state') or 'unknown', 'final_job': rec['name']}
@@ -191,7 +175,7 @@ def failures(root):
         except (OSError, ValueError, KeyError, TypeError):
             unreadable.append(path.name)
     jobs = [r for r in eph.records(root, include_archive=True) if r.get('name')]
-    tickets = _tickets(root)
+    tickets = eph.kept_tickets(root)
     seen = {(r['name'], r['spawned_at']) for r in rows}
     for rec in jobs:
         diagnostic = rec.get('submission_unverified')

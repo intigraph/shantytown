@@ -1883,6 +1883,20 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
     return sorted(out, key=lambda t: -(t.get("dropped_at") or 0))
 
 
+def kept_tickets(root) -> dict[str, tuple[str, dict]]:
+    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket)."""
+    out = {}
+    for where, place in (("queued", queue_dir(root)), ("cancelled", removed_dir(root)),
+                         ("dropped", queue_dir(root) / "dropped")):
+        for path in place.glob(f"{TICKET_PREFIX}*.json"):
+            try:
+                ticket = json.loads(path.read_text())
+                out[ticket["id"]] = (where, ticket)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    return out
+
+
 def lost_launches(root, now: float) -> list[dict]:
     """Launches of the last day that left a grant and nothing else.
 
