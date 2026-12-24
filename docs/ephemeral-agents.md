@@ -1348,6 +1348,17 @@ incomplete, the original stays open.
   that head. Ambiguous read-back settles `landing-unknown`. A missing
   checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
   fetch or classify stays pending.
+- **Refused landing handoff.** A `landing-refused` head with no triage job gets
+  one board item in the same drain, titled `Landing decision:`, labelled
+  `landing-decision` and assigned to the administrator. It carries the reason,
+  the owner, the head, the ledger evidence and the options. There is one item per
+  forge, repository, PR and head. An ask that already names the same PR and head,
+  open or closed, is recorded instead of filing a second one. Each drain also
+  hands off earlier refusals that have no item, if the PR is still open at that
+  head. A failed board write or an unreadable PR makes the drain exit 2 and is
+  tried again; the landing never is. The item approves nothing. This needs the
+  Seeds or files tracker; `--dry-run` only prints it. `landing-unknown` heads are
+  not covered.
 - **Operator merge holds** stop both Forgejo landing paths. A file named `ALL`
   or `forgejo-OWNER-REPO` in `~/.local/state/merge-hold/` holds every
   repository or that one. Any entry counts, including a dangling link, and an
