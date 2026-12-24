@@ -11465,6 +11465,12 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
               f"(first-run consent), not up yet. Answer it: `st agent log {card.name}` to "
               f"see it, then `st attach {card.name}`.", file=sys.stderr)
         return CANNOT_TELL
+    if (describe := getattr(runtime, "unknown_prompt", None)) and (asked := describe(final)):
+        note(f"the agent never came up: blocked on a prompt st does not recognise: {asked}")
+        print(f"  could not tell: {card.name} ({session}) is BLOCKED ON A PROMPT st does "
+              f"not recognise: {asked}. Nothing pressed. `st agent log {card.name}` shows "
+              f"it; `st attach {card.name}` to answer it.", file=sys.stderr)
+        return CANNOT_TELL
     # NAME THE CAUSE IF WE CAN SEE IT, AND ALWAYS NAME THE RECOVERY
     # (aegis-h5wki0 defects 2 and 3). The verdict stays CANNOT_TELL — that tier
     # is what turned a silent 5-minute outage into a visible one and the bead is
