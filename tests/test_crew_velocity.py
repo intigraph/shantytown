@@ -127,6 +127,28 @@ def _sources(**over):
     return cv.Sources(**base)
 
 
+@pytest.mark.parametrize("source, step", [
+    ("lanes", "lanes"), ("ready_rows", "ready items"), ("leads", "leads"),
+    ("repos", "repositories"), ("repo_events", "repositories"), ("stale", "merged items"),
+])
+def test_a_partial_census_names_the_failed_step_but_not_the_error_text(tmp_path, source, step):
+    def broken(*_args):
+        raise RuntimeError("private detail")
+
+    out = tmp_path / "census.json"
+    msg = cv.tend_callback(tmp_path, out, _sources(**{source: broken}), now=1000)
+    assert json.loads(out.read_text())["why"] == f"{step}: RuntimeError"
+    assert f"({step}: RuntimeError)" in msg and "private detail" not in msg
+
+
+def test_nothing_can_be_closed_before_the_ready_counts_are_proven(tmp_path):
+    swept = []
+    cv.tend_callback(tmp_path, tmp_path / "census.json", _sources(
+        ready_rows=lambda: [None],
+        stale=lambda rows: swept.append(rows)), now=1000)
+    assert swept == []
+
+
 def test_callback_writes_complete_census_and_invokes_writer(tmp_path):
     out = tmp_path / "census" / "velocity.json"
     run = Run((0, ""))
