@@ -25,7 +25,11 @@ def test_redirect_dispatch_is_fenced_when_budget_enabled(tmp_path, monkeypatch, 
                 self.end_headers()
                 self.wfile.write(b'{"rows": [], "count": 0, "truncated": false}')
 
-        do_POST = do_GET
+        def do_POST(self):
+            # Unread request bytes make macOS answer the close with a TCP reset,
+            # which can reach the client before the response: ECONNRESET.
+            self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            self.do_GET()
 
         def log_message(self, *args):
             pass
