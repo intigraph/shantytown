@@ -12,16 +12,50 @@ from . import ephemeral as eph
 
 FILE = '.work/publication-receipt.json'
 KEYS = frozenset({'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only',
-                  'authorship'})
+                  'authorship', 'title_kept'})
 
 
-def receipt_of(result):
+def _title_outcome_valid(receipt):
+    """Whether the optional title_kept is absent or a real boolean.
+
+    True: the PR kept its title. False: the PR carries the requested title.
+    Absent: unknown. A null, a 0/1 or the command's reason string would each read
+    as an answer nobody gave, so none is accepted; `in (True, False)` would admit
+    0 and 1. A branch checkpoint has no PR and so no title outcome."""
+    return 'title_kept' not in receipt or (
+        type(receipt['title_kept']) is bool and receipt.get('branch_only') is not True)
+
+
+def receipt_of(result, title_kept=None):
     """The publication fields of a --publish result, without its diagnostics.
 
     The result also reports metadata outcomes (title_kept, redacted, ...). Two
     corrected --publish calls in a row were refused as an invalid receipt,
     though the push succeeded, because a kept-title note rode into the receipt."""
-    return {key: value for key, value in result.items() if key in KEYS}
+    # title_kept in a result is that note, a sentence for the job to read. The
+    # receipt field of the same name is a boolean, so the note is never copied.
+    # The caller passes the boolean, and None (unknown) writes no field at all.
+    receipt = {key: value for key, value in result.items() if key in KEYS and key != 'title_kept'}
+    return receipt if title_kept is None else {**receipt, 'title_kept': title_kept}
+
+
+def same_target(prior, receipt):
+    """Whether two receipts describe one PR at one head."""
+    return all(prior.get(key) == receipt.get(key) for key in ('repo', 'pr', 'head'))
+
+
+def carried_title(rec, receipt):
+    """The title outcome of this job's previous --publish, for one that asks for no title.
+
+    Every --publish replaces the receipt file, so the focused runner's automatic
+    publish erased the outcome of the correction just before it. The file always
+    holds the job's newest receipt: the ledger can lag behind it, and reading the
+    ledger could bring back an outcome that a refused title has since cleared."""
+    from .task_publication import pending_receipt
+    prior = pending_receipt(rec, rec['workspace'])
+    if prior is None or not same_target(prior, receipt) or not _title_outcome_valid(prior):
+        return None
+    return prior.get('title_kept')
 
 
 def _bound_api(rec):
@@ -102,6 +136,7 @@ def submit(root, name, receipt, workspace):
     if (not isinstance(receipt, dict)
             or set(receipt) - KEYS
             or not isinstance(receipt.get('authorship', ''), str)
+            or not _title_outcome_valid(receipt)
             or receipt.get('verified') is not True
             or not isinstance(receipt.get('head'), str)
             or not eph._SHA.fullmatch(receipt.get('head') or '')
@@ -167,6 +202,8 @@ def merge(root, name, *, api=None):
             or not isinstance(receipt.get('head'), str)
             or not eph._SHA.fullmatch(receipt.get('head') or '')):
         raise eph.Refused('publication receipt repository, PR or head differs')
+    if not _title_outcome_valid(receipt):
+        raise eph.Refused('publication receipt title outcome is not a boolean')
     if rec.get('publication') == receipt:
         return None
     workspace = rec['workspace']
@@ -197,7 +234,9 @@ def merge(root, name, *, api=None):
         delta = head_delta(workspace, receipt['head'], head.get('sha'))
         if delta is None:
             raise _stale('publication receipt', receipt['head'], head.get('sha'))
-        receipt = {**receipt, 'head': delta['published_head'], 'tested_head': receipt['head'],
+        # The title was read back at the tested head, so its outcome stays there.
+        receipt = {**{k: v for k, v in receipt.items() if k != 'title_kept'},
+                   'head': delta['published_head'], 'tested_head': receipt['head'],
                    'delta': {k: delta[k] for k in ('delta_commits', 'delta_files', 'docs_only')}}
         if rec.get('publication') == receipt:
             return None

@@ -3342,6 +3342,22 @@ in the job's checkout, the supervisor records the remote head. It also records
 change is docs-only. The note names both heads and says `docs-only delta` or
 `UNTESTED code delta`. Any other remote head is refused, and the refusal names
 both SHAs.
+
+A receipt for a PR may carry `title_kept`, the outcome of the job's last title
+request at that PR and head. `true` means that the PR kept its existing title.
+`false` means that the PR carries the requested title. An absent field means that
+the outcome is unknown. The reader accepts only a JSON boolean and refuses
+null, numbers and strings, and it refuses the field on a branch-only receipt. When
+the supervisor records a later head than the tested one, it drops the field.
+
+A job's `--publish` writes the field only when `[ephemeral] receipt_title_kept` is
+`true`; see [configuration](configuration.md) for the rollout order. It writes no
+value when a title was refused or changed by redaction. A `--publish` that asks for
+no title keeps the previous value for the same PR and head, and so does a `done`
+ending that leaves the title alone. A different PR or head drops it. The command's
+own output is unchanged: there, `title_kept` is the sentence that says why the
+title was kept.
+
 The supervisor clears any earlier publication refusal only when it records the
 verified receipt; the publishing job does not mutate the controller ledger after
 a successful push. Pending receipt delivery alone does not make a verified

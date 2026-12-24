@@ -178,6 +178,9 @@ class Ephemeral:
     unattended: bool | None = None
     require_verified_identity: bool = False
     task_publish_first: bool = True
+    # Off by default: a supervisor older than the reader refuses a receipt that
+    # carries title_kept and records nothing at all for that publication.
+    receipt_title_kept: bool = False
     publication_items: dict = field(default_factory=dict)
     # The pool drain recruiting task jobs from ranked ready work when a slot
     # frees (shantytown/recruit.py). Off by default: on by default it was a
@@ -1837,7 +1840,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "receipt_title_kept", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
@@ -1877,6 +1880,10 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     if type(publish_first) is not bool:
         raise ConfigError(f'{path}: ephemeral.task_publish_first must be true or false')
     values['task_publish_first'] = publish_first
+    title_kept = tbl.get('receipt_title_kept', False)
+    if type(title_kept) is not bool:
+        raise ConfigError(f'{path}: ephemeral.receipt_title_kept must be true or false')
+    values['receipt_title_kept'] = title_kept
     if 'publication_items' in tbl:
         from . import publication_binding
         try:

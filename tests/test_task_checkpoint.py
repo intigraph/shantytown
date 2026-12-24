@@ -1997,3 +1997,44 @@ def test_only_an_idle_ending_without_a_pr_adds_the_kept_line(source, monkeypatch
     # A lost create reply may have left a PR: never claim there is none.
     lost = {**idle, 'branch_checkpoint': {**idle['branch_checkpoint'], 'pr': 'unknown'}}
     assert '(pushed, PR state UNKNOWN)' in eph.work_kept(lost)
+
+
+# --- DONE replaces the publication row; the job's own title outcome survives it
+
+@pytest.mark.parametrize('kept', [True, False])
+def test_done_carries_the_title_outcome_at_the_same_pr_and_head(source, monkeypatch, kept):
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head,
+                              verified=True, title_kept=kept)
+    eph.write(root, rec)
+    assert checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY) == 'end publication: published'
+    row = eph.read(root, rec['name'])['publication']
+    assert row['final'] is True and row['title_kept'] is kept
+
+
+@pytest.mark.parametrize('prior', [{'head': 'b' * 40, 'title_kept': True}, {'pr': 8, 'title_kept': True},
+                                   {'repo': 'other/repo', 'title_kept': True}, {},
+                                   {'title_kept': None}, {'title_kept': 1}, {'title_kept': 'kept'}])
+def test_done_never_carries_another_or_invalid_title_outcome(source, monkeypatch, prior):
+    _, rec, head, api, _, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
+    rec['publication'] = {**dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head,
+                                 verified=True), **prior}
+    receipt = checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert receipt['final'] is True and 'title_kept' not in receipt
+
+
+@pytest.mark.parametrize('kept', [True, False])
+def test_done_drops_the_outcome_when_it_writes_another_title(source, monkeypatch, kept):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head,
+                              verified=True, title_kept=kept)
+    receipt = checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert 'title' in writes[0][1] and 'title_kept' not in receipt
+
+
+def test_receipt_title_outcome_configuration_defaults_off_and_rejects_non_bool(tmp_path):
+    assert config._ephemeral(tmp_path, {}).receipt_title_kept is False
+    assert config._ephemeral(tmp_path, {'receipt_title_kept': True}).receipt_title_kept is True
+    for value in ('yes', 1, 0):
+        with pytest.raises(config.ConfigError, match='receipt_title_kept must be true or false'):
+            config._ephemeral(tmp_path, {'receipt_title_kept': value})
