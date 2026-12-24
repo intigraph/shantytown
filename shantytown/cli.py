@@ -6646,8 +6646,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if a.dry_run:
                 print(f"would stop {a.stop}")
                 return OK
+            why = getattr(a, "_stop_reason", "")
             rec, problems = _spawn_end(a, a.stop, "failed",
-                                       f"stopped by {actor or 'operator'}", "stopped",
+                                       f"stopped by {actor or 'operator'}"
+                                       + (f": {why}" if why else ""), "stopped",
                                        detached=False)
             for p in problems:
                 print(f"  ⚠ {p}", file=sys.stderr)
@@ -12203,7 +12205,41 @@ def _foreign_session_refusal(a, agent_name: str, session: str, panes) -> str:
     return ""
 
 
+def _stop_ephemeral(a) -> int | None:
+    """End an ephemeral job through `spawn --stop`; None when `a.agent` is not one.
+
+    A bare pane kill left the job's ledger record `live`, so it kept its pool slot
+    and queued work waited behind a job with no process. The spawn path owns the
+    whole ending (authority, result, teardown, slot release), so there is one."""
+    from . import ephemeral as eph
+    try:
+        if not eph.is_ephemeral(a.root, a.agent):
+            return None
+    except (eph.Refused, OSError, ValueError) as exc:
+        print(f"  could not tell: the job record for {a.agent} is unreadable "
+              f"({type(exc).__name__}); nothing was stopped", file=sys.stderr)
+        return CANNOT_TELL
+    # These describe a crew member who keeps a card and comes back. A job's card
+    # is deleted when it ends, and its own Stop hook may not end jobs.
+    for given, flag in ((getattr(a, "after_turn", False), "--after-turn"),
+                        (getattr(a, "resume_at", None) is not None, "--resume-at"),
+                        (getattr(a, "repool_work", False), "--repool-work")):
+        if given:
+            print(f"  refused: {flag} does not apply to ephemeral job {a.agent}; "
+                  f"end it now with `st agent spawn --stop {a.agent}`", file=sys.stderr)
+            return REFUSED
+    ns = _parse_args(["--root", str(a.root), "agent", "spawn", "--stop", a.agent])
+    ns.root, ns.registry = a.root, getattr(a, "registry", None)
+    ns.repo, ns.dry_run = getattr(a, "repo", None), a.dry_run
+    ns._stop_reason = (getattr(a, "reason", "") or "").strip()
+    return _cmd_spawn(ns)
+
+
 def _cmd_stop(a) -> int:
+    # An internal cycle stop relaunches the same card, so it is not an ending.
+    if (not getattr(a, "_cycle_internal_stop", False)
+            and (ended := _stop_ephemeral(a)) is not None):
+        return ended
     resume_at = getattr(a, 'resume_at', None)
     if resume_at is not None:
         from datetime import datetime
