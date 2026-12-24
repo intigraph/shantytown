@@ -341,3 +341,31 @@ def test_a_store_that_cannot_hold_the_output_launches_in_place(quiet, monkeypatc
     assert _console(monkeypatch, root, *TASK, "it-1") == cli.OK
     assert len(launched) == 1 and "launching inside this command" in capsys.readouterr().err
     assert json.loads(json.dumps(eph.live(root)))[0]["state"] == eph.LIVE
+
+
+def test_the_shipped_keeper_and_command_entry_work(tmp_path, monkeypatch, capfd):
+    """The fixture above swaps the launcher; this runs the real entry points."""
+    monkeypatch.setenv("PYTHONPATH", str(REPO))
+    assert spawn_client.run(tmp_path, ["--version"]) == 0
+    from shantytown import __version__
+    assert __version__ in capfd.readouterr().out
+    assert spawn_client.run(tmp_path, ["no-such-command"]) == 2      # argparse, passed through
+    assert "no-such-command" in capfd.readouterr().err
+    assert list((tmp_path / "ephemeral" / "launches").iterdir()) == []
+
+
+def test_the_shipped_waiter_entry_leaves_an_empty_store(tmp_path):
+    done = subprocess.run([sys.executable, "-P", "-m", "shantytown.queue_wake", str(tmp_path)],
+                          env=dict(os.environ, PYTHONPATH=str(REPO)), capture_output=True,
+                          text=True, timeout=30)
+    assert (done.returncode, done.stderr) == (0, "")
+
+
+def test_output_nobody_collected_is_removed_after_a_day(tmp_path):
+    base = tmp_path / "launches"
+    for name in ("launch-old", "launch-new"):
+        (base / name).mkdir(parents=True)
+        (base / name / "keeper").touch()
+    os.utime(base / "launch-old", (0, 0))
+    spawn_client._prune(base, time.time())
+    assert [p.name for p in base.iterdir()] == ["launch-new"]
