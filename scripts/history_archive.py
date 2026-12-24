@@ -69,6 +69,35 @@ def _preserve(target, saved, expected):
         Path(temporary).unlink(missing_ok=True)
 
 
+def _faults(path, target, metadata, parent):
+    """Name what is wrong, split by whether the owner can repair it in place.
+
+    One undifferentiated refusal hid the cause for thousands of runs: a wrong
+    target and a target directory left at the umask default read the same.
+    """
+    layout, modes = [], []
+    if target.name != path.name and _recaptured(path, target) is None:
+        layout.append('target file name differs')
+    if target.parent.name != path.parent.name:
+        layout.append('target directory name differs')
+    if not stat.S_ISREG(metadata.st_mode):
+        layout.append('target is not a regular file')
+    if metadata.st_uid != os.getuid() or parent.st_uid != os.getuid():
+        layout.append('target has another owner')
+    if metadata.st_nlink != 1:
+        layout.append(f'target has {metadata.st_nlink} hard links')
+    if parent.st_mode & 0o077:
+        modes.append(f'target directory mode is {stat.S_IMODE(parent.st_mode):04o}, need 0700')
+    if metadata.st_mode & 0o077:
+        modes.append(f'target file mode is {stat.S_IMODE(metadata.st_mode):04o}, need 0600')
+    return layout, modes
+
+
+def _refusal(path, faults):
+    return ValueError(f"refused non-private or mismatched archive relocation: {path} "
+                      f"({'; '.join(faults)})")
+
+
 def destination(path):
     """Pin a relocated leaf; never follow an arbitrary writable symlink."""
     path = Path(path)
@@ -76,14 +105,10 @@ def destination(path):
         return path, None
     link = os.readlink(path)
     target = path.resolve(strict=True)
-    metadata, parent = target.stat(), target.parent.stat()
+    layout, modes = _faults(path, target, target.stat(), target.parent.stat())
+    if layout or modes:
+        raise _refusal(path, layout + modes)
     suffix = _recaptured(path, target)
-    if ((target.name != path.name and suffix is None) or target.parent.name != path.parent.name
-            or not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != os.getuid() or parent.st_uid != os.getuid()
-            or metadata.st_mode & 0o077 or parent.st_mode & 0o077
-            or metadata.st_nlink != 1):
-        raise ValueError(f"refused non-private or mismatched archive relocation: {path}")
     if suffix:
         # The suffix identifies the ORIGINAL bytes. Later natural scrubs must
         # keep the same citation, so retain that origin and every predecessor.
@@ -95,6 +120,48 @@ def destination(path):
         if not digest.startswith(suffix):
             raise ValueError("recaptured archive digest does not match suffix")
     return target, link
+
+
+def make_private(path):
+    """Remove group/other access from a correctly laid out relocation.
+
+    Explicit repair only; publication never calls this. The owner-only check is
+    met, not relaxed: bits are only removed, every other fault still refuses
+    before anything changes, and destination() must accept the result.
+    """
+    path = Path(path)
+    if not path.is_symlink():
+        return False
+    target = path.resolve(strict=True)
+    metadata, parent = target.stat(), target.parent.stat()
+    layout, modes = _faults(path, target, metadata, parent)
+    if layout:
+        raise _refusal(path, layout + modes)
+    if not modes:
+        return False
+    # Hold both inodes, so a swapped path cannot redirect a chmod.
+    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        leaf = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        with os.fdopen(leaf, 'rb') as stream:
+            held = os.fstat(stream.fileno()), os.fstat(directory)
+            if [(i.st_dev, i.st_ino) for i in held] != [
+                    (i.st_dev, i.st_ino) for i in (metadata, parent)]:
+                raise ValueError(f"archive relocation changed during repair: {path}")
+            suffix = _recaptured(path, target)
+            if suffix:
+                try:
+                    digest = _private_digest(_origin(target))
+                except FileNotFoundError:
+                    digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                if not digest.startswith(suffix):
+                    raise ValueError("recaptured archive digest does not match suffix")
+            os.fchmod(directory, stat.S_IMODE(parent.st_mode) & ~0o077)
+            os.fchmod(stream.fileno(), stat.S_IMODE(metadata.st_mode) & ~0o077)
+    finally:
+        os.close(directory)
+    destination(path)
+    return True
 
 
 @contextmanager
