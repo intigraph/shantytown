@@ -395,6 +395,7 @@ def _lock_file(root, filename):
 
 _LAUNCHER = re.compile(r"[0-9a-f]{32}")
 
+
 def _launcher_file(token: str) -> str:
     return f".launcher-{token}.lock"
 
@@ -458,7 +459,7 @@ def abandoned_launches(root) -> list[dict]:
 def abandoned_ticket(root, rec: dict) -> dict | None:
     """The ticket that puts an abandoned launch back in the queue, or None when
     it must end as failed: it cannot be queued, it was dropped or cancelled, or a
-    launch of it died before. A death before the reservation counts too: one count per ticket."""
+    launch of it died before. A death before the reservation counts too."""
     ticket = rec.get("relaunch")
     if not isinstance(ticket, dict) or (ticket.get("recoveries") or 0) >= MAX_RECOVERIES:
         return None
