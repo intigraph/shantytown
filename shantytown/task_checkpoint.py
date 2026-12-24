@@ -226,8 +226,8 @@ def final_metadata(rec, head, summary):
             body += "\n\nNot finished here\n" + "".join(
                 f"\n- {row['title']}" for row in rec["bound_haul"]["members"] if row not in finished)
             if draft(rec):
-                body += ("\n\nThis is a draft because work on a member kept failing. "
-                         "Its commits can be on this branch.")
+                body += ("\n\nThis is a draft because this branch can hold commits "
+                         "of a change that is not finished.")
     return title, body
 
 
@@ -811,7 +811,7 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
     if outcome.get('draft_kept'):
         where += '; PR kept as a draft (parked before this job)'
     if outcome.get('draft'):
-        where += '; PR opened as a draft (a haul member kept failing)'
+        where += '; PR opened as a draft (commits of an unfinished haul member)'
     if left:
         where += '; left uncommitted (st tooling block only): ' + ', '.join(left)
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')

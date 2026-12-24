@@ -348,8 +348,9 @@ body comes from `--pr-body-file` or from the summaries of the finished members,
 and lists the finished and the unfinished members by title. The pull request
 opens at the handoff because no later job can be relied on to open it. Two
 remaining members would each carry the same commits, and a member that depends
-on finished work waits until it lands. It is ready for review, except after
-`--reason failing`. Commits of the failed member can then be on the branch, so
+on finished work waits until it lands. It is ready for review, with two
+exceptions: after `--reason failing`, and when the member that was open at the
+handoff already has commits. Unfinished commits can then be on the branch, so
 the pull request opens as a draft and a person decides when it is ready.
 
 A job already bound to a pull request opens no second one and keeps that PR's

@@ -354,6 +354,10 @@ def handoff(root, name, tracker, reason, notes):
         if current.get("publication_refusal") or not (published or pushed):
             raise eph.Refused("missing verified push of current HEAD")
         group.update(handoff=reason, checkpoint=checkpoint)
+        # The context can run out in the middle of a member. Its commits are then
+        # on the branch too, and no reviewer can tell them from finished work.
+        if any("base" in m and "outcome" not in m and m["base"] != head for m in group["members"]):
+            group["partial"] = True
         save(root, rec)
         return f"haul handoff ({reason})" + "".join(f"\n{k}: {v}" for k, v in checkpoint.items())
 
@@ -440,7 +444,8 @@ def handed_off(rec):
 
 def draft(rec):
     """Whether a reviewer could take this haul's pull request for finished work by mistake."""
-    return (rec.get("bound_haul") or {}).get("handoff") == "failing"
+    group = rec.get("bound_haul") or {}
+    return group.get("handoff") == "failing" or bool(group.get("partial"))
 
 
 def _pushed(rec):

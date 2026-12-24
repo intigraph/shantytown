@@ -7285,7 +7285,7 @@ def test_bound_haul_yield_survives_a_failed_checkpoint_comment(bound_store, monk
 
 
 def _handed_off_haul(bound_store, monkeypatch, reason, *, finished=True, create_fails=False,
-                     existing=False, left="Fix parser"):
+                     existing=False, left="Fix parser", partial=False):
     """End a haul of three with `st haul handoff` while its second member is open."""
     from dataclasses import replace
     from shantytown import pr_preflight, publication_receipt
@@ -7301,7 +7301,7 @@ def _handed_off_haul(bound_store, monkeypatch, reason, *, finished=True, create_
     assert _st(root, "--report", "--member", "it-a", "--verdict", "done" if finished else "failed",
                "--summary", "missing -> fixed") == cli.OK
     assert _st(root, "--report", "--member", "it-b", "--begin-member") == cli.OK
-    if reason == "failing":
+    if reason == "failing" or partial:
         _git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty",
              "-m", "test(example): try second member", cwd=ws)
         head = pr_preflight.git(ws, "rev-parse", "HEAD")
@@ -7322,6 +7322,17 @@ def _handed_off_haul(bound_store, monkeypatch, reason, *, finished=True, create_
                                  comments=comments, created=created, tracker=tracker, ended=ended)
 
 
+@pytest.mark.parametrize("reason", ["context", "oversize", "blocked"])
+def test_bound_haul_handoff_in_the_middle_of_a_member_opens_a_draft(bound_store, monkeypatch, reason):
+    run = _handed_off_haul(bound_store, monkeypatch, reason, partial=True)
+    pull, = run.created
+    assert pull.draft is True and pull.head == run.head
+    assert "First change" in pull.body.partition("Not finished here")[0]
+    assert "not finished" in pull.body.rpartition("This is a draft")[2]
+    note, = [c[1] for c in run.comments if c[0] == "it-b" and c[1].startswith("Haul checkpoint: ")]
+    assert "a draft, not merged" in note
+
+
 @pytest.mark.parametrize("reason", ["context", "oversize", "blocked", "failing"])
 def test_bound_haul_handoff_opens_one_pull_request(bound_store, monkeypatch, reason):
     from shantytown import pr_preflight
@@ -7329,7 +7340,7 @@ def test_bound_haul_handoff_opens_one_pull_request(bound_store, monkeypatch, rea
     pull, = run.created
     assert run.code == cli.OK, run.ended["result"]["summary"]
     assert pull.head == run.head == pr_preflight.git(run.remote, "rev-parse", "wt/" + run.name)
-    # Only repeated failures leave a branch that a reviewer must not take for finished work.
+    # Repeated failures leave a branch that a reviewer must not take for finished work.
     assert pull.draft is (reason == "failing")
     assert pull.title == "fix(example): finish first member"
     done, _, left = pull.body.partition("Not finished here")
