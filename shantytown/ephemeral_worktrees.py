@@ -32,6 +32,29 @@ def inventory():
                     yield tree
 
 
+# What setuptools writes into <name>.egg-info when a project is installed.
+EGG_INFO_FILES = {'PKG-INFO', 'SOURCES.txt', 'dependency_links.txt', 'entry_points.txt',
+                  'namespace_packages.txt', 'not-zip-safe', 'requires.txt', 'top_level.txt',
+                  'zip-safe'}
+
+
+def install_metadata(path):
+    """Metadata an install generated: `<name>.egg-info` beside the project file,
+    holding only regular files that setuptools writes.
+
+    This releases a WHOLE ended tree and is not part of event_cleanup.derived:
+    that one also empties trees that stay, where an editable install still
+    reads this directory."""
+    path = Path(path)
+    if (not path.name.endswith('.egg-info') or not event_cleanup.real_directory(path)
+            or not any((path.parent / name).is_file()
+                       for name in ('pyproject.toml', 'setup.py', 'setup.cfg'))):
+        return False
+    files = list(path.iterdir())
+    return (path / 'PKG-INFO') in files and all(
+        f.name in EGG_INFO_FILES and f.is_file() and not f.is_symlink() for f in files)
+
+
 def inspect_tree(tree, rec, run=event_cleanup.git):
     """Prove the primary checkout, HEAD and owned kit stashes together."""
     def git(*args):
@@ -101,7 +124,8 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
     ignored = git('ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z')
     for entry in ignored.split('\0'):
         rel = entry.rstrip('/')
-        if not rel or event_cleanup.derived(tree / rel) or rel.split('/')[0] in runtime:
+        if (not rel or event_cleanup.derived(tree / rel) or install_metadata(tree / rel)
+                or rel.split('/')[0] in runtime):
             continue
         files = git('ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', entry)
         for name in files.split('\0'):

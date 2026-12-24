@@ -523,6 +523,54 @@ def test_pytest_cache_and_mdbook_output_are_build_debris_only_by_proof(project, 
         assert result[0].endswith('kept (ignored output is not known build debris)') and tree.exists()
 
 
+@pytest.mark.parametrize('case,reaped', [
+    ('installed', True), ('no-project-file', False), ('no-pkg-info', False),
+    ('extra-file', False), ('nested-directory', False), ('symlink-inside', False),
+    ('beside-unpushed-commit', False)])
+def test_install_metadata_releases_an_ended_tree_only_by_proof(project, tmp_path, case, reaped):
+    root, primary, tree = project
+    with (primary / '.git' / 'info' / 'exclude').open('a') as exclude:
+        exclude.write('*.egg-info/\n')
+    if case != 'no-project-file':
+        (tree / 'pyproject.toml').write_text('[project]\nname = "fixture"\n')
+        git(tree, 'add', 'pyproject.toml')
+        git(tree, 'commit', '-qm', 'project file')
+        if case != 'beside-unpushed-commit':
+            git(tree, 'push', '-q', 'origin', 'HEAD:refs/heads/topic')
+    egg = tree / 'fixture.egg-info'
+    egg.mkdir()
+    for name in ('PKG-INFO', 'SOURCES.txt', 'dependency_links.txt', 'entry_points.txt',
+                 'requires.txt', 'top_level.txt'):
+        (egg / name).write_text('generated\n')
+    if case == 'no-pkg-info':
+        (egg / 'PKG-INFO').unlink()
+    if case == 'extra-file':
+        (egg / 'notes.md').write_text('agent output')
+    if case == 'nested-directory':
+        (egg / 'work').mkdir()
+        (egg / 'work' / 'notes.md').write_text('agent output')
+    if case == 'symlink-inside':
+        (egg / 'requires.txt').unlink()
+        (egg / 'requires.txt').symlink_to(tmp_path)
+    assert git(tree, 'status', '--porcelain') == ''
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    if reaped:
+        assert result[0].endswith(': removed') and not tree.exists()
+    else:
+        assert ': kept (' in result[0] and tree.exists() and egg.exists()
+        if case != 'beside-unpushed-commit':
+            assert result[0].endswith('kept (ignored output is not known build debris)')
+
+
+def test_install_metadata_is_not_a_cache_that_a_kept_tree_loses(tmp_path):
+    # An editable install in a tree that stays still reads this directory.
+    (tmp_path / 'pyproject.toml').write_text('[project]\n')
+    egg = tmp_path / 'fixture.egg-info'
+    egg.mkdir()
+    (egg / 'PKG-INFO').write_text('generated\n')
+    assert ew.install_metadata(egg) and not event_cleanup.derived(egg)
+
+
 def test_derived_names_a_book_dir_only_beside_book_toml(tmp_path):
     (tmp_path / 'book').mkdir()
     assert not event_cleanup.derived(tmp_path / 'book')
