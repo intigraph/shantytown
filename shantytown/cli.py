@@ -22759,12 +22759,13 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
         return snapshot["rows"]
 
     def leads():
-        names = [c.name for c in agents if not getattr(c, "retired", False)
+        cards = [c for c in agents if not getattr(c, "retired", False)
                  and "lead" in (c.effective_roles() if callable(getattr(c, "effective_roles", None))
                                 else (c.role,))]
-        return cv.lead_observations(names, snapshot["rows"], records,
+        return cv.lead_observations([c.name for c in cards], snapshot["rows"], records,
                                     {r.get("name") for r in live},
-                                    cv.crew_dispatches(root))
+                                    cv.crew_dispatches(root),
+                                    {c.name: cv.lead_activity(c, panes, root) for c in cards})
 
     full_read = getattr(tracker, "stranded_read", None)
 
