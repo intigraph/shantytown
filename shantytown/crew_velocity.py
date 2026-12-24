@@ -662,10 +662,14 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
     """One census at one cutoff. Called from the existing tend pass only."""
     stamp = int(time.time() if now is None else now)
     idle_path = Path(root) / "velocity" / "idle.json"
+    step = "lanes"
     try:
         lanes = sources.lanes()
+        step = "ready items"
         rows = list(sources.ready_rows())
+        step = "leads"
         observed = sources.leads()
+        step = "idle clock"
         try:
             previous = json.loads(idle_path.read_text())
         except FileNotFoundError:
@@ -673,6 +677,7 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
         if not isinstance(previous, dict):
             previous = {}
         idle, idle_state = advance_idle(previous, observed, stamp)
+        step = "repositories"
         inventory = sources.repos()
         if not inventory:
             raise Unknown("no crew repositories declared")
@@ -681,11 +686,16 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
         from .velocity_forge import each
         repos = dict(zip(inventory, each(
             inventory.values(), lambda source: sources.repo_events(source, stamp))))
-        data = census(timestamp=stamp, lanes=lanes, ready=ready_priority(rows),
-                      idle=idle, repos=repos, stale=sources.stale(rows))
+        step = "ready counts"
+        ready = ready_priority(rows)
+        step = "merged items"  # may close items, so everything else is read first
+        merged = sources.stale(rows)
+        step = "assembly"
+        data = census(timestamp=stamp, lanes=lanes, ready=ready,
+                      idle=idle, repos=repos, stale=merged)
         sources.check_budget()
     except Exception as exc:  # noqa: BLE001 — partial reads invalidate the pass
-        why = str(exc) if isinstance(exc, Unknown) else _cause(exc)
+        why = str(exc) if isinstance(exc, Unknown) else f"{step}: {_cause(exc)}"
         return f"census PARTIAL ({why}); " + publish(census_path, partial(stamp, why),
                                                      writer, run=run)
     # Persist the idle clock only from a complete pass, so a failed read can

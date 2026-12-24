@@ -127,6 +127,28 @@ def _sources(**over):
     return cv.Sources(**base)
 
 
+@pytest.mark.parametrize("source, step", [
+    ("lanes", "lanes"), ("ready_rows", "ready items"), ("leads", "leads"),
+    ("repos", "repositories"), ("repo_events", "repositories"), ("stale", "merged items"),
+])
+def test_a_partial_census_names_the_failed_step_and_its_cause(tmp_path, source, step):
+    def broken(*_args):
+        raise RuntimeError("read refused")
+
+    out = tmp_path / "census.json"
+    msg = cv.tend_callback(tmp_path, out, _sources(**{source: broken}), now=1000)
+    assert json.loads(out.read_text())["why"] == f"{step}: RuntimeError: read refused"
+    assert f"({step}: RuntimeError: read refused)" in msg
+
+
+def test_nothing_can_be_closed_before_the_ready_counts_are_proven(tmp_path):
+    swept = []
+    cv.tend_callback(tmp_path, tmp_path / "census.json", _sources(
+        ready_rows=lambda: [None],
+        stale=lambda rows: swept.append(rows)), now=1000)
+    assert swept == []
+
+
 def test_callback_writes_complete_census_and_invokes_writer(tmp_path):
     out = tmp_path / "census" / "velocity.json"
     run = Run((0, ""))
@@ -171,7 +193,7 @@ def test_an_unexpected_failure_logs_its_message_once_bounded_and_masked(tmp_path
 
     out = tmp_path / "velocity.json"
     msg = cv.tend_callback(tmp_path, out, _sources(ready_rows=refused), now=NOW)
-    assert msg.startswith("census PARTIAL (RuntimeError: br ready failed: push read UNKNOWN "
+    assert msg.startswith("census PARTIAL (ready items: RuntimeError: br ready failed: push read UNKNOWN "
                           "[reason=proof_budget]"), msg
     assert "abc123short" not in msg and "\n" not in msg and len(msg) < 400
     data = json.loads(out.read_text())
@@ -183,7 +205,7 @@ def test_a_failure_without_a_message_still_names_its_type(tmp_path):
         raise RuntimeError
 
     msg = cv.tend_callback(tmp_path, tmp_path / "v.json", _sources(lanes=silent), now=NOW)
-    assert msg.startswith("census PARTIAL (RuntimeError)"), msg
+    assert msg.startswith("census PARTIAL (lanes: RuntimeError)"), msg
 
 
 def test_partial_pass_does_not_touch_idle_clock(tmp_path):
