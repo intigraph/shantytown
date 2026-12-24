@@ -205,19 +205,19 @@ is_owned_metric_fixture() {
   local dir="$1" physical prefix rest suite root common hooks
   prefix="$HOME/.cache/aegis-metric-fixtures/"
   case "$dir/" in "$prefix"*) ;; *) return 1 ;; esac
-  physical="$(realpath -e -- "$dir" 2>/dev/null)" || return 1
+  physical="$(physical_path "$dir" 2>/dev/null)" || return 1
   case "$physical" in "$prefix"*) ;; *) return 1 ;; esac
   rest="${physical#"$prefix"}"
   suite="${rest%%/*}"
   [[ "$suite" =~ ^suite-[A-Za-z0-9_]{8}$ ]] || return 1
   root="$prefix$suite"
   [ ! -L "$root" ] || return 1
-  [ "$(stat -c '%u:%a' -- "$root" 2>/dev/null)" = "$(id -u):700" ] || return 1
+  [ "$(owner_mode "$root" 2>/dev/null)" = "$(id -u):700" ] || return 1
   common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
-  common="$(realpath -e -- "$common" 2>/dev/null)" || return 1
+  common="$(physical_path "$common" 2>/dev/null)" || return 1
   case "$common" in "$root"/*) ;; *) return 1 ;; esac
   hooks="$(git -C "$dir" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)" || return 1
-  hooks="$(realpath -e -- "$hooks" 2>/dev/null)" || return 1
+  hooks="$(physical_path "$hooks" 2>/dev/null)" || return 1
   [ -d "$hooks" ] || return 1
   case "$hooks" in "$root"/*) return 0 ;; *) return 1 ;; esac
 }
@@ -227,7 +227,7 @@ is_owned_metric_fixture() {
 # physical roots, pytest's current-generation link, and repository/hooks custody.
 is_owned_pytest_fixture() {
   local dir="$1" physical generation parent tmp current common hooks uid user
-  physical="$(realpath -e -- "$dir" 2>/dev/null)" || return 1
+  physical="$(physical_path "$dir" 2>/dev/null)" || return 1
   [ "$physical" = "$dir" ] || return 1
   generation="$physical"
   while [[ "${generation##*/}" != pytest-[0-9]* ]]; do
@@ -241,19 +241,19 @@ is_owned_pytest_fixture() {
   case "$tmp" in "$HOME"/*) ;; *) return 1 ;; esac
   for current in "$tmp" "$parent" "$generation"; do
     [ ! -L "$current" ] || return 1
-    [ "$(stat -c '%u:%a' -- "$current" 2>/dev/null)" = "$uid:700" ] || return 1
+    [ "$(owner_mode "$current" 2>/dev/null)" = "$uid:700" ] || return 1
   done
   [ -L "$parent/pytest-current" ] || return 1
-  [ "$(stat -c '%u' -- "$parent/pytest-current" 2>/dev/null)" = "$uid" ] || return 1
-  current="$(realpath -e -- "$parent/pytest-current" 2>/dev/null)" || return 1
+  [ "$(owner_uid "$parent/pytest-current" 2>/dev/null)" = "$uid" ] || return 1
+  current="$(physical_path "$parent/pytest-current" 2>/dev/null)" || return 1
   [ "${current%/*}" = "$parent" ] || return 1
   [[ "${current##*/}" =~ ^pytest-[0-9]+$ ]] || return 1
-  [ "$(stat -c '%u:%a' -- "$current" 2>/dev/null)" = "$uid:700" ] || return 1
+  [ "$(owner_mode "$current" 2>/dev/null)" = "$uid:700" ] || return 1
   common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
-  common="$(realpath -e -- "$common" 2>/dev/null)" || return 1
+  common="$(physical_path "$common" 2>/dev/null)" || return 1
   case "$common" in "$generation"/*) ;; *) return 1 ;; esac
   hooks="$(git -C "$dir" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)" || return 1
-  hooks="$(realpath -e -- "$hooks" 2>/dev/null)" || return 1
+  hooks="$(physical_path "$hooks" 2>/dev/null)" || return 1
   [ -d "$hooks" ] || return 1
   case "$hooks" in "$generation"/*) return 0 ;; *) return 1 ;; esac
 }
@@ -265,7 +265,7 @@ is_ephemeral_producer_checkout() {
   local dir="$1" common="$2" prefix physical rest root hooks
   prefix="$HOME/.local/state/quipu-share-producer/"
   case "$dir" in "$prefix"*) ;; *) return 1 ;; esac
-  physical="$(realpath -e -- "$dir" 2>/dev/null)" || return 1
+  physical="$(physical_path "$dir" 2>/dev/null)" || return 1
   [ "$physical" = "$dir" ] || return 1
   case "$physical" in "$prefix"*) ;; *) return 1 ;; esac
   rest="${physical#"$prefix"}"
@@ -274,17 +274,44 @@ is_ephemeral_producer_checkout() {
   [[ "$rest" =~ ^[^/]+/source-[A-Za-z0-9_]{8}/source$ ||
      "$rest" =~ ^produce-[A-Za-z0-9_]{8}/source$ ]] || return 1
   root="${physical%/source}"
-  [ "$(stat -c '%u:%a' -- "$root" 2>/dev/null)" = "$(id -u):700" ] || return 1
-  common="$(realpath -e -- "$common" 2>/dev/null)" || return 1
+  [ "$(owner_mode "$root" 2>/dev/null)" = "$(id -u):700" ] || return 1
+  common="$(physical_path "$common" 2>/dev/null)" || return 1
   case "$common" in "$root"/*) ;; *) return 1 ;; esac
   # Common Git/hooks may live inside scratch while a persistent checkout
   # outside it shares them. SEEN_COMMON can hide that checkout later in the
   # sweep, so any linked-worktree registry (even stale/unknown) is persistent.
   [ ! -e "$common/worktrees" ] && [ ! -L "$common/worktrees" ] || return 1
   hooks="$(git -C "$dir" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)" || return 1
-  hooks="$(realpath -e -- "$hooks" 2>/dev/null)" || return 1
+  hooks="$(physical_path "$hooks" 2>/dev/null)" || return 1
   [ -d "$hooks" ] || return 1
   case "$hooks" in "$root"/*) return 0 ;; *) return 1 ;; esac
+}
+
+# GNU coreutils and the BSD userland (macOS) spell these reads differently: GNU
+# `stat -c` and `realpath -e` exit 1 on a Mac, so every custody check above
+# refused and every private fixture was counted as persistent coverage there.
+# GNU is tried first, so a Linux host runs exactly the commands it ran before.
+# Defined here, beside the checks, because the custody tests load this block.
+physical_path() {
+  realpath -e -- "$1" 2>/dev/null && return 0
+  # BSD realpath has no -e; it already refuses a missing component.
+  ! realpath -e -- / >/dev/null 2>&1 && realpath -- "$1"
+}
+owner_mode() {
+  local out mode
+  out="$(stat -c '%u:%a' -- "$1" 2>/dev/null)" && { printf '%s\n' "$out"; return 0; }
+  # %Mp%Lp is special bits then permissions ("0700"); GNU %a drops the zero.
+  out="$(stat -f '%u:%Mp%Lp' -- "$1" 2>/dev/null)" || return 1
+  mode="${out#*:}"
+  printf '%s:%s\n' "${out%%:*}" "${mode#0}"
+}
+physical_dir_of() {
+  local dir
+  dir="$(physical_path "$(dirname -- "$1")" 2>/dev/null)" || return 1
+  printf '%s/%s\n' "${dir%/}" "$(basename -- "$1")"
+}
+owner_uid() {
+  stat -c '%u' -- "$1" 2>/dev/null || stat -f '%u' -- "$1" 2>/dev/null
 }
 
 repo_label() {
@@ -398,14 +425,17 @@ is_armed() {
   hook="$(hook_path "$dir")" || return 1
   [ -L "$hook" ] || return 1
   target="$(readlink -f "$hook")" || return 1
-  [ "$target" = "$LIVE_GUARD" ] || return 1
+  # readlink -f returns the physical path, so compare it with the physical form of
+  # the live directory: a HOME below a linked directory (macOS /var is a link to
+  # /private/var) read every armed hook as UNARMED. The file itself stays exact.
+  [ "$target" = "$(physical_dir_of "$LIVE_GUARD")" ] || return 1
   [ -x "$target" ] && [ ! -w "$target" ] || return 1
   cmp -s "$GUARD" "$target" || return 1
   # The credential scan is part of "armed": a repo with the scrub but without the
   # gitleaks link pushes secrets unchecked, so it must count as UNARMED.
   local gl
   gl="$(dirname "$hook")/pre-push.d/50-gitleaks"
-  [ -L "$gl" ] && [ "$(readlink -f "$gl")" = "$LIVE_GITLEAKS" ] && cmp -s "$GITLEAKS_HOOK" "$LIVE_GITLEAKS"
+  [ -L "$gl" ] && [ "$(readlink -f "$gl")" = "$(physical_dir_of "$LIVE_GITLEAKS")" ] && cmp -s "$GITLEAKS_HOOK" "$LIVE_GITLEAKS"
 }
 
 if [ "${1:-}" = "--selftest" ]; then
@@ -733,7 +763,7 @@ if [ "${1:-}" = "--selftest" ]; then
     echo "FAIL external effective hooks were excluded"; fail=1
   fi
   git -C "$fr/private" config core.hooksPath '../../../../regular/.git/hooks'
-  if [ "$(realpath -e -- "$(git -C "$fr/private" rev-parse --path-format=absolute --git-path hooks)")" = "$fh/regular/.git/hooks" ] \
+  if [ "$(physical_path "$(git -C "$fr/private" rev-parse --path-format=absolute --git-path hooks)")" = "$fh/regular/.git/hooks" ] \
      && ! HOME="$fh" is_owned_metric_fixture "$fr/private"; then
     echo "ok   actual external relative core.hooksPath stays in coverage"
   else

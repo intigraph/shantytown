@@ -4285,6 +4285,9 @@ def test_job_worktree_inventory_scans_configured_roots_and_avoids_symlinks(
     monkeypatch.setenv('GT_ROOT', str(roots[0]))
     monkeypatch.setenv('WORKSPACE_ROOT', str(roots[1]))
     monkeypatch.setattr(worktree_storage, 'configured_root', lambda: roots[2])
+    # Away from the checkout: a checkout below a deployment directory otherwise
+    # finds that deployment's .shanty by walk-up and scans its checkout roots.
+    monkeypatch.chdir(tmp_path)
     expected = []
     for root in roots:
         tree = root / 'project-wt' / 'eph-task-abcdef'

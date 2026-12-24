@@ -1,6 +1,7 @@
 import json
 import time
 import os
+import sys
 from pathlib import Path
 import subprocess
 
@@ -263,7 +264,12 @@ def test_receipt_matches_allocated_du_for_removed_output(repo):
     output = tree / 'build'
     output.mkdir()
     (output / 'blob').write_bytes(b'x' * 19001)
-    measured = int(subprocess.check_output(['du', '-s', '-B1', str(output)], text=True).split()[0])
+    if sys.platform.startswith('linux'):
+        measured = int(subprocess.check_output(['du', '-s', '-B1', str(output)], text=True).split()[0])
+    else:
+        # -B1 (byte units) is GNU du; BSD du reads -B as a block size and still
+        # prints 512-byte blocks. -k is POSIX, and APFS allocates whole 4 KiB.
+        measured = int(subprocess.check_output(['du', '-sk', str(output)], text=True).split()[0]) * 1024
     rows = sweep(repo)
     assert next(row['bytes'] for row in rows if row['path'] == str(output)) == measured
     assert not output.exists() and not tree.exists()

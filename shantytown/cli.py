@@ -7672,7 +7672,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec, expected_servers=kit, before_provision=True,
                     kit_unavailable=unavailable, kit_error=kit_error,
                     kit_source=kit_source):
-                raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
+                # The cause goes before the path: the ledger keeps 240 characters,
+                # and a long temporary root (macOS) pushed the cause past the cut.
+                raise eph.Refused(f"job worktree is not trusted: {why} ({rec['workspace']})")
         if rec.get("worktree_of") and eph.source_job(rec) and not uid_launch:
             from . import job_commit
             rec["publication_public"] = eph.public_source(rec)
