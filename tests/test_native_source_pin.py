@@ -218,7 +218,7 @@ def test_refresh_callback_inherits_verified_exclusive_descriptor(source,monkeypa
     root,_,_,_,_=source
     calls=[]
     def run(argv,**kw):
-        fd=int(kw['env']['AEGIS_NATIVE_SOURCE_REFRESH_FD'])
+        fd=int(kw['env']['SHANTY_NATIVE_SOURCE_REFRESH_FD'])
         assert kw['pass_fds']==(fd,)
         assert pin.check_refresh_fd(fd,root)['root']==str(root)
         calls.append(argv)

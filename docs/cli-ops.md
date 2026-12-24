@@ -161,10 +161,21 @@ credential while `[env]` names no shared token file. `st ops hooks check` then
 names the agent (`TOKEN-FILE`), lists the reason, and exits 1. The check reads
 back, per agent, which source supplied each key, as the capture last saw it; it
 shows key names, sources and file states, never paths or values.
+A refusal is also kept per transcript, because the per-agent record is
+overwritten by the next capture: a clean session later must not hide that an
+earlier transcript still holds a bare token. It stays open until that same
+transcript is scrubbed again in full with masking covered (its own next `Stop`),
+or `python -m shantytown.stats masking-resolve --transcript <path>` closes it:
+a transcript still on disk is scrubbed again, and only when masking is covered
+in that process; one gone from disk is recorded as gone. `--list` names the open
+transcripts. Nothing closes more than the transcript named, and nothing expires
+by time; until then `st ops hooks check` names the agent and exits 1.
 `python -m shantytown.stats masking-refusals [--root <root>]` asks the same record
-(exit 0 covered, 1 names refused agents, 2 unknown); `scripts/st-history-corpus.sh`
-asks it before syncing to `ST_HISTORY_CORPUS_SYNC_DEST` and, unless it exits 0,
-skips the transfer off the host and says so.
+(exit 0 covered, 1 names agents with a refused transcript, 2 unknown: no store,
+no capture recorded, or a capture whose source lookup failed);
+`scripts/st-history-corpus.sh` asks it before syncing to
+`ST_HISTORY_CORPUS_SYNC_DEST` and, unless it exits 0, skips the transfer off the
+host and says so.
 
 ### Lead mini lifecycle
 

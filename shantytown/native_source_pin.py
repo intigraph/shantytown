@@ -375,7 +375,7 @@ def main():
         with refreshing() as lease:
             if lease is None:
                 return subprocess.run(argv).returncode
-            env = dict(os.environ, AEGIS_NATIVE_SOURCE_REFRESH_FD=str(lease.fd))
+            env = dict(os.environ, SHANTY_NATIVE_SOURCE_REFRESH_FD=str(lease.fd))
             return subprocess.run(argv, env=env, pass_fds=(lease.fd,)).returncode
     except BlockingIOError:
         if args.command == 'refresh':

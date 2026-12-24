@@ -68,6 +68,19 @@ CREATE TABLE IF NOT EXISTS token_sources (
     ts       REAL NOT NULL,
     sources  TEXT NOT NULL          -- JSON, see token_file_sources()
 );
+-- One row per transcript a capture could not prove masked. The per-agent row
+-- above is overwritten by every capture, so a later clean session would erase
+-- the only record that an earlier transcript still holds a bare token. A row
+-- stays open until THAT transcript is scrubbed again with masking covered, or
+-- an operator records that it is gone from disk; nothing expires it by time.
+CREATE TABLE IF NOT EXISTS masking_refusals (
+    transcript   TEXT PRIMARY KEY,  -- local path, or "session:<id>" with none
+    agent        TEXT NOT NULL,
+    ts           REAL NOT NULL,
+    state        TEXT NOT NULL,     -- refused | unknown (source lookup failed)
+    resolved     TEXT,              -- NULL while open; rescrubbed | gone
+    resolved_ts  REAL
+);
 """
 
 
@@ -620,11 +633,54 @@ def _record_token_sources(conn, agent: str, sources: dict, now: float) -> None:
                  (agent, now, json.dumps(sources, sort_keys=True)))
 
 
+def _transcript_key(payload: dict, agent: str) -> str:
+    tp = payload.get("transcript_path")
+    if isinstance(tp, str) and tp:
+        return os.path.abspath(tp)
+    return f"session:{payload.get('session_id') or agent}"
+
+
+def _record_masking_refusal(conn, key: str, agent: str, state: str, now: float) -> None:
+    """Open (or reopen) the refusal for one transcript; never touches another."""
+    conn.execute("INSERT INTO masking_refusals(transcript, agent, ts, state) VALUES (?,?,?,?) "
+                 "ON CONFLICT(transcript) DO UPDATE SET agent=excluded.agent, ts=excluded.ts, "
+                 "state=CASE WHEN masking_refusals.resolved IS NULL "
+                 "AND masking_refusals.state='refused' THEN 'refused' ELSE excluded.state END, "
+                 "resolved=NULL, resolved_ts=NULL", (key, agent, now, state))
+
+
+def _resolve_masking_refusal(conn, key: str, how: str, now: float) -> int:
+    return conn.execute("UPDATE masking_refusals SET resolved=?, resolved_ts=? "
+                        "WHERE transcript=? AND resolved IS NULL", (how, now, key)).rowcount
+
+
+def open_masking_refusals(root: Path) -> list[dict] | None:
+    """Open per-transcript refusals, READ-ONLY; None when the store or table is absent."""
+    p = Path(root) / "stats.sqlite"
+    if not p.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=3)
+        try:
+            rows = conn.execute("SELECT transcript, agent, ts, state FROM masking_refusals "
+                                "WHERE resolved IS NULL ORDER BY transcript").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return [{"transcript": t, "agent": a, "ts": float(ts), "state": st}
+            for t, a, ts, st in rows]
+
+
 def token_file_missing(records: dict | None) -> list[str]:
-    """Agents whose last capture refused masking for any reason
-    token_file_problems names. An unparseable record counts too."""
-    return sorted(agent for agent, rec in (records or {}).items()
-                  if token_file_problems(rec.get("sources")))
+    """Agents with a transcript still open as refused or unknown. A record read
+    without that count (built by hand) falls back to its last capture's sources,
+    and an unparseable one counts too."""
+    def refused(rec):
+        if "open_refusals" in rec:
+            return rec["open_refusals"] > 0
+        return bool(token_file_problems(rec.get("sources")))
+    return sorted(agent for agent, rec in (records or {}).items() if refused(rec))
 
 
 def token_source_lines(records: dict | None) -> list[str]:
@@ -645,6 +701,9 @@ def token_source_lines(records: dict | None) -> list[str]:
                              f"names a file that is {entry.get('state')}")
         if agent in missing and src.get("agent_override"):
             lines.append(f"{'':11} {agent}: per-agent credential; [env] names no shared token file")
+        if rec.get("open_refusals"):
+            lines.append(f"{'':11} {agent}: {rec['open_refusals']} transcript(s) not proven masked; "
+                         f"see python -m shantytown.stats masking-resolve --list")
     return lines
 
 
@@ -671,6 +730,15 @@ def recorded_token_sources(root: Path) -> dict[str, dict] | None:
             out[agent] = {"ts": float(ts), "sources": json.loads(raw)}
         except (TypeError, ValueError):
             out[agent] = {"ts": float(ts or 0), "sources": None}
+    # The per-agent row is only the last capture; what a check may pass on is
+    # whether any transcript of the agent is still open. A store without the
+    # table proves nothing for any agent, so each one counts as open.
+    refusals = open_masking_refusals(root)
+    for rec in out.values():
+        rec["open_refusals"] = 1 if refusals is None else 0
+    for row in refusals or []:
+        rec = out.setdefault(row["agent"], {"ts": row["ts"], "sources": None, "open_refusals": 0})
+        rec["open_refusals"] = rec.get("open_refusals", 0) + 1
     return out
 
 
@@ -717,18 +785,21 @@ def _scrub_transcript(path: str, *, full: bool = False, root=None) -> int:
         return count
 
 
-def _safe_scrub_transcript(path: object, *, full: bool = False, root=None) -> None:
-    """Best-effort wrapper preserving capture's fail-open hook contract."""
+def _safe_scrub_transcript(path: object, *, full: bool = False, root=None) -> bool:
+    """Best-effort wrapper preserving capture's fail-open hook contract.
+    True only when the scrub ran to the end."""
     if not isinstance(path, str) or not os.path.isfile(path):
-        return
+        return False
     try:
         count = _scrub_transcript(path, full=full, root=root)
         if count:
             print(f"stats capture: redacted {count} credential occurrence(s)",
                   file=sys.stderr)
+        return True
     except Exception as exc:  # noqa: BLE001 — observer must never block a tool
         print(f"stats capture: transcript scrub failed: {type(exc).__name__}",
               file=sys.stderr)
+        return False
 
 
 def capture(root: Path, payload: dict) -> None:
@@ -749,14 +820,27 @@ def capture(root: Path, payload: dict) -> None:
             print("liveness heartbeat UNKNOWN", file=sys.stderr)
     conn = _db(root)
     try:
+        # Masking is proven for this firing only when the lookup ran and named
+        # no problem; anything else opens a refusal on THIS transcript.
+        covered = False
         try:
-            sources = token_file_sources(root)
-            notice = token_file_notice(sources)
-            if notice:
-                print(notice, file=sys.stderr)
-            _record_token_sources(conn, agent, sources, now)
+            key = _transcript_key(payload, agent)
+            try:
+                sources = token_file_sources(root)
+                notice = token_file_notice(sources)
+                if notice:
+                    print(notice, file=sys.stderr)
+                covered = not notice
+                _record_token_sources(conn, agent, sources, now)
+                state = "refused"
+            except Exception:
+                print("stats capture: token-file sources UNKNOWN", file=sys.stderr)
+                state = "unknown"
+            if not covered:
+                _record_masking_refusal(conn, key, agent, state, now)
+            conn.commit()
         except Exception:
-            print("stats capture: token-file sources UNKNOWN", file=sys.stderr)
+            print("stats capture: masking refusal record UNKNOWN", file=sys.stderr)
         from . import task_order
         capture_ok = True
         try:
@@ -822,7 +906,14 @@ def capture(root: Path, payload: dict) -> None:
             )
             tp = payload.get("transcript_path")
             if tp and os.path.isfile(tp):
-                _safe_scrub_transcript(tp, full=True, root=root)
+                # Only a full scrub with masking covered proves the whole file;
+                # a tail scrub leaves an earlier bare token where it was.
+                if _safe_scrub_transcript(tp, full=True, root=root) and covered:
+                    try:
+                        _resolve_masking_refusal(conn, _transcript_key(payload, agent),
+                                                 "rescrubbed", now)
+                    except Exception:
+                        print("stats capture: masking refusal record UNKNOWN", file=sys.stderr)
                 inp, out = _transcript_tokens(tp)
                 conn.execute(
                     "INSERT INTO tokens(session, agent, input_toks, output_toks,"
@@ -1201,6 +1292,8 @@ def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args[:1] == ["masking-refusals"]:
         return _masking_refusals_main(args[1:])
+    if args[:1] == ["masking-resolve"]:
+        return _masking_resolve_main(args[1:])
     try:
         import argparse
         ap = argparse.ArgumentParser(prog="shantytown.stats")
@@ -1228,9 +1321,11 @@ def _masking_refusals_main(argv) -> int:
     """`python -m shantytown.stats masking-refusals [--root <shanty>]`.
 
     The gate a transcript-derived transfer off the host asks first: exit 0 when
-    every recorded capture masked its token files, 1 naming each agent whose
-    last capture refused, 2 when nothing proves it either way. The opposite of
-    capture's contract on purpose: here an error must stop the transfer.
+    no transcript is open as refused or unknown and at least one capture has
+    recorded its sources, 1 naming each agent with a refused transcript, 2 when
+    nothing proves it either way (no store, no rows, a failed source lookup).
+    The opposite of capture's contract on purpose: here an error must stop the
+    transfer.
     """
     try:
         import argparse
@@ -1238,18 +1333,83 @@ def _masking_refusals_main(argv) -> int:
         ap.add_argument("--root")
         a = ap.parse_args(argv)
         from .deployment import resolve_root
-        records = recorded_token_sources(resolve_root(a.root)[0])
-        if records is None:
+        root = resolve_root(a.root)[0]
+        records = recorded_token_sources(root)
+        refusals = open_masking_refusals(root)
+        # An empty table is what a plain `st stats` leaves: no capture has
+        # proven anything, and a gate that passed on it would pass on nothing.
+        if not records or refusals is None:
             print("masking UNKNOWN: no capture has recorded its token-file sources")
             return 2
-        refused = token_file_missing(records)
+        refused = sorted({r["agent"] for r in refusals if r["state"] == "refused"})
+        unknown = sorted({r["agent"] for r in refusals if r["state"] != "refused"})
         for agent in refused:
             print(f"masking REFUSED for {agent}")
-        return 1 if refused else 0
+        for agent in unknown:
+            print(f"masking UNKNOWN for {agent}: its token-file source lookup failed")
+        return 1 if refused else 2 if unknown else 0
     except SystemExit:
         return 2
     except Exception as e:  # noqa: BLE001 -- any doubt stops the transfer
         print(f"masking UNKNOWN: {type(e).__name__}")
+        return 2
+
+
+def _masking_resolve_main(argv) -> int:
+    """`python -m shantytown.stats masking-resolve (--list | --transcript <path>) [--root]`.
+
+    Closes ONE open refusal, for an agent that may no longer exist to fire a
+    Stop of its own. A transcript still on disk is scrubbed again in full, and
+    only when this process proves masking covered; one gone from disk is
+    recorded as gone. There is deliberately no form that closes more than the
+    transcript it names. Exit 0 closed, 1 refused or nothing open, 2 error.
+    """
+    try:
+        import argparse
+        ap = argparse.ArgumentParser(prog="shantytown.stats masking-resolve")
+        ap.add_argument("--root")
+        g = ap.add_mutually_exclusive_group(required=True)
+        g.add_argument("--list", action="store_true")
+        g.add_argument("--transcript")
+        a = ap.parse_args(argv)
+        from .deployment import resolve_root
+        root = resolve_root(a.root)[0]
+        if a.list:
+            rows = open_masking_refusals(root)
+            if rows is None:
+                print("masking UNKNOWN: no masking record")
+                return 2
+            for r in rows:
+                print(f"{r['state']:8} {r['agent']}: {r['transcript']}")
+            return 0
+        key = a.transcript if a.transcript.startswith("session:") else os.path.abspath(a.transcript)
+        if not any(r["transcript"] == key for r in open_masking_refusals(root) or []):
+            print("masking-resolve: no open refusal for that transcript")
+            return 1
+        now = time.time()
+        if os.path.exists(key):
+            problems = token_file_problems(token_file_sources(root))
+            if problems:
+                for line in problems:
+                    print(line.replace("stats capture:", "masking-resolve:"))
+                print("masking-resolve: NOT resolved; masking is not covered here either")
+                return 1
+            _scrub_transcript(key, full=True, root=root)
+            how = "rescrubbed"
+        else:
+            how = "gone"
+        conn = _db(root)
+        try:
+            _resolve_masking_refusal(conn, key, how, now)
+            conn.commit()
+        finally:
+            conn.close()
+        print(f"masking-resolve: {how}")
+        return 0
+    except SystemExit:
+        return 2
+    except Exception as e:  # noqa: BLE001 -- a failed scrub must leave it open
+        print(f"masking-resolve: UNKNOWN: {type(e).__name__}")
         return 2
 
 

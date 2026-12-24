@@ -392,3 +392,115 @@ def test_masked_capture_lets_the_transfer_run(tmp_path):
     result, dest = _corpus_sync(tmp_path, root, home)
     assert result.returncode == 0, result.stderr
     assert dest.is_dir()
+
+
+# The gate a transfer off the host asks: it passes only on proof, it remembers
+# a refusal per transcript, and only that transcript's own re-scrub (or an
+# explicit, named resolution) closes it. Fixture values only.
+def _gate(root, home, *extra, cmd='masking-refusals'):
+    env = _hook_env(home)
+    return subprocess.run(
+        [sys.executable, '-m', 'shantytown.stats', cmd, '--root', str(root), *extra],
+        capture_output=True, text=True, env=env,
+        cwd=str(Path(__file__).resolve().parents[1]), timeout=60)
+
+
+def test_gate_is_unknown_on_the_empty_table_a_plain_st_stats_leaves(tmp_path):
+    root, home, _agent, _transcript = _fixture(tmp_path, lambda shared: {})
+    env = _hook_env(home)
+    env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1])
+    # A store from before the masking record: `st agent stats` opens it and its
+    # schema creates both masking tables, empty. Nothing has proven masking.
+    import sqlite3
+    sqlite3.connect(root / 'stats.sqlite').execute(
+        'CREATE TABLE events(ts REAL, agent TEXT, kind TEXT)').connection.close()
+    stats_run = subprocess.run(
+        [sys.executable, '-c', 'from shantytown.cli import main; raise SystemExit(main())',
+         '--root', str(root), 'agent', 'stats'], cwd='/', env=env, capture_output=True, text=True,
+        timeout=60)
+    import sqlite3
+    conn = sqlite3.connect(root / 'stats.sqlite')
+    assert conn.execute('SELECT COUNT(*) FROM token_sources').fetchone() == (0,), stats_run.stderr
+    conn.close()
+    gate = _gate(root, home)
+    assert gate.returncode == 2, gate.stdout
+    assert 'masking UNKNOWN' in gate.stdout
+
+
+def test_gate_is_unknown_after_a_capture_whose_source_lookup_raises(tmp_path, monkeypatch):
+    from shantytown import stats
+    root, home, _agent, transcript = _fixture(
+        tmp_path, lambda shared: {'QUIPU_AUTH_TOKEN_FILE': str(shared)})
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('SHANTY_AGENT', 'fixture-agent')
+
+    def boom(_root=None):
+        raise RuntimeError('fixture lookup failure')
+    monkeypatch.setattr(stats, 'token_file_sources', boom)
+    stats.capture(root, {'hook_event_name': 'Stop', 'session_id': 's1',
+                         'transcript_path': str(transcript)})
+    gate = _gate(root, home)
+    assert gate.returncode == 2, gate.stdout
+    assert 'masking UNKNOWN for fixture-agent' in gate.stdout
+
+
+def test_a_refusal_is_kept_per_transcript_until_that_transcript_is_rescrubbed(tmp_path):
+    root, home, _agent, first = _fixture(tmp_path, lambda shared: {})
+    env = _hook_env(home)
+    env['SHANTY_AGENT'] = 'fixture-agent'
+    assert _refusal_lines(_run_capture(root, home, first, env))
+    assert SHARED_FIXTURE in first.read_text()
+    # The key is set; a second session captures cleanly.
+    (root / 'shantytown.toml').write_text(
+        f'[env]\nQUIPU_AUTH_TOKEN_FILE = "{tmp_path / "shared-token"}"\n')
+    second = tmp_path / 'session-two.jsonl'
+    second.write_text('{"out": "clean"}\n')
+    for event in ('PostToolUse', 'Stop'):
+        assert not _refusal_lines(_run_capture(root, home, second, env, event=event))
+    gate = _gate(root, home)
+    assert gate.returncode == 1, gate.stdout
+    assert 'masking REFUSED for fixture-agent' in gate.stdout
+    check, doc = _hooks_check(root, home)
+    assert check.returncode == 1 and doc['capture_refusals'] == ['fixture-agent']
+    # A tail scrub of session one is not proof of the whole file either.
+    _run_capture(root, home, first, env)
+    assert _gate(root, home).returncode == 1
+    # Session one's own full scrub, masking covered, closes it.
+    assert _run_capture(root, home, first, env, event='Stop').returncode == 0
+    assert SHARED_FIXTURE not in first.read_text()
+    gate = _gate(root, home)
+    assert gate.returncode == 0, gate.stdout
+    check, doc = _hooks_check(root, home)
+    assert doc['capture_refusals'] == []
+
+
+def test_masking_resolve_closes_only_the_named_transcript(tmp_path):
+    root, home, _agent, first = _fixture(tmp_path, lambda shared: {})
+    env = _hook_env(home)
+    env['SHANTY_AGENT'] = 'departed-agent'
+    gone = tmp_path / 'gone.jsonl'
+    gone.write_text('{"out": "x"}\n')
+    for transcript in (first, gone):
+        assert _refusal_lines(_run_capture(root, home, transcript, env))
+    gone.unlink()
+    listing = _gate(root, home, '--list', cmd='masking-resolve')
+    assert listing.returncode == 0 and str(first) in listing.stdout and str(gone) in listing.stdout
+    # Still on disk and masking still not covered here: refused, stays open.
+    still = _gate(root, home, '--transcript', str(first), cmd='masking-resolve')
+    assert still.returncode == 1 and 'NOT resolved' in still.stdout
+    # Gone from disk: recorded as gone; the other transcript stays open.
+    done = _gate(root, home, '--transcript', str(gone), cmd='masking-resolve')
+    assert done.returncode == 0 and 'gone' in done.stdout
+    assert _gate(root, home).returncode == 1
+    # With the key set, the named transcript is scrubbed again and closed.
+    (root / 'shantytown.toml').write_text(
+        f'[env]\nQUIPU_AUTH_TOKEN_FILE = "{tmp_path / "shared-token"}"\n')
+    done = _gate(root, home, '--transcript', str(first), cmd='masking-resolve')
+    assert done.returncode == 0 and 'rescrubbed' in done.stdout, done.stdout
+    assert SHARED_FIXTURE not in first.read_text()
+    assert _gate(root, home).returncode == 0
+    check, doc = _hooks_check(root, home)
+    assert check.returncode == 0 and doc['capture_refusals'] == []
+    # Nothing open: naming it again changes nothing and says so.
+    again = _gate(root, home, '--transcript', str(first), cmd='masking-resolve')
+    assert again.returncode == 1 and 'no open refusal' in again.stdout
