@@ -5738,6 +5738,29 @@ def record_branch_checkpoint(root, name, checkpoint, workspace):
         write(root, rec)
 
 
+# Pauses before the end-of-job process probe gives up waiting. The pane was
+# killed a moment before; on macOS the job's claude/node/python were still
+# exiting when the probe read them, so every job's own end-of-job pass recorded
+# "process state unknown" and kept its tree until a later sweep (2026-12-24).
+EXIT_WAITS_S = (0.5, 1.0, 2.0)
+
+
+def await_exit(path, *, waits=None, sleep=time.sleep) -> bool | None:
+    """Probe `path` until no process holds it, pausing between reads.
+
+    Returns the last answer. It only waits: the cleanup still makes its own
+    observations, and an answer that never settles keeps the tree as before."""
+    from . import event_cleanup
+    waits = EXIT_WAITS_S if waits is None else waits
+    use = event_cleanup.in_use(path)
+    for pause in waits:
+        if use is False:
+            break
+        sleep(pause)
+        use = event_cleanup.in_use(path)
+    return use
+
+
 def remove_workspace(rec: dict, root, git=_git) -> str:
     """'removed', 'kept (holds work)' or 'none'. Never discards output."""
     ws = rec.get("workspace")
@@ -5765,6 +5788,7 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
             or branch.stdout.strip() != f"wt/{rec['name']}"):
         return f"kept (worktree identity uncertain or branch changed): {dest}"
     from . import event_cleanup
+    await_exit(dest)
     rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec,
                                  retain_until=retain_until(rec), dry_run=False)
     _storage_job_end(root)
@@ -6656,6 +6680,22 @@ def listing(root, recs):
     return rows
 
 
+def latest_teardown(rec: dict) -> str:
+    """The newest word on the job's own tree.
+
+    The end-of-job text is stored once; a later sweep that removes the tree
+    appends its result to worktree_teardowns. The list printed the first and
+    went on saying "kept ... process state unknown" for trees long gone."""
+    ws = rec.get("workspace")
+    later = [entry for entry in rec.get("worktree_teardowns") or []
+             if isinstance(entry, dict) and ws and isinstance(entry.get("workspace"), str)
+             and Path(entry["workspace"]).resolve() == Path(ws).resolve()
+             and isinstance(entry.get("result"), str)]
+    if later:
+        return later[-1]["result"] + " (later sweep)"
+    return rec.get("workspace_teardown", "?")
+
+
 def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
     """Lines for `st agent spawn --list`, `st crew` and the admin's anchor."""
     from .terminal_release import released
@@ -6676,7 +6716,7 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
     for r in done:
         res = r.get("result") or {}
         lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']} · ended {res.get('verdict', '?')}"
-                     f" ({res.get('cause', '?')}) · worktree {r.get('workspace_teardown', '?')}")
+                     f" ({res.get('cause', '?')}) · worktree {latest_teardown(r)}")
     return lines
 
 

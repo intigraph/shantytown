@@ -55,8 +55,37 @@ def install_metadata(path):
         f.name in EGG_INFO_FILES and f.is_file() and not f.is_symlink() for f in files)
 
 
-def inspect_tree(tree, rec, run=event_cleanup.git):
-    """Prove the primary checkout, HEAD and owned kit stashes together."""
+def under_derived(tree, rel, folders):
+    """True when `rel` is known build output, or lies in one of `folders` (the
+    folders git listed as ignored) that is. A cache that carries its own
+    `.gitignore` of `*` (pytest writes one into .pytest_cache/) is listed by
+    git folder first and then file by file, and the files' own names are not
+    cache names: an ended tree that held nothing else was kept for ever. Only
+    a listed folder counts, so a tracked `book/` source folder beside its
+    book.toml never releases what lies in it."""
+    if event_cleanup.derived(Path(tree) / rel):
+        return True
+    for folder in folders:
+        path = Path(tree) / folder
+        if (rel.startswith(folder + '/') and event_cleanup.derived(path)
+                and event_cleanup.real_directory(path)):
+            return True
+    return False
+
+
+# Kit files proven by a hash that only the job record holds. A refused launch
+# left a tree with .claude/settings.local.json and no record, and the sweep
+# kept it for ever under a reason that pointed at build debris.
+OPERATOR_DECISION = 'operator decision: no job record proves st wrote '
+
+
+def inspect_tree(tree, rec, run=event_cleanup.git, *, orphan=False):
+    """Prove the primary checkout, HEAD and owned kit stashes together.
+
+    For an orphan (no job record at all) the kit files proven by a recorded
+    hash, such as the settings st writes at launch, cannot be proven; they are
+    never removed on a guess. When everything else is proven the tree is named
+    for an operator decision instead of being kept under another reason."""
     def git(*args):
         result = run('-C', tree, *args)
         if result.returncode:
@@ -110,8 +139,12 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
         if rel == TOOLING_RECEIPT:
             return _tooling_receipt_proven(tree)
         want = hashes.get(rel)
+        if orphan and rel in hashes and not want:
+            undecided.append(rel)
+            return True
         return bool(want) and not path.is_symlink() and hashlib.sha256(path.read_bytes()).hexdigest() == want
 
+    undecided = []
     runtime = {'.work'} | RUNTIME_DIRS  # Mutable provisioning receipts and runtime hook ledgers.
     extra = git('ls-files', '--others', '--exclude-standard', '-z')
     for rel in extra.split('\0'):
@@ -122,9 +155,10 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
     # .mcp.json/.shantytown-tooling.json/.work alone). The same proof applies,
     # file by file; anything else ignored keeps the tree unless event_cleanup.derived.
     ignored = git('ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z')
+    folders = [entry.rstrip('/') for entry in ignored.split('\0') if entry.endswith('/')]
     for entry in ignored.split('\0'):
         rel = entry.rstrip('/')
-        if (not rel or event_cleanup.derived(tree / rel) or install_metadata(tree / rel)
+        if (not rel or under_derived(tree, rel, folders) or install_metadata(tree / rel)
                 or rel.split('/')[0] in runtime):
             continue
         files = git('ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', entry)
@@ -136,6 +170,8 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
         raise ValueError('git proof unavailable: fetch')
     if not event_cleanup.remote_contains(tree, run, 'origin', head):
         raise ValueError('HEAD not contained in a verified origin branch')
+    if undecided:
+        raise ValueError(OPERATOR_DECISION + ', '.join(sorted(undecided)))
     return primary, head, stashes
 
 
@@ -306,7 +342,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             if refusal:
                 raise ValueError(refusal)
             from .stash_retention import retain_stashes
-            proof = inspect_tree(tree, rec)
+            proof = inspect_tree(tree, rec, orphan=orphan)
             primary, _, stashes = proof
             if event_cleanup.in_use(tree) is not False:
                 raise ValueError('worktree in use or process state unknown')
@@ -320,10 +356,10 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             # force is needed solely for the accepted projected job kit.
             # A pass shares its fetch, but a branch can disappear between
             # trees. Recheck the advertised tip even on a cached fetch.
-            if inspect_tree(tree, rec) != proof or event_cleanup.in_use(tree) is not False:
+            if inspect_tree(tree, rec, orphan=orphan) != proof or event_cleanup.in_use(tree) is not False:
                 raise ValueError('worktree changed or in use')
             bundle = retain_stashes(root, tree, stashes)
-            if stashes and (inspect_tree(tree, rec) != proof
+            if stashes and (inspect_tree(tree, rec, orphan=orphan) != proof
                             or event_cleanup.in_use(tree) is not False):
                 raise ValueError('worktree or stash changed after retention')
             refusal = guard(root, tree.name, tree, run=event_cleanup.git, rec=rec, attempt_rescue=False)
