@@ -705,3 +705,28 @@ def test_recovery_pages_unreadable_items_but_excludes_obsolete_work(tmp_path, mo
     assert len(pages) == (1 if item_state in ('owned', 'unknown') else 0)
     if item_state == 'unknown':
         assert 'item work UNREADABLE' in pages[0]
+
+
+def test_failed_plate_read_preserves_last_observation(tmp_path, monkeypatch):
+    from shantytown import idle_work
+    for stamp in (100, 800, 1100):
+        idle_work.observe(tmp_path, {'worker': 'old'}, None, None,
+                          push=None, log=None, now=stamp)
+    path = tmp_path / 'notify/idle-work.json'
+    previous = path.read_bytes()
+    for stage in ('ready', 'active', 'lead'):
+        alerter, _ = _hauling_world(tmp_path, monkeypatch, claims=[],
+                                    audit=FeedAudit(tmp_path, window_id=stage))
+
+        def timeout(*args, **kwargs):
+            raise TimeoutError('incomplete plate')
+
+        if stage == 'lead':
+            monkeypatch.setattr('shantytown.feed_check.idle_haulable_leads', timeout)
+        else:
+            setattr(alerter, '_bd_' + ('ready' if stage == 'ready' else 'in_progress'), timeout)
+        alerter.sweep([])
+        assert path.read_bytes() == previous, stage
+    retained = idle_work.metrics(tmp_path, now=2072)
+    assert 'idle_ready_timestamp_seconds 1100\n' in retained
+    assert 'idle_ready_over_15m 1\n' in retained
