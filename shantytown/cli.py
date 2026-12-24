@@ -10555,6 +10555,13 @@ def _pressure_reap(a, policy) -> list[str]:
             receipts = eph.reap_ended(a.root, policy)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         receipts = [dict(bytes=0, line=f"reap unknown: {type(error).__name__}")]
+    from . import job_scratch
+    try:
+        with _measure_sweep('job-scratch'):
+            for row in job_scratch.sweep(a.root, policy):
+                print(f"  disk: {row['line']}", file=sys.stderr)
+    except (OSError, ValueError, subprocess.SubprocessError, eph.Refused) as error:
+        print(f"  disk: job scratch unknown: {type(error).__name__}", file=sys.stderr)
     comment = _spawn_item_comment(a)
     for r in receipts:
         print(f"  disk: {r['line']}", file=sys.stderr)

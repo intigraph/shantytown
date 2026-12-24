@@ -1,0 +1,180 @@
+"""Remove the scratch folder Claude Code made for a job once that job has ended.
+
+Claude Code gives each session `/tmp/claude-<uid>/s/<12 digits>/`. st's job TMPDIR is a
+different folder, so nothing removed these: one host kept 50 GiB of them per 12 hours.
+
+A finished job's folder goes on the next tend pass; that of a blocked, failed or stopped job is
+evidence and stays KEEP_S. Always kept: a live session, a folder in use, one that the job result
+names, a mount inside, and git work that exists nowhere else (`scratch_git_work`). A question
+without an answer keeps the folder and is asked again after RETRY_S.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import time
+
+from . import event_cleanup, scratch_git_work
+
+MODES = ("off", "list", "remove")
+FINISHED = ("done", "approve", "request-changes")
+KEEP_S = 2 * 24 * 3600
+RETRY_S = 3600
+#: One pass: this many folders and seconds. It runs on the tend path.
+BATCH = 8
+BUDGET_S = 60
+GIT_S = 60
+_SESSION = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+class Kept(Exception):
+    """Why a folder stays."""
+
+
+def folder_name(session: str) -> str:
+    """Claude Code's folder for a session: sha256, first 16 hex digits, modulo 10^12."""
+    return f"{int(hashlib.sha256(session.encode()).hexdigest()[:16], 16) % 10**12:012d}"
+
+
+def base() -> Path:
+    # macOS: /tmp is a link to /private/tmp. Resolve once, so no folder is seen twice.
+    return Path("/tmp").resolve() / f"claude-{os.getuid()}" / "s"
+
+
+def folders(rec: dict, home: Path, root: Path) -> list[Path]:
+    """The scratch folders of the sessions that ran in this job's own workspace."""
+    from .stats import _claude_project_dir
+    workspace = rec.get("workspace")
+    # Only a job's own tree. A shared checkout has other people's sessions.
+    if not workspace or not rec.get("worktree_of") or Path(workspace).name != rec["name"]:
+        return []
+    found = []
+    for path in (home / "projects" / _claude_project_dir(workspace)).glob("*.jsonl"):
+        if _SESSION.fullmatch(path.stem):
+            folder = root / folder_name(path.stem)
+            if folder.is_dir() and not folder.is_symlink():
+                found.append(folder)
+    return found
+
+
+def live_folders(home: Path) -> set[str]:
+    """Folder names of sessions whose process may still run; raises if a record is unreadable."""
+    live = set()
+    for path in (home / "sessions").glob("*.json"):
+        try:
+            record = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        pid = int(record["pid"])
+        try:
+            os.kill(pid, 0)
+            started = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        except ProcessLookupError:
+            continue
+        except (OSError, IndexError):
+            started = None  # no procfs, or not ours to read: a running number counts as live
+        if started is None or started == str(record.get("procStart")):
+            live.add(folder_name(record["sessionId"]))
+    return live
+
+
+def due_at(rec: dict) -> float:
+    ended = float(rec.get("torn_down_at") or (rec.get("result") or {}).get("at") or time.time())
+    return ended if (rec.get("result") or {}).get("verdict") in FINISHED else ended + KEEP_S
+
+
+def check_quiet(folder: Path, home: Path, busy) -> None:
+    if folder.name in live_folders(home):
+        raise Kept("its session is live")
+    used = busy(folder)
+    if used is not False:
+        raise Kept("in use" if used else "process state unknown")
+
+
+def remove(folder: Path, rec: dict, *, home: Path, dry_run: bool, busy=None) -> int:
+    """Free one folder and return its bytes, or raise Kept."""
+    busy = busy or event_cleanup.in_use
+    if folder.stat().st_uid != os.getuid():
+        raise Kept("another owner")
+    if folder.name in json.dumps(rec.get("result") or {}):
+        raise Kept("the job result names it")
+    check_quiet(folder, home, busy)
+    if work := scratch_git_work.open_work(folder, GIT_S):
+        raise Kept("git work: " + work)
+    device, size, seen = folder.stat().st_dev, 0, set()
+    closed = []
+
+    def unreadable(error):
+        raise error
+
+    # A mount shows as another device, or (a bind of the same one) only as a mount point.
+    for path, dirs, files in os.walk(folder, onerror=unreadable):
+        if os.path.ismount(path):
+            raise Kept("a mount inside")
+        for name in [".", *files, *(d for d in dirs if os.path.islink(os.path.join(path, d)))]:
+            info = os.lstat(os.path.join(path, name))
+            if info.st_dev != device:
+                raise Kept("a mount inside")
+            if (info.st_dev, info.st_ino) not in seen:
+                seen.add((info.st_dev, info.st_ino))
+                size += info.st_blocks * 512
+        if stat.S_IMODE(os.lstat(path).st_mode) & 0o700 != 0o700:
+            closed.append(path)
+    if dry_run:
+        return size
+    # The looks above can take a minute: ask again right before the removal.
+    check_quiet(folder, home, busy)
+    for path in closed:
+        os.chmod(path, 0o700)  # a Go module cache is written read-only
+    shutil.rmtree(folder)
+    return size
+
+
+def sweep(root, policy, *, now=None, home=None, scratch=None, busy=None) -> list[dict]:
+    """One bounded pass over ended jobs. Returns a receipt per folder looked at."""
+    from . import ephemeral as eph
+    mode = getattr(policy, "scratch_reap", "off")
+    if mode == "off":
+        return []
+    now = time.time() if now is None else now
+    home = Path.home() / ".claude" if home is None else Path(home)
+    scratch = base() if scratch is None else Path(scratch)
+    deadline = time.monotonic() + BUDGET_S
+    key = "scratch_reap" if mode == "remove" else "scratch_list"
+    ready = [r for r in eph.records(root, ended=True)
+             if r.get("state") == eph.DONE and not (r.get(key) or {}).get("settled")
+             and now >= due_at(r) and now - ((r.get(key) or {}).get("at") or 0) >= RETRY_S]
+    ready.sort(key=lambda r: ((r.get(key) or {}).get("at") or 0, r.get("torn_down_at") or 0))
+    out = []
+    for rec in ready:
+        if len(out) >= BATCH or time.monotonic() >= deadline:
+            break
+        rows = []
+        for folder in folders(rec, home, scratch):
+            row = dict(path=str(folder), bytes=0)
+            try:
+                row["bytes"] = remove(folder, rec, home=home, dry_run=mode == "list", busy=busy)
+                row["result"] = "removed" if mode == "remove" else "would remove"
+            except Kept as why:
+                row["result"] = f"kept: {why}"
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                row["result"] = f"kept: unknown ({type(error).__name__})"
+            rows.append(row)
+            out.append(dict(row, name=rec["name"],
+                            line=f"{rec['name']}: scratch {folder.name} {row['result']} "
+                                 f"({row['bytes'] / 2**20:.0f} MiB)"))
+        if not rows:
+            continue  # nothing on this host, or already gone: no ledger write
+        settled = not any(row["result"].startswith("kept") for row in rows)
+        with eph.lock(root):
+            current = eph.read(root, rec["name"])
+            if current and current.get("state") == eph.DONE:
+                current[key] = dict(at=now, settled=settled, folders=rows)
+                eph.write(root, current)
+    return out
