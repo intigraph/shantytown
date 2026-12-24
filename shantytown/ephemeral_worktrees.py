@@ -11,8 +11,12 @@ from . import event_cleanup, pr_preflight, worktree_storage
 
 
 def inventory():
+    from .workspace import checkout_roots
+    # Job trees are cut beside their checkout, so a declared checkout root
+    # holds <repo>-wt containers the two fixed roots never see.
     roots = [Path(os.environ.get('GT_ROOT', Path.home() / 'gt')),
-             Path(os.environ.get('WORKSPACE_ROOT', Path.home() / 'workspace'))]
+             Path(os.environ.get('WORKSPACE_ROOT', Path.home() / 'workspace')),
+             *checkout_roots()]
     storage = worktree_storage.configured_root()
     if storage is not None:
         roots.append(storage)

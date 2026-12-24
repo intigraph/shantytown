@@ -655,6 +655,18 @@ def worktree_for(repo: Path | str, agent: str) -> Path:
     return destination
 
 
+def checkout_roots() -> list[Path]:
+    """The directories that hold shared checkouts: the store's [checkouts]
+    roots, else $GT_ROOT (~/gt). An unreadable config falls back to $GT_ROOT,
+    the answer every host had before the key existed."""
+    from .config import load_or_default
+    from .deployment import command_root
+    declared = load_or_default(command_root())[0].checkout_roots
+    if declared:
+        return [Path(r).expanduser() for r in declared]
+    return [Path(os.environ.get("GT_ROOT", Path.home() / "gt"))]
+
+
 def agent_worktrees(agent: str,
                     roots: tuple[Path | str, ...] | None = None) -> list[Path]:
     """Existing project worktrees owned by *agent*, read directly from disk.
@@ -672,9 +684,12 @@ def agent_worktrees(agent: str,
     Both established roots are scanned; duplicate paths are returned once.
     """
     if roots is None:
+        # Job trees are cut beside their checkout, so a declared checkout
+        # root holds <repo>-wt containers the two fixed roots never see.
         roots = (
             Path(os.environ.get("GT_ROOT", Path.home() / "gt")),
             Path(os.environ.get("WORKSPACE_ROOT", Path.home() / "workspace")),
+            *checkout_roots(),
         )
         try:
             storage = worktree_storage.configured_root()
