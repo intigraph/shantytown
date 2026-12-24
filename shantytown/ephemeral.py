@@ -385,6 +385,94 @@ def _lock_file(root, filename):
             yield stream
 
 
+# --- who is launching a job -----------------------------------------------------
+#
+# A LAUNCHING record alone cannot say whether its launcher is slow or dead, so a
+# job whose launcher was killed held its slot for LAUNCH_GRACE_S and then ended
+# FAILED, although nothing was wrong with the work. The launcher now holds a file
+# lock for the length of the launch. The kernel releases it however the process
+# ends, and it needs no process id that another process could reuse.
+
+_LAUNCHER = re.compile(r"[0-9a-f]{32}")
+#: Requeues of one ticket whose launchers died. Bounded: a job that kills every
+#: launcher must end in a named failure, not go round for ever.
+LAUNCHER_REQUEUES_MAX = 3
+
+
+def _launcher_file(token: str) -> str:
+    return f".launcher-{token}.lock"
+
+
+@contextmanager
+def launching_here(root):
+    """Hold a new launcher lock. Yields the token the job's record must carry.
+
+    Taken before the record is written, so a record never names a lock that is
+    not held yet. One file per launch: names are reused, and removing a file a
+    second launcher already waits on would make that launcher look dead."""
+    token = secrets.token_hex(16)
+    with _lock_file(root, _launcher_file(token)) as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield token
+        finally:
+            (ledger_dir(root) / _launcher_file(token)).unlink(missing_ok=True)
+
+
+def launcher_gone(root, rec: dict) -> bool:
+    """Is it PROVED that no process is launching this job any more?
+
+    A record from before launchers were tracked proves nothing: LAUNCH_GRACE_S
+    still decides about it."""
+    token = rec.get("launcher")
+    if not isinstance(token, str) or not _LAUNCHER.fullmatch(token):
+        return False
+    try:
+        fd = os.open(ledger_dir(root) / _launcher_file(token), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+def abandoned_launches(root) -> list[dict]:
+    """Jobs still LAUNCHING whose launcher is gone. A job under its own UID is
+    left out: only its launcher contract can prove what is running there."""
+    out = []
+    for seen in records(root):
+        if (seen.get("state") != LAUNCHING or "uid_binding" in seen
+                or not launcher_gone(root, seen)):
+            continue
+        # A launch that just succeeded frees its lock too. Read again now that
+        # the launcher can no longer write, or a live job could be ended here.
+        rec = read(root, seen["name"])
+        if (rec and rec.get("state") == LAUNCHING and not rec.get("result")
+                and rec.get("launcher") == seen["launcher"]):
+            out.append(rec)
+    return out
+
+
+def abandoned_ticket(root, rec: dict) -> dict | None:
+    """The ticket that puts an abandoned launch back in the queue, or None when
+    it must end as failed: it cannot be queued, it was dropped, or its launchers
+    keep dying."""
+    ticket = rec.get("relaunch")
+    if not isinstance(ticket, dict) or ticket.get("launcher_requeues", 0) >= LAUNCHER_REQUEUES_MAX:
+        return None
+    if (queue_dir(root) / "dropped" / f"{ticket['id']}.json").exists():
+        return None
+    return dict(ticket, launcher_requeues=ticket.get("launcher_requeues", 0) + 1,
+                attempts=ticket.get("attempts", 0) + 1,
+                last_reason="launcher died before the job started")
+
+
 def read(root, name: str) -> dict | None:
     """The record by name: hot first, then the archive (aegis-wye3.2)."""
     try:
@@ -1549,9 +1637,10 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
 #             never relaunched. No record and a dead (or stale) claimer means the
 #             claimer died before launching: the ticket goes back to queued,
 #             once (MAX_RECOVERIES); a second dead claim drops it, visibly.
-# A launch that dies after the ledger write is an ordinary LAUNCHING job, which
-# the reaper ends and reports after LAUNCH_GRACE_S, whether its pane is gone
-# ("died") or still up with no agent ("launch stalled"); it is not relaunched.
+# A launcher that dies after the ledger write leaves a LAUNCHING job whose
+# launcher lock is free. The next drain or reap puts its ticket back in the queue
+# (cli._spawn_recover_launches), at most LAUNCHER_REQUEUES_MAX times. Only a
+# record with no launcher token waits out LAUNCH_GRACE_S and ends as failed.
 
 TICKET_PREFIX = "q-"
 _TICKET = re.compile(r"q-[0-9a-f]{12}")
@@ -2076,7 +2165,8 @@ def kick_drain(root, *, source=None) -> bool:
     ([ephemeral] recruit): that drain fills the freed slot from ranked ready
     work. Before, an empty queue returned here and the slot sat idle until a
     human spawned into it."""
-    if not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")) and not _recruits(root):
+    if (not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")) and not _recruits(root)
+            and not abandoned_launches(root)):
         return False
     # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
@@ -4670,6 +4760,9 @@ def mark_live(root, name: str) -> None:
         if rec is None or rec.get("state") != LAUNCHING:
             return
         rec["state"] = LIVE
+        # Only a launch in progress needs them.
+        rec.pop("relaunch", None)
+        rec.pop("launcher", None)
         write(root, rec)
     run_step(root, name, "claim")
 
@@ -5669,7 +5762,12 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if not rec or rec.get("state") != LAUNCHING or rec.get("result"):
                 raise Refused("launch reservation changed before requeue")
             rec["state"] = ENDING
+            # If this process dies too, the pass that finishes the teardown
+            # still has the ticket. Without it the work was lost here.
+            rec["requeue_ticket"] = requeue
             write(root, rec)
+    elif rec.get("state") == ENDING and not rec.get("result"):
+        requeue = rec.get("requeue_ticket")
     if 'uid_binding' in rec:
         from . import job_launch
         # No pane/tree observation can establish termination of a separate UID.
@@ -5712,6 +5810,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         # outside those states). ENDING still counts toward the cap in live().
         with lock(root):
             snapshot = read(root, name)
+            if snapshot is None:
+                return rec      # another teardown finished it and queued its ticket
             if "terminal_release" in snapshot:
                 raise Refused("slot released by an operator; evidence retained")
             if snapshot.get("state") in (LAUNCHING, LIVE):
@@ -5762,6 +5862,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 rec["capacity_ticket"] = ticket["id"]
             rec.update(done)
             rec["state"] = DONE
+            for key in ("relaunch", "launcher", "requeue_ticket"):
+                rec.pop(key, None)
             rec["settings_teardown"] = retire_settings(root, rec)
             rec["torn_down_at"] = time.time() if now is None else now
             if requeue is None or rec.get("result"):
