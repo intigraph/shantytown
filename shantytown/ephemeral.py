@@ -1883,6 +1883,20 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
     return sorted(out, key=lambda t: -(t.get("dropped_at") or 0))
 
 
+def kept_tickets(root) -> dict[str, tuple[str, dict]]:
+    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket)."""
+    out = {}
+    for where, place in (("queued", queue_dir(root)), ("cancelled", removed_dir(root)),
+                         ("dropped", queue_dir(root) / "dropped")):
+        for path in place.glob(f"{TICKET_PREFIX}*.json"):
+            try:
+                ticket = json.loads(path.read_text())
+                out[ticket["id"]] = (where, ticket)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    return out
+
+
 def lost_launches(root, now: float) -> list[dict]:
     """Launches of the last day that left a grant and nothing else.
 
@@ -6085,6 +6099,10 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 # No DONE record between the reservation and its replacement.
                 # A concurrent pool fill must see one owner throughout.
                 carry_deadline(requeue, rec)
+                # The ledger's diagnostic goes with it, so its receipt must name
+                # the ticket first or the failed launch can no longer be counted.
+                from . import launch_failures
+                launch_failures.requeued(root, rec, requeue["id"], now=rec["torn_down_at"])
                 enqueue(root, requeue)
                 hold_name(root, rec)
                 _path(root, name).unlink()
@@ -6537,6 +6555,14 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
             out.append(submission_trace_retention.summary(traces))
     except (OSError, ValueError, TypeError) as error:
         out.append(f'submission traces: retention UNKNOWN ({type(error).__name__}); retained')
+    from . import launch_failures
+    try:
+        with lock(root):
+            old = launch_failures.prune(root, now=now, dry_run=dry_run)
+        if old:
+            out.append(f"launch failure receipts: {'would prune' if dry_run else 'pruned'} {len(old)}")
+    except OSError as error:
+        out.append(f'launch failure receipts: retention UNKNOWN ({type(error).__name__}); retained')
     from .terminal_verification import finalized
     for rec in records(root):
         name = rec["name"]

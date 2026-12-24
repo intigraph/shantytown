@@ -784,6 +784,7 @@ Stop count still governs the turn budget.
 ```
 st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12 [--checkout PATH]
 st agent spawn --list [--json]          # live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
+st agent spawn --startup-failures [--json]   # Codex launches whose submission was not verified, once each
 st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 highest (default: the item's)
 st agent spawn --ephemeral ... --track ops    # work track for queue shares: ops | short-term | roadmap | backlog (default roadmap)
 st agent spawn --drain [-n]             # launch queued tickets into free slots (the end paths run this)
@@ -3068,6 +3069,27 @@ body in characters and UTF-8 bytes), and `readiness_marker_seen` (the Codex
 composer/footer frame).
 Unavailable observations remain null, with capture errors recorded by type.
 Diagnostic storage errors warn without replacing the original delivery failure.
+
+A launch that fails this way is normally requeued once, and the requeue removes its
+job ledger. Each unverified launch therefore also writes one private (0600) receipt,
+`ephemeral/launch-failures/<job>.<launch time in ms>.json`, when the failure is
+observed. It holds the job, item, attempt and ticket, the elapsed time, the prompt
+size, `readiness_marker_seen`, the trace's file name when there is one, and:
+
+- `stage`: `before-typing`, `before-enter`, `after-enter` or `unknown`.
+- `enter_sent`: true, false, or null when neither the trace nor the error tells.
+
+A receipt never holds the pane tail, prompt, error text, environment or any other
+terminal text. A repeated observation of the same launch keeps the first receipt.
+
+`st agent spawn --startup-failures [--json]` lists every unverified startup once,
+with what became of the work: the later job's verdict or state, or `queued`,
+`dropped` or `cancelled` for a ticket that has not launched again. That disposition
+is read from tickets and ledgers at the time, so it is `unknown` once those are gone.
+A failure without a receipt is still counted from its ledger, or from its ticket
+when the requeue happened before receipts existed; that row says so. The command
+exits non-zero when a receipt cannot be read, because the count is then incomplete.
+The reaper removes receipts older than 90 days and keeps at most the newest 1024.
 
 Codex ephemeral submissions retain default-on, private diagnostic traces under
 `ephemeral/<job>.submission-<random-id>.jsonl` in the configured runtime root.

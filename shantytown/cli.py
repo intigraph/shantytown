@@ -2322,6 +2322,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--ephemeral", action="store_true",
                          help="spawn one: needs --job and --item")
     sp_mode.add_argument("--list", action="store_true", help="live and recent jobs, and the queue")
+    sp_mode.add_argument("--startup-failures", action="store_true",
+                         help="launches whose Codex submission was not verified, once each, "
+                              "including requeued ones, and what became of the work")
     sp_mode.add_argument("--drain", action="store_true",
                          help="launch queued tickets into free slots (the job end paths run this)")
     sp_mode.add_argument("--recruit", action="store_true",
@@ -6366,6 +6369,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 print("\n".join("  " + line for line in lines) if lines
                       else "  no ephemeral jobs.")
             return OK
+        if getattr(a, "startup_failures", False):
+            from . import launch_failures
+            rows, unreadable = launch_failures.failures(a.root)
+            if a.json:
+                print(json.dumps({"failures": rows, "unreadable": unreadable},
+                                 indent=2, sort_keys=True))
+            else:
+                print("\n".join("  " + line for line in launch_failures.render(rows, unreadable)))
+            return CANNOT_TELL if unreadable else OK
         if getattr(a, "pool", None) == ["status"]:
             # A read, like --list: anyone may see the pool; changing it needs authority.
             return _spawn_pool(a, cfg, None)
@@ -12023,7 +12035,7 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
         if job is not None and isinstance(e, PaneSubmissionUnverified):
             from .codex_submission_trace import record_unverified
             record_unverified(a.root, card.name, panes, session,
-                              text=attribute(prompt, "st startup"))
+                              text=attribute(prompt, "st startup"), error=e)
         a._startup_unverified = isinstance(e, PaneSubmissionUnverified)
         a._startup_failure = f"startup delivery failed ({type(e).__name__}: {str(e)[:120]})"
         print(f"  ⚠ startup inbox delivery failed for {card.name} "
