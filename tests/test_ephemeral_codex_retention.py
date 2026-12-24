@@ -806,10 +806,24 @@ def test_census_survives_normal_writes_in_a_live_home(tmp_path, monkeypatch, cha
 @pytest.mark.parametrize('change', ['retired', 'detached', 'restored', 'created', 'home-replaced',
                                     'directory-replaced', 'directory-aliased'])
 @pytest.mark.parametrize('when', ['before-descent', 'during-descent'])
-def test_census_refuses_unstable_homes_and_replaced_directories(tmp_path, monkeypatch, change, when):
+@pytest.mark.parametrize('clock', ['native', 'same-tick'])
+def test_census_refuses_unstable_homes_and_replaced_directories(
+        tmp_path, monkeypatch, change, when, clock):
     """A changed set of homes has no single correct total, unlike changed contents."""
     import shutil
+    from types import SimpleNamespace
     from shantytown import ephemeral_codex_retention as retention
+
+    if clock == 'same-tick':
+        # Kernels with a coarse ctime can stamp the setup and the change alike.
+        real_metadata = retention._metadata
+
+        def metadata(parent, name):
+            info = real_metadata(parent, name)
+            fields = {key: getattr(info, key) for key in dir(info) if key.startswith('st_')}
+            return SimpleNamespace(**{**fields, 'st_ctime_ns': 0})
+
+        monkeypatch.setattr(retention, '_metadata', metadata)
 
     path = home(tmp_path)
     detached = path.with_name('.retiring-' + path.name)

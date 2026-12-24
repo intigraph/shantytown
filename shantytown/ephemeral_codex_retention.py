@@ -338,6 +338,11 @@ def _metadata(parent, name):
     return info
 
 
+def _entries(directory):
+    with os.scandir(directory) as found:
+        return {(entry.name, entry.inode()) for entry in found}
+
+
 @contextmanager
 def _directory(parent, name, info, *, frozen=False):
     # Pin every descent. A directory replaced after inspection must never
@@ -350,11 +355,14 @@ def _directory(parent, name, info, *, frozen=False):
     try:
         if not os.path.samestat(info, os.fstat(fd)):
             raise Refused('directory replaced before census')
+        entries = _entries(fd) if frozen else None
         yield fd
         after = _metadata(parent, name)
         if not os.path.samestat(info, after):
             raise Refused('directory replaced during census')
-        if frozen and info.st_ctime_ns != after.st_ctime_ns:
+        # Many kernels stamp ctime from a clock that ticks every few milliseconds,
+        # so two changes in one tick look like none. Compare the entries as well.
+        if frozen and (info.st_ctime_ns != after.st_ctime_ns or entries != _entries(fd)):
             raise Refused('directory changed during census')
     finally:
         os.close(fd)
