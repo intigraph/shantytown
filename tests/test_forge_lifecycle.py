@@ -9,6 +9,16 @@ import pytest
 from shantytown import cli, ephemeral as eph, forge_lifecycle as lifecycle, job_reads, pr_events as pe
 
 SHA = 'a' * 40
+
+@pytest.fixture(autouse=True)
+def holds(tmp_path, monkeypatch):
+    """Every landing here reads this empty hold directory, never the host's."""
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    directory = tmp_path / 'home/.local/state/merge-hold'
+    directory.mkdir(parents=True)
+    return directory
+
+
 def history(path):
     return '/reviews?' in path or '/comments?' in path
 
@@ -784,3 +794,166 @@ def test_native_405_blocks_both_merge_jobs_and_offers_one_triage(store, monkeypa
     assert len(calls) == 1 and jobs == [('triage', SHA, 'forgejo')]
     scope = pe.scope(auto)
     assert not pe.landing_repairs(pe.settled(root), {scope: 'b' * 40})
+
+
+# Operator merge holds: files, checked before the reads and before each execute.
+
+def forge_reply(path):
+    if path.endswith('/status'):
+        return dict(sha=SHA, state='success', statuses=[{'status': 'success'}])
+    return [] if history(path) else pull()
+
+
+def no_run(*args, **kwargs):
+    pytest.fail('a held landing ran a command')
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+@pytest.mark.parametrize('kind', ['ALL', 'repo', 'dangling', 'directory'])
+@pytest.mark.parametrize('lane', ['native', 'ci-green'])
+def test_hold_stops_both_landings_before_any_read(holds, tmp_path, lane, kind, dry_run):
+    path = holds / ('ALL' if kind == 'ALL' else 'forgejo-owner-repo')
+    if kind == 'dangling':
+        path.symlink_to(tmp_path / 'absent')
+    elif kind == 'directory':
+        path.mkdir()
+    else:
+        path.write_text('private reason')
+    def request(path):
+        pytest.fail('forge read under a hold')
+    with pytest.raises(lifecycle.MergeHeld, match=f'{path.name} present') as error:
+        if lane == 'native':
+            lifecycle.land('owner/repo', 7, SHA, request=request, run=no_run, dry_run=dry_run)
+        else:
+            lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path,
+                                    request=request, run=no_run, dry_run=dry_run,
+                                    environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'})
+    assert not isinstance(error.value, lifecycle.LandingSettled) and not error.value.unreadable
+    assert 'private reason' not in str(error.value)
+
+
+@pytest.mark.parametrize('fault', ['not-a-directory', 'link-loop'])
+def test_unreadable_hold_directory_holds(holds, fault):
+    holds.rmdir()
+    if fault == 'link-loop':
+        holds.symlink_to(holds)
+    else:
+        holds.write_text('')
+    with pytest.raises(lifecycle.MergeHeld, match='unreadable') as error:
+        lifecycle.land('owner/repo', 7, SHA, request=forge_reply, run=no_run)
+    assert error.value.unreadable
+
+
+@pytest.mark.parametrize('directory', ['unrelated', 'empty', 'missing'])
+def test_no_hold_for_this_repository_lands_unchanged(holds, tmp_path, directory):
+    if directory == 'missing':
+        holds.rmdir()
+    elif directory == 'unrelated':
+        for name in ('forgejo-owner-other', 'forgejo-owner-repo2', 'github-owner-repo', 'all'):
+            (holds / name).touch()
+    lane = Lane(tmp_path)
+    assert lane.land()[0] == 'merged'
+    assert [c[0] for c in lane.helper_calls()] == ['classify', 'merge', 'merge']
+    request, run, calls = landing()
+    assert lifecycle.land('owner/repo', 7, SHA, request=request, run=run)[0] == 'merged'
+    assert len(calls) == 1
+
+
+def test_native_landing_rechecks_a_hold_placed_during_the_forge_reads(holds):
+    def request(path):
+        if '/comments?' in path:    # the last read before the execute
+            (holds / 'forgejo-owner-repo').touch()
+        return forge_reply(path)
+    with pytest.raises(lifecycle.MergeHeld, match='present'):
+        lifecycle.land('owner/repo', 7, SHA, request=request, run=no_run)
+
+
+@pytest.mark.parametrize('step,ran', [('fetch', ['classify']), ('classify', ['classify']),
+                                      ('dry', ['classify', 'merge']),
+                                      ('dry-refused', ['classify', 'merge'])])
+def test_ci_green_lane_rechecks_a_late_hold_before_each_merge(holds, tmp_path, step, ran):
+    lane = Lane(tmp_path, dry=2 if step == 'dry-refused' else None)
+    run = lane.run
+    def held_during(argv, **kwargs):
+        reply = run(argv, **kwargs)
+        if (step.split('-')[0] in argv) or step.startswith('dry') and 'merge' in argv:
+            (holds / 'ALL').touch()
+        return reply
+    lane.run = held_during
+    # Also for a dry run refused under the hold: that must not settle the event.
+    with pytest.raises(lifecycle.MergeHeld, match='ALL present'):
+        lane.land()
+    assert [c[0] for c in lane.helper_calls()] == ran
+    assert not any('--execute' in c for c in lane.calls)
+    (holds / 'ALL').unlink()
+    lane.run, lane.dry = run, dict(ready=True, head=SHA, executed=False)
+    before = len(lane.helper_calls())
+    assert lane.land()[0] == 'merged'
+    assert [c[0] for c in lane.helper_calls()[before:]] == ['classify', 'merge', 'merge']
+
+
+@pytest.mark.parametrize('lane', ['native', 'ci-green'])
+def test_drain_reports_held_and_lands_after_the_lift(store, monkeypatch, tmp_path, capsys, holds, lane):
+    from test_ephemeral import _st
+    root, _, launched = store
+    monkeypatch.setenv('SHANTY_LANDING_AUTHOR', 'landing-bot')
+    wire = ci_green_event() if lane == 'ci-green' else dict(event(job='auto-merge'), reason='review-satisfied')
+    eid = pe.parse(json.dumps(wire))['event_id']
+    stream = tmp_path / 'events.jsonl'
+    stream.write_text(json.dumps(wire) + '\n')
+    fake = Lane(tmp_path)
+    green = [False]
+    def request(path):
+        reply = fake.request(path)
+        return dict(reply, state='success' if green[0] else 'pending') if path.endswith('/status') else reply
+    land, land_ci_green = lifecycle.land, lifecycle.land_ci_green
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: request)
+    monkeypatch.setattr(lifecycle, 'land', lambda *a, **kw: land(*a, request=request, run=fake.run, **kw))
+    monkeypatch.setattr(lifecycle, 'land_ci_green', lambda *a, **kw: land_ci_green(
+        *a, **dict(kw, checkout=fake.checkout, request=request, run=fake.run)))
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(cli.time, 'time', lambda: clock[0])
+    args = ('--drain-events', str(stream))
+
+    assert _st(root, *args) == cli.CANNOT_TELL      # CI pending: the expiry clock starts
+    assert eid in pe.first_refused(root)
+    hold = holds / 'forgejo-owner-repo'
+    hold.touch()
+    ledger = pe.ledger_path(root)
+    before = ledger.read_text()
+    assert _st(root, *args, '--dry-run') == cli.OK
+    assert ledger.read_text() == before             # a preview records nothing
+    capsys.readouterr()
+    for _ in range(3):
+        clock[0] += pe.PENDING_TTL_S
+        assert _st(root, *args) == cli.OK
+        out = capsys.readouterr().out
+        assert 'held ' in out and 'operator merge hold forgejo-owner-repo present' in out
+        assert 'held 1,' in out and 'pending 0' in out
+    assert len(ledger.read_text().splitlines()) == len(before.splitlines()) + 1
+    assert fake.calls == [] and eid not in pe.settled(root)
+
+    hold.unlink()
+    # Lifted while CI is not green: gated afresh, and not expired by the hold.
+    assert _st(root, *args) == cli.CANNOT_TELL
+    assert fake.calls == [] and eid not in pe.settled(root)
+    green[0] = True
+    assert _st(root, *args) == cli.OK
+    assert pe.settled(root)[eid]['outcome'] == 'admitted'
+    assert sum('--execute' in c for c in fake.calls) == 1 and not launched
+
+
+def test_drain_fails_loudly_on_an_unreadable_hold(store, monkeypatch, tmp_path, capsys, holds):
+    from test_ephemeral import _st
+    root, _, launched = store
+    holds.rmdir()
+    holds.write_text('')
+    stream = tmp_path / 'events.jsonl'
+    wire = dict(event(job='auto-merge'), reason='review-satisfied')
+    stream.write_text(json.dumps(wire) + '\n')
+    land = lifecycle.land
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: forge_reply)
+    monkeypatch.setattr(lifecycle, 'land', lambda *a, **kw: land(*a, request=forge_reply, run=no_run, **kw))
+    assert _st(root, '--drain-events', str(stream)) == cli.CANNOT_TELL
+    assert 'unreadable' in capsys.readouterr().out
+    assert pe.settled(root) == {} and not launched

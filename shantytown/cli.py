@@ -8948,7 +8948,18 @@ def _drain_events(a, discovery=None) -> int:
                 except Exhausted:
                     raise
                 except Exception as error:
-                    from .forge_lifecycle import LandingSettled
+                    from .forge_lifecycle import LandingSettled, MergeHeld
+                    if isinstance(error, MergeHeld):
+                        # Not settled and not pending: a hold may outlast
+                        # PENDING_TTL_S, and lifting it must land the event
+                        # through fresh gates, not find it expired.
+                        if error.unreadable:
+                            rc = CANNOT_TELL
+                        if not a.dry_run and refused.pop(eid, None) is not None:
+                            pe.settle(a.root, ev, pe.MERGE_HELD, time.time(), str(error))
+                        counts["held"] += 1
+                        print(f"  held {label}: {error}; not merged, offered again next drain")
+                        continue
                     rc = CANNOT_TELL
                     if isinstance(error, LandingSettled):
                         # Tier 3, not ready, or a lost execute reply: recorded
