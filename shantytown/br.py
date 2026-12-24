@@ -240,6 +240,9 @@ def _close_diagnostic(text: str) -> str:
     return text[:768] + f"\n[{omitted} characters omitted]\n" + text[-1280:]
 
 
+_TIMING = re.compile(r"sd [a-z-]+: \w*phase_span ")
+
+
 def _failure_reason(r) -> str:
     """The human reason a br call failed.
 
@@ -258,7 +261,10 @@ def _failure_reason(r) -> str:
             return redact_cause(f"{code}: {msg}" if code and msg else str(code or msg))
     except (ValueError, AttributeError, TypeError):
         pass
-    return redact_cause(r.stderr.strip())[:200] or f"br exited {r.returncode} with no message"
+    # sd prints its timing line before the refusal, and a cut kept only the timing.
+    lines = r.stderr.strip().splitlines()
+    text = "\n".join([line for line in lines if not _TIMING.match(line)] or lines)
+    return redact_cause(text)[:200] or f"br exited {r.returncode} with no message"
 
 
 def rows_partial(tracker: BrTracker) -> "tuple[list[dict], list[str]]":
@@ -303,7 +309,7 @@ def _union_listing(tracker: BrTracker, *args: str, what: str) -> list[dict]:
     """
     first = tracker._bd(*args)
     if first.returncode != 0:
-        raise RuntimeError(f"{what} failed: {first.stderr.strip()[:120]}")
+        raise RuntimeError(f"{what} failed: {_failure_reason(first)}")
     out = _issues(first)
     for repo in getattr(tracker, "extra_repos", None) or []:
         if repo == tracker.repo:
