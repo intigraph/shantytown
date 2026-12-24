@@ -6075,8 +6075,8 @@ def _report_identity(a, policy, actor, inside):
     return me
 
 
-def _end_haul(a, me, summary):
-    _, problems = _spawn_end(a, me, "blocked", summary, "report", detached=True)
+def _end_haul(a, me, summary, verdict="blocked"):
+    _, problems = _spawn_end(a, me, verdict, summary, "report", detached=True)
     for problem in problems:
         print(problem, file=sys.stderr)
     return CANNOT_TELL if problems else OK
@@ -6360,7 +6360,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         lambda rec, row: _haul_challenger(a, cfg, policy, tracker, rec, row))
                 print(message, flush=True)
                 if reason:
-                    return _end_haul(a, me, message)
+                    # record() ends the job only for a yield. Nothing is blocked,
+                    # and calling it that sent leads to look for a blocker.
+                    return _end_haul(a, me, message, "yielded")
                 return OK
             if not a.verdict:
                 raise eph.Refused("--report needs --verdict")

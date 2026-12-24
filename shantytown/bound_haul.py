@@ -155,7 +155,9 @@ This is one bound haul. Work in order in this session and worktree, with ONE pul
 Before working each member run st agent spawn --report --member ID --begin-member
 Finish it, make at least one commit per completed member, test, then record its result:
 st agent spawn --report --member ID --verdict done|blocked|failed --summary 'before -> after'
-Follow the boundary instruction. A yield ends the job. If told to hand off, commit,
+Follow the boundary instruction. A yield ends the job inside that report and opens the
+pull request for the finished members, so test first and give each member a conventional
+type(scope): summary commit. If told to hand off, commit,
 test and publish first, then use st haul handoff --reason context|oversize|blocked|failing
 with --note ID "what was done" "what is left" for each unfinished member. Skip dependents of failures. Never close members or open separate PRs.
 After all eligible members, publish the combined work and report once without --member.
@@ -422,9 +424,39 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary, c
         return message, reason
 
 
+def yielded(rec):
+    """Finished members of a yielded haul, whose work must reach review without its worker."""
+    return completed(rec) if (rec.get("bound_haul") or {}).get("handoff") == "yield" else []
+
+
+def _pushed(rec):
+    """The branch and head this ending proved on the forge, or nothing."""
+    end = rec.get("end_publication") or {}
+    if end.get("state") == "published":
+        return {"branch": (rec.get("publication") or {}).get("branch"), "head": end.get("head")}
+    # The push can land and the pull request still fail. The branch then holds the work.
+    return end if end.get("state") == "pushed" else end.get("checkpoint") or {}
+
+
+def _starting_point(rec, finished, pushed, url, note):
+    """What the next worker on an unfinished member needs, most important first.
+
+    A spawn prompt shows only the first characters of a comment that no lead
+    wrote, so the branch and commit come before the note and the link.
+    """
+    text = "Haul checkpoint: "
+    if finished:
+        text += f"{pushed['branch']} at {pushed['head']} has finished " + ", ".join(finished) + ". "
+    else:
+        text += "no finished member to start from. "
+    if url:
+        text += f"Pull request: {url} "
+    return (text + (note or "Not started.")).strip()
+
+
 def _pushed_member(rec, row, publication):
     from . import pr_preflight
-    if publication.get("state") not in ("published", "pushed") or not publication.get("head"):
+    if not publication.get("branch") or not publication.get("head"):
         return False
     try:
         pr_preflight.git(rec["workspace"], "merge-base", "--is-ancestor",
@@ -441,12 +473,13 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
     receipt = rec.get("publication") or {}
     url = receipt.get("url") if receipt.get("verified") and receipt.get("pr") else None
     problems = []
+    pushed = _pushed(rec)
     if group.get("handoff") == "yield":
-        publication = rec.get("end_publication") or {}
-        if publication.get("state") != "published":
+        if (rec.get("end_publication") or {}).get("state") != "published":
             url = None  # An older PR receipt cannot cover the new branch checkpoint.
         for row in completed(rec):
-            if not _pushed_member(rec, row, publication):
+            if not _pushed_member(rec, row, pushed):
+                group["undelivered"] = True
                 location = f"{row['id']} push unverified, recover {row['commit']} in {rec['workspace']}"
                 problems.append(location)
                 row.update(outcome="blocked", summary=row["summary"] + " — " + location)
@@ -460,13 +493,18 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
                     for row in group["members"] if row.get("outcome") and not row.get("reported"))
     if completed(rec) and verdict == "done" and not url:
         problems.append("completed bound haul members lack a verified PR URL")
+    if yielded(rec) and not url and not rec.get("pr"):
+        # Nothing else picks up a bare branch, so a person has to hear about it.
+        group["undelivered"] = True
+        problems.append("finished members have no verified pull request")
+    finished = [row["id"] for row in completed(rec) if _pushed_member(rec, row, pushed)]
     members = []
     for row in group["members"]:
         key = row["id"]
         checkpoint = group.get("checkpoint", {}).get(key)
-        if checkpoint:
+        if checkpoint or "outcome" not in row and (finished or group.get("handoff") == "yield"):
             try:
-                comment(key, "Haul checkpoint: " + checkpoint)
+                comment(key, _starting_point(rec, finished, pushed, url, checkpoint))
             except Exception as error:
                 problems.append(f"{key} checkpoint UNKNOWN ({error})")
         if "base" in row and "outcome" not in row:

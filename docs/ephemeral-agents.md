@@ -328,10 +328,29 @@ pool total and harness limits count queued tickets as reservations. If the
 item can start now, the report says `free slot`. Unreadable counts or
 ranking print `UNKNOWN`. In either case continue if context allows.
 
-On `yield` the controller checkpoints committed work on the job branch.
-For an existing PR it uses a separate job branch and leaves the PR head
-unchanged. If the push cannot be verified, affected members are recorded
-as blocked and the result names the local commits and worktree.
+A `yield` ends the job with the result `yielded`, which only the controller
+can record. It is neither a failure nor a block. It starts no recruitment
+backoff, and the remaining members can be dispatched at once.
+
+Although unfinished work otherwise stays on a branch, the controller here opens
+one ready pull request from the job branch for the finished members. The title comes from `--publish --pr-title` or from the
+most significant conventional commit, and the body from the member
+summaries. The pull request opens at the yield because no later job can be
+relied on to open it. Two remaining members would each carry the same
+commits, and a member that depends on finished work waits until it lands.
+A job already bound to a pull request keeps that PR's head unchanged and
+checkpoints on its own branch.
+
+Each member without a result gets one comment with the branch, the full
+commit, the finished members and the pull request. If that comment cannot be
+written, the result says `checkpoint UNKNOWN` for the member and the job
+still ends as `yielded`.
+
+The result is `blocked` when finished work did not reach review. If the push
+cannot be verified, affected members are recorded as blocked and the result
+names the local commits and worktree. If only the pull request failed, for
+example because no commit has a conventional title, the branch stays pushed
+and the comments still name it.
 
 The work allowance is the plan fraction less the reserve, capped by the
 session guard's hard threshold. For example, a 1M window with an 85% plan,

@@ -63,7 +63,7 @@ def publish(root, rec, additional):
         # A repair lease proves the new head, never which item opened the PR.
         original = eph._read_record(root, eph.record_path(root, owner), trusted=True)
         if (not _final(original, owner, repo, pr, branch)
-                or (original.get('result') or {}).get('verdict') != 'done'):
+                or (original.get('result') or {}).get('verdict') not in ('done', 'yielded')):
             raise eph.Refused('unproved branch owner')
     primary = original.get('item')
     if original.get('bound_haul'):
