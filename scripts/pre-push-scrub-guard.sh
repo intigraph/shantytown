@@ -456,7 +456,10 @@ if [ "${1:-}" = "--selftest" ]; then
 
   # An unusable patterns file must REFUSE, naming the path and the key; only an
   # explicit scrub=off may pass without patterns.
-  r=$(selftest_fixture) || { echo "FAIL selftest fixture allocation" >&2; exit 1; }
+  # In the selftest's own directory: a fixture allocation here would shift the
+  # numbering the setup-fault tests inject failures by.
+  r="$tmp/config-states"
+  mkdir -p "$r" || { echo "FAIL selftest config-state directory" >&2; exit 1; }
   : > "$r/empty.conf"
   printf 'scrub=off\n' > "$r/off.conf"
   for arm in missing empty; do
