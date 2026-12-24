@@ -14,11 +14,14 @@ class ProducerCoverage(unittest.TestCase):
     def setUp(self):
         self.sandbox = tempfile.TemporaryDirectory()
         self.addCleanup(self.sandbox.cleanup)
-        self.home = Path(self.sandbox.name) / "home"
+        self.home = Path(self.sandbox.name).resolve() / "home"
         self.home.mkdir()
         self.metrics = self.home / "coverage.prom"
         config = self.home / "scrub.conf"
-        config.write_text("internal_host_re=forge\\.invalid\n")
+        # The generator's format. internal_host_re= only classifies the remote;
+        # the guard scans with patterns= and refuses a file that names none.
+        config.write_text("internal_host_re=forge\\.invalid\n"
+                          "patterns=[a-z0-9-]+\\.invalid\\b\n")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         self.env.update(HOME=str(self.home), SCRUB_PATTERNS_FILE=str(config),
                         SCRUB_GUARD_SOURCE_DIR=str(self.home / "guard"),
