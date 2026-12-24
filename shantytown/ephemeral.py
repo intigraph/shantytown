@@ -634,7 +634,7 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
     return out
 
 
-def review_history(root, items, targets):
+def review_records(root, items, targets):
     from . import pr_events as pe
 
     def relevant(row):
@@ -642,7 +642,12 @@ def review_history(root, items, targets):
             row.get("item") in items or
             (row.get("repo") and row.get("pr") and pe.scope(row) in targets))
 
-    return pe.change_requests(records(root, include_archive=True, where=relevant))
+    return records(root, include_archive=True, where=relevant)
+
+
+def review_history(root, items, targets):
+    from . import pr_events as pe
+    return pe.change_requests(review_records(root, items, targets))
 
 
 def live(root) -> list[dict]:

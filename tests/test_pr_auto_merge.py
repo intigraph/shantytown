@@ -1679,3 +1679,61 @@ def test_hold_seconds_joins_overlapping_labels_and_clips_to_the_wait():
 def test_hold_seconds_refuses_a_malformed_history(row):
     with pytest.raises(ValueError):
         pe.hold_seconds([row], T0, T0 + HOUR)
+
+
+@pytest.mark.parametrize("job,reason", [
+    ("review", "new-head-unreviewed"), ("auto-merge", "review-satisfied")])
+@pytest.mark.parametrize("prior", ["same", "other-head", "other-pr", "failed"])
+def test_drain_completed_review_is_not_a_new_review_or_merge_authority(
+        store, tmp_path, monkeypatch, job, reason, prior):
+    from test_ephemeral import _st, _rec
+    root, _, launched = store
+    event, path = _event_file(tmp_path, job, reason)
+    with (root / "shantytown.toml").open("a") as config:
+        config.write('[ephemeral.harness_by_job]\nreview = "claude"\n')
+    _rec(root, job="review", repo="o/n", pr=8 if prior == "other-pr" else 7,
+         head="b"*40 if prior == "other-head" else HEAD, state="done",
+         result={"verdict": "failed" if prior == "failed" else "approve", "at": 1})
+    monkeypatch.setattr(cli, "_gh_json", no_open_prs)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **kw: "none")
+    disarmed = []
+    def disarm(*args, **kw):
+        disarmed.append(args)
+        return "unarmed", "offline"
+    monkeypatch.setattr(auto, "disarm", disarm)
+
+    from test_workflow_approval import WorkflowForge
+    forge = WorkflowForge()
+    proof = dict(forge.proof, approved=False, approvals=[],
+                 ignored=[{"why": "registration-not-chained-to-trust-root"}])
+
+    def arm(a, repo, pr, head):
+        return auto.arm(repo, pr, head, root=root, gh=forge.gh, run=forge.run,
+                        review_mode="none", verdict=proof)
+
+    monkeypatch.setattr(cli, "_spawn_auto_merge", arm)
+    assert _st(root, "--drain-events", path) == cli.OK
+    if prior == "same":
+        assert _st(root, "--drain-events", path) == cli.OK
+        assert not disarmed and not launched and not forge.calls and not forge.comments
+        assert event["event_id"] in pe.review_waits(root)
+        assert event["event_id"] not in pe.settled(root)
+        proof.update(forge.proof)
+        assert _st(root, "--drain-events", path) == cli.OK
+        assert pe.settled(root)[event["event_id"]]["outcome"] == "awaiting-lead-approval"
+        assert not forge.calls and not launched
+    else:
+        assert disarmed and launched
+
+
+def test_duplicate_review_check_respects_scope_and_changes():
+    approval = dict(repo="o/n", pr=7, head=HEAD, job="review",
+                    state="done", result={"verdict": "approve"})
+    changes = dict(approval, result={"verdict": "request-changes"})
+    key = (("o/n", 7), HEAD)
+    assert not pe.completed_review_heads([dict(approval, state="live")])
+    assert not pe.completed_review_heads([approval, changes])
+    assert not pe.completed_review_heads([changes, approval])
+    assert key in pe.completed_review_heads([approval, dict(changes, forge="forgejo")])
+    assert key in pe.completed_review_heads([approval, dict(changes, repo="o/other")])

@@ -1044,6 +1044,22 @@ def armed_reopens(settled: dict, repairs: list[dict], events: list[dict]) -> set
     return out
 
 
+def completed_review_heads(records):
+    """Deduplicate work only. A job report cannot authorize a merge."""
+    approved, challenged = set(), set()
+    for rec in records:
+        result = rec.get("result")
+        if (rec.get("job") != "review" or not isinstance(result, dict)
+                or not rec.get("repo") or not rec.get("pr") or not rec.get("head")):
+            continue
+        key = (scope(rec), rec["head"])
+        if result.get("verdict") == "request-changes":
+            challenged.add(key)
+        elif rec.get("state") == "done" and result.get("verdict") == "approve":
+            approved.add(key)
+    return approved - challenged
+
+
 def change_requests(records):
     """Index completed reviews by item and forge PR, including hand reviews."""
     history = {}

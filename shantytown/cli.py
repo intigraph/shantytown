@@ -8883,7 +8883,10 @@ def _drain_events(a, discovery=None) -> int:
                        and not pe.is_thread(e)]
         targets = {pe.scope(e) for e in pending_prs}
         items = {e["item"] for e in pending_prs}
-        history = eph.review_history(a.root, items, targets) if targets else {}
+        records = eph.review_records(a.root, items, targets) if targets else []
+        history = pe.change_requests(records)
+        completed_reviews = pe.completed_review_heads(records)
+        del records
         # Every ready-work item in this file, so the one State built for the
         # drain reads a PR list for each repository they name.
         ready_ctx: dict = {"_items": {e["item"] for e in events if pe.is_ready_work(e)}}
@@ -9039,6 +9042,14 @@ def _drain_events(a, discovery=None) -> int:
                 except ReviewRequired as error:
                     # Reuse review admission so replay, caps and stale-head
                     # checks also govern a review discovered by the merge gate.
+                    # A manual review may have finished while the offer was held.
+                    # Keep the gate pending without disarming the same head for
+                    # another job. Only a fresh gate read can clear this wait.
+                    if (pe.scope(ev), ev["head"]) in completed_reviews:
+                        _drain_event_review_awaited(
+                            a, pe, ev, label, refused, counts,
+                            f"{error}; review job already approved this head, check gate evidence")
+                        continue
                     original_eid, merge_ev, merge_label = eid, ev, label
                     ev = {**ev, "job": "review", "reason": "new-head-unreviewed",
                           "event_id": pe.event_id(ev["repo"], ev["pr"], ev["head"], "review")}

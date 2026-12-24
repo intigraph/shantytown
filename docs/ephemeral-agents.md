@@ -1120,8 +1120,13 @@ mode-none PRs ordinarily need no review. If the merge gate specifically requires
 an exact-head review (including workflow changes), the drain instead recruits
 one review job pinned to that head. Replaying the event reuses the review's
 idempotency ledger; review-round caps, stale-head checks and spawn refusals still
-apply. When that review step is already settled or offered, the merge event waits:
-the drain prints `waiting` and writes one `review-awaited` ledger line per reason.
+apply. A completed approval from a separate review job can also prevent a
+duplicate. If the merge gate still asks for review, the drain checks for that
+job on the same forge, repository, PR and head before disarming or starting
+another review. A request for changes on that head disables this shortcut.
+The job record alone cannot authorize a merge. The event waits for the gate
+to accept the evidence, just as it waits for an already offered or settled
+review. The drain prints `waiting` and writes one `review-awaited` ledger line per reason.
 The wait settles nothing and does not count towards the pending expiry, and every
 drain asks the merge gate again. Unknown evidence and other merge refusals do not recruit reviewers.
 Workflow changes still require attended lead approval after review.
