@@ -82,6 +82,34 @@ Do these in order. Each step links to the page with the full commands.
 - A durable inbox on the `files` backend persists on the receiving host only.
   Use a shared board when a message must be visible fleet-wide.
 
+## Moving a member to another host
+
+`st` has no command that moves a member. `tests/test_crew_continuity.py` checks
+the parts a move depends on, with two isolated stores and an empty target
+workspace. Run it with `python3 -m pytest -q tests/test_crew_continuity.py`.
+
+| | on the target, with the source host gone |
+|---|---|
+| Name, role, lead and host | projected from the registry by `st fleet roles sync` |
+| Tools and instructions | rendered from the tooling manifest by `st ops provision` |
+| Current item | read from the shared board by `st anchor` |
+| Handoff | read from the item's comments, if the member posted one |
+| Harness, model and workspace path | not in the registry; set them on the target's card |
+| Pending resume brief, transcripts, scratch files and unpushed commits | stay on the source host |
+
+Before you move a live member, account for these gaps:
+
+- **Nothing fences the old host.** There is no lease with a takeover counter. A
+  host that reads the registry refuses a member placed elsewhere, but its own
+  card still passes, and `st fleet roles sync` leaves that card in place. Stop
+  and retire the member on the source first.
+- **The target's startup text names the item, not the handoff.** Read the item's
+  comments before acting on it, because a hold may be recorded only there.
+- **The target cannot date a handoff.** The launch stamp is local to the source,
+  so the checkpoint check on the target reports unknown until the first launch.
+- **The test covers one machine.** It does not exercise SSH, credentials, a live
+  harness or a second operating system.
+
 ## Single-job offload peer
 
 Use a dedicated Linux or WSL2 store with systemd user services, cgroup v2,
