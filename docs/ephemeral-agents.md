@@ -894,6 +894,28 @@ st replaces the pane once and checks again. If that pane has no scope of its
 own either, the ticket is queued again with its age and overrides, up to three
 times. After that the job ends as `launch failed` with the scope named.
 
+**A launch survives its client.** A launch takes a minute or more, and callers
+often put a shorter limit on the command. `st agent spawn --ephemeral` and
+`--retry` therefore only wait: a detached process runs the launch, and the
+command copies its output and exit code. Stopping the command (a timeout,
+Ctrl-C, a closed session) does not stop the launch. It prints where the output
+is kept, under `<root>/ephemeral/launches/`, for 24 hours. Do not repeat the
+spawn: `st agent spawn --list` shows the job or its ticket. To end it, use
+`--stop`.
+
+**A dead launcher.** The launching process holds a file lock until the job is
+live, so st can tell a slow launcher from a dead one. When it is dead, the next
+drain or reap acts at once instead of waiting for `LAUNCH_GRACE_S`:
+
+| State of the job | What happens |
+|---|---|
+| its prompt was not confirmed | the pane is removed and the ticket is queued again with its age, priority and overrides, at most three times |
+| its prompt was delivered and the agent runs | the job is kept and becomes live |
+| three requeues are used up, or the job cannot be queued (`apply`, scoped recruitment) | it ends as failed with the cause `launcher died` |
+
+The detached process starts that drain itself when it sees its launcher die. A
+protected-UID job, or one from before this record existed, keeps the old grace.
+
 **Drain on job end, no poller.** Every end path frees its slot and kicks the
 queue: `--stop` and the reaper after their synchronous teardown, `--report`
 from its detached teardown once the pane is gone. The drain
@@ -1320,7 +1342,7 @@ relaunched; one with no record whose claimer is dead (or older than
 `LAUNCH_GRACE_S`) goes back to queued with its age ONCE (`MAX_RECOVERIES`); a
 second dead claim drops it with its reason, so a ticket that kills its claimer
 cannot block the queue or show `(launching)` forever. A launch that dies after
-its ledger write is an ordinary LAUNCHING job the reaper already ends.
+its ledger write is settled as described under "A dead launcher" above.
 
 ### Repairing an armed PR
 
@@ -1634,8 +1656,12 @@ Never held: administrator starts, cycles and other replacements of a running age
 (the old session is already stopped), window restores, and `apply` jobs, which can
 neither queue nor take an override and may be the fix.
 
-A held queue drains on the existing events: a job end, or the `st fleet tend` reap
-sweep once the readings clear. `[hostcpu] settle_seconds` (default 0, at most 120)
+A held queue drains on a job end and when the readings clear. Nothing announces the
+second, so a drain or spawn that the host holds leaves one waiting process per store
+(`shantytown/queue_wake.py`). It reads the limits every 10 s, only while the host is
+the one thing that keeps a ticket waiting, then starts an ordinary drain and exits.
+The drain reads the host again before each launch, so the waiter bypasses no limit.
+The `st fleet tend` reap sweep replaces a waiter that is gone. `[hostcpu] settle_seconds` (default 0, at most 120)
 makes a drain wait that long after the newest launch before it reads again, because
 a job started seconds ago is not in the averages yet.
 

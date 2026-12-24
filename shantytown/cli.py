@@ -3404,6 +3404,27 @@ def main(argv: list[str] | None = None) -> int:
         return _main(a, argv)
 
 
+def _launch_apart(a, argv) -> int | None:
+    """Run this spawn in a process that outlives the command, or None to run it here.
+
+    Only for the real command (`argv` None): a queue drain or another in-process
+    caller already owns its own lifetime."""
+    if (argv is not None or a.cmd != "spawn" or getattr(a, "dry_run", False)
+            or not (getattr(a, "ephemeral", False) or getattr(a, "retry", None))
+            or not Path(a.root).is_dir()):
+        return None
+    from . import ephemeral as eph
+    from . import spawn_client
+    try:
+        # The new process has other ancestors, so the test that stops a job from
+        # spawning by its process tree must be answered here, before it is lost.
+        if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")) or _spawn_inside(a):
+            return None
+    except Exception:  # noqa: BLE001 — the ordinary path reports the same failure
+        return None
+    return spawn_client.run(a.root, sys.argv[1:])
+
+
 def _main(a, argv: list[str] | None = None) -> int:
     # Kept verbatim so a refusal can hand back the operator's OWN command line
     # with the flag appended — a remedy they can paste, not one they translate.
@@ -3422,6 +3443,8 @@ def _main(a, argv: list[str] | None = None) -> int:
     # and none of them re-derives one. `how` rides along so a surface that needs
     # to explain an empty or surprising store can say which leg answered.
     a.root, a.root_how = resolve_root(a.root, discover=(a.cmd != "init"))
+    if (rc := _launch_apart(a, argv)) is not None:
+        return rc
     _warn_if_no_store(a)
     # A deployment's [env] would mask the missing SSH exports this check diagnoses.
     if a.cmd == "doctor" and (a.relay or a.deploy):
@@ -6155,6 +6178,17 @@ def _haul_challenger(a, cfg, policy, tracker, rec, following):
         raise ValueError("pool eligibility UNKNOWN")
 
 
+def _with_launcher_lock(spawn):
+    """Let go of the launcher lock when the launch is over, however it ended."""
+    @functools.wraps(spawn)
+    def run(a, **kwargs):
+        with contextlib.ExitStack() as stack:
+            a._launcher_lock = stack
+            return spawn(a, **kwargs)
+    return run
+
+
+@_with_launcher_lock
 def _cmd_spawn(a, *, recruitment=None) -> int:
     """`st agent spawn` — ephemeral, administrator-managed agents. Rules and the
     lifecycle are in ephemeral.py and docs/ephemeral-agents.md; this wires them
@@ -7310,6 +7344,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # run without it. Before, they ran inside it and queued every spawn
             # and drain behind them: max 103 s measured 2026-12-13.
             if not a.dry_run:
+                rec["launcher"] = a._launcher_lock.enter_context(eph.launching_here(a.root))
+                if (req.job != "apply" and "terminal_scope" not in rec and not uid_launch
+                        and recruitment is None and recruiter_scope is None and workflow is None):
+                    # Written now, while the request is known: if this process
+                    # dies, nobody else can work out what it was asked to do.
+                    rec["relaunch"] = _spawn_relaunch_ticket(
+                        a, rec, req, actor, ticket,
+                        a.priority if a.priority is not None else getattr(snapshot, "priority", None))
                 if ticket is not None:
                     # A crashed claimer or capacity wait can release this same ticket.
                     eph.carry_deadline(ticket, rec)
@@ -7388,6 +7430,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # From checkout onwards, never infer that launch had no effects.
         reservation = None
         shared = _spawn_checkout(rec)
+        if shared is not None and rec.get("relaunch"):
+            # As for a queued ticket: a later drain resolves names from another cwd.
+            rec["relaunch"]["checkout"] = str(shared.resolve())
         if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
             # aegis-za4f D4: a named repo that resolves no checkout used to
             # fall back to a scratch dir silently, so a task job had no
@@ -7731,22 +7776,9 @@ def _spawn_carried_overrides(ticket) -> str:
 _SCOPE_REQUEUES_MAX = 3
 
 
-def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified,
-                          scope_unsettled=False):
+def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
+    """The queue ticket that asks for exactly what this launch was asked for."""
     from . import ephemeral as eph
-    panes = _panes(a)
-    name = rec["name"]
-    if "terminal_scope" in rec:
-        # Even an uncertain delivery may have produced evidence in this tree.
-        _spawn_end(a, name, "failed", why, "launch failed", detached=False)
-        return REFUSED
-    priority = a.priority
-    if priority is None and not req.bound_members:
-        try:
-            from .work_item import exact
-            priority = exact(_tracker(a), req.item).priority
-        except Exception:  # noqa: BLE001 — unreadable priority sorts last
-            priority = None
     replacement = eph.ticket_for(req, harness=rec["harness"], priority=priority,
                                  requester=actor, now=time.time())
     if getattr(a, "_auto_harness", False):
@@ -7756,8 +7788,11 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
                             if k not in ("state", "claimed_by", "claimed_at", "claim_id")})
     if getattr(a, "_automatic_pr", False):
         replacement["automatic_pr"] = True
-    replacement["attempts"] = replacement.get("attempts", 0) + 1
-    replacement["last_reason"] = why
+    if rec.get("attempt", 1) > 1:
+        replacement["attempt"] = rec["attempt"]
+    if req.recruit is not None:
+        replacement["recruit"] = dict(req.recruit)
+        replacement["request_id"] = req.request_id
     for attr, key in (("_validated_main_red", "main_red_event"),
                       ("_validated_thread", "external_thread")):
         if getattr(a, attr, None) is not None:
@@ -7778,11 +7813,33 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
                or replacement.get("despite_blocker"))
     if blocker:
         replacement["despite_blocker"] = blocker
-    if rec.get("no_pr"):
+    if rec.get("no_pr") or getattr(a, "no_pr", False):
         replacement["no_pr"] = True
     for key in ("task_brief", "read_only"):
         if rec.get(key):
             replacement[key] = rec[key]
+    return replacement
+
+
+def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified,
+                          scope_unsettled=False):
+    from . import ephemeral as eph
+    panes = _panes(a)
+    name = rec["name"]
+    if "terminal_scope" in rec:
+        # Even an uncertain delivery may have produced evidence in this tree.
+        _spawn_end(a, name, "failed", why, "launch failed", detached=False)
+        return REFUSED
+    priority = a.priority
+    if priority is None and not req.bound_members:
+        try:
+            from .work_item import exact
+            priority = exact(_tracker(a), req.item).priority
+        except Exception:  # noqa: BLE001 — unreadable priority sorts last
+            priority = None
+    replacement = _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority)
+    replacement["attempts"] = replacement.get("attempts", 0) + 1
+    replacement["last_reason"] = why
     if unverified:
         replacement["submission_retry"] = True
     if scope_unsettled:
@@ -7985,6 +8042,8 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
               f"requested by {ticket['requester']}) at position {ahead + 1}: {over}")
         return OK
     eph.enqueue(a.root, ticket)
+    from . import queue_wake
+    queue_wake.start_if_held(a.root)
     print(f"  QUEUED {ticket['id']}: {req.job} on {req.item} (P{p}, {ticket['harness']}, "
           f"{ticket['track']}), queued #{ahead + 1} by priority; "
           f"{over}. It launches when a job ends or the hold clears; "
@@ -9980,7 +10039,54 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     return OK
 
 
+def _spawn_recover_launches(a) -> list[str]:
+    """Settle every launch whose launcher died: back to the queue, at once.
+
+    Before this the job kept its slot until the launch grace ran out and then
+    ended FAILED, so a client killed in mid-launch lost work that never ran."""
+    from . import ephemeral as eph
+    lines = []
+    for rec in eph.abandoned_launches(a.root):
+        name, panes = rec["name"], _panes(a)
+        delivered = rec.get("turns") or (rec.get("delivery") or {}).get("state") == "verified"
+        try:
+            if delivered and getattr(panes, "job_alive", panes.exists)(f"st-{name}"):
+                # The agent has its job. Requeueing would do the work twice.
+                eph.run_begin(a.root, name)
+                eph.mark_live(a.root, name)
+                lines.append(f"{name}: launcher died after the job started; job kept")
+                continue
+            started = delivered or (rec.get("bound_haul") or {}).get("started")
+            ticket = None if started else eph.abandoned_ticket(a.root, rec)
+            if ticket is None:
+                _spawn_end(a, name, "failed", "job not started: its launcher died"
+                           if not started else "launcher and agent both died",
+                           "launcher died", detached=False, drain=False)
+                lines.append(f"{name}: launcher died -> ended as failed, not queued again")
+                continue
+            eph.teardown(a.root, name, requeue=ticket, session_exists=panes.exists,
+                         kill_session=lambda session, panes=panes: _spawn_kill_session(panes, session))
+            lines.append(f"{name}: {ticket['last_reason']}; {rec['job']} on {rec['item']} "
+                         f"is back in the queue as {ticket['id']}")
+        except (eph.Refused, OSError, ValueError) as error:
+            # Another pass owns it, or its end is unproved: the record stays.
+            lines.append(f"{name}: launcher died; not settled yet ({str(error)[:160]})")
+    return lines
+
+
 def _spawn_drain(a, policy, *, alert_readers=None) -> int:
+    """Drain the queue; if the host holds what is left, leave a waiter behind.
+
+    Every drain used to stop at a held queue, and nothing announces that pressure
+    cleared, so free slots stayed empty until the next tend tick."""
+    rc = _spawn_drain_pass(a, policy, alert_readers=alert_readers)
+    if not a.dry_run:
+        from . import queue_wake
+        queue_wake.start_if_held(a.root)
+    return rc
+
+
+def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
     """Launch queued tickets while slots are free (aegis-cui). Run by the job
     end paths through eph.kick_drain; there is no poller. Each ticket goes
     through the full spawn path as its requester; see ephemeral.py for the
@@ -10017,6 +10123,8 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     recruited = alert_readers is not None
     from . import disk as disk_mod
     while True:
+        for line in _spawn_recover_launches(a):
+            print(f"  queue: {line}", file=sys.stderr)
         # Re-read every pass: each launch provisions a worktree, so the drain
         # that filled the disk to its floor must stop there (aegis-xa6w).
         reading = disk_mod.read(policy, a.root)
@@ -10232,8 +10340,11 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             return None
         return eph.awaiting_approval(screen) if screen else None
 
+    recovered = [] if dry_run else _spawn_recover_launches(a)
+    if recovered:
+        eph.kick_drain(a.root)
     from .submission_trace_retention import pane_snapshot
-    lines = eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
+    lines = recovered + eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
                      dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes),
                      orphan_budget_s=orphan_budget_s)
     if not dry_run:
@@ -10374,7 +10485,14 @@ def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
     policy = eph.pooled(cfg.ephemeral, eph.pool_state(a.root))
     reading = disk_mod.read(policy, a.root)
     host = _host_verdict(cfg)
-    if reading.holds or host.refusal or (reading.state == disk_mod.OFF and not host.active):
+    if reading.holds or host.refusal:
+        # A drain leaves its own waiter; this replaces one that a reboot or an
+        # upgrade ended.
+        if not dry_run:
+            from . import queue_wake
+            queue_wake.start_if_held(a.root)
+        return []
+    if reading.state == disk_mod.OFF and not host.active:
         return []
     pool = eph.pool_state(a.root)
     if pool["paused"] or pool["draining"]:
@@ -11014,6 +11132,18 @@ def _launch_locked(a, card, panes, runtime, *, dry_run: bool = False,
         return _launch_refused(a, str(exc))
 
 
+def _deliver_job_startup(a, card, panes, session) -> bool:
+    """Deliver the first turn; for a job, record it before anything else runs.
+
+    A launcher that dies after this left a working agent behind. The record is
+    what tells that agent from one that never received its job."""
+    from . import ephemeral as eph
+    delivered = bool(_deliver_startup_inbox(a, card, panes, session))
+    if delivered and eph.is_ephemeral_name(card.name):
+        eph.record_delivery(a.root, card.name, True, time.time())
+    return delivered
+
+
 def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                      window_restore: bool = False,
                      reuse_session: bool = False) -> int:
@@ -11289,7 +11419,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         committed(a.root)
         from . import ephemeral as _eph
         if verified == OK:
-            a._startup_delivered = bool(_deliver_startup_inbox(a, card, panes, session))
+            a._startup_delivered = _deliver_job_startup(a, card, panes, session)
             # x8b1: observe the ordinary cold launch that happened anyway. A
             # receipt must never create a launch or turn a cycle/dry-run into
             # natural acceptance, and a writer failure cannot alter admission.
@@ -11311,7 +11441,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             # bounds do not depend on its hooks — tend reaps it at the deadline.
             print(f"  ephemeral {card.name}: hooks unverifiable here; delivering the "
                   "job anyway (tend enforces its deadline).", file=sys.stderr)
-            a._startup_delivered = bool(_deliver_startup_inbox(a, card, panes, session))
+            a._startup_delivered = _deliver_job_startup(a, card, panes, session)
         else:
             note(f"launch hooks not verified (rc {verified}); job withheld")
         # Process hooks are a separate fact from the first submitted turn.

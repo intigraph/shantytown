@@ -60,6 +60,14 @@ def _no_detached_self_cycle_waiter(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_detached_queue_waiter(monkeypatch):
+    """A held queue leaves a detached waiter behind. A test must not start one
+    against its tmp root; tests of the waiter call it directly or stub this."""
+    from shantytown import queue_wake
+    monkeypatch.setattr(queue_wake, "start", lambda root: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_host_verdict_signers(monkeypatch, tmp_path):
     """A real /etc pin file must not turn pool unit tests into live registry reads.
     Tests of signer custody install their own explicit fixture after this."""
