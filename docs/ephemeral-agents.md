@@ -634,6 +634,15 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
       ─► teardown: card removed, tmux session killed, worktree removed iff unchanged
 ```
 
+A worktree is also kept while any process of the executor's own user has its
+working directory or an open file inside it. Linux reads this from `/proc`.
+macOS has no `/proc`, so st asks the kernel through libproc for the same facts
+and applies the same rules. If the process list or a process's owner cannot be
+read, the answer is unknown and the tree stays. A crew tool (python, git,
+codex, claude, node, cargo, rustc, sd, st) whose directory or files cannot be
+read also keeps the tree. Before this, every macOS worktree read "process state
+unknown" and none was ever removed.
+
 The job record is the source of truth. It starts at
 `<root>/ephemeral/<name>.json`. During reap, a job marked done can move to
 `<root>/ephemeral/archive/YYYY-MM/<name>.json` once it ended more than 24 hours

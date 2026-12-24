@@ -227,7 +227,11 @@ def unreadable_blocks(process):
     use is checked first; unreadable ownership still blocks in the caller.
     Versioned Python interpreters execute crew scripts too.
     """
-    exe = process_exe(process)
+    return crew_tool(process_exe(process))
+
+
+def crew_tool(exe):
+    """An executable that identifies crew work; shared with the macOS probe."""
     if exe is None:
         return False
     name = exe.name
@@ -244,6 +248,11 @@ def process_links(process):
 def in_use(path, proc=Path('/proc')):
     """Check owned processes; unreadable state blocks only identified crew tools."""
     if not proc.is_dir():
+        # macOS has no procfs, so every ended job's worktree read as unknown
+        # and none was ever removed there. Ask the kernel through libproc.
+        if proc == Path('/proc') and sys.platform == 'darwin':
+            from .macos_processes import in_use as macos_in_use
+            return macos_in_use(path)
         return None
     unknown = False
     manager = user_manager_pid()
