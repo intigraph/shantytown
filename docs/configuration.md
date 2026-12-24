@@ -1089,8 +1089,9 @@ A job that records no PR adds no link. A job that records a malformed PR number,
 or a PR without its repository, leaves the item `unverified` even when another
 job's PR merged.
 Every linked PR must have merged into `main` with an exact merge commit.
-A partial merge remains `unverified`. A design or implementation PR alone
-cannot prove that pending decisions or operational acceptance are complete.
+A partial merge remains `unverified` and out of the merged count, as does an
+item whose merged ref, whole scope or children are not proven. A design or
+implementation PR alone cannot prove that pending decisions or operational acceptance are complete.
 After reviewing the whole scope, record the exact item revision, all merged
 refs (sorted by host/repository and PR number, separated by comma and space) and
 sorted direct child IDs in the velocity table. For example,
@@ -1106,7 +1107,9 @@ An acceptance written before refs named their host no longer matches and must
 be reviewed again. Missing or mismatched acceptance leaves the item unverified and out of the
 merged count. Live jobs prevent closure. The full item read supplies the
 revision, blockers, comments and direct children. Missing, partial, malformed,
-duplicate or oversized inventories (over 200 edges) are unknown. Open children,
+duplicate or oversized inventories (over 200 edges) are unknown. One item linked
+by several edge types is a normal inventory; the same edge twice, or one item
+with two statuses, is not. Open children,
 post-merge acceptance labels, deferrals and blockers exclude an item.
 
 Closure defaults off. With `close_stale = true`, shared Seeds receives one

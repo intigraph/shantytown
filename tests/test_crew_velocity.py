@@ -354,7 +354,8 @@ def test_crash_after_intent_reads_back_before_any_write(tmp_path):
 def test_partial_merge_is_never_closed(tmp_path, proof):
     board = Board(**{"w-1": OPEN})
     got = _checker(tmp_path, board, proof).sweep(["w-1"])
-    assert got == {"merged_on_main": 1, "unverified": 1, "closed": 0}
+    # Visible for review, but not counted as finished work left in the queue.
+    assert got == {"merged_on_main": 0, "unverified": 1, "closed": 0}
     assert board.attempts == []
 
 
@@ -381,8 +382,20 @@ def test_exclusions_are_neither_counted_nor_written(tmp_path, item):
 def test_unknowns_fail_closed_to_unverified(tmp_path, item, proof):
     board = Board(**{"w-1": item})
     got = _checker(tmp_path, board, proof).sweep(["w-1"])
-    assert got["unverified"] == 1 and got["closed"] == 0
+    assert got == {"merged_on_main": 0, "unverified": 1, "closed": 0}
     assert board.attempts == []
+
+
+def test_a_proven_merge_whose_close_failed_stays_counted(tmp_path):
+    board = Board(**{"w-1": OPEN, "w-2": replace(OPEN, id="w-2")})
+
+    def lost(*_a):
+        raise TimeoutError
+    board.close = lost
+    proofs = {"w-1": WHOLE, "w-2": cv.MergeProof("partial", "o/r", SHA, proof=f"o/r#6@{SHA}")}
+    for _pass in range(2):
+        got = _checker(tmp_path, board, proofs.get).sweep(["w-1", "w-2"])
+        assert got == {"merged_on_main": 1, "unverified": 2, "closed": 0}
 
 
 def test_observe_only_counts_without_writing(tmp_path):
@@ -437,10 +450,30 @@ def test_item_from_row_inventories_children_and_blockers():
     {"dependents": [{"id": "w-9", "status": "open"}]},             # malformed edge
     {"dependents": [_edge("parent-child", "closed", f"w-{i}")
                     for i in range(cv.CHILD_LIMIT + 1)]},          # over the bound
+    {"dependents": [_edge("parent-child", "closed")] * 2},         # same edge twice
+    {"dependents": [_edge("parent-child", "closed"),
+                    _edge("related", "open")]},                    # one item, two statuses
+    {"dependents": [_edge("parent-child", "closed", "w-1")]},      # its own child
+    {"dependents": [_edge("parent-child", "closed")], "dependents_count": 2},
 ])
 def test_item_from_row_child_inventory_unknown(over):
     item = cv.item_from_row(_row(**over), "w-1")
     assert item.open_children is None and cv.exclusion(item) == "children UNKNOWN"
+
+
+def test_one_item_under_two_edge_types_keeps_the_child_count():
+    linked = [_edge("blocks", "open", "w-7"), _edge("related", "open", "w-7")]
+    child = _edge("parent-child", "closed", "w-1.1")
+    item = cv.item_from_row(_row(dependents=[*linked, child]), "w-1")
+    assert (item.open_children, item.closed_children) == (0, ("w-1.1",))
+    item = cv.item_from_row(
+        _row(dependents=[*linked, child, _edge("parent-child", "open", "w-1.2")]), "w-1")
+    assert item.open_children == 1
+    assert cv.exclusion(item) == "parent with 1 open children"
+    # The same holds for what the item waits on.
+    closed = [_edge("blocks", "closed", "w-7"), _edge("related", "closed", "w-7")]
+    assert not cv.item_from_row(_row(dependencies=closed), "w-1").blocked
+    assert cv.item_from_row(_row(dependencies=linked), "w-1").blocked
 
 
 def test_item_from_row_refuses_another_item_and_unknown_revision():

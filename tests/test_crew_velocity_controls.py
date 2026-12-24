@@ -62,7 +62,7 @@ def test_children_default_is_unknown_not_zero():
 def test_unknown_children_never_close_even_with_every_port_bound(tmp_path):
     board = Board(cv.ItemRead("w-1", 3, "open", open_children=None))
     counts = _checker(tmp_path, board).sweep(["w-1"])
-    assert counts == {"merged_on_main": 1, "unverified": 1, "closed": 0}
+    assert counts == {"merged_on_main": 0, "unverified": 1, "closed": 0}
     assert board.comments == [] and board.close_attempts == []
     # The same item with a counted zero does close, so the refusal above is
     # the UNKNOWN children and not some unrelated block.
@@ -150,7 +150,7 @@ def test_tend_binding_unreadable_children_count_unverified_never_zero(
     tracker = Tracker(children)
     census, ledger = _binding(tmp_path, monkeypatch, tracker, "close_stale = true\n")
     assert census["complete"] is True
-    assert census["merged_on_main"] == 1 and census["unverified"] == 1
+    assert census["merged_on_main"] == 0 and census["unverified"] == 1
     assert ledger["w-1"]["state"] == "unverified"
     assert "children" in ledger["w-1"]["why"]
     assert tracker.writes == []
