@@ -165,7 +165,7 @@ jobs:
                 prs="$prs $member"
                 cur="$parent"
               done
-              prs="$(printf '%s\n' $prs | sort -un)" ;;
+              prs="$(printf '%s\n' "$prs" | tr -s ' ' '\n' | sed '/^$/d' | sort -un)" ;;
             *)
               echo "::error::Unexpected event '$EVENT'."
               exit 1 ;;
