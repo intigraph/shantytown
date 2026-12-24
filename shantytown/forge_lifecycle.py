@@ -57,10 +57,40 @@ def outstanding_change_request(repo, pr, head, request):
         head, eph.review_verdicts(github_reviews, change_comments))
 
 
+class MergeHeld(eph.Refused):
+    """An operator hold stops this landing for now. It is never a settled
+    outcome: the caller offers the same landing again once the hold is lifted."""
+
+    def __init__(self, reason, *, unreadable=False):
+        super().__init__(reason)
+        self.unreadable = unreadable
+
+
+def refuse_held(repo):
+    """Raise MergeHeld while an operator hold names every repository or this one.
+
+    The holds are the files the ordinary PR lane already honors. Landings here
+    read only the PR's labels, so one merged minutes after an operator had held
+    the repository. lstat, not exists(): a dangling link is still a hold. Any
+    error except absence holds too, and the file's text is never reported.
+    """
+    directory = Path.home() / '.local/state/merge-hold'
+    for name in ('ALL', 'forgejo-' + repo.replace('/', '-')):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise MergeHeld(f'operator hold {name} unreadable ({type(error).__name__})',
+                            unreadable=True) from None
+        raise MergeHeld(f'operator merge hold {name} present')
+
+
 def _preflight(repo, pr, head, request):
     """The PR, hold, complete-green and veto checks every landing makes first."""
     if not eph._REPO.fullmatch(repo) or type(pr) is not int or pr < 1 or not eph._SHA.fullmatch(head):
         raise eph.Refused('invalid forge landing identity')
+    refuse_held(repo)
     info = request(f'repos/{repo}/pulls/{pr}')
     if (info.get('number') != pr or info.get('state') != 'open' or info.get('merged')
             or info.get('draft') or (info.get('head') or {}).get('sha') != head
@@ -94,6 +124,7 @@ def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
         # The drain admits only dry-run among preview states; any other name
         # made every Forgejo landing preview look like a refusal.
         return 'dry-run', f'would land forge {repo}#{pr}@{head} through pr-risk'
+    refuse_held(repo)  # again: the forge reads above take time a hold can land in
     try:
         result = run([*argv, '--execute'], capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
@@ -197,7 +228,8 @@ def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=N
     Tier 3 or a dry run that is not ready at the event's head is refused and
     never retried; an execute without a verified merge is read back and
     recorded, never retried. Infrastructure faults (no checkout, a failed
-    fetch or classify) raise plain Refused and stay pending.
+    fetch or classify) raise plain Refused and stay pending. An operator hold
+    raises MergeHeld at any step before the execute, and settles nothing.
     """
     author = landing_author(environ)
     request = request or api({'forge': 'forgejo'}, None)
@@ -220,7 +252,11 @@ def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=N
                              'independent review; no automatic landing, no retry')
     merge = [*helper, 'merge', str(record), '--checkout', str(checkout), '--diff-bound',
              '--author', author, '--expected-head', head]
+    refuse_held(repo)
     dry = run(merge, capture_output=True, text=True, timeout=300)
+    # Before the dry run is judged: a refusal made under a hold must not settle
+    # the event, and this is also the last check before the execute.
+    refuse_held(repo)
     ready = _last_json(dry.stdout) if not dry.returncode else None
     if not ready or ready.get('ready') is not True or ready.get('head') != head or ready.get('executed'):
         why = _why(dry) if dry.returncode else f'dry run said {json.dumps(ready)[:160]}'

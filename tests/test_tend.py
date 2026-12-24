@@ -1008,7 +1008,7 @@ def test_the_verdicts_CARRY_the_provenance(tmp_path):
 
 def test_an_unrecorded_retirement_does_not_pad_the_verdict_with_UNKNOWN(tmp_path):
     """An old card must not be dressed up as a fresh mystery."""
-    card = Agent(name="goldblum", pane="p-g", retired=True)
+    card = Agent(name="gale", pane="p-g", retired=True)
     rep = _tender(_Panes(live=set()), _Runtime()).pass_over([card])
     f, = rep.findings
     assert f.verdict == tend_mod.RETIRED and "unrecorded" not in f.why

@@ -19,7 +19,7 @@ import subprocess
 
 import pytest
 
-from shantytown.br import (BrTracker, _failure_reason, plate, rows,
+from shantytown.br import (BrTracker, _failure_reason, plate, ready, rows,
                           rows_partial)
 
 
@@ -148,3 +148,23 @@ def test_failure_reason_prefers_the_stdout_envelope_over_empty_stderr():
     assert "boom" in _failure_reason(_cp(stdout="", rc=1, stderr="boom"))
     # and NEVER returns "" - a caller must always have something to print
     assert _failure_reason(_cp(stdout="", rc=3, stderr="")).strip()
+
+
+_SPAN = ("sd read-stream: phase_span side=client category=ready connect_ms=0 "
+         "connect_to_reply_ms=5550 observed_ms=5550 failed=true")
+
+
+def test_failure_reason_reports_the_refusal_after_the_timing_line():
+    """sd prints its timing first, and a bounded cut used to end inside it."""
+    refusal = "Error: push read UNKNOWN: read exceeded proof budget (bound 6537 ms, cap 5000 ms)"
+    assert _failure_reason(_cp(rc=1, stderr=f"{_SPAN}\n{refusal}\n")) == refusal
+    # Timing alone is still better than nothing.
+    assert "failed=true" in _failure_reason(_cp(rc=1, stderr=_SPAN))
+
+
+def test_a_failed_ready_listing_names_the_refusal(monkeypatch, tmp_path):
+    tracker = BrTracker(repo=str(tmp_path))
+    monkeypatch.setattr(tracker, "_bd", lambda *a: _cp(
+        rc=1, stderr=f"{_SPAN}\nError: push read UNKNOWN: read exceeded proof budget"))
+    with pytest.raises(RuntimeError, match="br ready failed: Error: push read UNKNOWN"):
+        ready(tracker)

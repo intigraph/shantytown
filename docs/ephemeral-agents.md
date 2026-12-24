@@ -25,6 +25,12 @@ the existing refusal TTL. When the emitter re-offers an admitted auto-merge
 event for an unchanged head, fresh open, ready, green, unheld and unarmed
 observations permit one guarded re-arm per drain, with the same read-back.
 Duplicate lines in one drain cannot cause repeated arm attempts.
+No arm, re-arm or queue jump goes ahead on a head that GitHub's merge queue
+has removed twice for `failed_checks`. The count is read from the PR timeline
+right before the mutation and covers only removals since the head's first
+check suite, the same count the auto-merge cron uses. If the timeline cannot be
+read, nothing is armed. A new head starts the count again, and a person can
+still queue the head by hand.
 An attended non-author review report can arm an internal PR even when its
 signed verdict is untrusted or unavailable. Signature diagnostics remain in the
 report. An internal PR with an explicit repository review mode of `none`
@@ -700,6 +706,18 @@ requester and the jobs it overrode are recorded on the ledger record as
 merge and triage jobs keep their own rules, and `--despite-live` is refused for
 them.
 
+With declared `[host.peers]`, the check also covers the other hosts. Each
+host's governor census (`st crew --governor --json --local`, the census launch
+admission already reads from its peers) carries an `item_jobs` list: its live,
+launching and ending task jobs and its queued or claimed task tickets. A task
+spawn refuses an item a peer holds, naming the host, job and state, both before
+any worktree or ticket exists and again at launch under the admission lock. A
+job that ended on the peer drops out of its census and holds nothing. A peer
+whose holdings cannot be read (unreachable, an invalid census, or an older `st`
+whose census has no `item_jobs`) is UNKNOWN: a recruit pick is refused, and an
+explicit `--item` launch proceeds with one warning naming the unknown peer.
+`--despite-live REASON` overrides a peer holder as it does a local one.
+
 `--retry` of a task job runs the same check before it ends the original, so a
 retry refused for a sibling job leaves the original running. A retry of a job
 launched with `--despite-live` carries that reason over, since the slice it
@@ -1311,6 +1329,14 @@ incomplete, the original stays open.
   that head. Ambiguous read-back settles `landing-unknown`. A missing
   checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
   fetch or classify stays pending.
+- **Operator merge holds** stop both Forgejo landing paths. A file named `ALL`
+  or `forgejo-OWNER-REPO` in `~/.local/state/merge-hold/` holds every
+  repository or that one. Any entry counts, including a dangling link, and an
+  entry that cannot be read holds too. The drain checks before the first forge
+  read and again immediately before it runs `pr-risk.py merge`, prints `held`
+  and settles nothing. Time spent held does not count towards the pending
+  expiry. After the hold is lifted, the next drain offers the event again and
+  repeats every gate. An unreadable hold also makes the drain exit 2.
 
 Forgejo verdict reads deduplicate overlapping comments by ID and retry a
 repeated page twice at the same offset. Incomplete comments leave that PR
@@ -1362,6 +1388,18 @@ no draft, `hold` or `do-not-merge`, no merge-queue entry, and no live or queued
 job on the PR or its item. Any of these, an unread fact, or a newer run of the
 same failing check leaves the event pending. The approval, crew-claim, round
 cap, pool and governor rules above are unchanged.
+
+**Merge-queue failure.** When the queue fails one head twice, the auto-merge
+cron appends one `task` / `ci-red` row with `queue_run`, the failed merge-group
+run URL or `null`. Its `failing` field lists the failed jobs as `check:NAME`.
+The drain keys that row on its own id,
+`sha256("st.merge-queue-failure/v1\n" + event_id)`. An ordinary `ci-red` task
+already settled on that head therefore cannot swallow it, and a repeated row
+starts nothing. The job record keeps the run and job names as
+`merge_queue_failure`, and the prompt quotes them as data. The PR's own checks
+are usually green in this state, so this evidence also counts in two places.
+It lifts the done-report hold for that head, and it proves an armed PR blocked
+once the timeline still shows two failures at the head.
 
 An event held only because the PR was armed can be offered again at the same
 head: once for a `ci-red` task held by a version that could not read its
@@ -2812,9 +2850,11 @@ The existing duty metrics publisher exports
 `shantytown_ephemeral_codex_unreaped_bytes` (allocated regular-file bytes) for all
 remaining ephemeral homes, including live and unknown jobs and homes detached
 for retirement. The census skips symlinks and special files inside homes without
-opening them. Retirement still applies its separate custody checks. An unowned
-entry, a hard-linked regular file, a directory change during traversal or an
-unreadable directory makes the census incomplete.
+opening them. Retirement still applies its separate custody checks. The byte count
+is a point-in-time figure: files and directories that a live job adds, grows or
+removes during the scan do not make the census incomplete. An unowned entry, a
+hard-linked regular file, a directory replaced by another one, an unreadable
+directory, or a home created, retired or renamed during the scan does.
 `shantytown_ephemeral_codex_census_complete` is zero on an incomplete census,
 and count/byte samples are omitted. These metrics use the existing configured
 governor Pushgateway; without it they are not published.

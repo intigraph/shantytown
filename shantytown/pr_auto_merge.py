@@ -125,6 +125,71 @@ def _observed_state(node, repo, pr, head):
     return "unarmed", f"{repo}#{pr}@{head}: auto-merge is not enabled"
 
 
+# GitHub's RemovedFromMergeQueueEvent.reason for a failed queue check. The
+# auto-merge cron stops arming a head after QUEUE_FAILURE_LIMIT of them and raises
+# one fix job, but st's own arm path armed it again: dropped_arm reopened the
+# settled admission because the PR was green and unarmed, which is exactly what a
+# queue failure leaves behind (quipu#1845 failed 42 queue runs at one head).
+# The count here is that cron's queue_failures(): same query, same head bound.
+QUEUE_FAILED = "failed_checks"
+QUEUE_FAILURE_LIMIT = 2
+_QUEUE_FAILURE_QUERY = """query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){
+pullRequest(number:$number){headRefOid
+commits(last:1){nodes{commit{oid committedDate checkSuites(first:100){nodes{createdAt}}}}}
+timelineItems(last:100,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){
+nodes{__typename ... on RemovedFromMergeQueueEvent{createdAt reason}}}}}}"""
+_GITHUB_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+
+def queue_failures(repo, pr, head, *, run=subprocess.run):
+    """Times the merge queue removed this PR for failed checks at `head`, oldest
+    first; None when the PR is no longer at `head`.
+
+    A removal names no head, so the head's own start bounds the count: its first
+    check suite, else its commit date, which can only count more. An unreadable
+    timeline or reason raises Refused: it must never arm."""
+    owner, name = repo.split("/", 1)
+    try:
+        r = run(["gh", "api", "graphql", "-f", f"query={_QUEUE_FAILURE_QUERY}",
+                 "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr}"],
+                capture_output=True, text=True, timeout=60)
+        if r.returncode:
+            raise ValueError("gh exited nonzero")
+        data = json.loads(r.stdout)
+        if data.get("errors"):
+            raise ValueError("GraphQL errors")
+        found = data["data"]["repository"]["pullRequest"]
+        commit = found["commits"]["nodes"][-1]["commit"]
+        if found["headRefOid"] != head or commit["oid"] != head:
+            return None
+        starts = [suite["createdAt"] for suite in commit["checkSuites"]["nodes"]] or [commit["committedDate"]]
+        removals = [(node["createdAt"], node["reason"]) for node in found["timelineItems"]["nodes"]]
+        if not all(isinstance(t, str) and _GITHUB_TIME.fullmatch(t)
+                   for t in (*starts, *(at for at, _ in removals))):
+            raise ValueError("timestamp unreadable")
+        since = min(starts)
+        removals = [(at, why) for at, why in removals if at >= since]
+        if not all(isinstance(why, str) and why for _, why in removals):
+            raise ValueError("removal reason unreadable")
+    except eph.Refused:
+        raise
+    except Exception as exc:  # noqa: BLE001 - an unread timeline may hold the failures
+        raise eph.Refused(f"merge-queue removals unreadable for {repo}#{pr} "
+                          f"({type(exc).__name__}); auto-merge not armed") from exc
+    return sorted(at for at, why in removals if why == QUEUE_FAILED)
+
+
+def queue_refusal(repo, pr, head, *, run=subprocess.run):
+    """Why this head must not be armed for the merge queue again, or ""."""
+    failures = queue_failures(repo, pr, head, run=run)
+    if failures is None:
+        return f"{repo}#{pr} is no longer at head {head}"
+    if len(failures) >= QUEUE_FAILURE_LIMIT:
+        return (f"the merge queue removed {repo}#{pr} at head {head[:12]} for failed checks "
+                f"{len(failures)} times (last {failures[-1]}); a new head or a person re-queues it")
+    return ""
+
+
 def admission_policy(repo, info, *, gh):
     """Never turn optional CI into an immediate merge at approval."""
     try:
@@ -390,6 +455,12 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
             raise ReviewRequired(why)
         raise eph.Refused(why)
     admission_policy(repo, info, gh=gh)
+    outer = veto
+
+    def veto():
+        # Read with the caller's veto, immediately before any arm or queue jump:
+        # a queue failure can land between the gate reads above and the mutation.
+        return queue_refusal(repo, pr, head, run=run) or (outer() if outer is not None else "")
 
     def enable():
         from . import queue_jump
@@ -518,4 +589,8 @@ def dropped_arm(repo, pr, head, *, gh, run=None):
         raise eph.Refused("auto-merge target node/base is unproved")
     state, _ = observe(repo, pr, head, run=run or subprocess.run,
                        node_id=node_id, branch=branch)
-    return state == "unarmed"
+    if state != "unarmed":
+        return False
+    # Green and unarmed is also what two failed queue runs leave behind; the
+    # cron stopped arming that head, and reopening here would arm it again.
+    return not queue_refusal(repo, pr, head, run=run or subprocess.run)

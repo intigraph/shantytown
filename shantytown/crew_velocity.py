@@ -649,6 +649,13 @@ class Sources:
     check_budget: Callable = lambda: None
 
 
+def _cause(exc: Exception) -> str:
+    """An unexpected failure on one bounded line, with credentials masked."""
+    from .br import redact_cause
+    text = " ".join(redact_cause(str(exc)).split())[:300]
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
 def tend_callback(root: Path, census_path: Path, sources: Sources, *,
                   writer: str | None = None, now: float | None = None,
                   run=subprocess.run) -> str:
@@ -688,8 +695,7 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
                       idle=idle, repos=repos, stale=merged)
         sources.check_budget()
     except Exception as exc:  # noqa: BLE001 — partial reads invalidate the pass
-        # The step, never the text: an unplanned error may quote private data.
-        why = str(exc) if isinstance(exc, Unknown) else f"{step}: {type(exc).__name__}"
+        why = str(exc) if isinstance(exc, Unknown) else f"{step}: {_cause(exc)}"
         return f"census PARTIAL ({why}); " + publish(census_path, partial(stamp, why),
                                                      writer, run=run)
     # Persist the idle clock only from a complete pass, so a failed read can

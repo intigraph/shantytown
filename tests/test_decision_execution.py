@@ -16,7 +16,9 @@ from shantytown import decision_execution as de
 from shantytown.br import TrackerUpdateError, UpdateConflict, UpdateIndeterminate
 
 ROOT = Path(__file__).parents[1]
-ONTO = 'http://aegis.gastown.local/ontology/'
+SHAPES = Path(__file__).parents[1] / "docs/knowledge/decision-execution.shapes.ttl"
+# Validate against the namespace declared by the published shape.
+ONTO = str(dict(Graph().parse(SHAPES).namespaces())["a"])
 NONCE = 'ab' * 32
 RECEIPT = de.RECEIPT + NONCE
 OP = 'cd' * 32

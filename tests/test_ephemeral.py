@@ -164,6 +164,26 @@ def test_review_prompt_is_independent_and_never_merges(tmp_path):
     assert "Do NOT comment on the PR" in attended and "gh pr comment" not in attended
 
 
+def test_review_prompt_gives_the_exact_boundary_query(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHANTY_ONTO_NS", "http://example.test/ontology/")
+    text = eph.prompt(_rec(tmp_path, job="review", repo="o/desire-path", pr=7))
+    assert ("SELECT ?relation ?value WHERE { VALUES ?relation { "
+            "<http://example.test/ontology/stackBoundaryOwns> "
+            "<http://example.test/ontology/stackMayDependOn> } "
+            "<http://example.test/ontology/repo_desire-path> ?relation ?value }") in text
+
+
+def test_review_prompt_omits_the_query_without_a_namespace(tmp_path, monkeypatch):
+    monkeypatch.setattr("shantytown.deployment.deployment_default", lambda *a, **k: None)
+    text = eph.prompt(_rec(tmp_path, job="review", repo="o/n", pr=7))
+    assert "stackBoundaryOwns" in text and "Run exactly this query" not in text
+
+
+def test_task_prompt_names_the_comment_link_direction(tmp_path):
+    text = eph.prompt(_rec(tmp_path, job="task", repo="o/n"))
+    assert "?c <https://schema.org/parentItem> <ITEM-IRI>" in text
+
+
 @pytest.mark.parametrize("settings", [
     {},
     {"uid_binding": {"uid": 60000, "sha256": "a" * 64}},
@@ -1168,7 +1188,7 @@ def test_review_mode_rows_fail_closed():
     """Missing fact, unknown value or conflict -> non-author; only a unanimous none waives."""
     f = eph.review_mode_from_rows
     assert f([{"mode": "none"}]) == "none"
-    assert f([{"mode": "http://aegis.gastown.local/ontology/none"}]) == "none"
+    assert f([{"mode": "https://example.org/ontology/none"}]) == "none"
     assert f([{"mode": {"type": "literal", "value": "none"}}]) == "none"
     for rows in ([], None, [{"mode": "non-author"}], [{"mode": "off"}], [{}],
                  [{"mode": "none"}, {"mode": "non-author"}], "none"):

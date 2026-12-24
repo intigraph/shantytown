@@ -6,9 +6,23 @@ import shlex
 import sys
 
 import pytest
+import yaml
 
 
 WORKFLOW = Path(__file__).parents[1] / ".github/workflows/release.yml"
+
+
+def test_release_job_timeouts():
+    # The full suite can consume nearly 25 minutes before build and publication.
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    assert {name: job["timeout-minutes"] for name, job in jobs.items()} == {
+        "release-please": 25,
+        "release": 40,
+        "pypi-backfill": 25,
+        "pypi-not-registered": 25,
+        "pypi": 25,
+        "notify-tap": 5,
+    }
 
 
 def step_script(name):

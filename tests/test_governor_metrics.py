@@ -221,7 +221,7 @@ def test_stopped_deliberate_exists_at_ZERO_when_nobody_is_stopped():
 
     `stopped` is keyed only by harnesses that have a stopped agent, so with
     nobody stopped it is empty. Emitting nothing then made the series vanish in
-    the ordinary case, which broke goldblum's "Alert invariants" gate: it FAILS
+    the ordinary case, which broke the "Alert invariants" gate: it FAILS
     the build when a dashboard panel selects a metric with no series, because a
     panel with no series reads as headroom rather than as "not measured".
 
@@ -519,7 +519,7 @@ def test_the_deployment_env_is_consulted_not_only_os_environ(tmp_path, monkeypat
 def test_quiet_counters_and_the_floor_companion_exist_from_the_first_pass():
     """A family that only appears once something has gone wrong leaves its panel
     reading "No data" for exactly as long as everything is fine — and on a
-    capacity dashboard that reads as headroom. goldblum's check-dashboard-metrics
+    capacity dashboard that reads as headroom. The infrastructure repository’s check-dashboard-metrics
     refused three of these; this is the rule they were missing."""
     seen = _assess(readings={gov_mod.SEVEN_DAY: _reading(52, elapsed=0.58,
                                                           length=WEEK)})
@@ -574,7 +574,7 @@ def test_a_healthy_lane_publishes_every_fault_at_zero_and_no_info_series():
     # THE PROSE SERIES IS STILL PUBLISHED, at 0, with fault="none" and no why.
     # A series that appears only on failure cannot be verified to exist while
     # things are fine — which is both this module's own rule and the reason
-    # goldblum's check-alert-metrics refuses an alert whose metric has no
+    # The infrastructure repository’s check-alert-metrics refuses an alert whose metric has no
     # series (it cannot fire, and that is indistinguishable from healthy).
     info = [k for k in s if k.startswith("st_governor_signal_lost_info")]
     assert len(info) == 1, info

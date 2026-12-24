@@ -95,6 +95,6 @@ def test_clean_is_STATED_not_self_hidden():
 
 def test_a_long_label_is_truncated_but_the_repo_and_age_survive():
     line = doctor.render_stashes(
-        [("goldblum", "stash@{0}", 16.0, "x" * 400)], 4)
-    assert "goldblum 16d" in line
+        [("infra", "stash@{0}", 16.0, "x" * 400)], 4)
+    assert "infra 16d" in line
     assert len(line) < 400

@@ -33,7 +33,7 @@ enforced there. The retract no-op (aegis-vqy9) DOES reproduce here. So the discr
 is the write-actually-landed check, which is server-independent, not the label.)
 
 Writes land under the registry's default namespace `http://shantytown.example/…`,
-which holds NO real crew (verified — the live crew is under aegis.gastown.local),
+which holds NO real crew,
 under pid-unique names, and every entity is entity-retracted in teardown.
 """
 from __future__ import annotations

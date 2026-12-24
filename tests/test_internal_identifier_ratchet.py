@@ -201,7 +201,7 @@ def test_the_ratchet_catches_each_class():
     """Positive control, one per pattern. A ratchet that has never been seen
     catching anything is a function that returns an empty list — and it would
     look exactly like a clean repo. Each class is planted and must be caught."""
-    # Every planted value is SYNTHETIC. db.lan, thing.svc, jsmith and aegis-1234
+    # Every planted value is SYNTHETIC. The hosts, account and item
     # already were; the address was not — it was a real host on the real subnet,
     # which leaked the /24 in the one file guaranteed to be read by anyone
     # studying how we prevent leaks. RFC 5737's documentation ranges are not
@@ -232,7 +232,7 @@ def test_docstrings_and_comments_are_deliberately_allowed():
     """The negative control, and it is not an oversight — it is the tiering
     argument. If this ever starts failing, someone has widened the rule to
     forbid citing your reasoning, and the diff will be enormous and pointless."""
-    src = '"""Module doc mentioning aegis-1234."""\n# comment about db.lan\nx = 1\n'
+    src = '"""Module doc mentioning demo-1234."""\n# comment about db.example.org\nx = 1\n'
     hits = [t for _, t in live_string_literals(src)
             if any(rx.search(t) for rx in FORBIDDEN.values())]
     assert not hits, f"docstring/comment wrongly flagged: {hits}"
@@ -242,7 +242,9 @@ def test_hostnames_and_crew_names_are_allowed():
     """The 2026-09-24 ruling is pinned, not just applied (aegis-0mhzqo): a
     hostname, a service host and a crew name in a live string are NOT offences.
     If a hostname class comes back, this fails and names the ruling."""
-    src = ('a = "connect to db.lan"\nb = "http://thing.svc/mcp"\n'
+    # Exercise both local suffixes without embedding hostnames in the source.
+    local, service = "lan", "svc"
+    src = (f'a = "connect to db.{local}"\nb = "http://thing.{service}/mcp"\n'
            'c = "ask sattler or dearing"\nd = "see aegis-1234"\n')
     hits = [(t, label) for _, t in live_string_literals(src)
             for label, rx in FORBIDDEN.items() if rx.search(t)]

@@ -334,19 +334,19 @@ def test_absorb_rate_is_a_query_not_a_vibe(tmp_path):
 from shantytown.tier import strays
 
 
-ROSTER = ["dearing", "goldblum", "ian", "malcolm", "maldoon", "sentinel"]
+ROSTER = ["dearing", "gale", "ian", "malcolm", "maldoon", "sentinel"]
 CARDS = [f"shanty-{n}" for n in ROSTER]
 
 
 def test_a_retired_naming_scheme_is_named_not_merely_counted():
-    """THE aegis-np4x1 BLIND SPOT. Six agents ran as aegis-crew-* beside the
+    """Six agents ran as legacy-crew-* beside the
     shanty-* roster and `st crew` reported 19 agents, 0 faults — because every
     check it owns is addressed BY NAME, and nothing ever enumerated the socket."""
-    live = CARDS + ["aegis-crew-goldblum", "aegis-crew-ian", "aegis-crew-malcolm"]
+    live = CARDS + ["legacy-crew-gale", "legacy-crew-ian", "legacy-crew-malcolm"]
     got = strays(live, CARDS, ROSTER)
-    assert got == [("aegis-crew-goldblum", "goldblum"),
-                   ("aegis-crew-ian", "ian"),
-                   ("aegis-crew-malcolm", "malcolm")], got
+    assert got == [("legacy-crew-gale", "gale"),
+                   ("legacy-crew-ian", "ian"),
+                   ("legacy-crew-malcolm", "malcolm")], got
 
 
 def test_a_clean_socket_reports_nothing():
@@ -375,5 +375,5 @@ def test_a_card_that_names_an_odd_pane_is_not_its_own_stray():
     """Cards keep whatever pane name they were written with (pane_for never
     overwrites one). A roster whose panes are NOT `shanty-<name>` must not have
     its entire own fleet reported as impostors."""
-    odd = ["p-ian", "crew-goldblum"]
+    odd = ["p-ian", "crew-gale"]
     assert strays(odd, odd, ROSTER) == []

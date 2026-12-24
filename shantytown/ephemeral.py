@@ -3576,6 +3576,9 @@ A refused OPTIONAL read (for example st agent spawn --read pr on a task without 
 means continue without that read; preserve the refusal and never bypass its gate.
 A task job MAY read exact-main CI for the SHA it landed itself in a direct-to-main internal
 repository, using an already authorized read path: one-shot reads only, never a loop.
+Quipu reads need exact names: an open predicate or a text FILTER over a whole graph reaches the time limit.
+A comment points to its item, never the reverse. In the board's graph read
+?c <https://schema.org/parentItem> <ITEM-IRI> ; <https://schema.org/text> ?text ; <https://schema.org/dateCreated> ?at
 Do not poll Quipu/seeds or watch CI. Pending or absent CI is not red and is not a reason
 by itself to report BLOCKED. Report completed work and the outstanding CI handoff.
 BLOCKED is for red CI you cannot fix, a policy refusal of a required action, or a human gate;
@@ -3587,8 +3590,25 @@ identity checks remain gates; this guidance grants no additional permissions.
 _STACK_BOUNDARY_REVIEW = """For Quipu stack repositories, read the target repository's boundary map row in Quipu.
 Compare added artifacts with stackBoundaryOwns and dependencies with stackMayDependOn.
 Read dependency edges as optional so a repository with no allowed dependencies still returns its ownership row.
-REQUEST-CHANGES on any PR that adds another stack tool's names, shapes, connectors, queries or data paths to a repo the map doesn't give them to, or that adds a dependency edge the map doesn't allow. Cite the map row. This rule is in force in every round, including round 4 and later.
+{boundary_read}REQUEST-CHANGES on any PR that adds another stack tool's names, shapes, connectors, queries or data paths to a repo the map doesn't give them to, or that adds a dependency edge the map doesn't allow. Cite the map row. This rule is in force in every round, including round 4 and later.
 If the relevant row is unavailable, report the evidence gap as UNKNOWN. Never invent a citation."""
+
+
+def _boundary_read(rec):
+    """The exact map query for this repository, or nothing when unconfigured.
+
+    Without it reviewers searched every predicate for the two names; those
+    scans reached the server's time limit and returned no row at all.
+    """
+    from .deployment import deployment_default
+    onto = deployment_default(os.environ.get("SHANTY_ROOT"), "SHANTY_ONTO_NS")
+    name = (rec.get("repo") or "").rpartition("/")[2]
+    if not onto or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        return ""
+    return (f"Run exactly this query; never search for the names with STRENDS or CONTAINS:\n"
+            f"SELECT ?relation ?value WHERE {{ VALUES ?relation {{ <{onto}stackBoundaryOwns> "
+            f"<{onto}stackMayDependOn> }} <{onto}repo_{name}> ?relation ?value }}\n"
+            "No row means the map has no entry for this repository.\n")
 
 
 # A job that finished its code sat behind a build hold in a background wait,
@@ -4010,6 +4030,7 @@ The controller posts the verdict. Landing uses the native forge helper, which in
     if rec["job"] == "review":
         from . import review_scope
         fields["scope_brief"] = review_scope.prompt(rec)
+        fields["boundary_read"] = _boundary_read(rec)
         job_prompt += "\n\n" + _STACK_BOUNDARY_REVIEW + "{scope_brief}"
     custom = job_verdicts(rec) != VERDICTS
     if custom:
@@ -4067,7 +4088,8 @@ The controller posts the verdict. Landing uses the native forge helper, which in
 #      No start -> press Enter again, but only while the box still holds just
 #      the job, a bounded number of times; then "launch failed".
 
-PASTE_TOKEN = re.compile(r"\[Pasted text #\d+(?: \+\d+ lines)?\]")
+#: Claude Code writes "+1 line" when the folded piece holds one newline, "+N lines" otherwise.
+PASTE_TOKEN = re.compile(r"\[Pasted text #\d+(?: \+\d+ lines?)?\]")
 #: A paste token cut by the composer's row wrap: the row ends inside `[Pasted ...`.
 _PASTE_OPEN = re.compile(r"\[Pasted[^\]]*$")
 SUBMIT_ATTEMPTS = 3
@@ -4392,13 +4414,16 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
         # end of the wait, and Enter is pressed only on a frame that is OURS.
         if state == OURS:
             break
-    if state == PARTIAL:
+    if state in (PARTIAL, FOREIGN):
+        # On a loaded host a frame read mid-redraw can show half of a paste token
+        # ("lines]" alone) or no box at all. One such frame proves nothing, so
+        # only a box that has stopped changing is judged.
         rows, still = _box_rows(screen), 0
         for _ in range(grow_looks):
             sleep(look_s)
             screen = capture()
             state = box_state(screen, text)
-            if state != PARTIAL:
+            if state == OURS:
                 break
             now = _box_rows(screen)
             still = still + 1 if now == rows else 0
@@ -5769,7 +5794,7 @@ def _usage_ticket(rec):
                   last_reason="usage limit")
     if "account" in rec:
         ticket["account"] = rec["account"]
-    for key in ("request_id", "recruit", "main_red_event", "external_thread",
+    for key in ("request_id", "recruit", "main_red_event", "external_thread", "merge_queue_failure",
                 "preflight_overrides", "preflight_override_by", "task_brief",
                 "read_only", "no_pr", "automatic_pr", "auto_harness"):
         if rec.get(key):

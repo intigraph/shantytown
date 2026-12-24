@@ -1750,9 +1750,16 @@ class ClaudeRuntime:
     # UNNUMBERED menu ("Quick safety check: Is this a project you created or one
     # you trust?") whose cursor starts on "No, exit". See trust_numbered() and
     # trust_selected(): the second one is answered Down, then Enter, never `1`.
+    # A third rendering, Claude Code 2.1.358: "Trust this repository?", shown for
+    # a linked worktree. Also unnumbered, cursor on "No, exit". Its accepting row
+    # must match as a WHOLE row: the same version ships "Yes, I trust this
+    # repository and my home folder", which grants more than any card elected.
     TRUST_MARKERS = ("Do you trust the files in this folder",
                      "Yes, I trust this folder")
     TRUST_ACCEPT_ROW = "Yes, I trust this folder"
+    TRUST_REPOSITORY_ROW = "Yes, I trust this repository"
+    # A first-run chooser's footer, whatever it asks. See unknown_prompt().
+    CHOOSER_FOOTER = re.compile(r"\b(enter to (confirm|select|continue)|esc to (cancel|exit))\b", re.I)
     # An interactive picker BLOCKING the pane (aegis-qxc2). See awaiting_answer().
     # Read off live panes 2026-07-20, both the unanswered and the answered shape.
     # "Do you want to proceed?" is the TOOL-PERMISSION prompt — the commonest
@@ -1986,7 +1993,26 @@ class ClaudeRuntime:
         workspace, so trusting it re-affirms a decision that is already made
         rather than making a new one. Every other first-run prompt still needs a
         person."""
-        return any(m in screen for m in self.TRUST_MARKERS)
+        return (any(m in screen for m in self.TRUST_MARKERS)
+                or any(self._repository_row(line) for line in (screen or "").splitlines()))
+
+    def _repository_row(self, line: str) -> bool:
+        return line.strip().removeprefix("\u276f").strip() == self.TRUST_REPOSITORY_ROW
+
+    def unknown_prompt(self, screen: str) -> str:
+        """Describe a chooser blocking a launch that st has no answer for, or "".
+
+        Reports the question and the selected row only, so a path or a sign-in
+        link elsewhere on the screen is not copied into a log. Tail-only, like
+        awaiting_answer. The caller has already ruled out a live runtime."""
+        lines = [line.strip() for line in (screen or "").splitlines() if line.strip()][-16:]
+        if (not any(self.CHOOSER_FOOTER.search(line) for line in lines[-3:])
+                or self.trust_prompt(screen) or self.waiting_for_human(screen)):
+            return ""
+        asked = next((line for line in reversed(lines) if line.endswith("?")), "no question found")
+        chosen = next((line.removeprefix("\u276f").strip() for line in reversed(lines)
+                       if line.startswith("\u276f")), "nothing")
+        return f"{asked[:120]!r}, with {chosen[:80]!r} selected"
 
     def trust_numbered(self, screen: str) -> bool:
         """Is it the NUMBERED trust dialog, the one a bare `1` answers?"""
@@ -1996,7 +2022,8 @@ class ClaudeRuntime:
         """Is the picker cursor (the composer glyph) ON the accepting row? The
         only state in which Enter may be pressed on the unnumbered dialog: on
         any other row Enter exits the agent."""
-        return any(line.strip().startswith("\u276f") and self.TRUST_ACCEPT_ROW in line
+        return any(line.strip().startswith("\u276f")
+                   and (self.TRUST_ACCEPT_ROW in line or self._repository_row(line))
                    for line in (screen or "").splitlines())
 
     def trust_answer(self) -> str:
@@ -2094,7 +2121,7 @@ class ClaudeRuntime:
             lines.pop()
         tail = "\n".join(lines[-self._QUESTION_TAIL_LINES:])
         markers = (self.QUESTION_MARKERS + self.TRUST_MARKERS
-                   + harness_mod.picker_markers())
+                   + (self.TRUST_REPOSITORY_ROW,) + harness_mod.picker_markers())
         return any(m in tail for m in markers)
 
     def read_question(self, screen: str):

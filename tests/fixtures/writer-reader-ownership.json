@@ -1,6 +1,6 @@
 [
   {
-    "old": "http://aegis.gastown.local/ontology/Decision",
+    "old": "https://example.org/ontology/Decision",
     "new": "https://w3id.org/intigraph/quipu/ns#Decision",
     "owner": "quipu/ns",
     "declared_in": [
@@ -12,7 +12,7 @@
     ]
   },
   {
-    "old": "http://aegis.gastown.local/ontology/GateApproval",
+    "old": "https://example.org/ontology/GateApproval",
     "new": "https://w3id.org/intigraph/quipu/ns#GateApproval",
     "owner": "quipu/ns",
     "declared_in": [],
@@ -21,7 +21,7 @@
     ]
   },
   {
-    "old": "http://aegis.gastown.local/ontology/WorkflowRun",
+    "old": "https://example.org/ontology/WorkflowRun",
     "new": "https://w3id.org/intigraph/quipu/ns#WorkflowRun",
     "owner": "quipu/ns",
     "declared_in": [],
@@ -31,7 +31,7 @@
     ]
   },
   {
-    "old": "http://aegis.gastown.local/ontology/by",
+    "old": "https://example.org/ontology/by",
     "new": "https://w3id.org/intigraph/camayoc/core/ns#by",
     "owner": "camayoc/core/ns",
     "declared_in": [
@@ -43,7 +43,7 @@
     ]
   },
   {
-    "old": "http://aegis.gastown.local/ontology/commitSha",
+    "old": "https://example.org/ontology/commitSha",
     "new": "https://w3id.org/intigraph/camayoc/delivery/ns#commitSha",
     "owner": "camayoc/delivery/ns",
     "declared_in": [
@@ -54,7 +54,7 @@
     ]
   },
   {
-    "old": "http://aegis.gastown.local/ontology/currentState",
+    "old": "https://example.org/ontology/currentState",
     "new": "https://w3id.org/intigraph/camayoc/core/ns#currentState",
     "owner": "camayoc/core/ns",
     "declared_in": [
@@ -66,7 +66,7 @@
     ]
   },
   {
-    "old": "http://aegis.gastown.local/ontology/outcome",
+    "old": "https://example.org/ontology/outcome",
     "new": "https://w3id.org/intigraph/camayoc/core/ns#outcome",
     "owner": "camayoc/core/ns",
     "declared_in": [
@@ -78,7 +78,7 @@
     ]
   },
   {
-    "old": "http://aegis.gastown.local/ontology/predicateId",
+    "old": "https://example.org/ontology/predicateId",
     "new": "https://w3id.org/intigraph/camayoc/core/ns#predicateId",
     "owner": "camayoc/core/ns",
     "declared_in": [
@@ -90,7 +90,7 @@
     ]
   },
   {
-    "old": "http://aegis.gastown.local/ontology/runOf",
+    "old": "https://example.org/ontology/runOf",
     "new": "https://w3id.org/intigraph/camayoc/core/ns#runOf",
     "owner": "camayoc/core/ns",
     "declared_in": [
@@ -102,7 +102,7 @@
     ]
   },
   {
-    "old": "http://aegis.gastown.local/ontology/signature",
+    "old": "https://example.org/ontology/signature",
     "new": "https://w3id.org/intigraph/camayoc/core/ns#signature",
     "owner": "camayoc/core/ns",
     "declared_in": [
@@ -114,7 +114,7 @@
     ]
   },
   {
-    "old": "http://aegis.gastown.local/ontology/targetRef",
+    "old": "https://example.org/ontology/targetRef",
     "new": "https://w3id.org/intigraph/camayoc/core/ns#targetRef",
     "owner": "camayoc/core/ns",
     "declared_in": [
@@ -126,7 +126,7 @@
     ]
   },
   {
-    "old": "http://aegis.gastown.local/ontology/verifier",
+    "old": "https://example.org/ontology/verifier",
     "new": "https://w3id.org/intigraph/camayoc/core/ns#verifier",
     "owner": "camayoc/core/ns",
     "declared_in": [

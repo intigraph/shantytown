@@ -79,6 +79,16 @@ def _no_host_verdict_signers(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _no_merge_queue_failures(monkeypatch):
+    """Every arm now reads the PR's merge-queue removals first. The forge fakes
+    across the suite answer any GraphQL call with the PR node alone, so the read
+    would refuse every arm they model. Here the queue has failed nothing; tests
+    of the count restore the real reader (tests/test_merge_queue_failure.py)."""
+    from shantytown import pr_auto_merge
+    monkeypatch.setattr(pr_auto_merge, "queue_failures", lambda *a, **k: [])
+
+
+@pytest.fixture(autouse=True)
 def _no_latched_push_refusal():
     """seeds_push_read latches a reader refusal for the process. One test's
     latch must not send a later test's reads straight to direct /query."""

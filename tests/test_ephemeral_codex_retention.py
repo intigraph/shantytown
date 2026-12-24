@@ -737,3 +737,190 @@ def test_census_omits_partial_totals(tmp_path, monkeypatch, failure):
         else:
             patch.setattr(os, 'getuid', lambda: -1)
         assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+
+
+def _during_listing(monkeypatch, retention, directory, change):
+    """Run `change` once, right after the census lists `directory`.
+
+    That is the widest window a live job has: the names are already read, and
+    none of them has been inspected yet.
+    """
+    import os
+    real_listdir = os.listdir
+    target = directory.stat()
+    fired = []
+
+    def listdir(fd):
+        names = real_listdir(fd)
+        if not fired and isinstance(fd, int) and os.path.samestat(os.fstat(fd), target):
+            fired.append(True)
+            change()
+        return names
+
+    monkeypatch.setattr(retention.os, 'listdir', listdir)
+    return fired
+
+
+@pytest.mark.parametrize('change', ['appears', 'grows', 'file-vanishes', 'directory-vanishes',
+                                    'open-directory-vanishes', 'root-and-settings'])
+def test_census_survives_normal_writes_in_a_live_home(tmp_path, monkeypatch, change):
+    import shutil
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    sessions = path / 'sessions/2026'
+    (path / 'tmp').mkdir()
+    (path / 'tmp/scratch').write_text('x' * 9000)
+    log = sessions / 'run.jsonl'
+    listed = sessions
+
+    def write():
+        if change == 'appears':
+            (sessions / 'new.jsonl').write_text('{}\n')
+        elif change == 'grows':
+            log.write_text('x' * 70000)
+        elif change == 'file-vanishes':
+            log.unlink()
+        elif change in ('directory-vanishes', 'open-directory-vanishes'):
+            shutil.rmtree(path / 'tmp')
+        else:
+            (tmp_path / 'registry.new').write_text('{}')
+            (tmp_path / 'settings/worker.json').write_text('{}')
+
+    if change == 'directory-vanishes':
+        listed = path
+    elif change == 'open-directory-vanishes':
+        listed = path / 'tmp'
+    already_listed = [p for p in path.rglob('*') if p.is_file()]
+    fired = _during_listing(monkeypatch, retention, listed, write)
+    result = retention.metrics(tmp_path)
+    assert fired
+    # Every file the scan listed and that still exists counts at its size now.
+    expected = sum(p.stat().st_blocks * 512 for p in already_listed if p.exists())
+    assert result == (
+        'shantytown_ephemeral_codex_census_complete 1\n'
+        'shantytown_ephemeral_codex_unreaped_trees 1\n'
+        f'shantytown_ephemeral_codex_unreaped_bytes {expected}\n')
+
+
+@pytest.mark.parametrize('change', ['retired', 'detached', 'restored', 'created', 'home-replaced',
+                                    'directory-replaced', 'directory-aliased'])
+@pytest.mark.parametrize('when', ['before-descent', 'during-descent'])
+@pytest.mark.parametrize('clock', ['native', 'same-tick'])
+def test_census_refuses_unstable_homes_and_replaced_directories(
+        tmp_path, monkeypatch, change, when, clock):
+    """A changed set of homes has no single correct total, unlike changed contents."""
+    import shutil
+    from types import SimpleNamespace
+    from shantytown import ephemeral_codex_retention as retention
+
+    if clock == 'same-tick':
+        # Kernels with a coarse ctime can stamp the setup and the change alike.
+        real_metadata = retention._metadata
+
+        def metadata(parent, name):
+            info = real_metadata(parent, name)
+            fields = {key: getattr(info, key) for key in dir(info) if key.startswith('st_')}
+            return SimpleNamespace(**{**fields, 'st_ctime_ns': 0})
+
+        monkeypatch.setattr(retention, '_metadata', metadata)
+
+    path = home(tmp_path)
+    detached = path.with_name('.retiring-' + path.name)
+    if change == 'restored':
+        path.rename(detached)
+        path, detached = detached, path
+    sessions = path / 'sessions'
+
+    def alter():
+        if change == 'retired':
+            shutil.rmtree(path)
+        elif change in ('detached', 'restored'):
+            path.rename(detached)
+        elif change == 'created':
+            path.with_name('agent-eph-task-raptor-2').mkdir()
+        elif change == 'home-replaced':
+            path.rename(tmp_path / 'old')
+            path.mkdir()
+        else:
+            sessions.rename(tmp_path / 'old')
+            if change == 'directory-replaced':
+                sessions.mkdir()
+            else:
+                sessions.symlink_to(tmp_path / 'old')
+
+    inner = change.startswith('directory-')
+    if when == 'during-descent':
+        listed = sessions if inner else path / 'sessions/2026'
+    elif inner:
+        # Replaced after its metadata was read and before it was opened.
+        listed = None
+        real_open = retention.os.open
+        fired = []
+
+        def race(name, flags, **kwargs):
+            if name == 'sessions' and not fired:
+                fired.append(True)
+                alter()
+            return real_open(name, flags, **kwargs)
+
+        monkeypatch.setattr(retention.os, 'open', race)
+    else:
+        listed = path.parent
+    if listed is not None:
+        fired = _during_listing(monkeypatch, retention, listed, alter)
+    assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+    assert fired
+
+
+@pytest.mark.parametrize('failure', ['unowned-leaf', 'unreadable-directory'])
+def test_census_never_skips_an_entry_it_could_not_account_for(tmp_path, monkeypatch, failure):
+    """Only a vanished entry is skipped; any other failure withholds the totals."""
+    import os
+    from shantytown import ephemeral_codex_retention as retention
+
+    home(tmp_path)
+    real_open, real_stat = os.open, os.stat
+
+    def denied(name, flags, **kwargs):
+        if name == 'sessions':
+            raise PermissionError
+        return real_open(name, flags, **kwargs)
+
+    def unowned(name, **kwargs):
+        info = real_stat(name, **kwargs)
+        if name != 'config.toml':
+            return info
+        return os.stat_result([*info[:4], info.st_uid + 1, *info[5:]])
+
+    assert 'census_complete 1\n' in retention.metrics(tmp_path)
+    with monkeypatch.context() as patch:
+        if failure == 'unowned-leaf':
+            patch.setattr(os, 'stat', unowned)
+        else:
+            patch.setattr(os, 'open', denied)
+        assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+
+
+def test_census_refuses_a_directory_swapped_only_while_it_was_opened(tmp_path, monkeypatch):
+    """The original is back before the closing check, so only the opened fd can tell."""
+    from shantytown import ephemeral_codex_retention as retention
+
+    sessions = home(tmp_path) / 'sessions'
+    real_open = retention.os.open
+    fired = []
+
+    def swapped(name, flags, **kwargs):
+        if name != 'sessions':
+            return real_open(name, flags, **kwargs)
+        fired.append(True)
+        sessions.rename(tmp_path / 'old')
+        sessions.mkdir()
+        fd = real_open(name, flags, **kwargs)
+        sessions.rmdir()
+        (tmp_path / 'old').rename(sessions)
+        return fd
+
+    monkeypatch.setattr(retention.os, 'open', swapped)
+    assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+    assert fired
