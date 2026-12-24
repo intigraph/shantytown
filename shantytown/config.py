@@ -233,6 +233,9 @@ class Ephemeral:
     # (default: the worktree storage root, else the st root).
     disk_floor_gb: int = 0
     disk_path: str = ""
+    # Claude Code's scratch folder of an ended job (shantytown/job_scratch.py):
+    # off, list (report only) or remove.
+    scratch_reap: str = "off"
     # CPUWeight on each job's pane scope (systemd default 100), so crew and desktop
     # sessions win when the host is busy. 0 = leave the scope alone.
     cpu_weight: int = 0
@@ -1844,7 +1847,7 @@ _EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foregr
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "cpu_weight", "build_root", "build_idle_minutes",
+                   "disk_floor_gb", "disk_path", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
@@ -1931,6 +1934,10 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    values["scratch_reap"] = tbl.get("scratch_reap", Ephemeral.scratch_reap)
+    if values["scratch_reap"] not in ("off", "list", "remove"):
+        raise ConfigError(f"{path}: ephemeral.scratch_reap must be off, list or remove, "
+                          f"got {values['scratch_reap']!r}")
     if values["cpu_weight"] > 10000:
         raise ConfigError(f"{path}: ephemeral.cpu_weight must be at most 10000")
     if "foreground_signal" in tbl:

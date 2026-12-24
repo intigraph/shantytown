@@ -1766,6 +1766,24 @@ TTL makes a stuck queue visible and never throws work away. If neither report
 leg lands, the ticket stays unmarked and the next sweep tries again, so a
 breach is never silent.
 
+**Scratch folders.** Claude Code gives each session a folder
+`/tmp/claude-<uid>/s/<12 digits>/`, separate from the TMPDIR that st makes for a job.
+`[ephemeral] scratch_reap` (default `"off"`) decides what happens to it once the
+job has ended; `"list"` only reports, `"remove"` deletes. The tend reap pass does it,
+at most 8 folders and about a minute per pass.
+
+- Verdict `done`, `approve` or `request-changes`: the folder goes on the next pass.
+- Any other verdict (`failed`, `blocked`, none): it stays two days as evidence. A job
+  ended for idling has the state done and the verdict failed, so it counts here.
+- Always kept: a live session, a folder in use, one that the job result names, a mount
+  inside, and git work that exists nowhere else (uncommitted or untracked files, a
+  stash, a commit on no remote branch, a worktree outside the folder). A check without
+  an answer keeps the folder and is repeated an hour later.
+
+The job record holds the outcome under `scratch_reap` (`scratch_list` for a listing).
+Not seen: ignored files, and commits that only the reflog names. Start with `"list"`
+and read the lines in the tend output. To roll back, set `"off"`.
+
 **Validation copies.** `st` validates a commit in a clone under
 `<worktree>/.work/validation-*` and removes it afterwards. A job killed midway leaves
 the clone and its build output there. The job-end cleanup and the later reap passes
@@ -1929,6 +1947,7 @@ require_verified_identity = false # opt in after protected UID migration
 unattended_uid_ready = false # unattended gate: OFF until distinct job UID isolation is verified
 recruitment_launch_ready = false # separate signed-controller gate; no runtime wiring
 queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
+scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`
 disk_path = ""              # absolute path to watch; "" = worktree storage root, else the st root
