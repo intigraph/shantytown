@@ -1654,6 +1654,12 @@ TTL makes a stuck queue visible and never throws work away. If neither report
 leg lands, the ticket stays unmarked and the next sweep tries again, so a
 breach is never silent.
 
+**Validation copies.** `st` validates a commit in a clone under
+`<worktree>/.work/validation-*` and removes it afterwards. A job killed midway leaves
+the clone and its build output there. The job-end cleanup and the later reap passes
+remove it, also when the worktree itself is kept for diagnosis or for unpushed work.
+A copy in use, or a folder with any other content, stays.
+
 **Disk floor** (aegis-xa6w). `[ephemeral] disk_floor_gb` (default `0` = off) is
 the free space, in GB, the filesystem worktrees land on must keep. That path is
 `disk_path` when set, else the mounted worktree storage root, else the st root.

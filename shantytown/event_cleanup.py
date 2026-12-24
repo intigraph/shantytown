@@ -296,6 +296,29 @@ def ignored_directories(tree, run=git):
         yield p
 
 
+# What job_validation puts in `.work/validation-*`: clones of a committed head
+# and their receipts.
+VALIDATION_PARTS = {'source', 'base', 'candidate-receipts', 'base-receipts'}
+
+
+def validation_copies(tree, run=git):
+    """Copies that a validation killed midway left behind, build output included.
+
+    The validation removes its own copy when it ends. Git lists an ignored
+    `.work/` as one entry, so `ignored_directories` never names them. A folder
+    that holds anything else, or a tracked file, is not one of ours."""
+    parent = tree / '.work'
+    if not real_directory(parent):
+        return
+    for p in sorted(parent.glob('validation-*')):
+        if not real_directory(p) or not {e.name for e in p.iterdir()} <= VALIDATION_PARTS:
+            continue
+        tracked = run('-C', tree, 'ls-files', '-z', '--', str(p.relative_to(tree)))
+        if tracked.returncode or tracked.stdout:
+            continue
+        yield p
+
+
 # Beside held work only output whose name or mark proves it is a cache: `build`
 # and `dist` may hold something a job meant to keep, and an ignored `target/`
 # without cargo's mark is someone's output, not debris (#765).
@@ -586,6 +609,8 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     candidates.extend((p, 'ignored build output')
                                       for p in ignored_directories(tree, run)
                                       if tree not in blocked or held_rebuildable(p))
+                    if trigger in ENDED:
+                        candidates.extend((p, 'validation copy') for p in validation_copies(tree, run))
                 except ValueError as error:
                     # One unreadable inventory must not stop other trees.
                     rows.append(dict(path=str(tree), bytes=0, reason=str(error)))

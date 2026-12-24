@@ -1589,3 +1589,63 @@ def test_symlink_loop_at_log_storage_refuses_instead_of_raising(repo, name, dry_
     assert len(rows) == 1
     assert rows[0]['reason'].startswith(f'cleanup refused: {name} path unresolvable: ')
     assert 'loop' in rows[0]['reason'].lower()
+
+
+def validation(tree, name='validation-abc'):
+    copy = tree / '.work' / name
+    copy.mkdir(parents=True)
+    git('clone', '--quiet', '--shared', tree, copy / 'source')
+    (copy / 'source/target').mkdir()
+    (copy / 'source/target/blob').write_bytes(b'x' * 65536)
+    (copy / 'candidate-receipts').mkdir()
+    return copy
+
+
+@pytest.fixture
+def validated(repo):
+    root, primary, tree = repo
+    exclude = Path(git('-C', tree, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'))
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text('.work/\n')
+    return repo
+
+
+def reap(repo, trigger='ephemeral', **kw):
+    root, primary, tree = repo
+    kw = dict(dry_run=False, busy=lambda p: False) | kw
+    return c.cleanup(root, 'worker', [tree], primary=[primary], trigger=trigger, log=lambda s: None, **kw)
+
+
+def test_tree_kept_for_open_work_loses_its_validation_copy(validated):
+    _, _, tree = validated
+    copy = validation(tree)
+    (tree / 'source').write_text('uncommitted\n')
+    (tree / '.work/notes.md').write_text('evidence\n')
+    rows = reap(validated)
+    assert not copy.exists(), rows
+    assert (tree / 'source').read_text() == 'uncommitted\n' and (tree / '.work/notes.md').exists()
+    assert any(r['path'] == str(copy) and r['bytes'] >= 65536 for r in rows)
+
+
+def test_failed_job_loses_the_copy_inside_its_diagnosis_window(validated):
+    _, _, tree = validated
+    copy = validation(tree)
+    reap(validated, retain_until=time.time() + 3600)
+    assert tree.exists() and not copy.exists()
+
+
+def test_validation_copy_stays_when_live_in_use_or_not_ours(validated):
+    _, _, tree = validated
+    window = dict(retain_until=time.time() + 3600)
+    copy = validation(tree)
+    reap(validated, trigger='cycle', **window)               # a cycled agent resumes in place
+    reap(validated, busy=lambda p: True, **window)
+    reap(validated, busy=lambda p: None, **window)
+    reap(validated, dry_run=True, **window)
+    assert copy.exists()
+    (copy / 'my-notes').write_text('not from st\n')
+    outside = tree.parent / 'outside'
+    outside.mkdir()
+    (tree / '.work/validation-link').symlink_to(outside)
+    reap(validated, **window)
+    assert copy.exists() and outside.exists()
