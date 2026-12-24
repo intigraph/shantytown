@@ -3433,7 +3433,9 @@ def _launch_refused(a, why) -> int:
     """
     print(f"  refused: {why}", file=sys.stderr)
     from .fleet_governor import CapacityWait
+    from .provision import SourceUnavailable
     a._capacity_wait = why if isinstance(why, CapacityWait) else None
+    a._source_unavailable = isinstance(why, SourceUnavailable)
     a._startup_failure = _bounded_cause(why, _LAUNCH_REFUSAL_LEDGER_MAX)
     return REFUSED
 
@@ -6352,7 +6354,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             else:
                 lines = eph.render(recs, time.time())
                 lines += eph.render_tickets(queued, time.time())
+                lines += eph.unreadable_tickets(a.root)
                 lines += eph.render_dropped(eph.dropped(a.root, time.time()), time.time())
+                lines += [eph.lost_text(f) for f in eph.lost_launches(a.root, time.time())]
                 print("\n".join("  " + line for line in lines) if lines
                       else "  no ephemeral jobs.")
             return OK
@@ -7299,13 +7303,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
                     # The free lane may exclude this priority but admit the
                     # next ticket. The drain skips this claim for this pass.
-                    eph.release(a.root, ticket["id"], not_before=getattr(over, "not_before", None))
+                    eph.give_back(a.root, ticket, not_before=getattr(over, "not_before", None))
                     a._ticket_lane_wait = True
                     a._ticket_lane_wait_reason = str(over)
                     raise
                 if ticket is not None:
                     # Raced for the slot and lost: the same ticket, same age.
-                    eph.release(a.root, ticket["id"])
+                    eph.give_back(a.root, ticket)
                     a._ticket_requeued = True
                     raise
                 if (not a.ephemeral or a.retry or recruiter_scope is not None
@@ -7347,6 +7351,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["supersedes"] = workflow_supersedes
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
+                rec["ticket_claim"] = ticket["claim_id"]
                 if alert_bound:
                     proven = investigate_alert.check_intent(
                         a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
@@ -7454,7 +7459,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     check_launch()
                     eph.unreserve(a.root, rec["name"])
                     if ticket is not None:
-                        eph.release(a.root, ticket["id"])
+                        eph.give_back(a.root, ticket)
                         a._ticket_requeued = True
                         return OK
                     return _spawn_enqueue(a, req, policy, actor, refusal, reservation=rec)
@@ -7709,6 +7714,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         a._startup_unverified = False
         a._pane_scope_unsettled = False
         a._capacity_wait = None
+        a._source_unavailable = False
         if recruitment is not None:
             try:
                 recruitment.recheck(req, uid_launch, existing=True)
@@ -7740,6 +7746,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=False,
                                          scope_unsettled=True)
+        if (not started and rc == REFUSED and a._source_unavailable
+                and recruitment is None and recruiter_scope is None and not a.retry
+                and (ticket or {}).get("source_requeues", 0) < _SOURCE_REQUEUES_MAX):
+            # The tooling source did not answer. A short outage ended queued work
+            # as failed while launches a minute later were fine.
+            return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
+                                         a._startup_failure, unverified=False,
+                                         source_down=True)
         if (not started and not a._startup_delivered and getattr(a, "_startup_unverified", False)
                 and not (ticket or {}).get("submission_retry")
                 and recruitment is None and recruiter_scope is None and not a.retry):
@@ -7827,8 +7841,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # task with only a FAILED event. Keep it queued at its age; the
             # next launch skips the taken name.
             with eph.lock(a.root):
-                if eph.owns_claim(a.root, ticket):
-                    eph.release(a.root, ticket["id"])
+                eph.give_back(a.root, ticket)
             a._ticket_kept = str(e)
         return rc
 
@@ -7849,6 +7862,10 @@ def _spawn_carried_overrides(ticket) -> str:
 
 # Requeues of one ticket whose panes never got a systemd scope of their own.
 _SCOPE_REQUEUES_MAX = 3
+# Requeues of one ticket whose launch found the tooling source silent, and the wait
+# before each. A requeue kicks a drain, so without a wait one outage would spend all.
+_SOURCE_REQUEUES_MAX = 3
+_SOURCE_WAIT_S = 300
 
 
 def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
@@ -7899,7 +7916,7 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
 
 
 def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified,
-                          scope_unsettled=False):
+                          scope_unsettled=False, source_down=False):
     from . import ephemeral as eph
     panes = _panes(a)
     name = rec["name"]
@@ -7921,6 +7938,9 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
         replacement["submission_retry"] = True
     if scope_unsettled:
         replacement["scope_requeues"] = replacement.get("scope_requeues", 0) + 1
+    if source_down:
+        replacement["source_requeues"] = replacement.get("source_requeues", 0) + 1
+        replacement["not_before"] = time.time() + _SOURCE_WAIT_S
     eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session),
                  requeue=replacement, session_exists=panes.exists)
     a._ticket_requeued = True
@@ -10100,6 +10120,15 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         return
     if not eph.claim_queue_notice(a.root, ticket["id"]):
         return
+    if ticket.get("lost"):
+        # No job record exists to carry this failure to the item.
+        try:
+            _spawn_item_comment(a)(ticket["item"], f"Queued {ticket['job']} job {ticket['id']} "
+                                   f"failed before it started: {ticket['reason']}. "
+                                   "Nothing will retry it.")
+        except Exception as error:  # noqa: BLE001 — --list still shows the failure
+            print(f"  queue: {ticket['id']}: item comment not written ({type(error).__name__})",
+                  file=sys.stderr)
     if to == pool_requester:
         # Nobody answers to "pool": its drops reach the administrator.
         cfg, _err = config.load_or_default(Path(a.root))
@@ -10194,6 +10223,35 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     return OK
 
 
+def _spawn_report_lost(a) -> list[str]:
+    """Tell the item and the administrator, once, about each launch that left
+    only a grant. Nothing else would: no ticket and no record name it."""
+    from . import ephemeral as eph
+    from .events import FilesEvents
+    lines, panes = [], _panes(a)
+    for lost in eph.lost_launches(a.root, time.time()):
+        name, text = lost["name"], eph.lost_text(lost)
+        if (getattr(panes, "job_alive", panes.exists)(f"st-{name}")
+                or not eph.claim_lost_report(a.root, name)):
+            continue
+        cfg, _err = config.load_or_default(Path(a.root))
+        admin, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+        legs = []
+        if admin:
+            legs.append(lambda: FilesEvents(Path(a.root) / "events").persist(
+                to=admin, frm=name, reason="ephemeral-launch-lost", rose=True, item=lost["item"],
+                item_status=None, detail=text, key=f"ephemeral:{name}:lost"))
+        if lost["item"]:
+            legs.append(lambda: _spawn_item_comment(a)(lost["item"], text))
+        for leg in legs:
+            try:
+                leg()
+            except Exception as error:  # noqa: BLE001 — --list shows it for a day
+                text += f" [one report leg failed: {type(error).__name__}]"
+        lines.append(text)
+    return lines
+
+
 def _spawn_recover_launches(a) -> list[str]:
     """Settle every launch whose launcher died: back to the queue, at once.
 
@@ -10214,7 +10272,8 @@ def _spawn_recover_launches(a) -> list[str]:
             started = delivered or (rec.get("bound_haul") or {}).get("started")
             ticket = None if started else eph.abandoned_ticket(a.root, rec)
             if ticket is None:
-                _spawn_end(a, name, "failed", "job not started: its launcher died"
+                _spawn_end(a, name, "failed", "job not started: "
+                           + (rec.get("launch_crash") or "its launcher died")
                            if not started else "launcher and agent both died",
                            "launcher died", detached=False, drain=False)
                 lines.append(f"{name}: launcher died -> ended as failed, not queued again")
@@ -10376,11 +10435,18 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                   file=sys.stderr)
             continue
         with eph.lock(a.root):
-            if eph.owns_claim(a.root, ticket):
+            job = eph.claim_record(ticket, eph.live(a.root)) if crash else None
+            if job is not None and job["state"] == eph.LAUNCHING and job.get("relaunch"):
+                # The crash left a reservation that holds this request. The next
+                # pass queues it again or ends it as failed; dropping the ticket
+                # here would end the work at its first bad moment.
+                eph.write(a.root, dict(job, launch_crash=crash))
+                print(f"  queue: {ticket['id']}: {crash}", file=sys.stderr)
+            elif eph.owns_claim(a.root, ticket):
                 # Refused before its ledger record: it can never launch as asked.
                 why = crash or "launch refused: " + (getattr(ns, "_ticket_refused", None)
                                                      or f"spawn returned {out}")
-                print(f"  queue: {eph.drop(a.root, ticket['id'], why, time.time())}",
+                print(f"  queue: {eph.drop(a.root, ticket['id'], why, time.time(), lost=bool(crash))}",
                       file=sys.stderr)
         for dropped in eph.dropped(a.root, time.time()):
             _spawn_queue_notice(a, dropped, f"dropped {dropped['id']}: {dropped['reason']}")
@@ -10510,6 +10576,11 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                           for name, state in recover(a.root, _tracker(a))]
         except Exception as error:
             problems.append('terminal reconciliation UNKNOWN (' + type(error).__name__ + ')')
+    if not dry_run:
+        try:
+            lines += _spawn_report_lost(a)
+        except Exception as error:  # noqa: BLE001 — a report must never stop the reap
+            problems.append(f"lost-launch check unproved ({type(error).__name__})")
     # Queue TTL (aegis-za4f.3) rides the same tend sweep: no poller of its own.
     try:
         cfg, _err = config.load_or_default(Path(a.root))

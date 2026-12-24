@@ -2573,10 +2573,15 @@ def test_a_crash_between_dequeue_and_launch_neither_loses_nor_double_launches(tm
     revived, notes = eph.claim_next(tmp_path, cap=10, item_state=open_, now=NOW + 2,
                                     pid=4343, pid_alive=lambda p: False)
     assert revived["id"] == first["id"] and "back in the queue" in notes[0]
-    # Crash AFTER the ledger write but before the ticket was deleted: the
-    # ledger says it launched, so the ticket is settled and never relaunched.
-    _rec(tmp_path, item="it-1", ticket=first["id"])
+    # Crash AFTER the ledger write but before the ticket was deleted: the job
+    # may still be withdrawn, so the ticket stays and is not relaunched.
+    rec = _rec(tmp_path, item="it-1", ticket=first["id"])
     after, notes = eph.claim_next(tmp_path, cap=10, item_state=open_, now=NOW + 3,
+                                  pid_alive=lambda p: False)
+    assert after is None and notes == [] and len(eph.tickets(tmp_path)) == 1
+    # Once the job is past its launch the ticket is settled, never relaunched.
+    eph.write(tmp_path, dict(rec, state=eph.LIVE))
+    after, notes = eph.claim_next(tmp_path, cap=10, item_state=open_, now=NOW + 4,
                                   pid_alive=lambda p: False)
     assert after is None and "not relaunched" in notes[0]
     assert eph.tickets(tmp_path) == []

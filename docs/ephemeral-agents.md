@@ -912,6 +912,11 @@ st replaces the pane once and checks again. If that pane has no scope of its
 own either, the ticket is queued again with its age and overrides, up to three
 times. After that the job ends as `launch failed` with the scope named.
 
+**Tooling source gives no answer.** The launch is refused, and the ticket is
+queued again with its age and overrides. It waits five minutes before each new
+launch, up to three times, and then ends as `launch refused` with that cause. An
+answer that is empty, rejected or malformed is not an outage and fails at once.
+
 **A launch survives its client.** A launch takes a minute or more, and callers
 often put a shorter limit on the command. `st agent spawn --ephemeral` and
 `--retry` therefore only wait: a detached process runs the launch, and the
@@ -927,9 +932,9 @@ drain or reap acts at once instead of waiting for `LAUNCH_GRACE_S`:
 
 | State of the job | What happens |
 |---|---|
-| its prompt was not confirmed | the pane is removed and the ticket is queued again with its age, priority and overrides, at most three times |
+| its prompt was not confirmed | the pane is removed and the ticket is queued again with its age, priority and overrides, once |
 | its prompt was delivered and the agent runs | the job is kept and becomes live |
-| three requeues are used up, or the job cannot be queued (`apply`, scoped recruitment) | it ends as failed with the cause `launcher died` |
+| a launch of that ticket died before, or the job cannot be queued (`apply`, scoped recruitment) | it ends as failed with the cause `launcher died` |
 
 The detached process starts that drain itself when it sees its launcher die. A
 protected-UID job, or one from before this record existed, keeps the old grace.
@@ -951,9 +956,11 @@ allocation skips any name that already has a Codex runtime home
 (`$XDG_RUNTIME_DIR/shantytown/codex/<name>`). That home is keyed by name
 alone and shared by every root on the host, so the next launch gets a fresh
 name, and the leftover file stays where it is as evidence.
-A ticket whose launch raises instead of refusing is dropped the same way
-(`launch crashed: <error>`) and the drain goes on to the next ticket: one bad
-ticket never ends a drain (aegis-za4f.16). Tickets dropped in the last 24h show
+A ticket whose launch raises before its reservation is dropped the same way
+(`launch crashed: <error>`). One that raises after it is queued again once, with
+that error as its reason, and a second time ends as failed. In both cases the
+drain goes on to the next ticket: one bad ticket never ends a drain.
+Tickets dropped in the last 24h show
 on `--list` as `failed` with their reason.
 A retry's superseded job does not drain: that slot is the retry's.
 
@@ -1366,16 +1373,35 @@ stop that job by name.
 **Crash semantics: exactly-once launch, never lost.** The claim marks the
 ticket with the drainer's pid. The spawn reserves a slot with a `LAUNCHING`
 record carrying `ticket`. It releases the ledger lock during worktree creation,
-provisioning and network calls. Before updating the reservation it checks
+provisioning and network calls. The claimed ticket stays on disk until the
+launcher settles it, because a reservation can still be withdrawn: another drain
+that settled it early once left a withdrawn launch with no ticket and no record.
+Before updating the reservation it checks
 under the lock that the record still matches its last write. A changed
 record stops admission even if it still says `LAUNCHING`. The final ledger
 write, ticket settlement and card creation share one lock hold. The next claim
-first recovers: a claimed ticket a ledger record names is settled, never
-relaunched; one with no record whose claimer is dead (or older than
+first recovers: a claimed ticket whose claim produced a job past `LAUNCHING` is
+settled, never relaunched; one with no record whose claimer is dead (or older than
 `LAUNCH_GRACE_S`) goes back to queued with its age ONCE (`MAX_RECOVERIES`); a
 second dead claim drops it with its reason, so a ticket that kills its claimer
-cannot block the queue or show `(launching)` forever. A launch that dies after
+cannot block the queue or show `(launching)` forever. That last failure is also
+written once as a comment on the item. Deaths before and after the reservation
+share the one count. A launch that dies after
 its ledger write is settled as described under "A dead launcher" above.
+
+**What st cannot read is UNKNOWN, and is not queued again.** If a job record
+written since the claim is unreadable, that record may be the launch, so the
+ticket stays claimed and `--list` shows it as `UNKNOWN` with the file. An
+unreadable ticket file is listed the same way. A launch that left only its
+`grant.json`, with no job record and no ticket or later job on its item, is
+listed as `UNKNOWN` for a day after `LAUNCH_GRACE_S`, and the reaper reports it
+once to the administrator and on the item. The grant does not hold the request,
+so st cannot queue it again.
+
+**A claim that is handed back** is queued again only while it is still the
+current claim. If its ticket file is missing, it is written again from the
+claimant's copy, unless the ticket was cancelled, dropped or launched. A late
+hand-back of a replaced claim changes nothing.
 
 ### Repairing an armed PR
 

@@ -394,9 +394,6 @@ def _lock_file(root, filename):
 # ends, and it needs no process id that another process could reuse.
 
 _LAUNCHER = re.compile(r"[0-9a-f]{32}")
-#: Requeues of one ticket whose launchers died. Bounded: a job that kills every
-#: launcher must end in a named failure, not go round for ever.
-LAUNCHER_REQUEUES_MAX = 3
 
 
 def _launcher_file(token: str) -> str:
@@ -461,16 +458,17 @@ def abandoned_launches(root) -> list[dict]:
 
 def abandoned_ticket(root, rec: dict) -> dict | None:
     """The ticket that puts an abandoned launch back in the queue, or None when
-    it must end as failed: it cannot be queued, it was dropped, or its launchers
-    keep dying."""
+    it must end as failed: it cannot be queued, it was dropped or cancelled, or a
+    launch of it died before. A death before the reservation counts too."""
     ticket = rec.get("relaunch")
-    if not isinstance(ticket, dict) or ticket.get("launcher_requeues", 0) >= LAUNCHER_REQUEUES_MAX:
+    if not isinstance(ticket, dict) or (ticket.get("recoveries") or 0) >= MAX_RECOVERIES:
         return None
-    if (queue_dir(root) / "dropped" / f"{ticket['id']}.json").exists():
+    if any((d / f"{ticket['id']}.json").exists()
+           for d in (queue_dir(root) / "dropped", removed_dir(root))):
         return None
-    return dict(ticket, launcher_requeues=ticket.get("launcher_requeues", 0) + 1,
+    return dict(ticket, recoveries=(ticket.get("recoveries") or 0) + 1,
                 attempts=ticket.get("attempts", 0) + 1,
-                last_reason="launcher died before the job started")
+                last_reason=rec.get("launch_crash") or "launcher died before the job started")
 
 
 def read(root, name: str) -> dict | None:
@@ -1632,14 +1630,17 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
 #   claim   : under lock, the ticket is marked claimed by (pid, claimed_at).
 #   launch  : the spawn writes its ledger record carrying `ticket` and deletes
 #             the ticket file IN THE SAME lock() section.
-#   recover : the next claim_next() looks at every claimed ticket. A ledger
-#             record carrying its id means it launched: the ticket is deleted,
-#             never relaunched. No record and a dead (or stale) claimer means the
-#             claimer died before launching: the ticket goes back to queued,
-#             once (MAX_RECOVERIES); a second dead claim drops it, visibly.
+#   recover : the next claim_next() looks at every claimed ticket. A LAUNCHING
+#             record of this claim is only a reservation: its launcher may still
+#             withdraw it, so the ticket stays. Any later state means it launched:
+#             the ticket is deleted, never relaunched. No record and a dead (or
+#             stale) claimer means the claimer died before launching: the ticket
+#             goes back to queued, once (MAX_RECOVERIES); a second dead claim
+#             drops it, visibly. A record that cannot be read is UNKNOWN: the
+#             ticket is neither requeued nor dropped, and --list says so.
 # A launcher that dies after the ledger write leaves a LAUNCHING job whose
 # launcher lock is free. The next drain or reap puts its ticket back in the queue
-# (cli._spawn_recover_launches), at most LAUNCHER_REQUEUES_MAX times. Only a
+# (cli._spawn_recover_launches), under the same MAX_RECOVERIES count. Only a
 # record with no launcher token waits out LAUNCH_GRACE_S and ends as failed.
 
 TICKET_PREFIX = "q-"
@@ -1754,6 +1755,72 @@ def settle(root, tid: str) -> None:
         pass
 
 
+def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
+    """Return a claim that launched nothing. Caller holds lock().
+
+    The caller, here or on another host, holds the only other copy, so a ticket
+    file that is gone is written again from it. Not when someone removed the
+    ticket on purpose, and not when this claim launched. A claim that was
+    replaced returns nothing: queueing it would launch the work twice."""
+    tid, since = ticket["id"], ticket.get("claimed_at") or 0
+    if owns_claim(root, ticket):
+        release(root, tid, not_before=not_before)
+        return True
+    if (_ticket_path(root, tid).exists() or (removed_dir(root) / f"{tid}.json").exists()
+            or (queue_dir(root) / "dropped" / f"{tid}.json").exists()
+            # This claim's job, or the job of a claim that replaced it.
+            or any(r.get("ticket") == tid and (claim_record(ticket, [r])
+                                               or (r.get("spawned_at") or 0) >= since)
+                   for r in records(root, include_archive=True,
+                                    where=lambda row: row.get("ticket") == tid))
+            or unreadable_since(root, since)):
+        return False
+    _put(root, ticket)
+    release(root, tid, not_before=not_before)
+    return True
+
+
+def claim_record(ticket: dict, jobs: list[dict]) -> dict | None:
+    """The job this claim of the ticket produced. A ticket that was requeued or
+    handed back keeps its id, so a record from an earlier claim proves nothing."""
+    claim = ticket.get("claim_id")
+    return next((r for r in jobs if r.get("ticket") == ticket["id"]
+                 # A record or claim from before claims had ids matches by ticket.
+                 and (not claim or r.get("ticket_claim") in (None, claim))), None)
+
+
+def unreadable_since(root, when: float) -> list[str]:
+    """Job records written since `when` that cannot be read. One of them may be
+    the launch of a ticket that looks unlaunched."""
+    out = []
+    for p in ledger_dir(root).glob(f"{PREFIX}*.json"):
+        if p.name.endswith(BINDING_SUFFIX):
+            continue
+        try:
+            if p.stat().st_mtime < when or isinstance(_read_record(root, p), dict):
+                continue
+        except FileNotFoundError:
+            continue
+        except _RECORD_ERRORS:
+            pass
+        out.append(p.name)
+    return sorted(out)
+
+
+def unreadable_tickets(root) -> list[str]:
+    """Ticket files tickets() skips. Skipped in silence, their work looks lost."""
+    out = []
+    for p in queue_dir(root).glob(f"{TICKET_PREFIX}*.json"):
+        try:
+            json.loads(p.read_text())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as error:
+            out.append(f"{p.stem}  UNKNOWN    ticket file unreadable ({type(error).__name__}); "
+                       "not launched")
+    return sorted(out)
+
+
 def release(root, tid: str, *, recovered: bool = False,
             not_before: float | None = None) -> None:
     """Back to queued, keeping its age: the claimer found no slot after all.
@@ -1763,21 +1830,24 @@ def release(root, tid: str, *, recovered: bool = False,
     t = read_ticket(root, tid)
     if t is not None:
         t.pop("claim_id", None)
+        t.pop("unknown", None)
         n = (t.get("recoveries") or 0) + (1 if recovered else 0)
         _put(root, dict(t, state=QUEUED, claimed_by=None, claimed_at=None, recoveries=n,
                         not_before=not_before))
 
 
-def drop(root, tid: str, reason: str, now: float) -> str:
+def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
     """Remove a ticket that must never launch, keeping it and its reason under
-    queue/dropped/ as the log. Returns the line to print."""
+    queue/dropped/ as the log. Returns the line to print. `lost`: the launch died
+    rather than being refused, so the item gets a comment too."""
     t = read_ticket(root, tid)
     if t is None:
         return f"{tid}: already gone"
     d = queue_dir(root) / "dropped"
     d.mkdir(parents=True, exist_ok=True)
     out = d / f"{tid}.json"
-    out.write_text(json.dumps(dict(t, state="dropped", dropped_at=now, reason=reason),
+    out.write_text(json.dumps(dict(t, state="dropped", dropped_at=now, reason=reason,
+                                   **({"lost": True} if lost else {})),
                               indent=2, sort_keys=True))
     _ticket_path(root, tid).unlink()
     line = f"dropped {tid} ({t['job']} on {t['item']}): {reason}"
@@ -1806,6 +1876,63 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
         if now - (t.get("dropped_at") or 0) <= within:
             out.append(t)
     return sorted(out, key=lambda t: -(t.get("dropped_at") or 0))
+
+
+def lost_launches(root, now: float) -> list[dict]:
+    """Launches of the last day that left a grant and nothing else.
+
+    The grant names the job and its item but not the request, so nobody can tell
+    what to queue again: these are UNKNOWN, to report and never to relaunch. A
+    grant whose work went on is not one of them: the item then has a ticket, a
+    dropped or cancelled one, or a job from that launch or a later one."""
+    found = []
+    try:
+        with os.scandir(ledger_dir(root)) as entries:
+            names = [e.name for e in entries if is_ephemeral_name(e.name) and e.is_dir()]
+    except FileNotFoundError:
+        return []
+    for name in names:
+        grant = ledger_dir(root) / name / "grant.json"
+        try:
+            at = grant.stat().st_mtime
+            if not LAUNCH_GRACE_S < now - at <= DROPPED_VISIBLE_S or _path(root, name).exists():
+                continue
+            item = json.loads(grant.read_text()).get("item")
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, AttributeError):
+            item = None
+        found.append({"name": name, "item": item, "at": at})
+    if not found:
+        return []
+    kept = tickets(root) + dropped(root, now, within=2 * DROPPED_VISIBLE_S)
+    for p in removed_dir(root).glob(f"{TICKET_PREFIX}*.json"):
+        try:
+            kept.append(json.loads(p.read_text()))
+        except (OSError, ValueError):
+            continue
+    jobs = records(root, include_archive=True, where=lambda row: row.get("name") in
+                   {f["name"] for f in found})
+    def carried(f):
+        # The grant is written minutes after the reservation that dates the job.
+        return any(r["name"] == f["name"] or f["item"] in (r.get("item"), *r.get("bound_members", ()))
+                   and (r.get("spawned_at") or 0) >= f["at"] - LAUNCH_GRACE_S for r in jobs) or any(
+                       f["item"] in (t.get("item"), *t.get("bound_members", ())) for t in kept)
+    return [f for f in sorted(found, key=lambda f: f["at"]) if not carried(f)]
+
+
+def lost_text(f: dict) -> str:
+    return (f"{f['name']}  UNKNOWN    launch on {f['item'] or 'an unreadable item'} left a grant and "
+            "no job record or ticket; not queued again. Queue the work again if it is still wanted.")
+
+
+def claim_lost_report(root, name: str) -> bool:
+    """True once per lost launch: the one that gets to report it."""
+    try:
+        with (ledger_dir(root) / name / "lost-reported").open("x"):
+            return True
+    except FileExistsError:
+        return False
 
 
 def removed_dir(root) -> Path:
@@ -2046,13 +2173,18 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     claimed = {t["id"] for t in tickets(root) if t.get("state") == CLAIMED}
     # A claimed ticket whose job was archived must still read as launched.
     jobs = records(root, include_archive=bool(claimed), where=lambda row: row.get("ticket") in claimed)
-    launched = {r.get("ticket") for r in jobs if r.get("ticket")}
     for t in tickets(root):
         if not selected(t):
             continue
         if t.get("state") != CLAIMED:
             continue
-        if t["id"] in launched:
+        job = claim_record(t, jobs)
+        if job is not None and job.get("state") == LAUNCHING:
+            # Its launcher settles the ticket with the final record, or gives it
+            # back. Settling here lost the work: the launcher then withdrew its
+            # reservation on a capacity wait and found no ticket to release.
+            continue
+        if job is not None:
             settle(root, t["id"])
             lines.append(f"{t['id']}: already launched; ticket settled, not relaunched")
         elif (not pid_alive(t.get("claimed_by"))
@@ -2060,9 +2192,16 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             # Once, not forever (aegis-za4f.16): q-ecb33cbe0cca's launch killed
             # every claimer, and each drain revived it, claimed it first and
             # died again, so nothing launched for ~4h behind one ticket.
+            if unread := unreadable_since(root, t.get("claimed_at") or 0):
+                why = f"claimer gone, and job record {unread[0]} cannot be read; not queued again"
+                if t.get("unknown") != why:
+                    _put(root, dict(t, unknown=why))
+                lines.append(f"{t['id']}: UNKNOWN: {why}")
+                continue
             if (t.get("recoveries") or 0) >= MAX_RECOVERIES:
                 lines.append(drop(root, t["id"], "claimer died before launch "
-                                  f"{(t.get('recoveries') or 0) + 1} times; not retried", now))
+                                  f"{(t.get('recoveries') or 0) + 1} times; not retried", now,
+                                  lost=True))
             else:
                 release(root, t["id"], recovered=True)
                 lines.append(f"{t['id']}: claimer gone before launch; back in the queue")
@@ -2226,7 +2365,8 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
         out.append(f"{t['id']}  queued #{n}  {t['job']:<6} {t['item']}  "
                    f"{t.get('harness', '?')}  {track_of(t)}  "
                    f"P{p if p is not None else '?'}  by {t.get('requester')}  "
-                   f"waiting {age}m" + ("  (launching)" if t.get("state") == CLAIMED else "")
+                   f"waiting {age}m" + (f"  UNKNOWN: {t['unknown']}" if t.get("unknown") else
+                      "  (launching)" if t.get("state") == CLAIMED else "")
                    + ("  OVERDUE" if t.get("overdue_reported_at") else "")
                    + ("  read-only" if t.get("read_only") else ""))
     return out
