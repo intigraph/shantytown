@@ -483,19 +483,46 @@ def _config_env(root) -> tuple[dict, bool]:
 ENV_SOURCE, CONFIG_SOURCE = "environment", "config [env]"
 
 
-def token_file_sources(root=None) -> dict:
-    """{key: [sources]} for both token-file keys, plus whether [env] was read.
+def _file_state(path: Path) -> str:
+    """ok | missing | unreadable for a named token file; the value is discarded."""
+    try:
+        path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, UnicodeError):
+        return "unreadable"
+    return "ok"
 
-    The four values the hook resolves (two keys, two sources) are reported by
-    name and source only, so a read-back can prove them without a path or a
-    token ever leaving the process.
+
+def token_file_sources(root=None) -> dict:
+    """{key: [sources]} for both token-file keys, plus what masking cannot cover.
+
+    The values the hook resolves (two keys, two sources) are reported by name
+    and source only, so a read-back can prove them without a path or a token
+    ever leaving the process. "files" lists each named file that is missing or
+    unreadable: its token is not masked, and saying nothing would read as
+    covered. "agent_override" is set when the process QUIPU_AUTH_TOKEN_FILE is
+    a per-agent credential, which replaces the shared key in the environment;
+    without a shared key in [env] the shared token is then masked nowhere.
     """
+    from .crew_credentials import managed_cli_path
     configured, readable = _config_env(root)
     out = {name: [label for label, source in ((ENV_SOURCE, os.environ),
                                                (CONFIG_SOURCE, configured))
                   if (source.get(name) or '').strip()]
            for name in _TOKEN_FILE_KEYS}
     out["config"] = "read" if readable else "unreadable"
+    files = []
+    for label, source in ((ENV_SOURCE, os.environ), (CONFIG_SOURCE, configured)):
+        for name in _TOKEN_FILE_KEYS:
+            value = (source.get(name) or '').strip()
+            if value:
+                state = _file_state(Path(value).expanduser())
+                if state != "ok":
+                    files.append({"key": name, "source": label, "state": state})
+    out["files"] = files
+    agent_file = (os.environ.get("QUIPU_AUTH_TOKEN_FILE") or "").strip()
+    out["agent_override"] = bool(agent_file) and managed_cli_path(agent_file)
     return out
 
 
@@ -545,23 +572,46 @@ def _known_quipu_bearers(root=None) -> tuple[bytes, ...]:
 TOKEN_FILE_REFUSAL = ("stats capture: REFUSED token-file masking: neither "
                       "QUIPU_AUTH_TOKEN_FILE nor QUIPU_TOKEN_FILE is set in the "
                       "environment or [env]; a token kept in a file is NOT masked")
+AGENT_OVERRIDE_REFUSAL = ("stats capture: REFUSED token-file masking: QUIPU_AUTH_TOKEN_FILE "
+                          "is this agent's own credential and [env] names no shared token "
+                          "file (QUIPU_AUTH_TOKEN_FILE or QUIPU_TOKEN_FILE); the shared "
+                          "token is NOT masked")
 
 
-def token_file_notice(sources: dict) -> str:
-    """One line when masking cannot cover a deployment token file; "" otherwise.
+def token_file_problems(sources) -> list[str]:
+    """One line per reason masking cannot cover a token file; [] when covered.
 
     With no key set anywhere the capture cannot know which file holds a token,
     so it refuses to claim masking, on every firing, rather than leave an
-    unmasked transcript in silence. Known values (QUIPU_AUTH_TOKEN,
-    ~/.config/quipu/token) and bearer-shaped output are still masked. An
-    unreadable config is said too: it hides [env] keys the operator set.
+    unmasked transcript in silence. A named file that is missing or unreadable,
+    and a per-agent credential with no shared key in [env], are refusals for
+    the same reason. Known values (QUIPU_AUTH_TOKEN, ~/.config/quipu/token) and
+    bearer-shaped output are still masked. An unreadable config is said too: it
+    hides [env] keys the operator set. A record that is not a dict proves nothing.
     """
+    if not isinstance(sources, dict):
+        return ["stats capture: token-file sources record unreadable; masking UNKNOWN"]
+    lines = []
     if sources.get("config") == "unreadable":
-        return ("stats capture: shantytown.toml unreadable; token files named in "
-                "[env] are NOT masked")
+        lines.append("stats capture: shantytown.toml unreadable; token files named in "
+                     "[env] are NOT masked")
     if not any(sources.get(name) for name in _TOKEN_FILE_KEYS):
-        return TOKEN_FILE_REFUSAL
-    return ""
+        lines.append(TOKEN_FILE_REFUSAL)
+    for entry in sources.get("files") or []:
+        if not isinstance(entry, dict):
+            continue
+        lines.append(f"stats capture: REFUSED token-file masking: {entry.get('key')} from "
+                     f"{entry.get('source')} names a file that is {entry.get('state')}; "
+                     f"the token it should hold is NOT masked")
+    if sources.get("agent_override") and CONFIG_SOURCE not in [
+            label for name in _TOKEN_FILE_KEYS for label in sources.get(name) or []]:
+        lines.append(AGENT_OVERRIDE_REFUSAL)
+    return lines
+
+
+def token_file_notice(sources: dict) -> str:
+    """The capture's stderr report: the problem lines joined, "" when covered."""
+    return "\n".join(token_file_problems(sources))
 
 
 def _record_token_sources(conn, agent: str, sources: dict, now: float) -> None:
@@ -571,15 +621,10 @@ def _record_token_sources(conn, agent: str, sources: dict, now: float) -> None:
 
 
 def token_file_missing(records: dict | None) -> list[str]:
-    """Agents whose last capture refused: no key in either source, or [env]
-    unreadable. An unparseable record counts too: it proves nothing."""
-    out = []
-    for agent, rec in (records or {}).items():
-        src = rec.get("sources")
-        if (not isinstance(src, dict) or src.get("config") == "unreadable"
-                or not any(src.get(name) for name in _TOKEN_FILE_KEYS)):
-            out.append(agent)
-    return sorted(out)
+    """Agents whose last capture refused masking for any reason
+    token_file_problems names. An unparseable record counts too."""
+    return sorted(agent for agent, rec in (records or {}).items()
+                  if token_file_problems(rec.get("sources")))
 
 
 def token_source_lines(records: dict | None) -> list[str]:
@@ -594,6 +639,12 @@ def token_source_lines(records: dict | None) -> list[str]:
                          for name in _TOKEN_FILE_KEYS)
         flag = "TOKEN-FILE" if agent in missing else "token-file"
         lines.append(f"{flag:11} {agent}: {said}; config {src.get('config', 'UNKNOWN')}")
+        for entry in src.get("files") or []:
+            if isinstance(entry, dict):
+                lines.append(f"{'':11} {agent}: {entry.get('key')} from {entry.get('source')} "
+                             f"names a file that is {entry.get('state')}")
+        if agent in missing and src.get("agent_override"):
+            lines.append(f"{'':11} {agent}: per-agent credential; [env] names no shared token file")
     return lines
 
 
@@ -1147,6 +1198,9 @@ def main(argv=None) -> int:
     #1 of aegis-5lwl): a broken stats layer must be invisible to the tool call
     it observes. Diagnostics go to stderr, which Claude Code surfaces in
     hook-error output without failing the call on exit 0."""
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args[:1] == ["masking-refusals"]:
+        return _masking_refusals_main(args[1:])
     try:
         import argparse
         ap = argparse.ArgumentParser(prog="shantytown.stats")
@@ -1168,6 +1222,34 @@ def main(argv=None) -> int:
         print(f"stats capture (fail-open, tool call unaffected): "
               f"{type(e).__name__}: {e}", file=sys.stderr)
     return 0
+
+
+def _masking_refusals_main(argv) -> int:
+    """`python -m shantytown.stats masking-refusals --root <shanty>`.
+
+    The gate a transcript-derived transfer off the host asks first: exit 0 when
+    every recorded capture masked its token files, 1 naming each agent whose
+    last capture refused, 2 when nothing proves it either way. The opposite of
+    capture's contract on purpose: here an error must stop the transfer.
+    """
+    try:
+        import argparse
+        ap = argparse.ArgumentParser(prog="shantytown.stats masking-refusals")
+        ap.add_argument("--root", required=True)
+        a = ap.parse_args(argv)
+        records = recorded_token_sources(Path(a.root))
+        if records is None:
+            print("masking UNKNOWN: no capture has recorded its token-file sources")
+            return 2
+        refused = token_file_missing(records)
+        for agent in refused:
+            print(f"masking REFUSED for {agent}")
+        return 1 if refused else 0
+    except SystemExit:
+        return 2
+    except Exception as e:  # noqa: BLE001 -- any doubt stops the transfer
+        print(f"masking UNKNOWN: {type(e).__name__}")
+        return 2
 
 
 # --- is the capture actually WIRED? (aegis-u5u98) ---------------------------

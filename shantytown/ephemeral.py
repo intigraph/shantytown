@@ -5533,13 +5533,35 @@ def _git(*args, cwd=None) -> subprocess.CompletedProcess:
                           timeout=_push_timeout() if "push" in args else 60)
 
 
+PREPUSH_LINT_TIMEOUT_ENV = "SHANTY_PREPUSH_LINT_TIMEOUT"
+# The name this budget had before it was neutral. Read only so that a host
+# still setting it is told the new name instead of silently losing its budget;
+# drop it once deployments have renamed the key.
+_LEGACY_PREPUSH_LINT_TIMEOUT_ENV = "AEGIS_PREPUSH_LINT_TIMEOUT"
+_legacy_timeout_noticed = False
+
+
+def _declared_prepush_timeout():
+    """The declared hook budget; the old name is honoured, with one notice."""
+    global _legacy_timeout_noticed
+    declared = os.environ.get(PREPUSH_LINT_TIMEOUT_ENV)
+    legacy = os.environ.get(_LEGACY_PREPUSH_LINT_TIMEOUT_ENV)
+    if legacy is not None and not _legacy_timeout_noticed:
+        _legacy_timeout_noticed = True
+        what = "ignored, the new name is set" if declared is not None else "honoured for now"
+        print(f"notice: {_LEGACY_PREPUSH_LINT_TIMEOUT_ENV} is renamed "
+              f"{PREPUSH_LINT_TIMEOUT_ENV} ({what}); set {PREPUSH_LINT_TIMEOUT_ENV} instead",
+              file=sys.stderr)
+    if declared is None:
+        declared = legacy
+    return "120" if declared is None else declared
+
+
 def _push_timeout():
     # Match repo push's hook allowance; a declared hook budget also needs time
     # for transport. Never shorten a hook or disable it to fit the old 60s cap.
     from .workspace import DEFAULT_PUSH_TIMEOUT
-    # The variable once carried one deployment's name; the deployment's own
-    # pre-push hook budget is now declared as SHANTY_PREPUSH_LINT_TIMEOUT.
-    declared = os.environ.get("SHANTY_PREPUSH_LINT_TIMEOUT", "120")
+    declared = _declared_prepush_timeout()
     value = int(declared)
     if not 1 <= value <= 3540:
         raise ValueError("pre-push lint timeout must be between 1 and 3540 seconds")

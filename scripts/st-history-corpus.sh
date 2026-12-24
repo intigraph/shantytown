@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # st-history-corpus.sh — project the scrubbed transcript archive into an
-# INDEXABLE corpus for bobbin (aegis-xfmon3 slice 2).
+# INDEXABLE corpus for bobbin.
 #
 # WHY A PROJECTION RATHER THAN INDEXING THE JSONL. The scrubbed derivative is
 # 967 MB of raw harness jsonl across two incompatible schemas. bobbin's existing
@@ -11,7 +11,7 @@
 # already lives, and lets bobbin index a directory of text files the way it
 # already indexes several.
 #
-# SCOPE IS wu's CAPACITY/RELEVANCE RULING (aegis-oeswpq): dialogue,
+# SCOPE IS wu's CAPACITY/RELEVANCE RULING: dialogue,
 # reasoning when plaintext exists, and tool INVOCATIONS — never tool RESULTS.
 # This exclusion is also a security boundary: arbitrary credentials may appear
 # in tool results without matching a known token pattern. Keep it independently
@@ -141,7 +141,21 @@ chmod -R go-rwx "$OUT" 2>/dev/null || true
 # The default remains local-only.  The host timer opts in with an explicit
 # destination after the scrubbed projection has completed, so raw harness JSONL
 # and tool results can never enter the published corpus.
+#
+# A capture that REFUSED token masking left a transcript with a token in it, and
+# the scrubbed archive is built from those transcripts. Such a copy never leaves
+# the host: ask the capture's own record first, and skip the sync, loudly, when
+# any agent's last capture refused or nothing proves masking either way.
 if [ -n "${ST_HISTORY_CORPUS_SYNC_DEST:-}" ]; then
+    stats_root="${SHANTY_ROOT:-$HOME/gt/shantytown/.shanty}"
+    source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    verdict=$(PYTHONPATH="$source_dir${PYTHONPATH:+:$PYTHONPATH}" \
+        python3 -m shantytown.stats masking-refusals --root "$stats_root" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "corpus: sync to $ST_HISTORY_CORPUS_SYNC_DEST SKIPPED: $(printf '%s' "$verdict" | tr '\n' ';') (see st ops hooks check)" >&2
+        exit 1
+    fi
     rsync -a --delete --chmod=Du=rwx,Dgo=,Fu=rw,Fgo= \
         "$OUT/" "$ST_HISTORY_CORPUS_SYNC_DEST/"
     echo "corpus: synced projected records -> $ST_HISTORY_CORPUS_SYNC_DEST"

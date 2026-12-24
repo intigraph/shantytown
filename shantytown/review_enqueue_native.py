@@ -119,8 +119,11 @@ def checked_attempt(request, root):
     cfg, error = config.load_or_default(Path(root))
     if error or not cfg.ephemeral.review_enqueue_enabled:
         raise IdentityError('native Action configuration absent, off or unproved')
-    controller_ready(controller_policy_path(cfg.ephemeral.review_enqueue_controller_policy,
-                                            {**os.environ, **cfg.env}))
+    # A config without [env] (older loaders, test doubles) keeps the policy
+    # lookup it had before [env] could name the path.
+    env = getattr(cfg, 'env', None) or {}
+    configured = getattr(cfg.ephemeral, 'review_enqueue_controller_policy', '')
+    controller_ready(controller_policy_path(configured, {**os.environ, **env}))
     with custody.Store(root) as store:
         intent = store.read(request['intent'])
     if (intent is None or intent['state'] != 'attempting'

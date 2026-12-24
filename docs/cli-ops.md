@@ -153,11 +153,18 @@ Transcript redaction masks `QUIPU_AUTH_TOKEN`, `~/.config/quipu/token` and every
 file named by `QUIPU_AUTH_TOKEN_FILE` or `QUIPU_TOKEN_FILE`, read from both the
 process environment and `[env]` in `<root>/shantytown.toml`, so a shared file
 stays masked when an agent's own credential overrides the variable. No other
-path is built in: a token file at any other location is not masked. When neither
-key is set anywhere, the capture hook prints one refusal line on every firing,
-and `st ops hooks check` names the agent (`TOKEN-FILE`) and exits 1. The check
-reads back, per agent, which source supplied each key, as the capture last saw
-it; it shows key names and sources, never paths or values.
+path is built in: a token file at any other location is not masked. The capture
+hook prints one `REFUSED token-file masking` line, on every firing, for each case
+masking cannot cover: neither key set anywhere; a named file that is missing or
+unreadable; and an agent whose `QUIPU_AUTH_TOKEN_FILE` is its own per-agent
+credential while `[env]` names no shared token file. `st ops hooks check` then
+names the agent (`TOKEN-FILE`), lists the reason, and exits 1. The check reads
+back, per agent, which source supplied each key, as the capture last saw it; it
+shows key names, sources and file states, never paths or values.
+`python -m shantytown.stats masking-refusals --root <root>` asks the same record
+(exit 0 covered, 1 names refused agents, 2 unknown); `scripts/st-history-corpus.sh`
+asks it before syncing to `ST_HISTORY_CORPUS_SYNC_DEST` and, unless it exits 0,
+skips the transfer off the host and says so.
 
 ### Lead mini lifecycle
 
