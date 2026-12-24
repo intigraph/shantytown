@@ -164,6 +164,28 @@ def test_any_unknown_source_publishes_partial_census(tmp_path, over):
     assert data["complete"] is False and data["timestamp"] == NOW + 300
 
 
+def test_an_unexpected_failure_logs_its_message_once_bounded_and_masked(tmp_path):
+    def refused():
+        raise RuntimeError("br ready failed: push read UNKNOWN [reason=proof_budget]\n"
+                           "Authorization: Bearer abc123short\n" + "x" * 900)
+
+    out = tmp_path / "velocity.json"
+    msg = cv.tend_callback(tmp_path, out, _sources(ready_rows=refused), now=NOW)
+    assert msg.startswith("census PARTIAL (RuntimeError: br ready failed: push read UNKNOWN "
+                          "[reason=proof_budget]"), msg
+    assert "abc123short" not in msg and "\n" not in msg and len(msg) < 400
+    data = json.loads(out.read_text())
+    assert data["complete"] is False and "abc123short" not in data["why"]
+
+
+def test_a_failure_without_a_message_still_names_its_type(tmp_path):
+    def silent():
+        raise RuntimeError
+
+    msg = cv.tend_callback(tmp_path, tmp_path / "v.json", _sources(lanes=silent), now=NOW)
+    assert msg.startswith("census PARTIAL (RuntimeError)"), msg
+
+
 def test_partial_pass_does_not_touch_idle_clock(tmp_path):
     out = tmp_path / "velocity.json"
     cv.tend_callback(tmp_path, out, _sources(), now=NOW)
