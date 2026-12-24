@@ -7,6 +7,7 @@ board snapshot and the forge are substituted.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 from types import SimpleNamespace
@@ -79,8 +80,9 @@ class World:
 
     def tend(self):
         lead = SimpleNamespace(name="lead-a", role="lead", retired=False,
+                               pane="%7", harness="codex",
                                effective_roles=lambda: ("lead",))
-        cli._crew_velocity(SimpleNamespace(root=str(self.root)), self.cfg, [lead], None,
+        cli._crew_velocity(SimpleNamespace(root=str(self.root)), self.cfg, [lead], self.panes,
                            {"base": object()},
                            {"base": SimpleNamespace(max_agents=7, signal_lost=False)})
         return json.loads((self.root / "v.json").read_text())
@@ -108,6 +110,57 @@ def test_crew_dispatch_at_15_holds_the_page_until_after_35(world):
     assert world.at(21).idle() == 360
     assert world.at(35).idle() == 1200 <= PAGE_AFTER
     assert world.at(36).idle() == 1260 > PAGE_AFTER
+
+
+CODEX_IDLE = "\u203a Ask Codex to do anything\n  model default \u00b7 ~/work\n  ? for shortcuts"
+CODEX_WAIT = ("\u2022 Waiting for background terminal (19m 52s \u2022 esc to interrupt) \u00b7 1 background t\u2026\n"
+              "  \u2514 deploy --watch\n\n") + CODEX_IDLE
+CLAUDE_TURN = "\u273b Working\u2026 (4m 2s \u00b7 esc to interrupt)\n\u276f\u00a0\n"
+SHELL_LEFT = "\u273b Crunched for 7m 56s \u00b7 1 shell still running\n\u276f\u00a0\n"
+
+
+@pytest.mark.parametrize("screen", [CODEX_WAIT, CLAUDE_TURN])
+def test_a_running_turn_is_not_idle_and_the_clock_starts_when_it_ends(world, screen):
+    assert world.at(0).idle() == 0
+    world.panes.screen = screen
+    for minute in (5, 21, 90):
+        assert world.at(minute).idle() == 0
+    world.panes.screen = CODEX_IDLE
+    assert world.at(95).idle() == 0
+    assert world.at(115).idle() == 1200 <= PAGE_AFTER
+    assert world.at(116).idle() == 1260 > PAGE_AFTER
+
+
+@pytest.mark.parametrize("screen", [
+    CODEX_IDLE, "", "$ ",
+    # An agent talking about a turn, far above its composer, is not in one.
+    "the pane said esc to interrupt\n" + "prose\n" * 40 + CODEX_IDLE])
+def test_an_idle_lead_still_pages(world, screen):
+    world.panes.screen = screen
+    assert world.at(0).idle() == 0
+    assert world.at(21).idle() == 1260 > PAGE_AFTER
+
+
+@pytest.mark.parametrize("source", ["screen", "codex daemon"])
+def test_a_command_left_running_holds_the_page_for_one_hour_only(world, monkeypatch, source):
+    from shantytown import codex_shells
+    monkeypatch.setattr(codex_shells, "count", lambda *a, **k: 1 if source != "screen" else 0)
+    world.panes.screen = SHELL_LEFT if source == "screen" else CODEX_IDLE
+    assert world.at(0).idle() == 0
+    assert world.at(21).idle() == 0
+    assert world.at(59).idle() == 0
+    assert world.at(60).idle() == 3600 > PAGE_AFTER
+
+
+@pytest.mark.parametrize("damage", ["down", "unreadable"])
+def test_an_unread_pane_is_not_proof_of_work(world, monkeypatch, damage):
+    def failed(*a, **k):
+        raise OSError("no terminal")
+    world.panes.screen = CODEX_WAIT
+    monkeypatch.setattr(world.panes, *(("exists", lambda pane: False) if damage == "down"
+                                       else ("capture", failed)))
+    assert world.at(0).idle() == 0
+    assert world.at(21).idle() == 1260 > PAGE_AFTER
 
 
 def test_no_dispatch_pages_after_20(world):
@@ -235,10 +288,90 @@ def test_unreadable_dispatch_evidence_is_unknown_not_idle(world, damage):
     assert census["complete"] is False and "dispatch receipt" in census["why"]
 
 
+@pytest.mark.parametrize("proof", [
+    {"assignment": "assigned"},
+    {"submission": True},
+    {"submission": {"kind": "other", "at": NOW + 900}},
+    {"submission": {"kind": "adapter-exact-body"}},
+    {"submission": {"kind": "adapter-exact-body", "at": True}},
+    {"submission": {"kind": "adapter-exact-body", "at": float("nan")}},
+])
+def test_assigned_state_requires_both_proofs(world, proof):
+    world.at(0).idle()
+    world.at(15).go()
+    _rewrite(**proof)(*world.receipt())
+    assert world.at(21).tend()["complete"] is False
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_failed_scan_invalidates_census(world, monkeypatch, partial):
+    world.at(0).idle()
+    world.at(15).go()
+    scan = cv.os.scandir
+    receipt, _ = world.receipt()
+
+    def interrupted():
+        yield receipt
+        raise OSError("scan interrupted")
+
+    def denied(path):
+        if path == world.ledger:
+            if partial:
+                return nullcontext(interrupted())
+            raise PermissionError("cannot list receipts")
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cv.os, "scandir", denied)
+        census = world.at(21).tend()
+    assert census["complete"] is False and "dispatch receipt" in census["why"]
+    assert world.at(22).idle() == 420
+
+
+@pytest.mark.parametrize("field, value", [
+    ("receipt", "0" * 32),
+    ("revision", None),
+    ("revision", True),
+    ("revision", "3"),
+    ("revision", 3.0),
+    ("revision", 0),
+])
+def test_invalid_assignment_proof_is_unknown(world, field, value):
+    world.at(0).idle()
+    world.at(15).go()
+    path, row = world.receipt()
+    row["assignment"][field] = value
+    path.write_text(json.dumps(row))
+    assert world.at(21).tend()["complete"] is False
+
+
+def test_assignment_must_advance_the_receipt_revision(world):
+    world.at(0).idle()
+    world.at(15).go()
+    path, row = world.receipt()
+    row["assignment"]["revision"] = row["revision"]
+    path.write_text(json.dumps(row))
+    assert world.at(21).tend()["complete"] is False
+
+
 def test_ledger_past_its_bound_is_unknown(world, monkeypatch):
     world.at(15).go()
     monkeypatch.setattr(cv, "RECEIPT_LIMIT", 0)
     assert world.at(21).tend()["complete"] is False
+
+
+def test_ledger_scan_stops_at_first_excess_receipt(world, monkeypatch):
+    world.at(15).go()
+    path, _ = world.receipt()
+
+    def entries():
+        yield path
+        pytest.fail("read past the first excess receipt")
+
+    monkeypatch.setattr(cv, "RECEIPT_LIMIT", 0)
+    monkeypatch.setattr(cv.os, "scandir", lambda path: nullcontext(entries()))
+    with pytest.raises(cv.Unknown, match="dispatch receipt"):
+        cv.crew_dispatches(world.root)
 
 
 # ---------------------------------------------------------------- preserved behaviour

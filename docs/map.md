@@ -77,6 +77,8 @@ every chapter; this page routes by task.
 
 [Release checksums](releases.md), [PyPI publishing](pypi-publishing.md) and
 the [repository share](repository-share.md) describe what a release publishes.
+[Running the test suite on a Mac](test-suite-macos.md) gives the runtime
+directory, worker count and known results for a macOS run.
 
 ## Evidence records
 

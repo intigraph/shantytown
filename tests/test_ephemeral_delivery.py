@@ -727,6 +727,63 @@ def test_one_torn_frame_while_the_box_fills_does_not_refuse_the_job(at):
     assert ok and pane.submits == 1, why
 
 
+def _freeze(pane, first, looks, show):
+    """From look `first`, show the same half-drawn screen for `looks` looks, then the real one."""
+    real = pane.capture
+
+    def capture():
+        screen = real()
+        return show(screen) if first <= pane.looks < first + looks else screen
+    pane.capture = capture
+
+
+def _cut_label(screen):
+    """The frame Claude Code 2.1.358 leaves between two writes: the row that ends
+    inside a wrapped paste label is drawn, the row with "lines]" is not."""
+    above = screen.rsplit(f"{FG}❯", 1)[0]
+    return (above + f"{FG}❯\xa0\x1b[39mline 0: do the job's acceptance criteria.[Pasted text #15 +7\n"
+            + "\n" + BORDER + "\n  auto mode on\n")
+
+
+def _no_box(screen):
+    return screen.rsplit(f"{FG}❯", 1)[0]
+
+
+@pytest.mark.parametrize("show, state", [(_cut_label, eph.FOREIGN), (_no_box, eph.UNSEEN)])
+def test_a_redraw_that_stands_still_for_many_seconds_does_not_refuse_the_job(show, state):
+    """A launch on a host at load 97 was refused for its own half-drawn label."""
+    pane = FillingPane()
+    _freeze(pane, 3, 50, show)                  # ~20s at the shipped look interval
+    states = []
+    real = pane.capture
+    pane.capture = lambda: states.append(eph.box_state(s := real(), _job(n_lines=8))) or s
+    ok, why = _deliver(pane, _job(n_lines=8), show_looks=4)
+    assert states.count(state) == 50            # the frozen frame is judged as in the refusal
+    assert ok and pane.submits == 1, why
+
+
+@pytest.mark.parametrize("show, said", [
+    (_cut_label, "first foreign row: \"line 0: do the job's acceptance criteria.[Pasted text #15 +7\""),
+    (_no_box, "never showed in the composer (unseen)")])
+def test_a_redraw_that_never_finishes_still_gets_no_enter(show, said):
+    pane = FillingPane()
+    _freeze(pane, 3, 10_000, show)
+    ok, why = _deliver(pane, _job(n_lines=8), show_looks=4)
+    assert not ok and pane.submits == 0
+    assert said in why
+    assert pane.looks < 4 + eph.GROW_LOOKS      # ends at the stall limit, before the cap
+
+
+def test_an_agent_that_exits_while_the_box_is_waited_on_ends_the_wait():
+    pane = FillingPane()
+    pane.fg = "zsh"
+    _freeze(pane, 3, 10_000, _no_box)
+    ok, why = _deliver(pane, _job(n_lines=8), show_looks=4)
+    assert not ok and pane.submits == 0
+    assert "exited to the shell" in why
+    assert pane.looks <= 6
+
+
 def test_foreign_text_that_stays_while_the_box_fills_gets_no_enter():
     pane = FillingPane()
     real = pane.capture

@@ -227,7 +227,11 @@ def unreadable_blocks(process):
     use is checked first; unreadable ownership still blocks in the caller.
     Versioned Python interpreters execute crew scripts too.
     """
-    exe = process_exe(process)
+    return crew_tool(process_exe(process))
+
+
+def crew_tool(exe):
+    """An executable that identifies crew work; shared with the macOS probe."""
     if exe is None:
         return False
     name = exe.name
@@ -244,6 +248,11 @@ def process_links(process):
 def in_use(path, proc=Path('/proc')):
     """Check owned processes; unreadable state blocks only identified crew tools."""
     if not proc.is_dir():
+        # macOS has no procfs, so every ended job's worktree read as unknown
+        # and none was ever removed there. Ask the kernel through libproc.
+        if proc == Path('/proc') and sys.platform == 'darwin':
+            from .macos_processes import in_use as macos_in_use
+            return macos_in_use(path)
         return None
     unknown = False
     manager = user_manager_pid()
@@ -289,6 +298,29 @@ def ignored_directories(tree, run=git):
     for rel in result.stdout.split('\0'):
         p = tree / rel.rstrip('/')
         if not rel or not derived(p) or not real_directory(p) or not inside(p, tree) or p == tree:
+            continue
+        tracked = run('-C', tree, 'ls-files', '-z', '--', str(p.relative_to(tree)))
+        if tracked.returncode or tracked.stdout:
+            continue
+        yield p
+
+
+# What job_validation puts in `.work/validation-*`: clones of a committed head
+# and their receipts.
+VALIDATION_PARTS = {'source', 'base', 'candidate-receipts', 'base-receipts'}
+
+
+def validation_copies(tree, run=git):
+    """Copies that a validation killed midway left behind, build output included.
+
+    The validation removes its own copy when it ends. Git lists an ignored
+    `.work/` as one entry, so `ignored_directories` never names them. A folder
+    that holds anything else, or a tracked file, is not one of ours."""
+    parent = tree / '.work'
+    if not real_directory(parent):
+        return
+    for p in sorted(parent.glob('validation-*')):
+        if not real_directory(p) or not {e.name for e in p.iterdir()} <= VALIDATION_PARTS:
             continue
         tracked = run('-C', tree, 'ls-files', '-z', '--', str(p.relative_to(tree)))
         if tracked.returncode or tracked.stdout:
@@ -586,6 +618,8 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     candidates.extend((p, 'ignored build output')
                                       for p in ignored_directories(tree, run)
                                       if tree not in blocked or held_rebuildable(p))
+                    if trigger in ENDED:
+                        candidates.extend((p, 'validation copy') for p in validation_copies(tree, run))
                 except ValueError as error:
                     # One unreadable inventory must not stop other trees.
                     rows.append(dict(path=str(tree), bytes=0, reason=str(error)))

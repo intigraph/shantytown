@@ -483,6 +483,12 @@ class Config:
     accounts: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
     hygiene: HygienePolicy = field(default_factory=HygienePolicy)
+    # [checkouts] roots: the directories that hold this host's shared checkouts,
+    # searched in order for a bare repository name. Empty means $GT_ROOT (~/gt),
+    # the only place a bare name could resolve before this key existed: a host
+    # that kept its checkouts elsewhere had every queued or recruited job
+    # without --checkout dropped for "resolved no local checkout".
+    checkout_roots: tuple[str, ...] = ()
     # [env] — this deployment's plumbing, folded in from env.json (aegis-8calr).
     # KEYS ARE NOT VALIDATED, deliberately, and it is the one table here that
     # isn't: the set is open by construction (a deployment's own guard path, a
@@ -734,7 +740,7 @@ _TOP_KEYS = {"capture", "triage", "agents", "startup", "modes", "hibernate", "ad
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "velocity", "memory",
              "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene", "operator",
-             "directives"}
+             "directives", "checkouts"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -919,6 +925,7 @@ def _resolve(data: dict, path: Path) -> Config:
     except ValueError as error:
         raise ConfigError(f"{path}: {error}") from error
     return Config(capture=_capture_policy(path, data, capture_levels),
+                  checkout_roots=_checkout_roots(path, _table(path, data, "checkouts")),
                   hygiene=hygiene, **frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
                   publication_public_forgejo_repos=tuple(value.lower() for value in public_forgejo),
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
@@ -976,6 +983,19 @@ def _resolve(data: dict, path: Path) -> Config:
 
 
 INBOX_STORES = ("seed", "message-graph")
+
+
+def _checkout_roots(path: Path, tbl: dict) -> tuple[str, ...]:
+    _refuse_unknown(path, "checkouts", tbl, {"roots"})
+    roots = tbl.get("roots", [])
+    # A relative root would resolve against whatever directory the command
+    # runs from, which is the cwd-relative bare name this resolver refuses.
+    if (not isinstance(roots, list)
+            or any(not isinstance(r, str) or not r.strip()
+                   or not Path(r).expanduser().is_absolute() for r in roots)):
+        raise ConfigError(f"{path}: checkouts.roots must be a list of absolute paths "
+                          "(~ is expanded)")
+    return tuple(dict.fromkeys(roots))
 
 
 def _escalation(path: Path, tbl: dict) -> str | None:

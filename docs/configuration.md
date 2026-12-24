@@ -69,6 +69,7 @@ for the restrictions.
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
 | `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew repository as `host/owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it requires a child-aware backend and an exact `accepted_scope` entry. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
+| `[checkouts]` | `roots`: the absolute directories that hold shared checkouts, searched in order for a bare repository name. Empty means `$GT_ROOT` (`~/gt`) | [Shared checkout roots](#shared-checkout-roots) below |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[directives.<key>]` | operator directives bound to a compliance check (`excerpt`, `check`, `action`); one without `check` is reported UNCHECKED | [Directive compliance](cli-supervision.md#directive-compliance) |
 | `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
@@ -1031,6 +1032,27 @@ port; GitHub-only remotes do not meet the policy. No host is guessed from a URL'
 name. With remotes present and no configured hosts, classification is UNKNOWN.
 Exemptions are globs against absolute paths; they are not read from dotfiles.
 
+### Shared checkout roots
+
+```toml
+[checkouts]
+roots = ["~/src", "/srv/checkouts"]
+```
+
+A bare repository name (`--repo owner/name` on a queued or recruited job,
+`st repo worktree name`) resolves to a shared checkout under these directories,
+searched in order. In each root, `<name>` wins when it carries its own `.git`
+marker, then `<name>-src`; the first root that has either is used. A name found in
+no root resolves to the first root's `<name>`, which then refuses as "resolved no
+local checkout" unless `--checkout` names one. Each root must be absolute (`~` is
+expanded); a relative root is refused because a bare name never resolves against
+the current directory. Job worktrees are cut beside the checkout, so the cleanup
+sweeps also scan these roots.
+
+Absent or empty, the only root is `$GT_ROOT` (default `~/gt`), as before. The
+list replaces that default rather than adding to it: list `$GT_ROOT`'s directory
+too if some checkouts stay there.
+
 ## Velocity census (`[velocity]`)
 
 Off unless `census` is set. On the fleet owner host, every tend pass reads one
@@ -1045,15 +1067,26 @@ rather than alerting on a number nobody could read. The idle clock only
 advances on complete passes.
 
 A lead's idle clock restarts on an empty ready queue, a live ephemeral job, a
-new ephemeral spawn, or a crew dispatch. A crew dispatch is an `st go` whose
+new ephemeral spawn, a crew dispatch, or a turn running in the lead's own pane.
+A turn that waits for a deploy or another long command is a running turn. A
+command that outlives its turn reports zero for up to one hour and does not
+restart the clock, so a forgotten watcher cannot hide an idle lead. A pane that
+is down or cannot be read is not proof of work, and the clock keeps running.
+Each pass reads the pane once, so a turn that starts and ends between two passes
+is not seen. A lead who works only in such short turns can still be reported idle.
+
+A crew dispatch is an `st go` whose
 receipt in `dispatch-receipts/` reached `assigned`, with that lead as sender and
 somebody else as recipient. It counts from the time the receipt was created, so
 a replay or a late reconciliation does not move it. Messages, dry runs,
 unverified sends, uncertain claims and sending an item again to its last
 recipient do not count. Crew dispatches do not change the lane utilization rows.
 
-An empty receipt directory means nothing was dispatched. A missing directory or
-an unreadable receipt makes the census incomplete. The directory appears with
+A readable, empty receipt directory means nothing was dispatched. A missing
+directory, a failed scan or an unreadable receipt makes the census incomplete.
+An assigned receipt must record an observed submission and an assignment
+proof naming that receipt with a newer integer revision. Invalid proof also
+makes the census incomplete. The directory appears with
 the first `st go` on a `files` or `seeds` board; other backends write no
 receipts, so their census stays incomplete. Two kinds of handoff leave no
 receipt here and are not counted: an assignee set without `st go`, and a

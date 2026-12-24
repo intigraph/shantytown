@@ -558,13 +558,32 @@ no in-flight mutation is interrupted to enforce a wall-clock deadline.
 An operator-stop notice whose delivery is uncertain (send raised, or a pass
 died mid-send) is first read back from the keyed inbox. If that does not prove
 delivery, the notice is resent once per pass, after the pass's first-time
-notices have used the budget. Each stop generation gets at most three resends,
-and the least recently attempted notice goes first. The attempts persist in
-`stranded-work/notice-intents.json`. Once the bound is reached, the notice is
-only read back. Work is never released while its notice is UNKNOWN. After each
-pass the sweep logs `stranded-owner delivery_s=… release_s=… sends=…`, so
-delivery and release latency can be told apart from census cost in the
-sweep's `wall_s`.
+notices have used the budget. Each stop generation gets at most three sends in
+total, the first one included, and the least recently attempted notice goes
+first. The attempts persist in `stranded-work/notice-intents.json` across
+restarts. Once the bound is reached, the notice is only read back. Work is
+never released while its notice is UNKNOWN.
+
+Read-backs do not use the time for sends and releases. Each kind of work stops
+starting new calls at its own limit, and a call in flight may finish:
+
+| Work in one pass | Starts no new call after | Count limit |
+|---|---|---|
+| Read-backs of earlier releases with an unknown outcome | 30 s | 20 |
+| Read-backs of uncertain notices | 60 s | 20 |
+| Operator-stop notices (first sends and resends) and releases | 60 s | 10 notices, 40 releases |
+
+The last remote call of these three kinds therefore starts within 150 seconds
+of the start of this step, plus the overrun of one read of each kind. The board
+census before this step is not part of that time. The least recently read entry
+goes first, so calls that keep failing cannot hide the others. A notice that got
+no read-back in a pass is not resent in that pass.
+
+After each pass the sweep logs `stranded-owner delivery_s=… readback_s=…
+reconcile_s=… release_s=… sends=… readbacks=… readbacks_deferred=…
+retries_deferred=…`. `delivery_s` covers sends only; notice read-backs are in
+`readback_s` and release read-backs in `reconcile_s`. These figures separate
+delivery and release latency from census cost in the sweep's `wall_s`.
 
 Idle crew wakes run on every fleet-owner tend pass, even when optional sweeps
 rotate. A claimed wake item remains the retry target while the pane stays idle,

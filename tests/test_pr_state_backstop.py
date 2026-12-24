@@ -578,11 +578,12 @@ def test_a_lifted_label_does_not_wait_for_the_day_to_end(drain):
 def test_forgejo_proves_the_condition_through_its_own_api(drain, monkeypatch, capsys, cls, facts, states, spawns):
     drain.pr.update(facts, author_association=None)
 
-    def api(path, *args):
+    def api(path, *args, counted=False):
         if path == "repos/o/n/pulls/7":
             return drain.pr
-        if "/status" in path:
-            return dict(sha=HEAD, statuses=[dict(id=1, context="test", state=states)])
+        if "/statuses?" in path and counted:
+            return [dict(id=1, context="test", status=states,
+                         url="https://forge.example/statuses/" + HEAD)], 1
         if path == "repos/o/n/branches/main":
             return dict(name="main", protected=True, enable_status_check=True, status_check_contexts=["te*"])
         if "/comments" in path:

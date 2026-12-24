@@ -75,4 +75,7 @@ def run(raw, hook):
 
 
 if __name__ == '__main__':
+    # Nobody waits for the archive. At normal priority it took CPU time from the
+    # agents on the same host; capture and scrub inherit this value.
+    os.nice(10)
     sys.exit(run(Path(sys.argv[1]), sys.argv[2]))

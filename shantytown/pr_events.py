@@ -53,6 +53,13 @@ LANDING_UNKNOWN = "landing-unknown"
 # An operator hold met an event that was already pending. It settles nothing; it
 # stops the PENDING_TTL_S clock, so time spent held never expires a landing.
 MERGE_HELD = "merge-held"
+# The merge gate wants an approval, and this head's review step is already
+# settled or offered, so the merge event waits for the verdict. It settles
+# nothing and stops the pending clock. Without this record the wait was silent:
+# an unarmed green PR had no line anywhere that said what it was waiting for.
+REVIEW_AWAITED = "review-awaited"
+# The labels that keep a PR from being armed or queued.
+HOLD_LABELS = frozenset({"hold", "do-not-merge"})
 # A head red only on a title the PR has since fixed: no job can clear it, the
 # next edited/synchronize event does (see pr_title_fixed).
 TITLE_FIXED = "title-fixed-awaiting-event"
@@ -802,12 +809,48 @@ def first_refused(root, after: dict[str, float] | None = None) -> dict[str, floa
     wait of the attempt before it, and expire at its first hold."""
     out: dict[str, float] = {}
     for r in _ledger(root):
-        if r.get("outcome") == MERGE_HELD:
+        if r.get("outcome") in (MERGE_HELD, REVIEW_AWAITED):
             out.pop(r["event_id"], None)
         if (r.get("outcome") in {"refused", "arm-unverified"} and isinstance(r.get("at"), (int, float))
                 and r["at"] > (after or {}).get(r["event_id"], float("-inf"))):
             out.setdefault(r["event_id"], r["at"])
     return out
+
+
+def review_waits(root) -> dict[str, str]:
+    """event_id -> the newest recorded reason a merge event waits for a review."""
+    return {r["event_id"]: r.get("detail", "") for r in _ledger(root)
+            if r.get("outcome") == REVIEW_AWAITED}
+
+
+def hold_seconds(rows: list, start: float, end: float) -> float:
+    """Seconds between start and end that the PR carried a hold label, from the
+    forge's issue events. The history is read, not the label as it is now: a
+    hold that ended between two drains still held the PR. A malformed row
+    raises ValueError, since it may be the hold."""
+    changes = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("event"), str):
+            raise ValueError("issue event is malformed")
+        if row["event"] not in ("labeled", "unlabeled"):
+            continue
+        name = (row.get("label") or {}).get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("label event names no label")
+        if name.casefold() not in HOLD_LABELS:
+            continue
+        stamp = row.get("created_at")
+        at = datetime.fromisoformat(stamp.replace("Z", "+00:00")) if isinstance(stamp, str) else None
+        if at is None or at.tzinfo is None:
+            raise ValueError("label event has no timestamp")
+        changes.append((at.timestamp(), row["event"], name.casefold()))
+    total, since, on = 0.0, 0.0, set()
+    for at, kind, name in [*sorted(changes, key=lambda c: c[0]), (end, "end", "")]:
+        if on:
+            total += max(0.0, min(at, end) - max(since, start))
+        since = at
+        (on.add if kind == "labeled" else on.discard)(name)
+    return total
 
 
 def malformed_seen(root) -> set[str]:
@@ -999,6 +1042,22 @@ def armed_reopens(settled: dict, repairs: list[dict], events: list[dict]) -> set
         elif ev["job"] == "task" and ev["reason"] == "ci-red" and detail == ARMED_HOLD:
             out.add(ev["event_id"])
     return out
+
+
+def completed_review_heads(records):
+    """Deduplicate work only. A job report cannot authorize a merge."""
+    approved, challenged = set(), set()
+    for rec in records:
+        result = rec.get("result")
+        if (rec.get("job") != "review" or not isinstance(result, dict)
+                or not rec.get("repo") or not rec.get("pr") or not rec.get("head")):
+            continue
+        key = (scope(rec), rec["head"])
+        if result.get("verdict") == "request-changes":
+            challenged.add(key)
+        elif rec.get("state") == "done" and result.get("verdict") == "approve":
+            approved.add(key)
+    return approved - challenged
 
 
 def change_requests(records):

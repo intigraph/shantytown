@@ -13,9 +13,13 @@ name: Hold gate
 # merge_group: the queue builds a temporary branch
 # gh-readonly-queue/<base>/pr-<N>-<sha>. The job reads the base branch's merge
 # queue, finds the entry whose head commit is this group's head (it must be PR
-# N), and checks that entry plus every entry ahead of it (a batched group
-# carries them). Commit subjects are never trusted to name the members. Any
-# incomplete or inconsistent answer fails the group.
+# N), and takes the group's members from its content: every first-parent
+# commit between the group's base and its head must be the head of exactly one
+# queue entry, and those entries are the PRs checked. Queue positions are not
+# trusted to name members: a group built alone on main once failed because an
+# entry listed ahead of it had no head commit, though nothing of that entry was
+# in the group. Commit subjects are never trusted either. Any incomplete or
+# inconsistent answer fails the group.
 #
 # A hold added after the group's run has already passed is not caught here;
 # hold-dequeue.yml removes the PR from the queue and disarms auto-merge when the
@@ -53,6 +57,7 @@ jobs:
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
           QUEUE_BASE_REF: ${{ github.event.merge_group.base_ref }}
           QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
           prs=""
@@ -65,12 +70,9 @@ jobs:
                 echo "::error::Cannot resolve the PR from merge-group ref '$QUEUE_REF'."
                 exit 1
               fi
-              # Membership comes from the queue itself, never from commit
-              # subjects: a merge commit or a customised squash subject need
-              # not name its PR. The group built for an entry contains every
-              # entry ahead of it, so find this group's entry by its head
-              # commit and take every entry at or ahead of its position. Any
-              # gap in that answer fails the group.
+              # Membership comes from the queue and the group's own commits,
+              # never from commit subjects: a merge commit or a customised
+              # squash subject need not name its PR.
               base_branch="${QUEUE_BASE_REF#refs/heads/}"
               if ! entries="$(gh api graphql \
                 -F owner="${REPO%%/*}" -F name="${REPO#*/}" -f branch="$base_branch" \
@@ -109,21 +111,61 @@ jobs:
                 echo "::error::Invalid merge group head."
                 exit 1
               fi
+              if ! [[ "$QUEUE_BASE" =~ ^[0-9a-f]{40}$ ]] || [ "$QUEUE_BASE" = "$QUEUE_HEAD" ]; then
+                echo "::error::Invalid merge group base."
+                exit 1
+              fi
               mine="$(printf '%s\n' "$rows" | awk -v head="$QUEUE_HEAD" '$2 == head')"
               if [ "$(printf '%s\n' "$mine" | grep -c .)" -ne 1 ]; then
                 echo "::error::No single queue entry has head $QUEUE_HEAD; the group is stale or unknown."
                 exit 1
               fi
-              read -r position _ entry_pr <<<"$mine"
+              read -r _ _ entry_pr <<<"$mine"
               if [ "$entry_pr" != "$ref_pr" ]; then
                 echo "::error::Queue entry for $QUEUE_HEAD is #$entry_pr, but the ref names #$ref_pr."
                 exit 1
               fi
-              if ! awk -v p="$position" '$1 <= p && $2 == "null" {exit 1}' <<<"$rows"; then
-                echo "::error::An entry in this group has no head yet."
+              # The group's commits name its members. Each queue entry's head is
+              # built on the head of the entry before it, so walking first
+              # parents from this group's head back to its base visits exactly
+              # one head per member. An entry elsewhere in the queue, with or
+              # without a head yet, is not in this group and does not decide it;
+              # a commit in the walk that no entry claims fails the group.
+              if ! commits="$(gh api "repos/$REPO/compare/$QUEUE_BASE...$QUEUE_HEAD" \
+                --jq '"compare \(.behind_by) \(.total_commits)",
+                  (.commits[] | "\(.sha) \(.parents[0].sha // "none")")')"; then
+                echo "::error::Cannot compare the merge group with its base."
                 exit 1
               fi
-              prs="$(printf '%s\n' "$rows" | awk -v p="$position" '$1 <= p {print $3}' | sort -un)" ;;
+              read -r behind total_commits <<<"$(printf '%s\n' "$commits" | sed -n 's/^compare //p')"
+              commits="$(printf '%s\n' "$commits" | grep -v '^compare ' || true)"
+              if [ "${behind:-}" != 0 ] \
+                || ! printf '%s\n' "${total_commits:-}" | grep -Eqx '[1-9][0-9]*' \
+                || [ "$total_commits" -gt 250 ] \
+                || [ "$(printf '%s\n' "$commits" | grep -Ecx '[0-9a-f]{40} ([0-9a-f]{40}|none)')" -ne "$total_commits" ]; then
+                echo "::error::The comparison of the group with '$base_branch' answered incompletely; refusing to guess its members."
+                exit 1
+              fi
+              cur="$QUEUE_HEAD"
+              walked=0
+              while [ "$cur" != "$QUEUE_BASE" ]; do
+                walked=$((walked + 1))
+                parent="$(awk -v c="$cur" '$1 == c {print $2}' <<<"$commits")"
+                if [ "$(printf '%s\n' "$parent" | grep -c .)" -ne 1 ] || [ "$parent" = none ] \
+                  || [ "$walked" -gt "$total" ]; then
+                  echo "::error::Commit $cur does not lead back to the group's base $QUEUE_BASE."
+                  exit 1
+                fi
+                entry="$(awk -v c="$cur" '$2 == c' <<<"$rows")"
+                if [ "$(printf '%s\n' "$entry" | grep -c .)" -ne 1 ]; then
+                  echo "::error::Commit $cur in this group is not the head of a single queue entry; refusing to guess its pull request."
+                  exit 1
+                fi
+                read -r _ _ member <<<"$entry"
+                prs="$prs $member"
+                cur="$parent"
+              done
+              prs="$(printf '%s\n' "$prs" | tr -s ' ' '\n' | sed '/^$/d' | sort -un)" ;;
             *)
               echo "::error::Unexpected event '$EVENT'."
               exit 1 ;;

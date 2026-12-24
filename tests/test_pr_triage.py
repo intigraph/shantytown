@@ -54,6 +54,8 @@ def forge(pr, *, status='success', conclusion='success', queue=None, reads=None,
         if '/issues/' in path and '/comments' in path:
             page = int(path.split('&page=')[1]) if '&page=' in path else 1
             return pr.get('verdict_comments', [])[(page - 1) * 100:page * 100]
+        if path.startswith('repos/o/n/issues/7/events?'):
+            return []               # never labelled: nothing stops the expiry clock
         raise RuntimeError('unexpected fixture endpoint: ' + path)
     return gh
 

@@ -3,6 +3,7 @@
 # arming: library; IdleFleetAlerter runs on every non-preview tend tick.
 """
 import json
+import math
 import time
 from pathlib import Path
 
@@ -122,13 +123,18 @@ def metrics(root, *, now):
     try:
         report = json.loads((Path(root) / 'notify/idle-work.json').read_text())
         stamp = report['checked_at']
-        if not 0 <= now - stamp <= MAX_GAP:
-            raise ValueError('stale census')
         count = report['over_15m']
+        if (type(stamp) not in (int, float) or not math.isfinite(stamp)
+                or not 0 <= stamp <= now or type(count) is not int or count < 0):
+            return ''
+        # A gateway PUT replaces the entire group. Preserve the last observation
+        # with its source time so consumers can distinguish stale from missing.
+        last = (f'shantytown_crew_idle_ready_timestamp_seconds {stamp}\n'
+                f'shantytown_crew_idle_ready_over_15m {count}\n')
+        if now - stamp > MAX_GAP:
+            return last
         crew, covered = _coverage(_history(report, stamp), stamp)
-        return (f'shantytown_crew_idle_ready_timestamp_seconds {stamp}\n'
-                f'shantytown_crew_idle_ready_over_15m {count}\n'
-                f'shantytown_crew_idle_ready_crew_seconds_24h {crew}\n'
+        return (last + f'shantytown_crew_idle_ready_crew_seconds_24h {crew}\n'
                 f'shantytown_crew_idle_ready_coverage_seconds_24h {covered}\n')
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return ''

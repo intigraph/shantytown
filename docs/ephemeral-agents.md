@@ -311,11 +311,13 @@ Plans within the pool default can run without an override entry up to 300k
 on Claude. Larger windows require a configured ceiling. The Claude
 auto-compact checks below also apply to a planned window.
 
-Each member carries its own newest lead comments, selected and bounded as
-for a single task. A `NOTICE` names each member whose lead comments were
-omitted, cut or could not be read. If the member descriptions, acceptance
-criteria and lead comments exceed the inline allowance, the prompt keeps the
-notices and points to the text in the job's private temporary directory.
+Each member carries its own newest lead and other comments, selected and
+bounded as for a single task. A `NOTICE` names each member whose lead comments
+were omitted, cut or could not be read. A member that an earlier haul left
+unfinished also carries its newest haul checkpoint, described below. If the
+member descriptions, acceptance criteria, comments and checkpoints exceed
+the inline allowance, the prompt keeps the notices and points to the text in
+the job's private temporary directory.
 
 Inside the job, begin each member when you reach it. Work on it, commit,
 test and record the result before moving on.
@@ -338,25 +340,47 @@ A `yield` ends the job with the result `yielded`, which only the controller
 can record. It is neither a failure nor a block. It starts no recruitment
 backoff, and the remaining members can be dispatched at once.
 
-Although unfinished work otherwise stays on a branch, the controller here opens
-one ready pull request from the job branch for the finished members. The title comes from `--publish --pr-title` or from the
-most significant conventional commit, and the body from the member
-summaries. The pull request opens at the yield because no later job can be
-relied on to open it. Two remaining members would each carry the same
-commits, and a member that depends on finished work waits until it lands.
-A job already bound to a pull request keeps that PR's head unchanged and
-checkpoints on its own branch.
+Although unfinished work otherwise stays on a branch, a yield and every
+`st haul handoff` that has finished members open one pull request from the job
+branch. Without a finished member nothing is opened. The title comes from
+`--publish --pr-title` or from the most significant conventional commit. The
+body comes from `--pr-body-file` or from the summaries of the finished members,
+and lists the finished and the unfinished members by title. The pull request
+opens at the handoff because no later job can be relied on to open it. Two
+remaining members would each carry the same commits, and a member that depends
+on finished work waits until it lands. It is ready for review, with two
+exceptions: after `--reason failing`, and when the member that was open at the
+handoff already has commits. Unfinished commits can then be on the branch, so
+the pull request opens as a draft and a person decides when it is ready.
 
-Each member without a result gets one comment with the branch, the full
-commit, the finished members and the pull request. If that comment cannot be
-written, the result says `checkpoint UNKNOWN` for the member and the job
+A job already bound to a pull request opens no second one and keeps that PR's
+head unchanged. On a yield it checkpoints on its own branch.
+
+Each member without a result gets one comment that starts with
+`Haul checkpoint:`. It has the branch, the full commit, the finished members,
+the pull request and the note for that member. If that comment cannot be
+written, the result says `checkpoint UNKNOWN` for the member. A yielded job
 still ends as `yielded`.
 
-The result is `blocked` when finished work did not reach review. If the push
-cannot be verified, affected members are recorded as blocked and the result
+The result is `blocked` when finished work did not reach review. If a yield
+cannot verify the push, affected members are recorded as blocked and the result
 names the local commits and worktree. If only the pull request failed, for
-example because no commit has a conventional title, the branch stays pushed
-and the comments still name it.
+example because no commit has a conventional title, the branch stays pushed.
+The result and a comment on each finished member name the branch and commit.
+
+The next job for a member, alone or in a new haul, gets the newest of these
+checkpoints under its own heading. Up to 4000 UTF-8 bytes are shown, and the
+prompt says when the text was cut. It is data. Lead comments and the
+description win. The prompt also names the pull request with the finished work,
+reads its state from the forge at launch (`UNKNOWN` if unreadable) and tells the
+job to start from main without repeating or changing that work.
+
+Only a comment that st posted counts. Its author must be the haul's job, and
+its text must match the copy in that job's ledger record. Any other comment
+with the same first words, a checkpoint from another host's ledger and one
+posted before st kept this copy appear only in the usual short form. The check
+reuses the comments that the launch already read. If the item read had no
+complete comment list, only the newest three comments are considered.
 
 The work allowance is the plan fraction less the reserve, capped by the
 session guard's hard threshold. For example, a 1M window with an 85% plan,
@@ -367,7 +391,8 @@ no longer fits, stop taking members and checkpoint.
 Commit and test your changes, publish the current head through the job's
 usual publication command, then run the following inside the job. Repeat
 `--note` once for each member without a successful result, including skipped
-members. Each note names the member, work done and work left.
+members. Each note names the member, work done and work left, and goes to the
+next job for that member.
 
 ```sh
 st haul handoff --reason context --note example-two "Added regression" "Fix parser and rerun tests"
@@ -497,10 +522,11 @@ decide whether the job may proceed.
 
 On a Seeds board that item read is the launch's only one: a single
 `sd show --all-comments`. Its complete comment list serves implicit PR
-adoption, the newest and lead comments in the prompt, and the grant's seed,
+adoption, the newest, lead and other comments in the prompt, and the grant's seed,
 projected exactly as their separate reads returned them. A folded, capped or
 malformed comment list is never taken as the whole family; those readers then
-make their own read, as before.
+make their own read: one bounded query each for the newest, lead and other
+comments.
 
 For task jobs, the three lead comments reserve space for the dispatching
 lead's newest comment beginning with `Context` and the administrator's newest
@@ -508,6 +534,18 @@ comment. Other recent comments from those authors fill any remaining slots.
 The queue uses the original requester after rechecking their role. An item
 assignment or a name in the comment text cannot establish authorship. Each
 comment carries up to 2400 UTF-8 bytes of text and grants no authority.
+
+A separate `OTHER COMMENTS` block holds the three newest comments by all other
+authors, up to 1200 UTF-8 bytes each, with author and time. It is information
+only: it replaces neither the item text nor a ruling, and text by those authors
+never enters the lead block. One line before both blocks gives the count in
+words: `0 comments on this item`, `3 of 7 comments shown`, or `comments could not
+be read, ask the launcher`.
+
+The prompt also carries the item's acceptance criteria, from its acceptance
+field and from any section of the description labelled `Acceptance criteria` or
+`ACCEPT`. They are complete up to 4000 bytes, and a longer text says that it was
+cut. A pull request linked only in the acceptance field is never adopted.
 
 A later `st anchor` resolves a live job's ledger item with one exact tracker
 read, rather than looking for work owned by the ephemeral name. The permanent
@@ -608,6 +646,15 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
             (a review/merge/triage result stops at ledger + item comment unless it needs a lead's decision)
       ─► teardown: card removed, tmux session killed, worktree removed iff unchanged
 ```
+
+A worktree is also kept while any process of the executor's own user has its
+working directory or an open file inside it. Linux reads this from `/proc`.
+macOS has no `/proc`, so st asks the kernel through libproc for the same facts
+and applies the same rules. If the process list or a process's owner cannot be
+read, the answer is unknown and the tree stays. A crew tool (python, git,
+codex, claude, node, cargo, rustc, sd, st) whose directory or files cannot be
+read also keeps the tree. Before this, every macOS worktree read "process state
+unknown" and none was ever removed.
 
 The job record is the source of truth. It starts at
 `<root>/ephemeral/<name>.json`. During reap, a job marked done can move to
@@ -759,6 +806,7 @@ Stop count still governs the turn budget.
 ```
 st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12 [--checkout PATH]
 st agent spawn --list [--json]          # live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
+st agent spawn --startup-failures [--json]   # Codex launches whose submission was not verified, once each
 st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 highest (default: the item's)
 st agent spawn --ephemeral ... --track ops    # work track for queue shares: ops | short-term | roadmap | backlog (default roadmap)
 st agent spawn --drain [-n]             # launch queued tickets into free slots (the end paths run this)
@@ -912,6 +960,11 @@ st replaces the pane once and checks again. If that pane has no scope of its
 own either, the ticket is queued again with its age and overrides, up to three
 times. After that the job ends as `launch failed` with the scope named.
 
+**Tooling source gives no answer.** The launch is refused, and the ticket is
+queued again with its age and overrides. It waits five minutes before each new
+launch, up to three times, and then ends as `launch refused` with that cause. An
+answer that is empty, rejected or malformed is not an outage and fails at once.
+
 **A launch survives its client.** A launch takes a minute or more, and callers
 often put a shorter limit on the command. `st agent spawn --ephemeral` and
 `--retry` therefore only wait: a detached process runs the launch, and the
@@ -927,9 +980,9 @@ drain or reap acts at once instead of waiting for `LAUNCH_GRACE_S`:
 
 | State of the job | What happens |
 |---|---|
-| its prompt was not confirmed | the pane is removed and the ticket is queued again with its age, priority and overrides, at most three times |
+| its prompt was not confirmed | the pane is removed and the ticket is queued again with its age, priority and overrides, once |
 | its prompt was delivered and the agent runs | the job is kept and becomes live |
-| three requeues are used up, or the job cannot be queued (`apply`, scoped recruitment) | it ends as failed with the cause `launcher died` |
+| a launch of that ticket died before, or the job cannot be queued (`apply`, scoped recruitment) | it ends as failed with the cause `launcher died` |
 
 The detached process starts that drain itself when it sees its launcher die. A
 protected-UID job, or one from before this record existed, keeps the old grace.
@@ -951,10 +1004,27 @@ allocation skips any name that already has a Codex runtime home
 (`$XDG_RUNTIME_DIR/shantytown/codex/<name>`). That home is keyed by name
 alone and shared by every root on the host, so the next launch gets a fresh
 name, and the leftover file stays where it is as evidence.
-A ticket whose launch raises instead of refusing is dropped the same way
-(`launch crashed: <error>`) and the drain goes on to the next ticket: one bad
-ticket never ends a drain (aegis-za4f.16). Tickets dropped in the last 24h show
+A ticket whose launch raises before its reservation is dropped the same way
+(`launch crashed: <error>`). One that raises after it is queued again once, with
+that error as its reason, and a second time ends as failed. In both cases the
+drain goes on to the next ticket: one bad ticket never ends a drain.
+Tickets dropped in the last 24h show
 on `--list` as `failed` with their reason.
+
+**The drain's log.** A drain is detached, so nobody sees what it prints. Every
+`--drain` therefore also appends its stderr lines to
+`<root>/ephemeral/queue-drain.log`: a refused trust prompt, a prompt st does not
+recognise, each refusal and requeue. When a queued launch ends as `launch failed`
+or `launch refused`, or its ticket is dropped at launch, the notice ends with
+`launcher log: <path>`. Look for the job name or ticket id in that file, and in
+`queue-drain.log.1` if it has rotated. If the log could not be written, the
+notice says so instead of naming a file.
+
+The log is readable by its owner only. It holds at most 1 MiB, plus one older
+segment of the same size. Credential-shaped text is masked before a line is
+stored, and lines are cut at 4096 characters. Only st's own stderr is kept: not
+stdout, and not the raw output of child processes. An error that stops the
+drain before it reads its configuration is still not recorded.
 A retry's superseded job does not drain: that slot is the retry's.
 
 ## The pool recruits from ready work
@@ -1107,12 +1177,21 @@ A mode-none repository's old review event also takes the direct path.
 Auto-merge and queue admission refuse a PR with the `hold` label or an
 unreadable label set. The existing merge gate also retains `do-not-merge`.
 A refused event remains pending for the next drain (within the normal pending
-TTL); removing the label lets that pass retry at the same pinned head. Internal
+TTL, which does not count time on hold); removing the label lets that pass retry
+at the same pinned head. Internal
 mode-none PRs ordinarily need no review. If the merge gate specifically requires
 an exact-head review (including workflow changes), the drain instead recruits
 one review job pinned to that head. Replaying the event reuses the review's
 idempotency ledger; review-round caps, stale-head checks and spawn refusals still
-apply. Unknown evidence and other merge refusals do not recruit reviewers.
+apply. A completed approval from a separate review job can also prevent a
+duplicate. If the merge gate still asks for review, the drain checks for that
+job on the same forge, repository, PR and head before disarming or starting
+another review. A request for changes on that head disables this shortcut.
+The job record alone cannot authorize a merge. The event waits for the gate
+to accept the evidence, just as it waits for an already offered or settled
+review. The drain prints `waiting` and writes one `review-awaited` ledger line per reason.
+The wait settles nothing and does not count towards the pending expiry, and every
+drain asks the merge gate again. Unknown evidence and other merge refusals do not recruit reviewers.
 Workflow changes still require attended lead approval after review.
 Every arm uses `--match-head-commit`.
 After GitHub has admitted a PR, adding a label requires an explicit dequeue or
@@ -1282,7 +1361,10 @@ incomplete, the original stays open.
 - **Expired** (settled): still pending 24h after its first refusal
   (`pr_events.PENDING_TTL_S`). It is printed and recorded, then never offered
   again, so a permanent refusal (a pin mismatch, a closed PR) cannot hold exit 2
-  forever. A new head re-arms the step.
+  forever. A new head re-arms the step. For a GitHub PR, time with the `hold` or
+  `do-not-merge` label does not count. The drain reads the PR's label history
+  before it expires an event; an unreadable history is UNKNOWN and expires
+  nothing. Label holds on Forgejo PRs still count towards the 24h.
 - **Already in flight** (settled as admitted): a live job or queued ticket
   already has this job, repo and PR, and either the exact head (merge records
   keep it) or, for head-less review and task records, a spawn or enqueue time
@@ -1329,6 +1411,17 @@ incomplete, the original stays open.
   that head. Ambiguous read-back settles `landing-unknown`. A missing
   checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
   fetch or classify stays pending.
+- **Refused landing handoff.** A `landing-refused` head with no triage job gets
+  one board item in the same drain, titled `Landing decision:`, labelled
+  `landing-decision` and assigned to the administrator. It carries the reason,
+  the owner, the head, the ledger evidence and the options. There is one item per
+  forge, repository, PR and head. An ask that already names the same PR and head,
+  open or closed, is recorded instead of filing a second one. Each drain also
+  hands off earlier refusals that have no item, if the PR is still open at that
+  head. A failed board write or an unreadable PR makes the drain exit 2 and is
+  tried again; the landing never is. The item approves nothing. This needs the
+  Seeds or files tracker; `--dry-run` only prints it. `landing-unknown` heads are
+  not covered.
 - **Operator merge holds** stop both Forgejo landing paths. A file named `ALL`
   or `forgejo-OWNER-REPO` in `~/.local/state/merge-hold/` holds every
   repository or that one. Any entry counts, including a dangling link, and an
@@ -1359,16 +1452,35 @@ stop that job by name.
 **Crash semantics: exactly-once launch, never lost.** The claim marks the
 ticket with the drainer's pid. The spawn reserves a slot with a `LAUNCHING`
 record carrying `ticket`. It releases the ledger lock during worktree creation,
-provisioning and network calls. Before updating the reservation it checks
+provisioning and network calls. The claimed ticket stays on disk until the
+launcher settles it, because a reservation can still be withdrawn: another drain
+that settled it early once left a withdrawn launch with no ticket and no record.
+Before updating the reservation it checks
 under the lock that the record still matches its last write. A changed
 record stops admission even if it still says `LAUNCHING`. The final ledger
 write, ticket settlement and card creation share one lock hold. The next claim
-first recovers: a claimed ticket a ledger record names is settled, never
-relaunched; one with no record whose claimer is dead (or older than
+first recovers: a claimed ticket whose claim produced a job past `LAUNCHING` is
+settled, never relaunched; one with no record whose claimer is dead (or older than
 `LAUNCH_GRACE_S`) goes back to queued with its age ONCE (`MAX_RECOVERIES`); a
 second dead claim drops it with its reason, so a ticket that kills its claimer
-cannot block the queue or show `(launching)` forever. A launch that dies after
+cannot block the queue or show `(launching)` forever. That last failure is also
+written once as a comment on the item. Deaths before and after the reservation
+share the one count. A launch that dies after
 its ledger write is settled as described under "A dead launcher" above.
+
+**What st cannot read is UNKNOWN, and is not queued again.** If a job record
+written since the claim is unreadable, that record may be the launch, so the
+ticket stays claimed and `--list` shows it as `UNKNOWN` with the file. An
+unreadable ticket file is listed the same way. A launch that left only its
+`grant.json`, with no job record and no ticket or later job on its item, is
+listed as `UNKNOWN` for a day after `LAUNCH_GRACE_S`, and the reaper reports it
+once to the administrator and on the item. The grant does not hold the request,
+so st cannot queue it again.
+
+**A claim that is handed back** is queued again only while it is still the
+current claim. If its ticket file is missing, it is written again from the
+claimant's copy, unless the ticket was cancelled, dropped or launched. A late
+hand-back of a replaced claim changes nothing.
 
 ### Repairing an armed PR
 
@@ -1671,6 +1783,12 @@ at most 8 folders and about a minute per pass.
 The job record holds the outcome under `scratch_reap` (`scratch_list` for a listing).
 Not seen: ignored files, and commits that only the reflog names. Start with `"list"`
 and read the lines in the tend output. To roll back, set `"off"`.
+
+**Validation copies.** `st` validates a commit in a clone under
+`<worktree>/.work/validation-*` and removes it afterwards. A job killed midway leaves
+the clone and its build output there. The job-end cleanup and the later reap passes
+remove it, also when the worktree itself is kept for diagnosis or for unpushed work.
+A copy in use, or a folder with any other content, stays.
 
 **Disk floor** (aegis-xa6w). `[ephemeral] disk_floor_gb` (default `0` = off) is
 the free space, in GB, the filesystem worktrees land on must keep. That path is
@@ -2993,6 +3111,27 @@ composer/footer frame).
 Unavailable observations remain null, with capture errors recorded by type.
 Diagnostic storage errors warn without replacing the original delivery failure.
 
+A launch that fails this way is normally requeued once, and the requeue removes its
+job ledger. Each unverified launch therefore also writes one private (0600) receipt,
+`ephemeral/launch-failures/<job>.<launch time in ms>.json`, when the failure is
+observed. It holds the job, item, attempt and ticket, the elapsed time, the prompt
+size, `readiness_marker_seen`, the trace's file name when there is one, and:
+
+- `stage`: `before-typing`, `before-enter`, `after-enter` or `unknown`.
+- `enter_sent`: true, false, or null when neither the trace nor the error tells.
+
+A receipt never holds the pane tail, prompt, error text, environment or any other
+terminal text. A repeated observation of the same launch keeps the first receipt.
+
+`st agent spawn --startup-failures [--json]` lists every unverified startup once,
+with what became of the work: the later job's verdict or state, or `queued`,
+`dropped` or `cancelled` for a ticket that has not launched again. That disposition
+is read from tickets and ledgers at the time, so it is `unknown` once those are gone.
+A failure without a receipt is still counted from its ledger, or from its ticket
+when the requeue happened before receipts existed; that row says so. The command
+exits non-zero when a receipt cannot be read, because the count is then incomplete.
+The reaper removes receipts older than 90 days and keeps at most the newest 1024.
+
 Codex ephemeral submissions retain default-on, private diagnostic traces under
 `ephemeral/<job>.submission-<random-id>.jsonl` in the configured runtime root.
 Normally each trace has three records: `paste-end`, `enter-sent` (including the
@@ -3103,8 +3242,19 @@ ordinary path and report done rather than blocked for those reproduced failures.
 Include a **Pre-existing failures** section in the result and PR body with the
 printed IDs marked **pre-existing on base**. New failures block publication. Missing
 base tests, skipped tests without a failing setup, collection errors, failed
-startup or a timeout remain UNKNOWN and block publication. The timeout is 900
-seconds per run, configurable with `--timeout`. Unsupported test runners retain
+startup or a timeout block publication. The limit is 2700 seconds per run by
+default: complete suites have measured 1027 s and 1346 s with 8 workers on a
+shared laptop, so the old 900 s cut them at about 93%. A repository can declare
+its own limit as `timeout` (seconds) under `[tool.shantytown.validation]`, and
+`--timeout SECONDS` overrides both for one invocation. A job that runs a complete
+suite passes `-n 8` to pytest and keeps the default, or a `--timeout` at least
+twice its slowest measured run. The check command runs in its own process group;
+when the limit is reached the runner sends that whole group TERM, then KILL after
+five seconds, before the disposable checkout is removed, so no test process keeps
+running in a deleted folder. Any process the group still holds after a normal exit
+is ended the same way. A run that reached its limit prints `validation limit
+reached` with the limit and how to raise it, exits 124, and reports no failure IDs
+from the cut run. Unsupported test runners retain
 their ordinary failure status. CI stays the judge; no CI or publication gate is
 waived. Apply any formatter fixes in the original
 worktree, commit and re-test. The live kit is never modified by this runner.
@@ -3127,7 +3277,7 @@ for one invocation, including when the repository has no declaration yet.
 Preparation runs separately on candidate and base so each uses its own committed
 pins and checkout paths. Nonzero preparation exits, timeouts, malformed declarations
 and an early exit without an environment receipt cannot establish success.
-The `--timeout` limit applies separately to preparation and checks for each checkout.
+The limit applies separately to preparation and checks for each checkout.
 
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
@@ -3193,8 +3343,9 @@ A brief that says `read-only`, `no publication`, `no code changes` or `do not
 publish/push/commit` refuses to launch until the caller passes `--read-only` or
 `--no-read-only`. Use the second when the brief only mentions read-only work.
 
-If adoption would bind a PR, the launcher checks the item's description,
-notes and newest comment for phrases that exclude PR work. It skips the title.
+If adoption would bind a PR, the launcher checks the task brief (`--summary` or
+`--summary-file`) and the item's description, notes and newest comment for
+phrases that exclude PR work. It skips the title.
 A match in the description or notes blocks implicit adoption on every launch
 until you remove the phrase, even if it appears in an example. A match in a
 comment lasts only until the next comment, including an automated job result.

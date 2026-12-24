@@ -1,0 +1,261 @@
+"""Incremental scrub: same bytes as a full scrub, without cleaning old records again.
+
+Every case compares the incremental derivative with a separate full scrub of the same
+raw bytes. Synthetic transcripts only.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+SCRUB = SCRIPTS / "st-history-scrub.sh"
+TOKEN = "ghp_" + "A" * 22
+KEY = ("-----BEGIN " + "OPENSSH PRIVATE KEY-----\n" + "c3ludGhldGljLWtleS1ib2R5\n" * 4
+       + "-----END " + "OPENSSH PRIVATE KEY-----")
+
+
+def line(**record):
+    return json.dumps(record).encode() + b"\n"
+
+
+BASE = (line(text="first") + line(text=f"token {TOKEN}") + line(text=KEY)
+        + line(type="custom_tool_call_output", output="tool output"))
+
+
+class Archive:
+    def __init__(self, root, script=SCRUB):
+        self.root, self.script = root, script
+        self.raw, self.out = root / "raw", root / "out"
+        self.source = self.raw / "tester/a.jsonl"
+        self.derived = self.out / "tester/a.jsonl"
+        self.marker = self.out / "tester/a.jsonl.scrub-policy"
+        self.source.parent.mkdir(parents=True)
+
+    def scrub(self, *args):
+        env = dict(os.environ, ST_HISTORY_DIR=str(self.raw),
+                   ST_HISTORY_SCRUBBED_DIR=str(self.out))
+        return subprocess.run([str(self.script), "--agent", "tester", *args], env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def cleaned(self, *args):
+        result = self.scrub(*args)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return int(re.search(r"(\d+) record\(s\) cleaned", result.stdout)[1])
+
+
+@pytest.fixture
+def archive(tmp_path):
+    result = Archive(tmp_path / "live")
+    result.source.write_bytes(BASE)
+    assert result.cleaned() == 4
+    return result
+
+
+def full(tmp_path, raw):
+    reference = Archive(tmp_path / f"full-{len(list(tmp_path.iterdir()))}")
+    reference.source.write_bytes(raw)
+    reference.cleaned("--full")
+    return reference.derived.read_bytes()
+
+
+def test_append_cleans_only_the_new_records(archive, tmp_path):
+    for number in range(3):
+        with archive.source.open("ab") as stream:
+            stream.write(line(text=f"new {number} {TOKEN}"))
+        assert archive.cleaned() == 1
+        assert archive.derived.read_bytes() == full(tmp_path, archive.source.read_bytes())
+    assert TOKEN.encode() not in archive.derived.read_bytes()
+
+
+@pytest.mark.parametrize("change", ["rewrite-same-length", "rewrite-and-grow", "truncate", "empty"])
+def test_changed_source_falls_back_to_a_full_scrub(archive, tmp_path, change):
+    rewritten = BASE.replace(b"first", b"other")
+    body = {"rewrite-same-length": rewritten,
+            "rewrite-and-grow": rewritten + line(text="more"),
+            "truncate": b"".join(BASE.splitlines(True)[:2]),
+            "empty": b""}[change]
+    before = archive.source.stat()
+    archive.source.write_bytes(body)
+    # An unchanged modification time must not hide the change.
+    os.utime(archive.source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert archive.cleaned() == body.count(b"\n")
+    assert archive.derived.read_bytes() == full(tmp_path, body)
+    assert b"first" not in archive.derived.read_bytes() or change == "truncate"
+
+
+def test_policy_change_cleans_every_record_again(archive, tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy(SCRIPTS / "history_archive.py", scripts)
+    changed = scripts / SCRUB.name
+    changed.write_text(SCRUB.read_text().replace(
+        'PATS = [\n', 'PATS = [\n    ("new", re.compile(rb"first")),\n'))
+    changed.chmod(0o755)
+    assert b"first" in archive.derived.read_bytes()
+    archive.script = changed
+    assert archive.cleaned() == 4
+    assert b"first" not in archive.derived.read_bytes()
+    assert b"[REDACTED:new:" in archive.derived.read_bytes()
+
+
+def test_private_key_record_cut_at_every_byte_never_leaks(tmp_path):
+    record = line(text="before " + KEY + " after")
+    # Header, body, footer and both sides of the final newline.
+    cuts = [record.index(b"PRIVATE"), record.index(b"c3ludG") + 5, record.index(b"END") + 2,
+            len(record) - 1, len(record)]
+    for number, cut in enumerate(cuts):
+        archive = Archive(tmp_path / f"cut-{number}")
+        for raw in (BASE + record[:cut], BASE + record, BASE + record + line(text="later")):
+            archive.source.write_bytes(raw)
+            archive.cleaned()
+            derived = archive.derived.read_bytes()
+            assert b"c3ludG" not in derived
+            assert derived == full(tmp_path, raw)
+
+
+def test_private_key_over_physical_lines_is_removed(archive, tmp_path):
+    raw = BASE
+    for part in KEY.encode().splitlines(True) + [b"\n", line(text="later")]:
+        raw += part
+        archive.source.write_bytes(raw)
+        archive.cleaned()
+        assert b"c3ludG" not in archive.derived.read_bytes()
+        assert archive.derived.read_bytes() == full(tmp_path, raw)
+
+
+def test_incomplete_line_is_cleaned_when_the_rest_arrives(archive, tmp_path):
+    record = line(text=f"late {TOKEN}")
+    archive.source.write_bytes(BASE + record[:-9])
+    archive.cleaned()
+    assert archive.derived.read_bytes().endswith(b'{"type":"omitted_unparseable_record"}\n')
+    archive.source.write_bytes(BASE + record)
+    assert archive.cleaned() == 1
+    derived = archive.derived.read_bytes()
+    assert b"omitted_unparseable_record" not in derived and b"late [REDACTED:ghp:" in derived
+    assert derived == full(tmp_path, BASE + record)
+
+
+@pytest.mark.parametrize("damage", ["derivative", "marker-json", "marker-field", "marker-gone"])
+def test_unproven_earlier_output_is_not_extended(archive, tmp_path, damage):
+    if damage == "derivative":
+        archive.derived.write_bytes(archive.derived.read_bytes().replace(b"first", b"wrong"))
+    elif damage == "marker-json":
+        archive.marker.write_text("{")
+    elif damage == "marker-field":
+        state = json.loads(archive.marker.read_text())
+        archive.marker.write_text(json.dumps({**state, "raw_bytes": "10"}))
+    else:
+        archive.marker.unlink()
+    raw = BASE + line(text="more")
+    archive.source.write_bytes(raw)
+    assert archive.cleaned() == 5
+    assert archive.derived.read_bytes() == full(tmp_path, raw)
+
+
+def test_marker_holds_no_transcript_text(archive):
+    text = archive.marker.read_text()
+    assert "first" not in text and TOKEN not in text
+    assert archive.marker.stat().st_mode & 0o777 == 0o600
+
+
+# --- relocated derivatives ----------------------------------------------------
+
+def relocate(archive, tmp_path, *, directory=0o700, file=0o600, suffix=False):
+    data = archive.derived.read_bytes()
+    name = "a.jsonl" + (".recaptured-" + hashlib.sha256(data).hexdigest()[:12] if suffix else "")
+    target = tmp_path / "cold/tester" / name
+    target.parent.mkdir(parents=True)
+    target.write_bytes(data)
+    target.chmod(file)
+    target.parent.chmod(directory)
+    archive.derived.unlink()
+    archive.derived.symlink_to(target)
+    return target
+
+
+def mode(path):
+    return path.stat().st_mode & 0o777
+
+
+def test_incremental_scrub_updates_a_relocated_derivative(archive, tmp_path):
+    target = relocate(archive, tmp_path)
+    archive.source.write_bytes(BASE + line(text="more"))
+    assert archive.cleaned() == 1
+    assert archive.derived.is_symlink()
+    assert target.read_bytes() == full(tmp_path, archive.source.read_bytes())
+
+
+@pytest.mark.parametrize("suffix", [False, True])
+@pytest.mark.parametrize("modes,reason", [
+    ({"directory": 0o775}, "target directory mode is 0775"),
+    ({"file": 0o664}, "target file mode is 0664"),
+])
+def test_public_relocation_refuses_with_its_reason_until_explicit_repair(
+        archive, tmp_path, modes, reason, suffix):
+    target = relocate(archive, tmp_path, suffix=suffix, **modes)
+    before = mode(target), mode(target.parent), target.read_bytes()
+    archive.source.write_bytes(BASE + line(text="more"))
+    for args in ((), ("--full",)):
+        refused = archive.scrub(*args)
+        assert refused.returncode == 1
+        assert reason in refused.stderr and "1 file(s) failed" in refused.stdout
+        assert (mode(target), mode(target.parent), target.read_bytes()) == before
+    link = os.readlink(archive.derived)
+    assert archive.cleaned("--repair-relocations") == 5, "a public copy is rebuilt, not reused"
+    assert (mode(target), mode(target.parent)) == (0o600, 0o700)
+    assert os.readlink(archive.derived) == link
+    assert target.read_bytes() == full(tmp_path, archive.source.read_bytes())
+    # The ordinary stop path now works with no further repair.
+    archive.source.write_bytes(archive.source.read_bytes() + line(text="again"))
+    assert archive.cleaned() == 1
+
+
+@pytest.mark.parametrize("fault", ["name", "directory-name", "hardlink", "digest", "raw"])
+def test_repair_changes_no_mode_when_the_layout_is_wrong(archive, tmp_path, fault):
+    target = relocate(archive, tmp_path, directory=0o775, file=0o664, suffix=fault == "digest")
+    if fault == "name":
+        target = target.rename(target.with_name("other.jsonl"))
+    elif fault == "directory-name":
+        target = target.parent.rename(tmp_path / "cold/other") / target.name
+    elif fault == "hardlink":
+        os.link(target, tmp_path / "second")
+    elif fault == "digest":
+        target.write_bytes(b"changed\n")
+    else:
+        target = archive.source
+        target.chmod(0o664)
+        target.parent.chmod(0o775)
+    archive.derived.unlink()
+    archive.derived.symlink_to(target)
+    before = mode(target), mode(target.parent), target.read_bytes()
+    result = archive.scrub("--repair-relocations")
+    assert result.returncode != 0 and "FAILED scrub" in result.stderr
+    assert (mode(target), mode(target.parent), target.read_bytes()) == before
+
+
+def test_one_refused_file_does_not_stop_the_other_sessions(archive, tmp_path):
+    relocate(archive, tmp_path, directory=0o775)
+    archive.source.write_bytes(BASE + line(text="more"))
+    (archive.raw / "tester/b.jsonl").write_bytes(line(text=TOKEN))
+    result = archive.scrub()
+    assert result.returncode == 1, "a refused file must keep the run failed"
+    assert "scrubbed 1 file(s)" in result.stdout
+    assert b"[REDACTED:ghp:" in (archive.out / "tester/b.jsonl").read_bytes()
+    assert TOKEN not in result.stdout + result.stderr
+
+
+def test_worker_runs_the_hook_at_lower_priority(tmp_path):
+    hook = tmp_path / "hook"
+    # Bare `nice` printing the niceness is GNU coreutils; BSD `nice` prints usage.
+    hook.write_text(f'#!/bin/sh\necho "nice=$({sys.executable} -c \'import os; print(os.nice(0))\')"\n')
+    hook.chmod(0o700)
+    subprocess.run([sys.executable, str(SCRIPTS / "history_worker.py"), str(tmp_path), str(hook)],
+                   check=True, timeout=10)
+    assert (tmp_path / "worker.log").read_text() == f"nice={min(19, os.nice(0) + 10)}\n"

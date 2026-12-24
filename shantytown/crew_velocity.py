@@ -105,6 +105,40 @@ class LeadObservation:
     ready: int                  # ready items assigned to this lead
     live_jobs: int              # live ephemeral jobs this lead dispatched
     last_dispatch: float | None  # newest spawn or crew dispatch by this lead, if any
+    activity: str | None = None  # TURN or BACKGROUND, only when positively seen
+
+
+# What a lead's own session is doing. A lead waiting inside a turn for a deploy
+# used to be paged as idle, because only dispatches counted as work.
+TURN, BACKGROUND = "turn", "background"
+# A command left running after its turn ended holds the page this long. Without a
+# limit, one forgotten watcher would hide an idle lead for good.
+BACKGROUND_HOLD_S = 3600
+
+
+def lead_activity(card, panes, root: Path) -> str | None:
+    """TURN while the lead's pane shows one in flight, else BACKGROUND while a
+    command from an ended turn still runs, else None.
+
+    None means "not seen working", and the clock then runs as it always did. An
+    absent or unreadable pane is None too: a lead who is down with ready work is
+    exactly who the page is for.
+    """
+    from . import codex_shells, notify, triage
+    try:
+        if not card.pane or not panes.exists(card.pane):
+            return None
+        screen = panes.capture(card.pane, attrs=True)
+        # ui_up=False: only a positive in-flight reading matters here.
+        if triage.work_state(screen, False) == triage.BUSY:
+            return TURN
+        if notify._visible_shell_block(triage.strip_attrs(screen)):
+            return BACKGROUND
+        if getattr(card, "harness", None) == "codex" and codex_shells.count(card.name, root):
+            return BACKGROUND
+    except Exception:  # noqa: BLE001 - unread activity is not proof of work
+        pass
+    return None
 
 
 # The dispatch path refuses to mint past this many receipts, so a larger ledger
@@ -141,25 +175,32 @@ def crew_dispatches(root: Path) -> list[Dispatch]:
     the very lead who made that dispatch.
     """
     from .dispatch_binding import digest
-    from .dispatch_receipts import ReceiptStore
+    from .dispatch_receipts import ReceiptStore, validate_assignment_proof
     store = ReceiptStore(root)
-    if not store.root.is_dir():
-        raise Unknown("no dispatch receipt ledger")
     found = []
     try:
-        idents = [path.stem for path in store.root.glob("*.json")]
-        if len(idents) > RECEIPT_LIMIT:
-            raise ValueError("ledger bound exceeded")
+        # glob can silently turn a failed scan into an empty or partial ledger.
+        idents = []
+        with os.scandir(store.root) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json"):
+                    if len(idents) >= RECEIPT_LIMIT:
+                        raise ValueError("ledger bound exceeded")
+                    idents.append(entry.name[:-5])
         for ident in idents:
             row = store.read(ident)
             if row["state"] != "assigned":
                 continue
             request, created = row["request"], row["created"]
-            if not (row["submission"] and row["assignment"]
+            validate_assignment_proof(row, row["assignment"])
+            submission = row["submission"]
+            if not (isinstance(submission, dict)
+                    and submission.get("kind") == "adapter-exact-body"
+                    and type(submission.get("at")) in (int, float)
                     and digest(request) == row["scope_sha256"]
                     and type(created) in (int, float)
-                    # Also refuses NaN. A future time would hold the clock at zero.
-                    and 0 < created <= time.time()):
+                    # Late reconciliation proves the send but never moves its time.
+                    and 0 < created <= submission["at"] <= time.time()):
                 raise ValueError("assigned receipt lacks proof")
             found.append(Dispatch(id=ident, lead=request["sender"] or "",
                                   recipient=row["worker"], item=row["item"], at=created))
@@ -175,7 +216,8 @@ def crew_dispatches(root: Path) -> list[Dispatch]:
 
 def lead_observations(leads: Iterable[str], ready_rows: Iterable[dict],
                       eph_records: Iterable[dict], live_names: set[str],
-                      dispatches: Iterable[Dispatch]) -> dict:
+                      dispatches: Iterable[Dispatch],
+                      activity: dict[str, str | None] | None = None) -> dict:
     """What each lead has ready, running and last dispatched.
 
     Crew dispatches feed only `last_dispatch`. `live_jobs` and the lane rows stay
@@ -193,7 +235,8 @@ def lead_observations(leads: Iterable[str], ready_rows: Iterable[dict],
         out[lead] = LeadObservation(
             ready=sum(1 for r in ready_rows if r.get("assignee") == lead),
             live_jobs=sum(1 for r in mine if r.get("name") in live_names),
-            last_dispatch=max(stamps) if stamps else None)
+            last_dispatch=max(stamps) if stamps else None,
+            activity=(activity or {}).get(lead))
     return out
 
 
@@ -201,15 +244,17 @@ def advance_idle(previous: dict, observed: dict[str, LeadObservation],
                  now: float) -> tuple[dict[str, int], dict[str, float]]:
     """Continuous idle-with-ready seconds per lead, and the state to persist.
 
-    The clock resets on an empty ready queue, on a live dispatched job, and on
-    any dispatch newer than the start of the idle run. A lead seen for the first
+    The clock resets on an empty ready queue, on a live dispatched job, on the
+    lead's own running turn, and on any dispatch newer than the start of the
+    idle run. A background command reports zero for BACKGROUND_HOLD_S but keeps
+    the start of the run, so the hold cannot renew itself. A lead seen for the first
     time starts at zero rather than at its last dispatch: we cannot know the
     queue was non-empty back then, and an invented hour of idleness pages a lead
     for nothing.
     """
     seconds, state = {}, {}
     for lead, obs in observed.items():
-        if obs.ready <= 0 or obs.live_jobs > 0:
+        if obs.ready <= 0 or obs.live_jobs > 0 or obs.activity == TURN:
             seconds[lead] = 0
             continue
         since = previous.get(lead)
@@ -218,7 +263,9 @@ def advance_idle(previous: dict, observed: dict[str, LeadObservation],
         if obs.last_dispatch is not None and obs.last_dispatch > since:
             since = min(obs.last_dispatch, now)
         state[lead] = since
-        seconds[lead] = int(now - since)
+        idle = int(now - since)
+        held = obs.activity == BACKGROUND and idle < BACKGROUND_HOLD_S
+        seconds[lead] = 0 if held else idle
     return seconds, state
 
 
@@ -662,10 +709,14 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
     """One census at one cutoff. Called from the existing tend pass only."""
     stamp = int(time.time() if now is None else now)
     idle_path = Path(root) / "velocity" / "idle.json"
+    step = "lanes"
     try:
         lanes = sources.lanes()
+        step = "ready items"
         rows = list(sources.ready_rows())
+        step = "leads"
         observed = sources.leads()
+        step = "idle clock"
         try:
             previous = json.loads(idle_path.read_text())
         except FileNotFoundError:
@@ -673,6 +724,7 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
         if not isinstance(previous, dict):
             previous = {}
         idle, idle_state = advance_idle(previous, observed, stamp)
+        step = "repositories"
         inventory = sources.repos()
         if not inventory:
             raise Unknown("no crew repositories declared")
@@ -681,11 +733,16 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
         from .velocity_forge import each
         repos = dict(zip(inventory, each(
             inventory.values(), lambda source: sources.repo_events(source, stamp))))
-        data = census(timestamp=stamp, lanes=lanes, ready=ready_priority(rows),
-                      idle=idle, repos=repos, stale=sources.stale(rows))
+        step = "ready counts"
+        ready = ready_priority(rows)
+        step = "merged items"  # may close items, so everything else is read first
+        merged = sources.stale(rows)
+        step = "assembly"
+        data = census(timestamp=stamp, lanes=lanes, ready=ready,
+                      idle=idle, repos=repos, stale=merged)
         sources.check_budget()
     except Exception as exc:  # noqa: BLE001 — partial reads invalidate the pass
-        why = str(exc) if isinstance(exc, Unknown) else _cause(exc)
+        why = str(exc) if isinstance(exc, Unknown) else f"{step}: {_cause(exc)}"
         return f"census PARTIAL ({why}); " + publish(census_path, partial(stamp, why),
                                                      writer, run=run)
     # Persist the idle clock only from a complete pass, so a failed read can
