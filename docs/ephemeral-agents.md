@@ -25,6 +25,12 @@ the existing refusal TTL. When the emitter re-offers an admitted auto-merge
 event for an unchanged head, fresh open, ready, green, unheld and unarmed
 observations permit one guarded re-arm per drain, with the same read-back.
 Duplicate lines in one drain cannot cause repeated arm attempts.
+No arm, re-arm or queue jump goes ahead on a head that GitHub's merge queue
+has removed twice for `failed_checks`. The count is read from the PR timeline
+right before the mutation and covers only removals since the head's first
+check suite, the same count the auto-merge cron uses. If the timeline cannot be
+read, nothing is armed. A new head starts the count again, and a person can
+still queue the head by hand.
 An attended non-author review report can arm an internal PR even when its
 signed verdict is untrusted or unavailable. Signature diagnostics remain in the
 report. An internal PR with an explicit repository review mode of `none`
@@ -699,6 +705,18 @@ requester and the jobs it overrode are recorded on the ledger record as
 `despite_live`, and a queued ticket carries the reason into the drain. Review,
 merge and triage jobs keep their own rules, and `--despite-live` is refused for
 them.
+
+With declared `[host.peers]`, the check also covers the other hosts. Each
+host's governor census (`st crew --governor --json --local`, the census launch
+admission already reads from its peers) carries an `item_jobs` list: its live,
+launching and ending task jobs and its queued or claimed task tickets. A task
+spawn refuses an item a peer holds, naming the host, job and state, both before
+any worktree or ticket exists and again at launch under the admission lock. A
+job that ended on the peer drops out of its census and holds nothing. A peer
+whose holdings cannot be read (unreachable, an invalid census, or an older `st`
+whose census has no `item_jobs`) is UNKNOWN: a recruit pick is refused, and an
+explicit `--item` launch proceeds with one warning naming the unknown peer.
+`--despite-live REASON` overrides a peer holder as it does a local one.
 
 `--retry` of a task job runs the same check before it ends the original, so a
 retry refused for a sibling job leaves the original running. A retry of a job
@@ -1396,6 +1414,18 @@ no draft, `hold` or `do-not-merge`, no merge-queue entry, and no live or queued
 job on the PR or its item. Any of these, an unread fact, or a newer run of the
 same failing check leaves the event pending. The approval, crew-claim, round
 cap, pool and governor rules above are unchanged.
+
+**Merge-queue failure.** When the queue fails one head twice, the auto-merge
+cron appends one `task` / `ci-red` row with `queue_run`, the failed merge-group
+run URL or `null`. Its `failing` field lists the failed jobs as `check:NAME`.
+The drain keys that row on its own id,
+`sha256("st.merge-queue-failure/v1\n" + event_id)`. An ordinary `ci-red` task
+already settled on that head therefore cannot swallow it, and a repeated row
+starts nothing. The job record keeps the run and job names as
+`merge_queue_failure`, and the prompt quotes them as data. The PR's own checks
+are usually green in this state, so this evidence also counts in two places.
+It lifts the done-report hold for that head, and it proves an armed PR blocked
+once the timeline still shows two failures at the head.
 
 An event held only because the PR was armed can be offered again at the same
 head: once for a `ci-red` task held by a version that could not read its
