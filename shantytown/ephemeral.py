@@ -4393,13 +4393,16 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
         # end of the wait, and Enter is pressed only on a frame that is OURS.
         if state == OURS:
             break
-    if state == PARTIAL:
+    if state in (PARTIAL, FOREIGN):
+        # On a loaded host a frame read mid-redraw can show half of a paste token
+        # ("lines]" alone) or no box at all. One such frame proves nothing, so
+        # only a box that has stopped changing is judged.
         rows, still = _box_rows(screen), 0
         for _ in range(grow_looks):
             sleep(look_s)
             screen = capture()
             state = box_state(screen, text)
-            if state != PARTIAL:
+            if state == OURS:
                 break
             now = _box_rows(screen)
             still = still + 1 if now == rows else 0
