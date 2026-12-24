@@ -1074,6 +1074,13 @@ Forge and item reads share a 90-second budget per pass. With the writer's
 15-minute expiry, leaving a minute for variation in the work before the census.
 Spending the budget makes the census incomplete and marks no item unverified.
 
+The merge commit of a linked PR proven merged into `main` is kept in
+`velocity/merged-prs.json` under the store root, a private file beside the
+stale-ready ledger, so later passes do not read that PR again. Entries are bound
+to the forge, host, repository and PR number, and are read again after 7 to 13
+days. Open, closed, unreadable and otherwise unproven PRs are read every pass.
+A missing or damaged file only costs those reads; deleting it is safe.
+
 Seeds checks the full item’s child inventory against open-child counts in
 the shared and ephemeral graphs, in batches of 25 exact parent IDs. A timeout,
 partial response, 500-row cap, missing or shadowed parent, ambiguous child

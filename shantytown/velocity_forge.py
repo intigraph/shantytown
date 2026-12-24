@@ -16,16 +16,19 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
+import hashlib
 import json
+from pathlib import Path
 import re
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable, Iterable
 from urllib.parse import urlsplit
 
 from .crew_velocity import (COMMENT_COVERAGE_S, MERGE_COVERAGE_S, BudgetSpent, MergeProof,
-                            Unknown, _iso, _stamp, repo_row)
+                            Unknown, _iso, _stamp, repo_row, write_private_json)
 
 GITHUB_HOST = "github.com"
 # The consumer expires a census after 15 minutes and tend runs every 12. The
@@ -34,6 +37,11 @@ CENSUS_BUDGET_S = 90
 REQUEST_TIMEOUT_S = 30
 WORKERS = 6
 MAX_PAGES = 60
+# A remembered merge is read again after 7 to 13 days. The spread is per PR, so
+# the hundreds learned in one pass do not all come due in one later pass.
+MERGE_TTL_S = 7 * 86400
+MERGE_TTL_SPREAD_S = 6 * 86400
+MERGES_SCHEMA = "velocity-merges/v1"
 _OID = re.compile(r"[0-9a-f]{40}")
 _THREAD = re.compile(r"/(pull|pulls|issues)/\d+")
 # A draft review is not submitted, and Forgejo lists review REQUESTS as reviews.
@@ -268,6 +276,67 @@ def forgejo(api, budget: Budget) -> Provider:
     return Forgejo(urlsplit(api.base).hostname, api.origin_hosts, api, budget)
 
 
+class MergeStore:
+    """Proven merge commits kept between passes.
+
+    Reading several hundred linked PRs every pass spent a third of the read
+    budget to learn again that merged PRs were still merged, and a busy host
+    then ran out of time. Only a proven merge into main is kept, because only
+    that cannot change. An open, closed or unreadable PR is never stored.
+
+    The file saves reads and is no evidence of its own: damage to it, or to one
+    entry, costs a fresh read and never a failed census or an assumed merge.
+    """
+
+    def __init__(self, path: Path, *, now: float | None = None):
+        self.path, self._now = Path(path), int(time.time() if now is None else now)
+        self._lock, self._dirty = threading.Lock(), False
+        try:
+            data = json.loads(self.path.read_text())
+        except FileNotFoundError:
+            data = None
+        except (OSError, ValueError, RecursionError) as exc:
+            print(f"  velocity: remembered merges unreadable ({type(exc).__name__}); "
+                  "reading every linked PR", file=sys.stderr)
+            data = None
+        rows = (data.get("merges") if isinstance(data, dict)
+                and data.get("schema") == MERGES_SCHEMA else None)
+        self._rows = {key: row for key, row in rows.items()
+                      if self._fresh(key, row)} if isinstance(rows, dict) else {}
+
+    @staticmethod
+    def key(provider: Provider, repo: str, number: int) -> str:
+        # The forge and its host: a namesake PR elsewhere is a different PR.
+        return f"{provider.forge}:{provider.host}/{repo}#{number}"
+
+    def _fresh(self, key: str, row) -> bool:
+        if (not isinstance(row, dict) or type(row.get("read_at")) is not int
+                or not isinstance(row.get("commit"), str) or not _OID.fullmatch(row["commit"])):
+            return False
+        spread = int(hashlib.sha256(key.encode()).hexdigest(), 16) % (MERGE_TTL_SPREAD_S + 1)
+        # A read time in the future would otherwise never expire.
+        return 0 <= self._now - row["read_at"] < MERGE_TTL_S + spread
+
+    def get(self, key: str) -> str | None:
+        row = self._rows.get(key)
+        return row["commit"] if row else None
+
+    def put(self, key: str, commit: str) -> None:
+        with self._lock:
+            self._rows[key] = {"commit": commit, "read_at": self._now}
+            self._dirty = True
+
+    def save(self) -> None:
+        if not self._dirty:
+            return
+        try:
+            write_private_json(self.path, {"schema": MERGES_SCHEMA, "merges": self._rows})
+        except OSError as exc:
+            print(f"  velocity: merges not remembered ({type(exc).__name__})", file=sys.stderr)
+            return
+        self._dirty = False
+
+
 class Forges:
     """The providers one pass may use, built on first use and never substituted."""
 
@@ -275,6 +344,11 @@ class Forges:
         self._factories, self._built = factories, {}
         self._lock = threading.Lock()
         self._proofs: dict[tuple, str | None | Unknown] = {}
+        self._merges: MergeStore | None = None
+
+    def remember(self, merges: MergeStore) -> None:
+        """Answer for merges proven in an earlier pass, and keep new ones."""
+        self._merges = merges
 
     def provider(self, forge: str) -> Provider:
         with self._lock:
@@ -324,7 +398,18 @@ class Forges:
     def _commit(self, link):
         forge, repo, number = link
         try:
-            return self.provider(forge).merged_commit(repo, number)
+            provider = self.provider(forge)
+            if self._merges is None:
+                return provider.merged_commit(repo, number)
+            key = self._merges.key(provider, repo, number)
+            commit = self._merges.get(key)
+            if commit is not None:
+                provider.budget.timeout()  # a late answer fails the pass, read or not
+                return commit
+            commit = provider.merged_commit(repo, number)
+            if commit is not None:
+                self._merges.put(key, commit)
+            return commit
         except BudgetSpent:
             raise
         except Unknown as exc:
@@ -333,8 +418,14 @@ class Forges:
     def prefetch(self, links: Iterable[tuple]) -> None:
         """Read linked PRs concurrently; one at a time they outlast the budget."""
         todo = sorted(set(links) - set(self._proofs), key=str)
-        for link, commit in zip(todo, each(todo, self._commit)):
-            self._proofs[link] = commit
+        try:
+            for link, commit in zip(todo, each(todo, self._commit)):
+                self._proofs[link] = commit
+        finally:
+            # Also when the budget ran out: the next pass then starts from the
+            # merges this one did read, rather than failing the same way again.
+            if self._merges is not None:
+                self._merges.save()
 
     def merge_proof(self, links: Iterable[tuple[str | None, str, int]]) -> MergeProof:
         """Merge state over ALL of an item's linked (forge, repo, PR) links.

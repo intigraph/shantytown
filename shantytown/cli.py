@@ -22204,8 +22204,9 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
     fence also covers children. Seeds requires a shared server that supports
     both checks in the same transaction.
     """
-    from . import crew_velocity as cv, ephemeral as eph
+    from . import crew_velocity as cv, ephemeral as eph, velocity_forge as vf
     root = Path(a.root)
+    forges.remember(vf.MergeStore(root / "velocity" / "merged-prs.json"))
     records = eph.records(root)
     live = eph.live(root)
 

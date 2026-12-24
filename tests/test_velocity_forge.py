@@ -585,3 +585,161 @@ def test_late_success_cannot_prove_merge(world):
 
     with pytest.raises(cv.BudgetSpent):
         vf.github(budget, get=late).merged_commit("o/r", 5)
+
+
+# ---------------------------------------------------------------- remembered merges
+
+DAY = 86400
+
+
+@pytest.fixture
+def later(world, tmp_path):
+    """later(at) is a new pass at that time: only the file carries over."""
+    def start(at=NOW, **factories):
+        budget = vf.Budget()
+        forges = vf.Forges({
+            "github": lambda: vf.github(budget, get=world.gh),
+            "forgejo": lambda: vf.Forgejo(FJ, (FJ,), world.fj, budget)} | factories)
+        forges.remember(vf.MergeStore(tmp_path / "velocity" / "merged-prs.json", now=at))
+        world.gh.calls.clear()
+        world.fj.calls.clear()
+        return forges
+    start.path = tmp_path / "velocity" / "merged-prs.json"
+    return start
+
+
+def test_only_proven_merges_are_remembered(world, later):
+    world.gh.add("o/r", pull(1, merged=NOW, commit=A), pull(2), pull(3, merged=NOW, commit=B,
+                 base="dev"), pull(4, merged=NOW, commit="short"))
+    world.fj.add("o/r", pull(1, merged=NOW, commit=B))
+    links = [("github", "o/r", n) for n in (1, 2, 3, 4)] + [("forgejo", "o/r", 1)]
+
+    def states(forges):
+        forges.prefetch(links)
+        return [forges.merge_proof([link]) for link in links]
+    first = states(later())
+    assert len(world.gh.calls + world.fj.calls) == 5
+    assert later.path.stat().st_mode & 0o777 == 0o600
+    assert states(later(NOW + 720)) == first
+    assert [p.state for p in first] == ["merged", "none", "none", "unknown", "merged"]
+    # The open, off-main and unprovable PRs are read again; the merges are not.
+    assert sorted(world.gh.calls) == [f"repos/o/r/pulls/{n}" for n in (2, 3, 4)]
+    assert world.fj.calls == []
+    # An open PR that merges is seen on the next pass.
+    world.gh.repos["o/r"]["pulls"][2].update(merged=NOW, commit=B)
+    assert later(NOW + 1440).merge_proof([links[1]]).ref == B
+
+
+def test_a_remembered_merge_answers_for_one_forge_host_repo_and_number(world, later):
+    world.gh.add("o/r", pull(5, merged=NOW, commit=A), pull(6)).add("o/other", pull(5))
+    world.fj.add("o/r", pull(5))
+    assert later().merge_proof([("github", "o/r", 5)]).ref == A
+    for link in [("forgejo", "o/r", 5), ("github", "o/other", 5), ("github", "o/r", 6)]:
+        assert later().merge_proof([link]).state == "none"
+    assert later().merge_proof([(None, "o/r", 5)]).state == "unknown"
+    # The deployment's Forgejo moved: the old host's merge is no proof there.
+    world.fj.add("o/r", pull(5, merged=NOW, commit=B))
+    assert later().merge_proof([("forgejo", "o/r", 5)]).ref == B
+    moved = Forge("new.example", 50).add("o/r", pull(5))
+    forges = later(forgejo=lambda: vf.Forgejo("new.example", ("new.example",), moved, vf.Budget()))
+    assert forges.merge_proof([("forgejo", "o/r", 5)]).state == "none"
+    # Without its provider, a remembered merge is as unknown as a read.
+    assert later(forgejo=lambda: 1 / 0).merge_proof([("forgejo", "o/r", 5)]).state == "unknown"
+
+
+def test_remembered_merges_expire_between_seven_and_thirteen_days(world, later):
+    links = [("github", "o/r", n) for n in range(1, 61)]
+    world.gh.add("o/r", *(pull(n, merged=NOW, commit=A) for _, _, n in links))
+
+    def reads(at):
+        saved = later.path.read_text()
+        later(at).prefetch(links)
+        later.path.write_text(saved)
+        return len(world.gh.calls)
+    later().prefetch(links)
+    assert reads(NOW + 7 * DAY - 1) == 0
+    assert 0 < reads(NOW + 10 * DAY) < 60  # spread, not all in one pass
+    assert reads(NOW + 13 * DAY + 1) == 60
+    assert reads(NOW - 1) == 60  # recorded in the future
+    # Expired evidence proves nothing when the fresh read fails.
+    world.gh.override = {r"/pulls/": RuntimeError("down")}
+    assert later(NOW + 14 * DAY).merge_proof(links[:1]).state == "unknown"
+
+
+def test_a_damaged_file_costs_reads_and_never_a_proof(world, later):
+    link = ("github", "o/r", 5)
+    world.gh.add("o/r", pull(5, merged=NOW, commit=A))
+    later().prefetch([link])
+    good = json.loads(later.path.read_text())
+    (key, entry), = good["merges"].items()
+    later().prefetch([link])
+    assert world.gh.calls == []
+    # The PR now reads as open, so any proof below would come from the damage.
+    world.gh.add("o/r", pull(5))
+    bad_entries = [None, [], {}, entry | {"commit": "abc"}, entry | {"commit": None},
+                   entry | {"read_at": None}, entry | {"read_at": True}, entry | {"read_at": "1"}]
+    damage = [b"", b"{", b"\xff\xfe", b"[]", b"null", json.dumps(good)[:-9].encode()] + [
+        json.dumps(d).encode() for d in
+        [good | {"schema": "other"}, good | {"merges": [key]}, {"merges": good["merges"]}]
+        + [good | {"merges": {key: row}} for row in bad_entries]]
+    for raw in damage:
+        later.path.write_bytes(raw)
+        assert later().merge_proof([link]).state == "none", raw
+        assert len(world.gh.calls) == 1
+    # The next proven merge replaces the damaged file.
+    later.path.write_bytes(b"{")
+    world.gh.add("o/r", pull(5, merged=NOW, commit=A))
+    later().prefetch([link])
+    assert json.loads(later.path.read_text()) == good
+
+
+def test_an_unwritable_store_does_not_fail_the_proof(world, later, monkeypatch, capsys):
+    world.gh.add("o/r", pull(5, merged=NOW, commit=A))
+
+    def full(*_a):
+        raise OSError("disk full")
+    monkeypatch.setattr(vf, "write_private_json", full)
+    assert later().merge_proof([("github", "o/r", 5)]).ref == A
+    assert "not remembered (OSError)" in capsys.readouterr().err
+
+
+def test_a_pass_out_of_time_keeps_the_merges_it_read(world, later):
+    clock, budget_s = [0.0], 90
+    links = [("github", "o/r", n) for n in range(1, 41)]
+    world.gh.add("o/r", *(pull(n, merged=NOW, commit=A) for _, _, n in links))
+
+    def slow(path, *, timeout):
+        row = world.gh(path, timeout=timeout)
+        if len(world.gh.calls) > 20:
+            clock[0] = budget_s + 1
+        return row
+    budget = vf.Budget(budget_s, clock=lambda: clock[0])
+    forges = later(github=lambda: vf.github(budget, get=slow))
+    with pytest.raises(cv.BudgetSpent):
+        forges.prefetch(links)
+    kept = len(json.loads(later.path.read_text())["merges"])
+    assert 0 < kept < 40
+    # A remembered merge is no way around a spent budget either.
+    with pytest.raises(cv.BudgetSpent):
+        forges.merge_proof(links)
+    later().prefetch(links)
+    assert len(world.gh.calls) == 40 - kept
+
+
+def test_a_repeated_pass_reads_fewer_prs_and_classifies_the_same(tmp_path, monkeypatch, world):
+    world.gh.add("o/hub0", pull(5, merged=NOW - 9, commit=A))
+    world.fj.add("o/forge0", pull(7, merged=NOW - 8, commit=B))
+    items = _ledger(tmp_path)
+
+    def run():
+        world.forges._proofs.clear()
+        world.gh.calls.clear()
+        world.fj.calls.clear()
+        out = _pass(tmp_path, monkeypatch, world, items=items, real_ledger=True,
+                    repos=[f"{GH}/o/hub0", f"{FJ}/o/forge0"])
+        calls = world.gh.calls + world.fj.calls
+        return out, [c for c in calls if re.search(r"/pulls/\d+$", c)], len(calls)
+    first, linked, total = run()
+    assert first[0]["complete"] is True and len(linked) == 2
+    second, linked, repeated = run()
+    assert second == first and linked == [] and repeated == total - 2
