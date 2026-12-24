@@ -962,6 +962,21 @@ that error as its reason, and a second time ends as failed. In both cases the
 drain goes on to the next ticket: one bad ticket never ends a drain.
 Tickets dropped in the last 24h show
 on `--list` as `failed` with their reason.
+
+**The drain's log.** A drain is detached, so nobody sees what it prints. Every
+`--drain` therefore also appends its stderr lines to
+`<root>/ephemeral/queue-drain.log`: a refused trust prompt, a prompt st does not
+recognise, each refusal and requeue. When a queued launch ends as `launch failed`
+or `launch refused`, or its ticket is dropped at launch, the notice ends with
+`launcher log: <path>`. Look for the job name or ticket id in that file, and in
+`queue-drain.log.1` if it has rotated. If the log could not be written, the
+notice says so instead of naming a file.
+
+The log is readable by its owner only. It holds at most 1 MiB, plus one older
+segment of the same size. Credential-shaped text is masked before a line is
+stored, and lines are cut at 4096 characters. Only st's own stderr is kept: not
+stdout, and not the raw output of child processes. An error that stops the
+drain before it reads its configuration is still not recorded.
 A retry's superseded job does not drain: that slot is the retry's.
 
 ## The pool recruits from ready work
