@@ -1,7 +1,6 @@
 import json
 import time
 import os
-import sys
 from pathlib import Path
 import subprocess
 
@@ -9,8 +8,6 @@ import subprocess
 import pytest
 
 from shantytown import event_cleanup as c
-
-LINUX_ONLY = pytest.mark.linux_only('/proc open-file inspection')
 
 
 def git(*args):
@@ -266,12 +263,9 @@ def test_receipt_matches_allocated_du_for_removed_output(repo):
     output = tree / 'build'
     output.mkdir()
     (output / 'blob').write_bytes(b'x' * 19001)
-    if sys.platform.startswith('linux'):
-        measured = int(subprocess.check_output(['du', '-s', '-B1', str(output)], text=True).split()[0])
-    else:
-        # -B1 (byte units) is GNU du; BSD du reads -B as a block size and still
-        # prints 512-byte blocks. -k is POSIX, and APFS allocates whole 4 KiB.
-        measured = int(subprocess.check_output(['du', '-sk', str(output)], text=True).split()[0]) * 1024
+    # BSD du (macOS) has no byte block size: `-B1` prints 512-byte blocks
+    # there. `-k` means KiB to both, and allocation comes in whole KiB.
+    measured = int(subprocess.check_output(['du', '-s', '-k', str(output)], text=True).split()[0]) * 1024
     rows = sweep(repo)
     assert next(row['bytes'] for row in rows if row['path'] == str(output)) == measured
     assert not output.exists() and not tree.exists()
@@ -350,7 +344,6 @@ def test_unreadable_process_owner_remains_unknown(tmp_path, monkeypatch):
     assert c.in_use(tmp_path / 'target', proc) is None
 
 
-@LINUX_ONLY
 def test_live_worktree_process_is_in_use_and_preserved(repo):
     import sys
     root, _, tree = repo
