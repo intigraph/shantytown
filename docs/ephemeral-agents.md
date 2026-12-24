@@ -894,6 +894,11 @@ st replaces the pane once and checks again. If that pane has no scope of its
 own either, the ticket is queued again with its age and overrides, up to three
 times. After that the job ends as `launch failed` with the scope named.
 
+**Tooling source gives no answer.** The launch is refused, and the ticket is
+queued again with its age and overrides. It waits five minutes before each new
+launch, up to three times, and then ends as `launch refused` with that cause. An
+answer that is empty, rejected or malformed is not an outage and fails at once.
+
 **A launch survives its client.** A launch takes a minute or more, and callers
 often put a shorter limit on the command. `st agent spawn --ephemeral` and
 `--retry` therefore only wait: a detached process runs the launch, and the

@@ -250,3 +250,52 @@ def test_an_earlier_job_of_a_returned_ticket_does_not_settle_its_new_claim(tmp_p
     first = _claim(tmp_path)
     again = _claim(tmp_path, pid_alive=lambda _: False)
     assert again["id"] == first["id"] and again["recoveries"] == 1
+
+
+# --- the tooling source is silent ---------------------------------------------------------
+
+def test_a_silent_tooling_source_requeues_with_a_wait_then_fails(quiet, monkeypatch):  # noqa: F811
+    from shantytown.provision import ProvisionError, SourceUnavailable
+    root, _panes, launched, _ = quiet
+    refusal = SourceUnavailable("Quipu tooling source unavailable")
+
+    def refuse(a, card, *_a, **_k):
+        launched.append(card)
+        return cli._launch_refused(a, refusal)
+    monkeypatch.setattr(cli, "_launch", refuse)
+    first = _queue(root)
+    for n in range(1, cli._SOURCE_REQUEUES_MAX + 1):
+        _st(root, "--drain")
+        (back,) = eph.tickets(root)
+        assert back["id"] == first["id"] and back["source_requeues"] == n
+        assert back["not_before"] > time.time() and len(launched) == n
+        _st(root, "--drain")
+        assert len(launched) == n                   # it waits
+        with eph.lock(root):
+            eph.enqueue(root, dict(back, not_before=None))
+    _st(root, "--drain")
+    (rec,) = eph.records(root)
+    assert eph.tickets(root) == [] and "source unavailable" in rec["result"]["summary"]
+
+    refusal = ProvisionError("Quipu tooling source rejected or truncated the read")
+    _queue(root, "it-2")
+    _st(root, "--drain")
+    assert eph.tickets(root) == []                  # an answer is not an outage
+
+
+@pytest.mark.parametrize("error,outage", [("ToolingUnavailable", True), ("ToolingError", False)])
+def test_provisioning_names_an_outage_apart_from_a_bad_answer(tmp_path, monkeypatch, error, outage):
+    from shantytown import instructions, provision, tooling
+    from shantytown.protocols import Agent
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (tmp_path / ".shanty").mkdir()
+    monkeypatch.setattr(instructions, "prepare", lambda *a, **k: None)
+
+    def load(*_a, **_k):
+        raise getattr(tooling, error)("no")
+    monkeypatch.setattr(tooling, "load", load)
+    with pytest.raises(provision.ProvisionError) as caught:
+        provision.provision(Agent(name="w", role="worker", workspace=str(workspace)),
+                            tmp_path / ".shanty")
+    assert isinstance(caught.value, provision.SourceUnavailable) is outage

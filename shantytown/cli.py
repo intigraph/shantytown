@@ -3389,7 +3389,9 @@ def _launch_refused(a, why) -> int:
     """
     print(f"  refused: {why}", file=sys.stderr)
     from .fleet_governor import CapacityWait
+    from .provision import SourceUnavailable
     a._capacity_wait = why if isinstance(why, CapacityWait) else None
+    a._source_unavailable = isinstance(why, SourceUnavailable)
     a._startup_failure = _bounded_cause(why, _LAUNCH_REFUSAL_LEDGER_MAX)
     return REFUSED
 
@@ -7637,6 +7639,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         a._startup_unverified = False
         a._pane_scope_unsettled = False
         a._capacity_wait = None
+        a._source_unavailable = False
         if recruitment is not None:
             try:
                 recruitment.recheck(req, uid_launch, existing=True)
@@ -7668,6 +7671,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=False,
                                          scope_unsettled=True)
+        if (not started and rc == REFUSED and a._source_unavailable
+                and recruitment is None and recruiter_scope is None and not a.retry
+                and (ticket or {}).get("source_requeues", 0) < _SOURCE_REQUEUES_MAX):
+            # The tooling source did not answer. A short outage ended queued work
+            # as failed while launches a minute later were fine.
+            return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
+                                         a._startup_failure, unverified=False,
+                                         source_down=True)
         if (not started and not a._startup_delivered and getattr(a, "_startup_unverified", False)
                 and not (ticket or {}).get("submission_retry")
                 and recruitment is None and recruiter_scope is None and not a.retry):
@@ -7776,6 +7787,10 @@ def _spawn_carried_overrides(ticket) -> str:
 
 # Requeues of one ticket whose panes never got a systemd scope of their own.
 _SCOPE_REQUEUES_MAX = 3
+# Requeues of one ticket whose launch found the tooling source silent, and the wait
+# before each. A requeue kicks a drain, so without a wait one outage would spend all.
+_SOURCE_REQUEUES_MAX = 3
+_SOURCE_WAIT_S = 300
 
 
 def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
@@ -7824,7 +7839,7 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
 
 
 def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified,
-                          scope_unsettled=False):
+                          scope_unsettled=False, source_down=False):
     from . import ephemeral as eph
     panes = _panes(a)
     name = rec["name"]
@@ -7846,6 +7861,9 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
         replacement["submission_retry"] = True
     if scope_unsettled:
         replacement["scope_requeues"] = replacement.get("scope_requeues", 0) + 1
+    if source_down:
+        replacement["source_requeues"] = replacement.get("source_requeues", 0) + 1
+        replacement["not_before"] = time.time() + _SOURCE_WAIT_S
     eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session),
                  requeue=replacement, session_exists=panes.exists)
     a._ticket_requeued = True
