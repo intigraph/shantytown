@@ -5197,10 +5197,13 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     if number is None:
         return req, None
     sources = [label for label, text in labelled if number in pr_links(req.repo, text, host)]
-    # What the job is told to do NOW: the description, the notes and the newest
-    # comment (a relaunch brief). An old job-result comment linking the PR is
-    # exactly what bound two watch jobs to a PR they were told to leave alone.
-    current = [("the description", description), ("the notes", notes)]
+    # What the job is told to do NOW: the launcher's own --summary, the
+    # description, the notes and the newest comment (a relaunch brief). An old
+    # job-result comment linking the PR is exactly what bound two watch jobs to
+    # a PR they were told to leave alone, and their main-only instruction was in
+    # the --summary, which this check did not read.
+    current = [("the task brief", getattr(a, "_task_brief", None)),
+               ("the description", description), ("the notes", notes)]
     if len(labelled) > 3:
         current.append(labelled[-1])
     for where, text in current:
@@ -7568,9 +7571,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             authors = [assignee, getattr(lead, "reports_to", None), admin]
         if not item_ctx:
             item_ctx = "UNKNOWN: st could not read the item at spawn (this is not an empty item)."
-        item_ctx += job_context.render_lead_comments(job_context.lead_comments(
-            lambda: _spawn_reader(a), req.item,
-            authors, **shown_row))
+        else:
+            # Added after PR adoption, so a PR named only in the acceptance field never binds.
+            item_ctx += job_context.render_acceptance(
+                shown_row.get("snapshot"), getattr(snapshot, "description", None))
+        item_ctx += job_context.render_comments(
+            job_context.lead_comments(lambda: _spawn_reader(a), req.item, authors, **shown_row),
+            job_context.other_comments(lambda: _spawn_reader(a), req.item, authors,
+                                       snapshot=shown_row.get("snapshot")))
 
         @functools.cache
         def haul_pull(repo, forge, pr):
