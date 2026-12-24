@@ -242,6 +242,19 @@ def test_a_cancelled_ticket_is_not_brought_back(tmp_path):
     assert eph.tickets(tmp_path) == []
 
 
+def test_a_ticket_cancelled_during_a_launch_that_dies_stays_cancelled(quiet, monkeypatch):  # noqa: F811
+    root, _panes, launched, _ = quiet
+    ticket = _queue(root)
+    _stop_after_grant(monkeypatch, Killed())
+    with pytest.raises(Killed):
+        _st(root, "--drain")
+    assert _st(root, "--stop", ticket["id"]) == cli.OK
+    _st(root, "--drain")
+    assert eph.tickets(root) == [] and not launched
+    (rec,) = eph.records(root)
+    assert rec["result"]["cause"] == "launcher died"
+
+
 def test_an_earlier_job_of_a_returned_ticket_does_not_settle_its_new_claim(tmp_path):
     ticket = _queue(tmp_path)
     with eph.lock(tmp_path):

@@ -457,12 +457,13 @@ def abandoned_launches(root) -> list[dict]:
 
 def abandoned_ticket(root, rec: dict) -> dict | None:
     """The ticket that puts an abandoned launch back in the queue, or None when
-    it must end as failed: it cannot be queued, it was dropped, or a launch of it
-    died before. A death before the reservation counts too: one count per ticket."""
+    it must end as failed: it cannot be queued, it was dropped or cancelled, or a
+    launch of it died before. A death before the reservation counts too: one count per ticket."""
     ticket = rec.get("relaunch")
     if not isinstance(ticket, dict) or (ticket.get("recoveries") or 0) >= MAX_RECOVERIES:
         return None
-    if (queue_dir(root) / "dropped" / f"{ticket['id']}.json").exists():
+    if any((d / f"{ticket['id']}.json").exists()
+           for d in (queue_dir(root) / "dropped", removed_dir(root))):
         return None
     return dict(ticket, recoveries=(ticket.get("recoveries") or 0) + 1,
                 attempts=ticket.get("attempts", 0) + 1,
