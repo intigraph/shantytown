@@ -105,3 +105,18 @@ def test_task_prompt_routes_pr_body_through_publication(harness):
     text = eph.prompt(dict(REC, harness=harness))
     assert '--pr-body-file <file>' in text
     assert '`gh pr edit` and `gh api` are not available to jobs.' in text
+
+
+@pytest.mark.parametrize('harness', ['opencode', 'codex', 'claude', 'agy'])
+def test_task_brief_says_not_to_wait_for_a_build_hold(harness):
+    text = " ".join(eph.prompt(dict(REC, harness=harness)).split())
+    assert text.count("BUILD HOLD:") == 1
+    assert "do not wait for the hold to lift" in text
+    assert "leave a background wait running" in text
+    assert "commit, push (`st agent spawn --publish --head <sha>`) and open the PR" in text
+    assert "CI is the first build. Then report done" in text
+    assert "This waives no CI, publication gate or refusal." in text
+
+
+def test_review_brief_has_no_build_hold_publication_steps():
+    assert "BUILD HOLD:" not in eph.prompt(dict(REC, harness="claude", job="review", pr=7))

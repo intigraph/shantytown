@@ -3497,6 +3497,16 @@ REQUEST-CHANGES on any PR that adds another stack tool's names, shapes, connecto
 If the relevant row is unavailable, report the evidence gap as UNKNOWN. Never invent a citation."""
 
 
+# A job that finished its code sat behind a build hold in a background wait,
+# ended its turn, and was reaped as idle: good work was reported as failed.
+_BUILD_HOLD = """BUILD HOLD: if heavy local builds are held or refused, do not wait for the hold to lift.
+Never poll it, sleep on it or leave a background wait running: a job that ends its turn to wait is ended as failed.
+Run the checks that need no heavy build, commit, push (`st agent spawn --publish --head <sha>`) and open the PR
+the way this brief says. State in the PR body and the report which checks the hold prevented and that CI is
+the first build. Then report done: a build hold is not a blocker, and a check it prevented is neither a
+failure nor UNKNOWN evidence. This waives no CI, publication gate or refusal."""
+
+
 _TASK_VALIDATION = """{source}
 Commit on your own branch. Run the focused tests BEFORE publishing. Never push to main.
 For repository-wide validation, run `{validate} -- just check`
@@ -3513,6 +3523,7 @@ Set the PR body (and a conventional title) through publication itself:
 `gh pr edit` and `gh api` are not available to jobs.
 New failures or UNKNOWN/missing/timed-out base evidence block publication.
 CI stays the judge; this does not waive CI or any publication gate.
+""" + _BUILD_HOLD + """
 {pr_metadata}
 """
 
@@ -3680,7 +3691,7 @@ Set the PR body (and a conventional title) through publication itself:
 `st agent spawn --publish --head <sha> --pr-body-file <file> [--pr-title "type(scope): summary"]`.
 `gh pr edit` and `gh api` are not available to jobs.
 New failures or UNKNOWN/missing/timed-out base evidence block publication. CI stays the judge.
-"""
+""" + _BUILD_HOLD + "\n"
 
 _SLIM_REPORT = """
 When the task is done, run this ONE command, with the summary as ONE quoted argument, and then stop:
@@ -4961,6 +4972,30 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
     return rec
 
 
+def work_kept(rec: dict) -> str:
+    """Where an idle-ended job's commits are when no PR shows them, else "".
+
+    The headline said only FAILED, so a lead started a full second attempt at
+    work that was already on a branch. Only a verified push is called pushed; a
+    failed one may still have landed, so it is called unverified, not unpushed."""
+    ending = rec.get("end_publication") or {}
+    if ((rec.get("result") or {}).get("cause") != IDLE_CAUSE or rec.get("pr") or ending.get("pr")
+            or ending.get("state") == "no-work"):
+        return ""
+    branch = f"wt/{rec['name']}"
+    saved = rec.get("branch_checkpoint") or {}
+    pushed = ending if ending.get("state") == "pushed" else saved
+    head = pushed.get("head") if pushed.get("branch") == branch else None
+    local = ending.get("local_head")
+    if not head:
+        return (f"work kept: branch {branch}, commit {local} (push NOT verified; kept in the job worktree)"
+                if local else "")
+    # A lost or unverified create reply may have left a PR behind this branch.
+    pr = "PR state UNKNOWN" if saved.get("pr") else "no PR"
+    newer = f"; push of newer commit {local} NOT verified" if local and local != head else ""
+    return f"work kept: branch {branch}, commit {head} (pushed, {pr}{newer})"
+
+
 def report_head(rec: dict) -> str:
     """The result's headline, built from ledger fields st owns. It carries no
     agent-authored text, which is what lets st sign it (wake_text)."""
@@ -4974,6 +5009,8 @@ def report_head(rec: dict) -> str:
         head += " (delivered with residuals)"
     if r["cause"] != "report":
         head += f" — ended by {r['cause']}"
+    if kept := work_kept(rec):
+        head += f"; {kept}"
     return head
 
 
@@ -5946,6 +5983,7 @@ def detached_teardown(root, name: str, delay: float = 2.0) -> None:
 #: idles to its deadline. Several reap ticks, so one slow frame cannot end it.
 PROMPT_WAIT_S = 300
 IDLE_TIMEOUT_S = 30 * 60
+IDLE_CAUSE = "idle timeout"
 
 #: The approval footers, read off live panes: Codex 0.161's command approval
 #: and Claude Code's tool-permission prompt.
@@ -6279,7 +6317,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
             elif waiting is False and since is not None and not dry_run:
                 _prompt_clock(root, name, None)
         if not cause and rec["state"] == LIVE and _idle(root, rec, now):
-            cause = "idle timeout"
+            cause = IDLE_CAUSE
         if not cause:
             continue
         if not dry_run:

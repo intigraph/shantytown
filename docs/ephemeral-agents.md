@@ -3330,6 +3330,16 @@ The clock starts at spawn. With no readable transcript, only completed turns
 reset it. This check remains active even with the deadline disabled. A long
 silent command can therefore time out. Publish-first tasks follow the usual
 checkpoint path before teardown, pushing unfinished work without opening a PR.
+When commits exist and no PR shows them, the result headline (item comment, stop
+event and live wake) adds `work kept: branch <branch>, commit <sha>` and says
+whether the push of that commit was verified. If the final push was not verified,
+it names the last pushed commit, the newer commit in the job worktree, or both.
+Resume from that branch instead of starting again. A job without a commit keeps the plain headline.
+
+The task briefing tells jobs not to wait for a build hold. The job runs the checks
+that need no heavy build, commits, pushes, opens the PR, states that CI is the first
+build, and reports `done`. A background wait ends the turn, and the idle timeout
+then ends the job as failed. CI and the publication gates still apply.
 
 `[ephemeral.limits.<job>]` sets a job type's `lifetime_minutes` and `max_turns`.
 `[ephemeral.repo_limits."<owner>/<name>".<job>]` overrides those bounds for one
