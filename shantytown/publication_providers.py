@@ -32,6 +32,7 @@ class PublicationProvider(Protocol):
     json_writes: bool
     legacy_origin: bool
     local_trust: bool
+    mergeable_state: bool
     namespaced_events: bool
     native_landing: bool
     nested_comments: bool
@@ -58,6 +59,10 @@ class PublicationProvider(Protocol):
     def branch_head(self, api, repo, branch): ...
 
     def accepts_client(self, api) -> bool: ...
+
+    def repository_aliases(self, configured) -> tuple:
+        """The configured renames, as (old, new) pairs, that apply on this forge."""
+        ...
 
     def target_visibility(self, info, repo, configuration) -> bool: ...
 
@@ -89,6 +94,7 @@ class GitHub:
     json_writes = False
     legacy_origin = True
     local_trust = False
+    mergeable_state = True
     namespaced_events = False
     native_landing = False
     nested_comments = False
@@ -128,6 +134,9 @@ class GitHub:
     def accepts_client(self, api):
         from .pr_preflight import ForgejoAPI
         return not isinstance(api, ForgejoAPI)
+
+    def repository_aliases(self, configured):
+        return tuple(configured)
 
     def target_visibility(self, info, repo, configuration):
         if isinstance(info, dict) and info.get("full_name", repo) != repo:
@@ -206,6 +215,7 @@ class Forgejo:
     json_writes = True
     legacy_origin = False
     local_trust = True
+    mergeable_state = False
     namespaced_events = True
     native_landing = True
     nested_comments = True
@@ -250,6 +260,10 @@ class Forgejo:
     def accepts_client(self, api):
         from .pr_preflight import github
         return api is not github
+
+    def repository_aliases(self, configured):
+        # Configured renames name GitHub repositories. The same name here is another one.
+        return ()
 
     def target_visibility(self, info, repo, configuration):
         if (not isinstance(info, dict) or info.get("full_name") != repo

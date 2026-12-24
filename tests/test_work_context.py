@@ -11,7 +11,7 @@ import pytest
 from shantytown import seeds_item, work_context
 from shantytown.protocols import WorkItem
 
-ONTO = "http://aegis.gastown.local/ontology/"
+ONTO = "https://example.org/ontology/"
 GRAPH = "https://seeds.local/project/aegis"
 
 

@@ -11,7 +11,7 @@ from shantytown.quipu_auth import CredentialRefused
 
 AT = datetime(2026, 11, 27, 4, 45, 12, 345000, tzinfo=timezone.utc)
 TEXT = 'Ya good idea! Do that for auto directives / St is the right place fkr it too "quoted"\n\\ ünïcode'
-ONTO = "http://aegis.gastown.local/ontology/"
+ONTO = "https://example.org/ontology/"
 SEED = "demo-seed.1"   # any seed id; a real-looking one trips the secret scanner
 
 
@@ -414,7 +414,7 @@ def test_st_task_directive_refuses_an_unlinkable_ref_before_creating(tmp_path, m
     created = []
     monkeypatch.setattr(cli, "_tracker", lambda a: created.append(1) or (_ for _ in ()).throw(AssertionError))
     rc = cli.main(["--root", str(tmp_path), "task", "x",
-                   "--directive", "http://aegis.gastown.local/ontology/operator-directive-hand-minted"])
+                   "--directive", "https://example.org/ontology/operator-directive-hand-minted"])
     assert rc == cli.REFUSED and not created
     assert "not an operator message key" in capsys.readouterr().err
 

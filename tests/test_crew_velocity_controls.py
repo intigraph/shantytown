@@ -19,6 +19,7 @@ import pytest
 from shantytown import cli, config
 from shantytown.answer import Answer
 from shantytown import crew_velocity as cv
+from shantytown import velocity_forge as vf
 
 SHA = "c" * 40
 WHOLE = cv.MergeProof("merged", "o/r", SHA, whole_scope=True, proof=f"o/r#5@{SHA}")
@@ -61,7 +62,7 @@ def test_children_default_is_unknown_not_zero():
 def test_unknown_children_never_close_even_with_every_port_bound(tmp_path):
     board = Board(cv.ItemRead("w-1", 3, "open", open_children=None))
     counts = _checker(tmp_path, board).sweep(["w-1"])
-    assert counts == {"merged_on_main": 1, "unverified": 1, "closed": 0}
+    assert counts == {"merged_on_main": 0, "unverified": 1, "closed": 0}
     assert board.comments == [] and board.close_attempts == []
     # The same item with a counted zero does close, so the refusal above is
     # the UNKNOWN children and not some unrelated block.
@@ -72,23 +73,25 @@ def test_unknown_children_never_close_even_with_every_port_bound(tmp_path):
 def _binding(tmp_path, monkeypatch, tracker, toml=""):
     from shantytown import ephemeral as eph
     cfg_path = tmp_path / "shantytown.toml"
-    cfg_path.write_text('[velocity]\ncensus = "%s"\nrepos = ["o/r"]\n%s'
+    cfg_path.write_text('[velocity]\ncensus = "%s"\nrepos = ["github.com/o/r"]\n%s'
                         % (tmp_path / "out" / "v.json", toml))
     with cfg_path.open("a") as stream:
         stream.write(f'accepted_scope."w-1" = {{ revision = 3, proof = "{WHOLE.proof}", children = [] }}\n')
     cfg = config.load(tmp_path)
-    record = {"item": "w-1", "repo": "o/r", "pr": 5, "name": "eph-x"}
+    (tmp_path / "dispatch-receipts").mkdir(exist_ok=True)
+    record = {"item": "w-1", "repo": "o/r", "pr": 5, "name": "eph-x", "forge": "github"}
     monkeypatch.setattr(eph, "records", lambda root, include_archive=False, where=None:
                         [r for r in [record] if where is None or where(r)])
     monkeypatch.setattr(eph, "live", lambda root: [])
     monkeypatch.setattr(cli, "_tracker", lambda a, **k: tracker)
     monkeypatch.setattr(cli, "_priority_snapshot",
-                        lambda a: ([{"id": "w-1", "priority": 1, "assignee": "lead-a"}], []))
+                        lambda a, **kw: ([{"id": "w-1", "priority": 1, "assignee": "lead-a"}], []))
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {"base": 0})
-    monkeypatch.setattr(cv, "gh_repo_events",
-                        lambda repo, cutoff, **_k: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
+    monkeypatch.setattr(vf.Forges, "repo_events",
+                        lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
                                                                [], [], cutoff))
-    monkeypatch.setattr(cv, "gh_merge_proof", lambda links, **_k: WHOLE)
+    monkeypatch.setattr(vf.Forges, "prefetch", lambda self, links: None)
+    monkeypatch.setattr(vf.Forges, "merge_proof", lambda self, links: WHOLE)
     lead = SimpleNamespace(name="lead-a", role="lead", retired=False,
                            effective_roles=lambda: ("lead",))
     verdict = SimpleNamespace(max_agents=7, signal_lost=False)
@@ -148,7 +151,7 @@ def test_tend_binding_unreadable_children_count_unverified_never_zero(
     tracker = Tracker(children)
     census, ledger = _binding(tmp_path, monkeypatch, tracker, "close_stale = true\n")
     assert census["complete"] is True
-    assert census["merged_on_main"] == 1 and census["unverified"] == 1
+    assert census["merged_on_main"] == 0 and census["unverified"] == 1
     assert ledger["w-1"]["state"] == "unverified"
     assert "children" in ledger["w-1"]["why"]
     assert tracker.writes == []
@@ -218,7 +221,7 @@ def test_default_tend_pass_emits_nothing(tmp_path, monkeypatch):
 def test_configured_tend_pass_does_emit(tmp_path, monkeypatch):
     """The control above says no only because velocity is unconfigured."""
     census = tmp_path / "out" / "v.json"
-    calls = _tend(tmp_path, monkeypatch, f'[velocity]\ncensus = "{census}"\nrepos = ["o/r"]\n')
+    calls = _tend(tmp_path, monkeypatch, f'[velocity]\ncensus = "{census}"\nrepos = ["github.com/o/r"]\n')
     assert len(calls) == 1
 
 
@@ -291,7 +294,8 @@ def test_velocity_sources_declare_operation_and_limit_on_any_quipu_query():
     """Static: SPARQL in the velocity path is bounded; HTTP reads are labelled."""
     sources = [Path(cv.__file__).read_text()]
     import inspect
-    sources.append(inspect.getsource(cli._crew_velocity))
+    sources.append(inspect.getsource(cli._crew_velocity_census))
+    sources.append(Path(vf.__file__).read_text())
     for text in sources:
         for select in re.findall(r"SELECT\b[^\"']*", text):
             assert _LIMIT.search(select), select

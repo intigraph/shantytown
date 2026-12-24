@@ -68,7 +68,8 @@ for the restrictions.
 | `[ephemeral]` | limits on one-job agents | the example file, [Ephemeral agents](ephemeral-agents.md) |
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
-| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew `owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it requires a child-aware backend and an exact `accepted_scope` entry. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
+| `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew repository as `host/owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it requires a child-aware backend and an exact `accepted_scope` entry. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
+| `[checkouts]` | `roots`: the absolute directories that hold shared checkouts, searched in order for a bare repository name. Empty means `$GT_ROOT` (`~/gt`) | [Shared checkout roots](#shared-checkout-roots) below |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[directives.<key>]` | operator directives bound to a compliance check (`excerpt`, `check`, `action`); one without `check` is reported UNCHECKED | [Directive compliance](cli-supervision.md#directive-compliance) |
 | `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
@@ -77,6 +78,7 @@ for the restrictions.
 | `[memory]` | crew file-memory sync | [Per-crew file memory](#per-crew-file-memory-default-off) below, [Crew memory](crew-memory.md) |
 | `[dream]` | spare-capacity reflection | [Sleep / dream](dream.md) |
 | `[hostmem]` | the host memory floor for admitting a launch | `SHANTY_HOSTMEM_FLOOR_GIB` in the table below |
+| `[hostcpu]` | the CPU pressure at which new work is held (`pressure_pct`, `clear_pct`, `settle_seconds`) | [host CPU and memory](ephemeral-agents.md) |
 | `[escalation_poller]` | carrier records for an escalation poller | the paragraph above |
 
 It is `shantytown.toml`, never `shanty.toml` — `shanty` is a different program on the same PATH, for
@@ -170,8 +172,8 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_JOB_BROKER_MAX_TTL` | Maximum lifetime in positive whole seconds for broker jobs, subject to the controller ceiling. Set on spawn and queue drain controllers at or below `shuttle-signer serve --max-ttl`. Other signing modes ignore it. | `21600` |
 | `SHANTY_JOB_RUNS` | whether each ephemeral job is one Shuttle workflow run. With default settings, `shuttle` (default) starts a run at spawn, claims it on delivery and ends it on the report, signing with the administrator's EXISTING registered key (`--require-existing-keys`; no per-job key); `broker` uses a run-scoped capability via `SHUTTLE_SIGNER_SOCKET` and records locally verified transitions without administrator fallback; `none` records no run. A host with no `shuttle` on PATH records why on the ledger's `shuttle_run` and the job still runs. See docs/ephemeral-agents.md. | `shuttle` |
 | `SHANTY_RECORD_JOB_RUNS` | Off by default. Set to `1` on the finishing controller to [publish finished Shuttle runs](finished-job-runs.md) through Camayoc. Requires access to the signed run ledger and a `cy record workflow-run` version that accepts the jobs pack’s `st:` AgentTypes. An unconfirmed write logs a warning and job teardown continues. | unset |
-| `SHANTY_STALL_MIN` | minutes an idle worker may hold an in_progress item with zero pane/item/shell change before tend acts on the neglected anchor. At this threshold tend NUDGES the agent itself to close-or-release it (self-heal); the coordinator is only escalated to if that goes unanswered. Default 15 — ~30 consecutive unchanged 30s passes: far above prompt-render lag, far below the measured hours-long parked failure. The same threshold applies to LEADS: a lead idle on an in_progress item while holding ready work, unchanged for this long and not waiting on a live ephemeral job it spawned, raises one notice per stall episode to the administrator (aegis-0dh5). Ready items are counted after the same governor admission the haul applies, and decision/blocked-labelled anchors are excluded, so a lead whose held work is all parked raises nothing; neither does a lead stall with no ready work. Separately, every stop-time haul wake (worker or lead) now leads with `you hold N ready item(s): <ids>`, where N includes the item that stop claims. | `15` |
-| `SHANTY_STALL_ESCALATE_MIN` | minutes a still-frozen anchor waits AFTER the self-heal nudge before tend escalates it to the coordinator (aegis-es1tt). Default = `SHANTY_STALL_MIN`: the agent gets the same grace to act on the nudge that it got to be noticed. Any progress in the window re-arms the episode, so an agent that acts is never escalated; a decision/blocked-labelled anchor is never nudged or escalated at all. | `SHANTY_STALL_MIN` |
+| `SHANTY_STALL_MIN` | minutes an idle worker may hold an in_progress item with zero pane/item/shell change before tend acts on the neglected anchor. At this threshold tend NUDGES the agent itself to close-or-release it (self-heal); the coordinator is only escalated to if that goes unanswered. Default 15 — ~30 consecutive unchanged 30s passes: far above prompt-render lag, far below the measured hours-long parked failure. The same threshold applies to LEADS: a lead idle on an in_progress item while holding ready work, unchanged for this long and not waiting on a live ephemeral job it spawned, raises one notice per stall episode to the administrator. Ready items are counted after the same governor admission the haul applies, and asks and decision/blocked-labelled anchors are excluded, so a lead whose held work is all parked raises nothing; neither does a lead stall with no ready work. Separately, every stop-time haul wake (worker or lead) now leads with `you hold N ready item(s): <ids>`, where N includes the item that stop claims. | `15` |
+| `SHANTY_STALL_ESCALATE_MIN` | minutes a still-frozen anchor waits AFTER the self-heal nudge before tend escalates it to the coordinator. Default = `SHANTY_STALL_MIN`: the agent gets the same grace to act on the nudge that it got to be noticed. Any progress in the window re-arms the episode, so an agent that acts is never escalated; an anchor that `st work defer` refuses as an ask (by label, title or type), or any decision/blocked-labelled anchor, is never nudged or escalated at all. | `SHANTY_STALL_MIN` |
 | `SHANTY_GOVERNOR_WAKE` | **set by `st`, not by you** — the window name (`five_hour`\|`seven_day`) on the tend pass a governor reset-wake timer started. tend prints it when a tier is released, so the log says whether the crew came back via the one-shot wake or via the ordinary five-minute pass. Setting it by hand only mislabels a line; it changes no decision, because the timer never decides anything — it schedules a READING, and the reading releases the tier. Unset = an ordinary pass. | unset |
 | `SHANTY_DARK_AGENTS` | names (space/comma-separated) Rule Zero and tend must never count feedable — panes another orchestrator keeps respawning with this deployment's worker settings, which carry the stop-event wiring but route nothing here. The launch-stamp ownership gate excludes unstamped agents structurally; this list is the explicit override/belt for named ghosts. | the gastown-dark crew |
 
@@ -312,6 +314,8 @@ vocabulary_aliases = ["https://old.example/quechua/ns#"]        # earlier namesp
 ignore_handles = ["review"]  # handles in stored labels/titles that are not the operator
 handle_aliases = ["op"]      # further names of the SAME operator; read, never written
 ```
+
+A protected repository cannot be a key in `repository_aliases`. Operator decision labels use Unicode case folding for comparisons.
 
 `handle_aliases` gives one operator a second name without a second operator.
 Every reader that matches the operator's handle accepts `name` or any alias:
@@ -777,6 +781,17 @@ and items with no single `repo:owner/name` label are skipped. Claude takes the
 work while its governor admits; Codex takes P0 and P1 work when Claude is
 refused. Left on by default, the drain was a second recruiter beside Chaski and
 launched jobs no Chaski condition had fired for.
+
+Set `ready_hauls = true` in `[ephemeral.pool]` to accept grouped Chaski
+ready-work events for existing Seeds hauls. The default is false. This requires
+`sd ready --hauls --json`, attended writable tasks and publish-first enabled.
+The ranked pool and ordinary events use the same grouped view to avoid taking
+members individually. Only a grouped event can recruit a haul. One ticket
+reserves its members using the first member’s priority and the planned harness
+and context window. Launch checks the current group again before starting.
+Turning the option off prevents queued grouped events from starting. Running
+hauls retain their usual handoff and yield rules.
+
 In `[ephemeral.pool]`, `recruit_max_priority` accepts an integer from 0 to 4.
 Set it to 0 for P0 recruits only or 1 for P0 and P1. Omit it for no ceiling.
 The same table accepts `reserve`, a nonnegative number of slots withheld from
@@ -1017,6 +1032,27 @@ port; GitHub-only remotes do not meet the policy. No host is guessed from a URL'
 name. With remotes present and no configured hosts, classification is UNKNOWN.
 Exemptions are globs against absolute paths; they are not read from dotfiles.
 
+### Shared checkout roots
+
+```toml
+[checkouts]
+roots = ["~/src", "/srv/checkouts"]
+```
+
+A bare repository name (`--repo owner/name` on a queued or recruited job,
+`st repo worktree name`) resolves to a shared checkout under these directories,
+searched in order. In each root, `<name>` wins when it carries its own `.git`
+marker, then `<name>-src`; the first root that has either is used. A name found in
+no root resolves to the first root's `<name>`, which then refuses as "resolved no
+local checkout" unless `--checkout` names one. Each root must be absolute (`~` is
+expanded); a relative root is refused because a bare name never resolves against
+the current directory. Job worktrees are cut beside the checkout, so the cleanup
+sweeps also scan these roots.
+
+Absent or empty, the only root is `$GT_ROOT` (default `~/gt`), as before. The
+list replaces that default rather than adding to it: list `$GT_ROOT`'s directory
+too if some checkouts stay there.
+
 ## Velocity census (`[velocity]`)
 
 Off unless `census` is set. On the fleet owner host, every tend pass reads one
@@ -1030,9 +1066,58 @@ failed read writes `complete: false` instead, so the consumer drops the sample
 rather than alerting on a number nobody could read. The idle clock only
 advances on complete passes.
 
+A lead's idle clock restarts on an empty ready queue, a live ephemeral job, a
+new ephemeral spawn, or a crew dispatch. A crew dispatch is an `st go` whose
+receipt in `dispatch-receipts/` reached `assigned`, with that lead as sender and
+somebody else as recipient. It counts from the time the receipt was created, so
+a replay or a late reconciliation does not move it. Messages, dry runs,
+unverified sends, uncertain claims and sending an item again to its last
+recipient do not count. Crew dispatches do not change the lane utilization rows.
+
+A readable, empty receipt directory means nothing was dispatched. A missing
+directory, a failed scan or an unreadable receipt makes the census incomplete.
+An assigned receipt must record an observed submission and an assignment
+proof naming that receipt with a newer integer revision. Invalid proof also
+makes the census incomplete. The directory appears with
+the first `st go` on a `files` or `seeds` board; other backends write no
+receipts, so their census stays incomplete. Two kinds of handoff leave no
+receipt here and are not counted: an assignee set without `st go`, and a
+dispatch relayed to another host, whose receipt stays on that host.
+
+Each repository names its source host, and is read only from there:
+
+```toml
+[velocity]
+census = "/run/st/crew-velocity.json"
+repos = ["github.com/owner/app", "git.example/owner/app", "git.example/owner/quiet"]
+```
+
+`github.com` is read through `gh`, pinned to that host. Any other host must be
+the one in `SHANTY_FORGE_URL` or a `SHANTY_FORGE_HOST_ALIASES` entry, and is
+read as Forgejo with the deployment's forge credential (the `jobs` delivery of
+`SHANTY_FORGE_TOKEN_FILE` when declared, else the process environment). Every
+response must name the same host and repository back. No provider answers for
+another. A bare `owner/name`, an unknown host, a renamed repository or one
+declared twice makes the census incomplete.
+
+Each census row carries `forge` and `host`. Rows are keyed `owner/name`. When
+two forges hold the same `owner/name`, both rows are keyed `host/owner.name`
+instead, which fits the one-slash name the consumer accepts. Adding a namesake
+therefore renames the existing series.
+
 PR comments include conversation comments, review submissions and inline
-review comments. The census reads up to five pages of 100 inline comments
-per repository. If it cannot cover the six-hour window, the census is incomplete.
+review comments. Listings are read to their last page; a failed, malformed or
+repeated page, or one past 60 pages, makes the census incomplete.
+
+Forge and item reads share a 90-second budget per pass. With the writer's
+30-second limit that fits between a 12-minute tend interval and the consumer's
+15-minute expiry, leaving a minute for variation in the work before the census.
+Spending the budget makes the census incomplete and marks no item unverified.
+
+A merge into `main` does not change, so each proven merge commit is kept in
+`velocity/merged-prs.json` under the state root and read again after 7 to 13
+days. Open, closed and unreadable PRs are read on every pass. Deleting the file
+is safe: the next pass reads every linked PR again.
 
 Seeds checks the full item’s child inventory against open-child counts in
 the shared and ephemeral graphs, in batches of 25 exact parent IDs. A timeout,
@@ -1041,24 +1126,35 @@ status or other incomplete count leaves all candidates in that lookup unverified
 A count that disagrees with the full item read leaves that candidate unverified.
 
 A stale-ready candidate is a ready item with a PR recorded by one of its jobs.
+The PR is read from the forge the job recorded. An older record without one
+requires an explicit `[ephemeral.forge_by_repo]` mapping. A missing mapping for
+a legacy link or a conflict with the recorded forge leaves the item `unverified`.
+Another job with the same repository and PR number cannot supply the forge.
+A job that records no PR adds no link. A job that records a malformed PR number,
+or a PR without its repository, leaves the item `unverified` even when another
+job's PR merged.
 Every linked PR must have merged into `main` with an exact merge commit.
-A partial merge remains `unverified`. A design or implementation PR alone
-cannot prove that pending decisions or operational acceptance are complete.
+A partial merge remains `unverified` and out of the merged count, as does an
+item whose merged ref, whole scope or children are not proven. A design or
+implementation PR alone cannot prove that pending decisions or operational acceptance are complete.
 After reviewing the whole scope, record the exact item revision, all merged
-refs (sorted by repository and PR number, separated by comma and space) and
+refs (sorted by host/repository and PR number, separated by comma and space) and
 sorted direct child IDs in the velocity table. For example,
 
 ```toml
 [velocity.accepted_scope."work-1"]
 revision = 7
-proof = "owner/repo#5@0123456789abcdef0123456789abcdef01234567"
+proof = "github.com/owner/repo#5@0123456789abcdef0123456789abcdef01234567"
 children = ["work-2"]
 ```
 
-Missing or mismatched acceptance leaves the item unverified and out of the
+An acceptance written before refs named their host no longer matches and must
+be reviewed again. Missing or mismatched acceptance leaves the item unverified and out of the
 merged count. Live jobs prevent closure. The full item read supplies the
 revision, blockers, comments and direct children. Missing, partial, malformed,
-duplicate or oversized inventories (over 200 edges) are unknown. Open children,
+duplicate or oversized inventories (over 200 edges) are unknown. One item linked
+by several edge types is a normal inventory; the same edge twice, or one item
+with two statuses, is not. Open children,
 post-merge acceptance labels, deferrals and blockers exclude an item.
 
 Closure defaults off. With `close_stale = true`, shared Seeds receives one

@@ -27,7 +27,7 @@ def _detail(adapter, item):
 def _held(label):
     """Whole configured operator labels first: a prefix rule alone misses
     decision-<name> and blocked:needs-<name>."""
-    value = label.strip().lower()
+    value = operator_policy.normalize_label(label)
     policy = operator_policy.current()
     human = policy.ask_labels | policy.blocked_labels | policy.needs_decision_labels
     return value in human or value.split(":")[0] in EXCLUDED

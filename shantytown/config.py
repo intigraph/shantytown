@@ -52,6 +52,7 @@ loses work, so the default is the other one.
 from __future__ import annotations
 
 from . import publication_providers as providers
+from .operator_policy import QUIPU_REPO, normalize_label
 from .admin_wake_budget import Policy as AdminWakeBudget, parse as parse_admin_wake_budget
 
 import math
@@ -65,11 +66,13 @@ from .answer import Answer
 from .hygiene import Policy as HygienePolicy, configuration as hygiene_configuration
 
 from . import governor as governor_mod
+from . import hostcpu as hostcpu_mod
 from . import hostmem as hostmem_mod
 from . import quiet_detectors
 from . import halt as halt_mod
 from . import session_budget as session_budget_mod
 from .governor import Policy as GovernorPolicy, GovernorError
+from .hostcpu import Limits as HostCpuLimits
 from .hostmem import Limits as HostMemLimits
 from .session_budget import Limits as SessionLimits
 from .protocols import Agent
@@ -182,6 +185,7 @@ class Ephemeral:
     # second recruiter beside Chaski's ready-work condition and launched jobs
     # nobody's condition had fired for. `recruit = true` opts back in.
     recruit: bool = False
+    ready_hauls: bool = field(default=False, kw_only=True)
     recruit_max_priority: int | None = None
     recruit_reserve: int = 0
     mini: dict = field(default_factory=dict)
@@ -230,6 +234,9 @@ class Ephemeral:
     # (default: the worktree storage root, else the st root).
     disk_floor_gb: int = 0
     disk_path: str = ""
+    # CPUWeight on each job's pane scope (systemd default 100), so crew and desktop
+    # sessions win when the host is busy. 0 = leave the scope alone.
+    cpu_weight: int = 0
     build_root: str = ""
     build_idle_minutes: int = 30
     build_stuck_minutes: int = 30
@@ -353,19 +360,19 @@ class OperatorPolicy:
 
     @property
     def needs_labels(self) -> frozenset:
-        return frozenset(f"needs-{h}" for h in self.handles)
+        return frozenset(normalize_label(f"needs-{h}") for h in self.handles)
 
     @property
     def decision_labels(self) -> frozenset:
-        return frozenset(f"decision-{h}" for h in self.handles)
+        return frozenset(normalize_label(f"decision-{h}") for h in self.handles)
 
     @property
     def blocked_labels(self) -> frozenset:
-        return frozenset(f"blocked:needs-{h}" for h in self.handles)
+        return frozenset(normalize_label(f"blocked:needs-{h}") for h in self.handles)
 
     @property
     def needs_decision_labels(self) -> frozenset:
-        return frozenset(f"needs-{h}-decision" for h in self.handles)
+        return frozenset(normalize_label(f"needs-{h}-decision") for h in self.handles)
 
     @property
     def directive_labels(self) -> tuple[str, ...]:
@@ -407,6 +414,8 @@ class OperatorPolicy:
 
     def canonical_repo(self, repo: str) -> str:
         folded = repo.casefold()
+        if folded == QUIPU_REPO:
+            return repo
         for old, new in self.repository_aliases:
             if old.casefold() == folded:
                 return new
@@ -472,6 +481,12 @@ class Config:
     accounts: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
     hygiene: HygienePolicy = field(default_factory=HygienePolicy)
+    # [checkouts] roots: the directories that hold this host's shared checkouts,
+    # searched in order for a bare repository name. Empty means $GT_ROOT (~/gt),
+    # the only place a bare name could resolve before this key existed: a host
+    # that kept its checkouts elsewhere had every queued or recruited job
+    # without --checkout dropped for "resolved no local checkout".
+    checkout_roots: tuple[str, ...] = ()
     # [env] — this deployment's plumbing, folded in from env.json (aegis-8calr).
     # KEYS ARE NOT VALIDATED, deliberately, and it is the one table here that
     # isn't: the set is open by construction (a deployment's own guard path, a
@@ -527,6 +542,9 @@ class Config:
     # refilled by something finishing, and a governor that can only see the first
     # will admit an agent onto a box that cannot hold it.
     hostmem: HostMemLimits = field(default_factory=HostMemLimits)
+    # [hostcpu]: the same brake for CPU pressure (shantytown/hostcpu.py). Off by
+    # omission. host_admission combines the two for every start path.
+    hostcpu: HostCpuLimits = field(default_factory=HostCpuLimits)
     # [dream] — bounded background reflection on measured spare provider budget.
     # Default OFF: silence must never start spending tokens.
     dream: DreamPolicy = field(default_factory=DreamPolicy)
@@ -627,9 +645,11 @@ def _velocity(path, table) -> dict:
         out["velocity_" + key] = value
     repos = table.get("repos", [])
     if (not isinstance(repos, list)
-            or any(not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r)
-                   for r in repos)):
-        raise ConfigError(f"{path}: velocity.repos must be a list of owner/name repositories")
+            or any(not isinstance(r, str) or not re.fullmatch(
+                r"(?:[A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r) for r in repos)):
+        raise ConfigError(f"{path}: velocity.repos must be a list of host/owner/name repositories")
+    # A bare owner/name still loads, so an older file cannot stop every command.
+    # It names no source host, so the census it feeds is partial and says why.
     if out["velocity_writer"] and not out["velocity_census"]:
         raise ConfigError(f"{path}: velocity.writer requires velocity.census")
     out["velocity_repos"] = tuple(dict.fromkeys(repos))
@@ -714,11 +734,11 @@ def load_or_default(root) -> tuple[Config, str | None]:
 # --- parsing ----------------------------------------------------------------
 
 _TOP_KEYS = {"capture", "triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
-             "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time", "halt",
+             "roles", "precedence", "governor", "session_budget", "hostmem", "hostcpu", "quiet_time", "halt",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "velocity", "memory",
              "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene", "operator",
-             "directives"}
+             "directives", "checkouts"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -903,6 +923,7 @@ def _resolve(data: dict, path: Path) -> Config:
     except ValueError as error:
         raise ConfigError(f"{path}: {error}") from error
     return Config(capture=_capture_policy(path, data, capture_levels),
+                  checkout_roots=_checkout_roots(path, _table(path, data, "checkouts")),
                   hygiene=hygiene, **frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
                   publication_public_forgejo_repos=tuple(value.lower() for value in public_forgejo),
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
@@ -948,6 +969,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   session_budget=_session_budget(
                       path, _table(path, data, "session_budget")),
                   hostmem=_hostmem(path, _table(path, data, "hostmem")),
+                  hostcpu=_hostcpu(path, _table(path, data, "hostcpu")),
                   dream=_dream(path, _table(path, data, "dream")),
                   cycle_advice=_cycle_advice(path, _table(path, data, "cycle_advice")),
                   ephemeral=_ephemeral(path, _table(path, data, "ephemeral")),
@@ -959,6 +981,19 @@ def _resolve(data: dict, path: Path) -> Config:
 
 
 INBOX_STORES = ("seed", "message-graph")
+
+
+def _checkout_roots(path: Path, tbl: dict) -> tuple[str, ...]:
+    _refuse_unknown(path, "checkouts", tbl, {"roots"})
+    roots = tbl.get("roots", [])
+    # A relative root would resolve against whatever directory the command
+    # runs from, which is the cwd-relative bare name this resolver refuses.
+    if (not isinstance(roots, list)
+            or any(not isinstance(r, str) or not r.strip()
+                   or not Path(r).expanduser().is_absolute() for r in roots)):
+        raise ConfigError(f"{path}: checkouts.roots must be a list of absolute paths "
+                          "(~ is expanded)")
+    return tuple(dict.fromkeys(roots))
 
 
 def _escalation(path: Path, tbl: dict) -> str | None:
@@ -1032,6 +1067,9 @@ def _operator(path: Path, tbl: dict, data: dict | None = None) -> OperatorPolicy
             type(k) is str and type(v) is str and _REPO_SLUG.fullmatch(k) and _REPO_SLUG.fullmatch(v)
             for k, v in aliases.items())):
         raise ConfigError(f"{path}: operator.repository_aliases must map owner/repo to owner/repo")
+    for key in aliases:
+        if key.casefold() == QUIPU_REPO:
+            raise ConfigError(f"{path}: operator.repository_aliases cannot redirect protected repository {key!r}")
     vocab = tbl.get("vocabulary_aliases", [])
     if (not isinstance(vocab, list) or not all(
             type(iri) is str and re.fullmatch(r"https?://[^\s<>\"{}|^`\\]+[#/]", iri) for iri in vocab)):
@@ -1405,6 +1443,14 @@ def _hostmem(path: Path, tbl: dict) -> HostMemLimits:
     try:
         return hostmem_mod.parse(tbl)
     except hostmem_mod.HostMemError as e:
+        raise ConfigError(f"{path}: {e}") from e
+
+
+def _hostcpu(path: Path, tbl: dict) -> HostCpuLimits:
+    """[hostcpu]: hostcpu.py owns what a valid limit is, as for [hostmem]."""
+    try:
+        return hostcpu_mod.parse(tbl)
+    except hostcpu_mod.HostCpuError as e:
         raise ConfigError(f"{path}: {e}") from e
 
 
@@ -1799,7 +1845,7 @@ _EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foregr
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "build_root", "build_idle_minutes",
+                   "disk_floor_gb", "disk_path", "cpu_weight", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
@@ -1843,7 +1889,10 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
     values['recruit'] = recruit
     pool = _table(path, tbl, "pool")
-    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve"})
+    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve", "ready_hauls"})
+    values["ready_hauls"] = pool.get("ready_hauls", False)
+    if type(values["ready_hauls"]) is not bool:
+        raise ConfigError(f"{path}: ephemeral.pool.ready_hauls must be boolean")
     reserve = pool.get("reserve", 0)
     if type(reserve) is not int or reserve < 0:
         raise ConfigError(f"{path}: ephemeral.pool.reserve must be a nonnegative integer")
@@ -1872,16 +1921,19 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
-                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb",
+                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb", "cpu_weight",
                 "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
-                             "disk_floor_gb", "lifetime_minutes", "max_turns") else 1
+                             "disk_floor_gb", "cpu_weight", "lifetime_minutes",
+                             "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    if values["cpu_weight"] > 10000:
+        raise ConfigError(f"{path}: ephemeral.cpu_weight must be at most 10000")
     if "foreground_signal" in tbl:
         signal = tbl["foreground_signal"]
         if not isinstance(signal, str) or not Path(signal).is_absolute():

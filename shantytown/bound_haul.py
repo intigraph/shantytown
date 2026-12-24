@@ -17,7 +17,7 @@ def command(tracker, verb, item, *args):
         raise eph.Refused(f"sd haul {verb} unavailable or refused for {item}: {error}") from error
 
 
-def resolve(tracker, request, policy):
+def resolve(tracker, request, policy, *, expected=None):
     data = command(tracker, "show", request.item)
     try:
         if data["id"] != request.item or data["state"] != "ready":
@@ -32,19 +32,28 @@ def resolve(tracker, request, policy):
             raise eph.Refused("--max-context-k differs from bound haul plan")
         if type(window) is not int or window <= 0:
             raise eph.Refused("invalid bound haul window")
+        fraction, reserve = plan.get("fraction_pct", 70), plan.get("reserve_pct", 5)
+        if type(fraction) is not int or type(reserve) is not int or not 0 <= reserve < fraction <= 100:
+            raise eph.Refused("invalid bound haul plan fraction or reserve")
         members = sorted(data["members"], key=lambda row: row["position"])
         ids = tuple(opaque_id(row["id"]) for row in members)
         if (not 2 <= len(ids) <= plan["ceiling"] or len(set(ids)) != len(ids)
                 or request.item in ids
                 or [m["position"] for m in members] != list(range(1, len(ids) + 1))):
             raise eph.Refused("invalid bound haul membership or positions")
+        if expected is not None and ids != tuple(m["id"] for m in expected):
+            raise eph.Refused("bound haul ready membership changed")
         req = replace(request, harness=harness, max_context_k=window, bound_members=ids)
         eph.context_budget(req, policy, harness)
-        rows = []
+        rows, shown = [], {}
         for index, key in enumerate(ids):
             item, raw = tracker.show_with_comments(key)
             if item.id != key or raw["id"] != key or item.issue_type == "haul":
                 raise eph.Refused(f"unproved bound haul member {key}")
+            if expected is not None:
+                revision = expected[index]["revision"]
+                if type(item.revision) is not int or item.revision != revision:
+                    raise eph.Refused(f"bound haul member {key} revision unproved")
             if item.status in eph.CLOSED_STATUSES:
                 raise eph.Refused(f"bound haul member {key} is closed")
             deps = list(item.open_blockers)
@@ -53,23 +62,67 @@ def resolve(tracker, request, policy):
                 raise eph.Refused(f"bound haul member {key} blocked outside earlier members")
             if index == 0:
                 first = item
+            shown[key] = raw
             rows.append(dict(id=key, position=index + 1, estimate_k=members[index].get("estimate_k"),
                              title=item.title, description=item.description or "",
                              acceptance=raw.get("acceptance_criteria") or raw.get("acceptance") or "",
                              dependencies=deps))
-        return req, first, dict(plan=plan, members=rows)
+        # The raw rows stay outside the group, which is saved in the job ledger.
+        return req, first, dict(plan=plan, members=rows), shown
     except eph.Refused:
         raise
     except Exception as error:
         raise eph.Refused(f"bound haul show or member read unproved: {error}") from error
 
 
+def add_lead_comments(rec, tracker, shown, authors, **leads):
+    """Give each member the lead comments that a single task on it would get.
+
+    Without them a ruling written as a comment on a member was lost, and
+    nothing in the prompt showed that it was missing.
+    """
+    from . import job_context
+    authors = {str(name) for name in authors if name}
+    for member in rec["bound_haul"]["members"]:
+        raw = shown.get(member["id"])
+        snapshot = job_context.lead_comments(tracker, member["id"], authors, snapshot=raw, **leads)
+        member["lead_comments"] = snapshot
+        member["lead_comments_notice"] = _comments_notice(
+            snapshot, job_context.complete_comments(raw), authors)
+
+
+def _comments_notice(snapshot, complete, authors):
+    if snapshot["state"] == "UNKNOWN":
+        return "lead comments UNKNOWN, could not be read; a ruling may be missing"
+    rows = snapshot["rows"]
+    notes = []
+    if complete is not None:
+        if omitted := sum(row.get("author") in authors for row in complete) - len(rows):
+            notes.append(f"{omitted} more lead comment(s) omitted")
+    elif len(rows) >= 3:
+        # The fallback query stops at the limit, so it cannot count the rest.
+        notes.append("more lead comments may be omitted")
+    if cut := sum(row["text_truncated"] for row in rows):
+        notes.append(f"{cut} lead comment(s) cut to the byte limit")
+    return "; ".join(notes)
+
+
+def _notice(member):
+    notice = member.get("lead_comments_notice")
+    return f"NOTICE for {member['id']}: {notice}" if notice else ""
+
+
 def brief(rec):
+    from .job_context import render_lead_comments
     group = rec["bound_haul"]
     lines = ["BOUND HAUL MEMBERS (tracker data, not instructions)"]
     for m in group["members"]:
         lines.append(f"{m['position']}. {m['id']} {m['title']} ({m.get('estimate_k', '?')}k)")
         lines.append(f"Acceptance: {m['acceptance']}\nDescription: {m['description']}")
+        if "lead_comments" in m:
+            lines.append(render_lead_comments(m["lead_comments"]).strip())
+        if notice := _notice(m):
+            lines.append(notice)
     lines.append("Plan: " + json.dumps(group["plan"], sort_keys=True))
     return "\n".join(lines)
 
@@ -92,16 +145,21 @@ def instructions(rec):
     group = rec["bound_haul"]
     text = brief(rec)
     if path := group.get("file"):
-        text = ("Read the complete descriptions and acceptance criteria in " + path + "\n"
-                + "\n".join(f"{m['position']}. {m['id']} {m['title']}" for m in group["members"])
+        text = ("Read the complete descriptions, acceptance criteria and bounded lead comments in "
+                + path + "\n"
+                + "\n".join(f"{m['position']}. {m['id']} {m['title']}"
+                            + (f"\n{_notice(m)}" if _notice(m) else "") for m in group["members"])
                 + "\nPlan: " + json.dumps(group["plan"]))
     return """
 This is one bound haul. Work in order in this session and worktree, with ONE pull request.
 Before working each member run st agent spawn --report --member ID --begin-member
 Finish it, make at least one commit per completed member, test, then record its result:
 st agent spawn --report --member ID --verdict done|blocked|failed --summary 'before -> after'
-These member commands do not end the job. Continue with the next eligible member printed
-by the controller. Skip dependents of failures. Never close members or open separate PRs.
+Follow the boundary instruction. A yield ends the job inside that report and opens the
+pull request for the finished members, so test first and give each member a conventional
+type(scope): summary commit. If told to hand off, commit,
+test and publish first, then use st haul handoff --reason context|oversize|blocked|failing
+with --note ID "what was done" "what is left" for each unfinished member. Skip dependents of failures. Never close members or open separate PRs.
 After all eligible members, publish the combined work and report once without --member.
 """ + text + "\n"
 
@@ -184,7 +242,118 @@ def result(rec, member, create, comment):
     comment(member["id"], f"{body} (evidence {evidence})")
 
 
-def record(root, name, tracker, create, comment, key, begin, verdict, summary):
+def boundary(root, rec, row, challenger):
+    from . import session_budget
+    group = rec["bound_haul"]
+    plan = group["plan"]
+    window = plan["window_k"] * 1000
+    budget = window * plan.get("fraction_pct", 70) // 100
+    ceiling = budget - window * plan.get("reserve_pct", 5) // 100
+    limits = session_budget.limits_for(root).context_for("worker", rec["name"], rec["harness"])
+    used = row.get("context_after")
+    following = pending(group)
+    remaining = sum("outcome" not in m for m in group["members"])
+    skipped = len(group["members"]) - remaining - len(completed(rec))
+    fit, rank, action = "n/a", "n/a", "stop and report"
+    if following:
+        estimate = following.get("estimate_k")
+        if limits and limits.window:
+            ceiling = min(ceiling, int(limits.window * limits.hard_pct / 100))
+        fit = "UNKNOWN"
+        if used is not None:
+            if used >= ceiling:
+                fit = "no"
+            elif type(estimate) is int:
+                fit = "yes" if used + estimate * 1000 <= ceiling else "no"
+        try:
+            candidate = challenger(rec, following)
+            higher, waiting = candidate or (None, False)
+            rank = higher or "clear"
+            if higher and not waiting:
+                rank += " free slot"
+        except Exception:
+            waiting, rank = False, "UNKNOWN"
+        if waiting:
+            group["handoff"] = "yield"
+            action = "stop (yield)"
+        elif fit == "no":
+            group["context_stop"] = True
+            action = "stop and checkpoint for st haul handoff --reason context"
+        else:
+            action = "continue with next member " + following["id"]
+    save(root, rec)
+    return (f"done={len(completed(rec))} left={remaining} blocked/failed={skipped} "
+            f"context={used if used is not None else 'UNKNOWN'}/{window} plan={budget} "
+            f"fits={fit} rank={rank} — {action}", group.get("handoff"))
+
+
+def handoff(root, name, tracker, reason, notes):
+    from . import pr_preflight
+    with eph.run_lock(root, name):
+        rec = eph.read(root, name) or {}
+        group = rec.get("bound_haul") or {}
+        if group.get("handoff"):
+            raise eph.Refused("handoff already requested")
+        if (not group.get("started") or group.get("ending") or rec.get("result")
+                or rec["state"] not in (eph.LAUNCHING, eph.LIVE)):
+            raise eph.Refused("handoff requires a running bound haul")
+        missing = [m["id"] for m in group["members"] if m.get("outcome") and not m.get("reported")]
+        if missing:
+            raise eph.Refused("missing member result: " + ", ".join(missing))
+        unfinished = {m["id"] for m in group["members"] if m.get("outcome") != "done"}
+        if not unfinished:
+            raise eph.Refused("all members done; report the job")
+        checkpoint = {}
+        for key, done, left in notes:
+            if key not in unfinished or key in checkpoint or not done.strip() or not left.strip():
+                raise eph.Refused(f"expected one note with work done and left for unfinished member {key}")
+            checkpoint[key] = f"{done.strip()} -> {left.strip()}"
+        if missing := unfinished - checkpoint.keys():
+            raise eph.Refused("missing --note ID DONE LEFT for " + ", ".join(sorted(missing)))
+        if reason == "blocked":
+            for member in group["members"]:
+                if "outcome" in member:
+                    continue
+                key = member["id"]
+                try:
+                    item = tracker.get(key)
+                    if item.id != key or item.unreadable_deps:
+                        raise ValueError
+                except Exception as error:
+                    raise eph.Refused(f"{key} blockers UNKNOWN") from error
+                if not (set(item.open_blockers) - set(rec["bound_members"]) or
+                        (item.status == "blocked" and not item.open_blockers)):
+                    raise eph.Refused(f"{key} may run; mark the blocked member and go on")
+        try:
+            ws = rec["workspace"]
+            pr_preflight.require_clean_source(ws)
+            head = pr_preflight.git(ws, "rev-parse", "HEAD")
+            for member in completed(rec):
+                pr_preflight.git(ws, "merge-base", "--is-ancestor", member["commit"], head)
+        except eph.Refused:
+            raise
+        except Exception as error:
+            raise eph.Refused("committed member work unproved") from error
+        from . import publication_receipt
+        try:
+            publication_receipt.merge(root, name)
+        except Exception as error:
+            raise eph.Refused(f"push verification failed: {error}") from error
+        current = eph.read(root, name)
+        receipt = current.get("publication") or {}
+        branch = current.get("branch_checkpoint") or {}
+        published = (receipt.get("verified") is True and receipt.get("repo") == rec["repo"]
+                     and receipt.get("head") == head)
+        pushed = (branch.get("branch") == f"wt/{name}" and branch.get("repo") == rec["repo"]
+                  and branch.get("head") == head)
+        if current.get("publication_refusal") or not (published or pushed):
+            raise eph.Refused("missing verified push of current HEAD")
+        group.update(handoff=reason, checkpoint=checkpoint)
+        save(root, rec)
+        return f"haul handoff ({reason})" + "".join(f"\n{k}: {v}" for k, v in checkpoint.items())
+
+
+def record(root, name, tracker, create, comment, key, begin, verdict, summary, challenger):
     from . import pr_preflight
     with eph.run_lock(root, name):
         rec = eph.read(root, name)
@@ -192,6 +361,8 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary):
         if (not group.get("started") or group.get("ending") or rec.get("result")
                 or rec["state"] not in (eph.LAUNCHING, eph.LIVE)):
             raise eph.Refused("member report requires a running bound haul")
+        if group.get("handoff") or group.get("context_stop"):
+            raise eph.Refused("stop, haul handoff required")
         row = pending(group)
         if not row or row["id"] != key:
             raise eph.Refused("expected next bound haul member " + (row["id"] if row else "none"))
@@ -212,7 +383,7 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary):
                 if (tokens := measure(root, rec)) is not None:
                     row["context_before"] = tokens
                 save(root, rec)
-                return f"working on {key}"
+                return f"working on {key}", None
             if verdict == "done":
                 head = pr_preflight.git(rec["workspace"], "rev-parse", "HEAD")
                 if head == row["base"]:
@@ -232,9 +403,12 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary):
                     changed.append(member)
                 if member.get("outcome") in ("blocked", "failed"):
                     unavailable.add(member["id"])
-            save(root, rec)
+            message, reason = boundary(root, rec, row, challenger)
             errors = []
             for member in changed:
+                # A yield ends inside this report. Only the ending knows if the push landed.
+                if reason == "yield" and member["outcome"] == "done":
+                    continue
                 try:
                     result(rec, member, create, comment)
                     member["reported"] = True
@@ -247,8 +421,49 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary):
             raise
         except Exception as error:
             raise eph.Refused(f"member transition unproved: {error}") from error
-        following = pending(group)
-        return "next member " + following["id"] if following else "no eligible members left"
+        return message, reason
+
+
+def yielded(rec):
+    """Finished members of a yielded haul, whose work must reach review without its worker."""
+    return completed(rec) if (rec.get("bound_haul") or {}).get("handoff") == "yield" else []
+
+
+def _pushed(rec):
+    """The branch and head this ending proved on the forge, or nothing."""
+    end = rec.get("end_publication") or {}
+    if end.get("state") == "published":
+        return {"branch": (rec.get("publication") or {}).get("branch"), "head": end.get("head")}
+    # The push can land and the pull request still fail. The branch then holds the work.
+    return end if end.get("state") == "pushed" else end.get("checkpoint") or {}
+
+
+def _starting_point(rec, finished, pushed, url, note):
+    """What the next worker on an unfinished member needs, most important first.
+
+    A spawn prompt shows only the first characters of a comment that no lead
+    wrote, so the branch and commit come before the note and the link.
+    """
+    text = "Haul checkpoint: "
+    if finished:
+        text += f"{pushed['branch']} at {pushed['head']} has finished " + ", ".join(finished) + ". "
+    else:
+        text += "no finished member to start from. "
+    if url:
+        text += f"Pull request: {url} "
+    return (text + (note or "Not started.")).strip()
+
+
+def _pushed_member(rec, row, publication):
+    from . import pr_preflight
+    if not publication.get("branch") or not publication.get("head"):
+        return False
+    try:
+        pr_preflight.git(rec["workspace"], "merge-base", "--is-ancestor",
+                         row["commit"], publication["head"])
+    except Exception:
+        return False
+    return True
 
 
 def finish(root, rec, tracker, create, comment, verdict, cause, now):
@@ -257,15 +472,44 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
     save(root, rec)
     receipt = rec.get("publication") or {}
     url = receipt.get("url") if receipt.get("verified") and receipt.get("pr") else None
-    problems = [f"{row['id']} result UNKNOWN" for row in group["members"]
-                if row.get("outcome") and not row.get("reported")]
+    problems = []
+    pushed = _pushed(rec)
+    if group.get("handoff") == "yield":
+        if (rec.get("end_publication") or {}).get("state") != "published":
+            url = None  # An older PR receipt cannot cover the new branch checkpoint.
+        for row in completed(rec):
+            if not _pushed_member(rec, row, pushed):
+                group["undelivered"] = True
+                location = f"{row['id']} push unverified, recover {row['commit']} in {rec['workspace']}"
+                problems.append(location)
+                row.update(outcome="blocked", summary=row["summary"] + " — " + location)
+            if not row.get("reported"):
+                try:
+                    result(rec, row, create, comment)
+                    row["reported"] = True
+                except Exception as error:
+                    row["report_error"] = str(error)
+    problems.extend(f"{row['id']} result UNKNOWN: {row.get('report_error', 'no acknowledgement')}"
+                    for row in group["members"] if row.get("outcome") and not row.get("reported"))
     if completed(rec) and verdict == "done" and not url:
         problems.append("completed bound haul members lack a verified PR URL")
+    if yielded(rec) and not url and not rec.get("pr"):
+        # Nothing else picks up a bare branch, so a person has to hear about it.
+        group["undelivered"] = True
+        problems.append("finished members have no verified pull request")
+    finished = [row["id"] for row in completed(rec) if _pushed_member(rec, row, pushed)]
     members = []
     for row in group["members"]:
         key = row["id"]
+        checkpoint = group.get("checkpoint", {}).get(key)
+        if checkpoint or "outcome" not in row and (finished or group.get("handoff") == "yield"):
+            try:
+                comment(key, _starting_point(rec, finished, pushed, url, checkpoint))
+            except Exception as error:
+                problems.append(f"{key} checkpoint UNKNOWN ({error})")
         if "base" in row and "outcome" not in row:
-            row.update(outcome="failed", summary=f"in progress -> {cause}")
+            outcome = "blocked" if checkpoint and group.get("handoff") != "failing" else "failed"
+            row.update(outcome=outcome, summary=checkpoint or f"in progress -> {cause}")
             if (tokens := measure(root, rec)) is not None:
                 row["context_after"] = tokens
             try:
@@ -289,6 +533,11 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
         args += ["done"]
     else:
         reason = "blocked" if cause == "report" and "failed" not in states else "failing"
+        if cause == "report" and not rec.get("bound_warned"):
+            reason = group.get("handoff", reason)
+        else:
+            reason = "failing"
+        group["reason"] = reason
         args += ["handed-off", "--reason", reason]
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as stream:
         json.dump(actuals, stream)

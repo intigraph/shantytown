@@ -60,6 +60,14 @@ def _no_detached_self_cycle_waiter(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_detached_queue_waiter(monkeypatch):
+    """A held queue leaves a detached waiter behind. A test must not start one
+    against its tmp root; tests of the waiter call it directly or stub this."""
+    from shantytown import queue_wake
+    monkeypatch.setattr(queue_wake, "start", lambda root: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_host_verdict_signers(monkeypatch, tmp_path):
     """A real /etc pin file must not turn pool unit tests into live registry reads.
     Tests of signer custody install their own explicit fixture after this."""
@@ -68,6 +76,16 @@ def _no_host_verdict_signers(monkeypatch, tmp_path):
     # The verify single-flight lock is host-wide by design; a test must not
     # queue behind (or write metrics into) the operator's real state dir.
     monkeypatch.setattr(gate_verdict, "verify_state_dir", lambda: tmp_path / "verify-state")
+
+
+@pytest.fixture(autouse=True)
+def _no_merge_queue_failures(monkeypatch):
+    """Every arm now reads the PR's merge-queue removals first. The forge fakes
+    across the suite answer any GraphQL call with the PR node alone, so the read
+    would refuse every arm they model. Here the queue has failed nothing; tests
+    of the count restore the real reader (tests/test_merge_queue_failure.py)."""
+    from shantytown import pr_auto_merge
+    monkeypatch.setattr(pr_auto_merge, "queue_failures", lambda *a, **k: [])
 
 
 @pytest.fixture(autouse=True)
@@ -236,6 +254,79 @@ def _no_real_steam_appinfo(_guard_directories, monkeypatch):
     """
     monkeypatch.setattr("shantytown.steam_appinfo.DEFAULT_PATH",
                         str(_guard_directories["steam-isolated"] / "appinfo.vdf"))
+
+
+def _private_job_root():
+    """Make a private parent for this run's job temp directories; return it held open.
+
+    Between mkdir and open the name could be swapped, so what we opened must be
+    ours, private and EMPTY. Anything else is refused and left exactly as it is.
+    """
+    import os, stat, tempfile
+    path = tempfile.mkdtemp(prefix="stt-", dir="/tmp")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700 or os.listdir(fd):
+        os.close(fd)
+        raise RuntimeError(f"{path} is not the empty private directory just made; left alone")
+    return Path(path), fd
+
+
+def _remove_private_job_root(path, fd):
+    """Empty the directory open at fd, then remove path if it is still that directory.
+
+    Contents go through the descriptor, so a directory that replaced ours keeps
+    its files. Nothing happens once path names anything else.
+    """
+    import os, shutil, stat
+    try:
+        if not os.path.samestat(os.fstat(fd), os.lstat(path)):
+            return
+        for name in os.listdir(fd):
+            if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                shutil.rmtree(name, dir_fd=fd)
+            else:
+                os.unlink(name, dir_fd=fd)
+        if os.path.samestat(os.fstat(fd), os.lstat(path)):
+            os.rmdir(path)  # never removes a directory that holds anything
+    except OSError:
+        pass  # gone, or no longer ours to remove
+    finally:
+        os.close(fd)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _private_job_tmpdirs():
+    """No test may use the real /tmp/stj-<hash> names.
+
+    They are fixed under /tmp to keep sockets short, so tmp_path does not
+    contain them. Tests that launched a job without tearing it down left 59,000
+    on one host, next to the directories of live jobs. The suite gets its own
+    short parent instead, so it never creates or removes a name a job could own.
+    Yields the production values; `real_job_tmp` puts them back for one test.
+    """
+    import re
+    from shantytown import ephemeral
+    production = (ephemeral.JOB_TMP_PARENT, ephemeral._SANDBOX_ARG)
+    root, fd = _private_job_root()
+    patch = pytest.MonkeyPatch()
+    patch.setattr(ephemeral, "JOB_TMP_PARENT", root)
+    patch.setattr(ephemeral, "_SANDBOX_ARG", re.compile(
+        production[1].pattern.replace('"/tmp/stj-', '"' + re.escape(str(root)) + "/stj-")))
+    try:
+        yield production
+    finally:
+        patch.undo()
+        _remove_private_job_root(root, fd)
+
+
+@pytest.fixture
+def real_job_tmp(_private_job_tmpdirs, monkeypatch):
+    """The production path and allowlist. For checks on names only: create nothing."""
+    from shantytown import ephemeral
+    parent, allowlist = _private_job_tmpdirs
+    monkeypatch.setattr(ephemeral, "JOB_TMP_PARENT", parent)
+    monkeypatch.setattr(ephemeral, "_SANDBOX_ARG", allowlist)
 
 
 @pytest.fixture(autouse=True)

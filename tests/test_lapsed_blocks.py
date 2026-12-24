@@ -132,3 +132,132 @@ def test_failed_due_read_preserves_unrelated_receipts(tmp_path):
     retained = json.loads(alerter.path.read_text())
     assert retained["entries"][old] == 123
     assert retained["pending"] == pending
+
+
+class StaleBoard:
+    """Pending unlocks whose items are open with every gate lapsed."""
+
+    def __init__(self, tmp_path, monkeypatch, count=37):
+        self.root, self.exact, self.batches, self.logs = tmp_path, [], [], []
+        (tmp_path / "notify").mkdir()
+        self.broken = False
+        self.tracker = SdTracker(store=str(tmp_path / "fixture"))
+        at = "2026-01-01T12:00:00Z"
+        self.events = {f"lab-{n}": dict(
+            kind="unlock", id=f"lab-{n}", episode=f"seeds:unlock:lab-{n}:1",
+            recipient="bob", observed_at=at) for n in range(count)}
+        self.rows = {key: dict(
+            id=key, assignee="bob", status="open", priority=1, revision=4,
+            gates=dict(status="exact", gates=[dict(state="lapsed", recheck_at=at)]))
+            for key in self.events}
+        self.tracker._bd = self.show
+        self.tracker._use_remote_projection = lambda: True
+        self.tracker.prove_store = lambda: None
+        monkeypatch.setattr("shantytown.seeds_plate.item_revisions", self.revisions)
+        monkeypatch.delenv("ST_UNLOCK_READ_HOLD", raising=False)
+
+    def show(self, verb, key, *_):
+        self.exact.append(key)
+        return subprocess.CompletedProcess((), 0, json.dumps([self.rows[key]]))
+
+    def revisions(self, _proof, keys, *, timeout):
+        self.batches.append(list(keys))
+        if self.broken:
+            raise TimeoutError
+        return {key: self.rows[key]["revision"] for key in keys}
+
+    def sweep(self):
+        self.exact.clear(), self.batches.clear(), self.logs.clear()
+        return [row["id"] for row in lapse.project(
+            self.root, self.tracker, list(self.events.values()), *crew(True), self.logs.append)]
+
+
+def test_unchanged_stale_unlocks_do_not_repeat_every_exact_read(tmp_path, monkeypatch):
+    board = StaleBoard(tmp_path, monkeypatch)
+    assert board.sweep() == [] and len(board.exact) == 37 and not board.batches
+    assert "UNKNOWN (ValueError: open item with lapsed gates), ACK held" in board.logs[0]
+    seen = []
+    for _ in range(8):
+        assert board.sweep() == []
+        assert len(board.exact) == lapse.HELD_REREADS and len(board.batches) == 1
+        assert "unlock UNKNOWN for 32 unchanged items" in board.logs[0]
+        assert "ACK held" in board.logs[0]
+        seen += board.exact
+    # The rotation reaches every item, so no verdict is held forever.
+    assert set(seen) == set(board.events)
+
+
+def test_changed_revision_or_generation_is_read_in_the_same_sweep(tmp_path, monkeypatch):
+    board = StaleBoard(tmp_path, monkeypatch)
+    board.sweep(), board.sweep()
+    # These two were just re-read, so the rotation alone would not pick them.
+    ready, replayed = board.exact[:2]
+    board.rows[ready].update(revision=5, gates=dict(status="exact", gates=[]))
+    board.events[replayed]["episode"] = f"seeds:unlock:{replayed}:2"
+    assert board.sweep() == [ready]
+    assert {ready, replayed} <= set(board.exact)
+    assert len(board.exact) == lapse.HELD_REREADS + 2
+    assert ready not in json.loads((tmp_path / "notify" / "unlock-held.json").read_text())
+
+
+def test_unreadable_revisions_keep_unknown_and_the_rotation(tmp_path, monkeypatch):
+    board = StaleBoard(tmp_path, monkeypatch)
+    board.sweep()
+    board.broken = True
+    assert board.sweep() == [] and len(board.exact) == lapse.HELD_REREADS
+    assert "unlock revisions UNKNOWN (TimeoutError)" in board.logs[0]
+
+
+def test_an_item_missing_from_the_revision_read_is_read_exactly(tmp_path, monkeypatch):
+    board = StaleBoard(tmp_path, monkeypatch, count=8)
+    board.sweep()
+    monkeypatch.setattr("shantytown.seeds_plate.item_revisions", lambda *a, **k: {})
+    board.sweep()
+    assert len(board.exact) == 8
+
+
+@pytest.mark.parametrize("change", ["rollback", "corrupt", "old", "local"])
+def test_exact_reads_resume_without_a_usable_hold(tmp_path, monkeypatch, change):
+    board = StaleBoard(tmp_path, monkeypatch)
+    board.sweep()
+    path = tmp_path / "notify" / "unlock-held.json"
+    if change == "rollback":
+        monkeypatch.setenv("ST_UNLOCK_READ_HOLD", "0")
+    elif change == "corrupt":
+        path.write_text("[")
+    elif change == "old":
+        rows = json.loads(path.read_text())
+        path.write_text(json.dumps({k: dict(r, read_at=r["read_at"] - 86400)
+                                    for k, r in rows.items()}))
+    else:
+        board.tracker._use_remote_projection = lambda: False
+    assert board.sweep() == [] and len(board.exact) == 37
+
+
+def test_failed_reads_and_active_gates_are_never_held(tmp_path, monkeypatch):
+    board = StaleBoard(tmp_path, monkeypatch, count=8)
+    for key, row in board.rows.items():
+        if key == "lab-0":
+            row["gates"]["status"] = "unknown"
+        else:
+            row["gates"]["gates"].append(dict(state="active", recheck_at="2099-01-01T00:00:00Z"))
+    for _ in range(2):
+        assert board.sweep() == [] and len(board.exact) == 8
+
+
+def test_item_revisions_reads_all_items_in_one_bound_query(monkeypatch):
+    from shantytown import seeds_plate
+    queries = []
+    rows = [dict(requested="lab-1", revision=4), dict(requested="lab-2", revision=1),
+            dict(requested="lab-2", revision=2), dict(requested="lab-3", revision="7")]
+
+    def query(_proof, text, _timeout):
+        queries.append(text)
+        return dict(rows=rows)
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    proof = SimpleNamespace(graph="https://seeds.local/project/lab")
+    assert seeds_plate.item_revisions(proof, ["lab-1", "lab-2", "lab-3", "lab-4"]) == {"lab-1": 4}
+    assert len(queries) == 1 and "VALUES" not in queries[0]
+    rows.append(dict(requested="foreign", revision=4))
+    with pytest.raises(ValueError, match="identity"):
+        seeds_plate.item_revisions(proof, ["lab-1"])

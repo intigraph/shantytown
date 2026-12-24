@@ -442,3 +442,12 @@ def test_stop_activity_ignores_newer_tool_events(tmp_path):
     conn.commit(); conn.close()
     assert stats.last_activity(tmp_path) == {'alice': 20., 'bob': 30.}
     assert stats.last_activity(tmp_path, kind='stop') == {'alice': 10.}
+
+
+def test_last_activity_until_ignores_newer_events(tmp_path):
+    conn = stats._db(tmp_path)
+    conn.executemany('INSERT INTO events (ts,agent,kind) VALUES (?,?,?)',
+        [(10., 'alice', 'stop'), (15., 'alice', 'tool'), (20., 'alice', 'stop')])
+    conn.commit(); conn.close()
+    assert stats.last_activity(tmp_path, until=16.) == {'alice': 15.}
+    assert stats.last_activity(tmp_path, kind='stop', until=16.) == {'alice': 10.}

@@ -63,6 +63,14 @@ class ReceiptConflict(ValueError):
     """No submission, assignment or replay is authorized by this receipt."""
 
 
+def validate_assignment_proof(row, proof):
+    """Apply the same receipt binding to native read-back and stored evidence."""
+    if (not isinstance(proof, dict) or proof.get('receipt') != row['id']
+            or type(proof.get('revision')) is not int
+            or proof['revision'] <= row['revision']):
+        raise ReceiptConflict('native assignment receipt proof incomplete')
+
+
 class RetirementRefused(ReceiptConflict):
     """The native item was read exactly, and its state does not permit retirement.
 
@@ -371,11 +379,9 @@ class ReceiptStore:
     def recover_assignment(self, ident, proof):
         """Only a native read-back carrying this exact receipt repairs a claim."""
         row = self.read(ident)
-        if (row['state'] not in ('assigning', 'assigned')
-                or not isinstance(proof, dict) or proof.get('receipt') != ident
-                or type(proof.get('revision')) is not int
-                or proof['revision'] <= row['revision']):
+        if row['state'] not in ('assigning', 'assigned'):
             raise ReceiptConflict('native assignment receipt proof incomplete')
+        validate_assignment_proof(row, proof)
         if row['state'] == 'assigned':
             if proof != row['assignment']:
                 raise ReceiptConflict('native assignment receipt proof changed')

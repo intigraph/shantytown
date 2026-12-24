@@ -27,6 +27,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import hook_eligibility
+from .hook_eligibility import EventLog, Opportunity
+
 SCHEMA = "st.hook-bundle/1"
 REGISTRY_DIR = "hook-bundles"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
@@ -298,6 +301,9 @@ NOT_CHECKED = "not-checked"
 #: cannot-tell: a codex role file on a Mac that runs no codex otherwise read as a
 #: permanent not-checked, indistinguishable from a coverage hole (aegis-9uq.2).
 NOT_IN_USE = "not-in-use"
+#: The hook runs, and its tool says it is storing nothing. A failure of its own: not
+#: silent (the hook was invoked) and not unknown (the tool gave its reason).
+CAPTURE_OFF = "capture-off"
 
 
 @dataclass
@@ -317,7 +323,7 @@ class CheckResult:
         if self.registry_errors:
             return 1
         failing = {"configured": {"missing", "unsupported", "duplicate"}, "live": {"stale"},
-                   "firing": {"silent"}}
+                   "firing": {"silent", CAPTURE_OFF}}
         unknown = {"configured": {"unreadable"}, "live": {"unknown"}, "firing": {"unknown"}}
         if any(i[k] in v for i in self.items for k, v in failing.items()):
             return 1
@@ -336,6 +342,9 @@ class CheckResult:
                 "duplicate": n("configured", "duplicate"),
                 "live_ok": n("live", "ok"), "live_stale": n("live", "stale"),
                 "firing_ok": n("firing", "ok"), "firing_silent": n("firing", "silent"),
+                "firing_capture_off": n("firing", CAPTURE_OFF),
+                "firing_unknown": n("firing", "unknown"),
+                "no_eligible_event": sum(1 for i in self.items if i.get("eligibility") == "none"),
                 "not_in_use": sum(1 for i in self.items if NOT_IN_USE in (i["live"], i["firing"]))}
 
     def to_json(self, root=None, host=None) -> dict:
@@ -552,6 +561,9 @@ class Running:
     settings_file: str
     launch_bytes: bytes | None = None
     launch_sha256: str | None = None
+    #: When it launched. Earlier events belong to a process that may not have
+    #: carried the hook.
+    launched_at: float | None = None
 
 
 def _hooks_from_bytes(harness: str, data: bytes) -> dict | None:
@@ -631,6 +643,21 @@ def apply_live(res: CheckResult, running: list[Running]) -> None:
 
 
 EVIDENCE_TIMEOUT_S = 5
+#: What an evidence command may say on stderr, with a nonzero exit, to be read as
+#: more than "failed": capture is switched off, or there is no receipt yet.
+_SAYS_OFF = re.compile(r"capture off\b", re.I)
+_SAYS_NO_RECEIPT = re.compile(r"no receipt\b|No such file or directory \(os error 2\)$", re.I)
+
+
+class EvidenceFailure(str):
+    """Why there is no timestamp, with what the evidence command said, if it did."""
+    kind: str = "unknown"          # or "off", "no-receipt"
+
+    @classmethod
+    def of(cls, why: str, kind: str) -> "EvidenceFailure":
+        out = cls(why)
+        out.kind = kind
+        return out
 
 
 def _run_evidence(command: str) -> tuple[float | None, str]:
@@ -648,9 +675,15 @@ def _run_evidence(command: str) -> tuple[float | None, str]:
         # Name WHY when the command says: "exited 1" alone hid a memory plan
         # stuck before "applied" for 23 days (aegis-9uq.1). Last stderr line only,
         # bounded; a command that says nothing still reads "exited N".
-        last = next((ln.strip() for ln in reversed((r.stderr or "").splitlines()) if ln.strip()), "")
-        last = last.removeprefix("Error: ")[:160]
-        return None, f"evidence command exited {r.returncode}" + (f": {last}" if last else "")
+        lines = [ln.strip() for ln in (r.stderr or "").splitlines() if ln.strip()]
+        last = (lines[-1] if lines else "").removeprefix("Error: ")
+        # A bare "no such file" is the missing receipt. With other lines around it, it
+        # may be the cause of some other failure, and that stays unknown.
+        kind = ("off" if _SAYS_OFF.match(last) else
+                "no-receipt" if len(lines) == 1 and _SAYS_NO_RECEIPT.match(last) else "unknown")
+        last = last[:160]
+        return None, EvidenceFailure.of(
+            f"evidence command exited {r.returncode}" + (f": {last}" if last else ""), kind)
     out = r.stdout.strip()
     try:
         return float(out), ""
@@ -661,24 +694,31 @@ def _run_evidence(command: str) -> tuple[float | None, str]:
 def apply_firing(res: CheckResult, reg: Registry, now: float | None = None,
                  runner=_run_evidence, running: list[Running] | None = None,
                  last_active: dict[str, float] | None = None,
-                 last_stopped: dict[str, float] | None = None) -> None:
-    """Fill `firing`: has each hook actually RUN recently?
+                 last_stopped: dict[str, float] | None = None,
+                 log: EventLog | None = None) -> None:
+    """Fill `firing`: has each hook RUN when it should have?
 
     ok          the bundle's evidence shows a run within max_age, and the hook is
                 live in at least one running process
-    silent      it is live, and the evidence is older than max_age: configured,
-                launched, and not running (the decorative-hook shape)
-    unknown     the evidence command failed or printed nonsense
+    silent      it is live, an event it should have run for was recorded, and there
+                is no receipt for it (the decorative-hook shape)
+    capture-off the evidence command says capture is switched off: the hook runs and
+                stores nothing
+    unknown     the evidence command failed or printed nonsense, or nothing records
+                whether an eligible event happened
     not-checked the bundle declares no evidence, or no running process carries
-                the hook (there is nothing that could have fired it), or every
-                process carrying it has been IDLE for max_age
-    IDLE IS NOT SILENT (sattler, #117 review). Old evidence only means "the hook
-    did not run" when something that carries it was doing work: a fleet idle
-    overnight or under a gaming hold would otherwise turn every hook silent at
-    once and page. Stop hooks require an observed Stop after their last evidence;
-    tool activity alone is not an opportunity for Stop to fire. Other hooks use
-    recent carrier activity. When activity cannot be read, old evidence is unknown,
-    never silent and never ok.
+                the hook, or NO ELIGIBLE EVENT has happened since its last run
+
+    OLD EVIDENCE ALONE IS NOT SILENCE. It means "the hook did not run" only when
+    something it should have run for happened. Activity of another kind is not that:
+    a live session has not ended, and a Bash call is not an edit. hook_eligibility
+    decides it for tool and session events; Stop needs a recorded Stop. No prompt
+    record exists, so UserPromptSubmit still infers one from recent carrier activity.
+    `eligibility` ("observed", "inferred", "none", "unknown") and `opportunity` (the
+    event relied on) are set on each item whose evidence is not fresh.
+
+    `ok` means the tool left a receipt for a run. It does not claim that anything
+    was learned, or that an alert reached anyone.
     Each evidence command runs once per check, whatever the item count."""
     import time
     now = time.time() if now is None else now
@@ -692,33 +732,74 @@ def apply_firing(res: CheckResult, reg: Registry, now: float | None = None,
         if h.evidence_command not in cache:
             cache[h.evidence_command] = runner(h.evidence_command)
         last, why = cache[h.evidence_command]
-        if last is None:
-            item["firing"], note = "unknown", why
-        elif now - last <= h.evidence_max_age:
+        kind = getattr(why, "kind", "unknown")
+        if last is not None and now - last <= h.evidence_max_age:
             item["firing"], note = "ok", ""
+        elif last is None and kind == "off":
+            item["firing"], note = CAPTURE_OFF, f"the hook runs but stores nothing: {why}"
+        elif last is None and kind != "no-receipt":
+            item["firing"], note = "unknown", why
         else:
-            carriers = sorted({r.agent for r in (running or [])
-                               if _same_file(r.settings_file, item["file"])})
-            activity = last_stopped if h.event == "Stop" else last_active
-            if activity is None:
+            carriers = [r for r in (running or []) if _same_file(r.settings_file, item["file"])]
+            age = (f"last ran {int(now - last)}s ago (allowed {h.evidence_max_age}s)"
+                   if last is not None else f"no receipt of any run ({why})")
+            eligibility, hits = _eligible(
+                h, carriers, last, now, last_active, last_stopped, log, item["harness"])
+            item["eligibility"] = eligibility
+            if hits:
+                newest = max(hits, key=lambda o: o.at)
+                item["opportunity"] = newest.to_json()
+                who = ", ".join(sorted({o.agent for o in hits}))
+                item["firing"] = "silent"
+                what = ("worked" if eligibility == "inferred" else
+                        f"raised {h.event}" + (f" ({newest.tool})" if newest.tool else "")
+                        + f", newest {int(now - newest.at)}s ago")
+                note = f"live, but {age} while {who} {what}: configured and launched, not running"
+            elif eligibility == "unknown":
                 item["firing"] = "unknown"
-                note = (f"last ran {int(now - last)}s ago (allowed {h.evidence_max_age}s), "
-                        f"and agent activity cannot be read, so idle and silent look alike")
+                note = (f"{age}, and agent activity cannot show whether {h.event} was due, "
+                        f"so idle and silent look alike")
             else:
-                busy = [a for a in carriers
-                        if now - activity.get(a, float("-inf")) <= h.evidence_max_age
-                        and (h.event != "Stop" or activity.get(a, 0) > last)]
-                if busy:
-                    item["firing"] = "silent"
-                    note = (f"live, but last ran {int(now - last)}s ago "
-                            f"(allowed {h.evidence_max_age}s) while {', '.join(busy)} "
-                            f"worked: configured and launched, not running")
-                else:
-                    item["firing"] = NOT_CHECKED
-                    note = (f"last ran {int(now - last)}s ago, but no agent carrying it was "
-                            f"active in the last {h.evidence_max_age}s: idle is not silent")
+                item["firing"] = NOT_CHECKED
+                note = (f"{age}, but no eligible {h.event}"
+                        + (f" for matcher {h.matcher!r}" if h.matcher else "")
+                        + " was recorded since: idle is not silent")
         if note:
             item["detail"] = f"{item['detail']}; {note}" if item["detail"] else note
+
+
+def _eligible(h: BundleHook, carriers: list[Running], last: float | None, now: float,
+              last_active: dict[str, float] | None, last_stopped: dict[str, float] | None,
+              log: EventLog | None, harness: str) -> tuple[str, list[Opportunity]]:
+    """(eligibility, the events this hook should have run for), over every carrier.
+    One proven event is enough; without one, a single cannot-tell carrier keeps the
+    answer unknown."""
+    if h.event in hook_eligibility.EVENTS:
+        found = [hook_eligibility.find(log, h.event, h.matcher, r.agent, r.launched_at, last,
+                                      harness)
+                 for r in carriers]
+        hits = [o for o in found if isinstance(o, Opportunity)]
+        return ("observed" if hits else
+                "unknown" if hook_eligibility.UNKNOWN in found else "none"), hits
+    stop = h.event == "Stop"
+    activity = last_stopped if stop else last_active
+    if activity is None:
+        return "unknown", []
+    hits, unproven = [], False
+    for r in carriers:
+        at = activity.get(r.agent)
+        if at is None:
+            continue
+        if last is None and r.launched_at is None:
+            unproven = True          # cannot place the event in a process with the hook
+            continue
+        since = max(r.launched_at if r.launched_at is not None else float("-inf"),
+                    last + hook_eligibility.SKEW_S if last is not None else float("-inf"))
+        if at > since and (stop or now - at <= h.evidence_max_age):
+            hits.append(Opportunity(at, r.agent, h.event))
+    if hits:
+        return ("observed" if stop else "inferred"), hits
+    return ("unknown" if unproven else "none"), []
 
 
 def apply_in_use(res: CheckResult, in_use: dict[str, list[str]] | None) -> None:

@@ -66,6 +66,7 @@ class State:
     max_priority: int | None = None
     review_capped: frozenset = frozenset()
     blocked_reports: dict[str, tuple[float, str | None]] = field(default_factory=dict)
+    haul_requests: frozenset = frozenset()
 
 
 def repo_of(row) -> str | None:
@@ -173,7 +174,7 @@ def rank(items, state: State) -> list[dict]:
     by_id = {r.get("id"): r for r in items if r.get("id")}
     picks = []
     for row in ordered([r for r in items if r.get("id")]):
-        if skip_reason(row, state) is not None:
+        if row.get("issue_type") == "haul" or "bound_members" in row or skip_reason(row, state) is not None:
             continue
         picks.append({"item": row["id"], "repo": repo_of(row), "priority": priority(row),
                       "tier": tier(row, state.focus, by_id)})
@@ -270,7 +271,7 @@ def metrics(root):
             return ""
         # Ready-work events can use an open pool even when ranked fills are off.
         enabled = not eph.pool_refusal(pool)
-        lines = [f"st_eph_pool_live {len(eph.live(root))}",
+        lines = [f"st_eph_pool_live {len(eph.slot_holders(eph.live(root)))}",
                  f"st_eph_pool_target {target(policy)}",
                  f"st_eph_pool_enabled {int(enabled)}",
                  f"st_eph_pool_recruit_enabled {int(policy.recruit)}"]
@@ -307,14 +308,14 @@ def free_slots(root, policy, live=None, queued=None) -> int:
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    return target(policy) - len(live) - len(queued)
+    return target(policy) - len(eph.slot_holders(live)) - len(queued)
 
 
 def harness_room(root, policy, harness, live=None, queued=None) -> int:
     """This harness's cap minus its live jobs and queued tickets. Caller holds lock()."""
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    used = sum(1 for r in [*live, *queued] if r.get("harness") == harness)
+    used = sum(1 for r in [*eph.slot_holders(live), *queued] if r.get("harness") == harness)
     return eph.harness_cap(policy, harness) - used
 
 
@@ -322,11 +323,22 @@ def _live(recs) -> list[dict]:
     return [r for r in recs if r.get("state") in (eph.LAUNCHING, eph.LIVE, eph.ENDING)]
 
 
+def occupancy(root, policy):
+    if not policy.ready_hauls:
+        return eph.live(root), eph.tickets(root)
+    # A skipped ledger file could be the one holding the other members.
+    try:
+        return eph.live_jobs(eph.records(root, strict=True)), eph.tickets(root, strict=True)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        raise eph.Refused("pool occupancy UNKNOWN") from error
+
+
 def claimed(root, recs=None, queued=None) -> set:
     """Items a live job or a queued or claimed ticket already references."""
     recs = eph.records(root) if recs is None else recs
     queued = eph.tickets(root) if queued is None else queued
-    return ({r.get("item") for r in _live(recs)} | {t.get("item") for t in queued}) - {None}
+    return {key for record in (*_live(recs), *queued)
+            for key in (record.get("item"), *record.get("bound_members", ())) if key}
 
 
 def _finished_tasks(recs):
@@ -427,7 +439,11 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
             heads[repo] = None if got is None else [str(h) for h in got]
         except Exception:  # noqa: BLE001 — an unreadable PR list skips that repo
             heads[repo] = None
-    return State(max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
+    # A crash can lose the event settlement after persisting the ticket.
+    # Even a partial handoff consumes that event after its claims are released.
+    haul_requests = frozenset(r["request_id"] for r in (*recs, *queued)
+                              if r.get("bound_members") and r.get("request_id"))
+    return State(haul_requests=haul_requests, max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                  forgejo=frozenset(forgejo),
                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done),
                  blocked_reports=blocked, review_capped=capped)
@@ -455,7 +471,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
         result.reason = "pool full; nothing read"
         return _observe(root, result, now, "full", log)
     if hold := disk_hold():
-        result.reason = f"held by the disk floor ({hold}); nothing read"
+        result.reason = f"held by the {'host' if hold.startswith('host') else 'disk floor'} ({hold}); nothing read"
         return _observe(root, result, now, "held", log)
     try:
         rows = read_ready()
@@ -486,9 +502,9 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     with eph.lock(root):
         # Recount under the lock that enqueues: the read above took time. One
         # read of the live jobs and the queue; the loop counts its own adds.
-        live_now, queued_now = eph.live(root), eph.tickets(root)
+        live_now, queued_now = occupancy(root, policy)
         room = free_slots(root, policy, live_now, queued_now)
-        taken = ({r.get("item") for r in live_now} | {t.get("item") for t in queued_now}) - {None}
+        taken = claimed(root, live_now, queued_now)
         rooms = eph.harness_rooms(policy, live_now, queued_now)
         for pick in picks:
             if room <= 0:
@@ -543,12 +559,101 @@ _SUPERSEDING = frozenset({"closed", "done-reported", "held", "blocked", "parked"
                           "decision-needed", "repo-unknown"})
 
 
-def ready_work_check(ev: dict, rows, state: State, stopped_crew) -> tuple[str, str] | None:
+def grouped_ready(tracker):
+    """Reject incomplete or overlapping projections before selecting any ordinary row."""
+    from .protocols import rank_order
+    rows = tracker.ready_hauls()
+    if not isinstance(rows, list):
+        raise ValueError("expected a grouped ready list")
+    seen = set()
+    for row in rows:
+        members = row.get("bound_members", [])
+        haul = row.get("issue_type") == "haul"
+        if (haul != ("bound_members" in row) or not isinstance(members, list)
+                or (haul and len(members) < 2)):
+            raise ValueError("unproved grouped ready membership")
+        for candidate in (row, *members):
+            rank_order(candidate.get("rank"), candidate.get("due_at"), candidate.get("created_at"))
+            key = candidate.get("id")
+            if not isinstance(key, str) or not key or key in seen:
+                raise ValueError("ambiguous grouped ready identity")
+            seen.add(key)
+    return rows
+
+
+def _clear_earlier_blockers(member, earlier):
+    """The member without blockers this same job finishes first, or None if UNKNOWN.
+
+    A chained haul is valid work. Treating its internal edge as an ordinary
+    blocker supersedes the event, so the haul would never be recruited. Any
+    outside blocker leaves the row unchanged for the ordinary check to refuse.
+    """
+    named = set()
+    for key in ("open_blockers", "blocked_by"):
+        value = member.get(key) or []
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            return None
+        named.update(value)
+    if not named or named - set(earlier):
+        return member
+    count = member.get("blocked_count")
+    if count is not None and (type(count) is not int or count != len(named)):
+        return None
+    cleared = {k: v for k, v in member.items()
+               if k not in ("open_blockers", "blocked_by", "blocked_count")}
+    if cleared.get("status") == "blocked":
+        cleared["status"] = "open"
+    return cleared
+
+
+def _haul_check(ev, row, state, stopped):
+    from .priority_advisory import priority
+    from .refill import ordered
+    members = row.get("bound_members")
+    if row.get("issue_type") != "haul" or not isinstance(members, list):
+        return "pending", "bound haul identity UNKNOWN"
+    if len(members) != len(ev["bound_members"]):
+        return "superseded", "bound haul membership changed"
+    for member, expected in zip(members, ev["bound_members"]):
+        if (not isinstance(member, dict) or type(member.get("revision")) is not int
+                or not member.get("issue_type") or member["issue_type"] == "haul"
+                or "bound_members" in member):
+            return "pending", "bound member UNKNOWN"
+        if member.get("id") != expected["id"] or member["revision"] != expected["revision"]:
+            return "superseded", "bound member identity or revision changed"
+    if priority(row) != priority(members[0]) or row.get("rank") != members[0].get("rank"):
+        return "pending", "first member order UNKNOWN"
+    ids = [m["id"] for m in members]
+    cleared = [_clear_earlier_blockers(m, ids[:i]) for i, m in enumerate(members)]
+    if None in cleared:
+        return "pending", "bound member blockers UNKNOWN"
+    for candidate in (row, *cleared):
+        labels = candidate.get("labels")
+        if (not isinstance(labels, list) or not all(isinstance(v, str) for v in labels)
+                or [v for v in labels if v.startswith(("repo:", "project:"))] != ["repo:" + ev["repo"]]
+                or repo_of(candidate) != ev["repo"]):
+            return "pending", "bound haul repository UNKNOWN"
+        if (candidate.get("status") != "open" or "assignee" not in candidate
+                or not isinstance(candidate.get("title", ""), str)
+                or priority(candidate) not in range(5)):
+            return "pending", "bound haul readiness UNKNOWN"
+        if verdict := _ownership_check(candidate, state, stopped):
+            return verdict
+        # Ownership above allows a stopped local worker. Keep the ranked
+        # pool's other exclusions, including deferrals and manual-only work.
+        if not ordered([dict(candidate, assignee=None)]):
+            return "pending", "bound haul contains non-dispatchable work"
+    return None
+
+
+def ready_work_check(ev: dict, rows, state: State, stopped_crew, *, ready_hauls=False) -> tuple[str, str] | None:
     """("superseded"|"pending", why) for a ready-work event, or None to recruit.
 
     `rows` is this drain's ready snapshot and `stopped_crew` the local crew
     names whose card has no live pane. An assignee is passed over only when
     they are in it; anyone else (live, on a peer host, unknown) owns the item."""
+    if "bound_members" in ev and not ready_hauls:
+        return "pending", "bound haul recruitment disabled"
     row = next((r for r in rows if r.get("id") == ev["item"]), None)
     if row is None:
         return "superseded", "item is not in the ready set now"
@@ -557,6 +662,14 @@ def ready_work_check(ev: dict, rows, state: State, stopped_crew) -> tuple[str, s
         return "pending", "item revision UNKNOWN in the ready read"
     if revision != ev["revision"]:
         return "superseded", f"item moved to revision {revision}"
+    if "bound_members" in ev:
+        return _haul_check(ev, row, state, stopped_crew)
+    if row.get("issue_type") == "haul" or "bound_members" in row:
+        return "pending", "haul requires grouped ready-work"
+    return _ownership_check(row, state, stopped_crew)
+
+
+def _ownership_check(row, state, stopped_crew):
     assignee = row.get("assignee")
     if assignee is not None and not isinstance(assignee, str):
         # Ownership the read cannot state is not "unassigned": it stays pending.
@@ -576,7 +689,7 @@ READY_WORK_SOURCE = "chaski:ready-work"
 
 
 def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, forgejo=frozenset(),
-                       now=None) -> tuple[dict | None, str]:
+                       now=None, bound=None) -> tuple[dict | None, str]:
     """Queue ONE task ticket for a ready-work event that passed ready_work_check.
 
     Returns (ticket, "") or (None, why). The ticket is the pool's own kind
@@ -589,16 +702,32 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
     from .priority_advisory import priority
     now = time.time() if now is None else now
     repo = repo_of(row)
-    pick = {"item": ev["item"], "repo": repo, "priority": priority(row)}
+    if (("bound_members" in ev) != (bound is not None)
+            or ("bound_members" in row or row.get("issue_type") == "haul") != (bound is not None)):
+        return None, "unproved bound haul"
+    if bound:
+        req, first, group, _ = bound
+        if not policy.ready_hauls or not policy.task_publish_first or policy.unattended:
+            return None, "bound haul recruitment disabled"
+        if (req.item != ev["item"] or req.repo != repo or repo != ev["repo"]
+                or req.bound_members != tuple(m["id"] for m in ev["bound_members"])
+                or first.priority != priority(row)):
+            return None, "bound haul changed"
+        level = first.priority
+        admitted = admitted_harnesses(admits, first) & {req.harness}
+        default = req.harness
+    else:
+        level = priority(row)
+        admitted = admitted_harnesses(admits, SimpleNamespace(**dict(row, priority=level)))
+        default = eph.harness_for(eph.Request("task", ev["item"]), policy) if admitted else None
     chase = ev.get("reason") == "stale-blocker"
     request_id = ev["producer_event_id"] if chase else ev["event_id"]
-    admitted = admitted_harnesses(admits, SimpleNamespace(**dict(row, priority=pick["priority"])))
-    default = eph.harness_for(eph.Request("task", ev["item"]), policy) if admitted else None
     with eph.lock(root):
-        live_now, queued_now = eph.live(root), eph.tickets(root)
+        live_now, queued_now = occupancy(root, policy)
         if any(t.get("request_id") == request_id for t in [*live_now, *queued_now]):
             return None, "already queued or live for this event"
-        if ev["item"] in ({r.get("item") for r in live_now} | {t.get("item") for t in queued_now}):
+        keys = {ev["item"], *(req.bound_members if bound else ())}
+        if keys & claimed(root, live_now, queued_now):
             return None, "claimed"
         if free_slots(root, policy, live_now, queued_now) <= 0:
             return None, "pool full"
@@ -606,11 +735,17 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
         harness = harness_for(policy, rooms, admitted, balance, default)
         if harness is None:
             return None, "governor or harness cap refused " + ", ".join(eph.BALANCE_HARNESSES)
-        req = eph.Request(job="task", item=ev["item"], repo=repo, harness=harness,
-                          forge=providers.for_repo(repo, forgejo).name)
-        ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
+        if not bound:
+            req = eph.Request(job="task", item=ev["item"], repo=repo, harness=harness,
+                              forge=providers.for_repo(repo, forgejo).name)
+        ticket = eph.ticket_for(req, harness=harness, priority=level,
                                 requester=REQUESTER, now=now)
-        ticket["auto_harness"] = True
+        if bound:
+            from .pr_events import ready_work_wire
+            ticket["ready_haul"] = ready_work_wire(ev)
+            ticket["haul_plan"] = group["plan"]
+        else:
+            ticket["auto_harness"] = True
         ticket["request_id"] = request_id
         ticket["recruit"] = {"requester": "chaski", "source": READY_WORK_SOURCE,
                              "tier": "focus", "revision": ev["revision"]}

@@ -33,11 +33,12 @@ def drained(tmp_path, n, forge, *, sent_offset=60, observed_offset=30):
             def get(self, name):
                 return SimpleNamespace(name=name)
 
-        def api(path, *rest, pr=10 + i, head=head):
+        def api(path, *rest, pr=10 + i, head=head, counted=False):
             if '/pulls/' in path:
                 return dict(state='open', merged=False, head=dict(sha=head, ref='owner/change'))
             if forge == FORGEJO:
-                return dict(sha=head, statuses=[dict(context='lint', state='failure')])
+                return [dict(id=1, context='lint', status='failure',
+                             url='https://forge.example/statuses/' + head)], 1
             return {'data': {'repository': {'object': {'oid': head, 'statusCheckRollup': {
                 'contexts': {'pageInfo': {'hasNextPage': False}, 'nodes': [
                     {'__typename': 'CheckRun', 'name': 'lint', 'status': 'COMPLETED',

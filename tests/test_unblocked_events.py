@@ -214,3 +214,10 @@ def test_fetch_firings_warns_at_half_the_row_cap(monkeypatch, capsys):
     assert "row cap" not in run(ue.FIRINGS_WARN_ROWS - 1)
     err = run(ue.FIRINGS_WARN_ROWS)
     assert "row cap" in err and str(ue.FIRINGS_WARN_ROWS) in err
+
+
+def test_unicode_decision_survives_dependency_clear():
+    row = _bead("blocked", _dep("x", "closed"), labels=["blocked:bead", "DECISION-Straße"])
+    assert classify(row) == ("held", "DECISION-Straße")
+    row["labels"].pop()
+    assert classify(row)[0] == "corrected"

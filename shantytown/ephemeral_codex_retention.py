@@ -338,32 +338,50 @@ def _metadata(parent, name):
     return info
 
 
+def _entries(directory):
+    with os.scandir(directory) as found:
+        return {(entry.name, entry.inode()) for entry in found}
+
+
 @contextmanager
-def _directory(parent, name, info):
+def _directory(parent, name, info, *, frozen=False):
     # Pin every descent. A directory replaced after inspection must never
     # redirect the scan, even if the replacement is another owned directory.
+    # Only `frozen` also refuses changed entries: a live job writes in its home
+    # all the time, and comparing ctime everywhere made most censuses fail.
     if not stat.S_ISDIR(info.st_mode):
         raise Refused('expected census directory')
     fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
     try:
         if not os.path.samestat(info, os.fstat(fd)):
             raise Refused('directory replaced before census')
+        entries = _entries(fd) if frozen else None
         yield fd
         after = _metadata(parent, name)
-        if not os.path.samestat(info, after) or info.st_ctime_ns != after.st_ctime_ns:
+        if not os.path.samestat(info, after):
+            raise Refused('directory replaced during census')
+        # Many kernels stamp ctime from a clock that ticks every few milliseconds,
+        # so two changes in one tick look like none. Compare the entries as well.
+        if frozen and (info.st_ctime_ns != after.st_ctime_ns or entries != _entries(fd)):
             raise Refused('directory changed during census')
     finally:
         os.close(fd)
 
 
 def _allocated(directory):
+    """Point-in-time bytes: a live job may add, grow or remove entries meanwhile."""
     total = 0
     for name in os.listdir(directory):
-        info = _metadata(directory, name)
-        if stat.S_ISDIR(info.st_mode):
-            with _directory(directory, name, info) as child:
-                total += _allocated(child)
-        elif stat.S_ISREG(info.st_mode):
+        try:
+            info = _metadata(directory, name)
+            if stat.S_ISDIR(info.st_mode):
+                with _directory(directory, name, info) as child:
+                    total += _allocated(child)
+        except FileNotFoundError:
+            # Gone since the listing. Every other failure stays a refusal, and
+            # a vanished home is refused by the caller, never skipped here.
+            continue
+        if stat.S_ISREG(info.st_mode):
             if info.st_nlink != 1:
                 raise Refused('hard-linked home entry')
             total += info.st_blocks * 512
@@ -387,7 +405,10 @@ def _census(root):
             except FileNotFoundError:
                 # Only a missing optional component means an empty store.
                 return 0, 0
-            parent = stack.enter_context(_directory(parent, component, info))
+            # The set of homes must hold still. A home retired, detached or
+            # restored mid-scan could be missed, or counted with partial bytes.
+            parent = stack.enter_context(
+                _directory(parent, component, info, frozen=component == 'codex'))
         for entry in os.listdir(parent):
             name = entry.removeprefix('.retiring-')
             if not name.startswith('agent-') or not is_ephemeral_name(name[6:]):

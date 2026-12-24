@@ -5,14 +5,15 @@ from unittest.mock import Mock
 
 import pytest
 
-from shantytown.ask_visibility import ask_labels, is_ask, refuse_deferral
+from shantytown.config import OperatorPolicy
+from shantytown.ask_visibility import is_ask, refuse_deferral
 from shantytown.dispatch import DeferRefused, Dispatcher
 from shantytown.files import FilesTracker, FilesRegistry
 from shantytown.protocols import WorkItem
 from shantytown.tmux import NullPanes
 from shantytown import producer_capacity, work_item
 
-CASES = [("Technical control", [label]) for label in sorted(ask_labels())] + [("ASK operator no colon needed", [])]
+CASES = [("Technical control", [label]) for label in sorted(OperatorPolicy().ask_labels)] + [("ASK operator no colon needed", [])]
 
 
 @pytest.mark.parametrize('title,labels', CASES)

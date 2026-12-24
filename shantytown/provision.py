@@ -62,6 +62,11 @@ class ProvisionError(RuntimeError):
     """
 
 
+class SourceUnavailable(ProvisionError):
+    """The tooling source gave no answer. Still a refusal, but it says nothing
+    about the job, so a queued launch may try again later."""
+
+
 # Everything provisioning reads lives under <root>/provision/. That directory is
 # inside the store, which is gitignored by construction, so the secret file
 # cannot be committed by an absent-minded `git add -A` in the tool's own repo.
@@ -1384,6 +1389,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             updates[path] = (tooling.instruction_text(text, manifest.instructions)
                              if manifest is not None else text)
         retired = tooling.retired_links(ws, manifest) if manifest is not None else []
+    except tooling.ToolingUnavailable as exc:
+        raise SourceUnavailable(str(exc)) from None
     except (tooling.ToolingError, config_mod.ConfigError, ValueError) as e:
         raise ProvisionError(str(e)) from None
     try:

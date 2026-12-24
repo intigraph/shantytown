@@ -31,6 +31,10 @@ from pathlib import Path
 
 
 _cli_active = ContextVar("shantytown_cli_active", default=False)
+# The store the running command resolved. A reader that needs the store's
+# config but is not handed the root (a bare repository name resolved deep in a
+# spawn path) asks here first, so `--root` is honoured rather than re-guessed.
+_command_root = ContextVar("shantytown_command_root", default=None)
 
 
 def cli_active() -> bool:
@@ -63,6 +67,7 @@ def command_environment(root, how=None, *, refresh_config=False, backend=None):
         carried["SHANTY_ROOT"] = str(Path(root).resolve())
     previous = {key: os.environ.get(key) for key in carried}
     token = _cli_active.set(True)
+    root_token = _command_root.set(Path(root))
     try:
         os.environ.update(carried)
         from .inbox import legacy_inbox_policy
@@ -76,6 +81,7 @@ def command_environment(root, how=None, *, refresh_config=False, backend=None):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        _command_root.reset(root_token)
         _cli_active.reset(token)
         config_source.end_snapshot(source_token)
 
@@ -148,6 +154,11 @@ def write_pointer(root) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"{Path(root).resolve()}\n")
     return path
+
+
+def command_root() -> Path:
+    """The running command's store, else the discovery chain's answer."""
+    return _command_root.get() or resolve_root()[0]
 
 
 def resolve_root(explicit=None, *, cwd=None, discover: bool = True) -> tuple[Path, str]:

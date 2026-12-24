@@ -66,7 +66,7 @@ def pr_run(run, repo, pr, head, branch):
             and run.get('head_branch') == branch)
 
 
-def read(rec, kind, identifier=None, *, request=get, root=None):
+def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
     """Bind every request to fresh forge evidence, including the CI job's run."""
     import json
     provider = providers.lookup((rec or {}).get("forge", "github"))
@@ -98,7 +98,10 @@ def read(rec, kind, identifier=None, *, request=get, root=None):
         if request is get:
             from .forge_lifecycle import api
             forge = api(rec, None)
-            request = lambda path: (forge(path, raw=True) if path.endswith('.diff') else json.dumps(forge(path)))
+            counted = forge
+
+            def request(path):
+                return forge(path, raw=True) if path.endswith('.diff') else json.dumps(forge(path))
     if kind == 'ci-runs' and not provider.combined_status:
         transport = bounded_get if request is get else request
         budget = CI_TOTAL_BYTES
@@ -136,11 +139,8 @@ def read(rec, kind, identifier=None, *, request=get, root=None):
             raise eph.Refused('CI discovery is not the main-red head' if event else
                               'CI discovery is not the current job PR head')
         if provider.combined_status:
-            status = json.loads(request(f'{prefix}/commits/{identifier}/status'))
-            if (not isinstance(status, dict) or status.get('sha') != identifier
-                    or status.get('state') not in ('pending', 'success', 'failure', 'error', 'warning')
-                    or not isinstance(status.get('statuses'), list)):
-                raise eph.Refused('forge combined status identity/state is unproved')
+            from .forge_lifecycle import commit_status
+            status = commit_status(repo, identifier, counted)
             fresh = json.loads(request(f'{prefix}/pulls/{pr}'))
             if (fresh.get("head") != head
                     or (fresh.get("base", {}).get("repo") or {}).get("full_name") != repo):
@@ -153,9 +153,11 @@ def read(rec, kind, identifier=None, *, request=get, root=None):
     if kind in ('pr-diff', 'pr-commits', 'pr-status'):
         if not provider.bound_review:
             raise eph.Refused('native PR evidence requires a self-hosted forge job')
+        if kind == 'pr-status':
+            from .forge_lifecycle import commit_status
+            return json.dumps(commit_status(repo, head['sha'], counted))
         path = {'pr-diff': f'{prefix}/pulls/{pr}.diff',
-                'pr-commits': f'{prefix}/pulls/{pr}/commits?limit=100',
-                'pr-status': f'{prefix}/commits/{head["sha"]}/status'}[kind]
+                'pr-commits': f'{prefix}/pulls/{pr}/commits?limit=100'}[kind]
         return request(path)
     if kind == 'commit':
         if identifier != head['sha']:

@@ -249,7 +249,7 @@ def check(limits: Limits, reading: Reading | None = None) -> Verdict:
                      f"build is ~{BUILD_GIB:.0f} GiB, so admitting here is what takes "
                      f"the host into global OOM, and the kernel reaps whatever it hits. "
                      f"Nothing is killed or drained; this refuses to make it worse. "
-                     f"Wait for a build to finish."))
+                     f"Wait for a build to finish; clears at {floor:.1f} GiB available."))
 
     if available < warn:
         return Verdict(

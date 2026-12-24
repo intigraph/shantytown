@@ -32,7 +32,7 @@ def label_names(labels):
 
 def is_ask(item):
     value = _fields(item)
-    labels = label_names(value.get('labels'))
+    labels = {operator_policy.normalize_label(v) for v in label_names(value.get('labels'))}
     return (str(value.get("issue_type") or value.get("type") or "").strip().lower() == "ask"
             or bool(ask_labels() & labels)
             or value.get('blocker_kind') == 'blocked:human'

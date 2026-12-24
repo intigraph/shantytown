@@ -173,7 +173,8 @@ class ProviderContract(unittest.TestCase):
                 return "README.md\0"
             self.fail("unexpected metadata command")
 
-        with patch.dict(os.environ, {}, clear=True), patch.object(builder, "command", metadata_only):
+        env = {"SHANTY_ONTO_NS": "https://example.org/ontology/"}
+        with patch.dict(os.environ, env, clear=True), patch.object(builder, "command", metadata_only):
             with self.assertRaisesRegex(ValueError, "contract is required"):
                 builder.build(revision, source, source, "unused-engine", "unused-indexer",
                               self.root / "output" / "share")

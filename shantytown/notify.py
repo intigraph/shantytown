@@ -1615,7 +1615,11 @@ class StalledAlerter:
 
     @classmethod
     def _blocked_on_decision(cls, item: dict) -> bool:
-        return any(
+        # The prefixes alone missed asks marked by type, title or a configured
+        # label. Their holders were told to run `st work defer`, which refuses
+        # every ask, so the nudge repeated with no remedy they could perform.
+        # Ask the classifier defer itself refuses on, so the two cannot differ.
+        return is_ask(item) or any(
             any(str(l).lower().startswith(p) for p in cls._BLOCKED_LABEL_PREFIXES)
             for l in (item.get("labels") or []))
 
@@ -1637,8 +1641,9 @@ class StalledAlerter:
         escalated. Each stage fires ONCE per episode.
 
         CARE (aegis-es1tt): an anchor carrying a decision/blocked label (e.g.
-        decision-<operator>) is EXCLUDED — it is waiting on an owner answer already
-        requested, and 'close it' is the wrong instruction. A worker holding
+        decision-<operator>), or any item `st work defer` refuses as an ask, is
+        EXCLUDED — it is waiting on an owner answer already requested, and
+        'close it' or 'defer it' is the wrong instruction. A worker holding
         ONLY such anchors is left entirely alone.
 
         The nudge rides `panes.send` — the SAME journaled tmux path the

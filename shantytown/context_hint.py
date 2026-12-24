@@ -170,6 +170,25 @@ def emit(root, card, payload=None) -> bool:
         return False
 
 
+def _bound_job(root, agent):
+    from . import ephemeral
+    if not ephemeral.is_ephemeral_name(agent):
+        return False
+    rec = ephemeral.read(root, agent) or {}
+    return bool((rec.get("bound_haul") or {}).get("started") and not rec.get("result"))
+
+
+def _haul_message(reading, limits):
+    if reading.over(limits.hard_pct):
+        action = "HARD HANDOFF. Stop new work and checkpoint now"
+    elif reading.over(limits.threshold_pct):
+        action = "Prepare a checkpoint now and follow the member boundary decision"
+    else:
+        action = "Prepare for a possible handoff"
+    return (f"CONTEXT: {reading.label()}. {action}. For handoff, commit, test and publish, then use "
+            "st haul handoff --reason context with --note ID DONE LEFT per unfinished member.")
+
+
 def _emit(root, card, payload=None) -> bool:
     """Emit one JSON feedback object when soft advice or hard handoff is due.
 
@@ -223,9 +242,10 @@ def _emit(root, card, payload=None) -> bool:
         if category == "high" and same_episode and previous:
             due = (time.time() >= previous.get("until", 0)
                    or reading.pct >= previous.get("through_pct", 0))
+        haul = due and category in ("high", "hard", "nudge") and _bound_job(root, card.name)
         result = None
         exception = previous if same_episode and category == "high" else None
-        if due and category in ("high", "hard"):
+        if due and not haul and category in ("high", "hard"):
             result = _decide(root, card, payload, reading, limits)
             exception = (dict(until=time.time() + 600,
                               through_pct=min(limits.hard_pct, reading.pct + 5))
@@ -250,7 +270,7 @@ def _emit(root, card, payload=None) -> bool:
                         ceiling=({"measure": "context", "measured": reading.pct,
                                   "limit": limits.threshold_pct} if category in ("high", "hard") else None),
                         request_told=old.get("request_told") if same_session else None)
-        pending = _pending_request(root, card.name) if due and category != "low" else None
+        pending = _pending_request(root, card.name) if due and not haul and category != "low" else None
         told_now = False
         if pending is not None:
             # aegis-zxor: the agent already did what this hook asks. Blocking
@@ -268,6 +288,10 @@ def _emit(root, card, payload=None) -> bool:
             print(f"context hint: cannot retain observation ({type(exc).__name__})", file=sys.stderr)
         if not due:
             return False
+        if haul:
+            message = _haul_message(reading, limits)
+            print(json.dumps({"decision": "block", "reason": message, "systemMessage": message}))
+            return True
         if told_now:
             message = (f"CONTEXT: {reading.label()}. Your cycle request is already "
                        f"pending ({pending['state']}). Nothing more is needed from "
@@ -424,7 +448,9 @@ def tool_feedback(root, agent, payload):
         if not due:
             return False
         message = _nudge_message(reading, limits)
-        if reading.over(limits.hard_pct):
+        if _bound_job(root, agent):
+            message = _haul_message(reading, limits)
+        elif reading.over(limits.hard_pct):
             message += f" HARD HANDOFF at {limits.hard_pct:g}%: finish only what leaves work safe, then hand off; no Jev override."
         elif reading.over(limits.threshold_pct):
             message += " The handoff hint threshold has been reached; preserve any existing bounded exception."

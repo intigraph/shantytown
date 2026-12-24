@@ -105,6 +105,7 @@
 - [One declared occurrence](single-occurrence-jobs.md)
 - [Read-only alert triage job](alert-triage-job.md)
 - [Job slots](job-slots.md)
+- [macOS protected job account](macos-job-account.md)
 - [Fixed inbox child for scheduled delivery](scheduled-inbox.md)
 - [Seed before scheduled assignment](scheduled-seeds.md)
 - [Attended review reports and enqueue](attended-review-enqueue.md)

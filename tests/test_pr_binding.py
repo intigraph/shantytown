@@ -29,9 +29,13 @@ def setup(tmp_path):
     return r,f,item,read
 
 @pytest.mark.parametrize('body',['',None,'Bead: project-abc\nBead: project-abc',
- 'Bead: invalid','mentions project-abc without marker'])
+ 'Bead: invalid','mentions project-abc without marker','Bead: project--abc','Bead: project-abc-'])
 def test_primary_refuses(body):
     with pytest.raises(Refused):primary(body)
+
+@pytest.mark.parametrize('item',['project-abc','project-abc.2','project-docs-page-2sv','project-docs-page.2'])
+def test_primary_accepts(item):
+    assert primary('text\n\nBead: '+item+'\n')==item
 
 @pytest.mark.parametrize('state,action',[('deferred','draft'),('closed','close')])
 def test_lifecycle_once_with_private_reason(setup,state,action):

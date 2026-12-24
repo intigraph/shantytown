@@ -16,6 +16,7 @@ import pytest
 
 from shantytown import config
 from shantytown import crew_velocity as cv
+from shantytown import velocity_forge as vf
 
 NOW = 1_800_000_000
 
@@ -80,7 +81,7 @@ def test_lead_observations_count_only_own_work():
     rows = [{"id": "a", "assignee": "owen"}, {"id": "b", "assignee": "grant"}]
     recs = [{"name": "eph-1", "spawned_by": "owen", "spawned_at": NOW - 10},
             {"name": "eph-2", "spawned_by": "grant", "spawned_at": NOW - 5}]
-    obs = cv.lead_observations(["owen"], rows, recs, {"eph-2"})
+    obs = cv.lead_observations(["owen"], rows, recs, {"eph-2"}, [])
     assert obs == {"owen": cv.LeadObservation(ready=1, live_jobs=0, last_dispatch=NOW - 10)}
 
 
@@ -111,39 +112,6 @@ class Run:
         return subprocess.CompletedProcess(argv, code, out, "")
 
 
-def _iso(stamp):
-    return cv._iso(stamp)
-
-
-def test_gh_repo_events_reads_merges_reviews_and_comments():
-    merged = [{"number": 1, "mergedAt": _iso(NOW - 60)}]
-    active = [{"number": 1, "comments": [{"id": "IC_1", "createdAt": _iso(NOW - 30)}],
-               "reviews": [{"id": "PRR_1", "submittedAt": _iso(NOW - 20)},
-                           {"id": "PRR_old", "submittedAt": _iso(NOW - 86400)}]}]
-    inline = [{"node_id": "PRRC_1", "created_at": _iso(NOW - 10)},
-              {"node_id": "PRRC_old", "created_at": _iso(NOW - 86400)}]
-    run = Run((0, json.dumps(merged)), (0, json.dumps(active)), (0, json.dumps(inline)))
-    row = cv.gh_repo_events("o/r", NOW, run=run)
-    assert row["merges"] == [NOW - 60] and row["comments"] == [NOW - 10, NOW - 20, NOW - 30]
-    assert all(call[:3] == ["gh", "pr", "list"] for call in run.calls[:2])
-    assert run.calls[2][:5] == ["gh", "api", "--method", "GET", "repos/o/r/pulls/comments"]
-
-
-@pytest.mark.parametrize("outputs", [
-    [(1, "")],
-    [(0, "not json")],
-    [(0, json.dumps([{"number": n, "mergedAt": _iso(NOW)} for n in range(cv.PAGE_LIMIT)]))],
-    [(0, "[]"), (0, json.dumps([{"comments": [{"createdAt": _iso(NOW)}]}])), (0, "[]")],
-    [(0, "[]"), (0, "[]"), (1, "")],
-    [(0, "[]"), (0, "[]"), (0, "not json")],
-    [(0, "[]"), (0, "[]"), (0, json.dumps([{"created_at": _iso(NOW)}]))],
-    [(0, "[]"), (0, "[]"), (0, json.dumps([{"node_id": "PRRC_1", "created_at": "later"}]))],
-])
-def test_gh_repo_events_partial_reads_are_unknown(outputs):
-    with pytest.raises(cv.Unknown):
-        cv.gh_repo_events("o/r", NOW, run=Run(*outputs))
-
-
 # ---------------------------------------------------------------- tend callback
 
 def _sources(**over):
@@ -153,10 +121,32 @@ def _sources(**over):
         leads=lambda: {"owen": cv.LeadObservation(1, 0, None)},
         repo_events=lambda repo, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
                                                      [cutoff], [], cutoff),
-        repos=("o/r",),
+        repos=lambda: {"o/r": "source"},
         stale=lambda rows: {"merged_on_main": 0, "unverified": 0, "closed": 0})
     base.update(over)
     return cv.Sources(**base)
+
+
+@pytest.mark.parametrize("source, step", [
+    ("lanes", "lanes"), ("ready_rows", "ready items"), ("leads", "leads"),
+    ("repos", "repositories"), ("repo_events", "repositories"), ("stale", "merged items"),
+])
+def test_a_partial_census_names_the_failed_step_and_its_cause(tmp_path, source, step):
+    def broken(*_args):
+        raise RuntimeError("read refused")
+
+    out = tmp_path / "census.json"
+    msg = cv.tend_callback(tmp_path, out, _sources(**{source: broken}), now=1000)
+    assert json.loads(out.read_text())["why"] == f"{step}: RuntimeError: read refused"
+    assert f"({step}: RuntimeError: read refused)" in msg
+
+
+def test_nothing_can_be_closed_before_the_ready_counts_are_proven(tmp_path):
+    swept = []
+    cv.tend_callback(tmp_path, tmp_path / "census.json", _sources(
+        ready_rows=lambda: [None],
+        stale=lambda rows: swept.append(rows)), now=1000)
+    assert swept == []
 
 
 def test_callback_writes_complete_census_and_invokes_writer(tmp_path):
@@ -181,8 +171,9 @@ def _boom():
 
 @pytest.mark.parametrize("over", [
     dict(lanes=_boom), dict(ready_rows=_boom), dict(leads=lambda: {}),
-    dict(lanes=lambda: {}), dict(repos=()),
+    dict(lanes=lambda: {}), dict(repos=dict),
     dict(repo_events=lambda repo, cutoff: _boom()),
+    dict(repos=_boom),
     dict(stale=lambda rows: _boom()),
     dict(leads=lambda: {'a"b': cv.LeadObservation(1, 0, None)}),
 ])
@@ -195,12 +186,34 @@ def test_any_unknown_source_publishes_partial_census(tmp_path, over):
     assert data["complete"] is False and data["timestamp"] == NOW + 300
 
 
+def test_an_unexpected_failure_logs_its_message_once_bounded_and_masked(tmp_path):
+    def refused():
+        raise RuntimeError("br ready failed: push read UNKNOWN [reason=proof_budget]\n"
+                           "Authorization: Bearer abc123short\n" + "x" * 900)
+
+    out = tmp_path / "velocity.json"
+    msg = cv.tend_callback(tmp_path, out, _sources(ready_rows=refused), now=NOW)
+    assert msg.startswith("census PARTIAL (ready items: RuntimeError: br ready failed: push read UNKNOWN "
+                          "[reason=proof_budget]"), msg
+    assert "abc123short" not in msg and "\n" not in msg and len(msg) < 400
+    data = json.loads(out.read_text())
+    assert data["complete"] is False and "abc123short" not in data["why"]
+
+
+def test_a_failure_without_a_message_still_names_its_type(tmp_path):
+    def silent():
+        raise RuntimeError
+
+    msg = cv.tend_callback(tmp_path, tmp_path / "v.json", _sources(lanes=silent), now=NOW)
+    assert msg.startswith("census PARTIAL (lanes: RuntimeError)"), msg
+
+
 def test_partial_pass_does_not_touch_idle_clock(tmp_path):
     out = tmp_path / "velocity.json"
     cv.tend_callback(tmp_path, out, _sources(), now=NOW)
     idle = tmp_path / "velocity" / "idle.json"
     before = idle.read_text()
-    cv.tend_callback(tmp_path, out, _sources(repos=()), now=NOW + 600)
+    cv.tend_callback(tmp_path, out, _sources(repos=dict), now=NOW + 600)
     assert idle.read_text() == before
     cv.tend_callback(tmp_path, out, _sources(), now=NOW + 900)
     assert json.loads(out.read_text())["idle_with_ready_seconds"] == {"owen": 900}
@@ -385,7 +398,8 @@ def test_crash_after_intent_reads_back_before_any_write(tmp_path):
 def test_partial_merge_is_never_closed(tmp_path, proof):
     board = Board(**{"w-1": OPEN})
     got = _checker(tmp_path, board, proof).sweep(["w-1"])
-    assert got == {"merged_on_main": 1, "unverified": 1, "closed": 0}
+    # Visible for review, but not counted as finished work left in the queue.
+    assert got == {"merged_on_main": 0, "unverified": 1, "closed": 0}
     assert board.attempts == []
 
 
@@ -412,8 +426,20 @@ def test_exclusions_are_neither_counted_nor_written(tmp_path, item):
 def test_unknowns_fail_closed_to_unverified(tmp_path, item, proof):
     board = Board(**{"w-1": item})
     got = _checker(tmp_path, board, proof).sweep(["w-1"])
-    assert got["unverified"] == 1 and got["closed"] == 0
+    assert got == {"merged_on_main": 0, "unverified": 1, "closed": 0}
     assert board.attempts == []
+
+
+def test_a_proven_merge_whose_close_failed_stays_counted(tmp_path):
+    board = Board(**{"w-1": OPEN, "w-2": replace(OPEN, id="w-2")})
+
+    def lost(*_a):
+        raise TimeoutError
+    board.close = lost
+    proofs = {"w-1": WHOLE, "w-2": cv.MergeProof("partial", "o/r", SHA, proof=f"o/r#6@{SHA}")}
+    for _pass in range(2):
+        got = _checker(tmp_path, board, proofs.get).sweep(["w-1", "w-2"])
+        assert got == {"merged_on_main": 1, "unverified": 2, "closed": 0}
 
 
 def test_observe_only_counts_without_writing(tmp_path):
@@ -427,25 +453,20 @@ def test_observe_only_counts_without_writing(tmp_path):
     assert json.loads((tmp_path / "stale.json").read_text()) == {}
 
 
+def test_spent_budget_stops_the_sweep_without_marking_items(tmp_path):
+    def read(_item_id):
+        raise cv.BudgetSpent("spent")
+    ledger = tmp_path / "stale.json"
+    checker = cv.StaleReady(ledger, read, lambda _id: WHOLE)
+    with pytest.raises(cv.BudgetSpent):
+        checker.sweep(["w-1", "w-2"])
+    assert json.loads(ledger.read_text()) == {}
+
+
 def test_unreadable_ledger_refuses(tmp_path):
     (tmp_path / "stale.json").write_text("{")
     with pytest.raises(cv.Unknown):
         _checker(tmp_path, Board())
-
-
-def test_gh_merge_proof_requires_every_link_merged_with_an_exact_commit():
-    merged = json.dumps({"state": "MERGED", "baseRefName": "main", "mergeCommit": {"oid": SHA}})
-    other = json.dumps({"state": "MERGED", "baseRefName": "dev", "mergeCommit": {"oid": SHA}})
-    short = json.dumps({"state": "MERGED", "baseRefName": "main", "mergeCommit": {"oid": "abc"}})
-    opened = json.dumps({"state": "OPEN", "baseRefName": "main", "mergeCommit": None})
-    got = cv.gh_merge_proof([("o/r", 5)], run=Run((0, merged)))
-    assert got == WHOLE
-    assert cv.gh_merge_proof([("o/r", 5)], run=Run((0, other))).state == "none"
-    assert cv.gh_merge_proof([("o/r", 5)], run=Run((0, short))).state == "unknown"
-    part = cv.gh_merge_proof([("o/r", 4), ("o/r", 5)], run=Run((0, opened), (0, merged)))
-    assert part.state == "partial" and not part.whole_scope and part.ref == SHA
-    assert cv.gh_merge_proof([("o/r", 4), ("o/r", 5)],
-                             run=Run((0, merged), (1, ""))).state == "unknown"
 
 
 def _row(**over):
@@ -473,10 +494,30 @@ def test_item_from_row_inventories_children_and_blockers():
     {"dependents": [{"id": "w-9", "status": "open"}]},             # malformed edge
     {"dependents": [_edge("parent-child", "closed", f"w-{i}")
                     for i in range(cv.CHILD_LIMIT + 1)]},          # over the bound
+    {"dependents": [_edge("parent-child", "closed")] * 2},         # same edge twice
+    {"dependents": [_edge("parent-child", "closed"),
+                    _edge("related", "open")]},                    # one item, two statuses
+    {"dependents": [_edge("parent-child", "closed", "w-1")]},      # its own child
+    {"dependents": [_edge("parent-child", "closed")], "dependents_count": 2},
 ])
 def test_item_from_row_child_inventory_unknown(over):
     item = cv.item_from_row(_row(**over), "w-1")
     assert item.open_children is None and cv.exclusion(item) == "children UNKNOWN"
+
+
+def test_one_item_under_two_edge_types_keeps_the_child_count():
+    linked = [_edge("blocks", "open", "w-7"), _edge("related", "open", "w-7")]
+    child = _edge("parent-child", "closed", "w-1.1")
+    item = cv.item_from_row(_row(dependents=[*linked, child]), "w-1")
+    assert (item.open_children, item.closed_children) == (0, ("w-1.1",))
+    item = cv.item_from_row(
+        _row(dependents=[*linked, child, _edge("parent-child", "open", "w-1.2")]), "w-1")
+    assert item.open_children == 1
+    assert cv.exclusion(item) == "parent with 1 open children"
+    # The same holds for what the item waits on.
+    closed = [_edge("blocks", "closed", "w-7"), _edge("related", "closed", "w-7")]
+    assert not cv.item_from_row(_row(dependencies=closed), "w-1").blocked
+    assert cv.item_from_row(_row(dependencies=linked), "w-1").blocked
 
 
 def test_item_from_row_refuses_another_item_and_unknown_revision():
@@ -527,8 +568,9 @@ def test_tend_binding_is_observe_only_and_governed(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from shantytown import cli
     from shantytown.protocols import WorkItem
-    cfg = _load(tmp_path, '[velocity]\ncensus = "%s"\nrepos = ["o/r"]\n'
+    cfg = _load(tmp_path, '[velocity]\ncensus = "%s"\nrepos = ["github.com/o/r"]\n'
                 % (tmp_path / "out" / "v.json"))
+    (tmp_path / "dispatch-receipts").mkdir()
     writes = []
 
     class Tracker:
@@ -539,10 +581,10 @@ def test_tend_binding_is_observe_only_and_governed(tmp_path, monkeypatch):
             writes.append((a, k))
     monkeypatch.setattr(cli, "_tracker", lambda a, **k: Tracker())
     monkeypatch.setattr(cli, "_priority_snapshot",
-                        lambda a: ([{"id": "w-1", "priority": 1, "assignee": "owen"}], []))
+                        lambda a, **kw: ([{"id": "w-1", "priority": 1, "assignee": "owen"}], []))
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {"base": 5})
-    monkeypatch.setattr(cv, "gh_repo_events",
-                        lambda repo, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
+    monkeypatch.setattr(vf.Forges, "repo_events",
+                        lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
                                                          [], [], cutoff))
     owen = SimpleNamespace(name="owen", role="lead", retired=False,
                            effective_roles=lambda: ("lead",))
@@ -593,25 +635,29 @@ class SeedsLike:
 def _bind(tmp_path, monkeypatch, tracker, *, close_stale, live=(), accepted=()):
     from types import SimpleNamespace
     from shantytown import cli, ephemeral as eph
-    body = '[velocity]\ncensus = "%s"\nrepos = ["o/r"]\n' % (tmp_path / "out" / "v.json")
+    body = '[velocity]\ncensus = "%s"\nrepos = ["github.com/o/r"]\n' % (tmp_path / "out" / "v.json")
     if accepted is not None:
         body += ('accepted_scope."w-1" = { revision = 7, proof = "%s", children = %s }\n'
                  % (WHOLE.proof, json.dumps(accepted)))
     if close_stale:
         body += "close_stale = true\n"
     cfg = _load(tmp_path, body)
-    records = [{"name": "eph-1", "item": "w-1", "repo": "o/r", "pr": 5}]
+    (tmp_path / "dispatch-receipts").mkdir(exist_ok=True)
+    records = [{"name": "eph-1", "item": "w-1", "repo": "o/r", "pr": 5,
+                "forge": "github"}]
     monkeypatch.setattr(eph, "records", lambda root, include_archive=False, where=None:
                         [r for r in records if where is None or where(r)])
     monkeypatch.setattr(eph, "live", lambda root: [dict(r) for r in live])
     monkeypatch.setattr(cli, "_tracker", lambda a, **k: tracker)
     monkeypatch.setattr(cli, "_priority_snapshot",
-                        lambda a: ([{"id": "w-1", "priority": 0, "assignee": "lead-a"}], []))
+                        lambda a, **kw: ([{"id": "w-1", "priority": 0, "assignee": "lead-a"}], []))
     monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
-    monkeypatch.setattr(cv, "gh_repo_events",
-                        lambda repo, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
+    monkeypatch.setattr(vf.Forges, "repo_events",
+                        lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
                                                          [], [], cutoff))
-    monkeypatch.setattr(cv, "gh_merge_proof", lambda links: WHOLE if set(links) == {("o/r", 5)}
+    monkeypatch.setattr(vf.Forges, "prefetch", lambda self, links: None)
+    monkeypatch.setattr(vf.Forges, "merge_proof",
+                        lambda self, links: WHOLE if set(links) == {("github", "o/r", 5)}
                         else cv.MergeProof("unknown"))
     lead = SimpleNamespace(name="lead-a", role="lead", retired=False,
                            effective_roles=lambda: ("lead",))
@@ -774,40 +820,6 @@ def test_scope_acceptance_requires_an_exact_revision(tmp_path):
         _load(tmp_path, '[velocity]\naccepted_scope.x = { revision = true, proof = "x", children = [] }')
 
 
-# ---------------------------------------------------------------- inline comments
-
-def _inline_page(start, count, step=1):
-    return [{"node_id": f"PRRC_{start + i}", "created_at": _iso(NOW - start - i * step)}
-            for i in range(count)]
-
-
-def test_inline_comments_stop_at_the_first_page_that_leaves_the_window():
-    run = Run((0, json.dumps(_inline_page(0, cv.INLINE_PAGE))),
-              (0, json.dumps(_inline_page(100, cv.INLINE_PAGE, step=600))))
-    rows = cv.gh_inline_comments("o/r", NOW, run=run)
-    assert len(run.calls) == 2 and len(rows) == 2 * cv.INLINE_PAGE
-    assert [c[-1] for c in run.calls] == ["page=1", "page=2"]
-    assert f"since={_iso(NOW - cv.COMMENT_COVERAGE_S)}" in run.calls[0]
-    # Only the ones inside the window survive into the census row.
-    row = cv.repo_row(NOW - cv.MERGE_COVERAGE_S - 1, [], rows, NOW)
-    assert all(NOW - cv.COMMENT_COVERAGE_S < t <= NOW for t in row["comments"])
-
-
-def test_inline_comments_every_page_full_inside_the_window_is_unknown():
-    pages = [(0, json.dumps(_inline_page(n * 100, cv.INLINE_PAGE)))
-             for n in range(cv.INLINE_PAGES)]
-    run = Run(*pages)
-    with pytest.raises(cv.Unknown, match="pages"):
-        cv.gh_inline_comments("o/r", NOW, run=run)
-    assert len(run.calls) == cv.INLINE_PAGES
-
-
-def test_inline_comment_counted_once_across_listings():
-    comments = [("PRRC_1", NOW - 5), ("PRRC_1", NOW - 5), ("PRR_1", NOW - 5)]
-    row = cv.repo_row(NOW - cv.MERGE_COVERAGE_S - 1, [], comments, NOW)
-    assert row["comments"] == [NOW - 5, NOW - 5]
-
-
 # ---------------------------------------------------------------- open children
 
 class _Proof:
@@ -852,9 +864,39 @@ def test_open_children_counts_exact_open_children_with_a_labelled_bounded_query(
     assert plate.open_children(_Proof(), ["e-1", "e-2", "e-1"]) == {"e-1": 2, "e-2": 0}
     (text, operation), = seen
     assert operation == "velocity-open-children"
-    assert f"<{ITEM}e-1> <{ITEM}e-2>" in text
+    # Exact subjects: with the parents in VALUES the query timed out under load.
+    assert "VALUES" not in text
+    for ident in ("e-1", "e-2"):
+        assert f"{{ <{ITEM}{ident}> a <" in text and f"isPartOf> <{ITEM}{ident}> ." in text
     assert f"GRAPH <{G}>" in text and f"GRAPH <{G}#seeds-ephemeral>" in text
     assert text.rstrip().endswith(f"LIMIT {plate.CHILD_ROW_LIMIT}")
+
+
+def test_open_children_query_finds_the_rows_in_both_graphs(monkeypatch):
+    rdflib = pytest.importorskip("rdflib")
+    from shantytown.seeds_plate import SCHEMA, SEEDS
+    store, uri = rdflib.Dataset(), rdflib.URIRef
+
+    def add(graph, ident, parent=None, status=None):
+        where = store.graph(uri(graph))
+        where.add((uri(ITEM + ident), rdflib.RDF.type, uri(SCHEMA + "Action")))
+        if parent:
+            where.add((uri(ITEM + ident), uri(SCHEMA + "isPartOf"), uri(ITEM + parent)))
+        if status:
+            where.add((uri(ITEM + ident), uri(SEEDS + "ontology/status"), rdflib.Literal(status)))
+    for ident in ("e-1", "e-2", "e-3", "other"):
+        add(G, ident)
+    add(G, "c-1", "e-1", "open"), add(G, "c-2", "e-1", "closed")
+    add(G + "#seeds-ephemeral", "c-3", "e-1", "in_progress")
+    add(G, "c-4", "e-2", "closed"), add(G, "c-5", "e-3"), add(G, "c-6", "other", "open")
+
+    def rows(text):
+        found = store.query(text)
+        return [{str(k): str(v) for k, v in row.asdict().items()} for row in found]
+    plate, _ = _children(monkeypatch, rows)
+    # e-3 has a child without a status; e-9 does not exist. Both are UNKNOWN.
+    assert plate.open_children(_Proof(), ["e-1", "e-2", "e-3", "e-9"]) == {
+        "e-1": 2, "e-2": 0, "e-3": None, "e-9": None}
 
 
 @pytest.mark.parametrize("rows", [
@@ -935,3 +977,46 @@ def test_sd_open_children_requires_every_parent_for_exact_counts(monkeypatch):
     assert partial.at_least() == {"e-1": 0}
     with pytest.raises(PartialAnswer):
         partial.exact()
+
+
+@pytest.mark.parametrize("late", ["children", "item", "publication"])
+def test_tracker_deadline_invalidates_success(tmp_path, monkeypatch, late):
+    now = [0]
+    budget = vf.Budget(clock=lambda: now[0])
+    monkeypatch.setattr(vf, "Budget", lambda: budget)
+    now[0] = 89
+    seen = []
+
+    class Tracker(SeedsLike):
+        timeout = 20
+
+        def open_children(self, parents):
+            seen.append(("children", self.timeout))
+            if late == "children":
+                now[0] = 100
+            return self
+
+        def exact(self):
+            return {"w-1": 0}
+
+        def stranded_read(self, item_id):
+            seen.append(("item", self.timeout))
+            if late == "item":
+                now[0] = 100
+            return super().stranded_read(item_id)
+
+    original = cv.census
+
+    def build(**kwargs):
+        data = original(**kwargs)
+        if late == "publication":
+            now[0] = 100
+        return data
+
+    monkeypatch.setattr(cv, "census", build)
+    tracker = Tracker(True)
+    result = _bind(tmp_path, monkeypatch, tracker, close_stale=late != "publication")
+    assert seen == ([("children", 1)] if late == "children" else [("children", 1), ("item", 1)])
+    assert not tracker.closes
+    assert result["complete"] is False and "budget" in result["why"]
+    assert not (tmp_path / "velocity" / "idle.json").exists()

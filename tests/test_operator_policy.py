@@ -320,3 +320,19 @@ def test_alias_naming_a_crew_card_is_refused(tmp_path, real_policy):
     _op._CACHE.clear()
     with pytest.raises(real_policy.Unreadable, match="operator policy UNKNOWN.*crew member"):
         real_policy.current(root)
+
+
+def test_protected_alias_key_is_named_and_refused(tmp_path):
+    with pytest.raises(config.ConfigError, match="Intigraph/Quipu"):
+        _load(tmp_path, '[operator]\nrepository_aliases = { "Intigraph/Quipu" = "other/repo" }')
+    policy = config.OperatorPolicy(repository_aliases=(("intigraph/quipu", "other/repo"),))
+    assert policy.canonical_repo("Intigraph/Quipu") == "Intigraph/Quipu"
+
+
+def test_casefold_operator_labels_on_both_sides(monkeypatch):
+    from shantytown import ask_visibility, operator_policy, stale_blocker
+    policy = config.OperatorPolicy(name="straße")
+    monkeypatch.setattr(operator_policy, "current", lambda: policy)
+    assert "needs-strasse" in policy.ask_labels
+    assert ask_visibility.is_ask({"labels": ["NEEDS-STRAẞE"]})
+    assert stale_blocker._held("decision-STRASSE")

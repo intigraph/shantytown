@@ -7,12 +7,23 @@ from shantytown import ci_red_notify, cli, ephemeral
 
 HEAD = 'a' * 40
 EVENT = dict(repo='org/project', head=HEAD, forge='forgejo')
-PATH = f'repos/org/project/commits/{HEAD}/status'
-RED = dict(context='lint', status='failure', id=30)
+RED = dict(context='lint', status='failure', id=300)
 
 
-def combined(*rows, **fields):
-    return dict(dict(sha=HEAD, statuses=list(rows), total_count=len(rows)), **fields)
+def green(count):
+    return [dict(context=f'test-{i}', status='success', id=i) for i in range(1, count + 1)]
+
+
+def forge(rows, head=HEAD, total=None, cap=50):
+    """Serve status rows the way Forgejo pages them, with its row count."""
+    rows = [dict(dict(url=f'https://forge.example/statuses/{head}'), **row) for row in rows]
+
+    def api(path, *, counted=False):
+        assert counted and path.startswith(f'repos/org/project/commits/{head}/statuses?')
+        page = int(path.rsplit('page=', 1)[1])
+        return rows[(page - 1) * cap:page * cap], len(rows) if total is None else total
+
+    return api
 
 
 @pytest.fixture
@@ -32,55 +43,42 @@ def guard(tmp_path, monkeypatch):
     return run
 
 
-def test_failure_beyond_default_page_lifts_hold(guard):
-    rows = [dict(context=f'test-{i}', status='success', id=i) for i in range(1, 30)]
-    rows.append(RED)
-
-    def api(path):
-        if path == PATH:
-            return combined(*rows[:20], total_count=30, state='failure')
-        assert path == PATH + '?limit=50&page=1'
-        return combined(*rows, state='failure')
-
+@pytest.mark.parametrize('others', [0, 30, 50, 100, 120])
+@pytest.mark.parametrize('first', [True, False])
+def test_failure_is_found_on_any_page(guard, others, first):
+    rows = [dict(RED, id=1000 if not first else 999), *green(others)]
+    api = forge(rows if first else rows[::-1])
     guard(api)
     assert ci_red_notify.checks(EVENT, api) == ['lint']
 
 
-def test_second_page_is_bound_to_same_head(guard):
-    rows = [dict(context=f'test-{i}', state='success') for i in range(50)]
-    pages = {PATH + '?limit=50&page=1': combined(*rows, total_count=51),
-             PATH + '?limit=50&page=2': combined(RED, total_count=51)}
-    guard(pages.__getitem__)
-    pages[PATH + '?limit=50&page=2']['sha'] = 'b' * 40
-    with pytest.raises(ephemeral.Refused, match='CI UNKNOWN'):
-        guard(pages.__getitem__)
-
-
-@pytest.mark.parametrize('response', [
-    combined(RED, sha='b' * 40),
-    combined(dict(RED, sha='b' * 40)),
-    combined(dict(RED, context=' ')),
-    combined(dict(RED, state='success')),
-    combined(RED, dict(context='other', status='mystery')),
-    combined(RED, total_count=2),
-    combined(RED, total_count=True),
-    combined(RED, total_count=101),
-    combined(RED, state='success'),
-    combined(state='failure'),
-    combined(RED, dict(RED, status='success')),
+@pytest.mark.parametrize('rows', [
+    [dict(RED, url='https://forge.example/statuses/' + 'b' * 40)],
+    [dict(RED, context=' ')],
+    [RED, dict(RED, context='other', id=301, status='mystery')],
+    [RED, RED],
+    [dict(RED, id=None)],
 ])
-def test_unproved_red_keeps_hold(guard, response):
+def test_unproved_row_keeps_hold(guard, rows):
     with pytest.raises(ephemeral.Refused, match='CI UNKNOWN'):
-        guard(lambda path: response)
+        guard(forge(rows))
+    with pytest.raises(ValueError, match='unproved'):
+        ci_red_notify.checks(EVENT, forge(rows))
+
+
+@pytest.mark.parametrize('total', [0, 2, True])
+def test_wrong_count_keeps_hold(guard, total):
+    with pytest.raises(ephemeral.Refused, match='CI UNKNOWN'):
+        guard(forge([RED], total=total))
 
 
 @pytest.mark.parametrize('rows', [
     [dict(RED, status='success')],
-    [dict(RED, id=31, status='success'), dict(RED, state='failure')],
+    [dict(RED, id=301, status='success'), RED],
 ])
 def test_green_or_superseded_failure_keeps_hold(guard, rows):
     with pytest.raises(ephemeral.Refused, match='CI not red'):
-        guard(lambda path: combined(*rows, state='success'))
+        guard(forge(rows))
 
 
 def test_github_still_uses_exact_commit_rollup():
@@ -99,24 +97,15 @@ def test_github_still_uses_exact_commit_rollup():
         ci_red_notify.checks(event, api)
 
 
-@pytest.mark.parametrize('fields', [dict(total_count=52), dict(state='unknown'),
-                                    dict(state='success')])
-def test_inconsistent_second_page_keeps_hold(guard, fields):
-    rows = [dict(context=f'test-{i}', state='success') for i in range(50)]
-    second = combined(RED, total_count=51, state='failure')
-    second.update(fields)
-    pages = {PATH + '?limit=50&page=1': combined(*rows, total_count=51, state='success'),
-             PATH + '?limit=50&page=2': second}
-    with pytest.raises(ephemeral.Refused, match='CI UNKNOWN'):
-        guard(pages.__getitem__)
-
-
-def test_combined_failure_needs_coverage(guard):
-    with pytest.raises(ephemeral.Refused, match='CI UNKNOWN'):
-        guard(lambda path: dict(sha=HEAD, state='failure', statuses=[RED]))
-
-
 def test_matching_abbreviated_heads_are_not_proof():
     event = dict(EVENT, head=HEAD[:8])
-    with pytest.raises(ValueError, match='head'):
-        ci_red_notify.checks(event, lambda path: combined(RED, sha=event['head']))
+    with pytest.raises(ValueError, match='identity'):
+        ci_red_notify.checks(event, forge([RED], head=event['head']))
+
+
+def test_spawn_api_passes_the_counted_read_through(monkeypatch):
+    from shantytown import forge_lifecycle
+    monkeypatch.setattr(cli, '_spawn_forge_files', lambda cfg: ['row'])
+    monkeypatch.setattr(cli, '_spawn_forge_env', lambda cfg, rows, home: {})
+    monkeypatch.setattr(forge_lifecycle, 'api', lambda rec, github, environ=None: forge([RED]))
+    assert ci_red_notify.checks(EVENT, cli._spawn_api(dict(forge='forgejo'), object())) == ['lint']

@@ -246,7 +246,10 @@ def test_timeout_publication_receives_declared_job_credentials(source, monkeypat
     assert 'synthetic-job-token' not in json.dumps(saved)
 
 
-@pytest.mark.parametrize('item', [None, '', 'invalid', 'project-one two', 42])
+@pytest.mark.parametrize('item', [None, '', 'invalid', 'project-one two', 42,
+                                  'project-', 'project--one', 'project-one-', '-project-one',
+                                  'project-one-.2', 'project-one-two.', 'project-one-two\n',
+                                  'project-one/two-three'])
 def test_checkpoint_rejects_invalid_item_before_io(source, monkeypatch, item):
     _, ws, rec = source
     head = git(ws, 'rev-parse', 'HEAD')
@@ -261,7 +264,7 @@ SUMMARY = 'Finished the module change; focused tests pass.'
 
 @pytest.mark.parametrize('forge', ['github', 'forgejo'])
 @pytest.mark.parametrize('ending', [False, True])
-@pytest.mark.parametrize('item', ['project-new', 'project-new.2'])
+@pytest.mark.parametrize('item', ['project-new', 'project-new.2', 'project-docs-page-2sv'])
 @pytest.mark.parametrize('fault', [None, 'existing', 'auth', 'forbidden', 'rate', 'transport', 'malformed', 'base', 'origin', 'repo', 'changed', 'lost'])
 def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monkeypatch, forge, ending, item, fault, guard_case=None, done=False, untracked_instructions=False):
     import json
@@ -1892,3 +1895,106 @@ def test_bound_haul_public_titles_and_private_landing_ids(source):
         publication_binding.publish(root, rec, {})
     path = eph.ledger_dir(root) / (rec["name"] + eph.BINDING_SUFFIX)
     assert json.loads(path.read_text())["items"] == ["demo-one", "demo-three"]
+
+
+def _end_idle(monkeypatch, root, name, cause='idle timeout'):
+    """End a job the way the reaper does; return (record, comment, event, wake)."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(eph, 'run_end', lambda *a: None)
+    rec = eph.read(root, name)
+    rec.update(administrator='admin', harness='claude', spawned_by='lead1')
+    eph.write(root, rec)
+    comments, events, wakes = [], [], []
+    ended, _ = eph.finish(root, name, 'failed', '', cause,
+                          persist_event=lambda **k: events.append(k['detail']),
+                          comment=lambda item, text: comments.append(text),
+                          schedule_teardown=lambda *a: None, now=2,
+                          card_of=lambda n: SimpleNamespace(name=n, role='lead', retired=None),
+                          is_up=lambda card: True,
+                          wake=lambda to, text: wakes.append(text) or True)
+    return ended, comments[0], events[0], wakes[0]
+
+
+def _pushes(monkeypatch):
+    def push(rec, head, **kwargs):
+        branch = f"wt/{rec['name']}"
+        rec['branch_checkpoint'] = {'repo': rec['repo'], 'branch': branch, 'head': head}
+        return {'repo': rec['repo'], 'branch': branch, 'head': head, 'verified': True,
+                'pr': None, 'branch_only': True}
+    monkeypatch.setattr(checkpoint, 'push_branch', push)
+
+
+def _commit(ws, text='finished\n'):
+    (ws / 'module.py').write_text(text)
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    return git(ws, 'rev-parse', 'HEAD')
+
+
+def test_idle_ending_names_the_pushed_branch_and_commit(source, monkeypatch):
+    from shantytown import job_evidence
+    root, ws, rec = source
+    head = _commit(ws)
+    _pushes(monkeypatch)
+    ended, *texts = _end_idle(monkeypatch, root, rec['name'])
+    kept = f"work kept: branch wt/{rec['name']}, commit {head} (pushed, no PR)"
+    assert ended['result']['verdict'] == 'failed'
+    for text in texts:
+        assert f'FAILED — ended by idle timeout; {kept}' in text
+    receipt = job_evidence.summary(ended, 'run-1')
+    assert f'Ended by idle timeout; {kept}.' in receipt and receipt.endswith('Evidence: run-1.')
+
+
+@pytest.mark.parametrize('earlier', [False, True])
+def test_idle_ending_never_calls_an_unverified_push_pushed(source, monkeypatch, earlier):
+    from shantytown import job_evidence
+    root, ws, rec = source
+    branch, first = f"wt/{rec['name']}", _commit(ws)
+    head = first
+    if earlier:
+        rec['branch_checkpoint'] = {'repo': rec['repo'], 'branch': branch, 'head': first}
+        eph.write(root, rec)
+        head = _commit(ws, 'more\n')
+
+    def refuse(*a, **k):
+        raise eph.Refused('push refused')
+    monkeypatch.setattr(checkpoint, 'push_branch', refuse)
+    ended, *texts = _end_idle(monkeypatch, root, rec['name'])
+    assert ended['end_publication']['local_head'] == head and 'head' not in ended['end_publication']
+    kept = (f'work kept: branch {branch}, commit {first} (pushed, no PR; push of newer commit {head} NOT verified)'
+            if earlier else
+            f'work kept: branch {branch}, commit {head} (push NOT verified; kept in the job worktree)')
+    for text in [*texts, job_evidence.summary(ended, 'run-1')]:
+        assert kept in text
+
+
+def test_idle_ending_without_a_commit_is_unchanged(source, monkeypatch):
+    root, _, rec = source
+    _pushes(monkeypatch)
+    ended, *texts = _end_idle(monkeypatch, root, rec['name'])
+    assert ended['end_publication']['state'] == 'no-work'
+    assert eph.report_head(ended).endswith('FAILED — ended by idle timeout')
+    assert not any('work kept' in text for text in texts)
+
+
+def test_idle_refusal_before_any_commit_claims_no_kept_work(source, monkeypatch):
+    root, _, rec = source
+    rec['publication_refusal'] = 'policy hold'
+    eph.write(root, rec)
+    ended, *texts = _end_idle(monkeypatch, root, rec['name'])
+    assert ended['end_publication']['state'] == 'unpublished'
+    assert not any('work kept' in text for text in texts)
+
+
+def test_only_an_idle_ending_without_a_pr_adds_the_kept_line(source, monkeypatch):
+    root, ws, rec = source
+    head = _commit(ws)
+    _pushes(monkeypatch)
+    ended, *_ = _end_idle(monkeypatch, root, rec['name'], cause='timeout')
+    assert ended['end_publication']['head'] == head
+    assert eph.work_kept(ended) == ''
+    idle = {**ended, 'result': {**ended['result'], 'cause': 'idle timeout'}}
+    assert eph.work_kept(idle)
+    assert eph.work_kept({**idle, 'pr': 7}) == ''
+    # A lost create reply may have left a PR: never claim there is none.
+    lost = {**idle, 'branch_checkpoint': {**idle['branch_checkpoint'], 'pr': 'unknown'}}
+    assert '(pushed, PR state UNKNOWN)' in eph.work_kept(lost)

@@ -1272,6 +1272,80 @@ def test_a_spent_budget_refuses_the_next_git_call():
         preservation._bounded_git(lambda: 0)('status')
 
 
+def _index_lock(tree):
+    lock = subprocess.run(['git', '-C', str(tree), 'rev-parse', '--git-path', 'index.lock'],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    return Path(tree) / lock
+
+
+def _stall_status(tree):
+    """`git status` blocks opening this FIFO while it lists untracked files,
+    which is where an ordinary status already holds the optional index.lock."""
+    (tree / 'stall').mkdir()
+    os.mkfifo(tree / 'stall/.gitignore')
+
+
+def test_a_refresh_killed_mid_status_leaves_no_index_lock(repo, monkeypatch):
+    # 2026-12-23: 69 zero-byte index.lock files, all in trees this refresh reads.
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    git('-C', tree, 'commit', '-am', 'work')
+    _stall_status(tree)
+    lock = _index_lock(tree)
+
+    # Control: the fixture must stall a status that holds the lock.
+    plain = subprocess.Popen(['git', '-C', str(tree), 'status', '--porcelain', '--untracked-files=all'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        waited = time.monotonic() + 60
+        while not lock.exists() and plain.poll() is None and time.monotonic() < waited:
+            time.sleep(0.01)
+    finally:
+        plain.kill()
+        plain.wait()
+    assert lock.stat().st_size == 0
+    lock.unlink()
+
+    preservation.refresh(root, now=5000, budget_s=1)
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['unknown'] and 'timed out' in row['reason']
+    assert not lock.exists()
+    git('-C', tree, 'add', 'source')
+
+
+def test_refresh_reads_match_plain_git_and_respect_a_writer_lock(repo):
+    from shantytown import workspace_preservation as preservation
+    root, primary, tree = repo
+    (tree / 'staged').write_text('staged\n')
+    git('-C', tree, 'add', 'staged')
+    (tree / 'new file').write_text('untracked\n')
+    source = tree / 'source'
+    os.utime(source, (1, 1))  # same content, stale stat data
+    run = preservation._bounded_git(lambda: 30)
+    index = _index_lock(tree).with_name('index')
+    before = index.read_bytes()
+    lock = _index_lock(tree)
+    lock.write_text('writer')
+    reads = (('status', '--porcelain', '-z', '--untracked-files=all'),
+             ('rev-list', 'HEAD', '--not', '--remotes'),
+             ('stash', 'list', '--format=%H%x00%gs'))
+    seen = [run('-C', tree, *args) for args in reads]
+    assert lock.read_text() == 'writer'
+    assert index.read_bytes() == before
+    # A write through the same helper still needs the mandatory lock.
+    source.write_text('changed\n')
+    assert run('-C', tree, 'add', 'source').returncode
+    lock.unlink()
+    assert not run('-C', tree, 'add', 'source').returncode
+    git('-C', tree, 'reset', '-q', '--', 'source')
+    source.write_text('work\n')
+    for args, result in zip(reads, seen):
+        plain = subprocess.run(['git', '-C', str(tree), *args], capture_output=True, text=True)
+        assert (result.returncode, result.stdout) == (plain.returncode, plain.stdout)
+    assert 'A  staged' in seen[0].stdout and '?? new file' in seen[0].stdout
+    assert 'source' not in seen[0].stdout
+
+
 def test_a_clean_tombstone_that_holds_work_again_is_exported(repo, monkeypatch):
     root, primary, tree = repo
     preservation = _held(repo, monkeypatch)
@@ -1515,3 +1589,63 @@ def test_symlink_loop_at_log_storage_refuses_instead_of_raising(repo, name, dry_
     assert len(rows) == 1
     assert rows[0]['reason'].startswith(f'cleanup refused: {name} path unresolvable: ')
     assert 'loop' in rows[0]['reason'].lower()
+
+
+def validation(tree, name='validation-abc'):
+    copy = tree / '.work' / name
+    copy.mkdir(parents=True)
+    git('clone', '--quiet', '--shared', tree, copy / 'source')
+    (copy / 'source/target').mkdir()
+    (copy / 'source/target/blob').write_bytes(b'x' * 65536)
+    (copy / 'candidate-receipts').mkdir()
+    return copy
+
+
+@pytest.fixture
+def validated(repo):
+    root, primary, tree = repo
+    exclude = Path(git('-C', tree, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'))
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text('.work/\n')
+    return repo
+
+
+def reap(repo, trigger='ephemeral', **kw):
+    root, primary, tree = repo
+    kw = dict(dry_run=False, busy=lambda p: False) | kw
+    return c.cleanup(root, 'worker', [tree], primary=[primary], trigger=trigger, log=lambda s: None, **kw)
+
+
+def test_tree_kept_for_open_work_loses_its_validation_copy(validated):
+    _, _, tree = validated
+    copy = validation(tree)
+    (tree / 'source').write_text('uncommitted\n')
+    (tree / '.work/notes.md').write_text('evidence\n')
+    rows = reap(validated)
+    assert not copy.exists(), rows
+    assert (tree / 'source').read_text() == 'uncommitted\n' and (tree / '.work/notes.md').exists()
+    assert any(r['path'] == str(copy) and r['bytes'] >= 65536 for r in rows)
+
+
+def test_failed_job_loses_the_copy_inside_its_diagnosis_window(validated):
+    _, _, tree = validated
+    copy = validation(tree)
+    reap(validated, retain_until=time.time() + 3600)
+    assert tree.exists() and not copy.exists()
+
+
+def test_validation_copy_stays_when_live_in_use_or_not_ours(validated):
+    _, _, tree = validated
+    window = dict(retain_until=time.time() + 3600)
+    copy = validation(tree)
+    reap(validated, trigger='cycle', **window)               # a cycled agent resumes in place
+    reap(validated, busy=lambda p: True, **window)
+    reap(validated, busy=lambda p: None, **window)
+    reap(validated, dry_run=True, **window)
+    assert copy.exists()
+    (copy / 'my-notes').write_text('not from st\n')
+    outside = tree.parent / 'outside'
+    outside.mkdir()
+    (tree / '.work/validation-link').symlink_to(outside)
+    reap(validated, **window)
+    assert copy.exists() and outside.exists()

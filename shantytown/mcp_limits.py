@@ -183,6 +183,12 @@ def enabled(root, agent):
     return bool(policy.get('enabled') and (agent in policy.get('agents', []) or '*' in policy.get('agents', [])))
 
 
+class PaneScopeUnsettled(ValueError):
+    """The new pane is not in a scope of its own, and nothing was typed into it.
+
+    Safe to launch again elsewhere: the job never reached this pane."""
+
+
 def prepare_launch(root, agent, panes, session):
     if not enabled(root, agent):
         return
@@ -191,7 +197,7 @@ def prepare_launch(root, agent, panes, session):
         raise ValueError('new pane PID is unavailable')
     scope, why = panemem.resolve_pane_scope(pid)
     if not scope:
-        raise ValueError('new pane scope is not exclusive: ' + why)
+        raise PaneScopeUnsettled('new pane scope is not exclusive: ' + why)
     prepare(root, agent, int(pid))
 
 

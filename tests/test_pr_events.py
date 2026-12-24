@@ -240,6 +240,30 @@ def test_alert_replay_after_archive_reaches_existing_job(codex_store, monkeypatc
     assert len(env.launched) == 1 and not eph.tickets(env.root)
 
 
+@pytest.mark.parametrize('answer', ['failed', 'absent', 'member'])
+def test_ready_hauls_never_gate_alert_triage(codex_store, monkeypatch, tmp_path, answer):
+    env = _alert_drain_env(codex_store, monkeypatch, tmp_path)
+    path = env.root / 'shantytown.toml'
+    path.write_text(path.read_text() + '\n[ephemeral.pool]\nready_hauls = true\n')
+    row = dict(id='it-1', issue_type='task')
+    haul = dict(id='it-h', issue_type='haul', bound_members=[row, dict(row, id='it-2')])
+
+    def ready():
+        if answer == 'failed':
+            raise RuntimeError('grouped read failed')
+        return [haul] if answer == 'member' else []
+
+    monkeypatch.setattr(cli._tracker(None), 'ready_hauls', ready, raising=False)
+    restore = _hold_capacity(monkeypatch)
+    assert _st(env.root, *env.args) == cli.OK
+    ticket, = eph.tickets(env.root)
+    restore()
+    assert _st(env.root, *env.args) == cli.OK
+    job, = eph.records(env.root)
+    assert job['job'] == 'triage' and job['ticket'] == ticket['id']
+    assert len(env.launched) == 1 and not eph.tickets(env.root)
+
+
 @pytest.mark.parametrize('case', ['closed', 'missing', 'stale', 'rechecked'])
 def test_queued_alert_ticket_drop_releases_intent(codex_store, monkeypatch, tmp_path, case):
     import time
@@ -795,6 +819,8 @@ def test_a_permanent_refusal_expires_so_the_drain_can_go_clean(store, tmp_path, 
     assert len(pe.first_refused(root)) == 1        # dated once, not once per drain
     capsys.readouterr()
     _age_first_refusal(root, pe.PENDING_TTL_S + 1)
+    offline = cli._gh_json
+    monkeypatch.setattr(cli, "_gh_json", lambda path: [] if "/issues/7/events?" in path else offline(path))
     assert _st(root, "--drain-events", str(events)) == cli.CANNOT_TELL   # the expiry itself is loud
     assert "expired task o/n#7" in capsys.readouterr().err
     assert [r["outcome"] for r in pe.settled(root).values()] == ["expired"]
@@ -1608,7 +1634,7 @@ def test_discovered_red_reaches_inbox_before_unrelated_admissions(store, tmp_pat
     receipts = []
     deliver = inbox.deliver_once
 
-    def hold(a, pe, ev, info):
+    def hold(a, pe, ev, info, **_):
         nonlocal elapsed
         if ev["pr"] != 7:
             elapsed += 90
@@ -2440,3 +2466,30 @@ def test_forgejo_repeated_comments_only_defer_one_pr(store, tmp_path, monkeypatc
     assert not launched and not pe.attempted(root)
     assert {r["pr"] for r in pe.settled(root).values() if r["outcome"] == "held"} == (
         {8} if case != "transient" else {7, 8})
+
+
+def test_ready_haul_wire_and_order():
+    members = [dict(id="m-1", revision=2), dict(id="m-2", revision=3)]
+    wire = _ready("h-1", 7, bound_members=members,
+                  event_id="0b5783d7fa789050a382f594a1f331f354dd9d9f108536c7e9cc8d020e2df700")
+    parsed = pe.parse(json.dumps(wire))
+    assert parsed["bound_members"] == members
+    assert pe.parse(json.dumps(pe.ready_work_wire(parsed))) == parsed
+    changed = [members[0], dict(members[1], revision=4)]
+    assert pe.ready_haul_id("h-1", 7, changed) != wire["event_id"]
+    for bad in (None, [], members[:1], members[::-1], changed, members * 2,
+                [members[0], dict(members[1], revision=True)],
+                [members[0], dict(members[1], id="h-1")],
+                [members[0], dict(members[1], title="extra")]):
+        with pytest.raises(ValueError):
+            pe.parse(json.dumps(dict(wire, bound_members=bad)))
+
+
+def test_ready_haul_rejects_ambiguous_wire():
+    members = [dict(id="m-1", revision=2), dict(id="m-2", revision=3)]
+    wire = _ready("h-1", 7, bound_members=members, event_id=pe.ready_haul_id("h-1", 7, members))
+    with pytest.raises(ValueError, match="duplicate"):
+        pe.parse(json.dumps(wire).replace('"revision": 2', '"revision": 9, "revision": 2'))
+    for changes in (dict(reason="stale-blocker"), dict(repo=None), dict(job="review")):
+        with pytest.raises(ValueError):
+            pe.parse(json.dumps(dict(wire, **changes)))

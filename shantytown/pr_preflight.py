@@ -125,7 +125,9 @@ class ForgejoAPI:
         if host.lower() not in self.origin_hosts:
             raise Refused("forge API URL does not match origin host")
 
-    def __call__(self, path, body=None, *, method=None, raw=False):
+    def __call__(self, path, body=None, *, method=None, raw=False, timeout=45, counted=False):
+        """`counted` returns (value, total): the forge's own row count for a
+        paged list, from X-Total-Count, or None when it sends no usable one."""
         parsed = urlsplit(path)
         params = [("limit" if k == "per_page" else k, v)
                   for k, v in parse_qsl(parsed.query)]
@@ -144,13 +146,17 @@ class ForgejoAPI:
                     data=json.dumps(body).encode() if body is not None else None,
                     method=method or ("POST" if body is not None else "GET"))
         try:
-            with urllib.request.build_opener(_NoForgeRedirect).open(request, timeout=45) as response:
+            with urllib.request.build_opener(_NoForgeRedirect).open(request, timeout=timeout) as response:
                 if raw:
                     data = response.read(4 * 1024 * 1024 + 1)
                     if len(data) > 4 * 1024 * 1024:
                         raise Refused("forge diff exceeds read bound; response UNKNOWN")
                     return data.decode('utf-8')
-                return json.load(response)
+                value = json.load(response)
+                if not counted:
+                    return value
+                total = response.headers.get("X-Total-Count") or ""
+                return value, int(total) if re.fullmatch(r"[0-9]{1,9}", total) else None
         except urllib.error.HTTPError as error:
             raise ForgejoError(request.method, path, 1, error.code, "forge request rejected") from None
         except (ValueError, OSError) as error:
@@ -533,12 +539,27 @@ def candidate(checkout, repo, base, api):
             "base_ref": base, "files": names}
 
 
-BEAD = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*$")
+# An ID is a prefix plus one or more hyphenated segments: some boards slug the
+# title into it (project-docs-page-2sv). Every segment must be non-empty.
+BEAD = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9]+)+(?:\.[A-Za-z0-9]+)*$")
 MENTION = re.compile(r"\b[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*\b")
 
 
 def family(bead):
     return bead.split(".", 1)[0]
+
+
+def mentioned(families, text):
+    """The FAMILIES that TEXT names.
+
+    MENTION stops at one hyphenated segment, so a branch such as project-new-fix
+    still names project-new. A longer family is matched whole: MENTION cannot
+    tell where a slugged ID ends and a suffix begins.
+    """
+    found = {family(b) for b in MENTION.findall(text)}
+    found |= {f for f in families if f.count("-") > 1
+              and re.search(rf"(?<![\w-]){re.escape(f)}(?!\w)", text)}
+    return families & found
 
 
 def report(candidate, pulls, bead, bead_families=()):
@@ -548,8 +569,8 @@ def report(candidate, pulls, bead, bead_families=()):
     matches = []
     for pull in pulls:
         same_files = sorted(set(candidate["files"]) & set(pull["files"]))
-        mentions = MENTION.findall(" ".join((pull["body"], pull["title"], pull["head_ref"])))
-        same_family = sorted(families & {family(b) for b in mentions})
+        same_family = sorted(mentioned(
+            families, " ".join((pull["body"], pull["title"], pull["head_ref"]))))
         if same_files or same_family:
             matches.append({"number": pull["number"], "head": pull["head"],
                             "title": pull["title"], "draft": pull["draft"],

@@ -62,7 +62,7 @@ def test_a_hand_written_role_is_IGNORED_so_a_file_cannot_outrank_derivation():
 
 
 def test_ttl_extracts_the_crewmember_shape():
-    ttl = """@prefix aegis: <http://aegis.gastown.local/ontology/> .
+    ttl = """@prefix aegis: <https://example.org/ontology/> .
 # a comment
 aegis:dearing a aegis:CrewMember .
 aegis:ian a aegis:CrewMember ;

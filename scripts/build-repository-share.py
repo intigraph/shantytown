@@ -277,10 +277,7 @@ def export_share(run, binary, source, database, query, stage):
         raise ValueError("native share did not bind the exact alignment carrier")
 
 
-FORMER_NAME_LEGACY = "http://aegis.gastown.local/ontology/"
-
-
-def former_name(public):
+def former_name(public, namespace):
     """The exact name the release query renamed ``public`` from, or None."""
     match = re.fullmatch(r"https://w3id\.org/intigraph/([A-Za-z0-9-]+)/id/(.+)", public)
     if not match:
@@ -288,13 +285,13 @@ def former_name(public):
     owner, rest = match.groups()
     kind, _, tail = rest.partition("/")
     if kind in ("code", "doc", "chunk") and tail:
-        return f"{FORMER_NAME_LEGACY}{kind}/{owner}/{tail}"
+        return f"{namespace}{kind}/{owner}/{tail}"
     if rest == "repo":
-        return f"{FORMER_NAME_LEGACY}repo_{owner}"
+        return f"{namespace}repo_{owner}"
     if owner == "quipu" and kind == "idea" and tail:
         return "https://quipu.dev/knowledge/" + tail
     if owner == "stack" and rest == "repo-embedded-knowledge-databases-directive-2026-09-03":
-        return FORMER_NAME_LEGACY + rest
+        return namespace + rest
     return None
 
 
@@ -306,6 +303,7 @@ def verify_public_names(export):
     Returns the number of distinct public entity subjects.
     """
     same_as = "<http://www.w3.org/2002/07/owl#sameAs>"
+    namespace = _publisher().ontology_namespace()
     subjects = set()
     for line in Path(export).read_text().splitlines():
         parts = line.split(" ", 2)
@@ -313,22 +311,24 @@ def verify_public_names(export):
             continue
         if parts[1] == same_as:
             raise ValueError(f"owl:sameAs alias published: {parts[0]}")
-        if parts[0].startswith("<") and former_name(parts[0][1:-1]) is not None:
+        if parts[0].startswith("<") and former_name(parts[0][1:-1], namespace) is not None:
             subjects.add(parts[0])
     return len(subjects)
 
 
-def _share_repository():
+def _publisher():
     import importlib.util
     spec = importlib.util.spec_from_file_location(
         "share_publisher", Path(__file__).with_name("publish_repository_share.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.share_repository()
+    return module
 
 
 def build(revision, source, tooling, binary, bobbin, output):
-    repository = _share_repository()
+    publisher = _publisher()
+    repository = publisher.share_repository()
+    namespace = publisher.ontology_namespace()
     source, tooling, output = map(Path, (source, tooling, output))
     if output.exists():
         raise ValueError("repository share output already exists")
@@ -418,7 +418,7 @@ batch_size = 64
     run([binary, "knot", tooling / "docs/knowledge/publication-policy.ttl", "--db", database])
     run([binary, "knot", policy, "--graph", "urn:quipu:private-release-policy", "--db", database])
     context = private / "context.ttl"
-    context.write_text(f'''@prefix aegis: <http://aegis.gastown.local/ontology/> .
+    context.write_text(f'''@prefix aegis: <{namespace}> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 aegis:repo_{slug} a aegis:GitRepo ; rdfs:label "repo_{slug}" ;
   aegis:repositorySha "{revision}" .
@@ -450,7 +450,7 @@ aegis:repo_{slug} a aegis:GitRepo ; rdfs:label "repo_{slug}" ;
     run([binary, "shapes", "load", "repository-knowledge", constraints, "--db", database])
     run([binary, "knot", knowledge, "--db", database])
     register_queries(binary, database, json.loads(queries.read_text()))
-    query = (source / "queries/repository-share-shantytown.rq").read_text()
+    query = publisher.render_query(source / "queries/repository-share-shantytown.rq")
     stage = private / "share"
     export_share(run, binary, source, database, query, stage)
     provider_contract.verify_manifest(stage, expected_provider)
@@ -472,7 +472,7 @@ aegis:repo_{slug} a aegis:GitRepo ; rdfs:label "repo_{slug}" ;
         [
             binary,
             "query",
-            "SELECT ?s WHERE { ?s <http://aegis.gastown.local/ontology/filePath> " + json.dumps(control) + " } LIMIT 1",
+            f"SELECT ?s WHERE {{ ?s <{namespace}filePath> " + json.dumps(control) + " } LIMIT 1",
             "--db",
             receiver,
         ]

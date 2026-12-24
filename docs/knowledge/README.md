@@ -6,7 +6,11 @@ materialized release, invalid content and missing freshness metadata.
 
 All current records use `source_hash_mode: release-bytes`. Source hashes identify
 exact release bytes; they are generated rather than committed in the registry.
-Generate the disposable byte-digest manifest with:
+Export `SHANTY_ONTO_NS` with the exact base IRI used by the reviewed registry
+before generating digests or building a share. A different base cannot identify
+the indexed subjects. Hosted readback uses the reviewed registry directly.
+
+Run this command to generate the disposable byte-digest manifest.
 
 ```bash
 python3 scripts/build-repository-knowledge.py --generate-digests docs/knowledge/source-digests.json

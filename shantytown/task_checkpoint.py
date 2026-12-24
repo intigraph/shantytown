@@ -210,14 +210,22 @@ def final_metadata(rec, head, summary):
     if not CONVENTIONAL.fullmatch(title):
         raise eph.Refused('DONE publication refused: head commit subject is not a conventional '
                           'type(scope): summary title; commit the finished change with one')
+    from .bound_haul import completed, yielded
+    if finished := yielded(rec):
+        # This summary is the controller's boundary line. It ranks other work
+        # and says nothing about the change.
+        summary = '\n'.join(row['summary'] for row in finished)
     body = (declared_body or summary or '').strip()
     if not body:
         raise eph.Refused('DONE publication refused: the result summary is empty')
     if rec.get("bound_haul"):
-        from .bound_haul import completed
         # Public metadata must not include tracker identifiers.
         body += "\n\nCompleted members\n" + "".join(
             f"\n- {row['title']}" for row in completed(rec))
+        if finished:
+            # A failed member can leave commits here. Tell the reviewer.
+            body += "\n\nNot finished here\n" + "".join(
+                f"\n- {row['title']}" for row in rec["bound_haul"]["members"] if row not in finished)
     return title, body
 
 
@@ -577,7 +585,15 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     read_only_job.refuse_publication(rec)
     final = verdict == 'done'
     if final:
-        title, body = final_metadata(rec, head, summary)
+        try:
+            title, body = final_metadata(rec, head, summary)
+        except eph.Refused:
+            from .bound_haul import yielded
+            if yielded(rec):
+                # A yield ends inside the member report, so its worker cannot
+                # repair the title. Keep the work on the forge.
+                push_branch(rec, head, api=api, git=git)
+            raise
     else:
         title, body = WIP_TITLE, WIP_BODY
     if not rec.get('pr') and rec.get('job') == 'task' and rec.get('workspace'):
@@ -681,6 +697,7 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
     rec['end_publication'] = outcome
     _save(root, rec)
     left = []
+    head = None
     try:
         head = snapshot(rec, left=left)
         if rec.get('publication_refusal'):
@@ -691,6 +708,12 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             _save(root, rec)
             return 'end publication: no-work'
         receipt = rec.get('publication') or {}
+        from .bound_haul import yielded
+        if yielded(rec) and not _bound_pr(rec, receipt):
+            # The haul is over and no later job owns this branch. A successor
+            # could not publish it either: two remaining members would each
+            # carry the same commits, and a dependent one waits for them to land.
+            verdict = 'done'
         if (receipt.get('verified') is True and receipt.get('head') == head and receipt.get('pr')
                 and verdict != 'done'):
             outcome = {'state': 'published', 'head': head, 'pr': receipt['pr']}
@@ -700,8 +723,20 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             # job's own explicit publication or a DONE ending may move a PR head;
             # any other ending keeps the work in the worktree, named here.
             branch = preflight.git(rec['workspace'], 'symbolic-ref', '--short', 'HEAD')
-            outcome = {'state': 'local', 'head': head, 'branch': branch, 'pr': pr,
-                       'workspace': rec['workspace']}
+            binding = rec.get('publication_binding') or {}
+            if ((rec.get('bound_haul') or {}).get('handoff') == 'yield'
+                    and binding.get('repo') == rec['repo'] and binding.get('pr') == pr
+                    and binding.get('branch')
+                    and binding['branch'] != branch and branch == f"wt/{rec['name']}"):
+                # Checkpoint on the job branch without replacing the leased PR receipt.
+                checkpoint = dict(rec)
+                with (api_context() if api_context else nullcontext(api)) as request:
+                    push_branch(checkpoint, head, api=request)
+                rec['branch_checkpoint'] = checkpoint['branch_checkpoint']
+                outcome = {'state': 'pushed', 'head': head, 'branch': branch, 'pr': pr}
+            else:
+                outcome = {'state': 'local', 'head': head, 'branch': branch, 'pr': pr,
+                           'workspace': rec['workspace']}
         else:
             if receipt.get('verified') and receipt.get('pr'):
                 rec['pr'] = receipt['pr']
@@ -731,6 +766,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             outcome['authorship'] = receipt['authorship']
     except Exception as error:  # Ending and retention must survive failed publication.
         outcome['reason'] = f'{type(error).__name__}: {error}'[:300]
+        if head and head != rec.get('worktree_base_sha'):
+            # Not `head`: readers of the ledger take that key as a pushed commit.
+            outcome['local_head'] = head
     if left:
         # Reported, never committed: provisioning's block is not the job's source.
         outcome['uncommitted'] = list(left)
@@ -744,6 +782,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
     warning = _save(root, rec, publication_items=(publication_items or {}) if final else None)
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
+    if outcome['state'] == 'pushed' and outcome.get('pr'):
+        where = f" {outcome['branch']} at {head}; PR #{outcome['pr']} head unchanged"
     if outcome['state'] == 'local':
         where = (f" {outcome['branch']} at {outcome['head']} kept in the job worktree; "
                  f"PR #{outcome['pr']} head unchanged")

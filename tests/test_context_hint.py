@@ -401,3 +401,27 @@ def test_unresolvable_harness_keeps_the_hint(tmp_path, monkeypatch):
         raise harness.UnknownHarness("unresolvable")
     monkeypatch.setattr(harness, "name_for", broken)
     assert ch.policy(tmp_path, card)[0].window == 1000
+
+
+@pytest.mark.parametrize("tokens", [700, 750])
+def test_bound_haul_guard(tmp_path, monkeypatch, capsys, tokens):
+    from shantytown import ephemeral
+    card, payload = world(tmp_path)
+    turn(payload["transcript_path"], tokens)
+    monkeypatch.setattr(ephemeral, "is_ephemeral_name", lambda *_: True)
+    monkeypatch.setattr(ephemeral, "read", lambda *_: {"bound_haul": {"started": True}})
+    assert ch.emit(tmp_path, card, payload)
+    message = json.loads(capsys.readouterr().out)["reason"]
+    assert "st haul handoff --reason context" in message and "agent cycle" not in message
+    assert ("HARD HANDOFF" in message) == (tokens == 750)
+
+
+def test_bound_haul_tool_feedback(tmp_path, monkeypatch, capsys):
+    from shantytown import ephemeral, files
+    card, payload = world(tmp_path)
+    name = "eph-task-abcdef"
+    monkeypatch.setattr(files.FilesRegistry, "get", lambda *_: card)
+    monkeypatch.setattr(ephemeral, "read", lambda *_: {"bound_haul": {"started": True}})
+    assert ch.tool_feedback(tmp_path, name, dict(payload, hook_event_name="PostToolUse"))
+    text = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    assert "st haul handoff" in text and "agent cycle" not in text

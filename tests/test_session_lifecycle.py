@@ -359,8 +359,8 @@ def test_real_sessions_enumerates_names_st_never_launched(sock):
     t = Tmux(socket=sock)
     t.new_session("st-ours")
     subprocess.run(["tmux", "-L", sock, "new-session", "-d",
-                    "-s", "aegis-crew-goldblum", "sleep 300"], check=True)
-    assert sorted(t.sessions()) == ["aegis-crew-goldblum", "st-ours"]
+                    "-s", "legacy-crew-infra", "sleep 300"], check=True)
+    assert sorted(t.sessions()) == ["legacy-crew-infra", "st-ours"]
 
 
 @pytestmark_tmux

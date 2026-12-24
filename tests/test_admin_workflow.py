@@ -27,22 +27,22 @@ class _Panes:
 def _crew(tmp_path: Path) -> FilesRegistry:
     crew = tmp_path / "crew"
     crew.mkdir()
-    (crew / "goldblum.json").write_text(json.dumps(
+    (crew / "gale.json").write_text(json.dumps(
         {"role": "administrator", "pane": "p-gb"}))
     (crew / "ellie.json").write_text(json.dumps(
-        {"role": "worker", "reports_to": "goldblum", "pane": "p-ellie"}))
+        {"role": "worker", "reports_to": "gale", "pane": "p-ellie"}))
     (crew / "bran.json").write_text(json.dumps(
-        {"role": "worker", "reports_to": "goldblum", "pane": "p-bran"}))
+        {"role": "worker", "reports_to": "gale", "pane": "p-bran"}))
     return FilesRegistry(crew)
 
 
 def test_admin_drain_appends_the_prioritized_workflow(tmp_path, capsys):
     reg = _crew(tmp_path)
     ev = FilesEvents(tmp_path / "events")
-    ev.persist(to="goldblum", frm="ellie", reason="too-large", rose=False)
+    ev.persist(to="gale", frm="ellie", reason="too-large", rose=False)
     # ellie's pane is DOWN (stopped); bran is up with no plate (idle).
     panes = _Panes({"p-gb", "p-bran"})
-    rc = stop_event._drain(ev, "goldblum", reg=reg, panes=panes,
+    rc = stop_event._drain(ev, "gale", reg=reg, panes=panes,
                            plate=lambda _w: None, rank=None)
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
@@ -51,14 +51,14 @@ def test_admin_drain_appends_the_prioritized_workflow(tmp_path, capsys):
     assert "PRIORITIZE" in payload["reason"]           # the workflow enrichment
     assert "re-dispatch ellie" in payload["reason"]    # down -> stopped
     assert "assign work bran" in payload["reason"]     # up, empty -> idle
-    assert "goldblum" not in payload["reason"].split("PRIORITIZE")[1], \
+    assert "gale" not in payload["reason"].split("PRIORITIZE")[1], \
         "the admin must never prioritize itself"
 
 
 def test_non_admin_drain_is_byte_identical(tmp_path, capsys):
     reg = _crew(tmp_path)
     (tmp_path / "crew" / "maldoon.json").write_text(json.dumps(
-        {"role": "lead", "reports_to": "goldblum", "pane": "p-m"}))
+        {"role": "lead", "reports_to": "gale", "pane": "p-m"}))
     ev = FilesEvents(tmp_path / "events")
     ev.persist(to="maldoon", frm="ellie", reason=None, rose=False)
     stop_event._drain(ev, "maldoon", reg=reg, panes=_Panes({"p-m"}),
@@ -73,7 +73,7 @@ def test_admin_drain_with_no_events_is_silent(tmp_path, capsys):
     re-block the admin — otherwise the admin can never go idle (the wedge)."""
     reg = _crew(tmp_path)
     ev = FilesEvents(tmp_path / "events")
-    rc = stop_event._drain(ev, "goldblum", reg=reg, panes=_Panes({"p-bran"}),
+    rc = stop_event._drain(ev, "gale", reg=reg, panes=_Panes({"p-bran"}),
                            plate=lambda _w: None, rank=None)
     assert rc == 0
     assert capsys.readouterr().out == ""
@@ -82,13 +82,13 @@ def test_admin_drain_with_no_events_is_silent(tmp_path, capsys):
 def test_admin_drain_degrades_when_the_ranker_is_unavailable(tmp_path, capsys):
     reg = _crew(tmp_path)
     ev = FilesEvents(tmp_path / "events")
-    ev.persist(to="goldblum", frm="ellie", reason="too-large", rose=False)
+    ev.persist(to="gale", frm="ellie", reason="too-large", rose=False)
 
     class _Boom:
         def weigh(self, _candidates):
             raise RankUnavailable("yupana down")
 
-    rc = stop_event._drain(ev, "goldblum", reg=reg, panes=_Panes({"p-gb"}),
+    rc = stop_event._drain(ev, "gale", reg=reg, panes=_Panes({"p-gb"}),
                            plate=lambda _w: None, rank=_Boom())
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)

@@ -8,9 +8,10 @@ from rdflib import Graph, Literal, Namespace, RDF, RDFS, URIRef
 
 from shantytown import operator_capture as oc
 
-A = Namespace("http://aegis.gastown.local/ontology/")
-SH = Namespace("http://www.w3.org/ns/shacl#")
 SHAPES = Path(__file__).parents[1] / "docs/knowledge/operator-message.shapes.ttl"
+# Validate against the namespace declared by the published shape.
+A = Namespace(dict(Graph().parse(SHAPES).namespaces())["a"])
+SH = Namespace("http://www.w3.org/ns/shacl#")
 
 
 def payload(tmp_path, *, recipient="worker", source_kind=oc.SOURCE_KIND,

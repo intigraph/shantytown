@@ -19,7 +19,10 @@ unchanged. Failed delivery leaves the actionable finding pending.
 
 A Stop hook can be silent only after a recorded Stop more recent than its last
 run evidence. Tool activity alone is not a Stop opportunity. Missing opportunity
-evidence remains UNKNOWN. Other hooks retain their carrier-activity check.
+evidence remains UNKNOWN. Tool and session hooks follow the same rule: each can be
+silent only after a recorded event that its matcher selects. Only
+`UserPromptSubmit`, which has no such record, is still judged by its carrier's
+recent activity. See the `firing` table in [sessions](cli-session.md).
 
 The notification ledger records observed keys and risk; scheduled logs preserve
 routine transitions. It is an observation ledger, not proof of delivery. Only

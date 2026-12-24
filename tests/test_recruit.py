@@ -993,3 +993,23 @@ def test_ready_event_uses_normalized_priority(store, monkeypatch):
     ticket, why = recruit.enqueue_ready_work(root, policy(), event, row("ready", priority="P1"),
                                              admits=admits, balance=gb.Balance(gb.PREFER, "codex"))
     assert ticket and ticket["harness"] == "claude" and ticket["auto_harness"], why
+
+
+def test_grouped_ready_requires_complete_list(monkeypatch):
+    from shantytown.sd import SdTracker
+    tracker = SdTracker(repo=".", store="fixture.db", prefix="it")
+    monkeypatch.setattr(tracker, "directive_rows", lambda rows: rows)
+    calls = []
+
+    def read(*args):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, status, body, "")
+
+    monkeypatch.setattr(tracker, "_bd", read)
+    status, body = 0, json.dumps([row("it-a")])
+    assert recruit.grouped_ready(tracker) == [row("it-a")]
+    assert calls == [("ready", "--hauls", "--json", "--limit", "0")]
+    for status, body in [(9, "[]"), (0, ""), (0, '{"issues":[]}'), (0, "[null]"),
+                         (0, '[{"id":"it-a","issue_type":"haul"}]')]:
+        with pytest.raises((RuntimeError, ValueError)):
+            recruit.grouped_ready(tracker)

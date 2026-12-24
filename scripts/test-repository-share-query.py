@@ -5,15 +5,22 @@
 """
 
 import importlib.util
+import os
+import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from rdflib import Dataset, Graph, Literal, Namespace, RDF, RDFS, URIRef
 
-A = Namespace("http://aegis.gastown.local/ontology/")
+sys.dont_write_bytecode = True
+import publish_repository_share as publisher
+
+A = Namespace("https://example.org/ontology/")
 CODE = Namespace(str(A) + "code/shantytown/")
 DOC = Namespace(str(A) + "doc/shantytown/")
-QUERY = (Path(__file__).resolve().parents[1] / "queries/repository-share-shantytown.rq").read_text()
+os.environ["SHANTY_ONTO_NS"] = str(A)
+QUERY = publisher.render_query(Path(__file__).resolve().parents[1] / "queries/repository-share-shantytown.rq")
 OWL_NS = Namespace("http://www.w3.org/2002/07/owl#")
 W3ID = "https://w3id.org/intigraph/"
 IDEA = "https://quipu.dev/knowledge/"
@@ -47,6 +54,23 @@ def published(triples):
 
 
 class RepositoryQuery(unittest.TestCase):
+    def test_refuse_missing_or_unsafe_namespace(self):
+        for value in ("", "relative/", "https://example.org/> <other/"):
+            with self.subTest(value=value), patch.dict(os.environ, {"SHANTY_ONTO_NS": value}):
+                with self.assertRaisesRegex(ValueError, "SHANTY_ONTO_NS"):
+                    publisher.render_query(Path(__file__))
+
+    def test_review_mode_matches_only_the_requested_repository(self):
+        query = publisher.render_query(Path(__file__).resolve().parents[1] / "queries/repo-review-mode.rq")
+        graph = Graph()
+        for slug, mode in [("example/infra", "none"), ("example/other", "non-author")]:
+            node = A[slug]
+            graph.add((node, RDF.type, A.GitRepo))
+            graph.add((node, A.forgeSlug, Literal(slug)))
+            graph.add((node, A.reviewMode, Literal(mode)))
+        rows = graph.query(query, initBindings={"repo": Literal("example/infra")})
+        self.assertEqual([str(row.mode) for row in rows], ["none"])
+
     def test_pointer_corpus_and_private_boundaries(self):
         source = Graph()
         doc, chunk = DOC["README.md"], DOC["README.md/chunk/0"]
@@ -184,6 +208,9 @@ class RepositoryQuery(unittest.TestCase):
         source = Graph()
         foreign = URIRef(str(A) + "doc/quipu/README.md")
         own = URIRef(str(A) + "doc/shantytown/README.md")
+        # An unescaped dot in the namespace regex would rename this unrelated IRI.
+        neighbor = URIRef(str(foreign).replace("example.org", "exampleXorg"))
+        source.add((own, RDFS.seeAlso, neighbor))
         literal = Literal(str(A) + "doc/shantytown/not-an-identity")
         source.add((own, RDF.type, A.Document))
         source.add((own, RDFS.seeAlso, foreign))
@@ -192,6 +219,7 @@ class RepositoryQuery(unittest.TestCase):
         new = URIRef(W3ID + "shantytown/id/doc/README.md")
         self.assertIn((new, RDF.type, A.Document), result)
         self.assertIn((new, RDFS.seeAlso, URIRef(W3ID + "quipu/id/doc/README.md")), result)
+        self.assertIn((new, RDFS.seeAlso, neighbor), result)
         self.assertIn((new, A.mentions, literal), result)
         self.assertNotIn((new, OWL_NS.sameAs, own), result)
         for s, p, o in result:

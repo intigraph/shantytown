@@ -337,6 +337,12 @@ Three ways to say it, in increasing strength:
 | `st fleet tend --retire <agent>` | *…and do not bring it back.* Lives on the card | `st fleet tend` never respawns it; `st fleet start` skips it; the drain never lists it |
 | `[fleet] stood_down = true` | *the whole fleet is quiet by decision* | Rule Zero yields (rank 2), and the drain withholds every dispatch step |
 
+For an ephemeral job, `st agent stop <job>` runs the same ending as `st agent spawn
+--stop <job>`: the result is recorded and reported, the job is torn down and its pool
+slot is freed. It needs the same administrator or lead authority. Repeating it on an
+ended job is refused and reports nothing twice. `--after-turn`, `--resume-at` and
+`--repool-work` are refused for a job, because its card does not outlive the stop.
+
 For Codex agents, stop also terminates the card's remote-control server, updater,
 and code-mode host, even when its pane is already down. Each process must have
 the requested `SHANTY_AGENT` identity and a recognized executable or daemon argv;

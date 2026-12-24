@@ -55,6 +55,8 @@ def forge(pr, *, status='success', conclusion='success', queue=None, reads=None,
         if '/issues/' in path and '/comments' in path:
             page = int(path.split('&page=')[1]) if '&page=' in path else 1
             return pr.get('verdict_comments', [])[(page - 1) * 100:page * 100]
+        if path.startswith('repos/o/n/issues/7/events?'):
+            return []               # never labelled: nothing stops the expiry clock
         raise RuntimeError('unexpected fixture endpoint: ' + path)
     return gh
 
@@ -761,8 +763,8 @@ def test_deferred_retry_preserves_prior_and_indeterminate_intents(tmp_path):
     assert pe.attempted(tmp_path) == {ev["event_id"]: 4}
 
 
-@pytest.mark.parametrize("hold", ["armed", "approved"])
-@pytest.mark.parametrize("reason", ["pr-dirty", "ci-red"])
+@pytest.mark.parametrize("hold,reason", [("armed", "ci-red"), ("approved", "ci-red"),
+                                         ("approved", "pr-dirty"), ("armed", "pr-old")])
 def test_discovered_triage_is_held_on_an_armed_or_approved_pr(store, tmp_path, monkeypatch, capsys, hold, reason):
     """aegis-87h: #1332 was armed when a ci-red triage pushed a docs commit
     onto it, which disarmed it and cancelled its CI."""
@@ -814,12 +816,27 @@ def test_armed_pr_with_pending_checks_is_still_held(store, tmp_path, monkeypatch
     root, _, launched = store
     monkeypatch.setattr(cli.time, "time", lambda: NOW)
     pr = info(auto_merge={"merge_method": "squash"})
-    pr["mergeable_state"] = "dirty"
     monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion=None, required=["test"]))
     pe.settle(root, _ev(), "admitted", NOW)
     assert _st(root, "--drain-events", str(_write(tmp_path / "events", _ev()))) == cli.OK
     assert launched == []
     assert any(r.get("outcome") == "held" for r in pe.settled(root).values())
+
+
+def test_armed_pr_with_a_base_conflict_recruits_triage_once(store, tmp_path, monkeypatch, capsys):
+    """Auto-merge cannot fire on a conflict either: an armed PR sat 43 hours
+    conflicting while every repair was held."""
+    root, _, launched = store
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    pr = info(auto_merge={"merge_method": "squash"}, mergeable=False)
+    pr["mergeable_state"] = "dirty"
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion=None))
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    for _ in range(2):
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+        assert len(launched) == 1
+    assert "conflicting with its base; auto-merge cannot fire" in capsys.readouterr().out
 
 
 def test_armed_pr_with_unreadable_required_checks_is_pending_not_launched(store, tmp_path, monkeypatch):
