@@ -3201,8 +3201,19 @@ ordinary path and report done rather than blocked for those reproduced failures.
 Include a **Pre-existing failures** section in the result and PR body with the
 printed IDs marked **pre-existing on base**. New failures block publication. Missing
 base tests, skipped tests without a failing setup, collection errors, failed
-startup or a timeout remain UNKNOWN and block publication. The timeout is 900
-seconds per run, configurable with `--timeout`. Unsupported test runners retain
+startup or a timeout block publication. The limit is 2700 seconds per run by
+default: complete suites have measured 1027 s and 1346 s with 8 workers on a
+shared laptop, so the old 900 s cut them at about 93%. A repository can declare
+its own limit as `timeout` (seconds) under `[tool.shantytown.validation]`, and
+`--timeout SECONDS` overrides both for one invocation. A job that runs a complete
+suite passes `-n 8` to pytest and keeps the default, or a `--timeout` at least
+twice its slowest measured run. The check command runs in its own process group;
+when the limit is reached the runner sends that whole group TERM, then KILL after
+five seconds, before the disposable checkout is removed, so no test process keeps
+running in a deleted folder. Any process the group still holds after a normal exit
+is ended the same way. A run that reached its limit prints `validation limit
+reached` with the limit and how to raise it, exits 124, and reports no failure IDs
+from the cut run. Unsupported test runners retain
 their ordinary failure status. CI stays the judge; no CI or publication gate is
 waived. Apply any formatter fixes in the original
 worktree, commit and re-test. The live kit is never modified by this runner.
@@ -3225,7 +3236,7 @@ for one invocation, including when the repository has no declaration yet.
 Preparation runs separately on candidate and base so each uses its own committed
 pins and checkout paths. Nonzero preparation exits, timeouts, malformed declarations
 and an early exit without an environment receipt cannot establish success.
-The `--timeout` limit applies separately to preparation and checks for each checkout.
+The limit applies separately to preparation and checks for each checkout.
 
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the

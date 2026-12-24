@@ -1,4 +1,7 @@
+import os
+import signal
 import subprocess
+import time
 import sys
 
 import pytest
@@ -244,3 +247,117 @@ def test_inherited_collection_path_reaches_checks(repo, monkeypatch, tmp_path):
     monkeypatch.setenv('ANSIBLE_COLLECTIONS_PATH', str(tmp_path))
     assert validate(repo, [sys.executable, '-c',
                           'import os, pathlib; assert pathlib.Path(os.environ["ANSIBLE_COLLECTIONS_PATH"]).is_dir()']) == 0
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _gone_within(pid, seconds=5.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.fixture
+def sleeper_pidfile(tmp_path_factory):
+    """A pid file outside the clone, and teardown that never leaves a sleeper behind."""
+    path = tmp_path_factory.mktemp('sleeper') / 'child.pid'
+    yield path
+    if path.exists() and _alive(pid := int(path.read_text())):
+        os.kill(pid, signal.SIGKILL)
+
+
+def sleeping_tree(pidfile):
+    # The grandchild is what survived before: subprocess.run(timeout=...) ends
+    # only the direct child, and the scratch clone was then deleted under it.
+    script = ('import subprocess, sys, time\n'
+              'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+              f'open({str(pidfile)!r}, "w").write(str(child.pid))\n'
+              'time.sleep(60)\n')
+    return [sys.executable, '-c', script]
+
+
+def wait_for(path, seconds=10.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and not path.exists():
+        time.sleep(0.05)
+
+
+def test_limit_ends_whole_process_tree_before_scratch_is_removed(repo, sleeper_pidfile):
+    # Before the fix this raised a bare TimeoutExpired; the outcome under test
+    # here is only what is left running and on disk.
+    with pytest.raises((subprocess.TimeoutExpired, Refused)):
+        validate(repo, sleeping_tree(sleeper_pidfile), timeout=2)
+    assert sleeper_pidfile.exists(), 'the check never started its child'
+    assert _gone_within(int(sleeper_pidfile.read_text())), 'a check process outlived the limit'
+    assert not list((repo / '.work').glob('validation-*'))
+
+
+def test_limit_reached_is_distinct_and_names_how_to_raise_it(repo, sleeper_pidfile, monkeypatch, capsys):
+    from shantytown import job_validation
+    with pytest.raises(job_validation.LimitReached, match=r'limit reached.*2 seconds') as raised:
+        validate(repo, sleeping_tree(sleeper_pidfile), timeout=2)
+    assert '--timeout' in str(raised.value)
+    assert 'UNKNOWN' not in str(raised.value)
+    monkeypatch.chdir(repo)
+    assert job_validation.main(['--timeout', '2', '--', *sleeping_tree(sleeper_pidfile)]) == job_validation.LIMIT_EXIT
+    err = capsys.readouterr().err
+    assert 'limit reached' in err and '--timeout' in err
+
+
+def test_cut_pytest_run_reports_no_failure_ids(repo, capfd):
+    from shantytown import job_validation
+    commit_test(repo, 'import time\n\ndef test_a_fails():\n    assert False\n\n'
+                      'def test_b_slow():\n    time.sleep(60)\n')
+    git(repo, 'branch', 'target')
+    with pytest.raises(job_validation.LimitReached):
+        validate(repo, pytest_command() + ['-p', 'no:timeout'], base_ref='target', timeout=4)
+    out = capfd.readouterr().out
+    assert 'test_a_fails' not in out
+    assert 'pre-existing' not in out
+
+
+def test_repository_declares_its_own_limit(repo, monkeypatch):
+    from shantytown import job_validation
+    seen = []
+    original = job_validation._run_bounded
+
+    def record(command, *, timeout, **kwargs):
+        seen.append(timeout)
+        return original(command, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(job_validation, '_run_bounded', record)
+    (repo / 'pyproject.toml').write_text('[tool.shantytown.validation]\ntimeout = 1234\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'declare limit')
+    assert validate(repo, [sys.executable, '-c', 'pass']) == 0
+    assert seen == [1234]
+    seen.clear()
+    assert validate(repo, [sys.executable, '-c', 'pass'], timeout=7) == 0
+    assert seen == [7]
+
+
+@pytest.mark.parametrize('value', ['0', '-5', '"soon"', 'true'])
+def test_invalid_repository_limit_is_refused(repo, value):
+    (repo / 'pyproject.toml').write_text(f'[tool.shantytown.validation]\ntimeout = {value}\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'bad limit')
+    with pytest.raises(Refused, match='timeout'):
+        validate(repo, [sys.executable, '-c', 'pass'])
+
+
+def test_default_limit_fits_a_complete_suite():
+    from shantytown import job_validation
+    # Complete suites measured 1027 s and 1346 s with 8 workers on a shared
+    # laptop; 900 s cut them at about 93%.
+    assert job_validation.DEFAULT_TIMEOUT >= 2 * 1346
