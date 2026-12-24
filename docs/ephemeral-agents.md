@@ -1311,6 +1311,14 @@ incomplete, the original stays open.
   that head. Ambiguous read-back settles `landing-unknown`. A missing
   checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
   fetch or classify stays pending.
+- **Operator merge holds** stop both Forgejo landing paths. A file named `ALL`
+  or `forgejo-OWNER-REPO` in `~/.local/state/merge-hold/` holds every
+  repository or that one. Any entry counts, including a dangling link, and an
+  entry that cannot be read holds too. The drain checks before the first forge
+  read and again immediately before it runs `pr-risk.py merge`, prints `held`
+  and settles nothing. Time spent held does not count towards the pending
+  expiry. After the hold is lifted, the next drain offers the event again and
+  repeats every gate. An unreadable hold also makes the drain exit 2.
 
 Forgejo verdict reads deduplicate overlapping comments by ID and retry a
 repeated page twice at the same offset. Incomplete comments leave that PR

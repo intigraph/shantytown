@@ -50,6 +50,9 @@ LEDGER = "pr-events.jsonl"
 # outcome nobody saw. A new head is a new event and re-arms the landing.
 LANDING_REFUSED = "landing-refused"
 LANDING_UNKNOWN = "landing-unknown"
+# An operator hold met an event that was already pending. It settles nothing; it
+# stops the PENDING_TTL_S clock, so time spent held never expires a landing.
+MERGE_HELD = "merge-held"
 # A head red only on a title the PR has since fixed: no job can clear it, the
 # next edited/synchronize event does (see pr_title_fixed).
 TITLE_FIXED = "title-fixed-awaiting-event"
@@ -735,6 +738,8 @@ def first_refused(root, after: dict[str, float] | None = None) -> dict[str, floa
     wait of the attempt before it, and expire at its first hold."""
     out: dict[str, float] = {}
     for r in _ledger(root):
+        if r.get("outcome") == MERGE_HELD:
+            out.pop(r["event_id"], None)
         if (r.get("outcome") in {"refused", "arm-unverified"} and isinstance(r.get("at"), (int, float))
                 and r["at"] > (after or {}).get(r["event_id"], float("-inf"))):
             out.setdefault(r["event_id"], r["at"])
