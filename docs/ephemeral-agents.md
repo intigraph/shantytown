@@ -1208,12 +1208,13 @@ pressure do not wait for queued tickets.
 
 **Waiting for account admission.** One launch at a time holds the account
 admission lock. The launches of a host wait for it in the queue's order, and only
-the first of them asks for the lock. A launch waits up to five minutes
-(`launch_line.WAIT_S`) and prints how many are ahead of it. The lock covers the
-census, the checks that depend on it and the start of the runtime. It is released
-once the job's pane runs, so jobs wait for their harness and receive their prompt
-side by side. The order is per host: hosts that share an admission owner each send
-their first launch.
+the first of them asks for the lock. A launch that reaches the front looks at the
+line once more and steps back if a more urgent one has joined. A launch waits up
+to five minutes (`launch_line.WAIT_S`) and prints how many are ahead of it. The
+lock covers the census, the checks that depend on it and the start of the
+runtime. It is released once the job's pane runs, so jobs wait for their harness
+and receive their prompt side by side. The order is per host: hosts that share an
+admission owner each send their first launch.
 
 A launch whose wait runs out goes back to the queue and the item stays claimed.
 Each requeue increments `attempts` and updates `last_reason`
