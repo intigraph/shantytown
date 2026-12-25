@@ -8,8 +8,9 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from shantytown import cli, ephemeral as eph, pr_auto_merge, pr_hold, pr_preflight
-from shantytown import publication_text, task_checkpoint, task_publication as pub
+from shantytown import publication_text, review_hold, task_checkpoint, task_publication as pub
 from test_ephemeral import _st, _task, _two_slots, store  # noqa: F401 - fixture
+from test_review_changes_binding import HEAD, JOB, ReviewForge
 from test_task_checkpoint import git, source  # noqa: F401 - fixture
 from test_task_publication import repair  # noqa: F401 - fixture
 
@@ -295,6 +296,110 @@ def test_a_blocked_ending_still_holds_its_existing_pr(existing, tmp_path, fault)
         assert existing.order == ["label", "disarm"] and "hold label set and read back" in note
 
 
+# --- a review's own hold on the same pull request --------------------------------
+
+@pytest.fixture
+def reviewed(existing, tmp_path):
+    """One pull request that a --hold job and a review job both act on."""
+    f = ReviewForge()
+    rec = {**existing.rec, "item": "it-1", "worktree_base_sha": "0" * 40, "spawned_at": 1}
+    eph.write(tmp_path, rec)
+
+    def api(path, body=None, **_):
+        if body is None:
+            return f.gh(path)
+        done = f.run(["gh", "api", "-X", "POST", path, "--input", "-"], input=json.dumps(body))
+        return json.loads(done.stdout)
+
+    def refuse():
+        _notes, problem = cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=f.run,
+                                                     root=tmp_path)
+        assert problem == "" and names() == ["hold"]
+        f.node["autoMergeRequest"] = None
+
+    def approve():
+        """The two steps of an approve report: release st's hold, then arm."""
+        notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+        f.reviews.clear()                       # st's own change request, dismissed on approve
+        try:
+            pr_auto_merge.arm("o/n", 7, HEAD, gh=f.gh, run=f.run, verdict={"approved": True})
+        except eph.Refused as error:
+            assert "merge hold" in str(error)
+        return " ".join([*notes, problem])
+
+    def names():
+        return [row["name"] for row in f.info["labels"]]
+
+    return SimpleNamespace(
+        root=tmp_path, rec=rec, names=names, refuse=refuse, approve=approve,
+        end=lambda: task_checkpoint.preserve(tmp_path, rec, api=api, verdict="blocked"),
+        armed=lambda: any("--auto" in argv for argv in f.calls),
+        record=lambda: review_hold.read_record(tmp_path, "o/n", 7),
+        path=review_hold._path(tmp_path, "o/n", 7))
+
+
+def test_review_hold_then_hold_then_approve_keeps_the_label(reviewed):
+    reviewed.refuse()
+    note = reviewed.end()
+    assert "--hold took over the hold that review" in note and reviewed.record() is None
+    # The takeover itself must hold, not the ledger row, which is archived later.
+    eph.record_path(reviewed.root, reviewed.rec["name"]).unlink()
+    reviewed.approve()
+    assert reviewed.names() == ["hold"] and not reviewed.armed()
+
+
+def test_hold_then_review_hold_then_approve_keeps_the_label(reviewed):
+    assert "hold label set and read back" in reviewed.end()
+    reviewed.refuse()
+    assert reviewed.record() is None
+    reviewed.approve()
+    assert reviewed.names() == ["hold"] and not reviewed.armed()
+
+
+def test_an_approve_while_the_hold_job_still_runs_keeps_the_label(reviewed):
+    """A sandboxed job cannot write the ledger, so its takeover waits for its ending."""
+    reviewed.refuse()
+    assert "was launched with --hold and took it over" in reviewed.approve()
+    assert reviewed.names() == ["hold"] and not reviewed.armed()
+    assert reviewed.record() is None
+
+
+def test_without_the_option_the_same_approve_removes_the_review_hold_and_arms(reviewed):
+    """The control: only --hold keeps the label in the tests above."""
+    del reviewed.rec["hold"]
+    eph.write(reviewed.root, reviewed.rec)
+    reviewed.refuse()
+    assert "took over" not in reviewed.end()
+    reviewed.approve()
+    assert reviewed.names() == [] and reviewed.armed()
+
+
+def test_a_hold_job_that_ended_before_the_review_hold_does_not_claim_it(reviewed):
+    """Its hold was lifted since, or st would not have had to set the label again."""
+    eph.write(reviewed.root, {**reviewed.rec, "state": eph.DONE, "ended_at": 2})
+    reviewed.refuse()
+    reviewed.approve()
+    assert reviewed.names() == [] and reviewed.armed()
+
+
+def test_an_unreadable_review_record_keeps_the_hold_and_is_reported(reviewed):
+    reviewed.refuse()
+    reviewed.path.write_text("{ damaged")
+    note = reviewed.end()
+    assert "was unreadable" in note and "the hold stays" in note
+    reviewed.approve()
+    assert reviewed.names() == ["hold"] and not reviewed.armed()
+
+
+def test_a_review_record_that_cannot_be_dropped_is_reported(reviewed, monkeypatch):
+    def fail(*_a):
+        raise PermissionError("read-only")
+    reviewed.refuse()
+    monkeypatch.setattr(review_hold, "_drop_record", fail)
+    note = reviewed.end()
+    assert "could not be dropped (PermissionError)" in note and str(reviewed.path) in note
+
+
 # --- launch, queue, retry -------------------------------------------------------
 
 def test_hold_reaches_the_record_the_prompt_and_the_list(store, monkeypatch, capsys):  # noqa: F811
@@ -388,6 +493,18 @@ def test_repo_pr_refuses_when_the_job_record_is_unreadable(tmp_path, monkeypatch
     monkeypatch.setattr(pr_preflight, "run", lambda *a, **k: pytest.fail("opened a PR"))
     assert pr_preflight.command(SimpleNamespace(create=True, root=tmp_path)) == 2
     assert "must be held" in capsys.readouterr().err
+
+
+def test_repo_pr_says_when_a_job_name_has_no_ledger_record(tmp_path, monkeypatch, capsys):
+    seen = []
+    monkeypatch.setenv("SHANTY_AGENT", "eph-task-abc123")
+    monkeypatch.setattr(pr_preflight, "run", lambda *a, **k: seen.append(k) or {})
+    args = SimpleNamespace(body_file=None, dispositions_file=None, checkout=tmp_path, repository="o/n",
+                           base="main", bead="it-1", title="t", bead_family=[], create=True,
+                           draft=False, dry_run=False, root=tmp_path)
+    assert pr_preflight.command(args) == 0
+    assert len(seen) == 1 and "hold" not in seen[0]
+    assert capsys.readouterr().err.count("no ledger record for job eph-task-abc123") == 1
 
 
 @pytest.mark.parametrize("name", ["eph-test", "someone", ""])

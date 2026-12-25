@@ -1111,7 +1111,12 @@ def _job_hold(args):
     if not args.create or not eph.is_ephemeral_name(name) or getattr(args, "root", None) is None:
         return False
     try:
-        return pr_hold.wanted(eph.read(args.root, name))
+        rec = eph.read(args.root, name)
+        if rec is None:
+            print(f"no ledger record for job {name}: cannot tell whether it was launched with "
+                  "--hold, so st does not set the hold label on this pull request",
+                  file=sys.stderr)
+        return pr_hold.wanted(rec)
     except (eph.Refused, OSError, ValueError) as error:
         # A PR opened without its hold is what this option prevents.
         raise Refused(f"job record unreadable ({type(error).__name__}); cannot tell whether "

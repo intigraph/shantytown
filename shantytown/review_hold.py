@@ -6,13 +6,16 @@ only removed the arm that existed at that moment. The next pass armed the
 refused head again, and a person had to switch auto-merge off by hand. The arm
 path already refuses a held PR, so the controller sets the label and keeps a
 record of having done so: an APPROVE later removes only a hold st set itself,
-never one a person or anything else set.
+never one a person or anything else set. A task job launched with --hold takes
+such a hold over: the person who asked for it wants the PR to wait past the
+approve, so st gives up its claim on the label.
 
 Every outcome is a line for the job result. A read or write that cannot be
 proved says UNKNOWN; nothing here reports "held" without the label read back.
 """
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import re
@@ -55,6 +58,45 @@ def _write_record(root, repo, pr, record):
 
 def _drop_record(root, repo, pr):
     _path(root, repo, pr).unlink(missing_ok=True)
+
+
+def take_over(root, repo: str, pr: int) -> str:
+    """Give up st's claim on repo#pr's hold for a job launched with --hold.
+
+    Without this an APPROVE removed the label a person had asked for, because a
+    review had set it first, and then armed the merge. Returns a line for the
+    job result, "" when no review holds the PR; the label itself is untouched."""
+    record = read_record(root, repo, pr)
+    if record is None:
+        return ""
+    try:
+        _drop_record(root, repo, pr)
+    except OSError as error:
+        return (f"hold: st's record of a review hold on {repo}#{pr} could not be dropped "
+                f"({type(error).__name__}); the hold stays, but delete {_path(root, repo, pr)} "
+                "before the next approve")
+    if not record.get("review"):
+        return (f"hold: st's record of a review hold on {repo}#{pr} was unreadable and is dropped; "
+                "the hold stays and no approve removes it")
+    return (f"hold: --hold took over the hold that review {record['review']} set on {repo}#{pr}; "
+            "no approve removes it")
+
+
+def _held_job(root, repo, pr, since) -> str:
+    """The --hold job that claims repo#pr since st labelled it, or "".
+
+    take_over runs when the job ends, because the ledger is read-only inside a
+    job's sandbox; an approve can come first. A job that ended before the
+    labelling is no claim: st found no label then, so that hold was lifted."""
+    from . import ephemeral as eph
+    from .ephemeral_archive import _ended
+    for job in eph.records(root):
+        bound = job.get("pr") or (job.get("publication") or {}).get("pr")
+        if (job.get("hold") is True and bound == pr
+                and str(job.get("repo") or "").casefold() == repo.casefold()
+                and ((ended := _ended(job)) is None or ended >= since)):
+            return job["name"]
+    return ""
 
 
 def _labels(info) -> set[str]:
@@ -157,6 +199,11 @@ def release(root, rec: dict, approved: str, *, gh, run=subprocess.run) -> tuple[
     try:
         if not record or not _SHA.fullmatch(record.get("head") or ""):
             raise ValueError("st's hold record is damaged; the hold stays")
+        since = calendar.timegm(time.strptime(record.get("at") or "", "%Y-%m-%dT%H:%M:%SZ"))
+        if job := _held_job(root, repo, pr, since):
+            _drop_record(root, repo, pr)
+            return (f"hold kept on {repo}#{pr}: job {job} was launched with --hold and took it "
+                    "over; it is not st's to remove"), ""
         info, current = _pr(gh, repo, pr)
         if approved != current:
             return (f"hold kept on {repo}#{pr}: the approve at {str(approved)[:12]} is not the "

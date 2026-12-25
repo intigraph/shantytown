@@ -86,7 +86,8 @@ applies wherever the review reports, the Mac included.
 An approve at the PR's current head removes the `hold` label only when `st`
 set it. The label must still carry the labelling event `st` recorded. A hold
 that a person or anything else set, or set again after `st` set it, stays.
-So does a hold whose ownership `st` cannot prove.
+So does a hold whose ownership `st` cannot prove, and a hold that a task job
+launched with `--hold` took over (see "A pull request that must wait").
 
 A later approval can dismiss earlier `st` change reviews. Before each
 dismissal, `st` checks that the approved head is still the current PR head.
@@ -3737,14 +3738,25 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
   stays a held draft and the result says that. A later job does not make either
   draft ready; a person does.
 - **Existing pull request** (`--pr`, or one the job adopted). st makes sure that
-  the label is there before it pushes, and withdraws a merge that was already
-  armed, because an armed merge does not read labels again. Without a proven
+  the label is there before it pushes. On GitHub it also withdraws a merge that
+  was already armed, because an armed merge does not read labels again. On
+  Forgejo an auto-merge that is already scheduled is NOT withdrawn: cancel it by
+  hand. Without a proven
   label the push is refused and the result says that the pull request is not
   held. An ending that publishes nothing also sets the label. The label is not
   set at launch: until the first publication or the ending, the pull request is
   as you left it.
-- st never removes a label, and the job gets no command to set or remove one.
-  The job's prompt says that st does it.
+- **Label already set by a review.** st removes only a `hold` label that it set
+  itself after a REQUEST CHANGES and that nobody took over. `--hold` takes such a
+  hold over: st drops its record of the review hold when the job ends, and an
+  approve before that finds the `--hold` job in the ledger. In both cases the
+  label stays after the approve and no merge is armed. If st's record is
+  unreadable, the hold also stays and the result says so. A person lifts it.
+- The job gets no command to set or remove a label. Its prompt says that st does
+  it.
+- If `st repo pr` runs under a job name that has no ledger record, st cannot tell
+  whether `--hold` was given. It says so and opens the pull request without the
+  label.
 - The ledger keeps `hold: true`, `--list` shows `hold`, and a queued ticket, a
   requeued launch and a retry keep it. A new job for the same item does not
   inherit it: pass `--hold` again.

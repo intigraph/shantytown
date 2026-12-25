@@ -794,6 +794,18 @@ def _bound_pr(rec, receipt):
     return task_publication.adopt_pending_pr(rec).get('pr')
 
 
+def _take_over_hold(root, rec):
+    """Make a review's hold on this --hold job's PR the job's own; a line or ""."""
+    from . import pr_hold, review_hold
+    if not pr_hold.wanted(rec):
+        return ''
+    try:
+        pr = _bound_pr(rec, rec.get('publication') or {})
+        return review_hold.take_over(root, rec['repo'], pr) if pr else ''
+    except Exception as error:  # noqa: BLE001 - an ending must still record its result
+        return f'hold takeover UNKNOWN ({type(error).__name__}); check the hold label after an approve'
+
+
 def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='', publication_items=None):
     """One attempt per ending; a refusal remains evidence, never a retry route."""
     if rec.get('read_only'):
@@ -809,6 +821,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
     left = []
     head = None
     from . import pr_hold
+    # First, so a refused or failed publication below cannot skip it.
+    taken_over = _take_over_hold(root, rec)
     try:
         head = snapshot(rec, left=left)
         if rec.get('publication_refusal'):
@@ -934,6 +948,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
         where += '; PR opened as a draft (commits of an unfinished haul member)'
     if outcome.get('hold'):
         where += '; ' + pr_hold.line(outcome['hold'])
+    if taken_over:
+        where += '; ' + taken_over
     if left:
         where += '; left uncommitted (st tooling block only): ' + ', '.join(left)
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')
