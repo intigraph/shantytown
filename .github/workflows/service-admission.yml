@@ -19,7 +19,9 @@ jobs:
     steps:
       - name: Verify current shared service admission
         env:
-          ADMISSION_GATE: ${{ vars.SERVICE_ADMISSION_GATE }}
+          # The former variable name stays as a fallback so a value already
+          # set under it (repository or organization) keeps working.
+          ADMISSION_GATE: ${{ vars.SERVICE_ADMISSION_GATE || vars.AEGIS_SERVICE_ADMISSION_GATE }}
           GH_TOKEN: ${{ github.token }}
           ADMISSION_REPO: ${{ github.repository }}
           ADMISSION_GROUP: ${{ github.event.merge_group.head_sha }}

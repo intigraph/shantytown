@@ -9,6 +9,8 @@ establish identity and permission.
 Rollout is disabled until `SERVICE_ADMISSION_REQUIRED=true`. Before enabling it,
 install the qualified controller source on a dedicated `service-admission`
 runner and set the repository variable `SERVICE_ADMISSION_GATE` to its absolute entrypoint path.
+The job falls back to the former variable name `AEGIS_SERVICE_ADMISSION_GATE` when
+the new one is unset; it is a kept compatibility name, removed later as its own change.
 Use the normal ownership-neutral execution-source deployment and verify its
 exact revision. The configured controller host and UID must agree; absent,
 invalid or unreadable custody refuses. Make the job required for the queue

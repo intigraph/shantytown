@@ -303,6 +303,19 @@ The default `"none"` posts nothing. Unknown routing context also suppresses
 pointers. Ordinary item comments are unchanged. Launch variables reflect
 the item at startup. Checkpoint writes resolve the policy again.
 
+
+### Kept compatibility names
+
+Some names carried one deployment's prefix and were renamed. Where a reader
+outside this repository still uses the old name, the old one is kept beside the
+new one; removing each is a later change of its own, after its readers move.
+
+| Former name | New name | Kept how | Read by |
+|---|---|---|---|
+| `AEGIS_NATIVE_SOURCE_REFRESH_FD` | `SHANTY_NATIVE_SOURCE_REFRESH_FD` | both set to the same descriptor for the refresh child | the deployment's refresh command |
+| `AEGIS_SERVICE_ADMISSION_GATE` (repository variable) | `SERVICE_ADMISSION_GATE` | the admission workflow reads the new one, else the old | `.github/workflows/service-admission.yml` |
+| `AEGIS_PREPUSH_LINT_TIMEOUT` | `SHANTY_PREPUSH_LINT_TIMEOUT` | read when the new one is unset, with a rename notice | job pushes |
+
 ## The operator (`[operator]`)
 
 Shantytown names no person in its source. Every label, title prefix and
