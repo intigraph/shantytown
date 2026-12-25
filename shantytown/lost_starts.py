@@ -87,12 +87,18 @@ def classify(reason: str, *, crashed: bool = False) -> str:
 
 
 def _start_command(row: dict) -> str:
-    """The one command that starts this ticket's work again."""
+    """The one command that starts this ticket's work again.
+
+    It carries what the queue drain carries, except the harness, which is chosen by
+    today's room, and root access, which nobody should grant by copying a line."""
     parts = ["st", "agent", "spawn", "--ephemeral", "--job", str(row.get("job")),
              "--item", str(row.get("item"))]
     for flag, key in (("--repo", "repo"), ("--pr", "pr"), ("--checkout", "checkout"),
                       ("--ref" if row.get("job") == "apply" else "--head", "head"),
-                      ("--limit", "limit"), ("--tags", "tags"), ("--track", "track")):
+                      ("--limit", "limit"), ("--tags", "tags"), ("--track", "track"),
+                      ("--max-context-k", "max_context_k"), ("--memory-max", "memory_max"),
+                      ("--memory-swap-max", "memory_swap_max"), ("--despite-live", "despite_live"),
+                      ("--despite-blocker", "despite_blocker")):
         if row.get(key) is not None:
             parts += [flag, str(row[key])]
     parts += [flag for flag, key in (("--no-pr", "no_pr"), ("--hold", "hold"),
@@ -119,8 +125,11 @@ def _from_ticket(ticket: dict, path: Path) -> dict | None:
     if at is None or not ticket.get("item"):
         raise ValueError("dropped ticket without its time or item")
     reason = str(ticket.get("reason") or "")
-    start = _start_command(ticket) + _override(reason)
+    start = _start_command(ticket)
+    if (override := _override(reason)) and override.split()[0] not in start.split():
+        start += override
     if ticket.get("task_brief"):
+        start += "" if ticket.get("read_only") else " --no-read-only"
         start += f' --summary "$(jq -r .task_brief {shlex.quote(str(path))})"'
     return {"item": str(ticket["item"]), "at": at, "job": ticket.get("job"),
             "class": classify(reason, crashed=bool(ticket.get("lost"))), "reason": reason,

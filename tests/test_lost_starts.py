@@ -2,6 +2,7 @@
 import io
 import json
 import re
+import shlex
 from types import SimpleNamespace
 
 import pytest
@@ -110,6 +111,18 @@ def test_each_refusal_has_its_class(root, reason, expected):
 def test_a_limit_never_teaches_the_override(root):
     drop(root, reason="launch refused: governor: tier is engaged; pass --despite-governor REASON")
     assert "--despite" not in ls.evaluate(root, now=NOW)["lost"][0]["start"]
+
+
+def test_the_restart_command_is_one_st_accepts_and_keeps_what_the_caller_asked(root):
+    drop(root, reason="launch refused: it-1 is blocked; pass --despite-blocker REASON",
+         task_brief="- read 'this'", despite_blocker="the blocker is done", max_context_k=200,
+         allow_root="needs root", checkout="/a b/c", head="a" * 40)
+    start = ls.evaluate(root, now=NOW)["lost"][0]["start"]
+    assert start.count("--despite-blocker") == 1 and "root" not in start.split(" --summary")[0]
+    args = cli.build_parser().parse_args(shlex.split(start)[1:])
+    assert (args.job, args.item, args.pr, args.max_context_k, args.despite_blocker, args.read_only) == (
+        "task", "it-1", 7, 200, "the blocker is done", False)
+    assert str(args.checkout) == "/a b/c"
 
 
 @pytest.mark.parametrize("cause, expected", [
