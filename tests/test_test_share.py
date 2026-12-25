@@ -83,18 +83,24 @@ def test_test_workers_is_a_validated_setting(tmp_path):
 
 
 @pytest.mark.parametrize('program', ['claude', 'codex'])
-def test_job_launch_carries_its_share_and_a_temp_root_in_its_worktree(tmp_path, program):
+def test_job_launch_carries_its_share_and_a_temp_root_its_teardown_removes(tmp_path, program):
     workspace = tmp_path / 'work'
     workspace.mkdir()
-    root = job_root(tmp_path, test_workers=2, workspace=str(workspace))
+    rec = {'name': JOB, 'job': 'task', 'test_workers': 2, 'workspace': str(workspace)}
+    root = job_root(tmp_path, **rec)
     card = Agent(JOB, role='worker', harness=program, workspace=str(workspace))
     launch = get(program).launch(card, str(tmp_path / 'settings.json'), root=root)
     assignments = dict(token.split('=', 1) for token in shlex.split(launch)
                        if '=' in token and not token.startswith('-'))
     assert assignments[test_share.WORKERS_ENV] == '2'
     temp = Path(assignments[test_share.TEMPROOT_ENV])
-    assert temp == workspace / '.work' / 'job-env' / 'pytest-tmp'
+    assert temp == ephemeral.job_tmpdir(rec) / 'pytest'
     assert temp.is_dir() and (temp.stat().st_mode & 0o777) == 0o700
+    # Not under the worktree, whose .git and pyproject.toml would sit above tmp_path.
+    assert workspace not in temp.parents
+    (temp / 'pytest-of-someone').mkdir()
+    assert ephemeral.remove_job_tmpdir(rec) == 'removed'
+    assert not temp.exists()
 
 
 def test_one_slot_job_gets_no_worker_setting(tmp_path):
@@ -131,14 +137,17 @@ def env_dump_command(out):
 def test_validation_environment_carries_the_share_and_a_temp_root_it_removes(
         repo, tmp_path, monkeypatch):
     in_job(monkeypatch, job_root(tmp_path, test_workers=2), workers=8)
+    job_temp = tmp_path / 'job-temp'
+    job_temp.mkdir()
+    monkeypatch.setenv(test_share.TEMPROOT_ENV, str(job_temp))
     out = tmp_path / 'env.json'
     assert validate(repo, env_dump_command(out)) == 0
     env = json.loads(out.read_text())
     assert env[test_share.WORKERS_ENV] == '2'
     temp = Path(env[test_share.TEMPROOT_ENV])
-    assert temp.parent.parent.parent == (repo / '.work').resolve()
-    assert temp.parent.parent.name.startswith('validation-')
-    assert not temp.exists()          # gone with the validation directory
+    assert temp.parent == job_temp and temp.name.startswith('st-validation-')
+    assert not temp.exists()          # the run removed its own folder
+    assert list(job_temp.iterdir()) == []
 
 
 def test_validation_outside_a_job_sets_no_worker_cap(repo, tmp_path, monkeypatch):
@@ -148,7 +157,7 @@ def test_validation_outside_a_job_sets_no_worker_cap(repo, tmp_path, monkeypatch
     assert validate(repo, env_dump_command(out)) == 0
     env = json.loads(out.read_text())
     assert test_share.WORKERS_ENV not in env and 'ST_VALIDATION_MAX_WORKERS' not in env
-    assert test_share.TEMPROOT_ENV in env
+    assert not Path(env[test_share.TEMPROOT_ENV]).exists()
 
 
 WORKER_COUNT_TEST = '''

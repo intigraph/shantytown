@@ -1,6 +1,7 @@
 """Run repository checks against committed source, without the projected job kit."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 import argparse
 import json
@@ -212,16 +213,14 @@ def pytest_sessionfinish(session, exitstatus):
 '''
 
 
-def _test_share_env(scratch, env):
+def _test_share_env(temp, env):
     """Workers and pytest temp for one validation run, set after any preparation.
 
-    The temp root is this run's own scratch, so it goes with the validation
-    directory; the job cannot point it elsewhere. Inside a job the worker cap is
-    the job's share (test_share.validation_workers) and also caps an explicit -n.
+    `temp` is this run's own folder, removed when validate() ends. Inside a job
+    the worker cap is the job's share (test_share.validation_workers) and also
+    caps an explicit -n.
     """
     from . import test_share
-    temp = scratch / test_share.JOB_TEMP_LEAF
-    temp.mkdir(mode=0o700, exist_ok=True)
     values = {test_share.TEMPROOT_ENV: str(temp)}
     workers = test_share.validation_workers(env)
     if workers:
@@ -230,8 +229,24 @@ def _test_share_env(scratch, env):
     return values
 
 
+@contextmanager
+def _pytest_temp():
+    """A temp folder for this validation's pytest runs, removed when it ends.
+
+    Inside the job's pytest temp root when the job has one, so a run killed before
+    its cleanup still goes with the job's teardown; never under the worktree,
+    whose .git and pyproject.toml would sit above every test's tmp_path.
+    """
+    from . import test_share
+    parent = os.environ.get(test_share.TEMPROOT_ENV)
+    if not parent or not Path(parent).is_dir() or Path(parent).is_symlink():
+        parent = None
+    with tempfile.TemporaryDirectory(prefix="st-validation-", dir=parent) as directory:
+        yield Path(directory)
+
+
 def _run_checks(command, checkout, scratch, *, ids=None, timeout=DEFAULT_TIMEOUT, prepare=None,
-                transcript=None):
+                transcript=None, temp=None):
     env = dict(os.environ)
     if prepare is None:
         manifest = checkout / "pyproject.toml"
@@ -264,7 +279,8 @@ def _run_checks(command, checkout, scratch, *, ids=None, timeout=DEFAULT_TIMEOUT
     env["PYTEST_PLUGINS"] = ",".join(filter(None, [env.get("PYTEST_PLUGINS"), "st_validation_receipt"]))
     env["ST_VALIDATION_RECEIPTS"] = str(receipts)
     env["ST_VALIDATION_IDS"] = json.dumps(ids)
-    env.update(_test_share_env(scratch, env))
+    if temp is not None:
+        env.update(_test_share_env(temp, env))
     returncode = _run_bounded(command, cwd=checkout, env=env, timeout=timeout,
                               stage="the check command", transcript=transcript)
     records = [json.loads(path.read_text()) for path in receipts.glob("*.json")]
@@ -315,7 +331,8 @@ def validate(workspace, command, *, base_ref=None, timeout=None, prepare=None, f
     head = git("rev-parse", "HEAD")
     scratch = workspace / ".work"
     scratch.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="validation-", dir=scratch) as directory:
+    with tempfile.TemporaryDirectory(prefix="validation-", dir=scratch) as directory, \
+            _pytest_temp() as temp:
         checkout = Path(directory) / "source"
         subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout",
                         str(workspace), str(checkout)], check=True)
@@ -328,6 +345,7 @@ def validate(workspace, command, *, base_ref=None, timeout=None, prepare=None, f
         candidate_scratch = Path(directory) / "candidate-receipts"
         candidate_scratch.mkdir()
         options = {"prepare": prepare} if prepare is not None else {}
+        options["temp"] = temp
         code, failures, _, proved = _run_checks(command, checkout, candidate_scratch, timeout=timeout,
                                                 transcript=[] if focused else None, **options)
         if code:

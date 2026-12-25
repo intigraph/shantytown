@@ -3855,12 +3855,16 @@ never raised by a larger one, and caps an explicit `-n` above it through xdist's
 `--maxprocesses`.
 
 The same runs left gigabytes in `pytest-of-<user>` under the user's temp root, which no
-job owns. A job's pytest temp root is `PYTEST_DEBUG_TEMPROOT=<worktree>/.work/job-env/pytest-tmp`,
-and the validation step sets one inside its own `.work/validation-*` directory, so
-both go with the worktree or the validation directory. The temp root rather than
-`--basetemp`: pytest empties a `--basetemp` directory at the start of each run, so two
-runs in one job would delete each other's files, while under a temp root each run keeps
-its own numbered folder. This repository also sets `tmp_path_retention_policy = "failed"`.
+job owns. A job's pytest temp root is `PYTEST_DEBUG_TEMPROOT=<job temp dir>/pytest`: the
+private `/tmp/stj-<hash>` directory st already removes at every job's teardown. Each
+validation run makes its own `st-validation-*` folder there (outside a job, in the
+temp root) and removes it when it ends. Not under the worktree: there every test's
+`tmp_path` had the job's `.git` and `pyproject.toml` above it, so a nested pytest took
+the worktree as its rootdir, and a `git` command in an uninitialised `tmp_path` would
+reach the job's own repository. The temp root rather than `--basetemp`: pytest empties
+a `--basetemp` directory at the start of each run, so two runs in one job would delete
+each other's files, while under a temp root each run keeps its own numbered folder.
+This repository also sets `tmp_path_retention_policy = "failed"`.
 
 Repositories that need dependency preparation can declare a shell command in
 their committed `pyproject.toml`:

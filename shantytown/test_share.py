@@ -12,8 +12,9 @@ nothing: the whole host is that job's share. `[ephemeral] test_workers`, when se
 lower cap from the deployment and wins over a larger share.
 
 The same runs left 4.4 GiB under the user's temp root in `pytest-of-<user>`, outside every
-worktree, so no job's teardown removed it. A job's pytest temp root goes under its own
-`.work` instead (PYTEST_DEBUG_TEMPROOT, see temp_root_env).
+worktree, so no job's teardown removed it. A job's pytest temp root goes in its own
+private temp dir instead (PYTEST_DEBUG_TEMPROOT, see temp_root_env), and each validation
+run gets a folder of its own there that the run removes.
 """
 from __future__ import annotations
 
@@ -26,8 +27,8 @@ WORKERS_ENV = "PYTEST_XDIST_AUTO_NUM_WORKERS"
 #: directory at the start of every run, so two runs in one job would delete each other's
 #: files, while under a temp root each run still gets its own numbered `pytest-N`.
 TEMPROOT_ENV = "PYTEST_DEBUG_TEMPROOT"
-#: Under the job's worktree scratch, beside the other job-local tool directories.
-JOB_TEMP_LEAF = "pytest-tmp"
+#: Inside the job's private temp dir, which every job's teardown removes.
+JOB_TEMP_LEAF = "pytest"
 
 
 def cores() -> int:
@@ -71,24 +72,32 @@ def workers_env(rec: dict) -> dict:
 
 
 def job_temp_root(rec: dict) -> Path | None:
-    workspace = rec.get("workspace")
-    if not workspace:
-        return None
-    return Path(workspace).absolute() / ".work" / "job-env" / JOB_TEMP_LEAF
+    from .ephemeral import job_tmpdir
+    short = job_tmpdir(rec)
+    return None if short is None else short / JOB_TEMP_LEAF
 
 
 def temp_root_env(rec: dict) -> dict:
-    """PYTEST_DEBUG_TEMPROOT under the job's own .work, created owner-only, never via a link.
+    """PYTEST_DEBUG_TEMPROOT in the job's private temp dir, created owner-only.
 
     Without it pytest writes to `<user temp>/pytest-of-<user>`, which outlives the job.
-    An unusable worktree gives {} rather than refusing the launch over a temp folder.
+    The job's temp dir (ephemeral.job_tmpdir) is removed at every job's teardown.
+    Not under the worktree: there a test's tmp_path has the job's own .git and
+    pyproject.toml above it, so a nested pytest took the worktree as its rootdir and
+    a git command in an uninitialised tmp_path would reach the job's repository.
+    A temp dir st cannot vouch for gives {} rather than refusing the launch.
     """
     path = job_temp_root(rec)
-    if path is None or not Path(rec["workspace"]).is_dir():
+    if path is None:
         return {}
-    from .ephemeral import Refused, make_job_tool_dirs
+    from .ephemeral import Refused, _private_dir_at, make_job_tmpdir
     try:
-        make_job_tool_dirs(rec["workspace"], [JOB_TEMP_LEAF])
+        make_job_tmpdir(rec)
+        parent = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.close(_private_dir_at(parent, path.name))
+        finally:
+            os.close(parent)
     except (Refused, OSError):
         return {}
     return {TEMPROOT_ENV: str(path)}
