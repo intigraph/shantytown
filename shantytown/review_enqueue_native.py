@@ -21,15 +21,15 @@ from .actor_identity import IdentityError
 from .recruit_store import _directory
 
 MAX_BINDING = 2 * 1024 * 1024
-# Where the root-owned controller policy lives is the deployment's choice
-# (SHANTY_CONTROLLER_POLICY). The default names the product, not a deployment;
-# either way the file must pass the root-owned ancestry check below.
-CONTROLLER_POLICY = Path('/etc/shantytown/service-admission-controller.json')
+# A fixed path, deliberately not configuration. Whatever names this file names
+# the controller's admission policy, and that value stays unwritten on every
+# host: an [env] or ambient override would let whoever starts the adapter pick
+# the policy it trusts. Moving it to a neutral path is a root-side migration.
+CONTROLLER_POLICY = Path('/etc/aegis/service-admission-controller.json')
 
 
 def controller_policy(root=None):
-    from .deployment import deployment_default
-    return Path(deployment_default(root, 'SHANTY_CONTROLLER_POLICY') or CONTROLLER_POLICY)
+    return CONTROLLER_POLICY
 
 
 def _read(directory, name, *, owner, maximum):

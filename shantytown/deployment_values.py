@@ -5,6 +5,7 @@ Aliases are read at the boundary, so neutral values always take precedence.
 import logging
 import os
 import re
+import sys
 
 
 def deprecated(old, new):
@@ -37,15 +38,42 @@ def ontology_base(root=None):
 _METRIC_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
 
+FALLBACK_METRICS_PREFIX = 'shantytown'
+_prefix_notice_given = False
+
+
+def metrics_prefix_status(root=None):
+    """(prefix, problem): problem is None when the deployment declared a usable one.
+
+    A value that is not a valid metric-name start falls back to the neutral
+    default: a series Prometheus refuses to parse would take the whole textfile
+    with it.
+    """
+    from .deployment import deployment_default
+    value = deployment_default(root or os.environ.get('SHANTY_ROOT'), 'SHANTY_METRICS_PREFIX') or ''
+    if _METRIC_NAME.fullmatch(value):
+        return value, None
+    return FALLBACK_METRICS_PREFIX, ('is not a valid metric name' if value else 'is not set')
+
+
+def metrics_prefix_notice(problem):
+    return (f'SHANTY_METRICS_PREFIX {problem}; metric series use the fallback prefix '
+            f'{FALLBACK_METRICS_PREFIX!r}, so alerts and dashboards keyed on another prefix '
+            'will not see them')
+
+
 def metrics_prefix(root=None):
     """The first word of every Prometheus series st writes.
 
     A deployment's alert rules and dashboards are keyed on the series names, so
     the prefix is its value to declare (SHANTY_METRICS_PREFIX), not a name st
-    picks for everyone. A value that is not a valid metric-name start falls
-    back to the neutral default: a series Prometheus refuses to parse would
-    take the whole textfile with it.
+    picks for everyone. Falling back says so once per process on stderr: the
+    prefix used to be built in, and a deployment that never declared it would
+    otherwise see every series renamed and its alerts go blind without a word.
     """
-    from .deployment import deployment_default
-    value = deployment_default(root or os.environ.get('SHANTY_ROOT'), 'SHANTY_METRICS_PREFIX') or ''
-    return value if _METRIC_NAME.fullmatch(value) else 'shantytown'
+    global _prefix_notice_given
+    prefix, problem = metrics_prefix_status(root)
+    if problem and not _prefix_notice_given:
+        _prefix_notice_given = True
+        print('st: ' + metrics_prefix_notice(problem), file=sys.stderr)
+    return prefix

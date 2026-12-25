@@ -118,6 +118,14 @@ def _no_merge_queue_failures(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_metrics_prefix_notice(monkeypatch):
+    """The prefix fallback is said once per process. Without a reset, whether a
+    test's stderr carries the line would depend on which test ran first."""
+    from shantytown import deployment_values
+    monkeypatch.setattr(deployment_values, "_prefix_notice_given", False)
+
+
+@pytest.fixture(autouse=True)
 def _no_latched_push_refusal():
     """seeds_push_read latches a reader refusal for the process. One test's
     latch must not send a later test's reads straight to direct /query."""

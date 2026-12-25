@@ -205,13 +205,16 @@ def test_process_entrypoint_refuses_bad_input_without_binding_or_native_effect(t
     assert not list(tmp_path.iterdir())
 
 
-def test_controller_policy_path_is_neutral_until_the_deployment_names_one(tmp_path, monkeypatch):
-    assert adapter.controller_policy(tmp_path) == Path('/etc/shantytown/service-admission-controller.json')
-    tmp_path.joinpath('shantytown.toml').write_text(
-        '[env]\nSHANTY_CONTROLLER_POLICY = "/etc/example/service-admission-controller.json"\n')
-    assert adapter.controller_policy(tmp_path) == Path('/etc/example/service-admission-controller.json')
+@pytest.mark.parametrize('source', ['file', 'environment'])
+def test_no_configuration_can_redirect_the_controller_policy(tmp_path, monkeypatch, source):
+    elsewhere = '/etc/example/service-admission-controller.json'
+    if source == 'file':
+        tmp_path.joinpath('shantytown.toml').write_text(
+            f'[env]\nSHANTY_CONTROLLER_POLICY = "{elsewhere}"\n')
+    else:
+        monkeypatch.setenv('SHANTY_CONTROLLER_POLICY', elsewhere)
     opened = []
     monkeypatch.setattr(adapter, '_operator_file', lambda path: opened.append(path) or (_ for _ in ()).throw(IdentityError('absent')))
     with pytest.raises(IdentityError):
         adapter.controller_ready(tmp_path)
-    assert opened == [Path('/etc/example/service-admission-controller.json')]
+    assert opened == [adapter.CONTROLLER_POLICY] and adapter.CONTROLLER_POLICY != Path(elsewhere)
