@@ -4832,6 +4832,8 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
         return "", ""
     policy, cfg = _spawn_verdict_policy(a)
     if not policy.verdict_graph:
+        if getattr(policy, "review_only", False):
+            return "no signed verdict record: this host is review-only ([ephemeral] review_only)", ""
         return "", "verdict record not written: [ephemeral] verdict_graph is unset"
     try:
         gh = gh or _lifecycle_api(rec)
@@ -4895,6 +4897,22 @@ def _public_review_body(rec, verdict, head, summary):
         findings = findings[:20000]
     heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
     return f"{heading} at head {head}\n\n{findings}\n\nIndependent review by st.\n"
+
+
+#: An approve on a review-only host: the review counts, the landing is elsewhere.
+REVIEW_ONLY_LANDING = "Landing is done on the landing host; no auto-merge from here."
+
+
+def _spawn_review_only(a, job):
+    """True when this host declared itself review-only and has no verdict graph.
+
+    An unset verdict_graph alone stays a misconfiguration: a review reported
+    "auto-merge unproved (Refused)" on a host that was meant never to land,
+    which read as a failure, so only the explicit declaration changes that."""
+    if job.get("job") != "review":
+        return False
+    policy, _cfg = _spawn_verdict_policy(a)
+    return bool(getattr(policy, "review_only", False)) and not policy.verdict_graph
 
 
 def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
@@ -6521,6 +6539,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             evidence = a.evidence
             if evidence and job.get("job") == "review" and a.verdict in ("approve", "request-changes"):
                 summary = summary.rstrip() + f"\n\nverdict comment {evidence}"
+            review_only = _spawn_review_only(a, job)
+            if review_only and a.verdict == "approve":
+                # Before the comment is posted, so the PR says it as well.
+                summary = summary.rstrip() + "\n\n" + REVIEW_ONLY_LANDING
             if attended and a.verdict in ("approve", "request-changes") and not evidence:
                 try:
                     evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
@@ -6557,6 +6579,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 cleared, uncleared = _spawn_clear_own_changes(job, a.head)
                 if cleared or uncleared:
                     summary += "\n\n" + "\n".join(cleared + ([uncleared] if uncleared else []))
+            if job.get("job") == "review" and a.verdict == "approve" and review_only:
+                _spawn_record_landing(a.root, me, {"state": "elsewhere", "head": a.head,
+                                                   "receipt": REVIEW_ONLY_LANDING})
+            elif job.get("job") == "review" and a.verdict == "approve":
                 try:
                     if job.get("forge") == "forgejo":
                         from .forge_lifecycle import land

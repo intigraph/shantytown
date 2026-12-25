@@ -1957,6 +1957,7 @@ disk_path = ""              # absolute path to watch; "" = worktree storage root
 verdict_graph = ""          # registered Quipu graph IRI the records go into
 verdict_signer = ""         # verifier key id; default st-review.<host>
 verdict_key = ""            # default $XDG_STATE_HOME/shantytown/verdict-signer.pk8
+review_only = false         # true: this host reviews but never lands (see "Review-only hosts")
 lane_release = []           # e.g. ["chaski-github-work", "--config", "/etc/chaski/github-routing.yaml"]
 
 [ephemeral.harness_by_job]     # all four break ties in favor of Codex by default
@@ -2216,6 +2217,30 @@ A failed write or unproved read-back returns exit 2. Registration does not
 establish trust: trust-root endorsement remains a separate human-only action,
 and st never writes `trustTier` or a registry amendment. Set `lane_release`
 when chaski's receiver runs.
+
+### Review-only hosts
+
+Some hosts review pull requests but have no verdict graph and no writer token.
+A review job on such a host still counts as the one independent review, and
+another host lands the pull request. Declare this with
+`[ephemeral] review_only = true` and leave `verdict_graph` empty. The two
+settings exclude each other, and the config refuses both at once.
+
+On a review-only host, an APPROVE report:
+
+- ends with the verdict APPROVE and adds the line *Landing is done on the
+  landing host; no auto-merge from here.* to the result and to the PR's
+  verdict comment;
+- writes no signed verdict record and never arms auto-merge or lands, on
+  GitHub or Forgejo. The private summary says that no signed record was
+  written because the host is review-only;
+- records the landing state as `elsewhere` in the job record and sends the
+  result to a lead, who passes it to the landing host.
+
+Without the declaration, an empty `verdict_graph` still counts as a possible
+misconfiguration. The report still says `verdict record not written:
+[ephemeral] verdict_graph is unset` and, when the arm refuses, `auto-merge
+unproved (...)`, so a value that is missing by accident never goes unnoticed.
 
 ## One Shuttle run per job (aegis-za4f.19.1)
 
