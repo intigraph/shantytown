@@ -68,7 +68,9 @@ def test_hung_command_is_bounded_and_reaped(tmp_path, monkeypatch):
     try:
         assert not codex_ready.wait_ready(cmd, timeout=.2, interval=.01)
         # Check the wait budget independently of scheduler and spawn latency.
-        assert len(timeouts) == 1 and 0 < timeouts[0] <= .2 < 2
+        # The second wait is the bounded post-kill reap, not another attempt.
+        assert len(timeouts) == 2 and 0 < timeouts[0] <= .2 < 2
+        assert timeouts[1] == codex_ready.REAP_TIMEOUT
         assert len(children) == 1 and children[0].returncode == -9
         # Parent-side capture works even when timeout precedes child startup.
         with pytest.raises(ProcessLookupError):
@@ -78,6 +80,58 @@ def test_hung_command_is_bounded_and_reaped(tmp_path, monkeypatch):
             if child.poll() is None:
                 child.kill()
                 child.wait()
+
+
+def test_probe_whose_reap_times_out_reports_not_ready(tmp_path, monkeypatch, capsys):
+    """Under load the SIGKILLed probe was not reaped in time: no escape."""
+    cmd = command(tmp_path, "import time\ntime.sleep(60)\n")
+    original = subprocess.Popen
+    children = []
+
+    def spawn(*args, **kwargs):
+        child = original(*args, **kwargs)
+        children.append(child)
+
+        def stalled_wait(timeout=None):
+            # Every wait, the post-kill reap included, outlives its budget.
+            raise subprocess.TimeoutExpired(args[0], timeout)
+
+        monkeypatch.setattr(child, 'wait', stalled_wait)
+        return child
+
+    monkeypatch.setattr(codex_ready.subprocess, 'Popen', spawn)
+    try:
+        assert codex_ready._attempt(cmd, timeout=.05) == "command timed out (not reaped)"
+        assert not codex_ready.wait_ready(cmd, timeout=.2, interval=.01)
+        assert "last status: command timed out (not reaped)" in capsys.readouterr().err
+    finally:
+        for child in children:
+            child.kill()
+            original.wait(child)
+
+
+def test_timeout_raised_by_a_probe_is_not_ready_not_a_crash(monkeypatch, capsys):
+    def attempt(command, timeout):
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(codex_ready, '_attempt', attempt)
+    assert not codex_ready.wait_ready(['fake'], timeout=.05, interval=.01)
+    assert "last status: command timed out" in capsys.readouterr().err
+
+
+def test_child_exiting_at_the_timeout_boundary_is_not_a_crash(tmp_path, monkeypatch):
+    # macOS killpg answers EPERM for a group whose only member exited unreaped.
+    cmd = command(tmp_path, "import time\ntime.sleep(60)\n")
+    killed = []
+
+    def killpg(pgid, sig):
+        killed.append(pgid)
+        os.kill(pgid, sig)
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(codex_ready.os, 'killpg', killpg)
+    assert codex_ready._attempt(cmd, timeout=.05) == "command timed out"
+    assert len(killed) == 1
 
 
 @pytest.mark.parametrize("stale_after_stop", [False, True])
