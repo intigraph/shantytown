@@ -119,18 +119,6 @@ def test_optional_sync_publishes_only_after_projection(tmp_path):
         "test -f \"${4}agent/session.md\"\n"
     )
     rsync.chmod(0o755)
-    # The sync asks the capture's masking record first; give it a store of its
-    # own that records a covered capture, so it never resolves a real one.
-    import time
-    from shantytown import stats
-    shanty = tmp_path / "shanty"
-    shanty.mkdir()
-    conn = stats._db(shanty)
-    stats._record_token_sources(conn, "agent", {
-        "QUIPU_AUTH_TOKEN_FILE": ["config [env]"], "QUIPU_TOKEN_FILE": [],
-        "config": "read", "files": [], "agent_override": False}, time.time())
-    conn.commit()
-    conn.close()
     _run(
         tmp_path,
         {"agent/session.jsonl": [
@@ -139,7 +127,6 @@ def test_optional_sync_publishes_only_after_projection(tmp_path):
         {
             "PATH": f"{bindir}:{os.environ['PATH']}",
             "ST_HISTORY_CORPUS_SYNC_DEST": "sync-target",
-            "SHANTY_ROOT": str(shanty),
         },
     )
     args = calls.read_text()

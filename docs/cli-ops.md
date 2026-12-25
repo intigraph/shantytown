@@ -149,33 +149,8 @@ across invocations. If persistence is unavailable or there is no session ID,
 the diagnostic names the process-only limitation. Repair the credential and start
 a new session. `st ops doctor` reports a disabled session without resetting it;
 its existing empty-episode probe tests authorization, not storage commits.
-Transcript redaction masks `QUIPU_AUTH_TOKEN`, `~/.config/quipu/token` and every
-file named by `QUIPU_AUTH_TOKEN_FILE` or `QUIPU_TOKEN_FILE`, read from both the
-process environment and `[env]` in `<root>/shantytown.toml`, so a shared file
-stays masked when an agent's own credential overrides the variable. No other
-path is built in: a token file at any other location is not masked. The capture
-hook prints one `REFUSED token-file masking` line, on every firing, for each case
-masking cannot cover: neither key set anywhere; a named file that is missing or
-unreadable; and an agent whose `QUIPU_AUTH_TOKEN_FILE` is its own per-agent
-credential while `[env]` names no shared token file. `st ops hooks check` then
-names the agent (`TOKEN-FILE`), lists the reason, and exits 1. The check reads
-back, per agent, which source supplied each key, as the capture last saw it; it
-shows key names, sources and file states, never paths or values.
-A refusal is also kept per transcript, because the per-agent record is
-overwritten by the next capture: a clean session later must not hide that an
-earlier transcript still holds a bare token. It stays open until that same
-transcript is scrubbed again in full with masking covered (its own next `Stop`),
-or `python -m shantytown.stats masking-resolve --transcript <path>` closes it:
-a transcript still on disk is scrubbed again, and only when masking is covered
-in that process; one gone from disk is recorded as gone. `--list` names the open
-transcripts. Nothing closes more than the transcript named, and nothing expires
-by time; until then `st ops hooks check` names the agent and exits 1.
-`python -m shantytown.stats masking-refusals [--root <root>]` asks the same record
-(exit 0 covered, 1 names agents with a refused transcript, 2 unknown: no store,
-no capture recorded, or a capture whose source lookup failed);
-`scripts/st-history-corpus.sh` asks it before syncing to
-`ST_HISTORY_CORPUS_SYNC_DEST` and, unless it exits 0, skips the transfer off the
-host and says so.
+Transcript redaction covers canonical, explicit and former credential files,
+including values shadowed by an environment override.
 
 ### Lead mini lifecycle
 

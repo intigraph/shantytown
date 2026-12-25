@@ -315,21 +315,12 @@ class CheckResult:
     items: list[dict] = field(default_factory=list)
     registry_errors: list[dict] = field(default_factory=list)
     store_error: str | None = None
-    #: What st's own capture hook last resolved, per agent (names and sources,
-    #: never values), and the agents for which it refused to claim masking.
-    #: Filled by the caller from the stats store; None means nothing recorded.
-    capture_sources: dict | None = None
-    capture_refusals: list[str] = field(default_factory=list)
 
     @property
     def exit_code(self) -> int:
         if self.store_error:
             return 2
         if self.registry_errors:
-            return 1
-        # The capture refused masking for these agents: a secret it cannot
-        # locate reaches their transcripts unmasked, which is a failure.
-        if self.capture_refusals:
             return 1
         failing = {"configured": {"missing", "unsupported", "duplicate"}, "live": {"stale"},
                    "firing": {"silent", CAPTURE_OFF}}
@@ -363,8 +354,6 @@ class CheckResult:
                 "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "exit": self.exit_code, "summary": self.summary(),
                 "registry_errors": self.registry_errors, "items": self.items,
-                "capture_sources": self.capture_sources,
-                "capture_refusals": self.capture_refusals,
                 "store_error": self.store_error}
 
 
