@@ -263,13 +263,45 @@ def test_the_spawn_command_and_its_job_kinds_parse_with_their_flags():
     args = shlex.split(job_first.command("x-1").strip("`"))[1:]
     parsed = cli._parse_args(args)
     assert (parsed.job, parsed.item, parsed.pr_repo) == ("task", "x-1", "OWNER/NAME")
-    kinds = re.findall(r"--job (\w+)", job_first.start("lead"))
+    kinds = re.findall(r"--job (\w+)", job_first.start("lead", apply=True))
     assert kinds == ["task", "review", "apply"]
     for kind in kinds:
         assert cli._parse_args(["agent", "spawn", "--ephemeral", "--job", kind,
                                 "--item", "x-1"]).job == kind
     with pytest.raises(SystemExit):                    # CONTROL: a phantom kind fails
         cli._parse_args(["agent", "spawn", "--ephemeral", "--job", "install", "--item", "x-1"])
+
+
+@pytest.mark.parametrize("extra,on", [
+    ("", False),                                               # nothing declared
+    ("unattended = false\nunattended_uid_ready = true\n", False),
+    ("unattended = true\n", False),                            # no ready job UID
+    ("unattended_uid_ready = true\n", False),                  # inherited, so not proved
+    ("unattended = true\nunattended_uid_ready = true\n", True),
+])
+def test_apply_is_named_only_where_spawn_would_accept_it(tmp_path, monkeypatch, extra, on):
+    root = deployment(tmp_path, "[ephemeral]\nmax_agents = 3\n" + extra)
+    monkeypatch.setattr(sa, "_run_anchor", lambda *a: (
+        0, "  You are ana — lead, reports to boss.\n\n  ON YOUR PLATE\n    ▶ x-1 t (open)\n"))
+    for text in (sa.render(str(root), "ana"), job_first.hint(root, card("lead"), "x-1")):
+        assert "--job review" in text                 # CONTROL: the job advice is there
+        assert ("--job apply" in text) is on
+    assert "--job" not in job_first.hint(root, card("worker"), "x-1")
+
+
+def test_no_pool_has_no_apply_jobs(tmp_path):
+    toml = "[ephemeral]\nmax_agents = 0\nunattended = true\nunattended_uid_ready = true\n"
+    assert job_first.apply_ready(deployment(tmp_path, toml)) is False
+
+
+def test_a_waiting_resume_asks_for_one_note_because_a_write_resets_the_backoff(tmp_path):
+    stop_event._mark_haul_resume(tmp_path, "ana", "x-1", now=100.0, revision=5)
+    allowed = [stop_event._allow_haul_resume(tmp_path, "ana", "x-1", now=101.0, revision=r)
+               for r in (5, 6)]
+    assert allowed == [False, True]                   # why a second note must not be asked for
+    jobs = job_first.hint(deployment(tmp_path), card("lead"), "x-1")
+    text = feed_check.haul_resume_message("x-1", "fix", examples=EXAMPLES, jobs=jobs)
+    assert "note that on the item once" in text and "stop without another write" in text
 
 
 def test_haul_help_names_the_pool_route():

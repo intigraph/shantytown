@@ -73,7 +73,8 @@ The first startup line depends on the deployment. When `shantytown.toml` declare
 `[ephemeral]` table with `max_agents` above 0, standing crew are told to turn the
 plate into [ephemeral jobs](ephemeral-agents.md), independent ones at the same time,
 and to do by hand only what improves their lane or what no job can do. Leads and the
-administrator get the spawn command; other roles, which may not spawn, are told to
+administrator get the spawn command, and the apply form only when `unattended` and
+`unattended_uid_ready` are both true in that table; other roles, which may not spawn, are told to
 ask their lead. The stop, haul, Rule Zero, `st go` and idle texts change the same way
 (`shantytown/job_first.py`). Without that table, or when the file cannot be read, the
 old text stays: execute the plate item now. A session that is itself an ephemeral job
