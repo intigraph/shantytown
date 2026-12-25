@@ -59,7 +59,10 @@ def groups(summary):
 
 def validate(verdict, summary):
     inside, _ = groups(summary)
-    if summary.strip().splitlines()[0].strip() != ("APPROVE" if verdict == "approve" else "REQUEST CHANGES"):
+    # The briefing lets the entities-used block stand anywhere, so a block
+    # placed first must not be read as the heading.
+    from .entities_used import strip
+    if strip(summary).strip().splitlines()[0].strip() != ("APPROVE" if verdict == "approve" else "REQUEST CHANGES"):
         raise ValueError("review heading disagrees with verdict")
     if verdict == "request-changes" and not inside:
         # Never manufacture a signed approval from an inconsistent report.

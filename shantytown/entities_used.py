@@ -34,7 +34,9 @@ decided-by | constrained-by | reused | corrected:
 ```
 If none were relied on, write the block with the single line `none`. Never leave it out.
 Name only what changed or shaped the work, not everything you read.
-The block does not count toward the summary's length limit.
+The block counts toward the summary's 1500-character limit: keep the WHOLE summary,
+block included, under 1500. Prefer exact local names or short IRIs, and shorten
+the prose before you drop an entry; a longer report is refused and its ending lost.
 """
 
 

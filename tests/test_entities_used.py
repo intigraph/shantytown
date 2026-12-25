@@ -170,3 +170,47 @@ def test_strip_removes_only_the_block():
     text = "APPROVE\n```entities-used\nnone\n```\n```sh\nls\n```\ntail"
     assert eu.strip(text) == "APPROVE\n```sh\nls\n```\ntail"
     assert eu.strip("a\n```entities-used\nX reused") == "a"
+
+
+def _briefed_summary(prose_len, block):
+    return "x" * prose_len + "\n" + "\n".join(["```" + eu.FENCE, *block, "```"])
+
+
+def test_brief_counts_the_block_within_the_mailbox_limit():
+    """A protected job account's mailbox refuses a summary over 1500 chars,
+    so a briefing that counted the block apart would cost the job its ending."""
+    assert "does not count" not in eu.BRIEF
+    assert "1500" in eu.BRIEF and "block included" in eu.BRIEF
+
+
+def test_a_briefed_summary_with_a_full_block_passes_the_mailbox_and_a_longer_one_is_refused():
+    from shantytown import job_mailbox
+    from shantytown.actor_identity import IdentityError
+    # Ten exact local names, as the briefing asks for, with prose filling the rest.
+    block = [f"SomeRulingName{i:02d}20261224 {eu.ROLES[i % 4]}" for i in range(eu.LIMIT)]
+    fixed = len(_briefed_summary(0, block))
+    fits = _briefed_summary(1500 - fixed, block)
+    assert len(fits) == 1500
+    value = {"kind": "report", "verdict": "done", "summary": fits}
+    assert job_mailbox.payload(value) is value
+    assert eu.parse(fits)["state"] == "listed" and len(eu.parse(fits)["entities"]) == eu.LIMIT
+    # Ten full IRIs leave the prose about 700 characters, still within the limit.
+    iris = [f"http://example.org/ontology/mem/directive/crew/r{i}/20261225T001946Z reused"
+            for i in range(eu.LIMIT)]
+    assert len(_briefed_summary(0, iris)) < 1500
+    too_long = _briefed_summary(1501 - fixed, block)
+    with pytest.raises(IdentityError):
+        job_mailbox.payload({"kind": "report", "verdict": "done", "summary": too_long})
+
+
+@pytest.mark.parametrize("verdict, heading", [("approve", "APPROVE"),
+                                              ("request-changes", "REQUEST CHANGES")])
+def test_scoped_review_accepts_the_block_placed_first(verdict, heading):
+    from shantytown import review_scope
+    inside = [] if verdict == "approve" else ["1. Data overwritten | lost work"]
+    summary = "\n".join(["```entities-used", "none", "```", heading, review_scope.IN,
+                         *inside, review_scope.OUT])
+    review_scope.validate(verdict, summary)
+    # The heading is still checked: the other verdict disagrees with it.
+    with pytest.raises(ValueError, match="heading disagrees"):
+        review_scope.validate("request-changes" if verdict == "approve" else "approve", summary)

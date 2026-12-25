@@ -40,9 +40,13 @@ SomeLocalName reused
   - `corrected`: the work found the entity wrong or stale.
 - **At most ten entries.** Past ten, st keeps the first ten and records the
   excess as a problem. The list names what shaped the work, not everything the
-  job read. Ten lines take about 800 characters, so the block is counted
-  apart from the 1,500-character guide for a summary: the briefing says so,
-  because a review's findings alone can fill that guide.
+  job read. The block counts within the 1,500-character limit on a summary,
+  which a protected job account's mailbox enforces by refusing a longer
+  report, so a block counted apart would cost the job its ending. Ten full
+  IRIs take about 800 characters; ten exact local names take about 400. The
+  briefing therefore tells the job to keep the whole summary, block included,
+  under 1,500 characters, to prefer exact local names or short IRIs, and to
+  shorten its prose before it drops an entry.
 - **An explicit empty list** is the single line `none`. A missing block is
   never taken to mean "none": it is recorded as missing.
 
