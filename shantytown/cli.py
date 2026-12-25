@@ -6396,6 +6396,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 lines += [eph.lost_text(f) for f in eph.lost_launches(a.root, time.time())]
                 print("\n".join("  " + line for line in lines) if lines
                       else "  no ephemeral jobs.")
+                print("  " + eph.render_host_root(eph.host_root(a.root, now=time.time()),
+                                                  time.time()))
             return OK
         if getattr(a, "startup_failures", False):
             from . import launch_failures

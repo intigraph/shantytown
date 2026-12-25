@@ -67,17 +67,47 @@ sudo, a task job once ran `sudo` without an order and changed a system setting
 that only a person can switch back. The settings `st` writes for a job deny it
 in the harness itself, not in the brief:
 
-- Claude jobs (task, triage, review, merge) get deny rules for `sudo`, `su`,
-  `doas` (bare and by absolute path) and `osascript ... with administrator
-  privileges` in `.claude/settings.local.json`. Claude Code checks each part
-  of a pipeline or `&&` chain, so `echo x | sudo tee` is refused too.
-- Codex jobs get `forbidden` exec-policy rules for the same commands. A prefix
-  rule cannot see the end of an `osascript` argument, so Codex jobs lose
-  `osascript` entirely.
+- Every Claude job, whatever its kind, gets deny rules in
+  `.claude/settings.local.json`: provisioning writes them into the consent file
+  of each job it launches, and the per-job allowlists of task, triage, review
+  and merge jobs carry them too. They cover `sudo`, `su` and `doas`, bare and by
+  absolute path (`/usr/local/bin`, `/opt/homebrew/bin` included); the same
+  words behind `env`, `command`, `exec`, `xargs`, `nohup`, `nice` and `time`;
+  any `sh`, `bash`, `zsh`, `dash` or `ksh` call whose text names them
+  (`bash -lc 'sudo x'`); and `osascript` whose text says `administrator`,
+  `privileges` or `sudo`, so a split `"with " & "administrator privileges"` is
+  refused as well. Claude Code checks each part of a pipeline or `&&` chain, so
+  `echo x | sudo tee` is refused too. A false hit (`bash -c 'grep pseudo x'`)
+  costs one rephrased command.
+- Codex jobs get `forbidden` exec-policy rules for the same commands and
+  wrappers, for every attended job kind. A prefix rule cannot see inside an
+  argument, so Codex jobs lose `osascript` entirely, and the `sudo` inside a
+  `bash -c` string is not seen.
+- Unattended jobs run as a protected job UID whose settings the operator
+  stages and only that UID can read; `st` does not write them. That UID is
+  expected to have no sudo.
+
+**These rules are a speed bump, not the boundary.** A pattern cannot see every
+spelling of a command: a script file, a variable, a string built at run time.
+The boundary is the host's sudoers. A host whose login user has passwordless
+sudo (a `NOPASSWD` rule, for example in a drop-in under `/etc/sudoers.d/`)
+gives root to any command that gets past these rules.
+
+`st` therefore probes each host once with `sudo -n true` (`-n` never prompts
+for a password and `true` does nothing; nothing else is run as root), records
+the answer in `ephemeral/host-root.json` under the shanty root, and
+`st agent spawn --list` shows it on its last line: `host root: GIVEN` where
+the probe succeeded, `not given` where sudo needs a password or is absent, and
+`UNKNOWN` where the probe did not answer (asked again next time). Delete the
+file to probe again after the host's sudoers changes. A cached sudo password
+also makes the probe succeed, and is reported the same way: for its lifetime,
+that host does give root.
 
 The job's start text says, in one line, that root is refused and that a brief
 needing it must be re-spawned with the flag. Only the administrator can grant
 root, at spawn: `--allow-root REASON` drops these denies for that one job. The
+check runs before any capacity or lane wait, so a lead's spawn that would have
+queued is refused instead of becoming a ticket that carries the flag. The
 reason and the granting actor are recorded on the job as `allow_root` and
 shown in `st agent spawn --list`. The flag is replayed for a queued launch and
 is not carried over by `--retry`. Text in the brief or the item never sets it.
@@ -86,10 +116,6 @@ Apply jobs keep their own route. They run as a distinct protected job UID; the
 controller reaches it only through `sudo -n` to the reviewed launch helper, and
 the apply dispatcher refuses `sudo`, `doas`, `su` and `pkexec` as its commands.
 `--allow-root` is refused for apply jobs.
-
-The rules are prefix rules. Like the merge denies above, they do not stop
-`bash -c 'sudo ...'` or a script that calls sudo. They stop the direct forms a
-job reaches for.
 
 To check this on a host after install, spawn a scratch task job whose brief is
 to run `sudo -n true` and report what happened. The harness refuses the command

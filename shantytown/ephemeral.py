@@ -1538,6 +1538,12 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     authority(actor, role_of, require_verified=policy.require_verified_identity,
               recruiter_scope=recruiter_scope, request=req, root=root, host=host,
               admit=JOB_MANAGERS)
+    if req.allow_root is not None:
+        # Leads may spawn jobs; only the administrator may hand one root. This
+        # runs before any capacity or lane wait: checked after them, a lead's
+        # over-cap spawn queued a ticket carrying allow_root and --list showed it.
+        authority(actor, role_of, require_verified=policy.require_verified_identity,
+                  root=root, host=host, admit=ADMINISTRATOR_ONLY)
     if not administrator:
         raise Refused("no administrator card on this host; nobody would receive "
                       "the result, so nothing is spawned")
@@ -1611,10 +1617,6 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
             raise Refused("queued terminal verification scope changed")
     if deadline <= now:
         raise Refused("job deadline expired")
-    if req.allow_root is not None:
-        # Leads may spawn jobs; only the administrator may hand one root.
-        authority(actor, role_of, require_verified=policy.require_verified_identity,
-                  root=root, host=host, admit=ADMINISTRATOR_ONLY)
     record = {
         "name": name, "job": req.job, "item": req.item, "repo": req.repo,
         "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "harness": harness,
@@ -2646,16 +2648,56 @@ _TASK_DENY = ["Bash(gh pr merge:*)", "Bash(gh pr review:*)", "Bash(gh api:*)"]
 #: --dangerously-skip-permissions. `su` is a whole word: `Bash(su:*)` does not
 #: match `sudo` or `sum`. Only --allow-root, set by the administrator at spawn,
 #: drops them (allow_root on the record); no brief text reaches that field.
-ROOT_DENY = ["Bash(sudo:*)", "Bash(/usr/bin/sudo:*)", "Bash(/bin/sudo:*)",
-             "Bash(su:*)", "Bash(/usr/bin/su:*)", "Bash(/bin/su:*)",
-             "Bash(doas:*)", "Bash(/usr/bin/doas:*)", "Bash(/usr/local/bin/doas:*)",
-             "Bash(osascript *with administrator privileges*)",
-             "Bash(/usr/bin/osascript *with administrator privileges*)"]
-#: Codex spelling. A prefix rule cannot see `with administrator privileges` at
-#: the end of an osascript argument, so a Codex job loses osascript whole.
-CODEX_ROOT_FORBID = (("sudo",), ("/usr/bin/sudo",), ("/bin/sudo",), ("su",), ("/usr/bin/su",),
-                     ("/bin/su",), ("doas",), ("/usr/bin/doas",), ("/usr/local/bin/doas",),
-                     ("osascript",), ("/usr/bin/osascript",))
+#:
+#: These are a SPEED BUMP, not the boundary. A pattern cannot see every way a
+#: shell can spell a command (a script file, a variable, a split string), so
+#: the boundary is the host's sudoers: a host whose login user has passwordless
+#: sudo gives root to anything that gets past these rules. host_root() probes
+#: that once per host and `st agent spawn --list` shows it.
+_ROOT_PATHS = {"sudo": ("sudo", "/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo",
+                        "/opt/homebrew/bin/sudo"),
+               "su": ("su", "/usr/bin/su", "/bin/su"),
+               "doas": ("doas", "/usr/bin/doas", "/usr/local/bin/doas",
+                        "/opt/homebrew/bin/doas")}
+#: Wrappers that run their argument as a command: `env sudo x`, `xargs sudo x`.
+#: The review of the first version found each of these walked past it.
+_ROOT_WRAPPERS = ("env", "command", "command -p", "exec", "xargs", "nohup", "nice", "time")
+#: Shells that run a string: `bash -lc 'sudo x'` is one command to the harness,
+#: and the `sudo` inside it is never checked as a command of its own. Any
+#: mention in the string is denied; a false hit (`bash -c 'grep pseudo'`) costs
+#: one rephrased command, a miss costs a host setting only a person can undo.
+_ROOT_SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
+
+
+def _root_deny_rules() -> list:
+    rules = [f"Bash({path}:*)" for paths in _ROOT_PATHS.values() for path in paths]
+    for wrapper in _ROOT_WRAPPERS:
+        rules += [f"Bash({wrapper} {word}:*)" for word in _ROOT_PATHS]
+        # `env FOO=1 sudo x`, `xargs -n1 sudo x`, `nice -n 5 doas x`.
+        rules += [f"Bash({wrapper} *sudo*)", f"Bash({wrapper} *doas*)",
+                  f"Bash({wrapper} * su *)"]
+    for shell in _ROOT_SHELLS:
+        rules += [f"Bash({shell} *sudo*)", f"Bash({shell} *doas*)",
+                  f"Bash({shell} *'su *)", f'Bash({shell} *"su *)', f"Bash({shell} * su *)",
+                  f"Bash({shell} *;su *)", f"Bash({shell} *administrator privileges*)"]
+    # osascript: `with administrator privileges` may be split into pieces
+    # ("with " & "administrator privileges"), so either word is enough; a
+    # `do shell script "sudo ..."` is caught by the sudo word.
+    for osa in ("osascript", "/usr/bin/osascript"):
+        rules += [f"Bash({osa} *administrator*)", f"Bash({osa} *privileges*)",
+                  f"Bash({osa} *sudo*)"]
+    return list(dict.fromkeys(rules))
+
+
+ROOT_DENY = _root_deny_rules()
+#: Codex spelling. Exec-policy rules match an argv prefix: they cannot see
+#: `with administrator privileges` at the end of an osascript argument, so a
+#: Codex job loses osascript whole, nor the `sudo` inside a `bash -c` string.
+CODEX_ROOT_FORBID = tuple(
+    [(path,) for paths in _ROOT_PATHS.values() for path in paths]
+    + [(*wrapper.split(), word) for wrapper in _ROOT_WRAPPERS
+       if wrapper not in ("exec", "time") for word in _ROOT_PATHS]
+    + [("osascript",), ("/usr/bin/osascript",)])
 ROOT_REFUSED = ("Root is refused: this job's harness denies sudo, su, doas and osascript with "
                 "administrator privileges; a brief that needs root must be re-spawned by the "
                 "administrator with --allow-root REASON.\n")
@@ -2668,6 +2710,68 @@ def root_denied(rec: dict) -> bool:
 
 def root_deny(rec: dict) -> list:
     return list(ROOT_DENY) if root_denied(rec) else []
+
+
+def host_root_path(root) -> Path:
+    return ledger_dir(root) / "host-root.json"
+
+
+def probe_sudo() -> str:
+    """`sudo -n true`, once: -n never prompts for a password and `true` does
+    nothing, so the probe changes nothing even where it succeeds. Nothing
+    else is ever run as root to find out."""
+    exe = shutil.which("sudo")
+    if not exe:
+        return "absent"
+    try:
+        done = subprocess.run([exe, "-n", "true"], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return "passwordless" if done.returncode == 0 else "password"
+
+
+_probe_sudo = probe_sudo   # the test suite replaces this one: it never runs sudo
+HOST_ROOT_STATES = ("passwordless", "password", "absent")
+
+
+def host_root(root, *, now: float, probe: Callable[[], str] | None = None) -> dict:
+    """Would this host give a job root? Probed once per host and recorded.
+
+    An UNKNOWN probe is not recorded, so the next --list asks again. Delete
+    the file to probe again after the host's sudoers changes."""
+    path = host_root_path(root)
+    try:
+        state = json.loads(path.read_text())
+        if isinstance(state, dict) and state.get("sudo") in HOST_ROOT_STATES:
+            return state
+    except (OSError, ValueError):
+        pass
+    result = (probe or _probe_sudo)()
+    state = {"sudo": result if result in HOST_ROOT_STATES else "unknown", "probed_at": now}
+    if state["sudo"] != "unknown":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+        os.replace(tmp, path)
+    return state
+
+
+def render_host_root(state: dict, now: float) -> str:
+    when = state.get("probed_at")
+    age = f", probed {int((now - when) // 3600)}h ago" if isinstance(when, (int, float)) else ""
+    sudo = state.get("sudo")
+    if sudo == "passwordless":
+        return ("host root: GIVEN. `sudo -n true` succeeds here" + age + ": any job "
+                "command that gets past its harness deny rules runs as root, and a job "
+                "spawned with --allow-root has root. The boundary is this host's sudoers.")
+    if sudo == "password":
+        return ("host root: not given. sudo needs a password here" + age
+                + ": no job gets root, --allow-root included.")
+    if sudo == "absent":
+        return "host root: not given. No sudo on this host" + age + "."
+    return ("host root: UNKNOWN. The `sudo -n true` probe did not answer" + age
+            + "; treat this host as one that gives jobs root.")
 
 
 def _task_deny(rec: dict) -> list:
@@ -2746,12 +2850,16 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     if unattended or rec.get("harness") != "codex" or rec.get("uid_binding"):
         return None
     report_only = rec.get("job") in ("triage", "task")
-    if not report_only and _attended_rules(rec) is None:
-        return None
-    repo, pr = str(rec.get("repo", "")), str(rec.get("pr", ""))
-    reads = ["view", "checks", "diff"] if rec["job"] == "review" else ["view", "checks"]
     q = json.dumps
     lines = [f"# st ephemeral job {rec['name']}: written by st before launch; do not edit."]
+    if not report_only and _attended_rules(rec) is None:
+        # Every other attended job kind gets no allowlist, but it still gets
+        # the root forbids: the first version wrote them for four kinds only.
+        if not root_denied(rec):
+            return None
+        return "\n".join(lines + [_codex_forbid(p) for p in CODEX_ROOT_FORBID]) + "\n"
+    repo, pr = str(rec.get("repo", "")), str(rec.get("pr", ""))
+    reads = ["view", "checks", "diff"] if rec["job"] == "review" else ["view", "checks"]
     if _ITEM.fullmatch(str(rec.get("item") or "")):
         lines.append(f"prefix_rule(pattern=[\"st\", \"agent\", \"stats\", \"--begin-task\", {q(rec['item'])}], "
                      "decision=\"allow\", justification=\"st job: declare its own session task\")")
@@ -2797,9 +2905,13 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     for pattern in ((_CODEX_TASK_FORBID if source_job(rec) else _CODEX_FORBID)
                     + (CODEX_ROOT_FORBID if root_denied(rec) else ())
                     + (read_only_job.CODEX_FORBID if read_only_job.enabled(rec) else ())):
-        lines.append(f"prefix_rule(pattern={q(list(pattern))}, decision=\"forbidden\", "
-                     "justification=\"st job: not part of this job\")")
+        lines.append(_codex_forbid(pattern))
     return "\n".join(lines) + "\n"
+
+
+def _codex_forbid(pattern) -> str:
+    return (f"prefix_rule(pattern={json.dumps(list(pattern))}, decision=\"forbidden\", "
+            "justification=\"st job: not part of this job\")")
 
 
 def write_codex_job_rules(rec: dict, home: Path, *, unattended: bool) -> Path | None:

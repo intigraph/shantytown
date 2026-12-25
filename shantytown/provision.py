@@ -774,6 +774,39 @@ def _consent_for_role(text: str, role: str) -> str:
     return json.dumps(cfg, indent=2) + "\n"
 
 
+def _with_job_root_deny(text: str, card, root) -> str:
+    """Every ephemeral job's consent file denies root, whatever its kind.
+
+    The first version added the root denies only where st already wrote a
+    job's permissions (task, triage, review, merge); this is the one file
+    provisioning renders for every job it launches. Only the administrator's
+    --allow-root on the job record leaves them out. A record st cannot read
+    is a job without that declaration, so it is denied. Crew cards are not
+    jobs and are left alone."""
+    from . import ephemeral as eph
+    if not eph.is_ephemeral_name(card.name):
+        return text
+    try:
+        rec = eph.read(root, card.name) or {}
+    except Exception:  # noqa: BLE001 -- unreadable is undeclared: deny
+        rec = {}
+    deny = eph.root_deny(rec)
+    if not deny:
+        return text
+    try:
+        cfg = json.loads(text)
+    except ValueError:
+        raise ProvisionError(f"{card.name}: consent file is not JSON; root denies cannot be "
+                             "written, so the job is not launched") from None
+    perms = cfg.get("permissions", {}) if isinstance(cfg, dict) else None
+    if not isinstance(perms, dict) or not isinstance(perms.get("deny", []), list):
+        raise ProvisionError(f"{card.name}: consent permissions are not a JSON object with a "
+                             "deny list; root denies cannot be written")
+    have = list(perms.get("deny", []))
+    cfg["permissions"] = {**perms, "deny": have + [r for r in deny if r not in have]}
+    return json.dumps(cfg, indent=2) + "\n"
+
+
 def _manifest_consent(text: str, manifest: tooling.Manifest) -> str:
     try:
         cfg = json.loads(text)
@@ -1605,14 +1638,14 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         out.mkdir(parents=True, exist_ok=True)
         text = canonical_consent if canonical_consent is not None else (render(consent.read_text(), {"SERVERS": ""}) if "${SERVERS}"
                 in consent.read_text() else consent.read_text())
-        final = _with_precompact_hook(
+        final = _with_job_root_deny(_with_precompact_hook(
             _with_stale_hook(
                 _with_untracked_hook(
                     _workspace_capture(_consent_for_role(text, card.role), root,
                                        settings_path, card=card),
                     card.role, root),
                 card.role, root),
-            card.role, root)
+            card.role, root), card, root)
         (out / CONSENT_TEMPLATE).write_text(final)
         _record_task_consent(card, root, ws, final)
     else:

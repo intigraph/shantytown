@@ -89,6 +89,8 @@ st agent                      one agent
                               up to the harness ceiling in [ephemeral.max_context_k_override].
                               Jobs are denied sudo, su, doas and admin osascript in their harness
                               settings; --allow-root REASON (administrator only) lifts that.
+                              --list ends with whether this host gives jobs root (`sudo -n true`,
+                              probed once per host).
                               A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
                               nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME
