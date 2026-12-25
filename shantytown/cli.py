@@ -1398,14 +1398,12 @@ def _dispatch_gate(a):
             if mem.warning and not _hostmem_said[0]:
                 _hostmem_said[0] = True
                 print(f"  ⚠ {mem.warning}", file=sys.stderr)
-        # CPU pressure holds only a target that would have to be STARTED. Handing
-        # an item to a running agent starts nothing.
-        cpu_limits = getattr(cfg, "hostcpu", None)
-        if (cpu_limits is not None and cpu_limits.active
+        # CPU or disk IO pressure holds only a target that would have to be STARTED.
+        # Handing an item to a running agent starts nothing.
+        from . import host_admission
+        if ((busy := host_admission.pressure_refusal(cfg))
                 and not (card.pane and _panes(a).exists(card.pane))):
-            from . import hostcpu
-            if busy := hostcpu.check(cpu_limits).refusal:
-                return f"{agent} is stopped and starting it adds load: {busy}"
+            return f"{agent} is stopped and starting it adds load: {busy}"
 
         if not governors:
             from . import work_class
@@ -1485,7 +1483,7 @@ def _hostmem_verdict(cfg):
 
 
 def _host_verdict(cfg):
-    """One fresh CPU and memory reading (host_admission.py). A lost signal admits,
+    """One fresh CPU, disk IO and memory reading (host_admission.py). A lost signal admits,
     and says so here so no start path can admit blind in silence."""
     from . import host_admission
     verdict = host_admission.read(cfg)
@@ -1495,7 +1493,7 @@ def _host_verdict(cfg):
 
 
 def _launch_hold(a, policy, cfg) -> str:
-    """Why this host takes no new job now: disk, CPU or memory. "" admits."""
+    """Why this host takes no new job now: disk space, CPU, disk IO or memory. "" admits."""
     from . import disk as disk_mod
     return disk_mod.read(policy, a.root).refusal() or _host_verdict(cfg).refusal
 
@@ -3421,8 +3419,8 @@ def _cmd_history(a) -> int:
 
 def _add_despite_host(parser) -> None:
     parser.add_argument("--despite-host", default=None, metavar="REASON",
-                        help="start although host CPU or memory is over its [hostcpu] or "
-                             "[hostmem] limit; for incident work, with the reason")
+                        help="start although host CPU, disk IO or memory is over its [hostcpu], "
+                             "[hostio] or [hostmem] limit; for incident work, with the reason")
 
 
 def _add_despite_hold(parser) -> None:
@@ -11499,7 +11497,7 @@ def _spawn_floor_reap(a, policy, reading=None) -> list[str]:
 
 
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
-    """Kick the queue drain when the disk, CPU or memory limit no longer holds it.
+    """Kick the queue drain when no disk, CPU, IO or memory limit holds it.
 
     No job end may come to drain a queue the host held, so tend does."""
     from . import disk as disk_mod
@@ -11540,7 +11538,7 @@ def _crew_disk_line(a):
 
 
 def _crew_host_verdict(a):
-    """CPU and memory for `st crew --governor`, or None when both limits are off."""
+    """CPU, disk IO and memory for `st crew --governor`, or None when all are off."""
     from . import host_admission
     cfg, _err = config.load_or_default(Path(a.root))
     verdict = host_admission.read(cfg)
