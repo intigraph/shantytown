@@ -2147,13 +2147,18 @@ rather than a new leaf command under `st agent`, because the command surface is 
 live jobs of one type. Over it, a spawn queues like any over-cap spawn, and
 the drain skips that job's tickets while other job types launch.
 
-**Queue TTL.** `[ephemeral] queue_ttl_minutes` (default 240, `0` = off). A
+**Queue notice.** `[ephemeral] queue_ttl_minutes` (default 240, `0` = off). A
 ticket queued longer than that is reported once, by the `st fleet tend` reap
-sweep: a stop event to the administrator (`ephemeral-queue-ttl`) and a comment
-on its item. It is marked `OVERDUE` on `--list` and **stays queued**, because a
-TTL makes a stuck queue visible and never throws work away. If neither report
-leg lands, the ticket stays unmarked and the next sweep tries again, so a
-breach is never silent.
+sweep: a comment on its item and a notice to the administrator
+(`ephemeral-queue-notice`). The notice is information only. It says the ticket
+keeps its place in the queue, names that place and how many P0/P1 tickets are
+ahead of it, and says to cancel the ticket only if the work is no longer wanted.
+It never blocks a stop by itself and is not listed under "must not wait": it
+rides the next block that happens anyway and is shown there once. The ticket is
+marked `OVERDUE` on `--list` and **stays queued**. The real limit is 24 hours:
+a ticket still queued then is dropped by the drain and reported as a dropped
+ticket, as before. If neither notice leg lands, the ticket stays unmarked and
+the next sweep tries again, so a late ticket is never silent.
 
 **Scratch folders.** Claude Code gives each session a folder
 `/tmp/claude-<uid>/s/<12 digits>/`, separate from the TMPDIR that st makes for a job.
@@ -2384,7 +2389,7 @@ require_verified_identity = false # opt in after protected UID migration
 unattended_uid_ready = false # unattended gate: OFF until distinct job UID isolation is verified
 recruitment_launch_ready = false # separate signed-controller gate; no runtime wiring
 # [ephemeral.apply] attended = false # apply jobs under this account; see "Attended apply jobs"
-queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
+queue_ttl_minutes = 240     # notice for a ticket queued this long, once; it stays queued until 24 h; 0 = off
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`

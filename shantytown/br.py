@@ -467,6 +467,9 @@ def _select_plate(tracker, agent, seen, failures, read_ready, warn):
                     status=row.get("status", "open"),
                     assignee=row.get("assignee"), priority=_priority(row),
                     updated_at=row.get("updated_at"),
+                    # The stop drain reads these to tell a no-repo standing item
+                    # from work a job can do (job_first.no_job_reason).
+                    labels=tuple(v for v in (row.get("labels") if isinstance(row.get("labels"), list) else ()) if isinstance(v, str)),
                     revision=revision if type(revision) is int and 1 <= revision < 2**64 else None,
                     tx=tx if type(tx) is int and 0 <= tx < 2**64 else None)
     # Same rule as beads.plate: a blocked plate must name its blocker. One extra

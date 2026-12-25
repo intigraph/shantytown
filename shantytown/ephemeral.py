@@ -2786,7 +2786,8 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
     ttl = getattr(policy, "queue_ttl_minutes", 0)
     if ttl:
         late = [t for t in queued if now - (t.get("enqueued_at") or now) > ttl * 60]
-        lines.append(f"queue TTL {ttl}m: {len(late)} ticket(s) past it")
+        lines.append(f"queue notice after {ttl}m: {len(late)} ticket(s) past it "
+                     f"(notice only; the {QUEUE_TTL_S // 3600}h queue limit drops a ticket)")
     lines += host_root_lines(root, now)
     return lines + render(retained, now, recent=0) + render_tickets(queued, now)
 
@@ -2801,12 +2802,28 @@ def overdue(root, ttl_minutes: int, now: float) -> list[dict]:
             and now - (t.get("enqueued_at") or now) > ttl_minutes * 60]
 
 
-def overdue_text(t: dict, ttl_minutes: int, now: float) -> str:
+def overdue_text(t: dict, ttl_minutes: int, now: float, queue: list | None = None) -> str:
+    """The notice for a ticket past the notice time. `queue` is the queued
+    tickets in drain order, for its place and the P0/P1 tickets ahead of it.
+
+    It says NOTICE and names the real limit because the old text ("past the
+    240m queue TTL ... --stop cancels it") read as an expiry: tickets that
+    would still have launched were cancelled on it and had to be put back."""
     age = int((now - (t.get("enqueued_at") or now)) // 60)
-    return (f"Ephemeral queue ticket {t['id']} ({t['job']} on {t['item']}, requested by "
-            f"{t.get('requester')}) has waited {age}m, past the {ttl_minutes}m queue TTL. "
-            "It is still queued. `st agent spawn --pool status` shows why nothing "
-            f"launched; `st agent spawn --stop {t['id']}` cancels it.")
+    place = ""
+    if queue is not None:
+        ids = [q["id"] for q in queue]
+        if t["id"] in ids:
+            at = ids.index(t["id"])
+            urgent = sum(1 for q in queue[:at] if _priority(q) <= 1)
+            place = (f", #{at + 1} of {len(ids)} queued, with {urgent} P0/P1 "
+                     f"ticket(s) ahead of it")
+    return (f"Queue notice: ticket {t['id']} ({t['job']} on {t['item']}, requested by "
+            f"{t.get('requester')}) has waited {age}m, past the {ttl_minutes}m notice "
+            f"time. Notice only: it keeps its place{place} until the "
+            f"{QUEUE_TTL_S // 3600}h queue limit drops it. `st agent spawn --pool status` "
+            "shows why nothing launched. Cancel it only if the work is no longer "
+            f"wanted: `st agent spawn --stop {t['id']}`.")
 
 
 def report_overdue(root, administrator: str | None, ttl_minutes: int, now: float, *,
@@ -2814,13 +2831,16 @@ def report_overdue(root, administrator: str | None, ttl_minutes: int, now: float
     """Tell the administrator and the item about each overdue ticket. Marked
     reported only when a leg landed: with both legs down it stays unmarked, so
     the next sweep tries again instead of going quiet. Caller holds lock()."""
+    from .tier import QUEUE_NOTICE
     lines = []
+    queue = [q for q in tickets(root) if q.get("state") == QUEUED]
     for t in overdue(root, ttl_minutes, now):
-        text, landed, problems = overdue_text(t, ttl_minutes, now), 0, []
+        text, landed, problems = overdue_text(t, ttl_minutes, now, queue), 0, []
         if administrator:
             try:
-                persist_event(to=administrator, frm=t["id"], reason="ephemeral-queue-ttl",
-                              rose=True, item=t["item"], item_status=None, detail=text[:600],
+                # Not risen: a notice must not block a stop (tier.is_notice).
+                persist_event(to=administrator, frm=t["id"], reason=QUEUE_NOTICE,
+                              rose=False, item=t["item"], item_status=None, detail=text[:600],
                               key=f"ephemeral:{t['id']}:ttl")
                 landed += 1
             except Exception as exc:  # noqa: BLE001
@@ -2834,7 +2854,7 @@ def report_overdue(root, administrator: str | None, ttl_minutes: int, now: float
             problems.append(f"item comment NOT written ({type(exc).__name__})")
         if landed:
             _put(root, dict(t, overdue_reported_at=now))
-        lines.append(f"{t['id']} past queue TTL ({ttl_minutes}m): "
+        lines.append(f"{t['id']} past the queue notice time ({ttl_minutes}m): "
                      + ("reported" if landed else "NOT reported, retried next sweep")
                      + (f"; {'; '.join(problems)}" if problems else ""))
     return lines

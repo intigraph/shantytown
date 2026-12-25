@@ -37,7 +37,7 @@ from enum import Enum
 from typing import Callable
 
 from .ephemeral import is_ephemeral_name
-from .job_first import command
+from .job_first import command, no_job_reason
 from .tmux import shell_foreground
 from .protocols import Agent, Panes, WorkItem
 
@@ -96,11 +96,17 @@ class PrioritizedWorkflow:
     deliberate: list[Candidate] = field(default_factory=list)   # `st agent stop`ped
     unknown: list[Candidate] = field(default_factory=list)
     pool: bool = False                # the deployment declares an ephemeral pool
+    # Turn-ended agents on an item no job can do (job_first.no_job_reason).
+    # Reported, never ranked: "start a job" for a no-repo standing item is
+    # advice nobody can follow, and the measured fault was that advice once
+    # per turn of a lead.
+    standing: list[Candidate] = field(default_factory=list)
 
     def render(self) -> str:
         """The block appended into the admin's drain prompt. '' when nothing is
         actionable — an empty workflow adds no lines rather than an empty header."""
-        notes = [n for n in (self._stood_down_note(), self._deliberate_note()) if n]
+        notes = [n for n in (self._stood_down_note(), self._deliberate_note(),
+                             self._standing_note()) if n]
         if self.unknown:
             notes.append("  PLATE UNKNOWN — " + ", ".join(
                 f"{c.agent} ({c.state.value}"
@@ -139,6 +145,14 @@ class PrioritizedWorkflow:
                 f"({breakdown}). This is NOT a re-dispatch list: standing the "
                 f"fleet down is the decision. Clear `[fleet] stood_down` to resume "
                 f"dispatch.")
+
+    def _standing_note(self) -> str:
+        if not self.standing:
+            return ""
+        who = ", ".join(f"{c.agent} on {c.item.id} ({no_job_reason(c.item)})"
+                        for c in self.standing if c.item)
+        return (f"  idle on a standing item no job can do, information only: {who}. "
+                f"Nothing to start for it.")
 
     def _deliberate_note(self) -> str:
         """The agents an operator stopped, stated as FACT and never as an item.
@@ -260,7 +274,10 @@ def prioritize(candidates: list[Candidate], *,
     `pool` changes the verb, not the order: with an ephemeral pool a held item is
     started as a job, and an idle crew agent is offered lane work only.
     """
-    actionable = [c for c in candidates if _tier(c) < _OMIT]
+    standing = sorted((c for c in candidates if pool and _standing(c)),
+                      key=lambda c: c.agent)
+    noted = {id(c) for c in standing}
+    actionable = [c for c in candidates if _tier(c) < _OMIT and id(c) not in noted]
     # Reported, not ranked: a deliberate stop is a fact about the fleet, and a fact
     # does not belong on a list of things to do. `rose` still wins — see _tier.
     deliberate = sorted((c for c in candidates
@@ -275,7 +292,14 @@ def prioritize(candidates: list[Candidate], *,
              for i, c in enumerate(actionable)]
     return PrioritizedWorkflow(steps, held=held, stood_down=stood_down, pool=pool,
                                unknown=[c for c in candidates if c.plate_unknown],
-                               deliberate=deliberate)
+                               deliberate=deliberate, standing=standing)
+
+
+def _standing(c: Candidate) -> bool:
+    """A turn end on an item no job can do: nothing to start. A risen event
+    stays a decision whatever the agent holds."""
+    return (not c.rose and c.state == AgentState.TURN_ENDED
+            and c.item is not None and bool(no_job_reason(c.item)))
 
 
 _OMIT = 9

@@ -91,12 +91,12 @@ able to answer "why did my coordinator not stop?" from this list alone.
 | # | condition | verdict | why this rank |
 |---|---|---|---|
 | 0 | *(side effect, never blocks)* route + persist my own stop event upward | — | survival before any decision; a verdict must not be able to lose the event |
-| 1 | a pending event is **urgent** — a governance alert, or one that ROSE past an unreachable lead | **BLOCK**: deliver | the alert's content is "an agent is working untracked right now"; a risen event means the tier already failed once |
+| 1 | a pending event is **urgent** — a governance alert, or one that ROSE past an unreachable lead | **BLOCK**: deliver | the alert's content is "an agent is working untracked right now"; a risen event means the tier already failed once. A **notice** (a queue ticket past the notice time) is never urgent (§3.4) |
 | 2 | **Rule Zero**: free feedable workers AND dispatchable work both exist, in a state not already blocked on | **BLOCK** once: dispatch | there is work to hand out. Sleeping through this is the stall the gate exists to prevent, and it OVERRIDES hibernate. Dispatchable leaves out items the rank 2a holdings hold (§3.1); the block gives the count, the first five item ids by priority and rank, and the command that lists the rest, never the board. It blocks once per state (§3.3). With a job pool and no free slot after this host's queue, a worker that reports to another lead is that lead's to feed and is not counted |
 | 2a | **P0 plate**: a ready P0 nobody is working on, or one whose job holdings are UNKNOWN, AND capacity to start it, in a state not already blocked on | **BLOCK** once: start, or re-rank or record a real blocker; milestone CI/review waits stay in_progress and say why | Rule Zero for the administrator's own plate and for ephemeral slots (§3.1). Yields to stood-down and over-capacity; overrides hibernate out loud |
 | 2b | **directive not followed**: the last `st fleet tend` evaluation has a FAIL or UNKNOWN directive, in evidence not already blocked on | **BLOCK** once: `DIRECTIVE NOT FOLLOWED: <key> "<excerpt>" \| evidence: … \| do: …` | the operator's standing instructions, checked (§3.2). Reads tend's record, never re-measures. Yields to stood-down and over-capacity |
 | 3 | **hibernate** declines (policy on, schedule not elapsed) | **ALLOW**, loudly | nothing to dispatch and nothing urgent: quiet is correct. Says how many events stay pending |
-| 4 | a **deliverable** pending event (sender not mid-flight) | **BLOCK**: deliver | the ordinary drain |
+| 4 | a **deliverable** pending event (sender not mid-flight, not a notice, not a quiet turn end) | **BLOCK**: deliver | the ordinary drain (§3.4) |
 | 5 | idle because a **usage-governor tier** holds the whole queue | **ALLOW**, loudly | idle is the CORRECT state under an engaged floor — and indistinguishable from a broken feeder unless something says so |
 | 6 | otherwise | **ALLOW** | |
 
@@ -110,6 +110,33 @@ for the coordinator to stop hearing from its crew. And rank 2's `dispatchable`
 now means *passes the governor's priority floor* — computed by the governor's own
 `Verdict.admits`, the resolver `st go` gates on, so the gate can no longer demand
 a dispatch that dispatch will refuse.
+
+### 3.4 Turn ends and notices that are no reason to block
+
+Measured on one host in one day: every turn a lead ended on its standing item
+(labelled `no-repo`, never closes) blocked the administrator with "start a job
+for ITEM", with the job pool full each time. The advice could only start a job
+that cannot finish. Three rules, all read at the stop:
+
+- **No job can do the held item.** The item is labelled `no-repo`, or its labels
+  name no repository (`repo:` or `project:`). A stop whose sender holds that same
+  item now is consumed without a block. When a block happens anyway, the drain
+  tags the agent "idle on its standing item, no job can do it" and the workflow
+  lists it as information, never as "start a job". Labels that were not read are
+  no evidence: the old advice stands.
+- **A lead between two turns.** A lead's ordinary turn end younger than 15
+  minutes, with its plate unchanged since the stop, does not block, unless it
+  holds an item a job could start in a free slot now. 15 is the idle time the
+  `idle-with-ready` directive check already uses
+  (`directive_compliance.BUILTIN_DEFAULTS`). The event stays pending: older and
+  still idle, it blocks as before; busy again, it is consumed as obsolete.
+- **Notices.** A queue ticket past `[ephemeral] queue_ttl_minutes` is a notice
+  (`tier.is_notice`). It blocks nothing by itself, rides the next block and is
+  shown there once, under "Notices", never as "decide". A ticket dropped at the
+  24 hour limit is reported as before.
+
+An idle worker whose lead is on this host is that lead's to feed: the
+administrator's workflow leaves it out and the lead's drain lists it.
 
 ### 3.3 Rank 2 — one short block per state
 

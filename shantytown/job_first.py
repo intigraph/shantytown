@@ -29,6 +29,28 @@ def pool(root) -> bool:
     return not error and cfg.ephemeral.declared and cfg.ephemeral.max_agents > 0
 
 
+def no_job_reason(item) -> str:
+    """Why no task job can do `item` (a WorkItem or a board row), or "".
+
+    Measured: a lead's standing item (its duty: keep the pool full, own job
+    results) carries `no-repo` and never closes, and every turn the lead ended
+    on it blocked the administrator with "start a job for ITEM". A job needs a
+    repository, so the advice could only start a job that cannot finish.
+
+    "" also when the labels were not read: an empty label set is no evidence,
+    and a stop that used to say "start a job" keeps saying it."""
+    labels = item.get("labels") if isinstance(item, dict) else getattr(item, "labels", ())
+    labels = [v.strip().lower() for v in (labels or ()) if isinstance(v, str) and v.strip()]
+    if not labels:
+        return ""
+    if "no-repo" in labels:
+        return "labelled no-repo"
+    if not any(v.split(":", 1)[1].strip() for v in labels
+               if v.startswith(("repo:", "project:"))):
+        return "names no repository"
+    return ""
+
+
 def apply_ready(root) -> bool:
     """May this deployment start an apply job? Spawn refuses one unless unattended
     jobs are on and their UID is declared ready. An omitted `unattended` inherits
