@@ -13,6 +13,10 @@ complete open listing that the new-seeds sweep reads on every tend pass anyway. 
 item missing from a listing taken after the failed start is closed. An item no
 listing has covered yet is shown with its state UNKNOWN, never dropped.
 
+A lost REVIEW is different: merging the pull request closes the item, and that is how a
+queued review came to be dropped with nobody told that the change went in unread. So a
+closed item settles a lost task but never a lost review.
+
 Only what st recorded can be found. A spawn refused at the prompt of whoever typed it
 leaves no ticket and no job, and that caller has the refusal in hand.
 """
@@ -23,14 +27,18 @@ import os
 import re
 import shlex
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import ephemeral as eph
 from .job_evidence import NEVER_RAN
 
+#: The class of a review that never ran although its item is closed.
+UNREVIEWED = "merged-without-review"
 #: Metric label values: a small fixed set, never text from a refusal.
-CLASSES = ("approved-head", "done-head", "red-base", "limit", "crash", "expired", "other")
+CLASSES = ("approved-head", "done-head", "red-base", "limit", "crash", "expired", "other",
+           UNREVIEWED)
 PRIORITIES = ("0", "1", "2", "3", "4", "unknown")
 #: Job endings that mean the agent never got to work or its process went away.
 _CRASHED = ("launch failed", "launch stalled", "died")
@@ -40,12 +48,16 @@ _HANDED_ON = ("launch requeued", "retried")
 QUIET_AFTER_JOB_S = 4 * 3600
 #: Past this age the board copy no longer proves that priority work is silent.
 BOARD_STALE_S = 3600
-#: Lines one stop notice may carry; the rest are counted.
-NOTICE_LINES = 10
+#: Lost starts one stop notice names; its first line counts them all.
+NOTICE_NEWEST = 5
 #: How long a shown notice excuses the stop that answers it.
 ANSWER_S = 1800
-#: What a holder writes at the start of a comment line to end a lost start.
-_SOLVED = re.compile(r"^\s*(parked|done by hand)\s*:\s*(\S.*)$", re.IGNORECASE | re.MULTILINE)
+#: What a holder writes at the start of a comment line to end a lost start. A crew
+#: signature, a name and a time, may stand before it. The reason needs a word in it.
+_SOLVED = re.compile(
+    r"(?:[A-Za-z][\w-]*,? (?=\d)(?:\d{4}-\d\d-\d\d)?[T ]?(?:\d\d:\d\d(?::\d\d)?)? ?(?:Z|UTC)?[.:,] +)?"
+    r"(parked|done by hand)[ \t]*:[ \t]*(.*\w.*)", re.IGNORECASE)
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _BOARD_KEYS = ("status", "priority", "labels", "defer_until", "issue_type", "title",
                "parent", "dependency_count", "open_blockers", "blocked_by")
 
@@ -120,7 +132,21 @@ def _override(reason: str) -> str:
     return ""
 
 
-def _from_ticket(ticket: dict, path: Path) -> dict | None:
+def _review(rec: dict) -> dict:
+    """What a lost start must remember to be known as a lost review later."""
+    if rec.get("job") != "review":
+        return {}
+    return {"pull": f"{rec['repo']}#{rec['pr']}" if rec.get("repo") and rec.get("pr") else None,
+            "head": rec.get("head")}
+
+
+def _about(rec: dict) -> set:
+    """The names a review is found by: its pull request, and its item for a lost review
+    whose pull request is not known."""
+    return {_review(rec).get("pull"), rec.get("item")} - {None}
+
+
+def _from_ticket(ticket: dict, path: Path) -> dict:
     at = _number(ticket.get("dropped_at"))
     if at is None or not ticket.get("item"):
         raise ValueError("dropped ticket without its time or item")
@@ -134,7 +160,7 @@ def _from_ticket(ticket: dict, path: Path) -> dict | None:
     return {"item": str(ticket["item"]), "at": at, "job": ticket.get("job"),
             "class": classify(reason, crashed=bool(ticket.get("lost"))), "reason": reason,
             "requester": ticket.get("requester"), "priority": ticket.get("priority"),
-            "source": ticket.get("id"), "start": start}
+            "source": ticket.get("id"), "start": start, **_review(ticket)}
 
 
 def _from_job(rec: dict, at: float) -> dict:
@@ -145,7 +171,20 @@ def _from_job(rec: dict, at: float) -> dict:
             "class": classify(reason, crashed=result.get("cause") in _CRASHED),
             "reason": reason, "requester": rec.get("spawned_by"), "priority": None,
             "source": rec["name"], "start": (f"st agent spawn --retry {rec['name']}" if again
-                                             else _start_command(rec) + _override(reason))}
+                                             else _start_command(rec) + _override(reason)),
+            **_review(rec)}
+
+
+def _from_grant(found: dict) -> dict:
+    """A launch that left only its grant. The grant does not hold the request, so there
+    is no command to copy, and the line says that instead of guessing one."""
+    kind = next((k for k in ("task", "review", "triage", "merge", "apply")
+                 if eph.is_job_name(found["name"], k)), None)
+    return {"item": found["item"], "at": found["at"], "job": kind, "class": "crash",
+            "reason": f"{found['name']} left only a grant, no job record or ticket",
+            "requester": None, "priority": None, "source": found["name"],
+            "start": "UNKNOWN, the request was not kept; spawn the job again by hand",
+            **_review({"job": kind})}
 
 
 # --- the item facts, copied from a read st makes anyway ------------------------
@@ -195,13 +234,29 @@ def _parked(row: dict, now: float) -> bool:
 
 # --- a holder says it is settled ------------------------------------------------
 
+def _settling_line(body: str) -> re.Match | None:
+    """The first line that settles. A line in a code block or a quote is somebody showing
+    the words, not saying them; an indented line can be either, so it does not count."""
+    fence = ""
+    for text in body.splitlines():
+        mark = _FENCE.fullmatch(text)
+        if fence:
+            if mark and mark[1].startswith(fence) and not mark[2].strip():
+                fence = ""
+        elif mark and not (mark[1][0] == "`" and "`" in mark[2]):    # that is inline code
+            fence = mark[1]
+        elif found := _SOLVED.fullmatch(text):
+            return found
+    return None
+
+
 def note_comment(root, item: str, body: str, *, actor: str | None, now=None) -> bool:
     """A holder's `PARKED: why` or `DONE BY HAND: why` line ends the lost start.
 
     Called by st's own comment verb after the comment is on the item, so the reason is
     there to read and st needs no tracker read to learn of it. A job cannot say this:
     its text is a report, and a report that quotes the line must settle nothing."""
-    found = _SOLVED.search(body or "")
+    found = _settling_line(body or "")
     if (not found or not eph._ITEM.fullmatch(item) or eph.is_ephemeral_name(actor)
             or not eph.ledger_dir(root).is_dir()):
         return False
@@ -257,18 +312,26 @@ def evaluate(root, *, now=None) -> dict:
     unknown: list[str] = []
     kept = list(eph.kept_tickets(root, unreadable=unknown).values())
     held = {i for where, ticket in kept if where == "queued" for i in _items(ticket)}
+    reviewing: set[str] = set()             # pull requests a review waits for or works on
     unreadable: list[str] = []
     jobs = eph.records(root, unreadable=unreadable)
     unknown += unreadable
 
     failed: dict[str, dict] = {}
+    reviews: dict[str, dict] = {}           # pull request, or item -> newest lost review
     def failure(row):
-        if "already has a task job" in row["reason"]:
+        if re.search("already has a (task job|review)", row["reason"]):
             return             # refused because the work was running: nothing was lost
+        if row["job"] == "review" and row["at"] > reviews.get(_key(row), {"at": -1})["at"]:
+            reviews[_key(row)] = row
+        if row.get("closed"):
+            return                       # the item is over; only its review is not
         if row["item"] not in failed or row["at"] > failed[row["item"]]["at"]:
             failed[row["item"]] = row
     settled: dict[str, float] = {}          # item -> when somebody last decided about it
     for where, ticket in kept:
+        if where == "queued" and ticket.get("job") == "review":
+            reviewing.update(_about(ticket))
         if where == "cancelled":                              # taken out on purpose
             at = _number(ticket.get("cancelled_at"))
             for item in _items(ticket) if at is not None else ():
@@ -285,16 +348,26 @@ def evaluate(root, *, now=None) -> dict:
             continue
         if re.match(r"item \S+ is closed", row["reason"]):
             settled[row["item"]] = max(settled.get(row["item"], 0), row["at"])
-        else:
-            failure(row)
+            row["closed"] = True
+        failure(row)
 
     ran: dict[str, tuple[float, float]] = {}                  # item -> last start, last end
+    verdicts: dict[str, list] = {}      # pull request, or item -> (reviewed head, start)
     from_jobs = []
+    def verdict(rec):
+        result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        if (rec.get("job") == "review" and result.get("cause") == "report"
+                and result.get("verdict") in ("approve", "request-changes")):
+            for key in _about(rec):
+                verdicts.setdefault(key, []).append(
+                    (rec.get("head"), _number(rec.get("spawned_at")) or 0.0))
     def job(rec):
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
         cause = result.get("cause")
         if rec.get("state") != eph.DONE:
             held.update(_items(rec))
+            if rec.get("job") == "review":
+                reviewing.update(_about(rec))
         elif cause in (*NEVER_RAN, *_CRASHED):
             at = _number(rec.get("ended_at")) or _number(rec.get("spawned_at"))
             if at is None or not rec.get("item"):
@@ -310,49 +383,96 @@ def evaluate(root, *, now=None) -> dict:
                 ran[item] = (max(was[0], began), max(was[1], ended))
     for rec in jobs:
         job(rec)
-    seen = {row["source"] for row in from_jobs}
+        verdict(rec)
+    for found in eph.lost_launches(root, now, jobs=jobs):
+        if isinstance(found["item"], str) and found["item"]:
+            from_jobs.append(_from_grant(found))
+            failure(from_jobs[-1])
+        else:
+            unknown.append(found["name"])
+    seen = {row["source"]: row for row in from_jobs}
     for row in _previous(root, unknown):
         if row["source"] not in seen:
             from_jobs.append(row)
             failure(row)
+        elif seen[row["source"]]["priority"] is None:
+            seen[row["source"]]["priority"] = row["priority"]     # its item may be closed now
     remote, reports, unread_hosts = _peers(root, now)
     for _host, row in remote:
         held.update({row["item"], *(row.get("members") or ())})
     for _host, row in reports:
         was = ran.get(row["item"], (0.0, 0.0))
         ran[row["item"]] = (max(was[0], row["ended_at"]), max(was[1], row["ended_at"]))
-    # Archived jobs can only matter as a LATER run of an item that has a failed start.
+    # Archived jobs can only matter as a LATER run of an item that has a failed start,
+    # or as the verdict on a pull request whose review was lost.
     first = {item: row["at"] for item, row in failed.items()}
-    for rec in archived_records(root, lambda r: r.get("item") in first
-                                and (r.get("spawned_at") or 0) > first[r["item"]]):
-        job(rec)
+    def later(rec):
+        return rec.get("item") in first and (rec.get("spawned_at") or 0) > first[rec["item"]]
+    def reviewed(rec):
+        return rec.get("job") == "review" and not reviews.keys().isdisjoint(_about(rec))
+    for rec in archived_records(root, lambda r: later(r) or reviewed(r)):
+        if later(rec):
+            job(rec)
+        verdict(rec)
 
     board_at, board = _board(root, unknown)
+    def closed(row):
+        """A listing newer than the failed start lacks the item, or says it is closed."""
+        facts = board.get(row["item"])
+        return (facts.get("status") in eph.CLOSED_STATUSES if facts is not None
+                else board_at is not None and board_at > row["at"])
+    for row in (*failed.values(), *reviews.values()):
+        row["priority"] = board.get(row["item"], {}).get("priority", row["priority"])
     lost = []
     for item, row in failed.items():
         if (item in held or ran.get(item, (0.0, 0.0))[0] > row["at"]
                 or max(settled.get(item, 0), _solved_at(root, item, unknown)) >= row["at"]):
             continue
         facts = board.get(item)
-        if facts is None and board_at is not None and board_at > row["at"]:
-            continue                                          # closed
-        if facts is not None and (facts.get("status") in eph.CLOSED_STATUSES
-                                  or _parked(facts, now)):
+        if closed(row) or (facts is not None and _parked(facts, now)):
             continue
-        lost.append(dict(row, priority=(facts or {}).get("priority", row["priority"]),
-                         state="open" if facts is not None else "unknown"))
+        lost.append(dict(row, state="open" if facts is not None else "unknown"))
+    # While its item is open, a lost review is one more failed start of that item. Once
+    # the item is closed nothing starts it again, so only a verdict or a holder ends it.
+    unread = {key: row for key, row in reviews.items() if key not in reviewing
+              and not _has_verdict(row, verdicts.get(key, ()))
+              and _solved_at(root, row["item"], unknown) < row["at"]}
+    for row in unread.values():
+        if row.get("closed") or closed(row):
+            start = row["start"]
+            if "--ephemeral" in start and "--despite-blocker" not in start:
+                start += " --despite-blocker 'WHY'"     # a closed item refuses without it
+            lost.append(dict(row, state="closed", start=start, **{"class": UNREVIEWED}))
     lost.sort(key=lambda r: (_priority(r["priority"]), r["at"], r["item"]))
-    silent, unread = (None, None)
+    silent, unseen = (None, None)
     if board_at is not None and now - board_at <= BOARD_STALE_S:
         skip = held | {r["item"] for r in lost} | {
             i for i, (_, ended) in ran.items() if now - ended < QUIET_AFTER_JOB_S}
-        silent, unread = _silent(root, board, skip, now, unknown)
+        silent, unseen = _silent(root, board, skip, now, unknown)
     return {"at": now, "board_at": board_at, "lost": lost, "silent": silent,
-            "silent_unread": unread, "unknown": sorted(set(unknown)), "hosts_unread": unread_hosts,
-            "carried": [r for r in from_jobs if failed.get(r["item"]) is r
-                        and ran.get(r["item"], (0.0, 0.0))[0] <= r["at"]
-                        and not (board_at is not None and board_at > r["at"]
-                                 and r["item"] not in board)]}
+            "silent_unread": unseen, "unknown": sorted(set(unknown)), "hosts_unread": unread_hosts,
+            "carried": [r for r in from_jobs
+                        if (r["job"] == "review" and unread.get(_key(r)) is r)
+                        or (failed.get(r["item"]) is r
+                            and ran.get(r["item"], (0.0, 0.0))[0] <= r["at"] and not closed(r))]}
+
+
+def _key(row: dict) -> str:
+    """What a lost review is about: its pull request, or its item when that is not known."""
+    return row.get("pull") or row["item"]
+
+
+def _has_verdict(row: dict, verdicts) -> bool:
+    """Somebody reviewed what this lost review was to read.
+
+    A verdict on the same head counts whenever it was given. When the item was already
+    closed, the head it was closed at is the merged one, so a verdict on another head
+    says nothing about the merge. Otherwise the head was still moving, and a review that
+    started later read the newer one."""
+    head = row.get("head")
+    return any((bool(head) and seen == head)
+               or (began > row["at"] and not (row.get("closed") and head))
+               for seen, began in verdicts)
 
 
 def _peers(root, now) -> tuple[list, list, list]:
@@ -404,6 +524,10 @@ def _priority(value) -> str:
     return str(value) if type(value) is int and 0 <= value <= 4 else "unknown"
 
 
+def _p(value) -> str:
+    return "P" + _priority(value).replace("unknown", "?")
+
+
 def _age(seconds: float) -> str:
     minutes = int(max(0, seconds) // 60)
     return f"{minutes}m" if minutes < 120 else f"{minutes // 60}h"
@@ -411,10 +535,13 @@ def _age(seconds: float) -> str:
 
 def line(row: dict, now: float) -> str:
     """One line per lost start, with the one command that starts it again."""
-    priority = _priority(row["priority"])
     reason = " ".join(row["reason"].split()).removeprefix("launch refused: ")
-    return (f"{row['item']}  LOST START  P{'?' if priority == 'unknown' else priority}  "
-            f"{row.get('job') or '?'}  {_age(now - row['at'])} ago  {row['class']}: "
+    what = row["class"]
+    if what == UNREVIEWED:
+        what = (f"merged without review, {row.get('pull') or 'pull request UNKNOWN'}"
+                + (f" at {row['head'][:12]}" if row.get("head") else ""))
+    return (f"{row['item']}  LOST START  {_p(row['priority'])}  "
+            f"{row.get('job') or '?'}  {_age(now - row['at'])} ago  {what}: "
             f"{reason[:140]}{'...' if len(reason) > 140 else ''}"
             + ("  [item state UNKNOWN]" if row["state"] == "unknown" else "")
             + f"  start again: {row['start']}")
@@ -434,15 +561,20 @@ def render(result: dict) -> list[str]:
     if lines and result["hosts_unread"]:
         lines.append("jobs on other host(s) UNKNOWN: " + ", ".join(result["hosts_unread"]))
     if result["unknown"]:
-        shown = ", ".join(result["unknown"][:5])
-        more = len(result["unknown"]) - 5
-        lines.append(f"lost starts UNKNOWN: {len(result['unknown'])} record(s) did not read: "
-                     f"{shown}{f' +{more} more' if more > 0 else ''}")
+        lines.append(unknown_line(result["unknown"]))
     return lines
 
 
-SETTLE = ("A lost start stays until its item has a later job or is closed or parked. Settled "
-          "without a job: `st work item comment ITEM --file F` with a line `PARKED: why` or "
+def unknown_line(names: list) -> str:
+    """One line for every record that did not read."""
+    more = len(names) - 5
+    return (f"lost starts UNKNOWN: {len(names)} record(s) did not read: "
+            f"{', '.join(names[:5])}{f' +{more} more' if more > 0 else ''}")
+
+
+SETTLE = ("A lost start stays until its item has a later job or is closed or parked; one that is "
+          "merged without review, until a review verdict at the merged head. Settled without a "
+          "job: `st work item comment ITEM --file F` with a line `PARKED: why` or "
           "`DONE BY HAND: why`.")
 
 
@@ -480,63 +612,76 @@ def metrics(root, *, now=None) -> str:
 
 # --- every stop, until it is solved --------------------------------------------------
 
-def notice(root, me: str, *, administrator: bool, now=None) -> str:
-    """What `me` is told at this stop, or "".
+def notice(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
+    """(what `me` is told at this stop, what st could not read), each "" when there is none.
+
+    Only the first may hold a stop. Nobody can solve a record that does not read by
+    taking a turn, so the second is a line and a metric, and never a reason to block.
 
     The administrator, who schedules the jobs, sees every lost start; anyone else sees
     those they asked for. The last tend evaluation only says whether to look: the
     lines come from a new one, so work started since then is not reported as lost."""
     if eph.is_ephemeral_name(me):
-        return ""
+        return "", ""
+    def mine(result):
+        return [r for r in result["lost"] if administrator or r.get("requester") == me]
     try:
         last = json.loads((directory(root) / "latest.json").read_text())
-        mine = [r for r in last["lost"] if administrator or r.get("requester") == me]
-        if not mine and not (administrator and last["unknown"]):
-            return ""
+        if not mine(last) and not last["unknown"]:
+            return "", ""
+        if not mine(last) and not administrator:
+            return "", unknown_line(last["unknown"])
     except FileNotFoundError:
-        return ""
-    except (OSError, ValueError, KeyError, TypeError):
-        if not administrator:
-            return ""
+        return "", ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass                              # the new evaluation names it as unknown
     result = evaluate(root, now=now)
-    rows = [r for r in result["lost"] if administrator or r.get("requester") == me]
-    unknown = result["unknown"] if administrator else []
-    if not rows and not unknown:
-        return ""
-    lines = [line(row, result["at"]) for row in rows[:NOTICE_LINES]]
-    if len(rows) > NOTICE_LINES:
-        lines.append(f"+{len(rows) - NOTICE_LINES} more: `st agent spawn --list`")
-    if rows:
-        lines.append(SETTLE)
-    if unknown:
-        lines.append(f"lost starts UNKNOWN: {len(unknown)} record(s) did not read; "
-                     "`st agent spawn --list` names them")
+    rows = mine(result)
+    unread = unknown_line(result["unknown"]) if result["unknown"] else ""
+    if not rows:
+        return "", unread
+    # One line with the counts, then the newest urgent ones. The first day found dozens
+    # of old cases, and a wall of lines at every stop is what people learn to skip.
+    counts = Counter(_p(row["priority"]) for row in rows)
+    head = (f"LOST STARTS, shown at every stop until solved: {len(rows)} ("
+            + ", ".join(f"{p} {n}" for p, n in sorted(counts.items())) + ")")
     if administrator and result["silent"]:
-        lines.append(f"{len(result['silent'])} P0/P1 directive item(s) are silent: "
-                     "`st agent spawn --list`")
-    return "LOST STARTS, shown at every stop until solved:\n" + "\n".join(lines)
+        head += f"; {len(result['silent'])} silent P0/P1 directive item(s)"
+    urgent = sorted((r for r in rows if r["priority"] in (0, 1)), key=lambda r: -r["at"])
+    lines = [head + ". The full list and how to settle one: `st agent spawn --list`"]
+    lines += [line(row, result["at"]) for row in urgent[:NOTICE_NEWEST]]
+    return "\n".join(lines + [unread] * bool(unread)), unread
 
 
-def at_stop(root, me: str, *, administrator: bool, now=None) -> str:
-    """notice(), except at the stop that only answers the last one.
+def at_stop(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
+    """notice(), without its first part at the stop that only answers the last one.
 
     A blocked stop makes the agent take a turn and stop again. Blocking that stop too
     would never let it rest. The harness's own marker for this cannot be used: one
-    harness always reports it as false. So a notice excuses exactly the next stop."""
+    harness always reports it as false. So a notice excuses exactly the next stop. The
+    caller says with told() that the agent was really shown it."""
     now = time.time() if now is None else now
     if eph.is_ephemeral_name(me) or not eph._ITEM.fullmatch(me):
-        return ""
-    marker = directory(root) / "told" / me
+        return "", ""
+    marker = _marker(root, me)
     try:
-        told = marker.stat().st_mtime
+        told_at = marker.stat().st_mtime
         marker.unlink()
-        if 0 <= now - told <= ANSWER_S:
-            return ""
+        if 0 <= now - told_at <= ANSWER_S:
+            return "", ""
     except FileNotFoundError:
         pass
-    text = notice(root, me, administrator=administrator, now=now)
-    if text:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.touch()
-        os.utime(marker, (now, now))
-    return text
+    return notice(root, me, administrator=administrator, now=now)
+
+
+def told(root, me: str, *, now=None) -> None:
+    """`me` was shown the notice, so its next stop is the answer and may end the turn."""
+    now = time.time() if now is None else now
+    marker = _marker(root, me)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    os.utime(marker, (now, now))
+
+
+def _marker(root, me: str) -> Path:
+    return directory(root) / "told" / me

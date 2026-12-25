@@ -2175,13 +2175,16 @@ def kept_tickets(root, *, unreadable: list | None = None) -> dict[str, tuple[str
     return out
 
 
-def lost_launches(root, now: float) -> list[dict]:
+def lost_launches(root, now: float, *, jobs: list | None = None) -> list[dict]:
     """Launches of the last day that left a grant and nothing else.
 
     The grant names the job and its item but not the request, so nobody can tell
     what to queue again: these are UNKNOWN, to report and never to relaunch. A
     grant whose work went on is not one of them: the item then has a ticket, a
-    dropped or cancelled one, or a job from that launch or a later one."""
+    dropped or cancelled one, or a job from that launch or a later one.
+
+    `jobs`: the hot records, from a caller that has just read them. Reading them again
+    was most of the time that a stop took."""
     found = []
     try:
         with os.scandir(ledger_dir(root)) as entries:
@@ -2195,6 +2198,7 @@ def lost_launches(root, now: float) -> list[dict]:
             if not LAUNCH_GRACE_S < now - at <= DROPPED_VISIBLE_S or _path(root, name).exists():
                 continue
             item = json.loads(grant.read_text()).get("item")
+            item = item if isinstance(item, str) else None
         except FileNotFoundError:
             continue
         except (OSError, ValueError, AttributeError):
@@ -2208,13 +2212,20 @@ def lost_launches(root, now: float) -> list[dict]:
             kept.append(json.loads(p.read_text()))
         except (OSError, ValueError):
             continue
-    jobs = records(root, include_archive=True, where=lambda row: row.get("name") in
-                   {f["name"] for f in found})
+    from .ephemeral_archive import archived_records
+    names = {f["name"] for f in found}
+    jobs = [*(records(root) if jobs is None else jobs),
+            *archived_records(root, lambda row: row.get("name") in names)]
+    # Indexed once: hundreds of grants against thousands of jobs, at every stop.
+    job_names, last_start = {r.get("name") for r in jobs}, {}
+    for r in jobs:
+        for item in (r.get("item"), *r.get("bound_members", ())):
+            last_start[item] = max(last_start.get(item, 0), r.get("spawned_at") or 0)
+    ticketed = {item for t in kept for item in (t.get("item"), *t.get("bound_members", ()))}
     def carried(f):
         # The grant is written minutes after the reservation that dates the job.
-        return any(r["name"] == f["name"] or f["item"] in (r.get("item"), *r.get("bound_members", ()))
-                   and (r.get("spawned_at") or 0) >= f["at"] - LAUNCH_GRACE_S for r in jobs) or any(
-                       f["item"] in (t.get("item"), *t.get("bound_members", ())) for t in kept)
+        return (f["name"] in job_names or f["item"] in ticketed
+                or last_start.get(f["item"], float("-inf")) >= f["at"] - LAUNCH_GRACE_S)
     return [f for f in sorted(found, key=lambda f: f["at"]) if not carried(f)]
 
 

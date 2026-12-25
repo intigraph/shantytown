@@ -80,7 +80,7 @@ def test_the_missed_case_shows_in_one_pass_and_goes_when_the_work_starts_again(r
     text = ls.metrics(root, now=NOW + 60)
     assert 'st_eph_lost_starts{priority="0",reason="approved-head"} 0\n' in text
     assert 'st_eph_lost_start_oldest_age_seconds{priority="0"} 0\n' in text
-    assert ls.notice(root, "boss", administrator=True, now=NOW + 60) == ""
+    assert ls.notice(root, "boss", administrator=True, now=NOW + 60) == ("", "")
 
 
 # --- reason classes ----------------------------------------------------------------
@@ -183,9 +183,191 @@ def test_a_waiting_ticket_solves_it_and_a_cancelled_one_is_a_decision(root):
     assert lost(root) == []
 
 
-def test_a_start_refused_because_the_work_was_running_lost_nothing(root):
-    drop(root, reason="launch refused: it-1 already has a task job on another host: h2 q-1 (live)")
+@pytest.mark.parametrize("what", ["task job on another host: h2 q-1 (live)",
+                                  "review of o/n#7 at this head: eph-review-abc123"])
+def test_a_start_refused_because_the_work_was_running_lost_nothing(root, what):
+    drop(root, reason=f"launch refused: it-1 already has a {what}")
     assert lost(root) == []
+
+
+def test_a_ticket_dropped_for_a_closed_item_is_no_lost_task(root):
+    """No board copy here: the drop itself says that the item is closed."""
+    drop(root, at=NOW - 2 * HOUR, reason="item it-1 is closed", n=2)
+    assert lost(root) == []
+    drop(root, at=NOW - 3 * HOUR)                      # an older failure went with it
+    assert lost(root) == []
+    drop(root, at=NOW - HOUR, n=3)                     # reopened, and refused again
+    assert lost(root) == ["it-1"]
+
+
+def test_an_alerts_ticket_and_job_are_left_to_their_own_replay(root):
+    from shantytown.investigate_alert import SOURCE
+    drop(root, source=SOURCE)
+    job(root, "it-2", job="triage", source=SOURCE, **ended("launch failed", "x"))
+    assert lost(root) == []
+    drop(root, n=2)
+    assert lost(root) == ["it-1"]
+
+
+@pytest.mark.parametrize("how", ["ticket", "live job", "ended job"])
+def test_a_job_for_several_items_solves_each_of_them(root, how):
+    drop(root, "it-2")
+    assert lost(root) == ["it-2"]
+    if how == "ticket":
+        row = {"id": "q-00000000000b", "job": "task", "item": "it-1", "state": "queued",
+               "bound_members": ["it-1", "it-2"]}
+        (eph.queue_dir(root) / f"{row['id']}.json").write_text(json.dumps(row))
+    else:
+        job(root, "it-1", bound_members=["it-1", "it-2"],
+            **(ended("report", verdict="done") if how == "ended job" else {}))
+    assert lost(root) == []
+
+
+# --- a change that was merged unread ------------------------------------------------------
+
+HEAD, OTHER = "a" * 40, "b" * 40
+
+
+def closed_review(root, head=HEAD, at=NOW - 2 * HOUR, **extra):
+    """A review waited, its own pull request merged, and the merge closed the item."""
+    drop(root, at=at, reason="item it-1 is closed", job="review", head=head, **extra)
+    board(root, {"id": "it-9"})
+
+
+def verdict(root, head, spawned, say="approve", pr=7, **extra):
+    job(root, name="eph-review-abc123", spawned=spawned, job="review", repo="o/n", pr=pr,
+        head=head, **{**ended("report", "read it", spawned + 60, say), **extra})
+
+
+def test_a_review_dropped_by_the_merge_of_its_own_pull_request_is_shown(root):
+    closed_review(root)
+    result = ls.evaluate(root, now=NOW)
+    (row,) = result["lost"]
+    assert (row["class"], row["state"], row["priority"]) == ("merged-without-review", "closed", 0)
+    line = ls.line(row, NOW)
+    assert line.startswith("it-1  LOST START  P0  review  2h ago  "
+                           "merged without review, o/n#7 at aaaaaaaaaaaa: item it-1 is closed")
+    assert "--head " + HEAD in line and line.endswith("--despite-blocker 'WHY'")
+    assert ('st_eph_lost_starts{priority="0",reason="merged-without-review"} 1\n'
+            in ls.metrics(root, now=NOW))
+    assert "merged without review, o/n#7" in ls.notice(root, "lead1", administrator=False, now=NOW)[0]
+
+
+@pytest.mark.parametrize("ticket_head, head, spawned, say, solved", [
+    (HEAD, HEAD, NOW - HOUR, "approve", True),
+    (HEAD, HEAD, NOW - HOUR, "request-changes", True),
+    (HEAD, HEAD, NOW - 5 * HOUR, "approve", True),          # read before the merge
+    (HEAD, OTHER, NOW - HOUR, "approve", False),
+    (HEAD, None, NOW - HOUR, "approve", False),             # which head it read is UNKNOWN
+    (HEAD, HEAD, NOW - HOUR, "blocked", False),
+    (None, OTHER, NOW - 5 * HOUR, "approve", False),        # the head may have moved since
+    (None, OTHER, NOW - HOUR, "approve", True)])            # a merged head moves no more
+def test_only_a_verdict_at_the_merged_head_settles_a_lost_review(
+        root, ticket_head, head, spawned, say, solved):
+    closed_review(root, ticket_head)
+    verdict(root, head, spawned, say)
+    assert lost(root) == ([] if solved else ["it-1"])
+
+
+def test_no_other_event_on_the_item_settles_a_lost_review(root):
+    closed_review(root)
+    verdict(root, HEAD, NOW - HOUR, pr=8)
+    job(root, spawned=NOW - HOUR, **ended("report", verdict="done"))
+    job(root, name="eph-task-def456", spawned=NOW - HOUR)
+    eph.cancel(root, _queued(root, n=5), "lead1", NOW)
+    assert lost(root) == ["it-1"]
+
+
+def _queued(root, n, **extra):
+    row = {"id": f"q-{n:012x}", "job": "task", "item": "it-1", "state": "queued", **extra}
+    (eph.queue_dir(root) / f"{row['id']}.json").write_text(json.dumps(row))
+    return row["id"]
+
+
+def test_a_waiting_or_running_review_of_that_pull_request_solves_it(root):
+    closed_review(root)
+    tid = _queued(root, 5, job="review", repo="o/n", pr=7)
+    assert lost(root) == []
+    (eph.queue_dir(root) / f"{tid}.json").unlink()
+    verdict(root, HEAD, NOW, state=eph.LIVE)
+    assert lost(root) == []
+
+
+def test_an_archived_verdict_settles_a_lost_review(root):
+    from shantytown.ephemeral_archive import append_index, archive_dir
+    closed_review(root)
+    verdict(root, HEAD, NOW - 60 * HOUR)
+    path = eph.ledger_dir(root) / "eph-review-abc123.json"
+    month = archive_dir(root) / "2026-09"
+    month.mkdir(parents=True)
+    append_index(root, json.loads(path.read_text()), "2026-09")
+    path.rename(month / path.name)
+    assert lost(root) == []
+
+
+@pytest.mark.parametrize("body", ["PARKED: a typo fix", "DONE BY HAND: read the diff"])
+def test_a_holder_settles_a_lost_review(root, body):
+    closed_review(root)
+    assert ls.note_comment(root, "it-1", body, actor="lead1", now=NOW - HOUR)
+    assert lost(root) == []
+
+
+def test_a_crashed_review_is_lost_for_good_once_its_item_closes(root):
+    """While the item is open a later job is the answer. Closing it is not a review."""
+    board(root, {"id": "it-1", "priority": 1}, at=NOW - 2 * HOUR + 60)
+    job(root, name="eph-review-abc123", spawned=NOW - 3 * HOUR, job="review", repo="o/n", pr=7,
+        head=HEAD, **ended("launch failed", "x", NOW - 2 * HOUR))
+    job(root, name="eph-task-def456", spawned=NOW - HOUR,
+        **ended("report", at=NOW - 60, verdict="done"))
+    ls.refresh(root, now=NOW)
+    assert lost(root) == []
+    (eph.ledger_dir(root) / "eph-review-abc123.json").unlink()      # archived meanwhile
+    board(root, {"id": "it-9"})
+    (row,) = ls.refresh(root, now=NOW)["lost"]
+    assert (row["class"], row["priority"], row["pull"]) == ("merged-without-review", 1, "o/n#7")
+    verdict(root, OTHER, NOW - 600)              # the pull request moved on, and was read
+    result = ls.refresh(root, now=NOW)
+    assert result["lost"] == result["carried"] == []
+
+
+# --- a launch that left only a grant -------------------------------------------------------
+
+def grant(root, item="it-1", name="eph-task-fee123", at=NOW - 2 * HOUR, text=None):
+    import os
+    path = eph.ledger_dir(root) / name / "grant.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"item": item}) if text is None else text)
+    os.utime(path, (at, at))
+
+
+def test_a_launch_that_left_only_a_grant_is_a_lost_start(root):
+    board(root, {"id": "it-1", "priority": 1})
+    grant(root)
+    assert 'st_eph_lost_starts{priority="1",reason="crash"} 1\n' in ls.metrics(root, now=NOW)
+    text, _unread = ls.notice(root, "boss", administrator=True, now=NOW)
+    assert "it-1  LOST START  P1  task  2h ago  crash: eph-task-fee123 left only a grant" in text
+    # Found for one day by the reader of grants, and shown until it is solved.
+    board(root, {"id": "it-1", "priority": 1}, at=NOW + 40 * HOUR)
+    ls.refresh(root, now=NOW + 40 * HOUR)
+    assert lost(root, NOW + 41 * HOUR) == ["it-1"]
+    job(root, spawned=NOW + 42 * HOUR)
+    assert lost(root, NOW + 43 * HOUR) == []
+
+
+def test_a_grant_is_settled_like_the_others(root):
+    grant(root)
+    assert lost(root) == ["it-1"]
+    assert ls.note_comment(root, "it-1", "PARKED: later", actor="lead1", now=NOW - HOUR)
+    assert lost(root) == []
+    grant(root, "it-2", "eph-task-fee456")
+    board(root, {"id": "it-9"})
+    assert lost(root) == []
+
+
+def test_a_grant_that_names_no_item_is_unknown(root):
+    grant(root, text="{torn")
+    result = ls.evaluate(root, now=NOW)
+    assert (result["lost"], result["unknown"]) == ([], ["eph-task-fee123"])
 
 
 @pytest.mark.parametrize("facts", [
@@ -239,8 +421,25 @@ def comment(root, tmp_path, body, monkeypatch, actor):
 @pytest.mark.parametrize("body, actor, solved", [
     ("checked it\nDONE BY HAND: read the page myself", "lead1", True),
     ("parked: waits for the release", "lead1", True),
+    ("boss 23:08Z. PARKED: waits for the release", "boss", True),
+    ("boss 2026-12-25 23:08Z. DONE BY HAND: read it", "boss", True),
+    ("boss 2026-12-25T23:08:24Z: PARKED: later", "boss", True),
+    ("boss 2026-12-25, parked: later", "boss", True),
+    ("```\ncode\n```\nPARKED: after the block", "lead1", True),
+    ("```x``` is code\nPARKED: that was inline", "lead1", True),
     ("we parked the car", "lead1", False),
+    ("boss says PARKED: later", "lead1", False),
+    ("boss. PARKED: later", "lead1", False),
     ("PARKED:", "lead1", False),
+    ("PARKED:  \nthe next line is no reason", "lead1", False),
+    ("PARKED: ...", "lead1", False),
+    ("```\nPARKED: why\n```", "lead1", False),
+    ("~~~text\n```\nPARKED: why\n~~~", "lead1", False),
+    ("````\n```\nPARKED: why\n````", "lead1", False),
+    ("> PARKED: why", "lead1", False),
+    ("    PARKED: why", "lead1", False),
+    ("  PARKED: why", "lead1", False),
+    ("`PARKED: why`", "lead1", False),
     ("PARKED: a job's report quotes this", "eph-task-abc123", False)])
 def test_a_holders_comment_solves_it_until_the_next_failed_start(
         root, tmp_path, monkeypatch, body, actor, solved):
@@ -342,38 +541,104 @@ def test_a_notice_comes_at_every_stop_but_not_at_the_one_that_answers_it(root):
     drop(root, "it-2", n=2, requester="other")
     ls.refresh(root, now=NOW)
     def stops(who, admin):
-        return [ls.at_stop(root, who, administrator=admin, now=NOW + i) for i in range(4)]
+        out = []
+        for i in range(4):
+            out.append(ls.at_stop(root, who, administrator=admin, now=NOW + i)[0])
+            if out[-1]:
+                ls.told(root, who, now=NOW + i)
+        return out
     first, answer, again, answer2 = stops("lead1", False)
     assert first == again and answer == answer2 == ""
     assert [len(re.findall(rf"^{i}  LOST START", first, re.M)) for i in ("it-1", "it-2")] == [1, 0]
     text = stops("boss", True)[0]
     assert [len(re.findall(rf"^{i}  LOST START", text, re.M)) for i in ("it-1", "it-2")] == [1, 1]
     assert stops("nobody", False) == [""] * 4
-    assert ls.at_stop(root, "eph-task-abc123", administrator=False, now=NOW) == ""
+    assert ls.at_stop(root, "eph-task-abc123", administrator=False, now=NOW) == ("", "")
 
 
-def test_many_lost_starts_stay_one_bounded_notice(root):
-    items = [f"it-{n}" for n in range(ls.NOTICE_LINES + 5)]
-    board(root, *({"id": i} for i in items))
-    for n, item in enumerate(items):
-        drop(root, item, n=n)
+@pytest.mark.parametrize("later, quiet", [(ls.ANSWER_S - 1, True), (ls.ANSWER_S + 1, False)])
+def test_a_notice_excuses_only_a_stop_that_follows_it_soon(root, later, quiet):
+    """An agent that worked for an hour since then is not answering the old notice."""
+    board(root, {"id": "it-1"})
+    drop(root)
     ls.refresh(root, now=NOW)
-    text = ls.notice(root, "boss", administrator=True, now=NOW)
-    assert text.count("LOST START  ") == ls.NOTICE_LINES and "+5 more" in text
+    ls.told(root, "lead1", now=NOW)
+    text, _unread = ls.at_stop(root, "lead1", administrator=False, now=NOW + later)
+    assert (text == "") is quiet
+
+
+def test_the_first_day_is_one_line_of_counts_and_the_newest_five_urgent_ones(root):
+    """Dozens of old cases, silent items and an unreadable record: seven lines in all."""
+    rows = [(f"it-{n}", n % 4) for n in range(23)]
+    board(root, *({"id": i, "priority": p} for i, p in rows),
+          *({"id": f"quiet-{n}", "labels": ["directive"]} for n in range(19)))
+    for n, (item, _p) in enumerate(rows):
+        drop(root, item, n=n, at=NOW - (n + 1) * HOUR)
+    (eph.ledger_dir(root) / "eph-task-bad111.json").write_text("{torn")
+    ls.refresh(root, now=NOW)
+    text, _unread = ls.notice(root, "boss", administrator=True, now=NOW)
+    head, *named, last = text.splitlines()
+    assert "23 (P0 6, P1 6, P2 6, P3 5); 19 silent" in head and "`st agent spawn --list`" in head
+    assert [line.split()[0] for line in named] == ["it-0", "it-1", "it-4", "it-5", "it-8"]
+    assert last.startswith("lost starts UNKNOWN: 1 record(s)")
+    assert len(ls.render(ls.evaluate(root, now=NOW))) >= 23 + 19
+
+
+def _haul_stop(root, monkeypatch, capsys, who="lead1"):
+    monkeypatch.setattr(stop_event, "_haul", lambda *a, **k: 0)
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    reg = stop_event.FilesRegistry(root / "crew")
+    assert stop_event._dispatch("haul", reg, None, None, who, root) == 0
+    return capsys.readouterr()
+
+
+@pytest.mark.parametrize("held", ["hold", "stop", "ceiling"])
+def test_a_held_or_paused_lead_is_not_blocked(root, monkeypatch, capsys, held):
+    from shantytown import agent_hold, session_budget
+    from shantytown.stopped import FilesStops
+    board(root, {"id": "it-1"})
+    drop(root)
+    ls.refresh(root)
+    with monkeypatch.context() as during:
+        if held == "ceiling":
+            during.setattr(session_budget, "gate", lambda *a: (None, None, object()))
+            during.setattr(session_budget, "already_reported", lambda *a: True)
+        else:
+            (FilesStops(root / "stopped") if held == "stop" else agent_hold.store(root)).record(
+                "lead1", NOW)
+        assert _haul_stop(root, during, capsys).out == ""
+    if held != "ceiling":
+        (FilesStops(root / "stopped") if held == "stop" else agent_hold.store(root)).forget("lead1")
+    # Nothing was shown, so the first stop after the hold is not taken for an answer.
+    assert "it-1  LOST START" in json.loads(_haul_stop(root, monkeypatch, capsys).out)["reason"]
+
+
+@pytest.mark.parametrize("where", ["eph-task-bad111.json", "lost-starts/board.json",
+                                   "lost-starts/latest.json"])
+def test_an_unreadable_record_alone_never_blocks_a_stop(root, monkeypatch, capsys, where):
+    """Shown at each stop, and no turn of an agent can repair it."""
+    ls.refresh(root, now=NOW)
+    (eph.ledger_dir(root) / where).write_text("{torn")
+    if where != "lost-starts/latest.json":
+        ls.refresh(root, now=NOW)
+    inp = stop_policy.Inputs(me="boss", role="administrator")
+    for _ in range(3):
+        after = stop_policy._with_lost_starts(
+            root, "boss", inp, stop_policy.Verdict(False, "", stop_policy.BY_NOTHING))
+        assert not after.block and after.by == stop_policy.BY_NOTHING
+        assert after.reason.startswith("lost starts UNKNOWN: 1 record(s)")
+        got = _haul_stop(root, monkeypatch, capsys)
+        assert got.out == "" and "lost starts UNKNOWN: 1 record(s)" in got.err
+    assert "st_eph_lost_start_unknown_records 1\n" in ls.metrics(root, now=NOW)
 
 
 def test_a_lead_is_blocked_at_the_stop_and_let_go_at_the_next(root, monkeypatch, capsys):
     board(root, {"id": "it-1"})
     drop(root)
     ls.refresh(root)
-    monkeypatch.setattr(stop_event, "_haul", lambda *a, **k: 0)
-    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
-    reg = stop_event.FilesRegistry(root / "crew")
-    assert stop_event._dispatch("haul", reg, None, None, "lead1", root) == 0
-    out = json.loads(capsys.readouterr().out)
+    out = json.loads(_haul_stop(root, monkeypatch, capsys).out)
     assert out["decision"] == "block" and "it-1  LOST START" in out["reason"]
-    assert stop_event._dispatch("haul", reg, None, None, "lead1", root) == 0
-    assert capsys.readouterr().out == ""
+    assert _haul_stop(root, monkeypatch, capsys).out == ""
 
 
 def test_the_administrators_quiet_stop_becomes_a_block_and_a_stand_down_stays_quiet(root):

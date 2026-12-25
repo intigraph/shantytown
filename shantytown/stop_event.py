@@ -796,6 +796,33 @@ def _ceiling_took_the_stop(root: Path, me: str, next_bead: str | None = None):
     return True, limits, spend
 
 
+def _lost_starts_took_the_stop(root: Path, me: str, reg: FilesRegistry) -> bool:
+    """Tell a requester which of its job starts nothing replaced. True: the stop is decided.
+
+    Before the haul, whose own block would hide this for as long as there is work. After
+    the hold and the session ceiling, like the haul: both mean this agent is to take no
+    more turns, and a block would give it one. The administrator is told by stop_policy,
+    which owns that one decision."""
+    try:
+        from . import lost_starts
+        from .feed_check import haul_hold_reason
+        if reg.get(me).role == "administrator" or haul_hold_reason(root, me):
+            return False                    # _haul says why it is held
+        text, unread = lost_starts.at_stop(root, me, administrator=False)
+        if unread:
+            print(unread, file=sys.stderr)
+        if not text:
+            return False
+        if _ceiling_took_the_stop(root, me)[0]:
+            return True
+        lost_starts.told(root, me)
+        print(json.dumps({"decision": "block", "reason": text}))
+        return True
+    except Exception as error:  # noqa: BLE001 — a report must never trap a stop
+        print(f"lost starts UNKNOWN: {type(error).__name__}", file=sys.stderr)
+        return False
+
+
 def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> int:
     """The worker's own advance: anchor closed + assigned ready work -> BLOCK
     the stop with the next bead as the reason — the same model-reaching
@@ -1524,16 +1551,8 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
         # and wrote a NULL session identity on every such Stop (aegis-zxor).
         from .stop_policy import read_hook_payload
         payload = read_hook_payload()
-        # Before the haul: its own block would hide this for as long as there is work.
-        # The administrator is told by stop_policy, which owns that one decision.
-        try:
-            from . import lost_starts
-            if (reg.get(me).role != "administrator"
-                    and (text := lost_starts.at_stop(root, me, administrator=False))):
-                print(json.dumps({"decision": "block", "reason": text}))
-                return 0
-        except Exception as error:  # noqa: BLE001 — a report must never trap a stop
-            print(f"lost starts UNKNOWN: {type(error).__name__}", file=sys.stderr)
+        if _lost_starts_took_the_stop(root, me, reg):
+            return 0
         try:
             from . import config
             cfg, _error = config.load_or_default(root)

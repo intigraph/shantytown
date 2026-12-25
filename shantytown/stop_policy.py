@@ -1369,12 +1369,17 @@ def _with_lost_starts(root, me: str, inp: Inputs, verdict: Verdict, now=None) ->
         quiet = not verdict.block and verdict.by in (BY_ADMIN_BUDGET, BY_STOOD_DOWN)
         # A quiet verdict shows the agent nothing, so it must not count as having told it.
         tell = lost_starts.notice if quiet else lost_starts.at_stop
-        text = tell(root, me, administrator=True, now=now)
+        text, unread = tell(root, me, administrator=True, now=now)
+        if text and not quiet:
+            lost_starts.told(root, me, now=now)
     except Exception as exc:  # noqa: BLE001 — a report never fails a stop
         print(f"stop_policy: lost-start read FAILED ({exc!r})", file=sys.stderr)
         return verdict
     if not text:
-        return verdict
+        # A record st cannot read is shown, but no turn of the agent can repair it: when
+        # it blocked, one torn file held every other stop with no start lost.
+        return (Verdict(verdict.block, f"{verdict.reason}\n{unread}".strip(), verdict.by)
+                if unread else verdict)
     if quiet:
         return Verdict(False, f"{verdict.reason}\n{text}", verdict.by)
     if verdict.block:
