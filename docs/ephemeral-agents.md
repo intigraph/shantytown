@@ -3211,6 +3211,18 @@ are recorded by exception type; storage errors warn without changing delivery.
 Files are created exclusively with mode 0600; appends reject replaced, linked
 or permissive files. No trace is collected for ordinary crew sends or unsubmitted typing.
 
+**A signed-out Codex.** When a Codex login is dead (for example, a revoked refresh
+token), Codex replaces its composer with its sign-in menu ("1. Sign in with
+ChatGPT … 3. Provide your own API key"). `codex login status` can still say
+"Logged in", because it reads only the saved file. st recognises the menu before it
+types and also during the wait after typing. It never presses Enter on the menu,
+because every option there needs a person. It names the launch failure "Codex is
+signed out on this host" and writes `ephemeral/codex-signed-out.json`. While that
+file stands, admission queues Codex jobs on this host (Claude jobs are not
+affected), instead of typing ~30 s into the menu for every ticket. The hold clears
+by itself once the job's `auth.json` changes, which a new `codex login` does. When
+no auth file was recorded, it clears after 30 minutes.
+
 Aggregate trace retention runs under the existing job-ledger lock in the
 regular ephemeral reaper. `st agent spawn --reap --dry-run` inventories counts
 and bytes before and after the proposed pruning without changing files.
