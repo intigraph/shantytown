@@ -301,3 +301,18 @@ def test_the_worktree_folders_are_temporary():
     for folder in (*checkout_roots(), Path(os.environ["GT_ROOT"]), Path(os.environ["WORKSPACE_ROOT"])):
         assert folder.is_dir() and not list(folder.iterdir())
         assert "guards-" in str(folder)
+
+
+def test_a_named_forge_is_never_reached(_no_real_fleet, dead_forge_transport, tmp_path):
+    """The exemption for a fetch git answers locally opens no way out: a real
+    read fails at once, and a push is still refused by the guard."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    for url in ("https://fixture.invalid/a/b", "ssh://git@fixture.invalid/a/b"):
+        done = subprocess.run(["git", "-C", str(tmp_path), "ls-remote", url],
+                              capture_output=True, text=True, timeout=20)
+        assert done.returncode and "resolve host" not in done.stderr
+    assert "127.0.0.1" in subprocess.run(
+        ["git", "-C", str(tmp_path), "ls-remote", "https://fixture.invalid/a/b"],
+        capture_output=True, text=True, timeout=20).stderr
+    assert "real remote" in _no_real_fleet.problem(
+        "subprocess.Popen", ("git", ["git", "push", "origin", "main"], str(tmp_path), None))

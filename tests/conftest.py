@@ -215,6 +215,20 @@ def _no_real_fleet(_guard_directories, _no_ambient_operator_env, monkeypatch):
         pytest.fail("this test reached the host's real fleet: " + "; ".join(touched))
 
 
+@pytest.fixture
+def dead_forge_transport(_no_real_fleet, monkeypatch):
+    """For a test whose git remote names a forge. git refuses a forbidden protocol
+    even for a fetch it can answer from local objects, so the protocols are
+    allowed here and what carries them is dead. A push still fails the test."""
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file:https:ssh")
+    monkeypatch.setenv("GIT_SSH_COMMAND", "false")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "http.proxy")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "http://127.0.0.1:1")
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _not_inside_a_job(monkeypatch):
     """Jobs run this suite too, and there every cleanup test would be refused.
