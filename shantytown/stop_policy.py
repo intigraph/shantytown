@@ -13,7 +13,8 @@ must be able to answer "why did my coordinator not stop?" from it alone.
   0  route + persist MY OWN stop event upward      (side effect, never blocks)
   1  a pending event is URGENT (governance / rose)  -> BLOCK: deliver
   1a explicit admin routine-wake budget (opt-in) -> ALLOW: batch ordinary wakes
-  2  RULE ZERO: free feedable AND dispatchable      -> BLOCK: dispatch
+  2  RULE ZERO: free feedable AND dispatchable      -> BLOCK once per state
+     (the state is the first items by priority and rank, and the free workers)
   2a P0 PLATE: ready P0 nobody works AND capacity    -> BLOCK once per state
      (or a ready P0 whose job holdings are UNKNOWN)
   2b DIRECTIVE NOT FOLLOWED (tend's evaluation)       -> BLOCK once per evidence
@@ -108,6 +109,7 @@ from .tmux import Tmux
 BY_STOOD_DOWN = "stood-down"
 BY_URGENT = "urgent"
 BY_RULE_ZERO = "rule-zero"
+BY_ZERO_UNCHANGED = "rule-zero-unchanged"
 BY_P0_PLATE = "p0-plate"
 BY_P0_UNCHANGED = "p0-plate-unchanged"
 BY_P0_UNKNOWN = "p0-jobs-unknown"
@@ -211,10 +213,14 @@ class Inputs:
     pending: list = field(default_factory=list)      # NOT consumed — a read
     free_feedable: list = field(default_factory=list)
     dispatchable: int = 0
-    # Rule Zero's dispatchable items as (id, title), for naming at most ten.
-    # The count used to be this list itself, so the block message printed the
-    # whole ready board (64.5 KB in one measured stop).
+    # Rule Zero's dispatchable items as (id, title), by priority and rank, for
+    # naming the first NAMED_ITEMS. The count used to be this list itself, so
+    # the block message printed the whole ready board (64.5 KB in one measured
+    # stop). `dispatchable_rest` is the command that lists the others.
     dispatchable_items: list = field(default_factory=list)
+    dispatchable_rest: str = ""
+    # The state Rule Zero last blocked on, from its ledger.
+    zero_last: str | None = None
     job_pool: bool = False      # the deployment declares an ephemeral pool
     # Ready, unassigned, claimable — and REFUSED BY THE GOVERNOR's priority floor
     # (aegis-diasw). Not folded into `dispatchable`: the whole defect was that
@@ -277,17 +283,36 @@ class Inputs:
 
     @property
     def p0_startable(self) -> list:
-        """The P0 plate items some free capacity could start, in plate order."""
+        """The P0 plate items some free capacity could start, in plate order,
+        without those an unchanged Rule Zero already offered: naming them again
+        here made a second block out of the same ready work."""
         if self.role != "administrator":
             return []
-        return [i for i in self.p0_plate if self.capacity.can_start(i)]
+        offered = self.zero_offered
+        return [i for i in self.p0_plate
+                if i.id not in offered and self.capacity.can_start(i)]
 
     @property
     def p0_unknown_startable(self) -> list:
         """Plate items capacity could start but whose jobs are UNKNOWN."""
         if self.role != "administrator":
             return []
-        return [i for i in self.p0_unknown if self.capacity.can_start(i)]
+        offered = self.zero_offered
+        return [i for i in self.p0_unknown
+                if i.id not in offered and self.capacity.can_start(i)]
+
+    @property
+    def zero_unchanged(self) -> bool:
+        """Rule Zero's preconditions hold, over the state it last blocked on."""
+        return bool(self.free_feedable and self.dispatchable
+                    and self.zero_last is not None
+                    and zero_state(self) == self.zero_last)
+
+    @property
+    def zero_offered(self) -> set:
+        """The items an unchanged Rule Zero already told the administrator of."""
+        return ({str(i[0]) for i in self.dispatchable_items}
+                if self.zero_unchanged else set())
 
     @property
     def directive_bad(self) -> list:
@@ -351,9 +376,10 @@ def decide(inp: Inputs) -> Verdict:
                        f"saturated box. {inp.dispatchable} item(s) wait.",
                        BY_STOOD_DOWN)
 
-    if inp.free_feedable and inp.dispatchable:
+    if inp.free_feedable and inp.dispatchable and not inp.zero_unchanged:
         # RULE ZERO (aegis-hfta), and it OVERRIDES hibernate — but says so, which
-        # is the difference between a policy and a knob that looks broken.
+        # is the difference between a policy and a knob that looks broken. Once
+        # per state: with hundreds of ready items it blocked every stop.
         note = ""
         if inp.hibernate is not None and inp.hibernate.enabled:
             note = (" Hibernate is enabled and was OVERRIDDEN: there is work to "
@@ -365,7 +391,8 @@ def decide(inp: Inputs) -> Verdict:
                        + (f"Start ephemeral jobs, independent items at the same time "
                           f"({job_first.command()}); give a worker only lane work or what "
                           f"no job can do. Or" if inp.job_pool else "Dispatch, or")
-                       + f" say why not.{note}", BY_RULE_ZERO)
+                       + f" say why not. Blocks once per unchanged first items "
+                         f"and free workers.{note}", BY_RULE_ZERO)
 
     startable = inp.p0_startable
     unknown_p0 = inp.p0_unknown_startable
@@ -429,7 +456,9 @@ def decide(inp: Inputs) -> Verdict:
             # reason (aegis-diasw): an operator reading it goes looking for an
             # empty queue and finds a full one. Name the throttle here too.
             why = ""
-            if inp.throttled:
+            if inp.zero_unchanged:
+                why = " that was not already offered"
+            elif inp.throttled:
                 why = (f" ({inp.throttled} ready item(s) held by the usage "
                        f"governor's priority floor — idle is correct)")
             return Verdict(False,
@@ -457,12 +486,19 @@ def decide(inp: Inputs) -> Verdict:
     # and event delivery below still behave exactly as without a plate; only
     # the final allows name what waits.
     unchanged = ""
+    if inp.zero_unchanged:
+        unchanged = (f"Ready work UNCHANGED since the last Rule Zero block: "
+                     f"{inp.dispatchable} dispatchable item(s)"
+                     f"{_dispatch_names(inp)} for "
+                     f"{', '.join(sorted(inp.free_feedable))} — not blocking "
+                     f"twice; a change in the first items or the free workers "
+                     f"re-arms it.")
     if startable:
         top, more = _top(startable)
-        unchanged = (f"P0 plate UNCHANGED since the last block "
+        unchanged = (f"{unchanged} P0 plate UNCHANGED since the last block "
                      f"({len(startable)} ready P0 item(s): {top}{more}) — not "
-                     f"blocking twice for the same state; a change to the "
-                     f"plate or capacity re-arms it.")
+                     f"blocking twice for the same state; a change to its "
+                     f"first items or the capacity re-arms it.").strip()
 
     if unknown := _unknown_note(inp):
         if not startable:
@@ -493,7 +529,8 @@ def decide(inp: Inputs) -> Verdict:
                        BY_THROTTLED)
     if unchanged:
         by = (BY_P0_UNCHANGED if startable else
-              BY_DIRECTIVE_UNCHANGED if bad else BY_P0_UNKNOWN)
+              BY_DIRECTIVE_UNCHANGED if bad else
+              BY_P0_UNKNOWN if unknown else BY_ZERO_UNCHANGED)
         return Verdict(False, unchanged, by)
     return Verdict(False, "", BY_NOTHING)
 
@@ -522,13 +559,50 @@ def directive_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
     return ""
 
 
-def _dispatch_names(inp: Inputs, limit: int = 10) -> str:
-    """At most `limit` dispatchable item ids, never the whole board."""
-    ids = [str(item[0]) for item in inp.dispatchable_items[:limit]]
+# How many items a block names, and how many of them make its state. The same
+# number on purpose: a state over items the reader was never shown re-armed the
+# block whenever any of 464 ready items came or went.
+NAMED_ITEMS = 5
+
+
+def _dispatch_names(inp: Inputs) -> str:
+    """The first dispatchable item ids and how to list the rest, never the board."""
+    ids = [str(item[0]) for item in inp.dispatchable_items[:NAMED_ITEMS]]
     if not ids:
         return ""
     more = inp.dispatchable - len(ids)
-    return f" ({', '.join(ids)}{f' +{more} more' if more > 0 else ''})"
+    rest = f": `{inp.dispatchable_rest}`" if inp.dispatchable_rest else ""
+    return f" ({', '.join(ids)}{f' +{more} more{rest}' if more > 0 else ''})"
+
+
+def zero_state(inp: Inputs) -> str:
+    """The fingerprint Rule Zero refuses to block on twice: the first items and
+    the free workers. The count is in it only when no item is named."""
+    ids = sorted(str(item[0]) for item in inp.dispatchable_items[:NAMED_ITEMS])
+    return (f"{','.join(ids) or inp.dispatchable}"
+            f"|crew={','.join(sorted(inp.free_feedable))}")
+
+
+def zero_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
+    """What the Rule Zero ledger should hold after this verdict, or None to
+    leave it alone. Same rules as `p0_ledger_update`: ready work that goes away
+    and comes back is a new state and blocks again."""
+    if inp.role != "administrator":
+        return None
+    if verdict.by == BY_RULE_ZERO:
+        return zero_state(inp)
+    if verdict.by in (BY_URGENT, BY_ADMIN_BUDGET, BY_STOOD_DOWN, BY_ERROR):
+        return None
+    return None if inp.free_feedable and inp.dispatchable else ""
+
+
+def _rest_command(root) -> str:
+    """The command that lists ready unassigned work on this deployment's
+    tracker, or '' for a backend that has none."""
+    from .deployment import deployment_default
+    tool = {None: "bd", "": "bd", "beads": "br", "br": "br", "seeds": "sd"}.get(
+        deployment_default(root, "SHANTY_BACKEND"))
+    return f"{tool} ready --unassigned" if tool else ""
 
 
 def _unworked_note(inp: Inputs) -> str:
@@ -668,15 +742,17 @@ def _name(item: P0Item) -> str:
 
 def p0_state(inp: Inputs) -> str:
     """The (startable plate, capacity) fingerprint rank 2a refuses to block on
-    twice. Order-insensitive in the plate; capacity by its three numbers and the
-    free crew's names only when unassigned work can use them. Unrelated
-    capacity churn must not re-arm a block over the administrator's own P0s.
+    twice. Only the first NAMED_ITEMS of the plate count, in any order: over
+    the whole plate, any P0 that came or went blocked again. Capacity is by its
+    three numbers and the free crew's names only when unassigned work can use
+    them. Unrelated capacity churn must not re-arm a block over the
+    administrator's own P0s.
 
     UNKNOWN items add their ids and reason, with the census age taken out:
     the age grows on every stop, and a key that changes on every stop would
     block on every stop. With nothing UNKNOWN the key is what it always was."""
     startable = inp.p0_startable + inp.p0_unknown_startable
-    ids = ",".join(sorted(i.id for i in inp.p0_startable))
+    ids = ",".join(sorted(i.id for i in inp.p0_startable[:NAMED_ITEMS]))
     c = inp.capacity
     unassigned = any(not item.owner for item in startable)
     own = any(item.owner for item in startable)
@@ -686,7 +762,7 @@ def p0_state(inp: Inputs) -> str:
            f"|self={c.self_slots if own else 0}")
     if unknown := inp.p0_unknown_startable:
         why = re.sub(r"\d+(?:s| min| h) old", "old", inp.p0_unknown_why)
-        key += (f"|unknown={','.join(sorted(i.id for i in unknown))}"
+        key += (f"|unknown={','.join(sorted(i.id for i in unknown[:NAMED_ITEMS]))}"
                 f"|why={why}")
     return key
 
@@ -712,6 +788,8 @@ def p0_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
         return None
     if (inp.p0_startable or inp.p0_unknown_startable) and _p0_unchanged(inp):
         return inp.p0_last
+    if inp.zero_unchanged:
+        return None          # Rule Zero offered the plate; 2a did not judge it
     return ""
 
 
@@ -720,12 +798,14 @@ class P0Ledger:
     missing or unreadable ledger reads as None, i.e. "never judged", so the
     worst case of a lost ledger is one extra block, never a silent one."""
 
+    kind = "p0"
+
     def __init__(self, root):
         from pathlib import Path
         self._dir = Path(root) / "stop-policy"
 
     def _path(self, me: str):
-        return self._dir / f"{me}.p0.json"
+        return self._dir / f"{me}.{self.kind}.json"
 
     def last(self, me: str) -> str | None:
         try:
@@ -739,6 +819,12 @@ class P0Ledger:
         tmp = self._path(me).with_suffix(".tmp")
         tmp.write_text(json.dumps({"state": state}))
         os.replace(tmp, self._path(me))
+
+
+class ZeroLedger(P0Ledger):
+    """`<root>/stop-policy/<agent>.rule-zero.json`: the state rank 2 last blocked on."""
+
+    kind = "rule-zero"
 
 
 def _batch_is_stale(inp: Inputs) -> bool:
@@ -761,7 +847,7 @@ def _batch_is_stale(inp: Inputs) -> bool:
 
 def gather(root, me: str, *, reg=None, panes=None, runtime=None,
            events=None, wake_log=None, now=None, p0_reader=None,
-           p0_ledger=None, directive_ledger=None) -> Inputs:
+           p0_ledger=None, directive_ledger=None, zero_ledger=None) -> Inputs:
     """One sweep. Every dependency injectable so a test drives the ranks without
     tmux or bd."""
     import time
@@ -835,11 +921,16 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
             holdings = job_holdings(root, peers=cfg.host_peers, parents=parents, now=now)
         return holdings
 
+    inp.zero_last = (zero_ledger or ZeroLedger(root)).last(me)
     try:
         free, ready, held = feed_mod.gate_inputs(
             root, reg, panes, runtime, me, queue_reader=queue_reader)
         count = ready if isinstance(ready, int) else None  # a bare count names nothing
         ready = [] if count is not None else list(ready)
+        if queue is not None:
+            # A scoped board read is in no order, and only the first are named.
+            place = {str(r.get("id")): _plate_order(r) for r in queue[0]}
+            ready.sort(key=lambda item: place.get(str(item[0]), (UNRANKED,)))
         if free and ready:
             # The same holdings rank 2a reads: an item a job, ticket or
             # finished job's report holds is not dispatchable work. Measured:
@@ -861,6 +952,8 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
         inp.free_feedable = free
         inp.dispatchable_items = ready if free else []
         inp.dispatchable = (count if count is not None else len(ready)) if free else 0
+        if inp.dispatchable:
+            inp.dispatchable_rest = _rest_command(root)
         inp.throttled = len(held)
         inp.throttled_ids = {item[0] for item in held}
         inp.throttled_why = held[0][2] if held else ""
@@ -1011,15 +1104,23 @@ def _deferred_now(row: dict, now) -> bool:
     return when > now
 
 
+UNRANKED = 99
+
+
 def _plate_order(row: dict):
     from .protocols import rank_order
     try:
-        return (int(row.get("priority", 9)),
-                *rank_order(row.get("rank"), row.get("due_at"),
-                            row.get("created_at")), str(row.get("id")))
+        priority = int(row.get("priority"))
+    except (TypeError, ValueError):
+        priority = UNRANKED
+    try:
+        return (priority, *rank_order(row.get("rank"), row.get("due_at"),
+                                      row.get("created_at")), str(row.get("id")))
     except (TypeError, ValueError):
         # Malformed rank evidence sorts last within its priority, never drops.
-        return (int(row.get("priority", 9)), (True,), str(row.get("id")))
+        # A number, because a tuple here cannot be compared with rank_order's
+        # leading bool and one bad row then failed the whole sort.
+        return (priority, 2, str(row.get("id")))
 
 
 def p0_plate(ready_rows, active_rows, me: str, *, admits=None, now=None, held_ids=None, focus_epics=(), focus_rows=None):
@@ -1194,6 +1295,13 @@ def run(root, me: str, **kw) -> int:
                 (kw.get("p0_ledger") or P0Ledger(root)).record(me, state)
             except Exception as exc:  # noqa: BLE001 — never fails a stop
                 print(f"stop_policy: P0 ledger write FAILED ({exc!r})",
+                      file=sys.stderr)
+        zstate = zero_ledger_update(inp, verdict)
+        if zstate is not None and zstate != (inp.zero_last or ""):
+            try:
+                (kw.get("zero_ledger") or ZeroLedger(root)).record(me, zstate)
+            except Exception as exc:  # noqa: BLE001 — never fails a stop
+                print(f"stop_policy: Rule Zero ledger write FAILED ({exc!r})",
                       file=sys.stderr)
         dstate = directive_ledger_update(inp, verdict)
         if dstate is not None and dstate != inp.directive_last:
