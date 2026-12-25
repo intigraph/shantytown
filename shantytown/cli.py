@@ -6816,7 +6816,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         for t in queued]
                 print(json.dumps(recs + rows, indent=2, sort_keys=True))
             else:
-                lines = eph.render(recs, time.time())
+                from . import lost_starts
+                # First: a line further down was missed for hours while a job that
+                # nothing replaced left a top-priority item standing still.
+                try:
+                    lines = lost_starts.render(lost_starts.evaluate(a.root))
+                except Exception as error:  # noqa: BLE001 — the jobs must still be listed
+                    lines = [f"lost starts UNKNOWN: evaluation failed ({type(error).__name__})"]
+                lines += eph.render(recs, time.time())
                 from .ephemeral_worktrees import render_operator_decisions
                 lines += render_operator_decisions(a.root)
                 lines += eph.render_tickets(queued, time.time())
@@ -11365,6 +11372,14 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             lines += _spawn_report_lost(a)
         except Exception as error:  # noqa: BLE001 — a report must never stop the reap
             problems.append(f"lost-launch check unproved ({type(error).__name__})")
+        try:
+            from . import lost_starts
+            found = lost_starts.refresh(a.root)
+            if found["lost"] or found["unknown"]:
+                lines.append(f"lost starts: {len(found['lost'])}, unreadable records: "
+                             f"{len(found['unknown'])}; `st agent spawn --list` names them")
+        except Exception as error:  # noqa: BLE001 — a report must never stop the reap
+            problems.append(f"lost-start check unproved ({type(error).__name__})")
     # Queue TTL (aegis-za4f.3) rides the same tend sweep: no poller of its own.
     try:
         cfg, _err = config.load_or_default(Path(a.root))
@@ -24319,10 +24334,11 @@ def _tend_once(a, quiet: bool = False) -> int:
                 print(f"  overdue digest delivered to {', '.join(overdue_sent)}", file=sys.stderr)
         # Batch new seeds with likely duplicates for triage before slower
         # best-effort sweeps can exhaust the remaining budget.
-        from . import seed_notify as seed_notify_mod
+        from . import lost_starts, seed_notify as seed_notify_mod
         announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
             Path(a.root), _registry(a), panes, log=_log,
-            stand_in=bool(owner_down)).sweep)
+            stand_in=bool(owner_down),
+            listed=lambda rows: lost_starts.save_board(a.root, rows)).sweep)
         if announced:
             print(f"  🌱 announced {len(announced)} new seed(s): "
                   f"{', '.join(announced)}", file=sys.stderr)

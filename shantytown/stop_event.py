@@ -1524,6 +1524,16 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
         # and wrote a NULL session identity on every such Stop (aegis-zxor).
         from .stop_policy import read_hook_payload
         payload = read_hook_payload()
+        # Before the haul: its own block would hide this for as long as there is work.
+        # The administrator is told by stop_policy, which owns that one decision.
+        try:
+            from . import lost_starts
+            if (reg.get(me).role != "administrator"
+                    and (text := lost_starts.at_stop(root, me, administrator=False))):
+                print(json.dumps({"decision": "block", "reason": text}))
+                return 0
+        except Exception as error:  # noqa: BLE001 — a report must never trap a stop
+            print(f"lost starts UNKNOWN: {type(error).__name__}", file=sys.stderr)
         try:
             from . import config
             cfg, _error = config.load_or_default(root)

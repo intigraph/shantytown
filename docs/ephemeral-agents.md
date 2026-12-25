@@ -1135,7 +1135,7 @@ Stop count still governs the turn budget.
 
 ```
 st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12 [--checkout PATH]
-st agent spawn --list [--json]          # live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
+st agent spawn --list [--json]          # lost starts first (text only), then live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
 st agent spawn --startup-failures [--json]   # Codex launches whose submission was not verified, once each
 st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 highest (default: the item's)
 st agent spawn --ephemeral ... --track ops    # work track for queue shares: ops | short-term | roadmap | backlog (default roadmap)
@@ -1384,6 +1384,56 @@ stored, and lines are cut at 4096 characters. Only st's own stderr is kept: not
 stdout, and not the raw output of child processes. An error that stops the
 drain before it reads its configuration is still not recorded.
 A retry's superseded job does not drain: that slot is the retry's.
+
+## Lost starts
+
+A refused start sends one message and keeps one line on `--list` for a day. Both
+can be missed, and then the item stands still. So st also reports the state: a
+**lost start** is an item whose newest start ended before an agent worked and that
+nothing has replaced. It is shown until it is solved.
+
+- **What counts.** A ticket dropped from the queue, or a job that ended as
+  `launch refused`, `launch failed`, `launch stalled` or `died`. A spawn refused
+  directly at the prompt leaves no record, so it is not found here. Alert tickets
+  have their own replay and are left out.
+- **What solves it.** A later job (live or ended, on this host or in a peer's saved
+  census), a waiting ticket, a cancelled ticket, a closed item, or a parked one: status
+  `blocked` or `deferred`, a future defer date, or a hold, parked or decision label.
+  In progress alone does not solve it, because that is how a stuck item looks.
+- **Settled without a job.** Write a comment with
+  `st work item comment ITEM --file FILE` that has a line starting `PARKED: why` or
+  `DONE BY HAND: why`. st keeps a local note of it. A comment written with another
+  tool, or by a job, does not count. A newer failed start shows again.
+- **Where it shows.** First on `st agent spawn --list`, one line per item with the
+  command that starts it again, and at every stop of the requester and of the
+  administrator. The stop that answers the notice is let through, so nobody loops.
+  `--list --json` stays a list of jobs and does not carry lost starts.
+
+**Silent priority work** is a P0 or P1 item with the label `directive` or an operator
+directive label that is open and has no job, no ticket, no job that ended in the last
+4 hours and no stated blocker. It is on the same list. The board listing counts an
+item's dependencies without naming them, so an item that may have an open blocker is
+counted apart instead of being called silent. A settled note silences the item too.
+
+st reads only its own files for this. The item facts are a copy of the open listing
+that the tend pass reads for new seeds, kept in `ephemeral/lost-starts/board.json`.
+A record that does not read is counted and named as UNKNOWN, never taken as zero. An
+item is taken as closed only when a listing newer than its failed start lacks it.
+
+Each tend pass publishes, with no item text in any label:
+
+| Metric | Meaning |
+|---|---|
+| `st_eph_lost_starts{priority,reason}` | lost starts; reason is `approved-head`, `done-head`, `red-base`, `limit`, `crash`, `expired` or `other` |
+| `st_eph_lost_start_oldest_age_seconds{priority}` | age of the oldest, 0 when there is none |
+| `st_eph_lost_start_unknown_records` | records that did not read |
+| `st_eph_lost_start_evaluated_timestamp_seconds` | time of the last evaluation |
+| `st_eph_lost_start_board_timestamp_seconds` | time of the board copy; absent when there is none |
+| `st_eph_silent_priority_items{priority}` | silent P0 and P1 items; absent when the board copy is over an hour old |
+| `st_eph_silent_priority_unread` | the same, but with dependencies st cannot see |
+
+An alert needs the evaluation time as well as the counts: when the evaluation
+fails, no count is published.
 
 ## The pool recruits from ready work
 

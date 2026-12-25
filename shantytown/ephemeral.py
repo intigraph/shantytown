@@ -713,12 +713,14 @@ def _skip_record(path, error):
     print(f"ledger: skipped {path.name!r} ({type(error).__name__})", file=sys.stderr)
 
 
-def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False,
+            unreadable: list | None = None) -> list[dict]:
     """Hot ledger records: every job not yet archived (aegis-wye3.2).
 
     History readers pass include_archive=True. `where(row)` then narrows the
     ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
-    files that can match are opened; hot records are always all returned."""
+    files that can match are opened; hot records are always all returned.
+    `unreadable`, when given, receives the name of each hot record left out."""
     out = []
     for p in record_files(ledger_dir(root)):
         try:
@@ -727,9 +729,14 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
                 out.append(rec)
             elif strict and not ended:
                 raise ValueError("invalid ledger record")
+            elif unreadable is not None:
+                unreadable.append(p.stem)
         except _RECORD_ERRORS as error:
             if strict:
                 raise
+            # A record that finished moving to the archive is not a damaged one.
+            if unreadable is not None and not isinstance(error, FileNotFoundError):
+                unreadable.append(p.stem)
             if ended:
                 _skip_record(p, error)
     if include_archive:
@@ -2150,8 +2157,10 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
     return sorted(out, key=lambda t: -(t.get("dropped_at") or 0))
 
 
-def kept_tickets(root) -> dict[str, tuple[str, dict]]:
-    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket)."""
+def kept_tickets(root, *, unreadable: list | None = None) -> dict[str, tuple[str, dict]]:
+    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket).
+
+    `unreadable`, when given, receives the name of each ticket file left out."""
     out = {}
     for where, place in (("queued", queue_dir(root)), ("cancelled", removed_dir(root)),
                          ("dropped", queue_dir(root) / "dropped")):
@@ -2159,8 +2168,10 @@ def kept_tickets(root) -> dict[str, tuple[str, dict]]:
             try:
                 ticket = json.loads(path.read_text())
                 out[ticket["id"]] = (where, ticket)
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                # A ticket that moved on while this was reading is not a damaged one.
+                if unreadable is not None and not isinstance(error, FileNotFoundError):
+                    unreadable.append(path.stem)
     return out
 
 

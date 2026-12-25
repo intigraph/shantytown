@@ -23,6 +23,12 @@ must be able to answer "why did my coordinator not stop?" from it alone.
   5  idle because a GOVERNOR TIER holds the queue   -> ALLOW, loudly
   6  otherwise                                      -> ALLOW
 
+  LOST STARTS are added to whatever the ranks decided: a job start that ended before
+  an agent worked and that nothing replaced turns an ALLOW into a BLOCK, at EVERY
+  stop until it is solved. Once per state is wrong here: one message about a refused
+  start was missed, and a top-priority item stood still for hours. The stop that
+  answers the notice is let through, so the agent can rest between two of them.
+
 RANK 5 IS AN ALLOW THAT REFUSES TO BE SILENT (aegis-diasw). Under an engaged
 usage tier, an idle fleet with a full ready queue is the CORRECT state — and it
 is observationally identical to a feeder that has broken. A coordinator that
@@ -119,6 +125,7 @@ BY_HIBERNATE = "hibernating"
 BY_EVENTS = "events"
 BY_THROTTLED = "governor-throttled"
 BY_ADMIN_BUDGET = "admin-wake-budget"
+BY_LOST_START = "lost-start"
 BY_NOTHING = "nothing-to-do"
 BY_ERROR = "fail-open"
 
@@ -1319,6 +1326,7 @@ def run(root, me: str, **kw) -> int:
               file=sys.stderr)
         return 0
 
+    verdict = _with_lost_starts(root, me, inp, verdict, kw.get("now"))
     print(f"stop_policy: {'BLOCK' if verdict.block else 'ALLOW'} "
           f"({verdict.by}) — {verdict.reason}".rstrip(" —"), file=sys.stderr)
 
@@ -1346,6 +1354,32 @@ def run(root, me: str, **kw) -> int:
         except Exception:  # noqa: BLE001 — a ledger must never fail a wake
             pass
     return 0
+
+
+def _with_lost_starts(root, me: str, inp: Inputs, verdict: Verdict, now=None) -> Verdict:
+    """The verdict with every job start that nothing replaced.
+
+    Shown again at every stop, unlike the once-per-state ranks: one message about a
+    refused start was missed, and the item stood still for hours. A stand-down and the
+    routine-wake budget are decisions to be quiet, so they stay ALLOW and say it."""
+    if inp.role != "administrator":
+        return verdict
+    try:
+        from . import lost_starts
+        quiet = not verdict.block and verdict.by in (BY_ADMIN_BUDGET, BY_STOOD_DOWN)
+        # A quiet verdict shows the agent nothing, so it must not count as having told it.
+        tell = lost_starts.notice if quiet else lost_starts.at_stop
+        text = tell(root, me, administrator=True, now=now)
+    except Exception as exc:  # noqa: BLE001 — a report never fails a stop
+        print(f"stop_policy: lost-start read FAILED ({exc!r})", file=sys.stderr)
+        return verdict
+    if not text:
+        return verdict
+    if quiet:
+        return Verdict(False, f"{verdict.reason}\n{text}", verdict.by)
+    if verdict.block:
+        return Verdict(True, f"{verdict.reason}\n\n{text}", verdict.by)
+    return Verdict(True, text, BY_LOST_START)
 
 
 def _own_context_line(root, me: str, kw) -> str:
