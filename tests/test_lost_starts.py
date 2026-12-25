@@ -281,6 +281,28 @@ def test_a_failed_evaluation_publishes_no_zero(root, monkeypatch):
     assert ls.metrics(root, now=NOW) == "# lost starts UNKNOWN (ZeroDivisionError)\n"
 
 
+def test_a_failed_peer_read_names_the_hosts_unknown_and_keeps_the_local_result(root, monkeypatch):
+    from shantytown import config
+    drop(root)
+    monkeypatch.setattr(config, "load_or_default", lambda _root: 1 / 0)
+    result = ls.evaluate(root, now=NOW)
+    assert [row["item"] for row in result["lost"]] == ["it-1"]
+    assert "jobs on other host(s) UNKNOWN: every peer (ZeroDivisionError)" in ls.render(result)
+
+
+def test_work_on_another_host_solves_it(root, monkeypatch):
+    from shantytown import config, peer_items
+    drop(root)
+    monkeypatch.setattr(config, "load_or_default",
+                        lambda _root: (SimpleNamespace(host_peers={"h2": object()}), None))
+    live, ended_there = [("h2", {"item": "it-1", "members": []})], [("h2", {"item": "it-1", "ended_at": NOW - 60})]
+    for census in ((live, [], [], []), ([], ended_there, [], [])):
+        monkeypatch.setattr(peer_items, "cached_census", lambda *a, _census=census, **k: _census)
+        assert lost(root) == []
+    monkeypatch.setattr(peer_items, "cached_census", lambda *a, **k: ([], [], ["h2 (no census)"], []))
+    assert lost(root) == ["it-1"]
+
+
 # --- silent priority work ------------------------------------------------------------------
 
 def silent(root, now=NOW):

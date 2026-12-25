@@ -358,10 +358,13 @@ def evaluate(root, *, now=None) -> dict:
 def _peers(root, now) -> tuple[list, list, list]:
     """(live rows, ended rows, hosts whose jobs are not known) from the saved censuses."""
     from . import config, peer_items
-    peers = config.load_or_default(root)[0].host_peers
-    if not peers:
-        return [], [], []
-    rows, reports, missing, unreported = peer_items.cached_census(root, peers, now=now)
+    try:
+        peers = config.load_or_default(root)[0].host_peers
+        if not peers:
+            return [], [], []
+        rows, reports, missing, unreported = peer_items.cached_census(root, peers, now=now)
+    except Exception as error:  # noqa: BLE001 — this host's own starts are still known
+        return [], [], [f"every peer ({type(error).__name__})"]
     return rows, reports, missing + unreported
 
 
