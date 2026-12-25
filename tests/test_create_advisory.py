@@ -27,7 +27,7 @@ def payload(command):
     ("br create 'fix connection leak'", 'fix connection leak', ''),
     ("br --db /tmp/test.db create 'same work' -d 'more detail' -p 2", 'same work', 'more detail'),
     ("/bin/br create --title='same work' --description=detail --json", 'same work', 'detail'),
-    ("env A=foo command br-aegis create 'same work'", 'same work', ''),
+    ("env A=foo command br-example create 'same work'", 'same work', ''),
 ])
 def test_literal_create(agent, command, title, description):
     request = a.hook_request(payload(command))
@@ -39,7 +39,7 @@ def test_literal_create(agent, command, title, description):
 @pytest.mark.parametrize('command', [
     "echo 'br create foo'", "br show item", "printf '%s' 'br create foo'",
     "cat > /tmp/body <<'EOF'\nbr create foo\nEOF",
-    "python3 producer.py", "bash producer.sh",
+    "python3 producer.py", "bash producer.sh", "brew create foo", "br-x/y create foo",
 ])
 def test_prose_and_scripts_are_not_creates(agent, command):
     assert a.hook_request(payload(command)) is None

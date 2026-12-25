@@ -20,7 +20,7 @@ Selected by SHANTY_BACKEND=seeds (opt-in). Configuration, from the deployment
 env like the other SHANTY_* keys:
   SHANTY_SD_STORE  path to a local seeds store, or
   SHANTY_SD_QUIPU  base URL of the quipu server holding the board
-  SHANTY_SD_PREFIX the board's id prefix (e.g. aegis). REQUIRED: a fresh or
+  SHANTY_SD_PREFIX the board's id prefix (e.g. proj). REQUIRED: a fresh or
                    wrong store reports sd's default prefix, so this is what
                    catches a mistyped store in quipu mode
   SHANTY_SD_BIN    the sd binary (default: sd)

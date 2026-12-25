@@ -213,7 +213,8 @@ def hook_request(payload):
     for words in segments:
         while words and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0]) or words[0] in ('command', 'env')):
             words = words[1:]
-        if not words or Path(words[0]).name not in ('br', 'br-aegis') or 'create' not in words:
+        # `br-<store>` is the usual per-store wrapper; its store name is the deployment's.
+        if not words or not re.fullmatch(r'br(?:-[A-Za-z0-9_]+)?', Path(words[0]).name) or 'create' not in words:
             continue
         base = dict(title='', source='hook', cwd=payload.get('cwd'), store_args=[])
         if len(segments) != 1 or '\n' in command or '$' in command or '`' in command or '<<' in command:
