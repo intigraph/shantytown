@@ -1838,8 +1838,11 @@ is refused and logged, not removed. On a host whose rule is to delete only under
 named folders, list them here; a cache that lives elsewhere is then never touched.
 `pgrep` decides what is live, and a check that gets no answer counts as live.
 Each step writes its path and size before it acts, and the free space after it,
-to the tend or teardown output. Each tool downloads or rebuilds its cache on the
-next use. To roll back, set the margin to `0`.
+to the tend or teardown output. One pass spends at most 600 s in all, every `du`
+and tool call included; once that is spent the remaining steps are skipped and the
+cut is logged, so a job end never waits longer. A glob in `tool_cache_temp_globs`
+may not contain `/`. Each tool downloads or rebuilds its cache on the next use. To
+roll back, set the margin to `0`.
 
 **Host CPU and memory.** `[hostcpu] pressure_pct` and `[hostmem] floor_gib` hold new
 work while the host is already busy. Both are off unless set. CPU is read from the

@@ -1987,13 +1987,14 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
                           f"got {disk_path!r}")
     values["disk_path"] = disk_path
     globs = tbl.get("tool_cache_temp_globs", [])
-    # A glob is relative to the temp root and stays in it: no absolute path, no "..".
+    # A glob names direct children of the temp root: no "/" at all, since a glob that
+    # walks a folder there follows a link someone planted in a shared /tmp.
     if (not isinstance(globs, list) or len(globs) > 32
-            or any(not isinstance(g, str) or not g.strip() or g.startswith(("/", "~"))
-                   or ".." in Path(g).parts or any(c in g for c in "\r\n\0")
+            or any(not isinstance(g, str) or not g.strip() or g.startswith("~")
+                   or g in (".", "..") or any(c in g for c in "/\r\n\0")
                    for g in globs)):
         raise ConfigError(f"{path}: ephemeral.tool_cache_temp_globs must be a list of "
-                          "globs relative to the temp root")
+                          "globs of names in the temp root, without '/'")
     values["tool_cache_temp_globs"] = tuple(globs)
     roots = tbl.get("tool_cache_allowed_roots", [])
     if (not isinstance(roots, list) or len(roots) > 32

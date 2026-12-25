@@ -44,7 +44,7 @@ def usage(free_gb):
     return lambda _path: SimpleNamespace(free=free_gb * GB, total=200 * GB)
 
 
-def policy(tmp, margin=15, floor=25, globs=("dp-integration-*",), roots=()):
+def policy(tmp, margin=15, floor=25, globs=("mytool-integration-*",), roots=()):
     return SimpleNamespace(tool_cache_margin_gb=margin, disk_floor_gb=floor, disk_path=str(tmp),
                            tool_cache_temp_globs=tuple(globs),
                            tool_cache_allowed_roots=tuple(str(r) for r in roots))
@@ -63,7 +63,7 @@ def temp_tree(tmp, now):
     root = tmp / "T"
     old = root / "pytest-of-u" / "pytest-1"
     new = root / "pytest-of-u" / "pytest-2"
-    dp_old, dp_new = root / "dp-integration-1", root / "dp-integration-2"
+    dp_old, dp_new = root / "mytool-integration-1", root / "mytool-integration-2"
     for folder in (old, new, dp_old, dp_new):
         (folder / "sub").mkdir(parents=True)
         (folder / "sub" / "f").write_text("x")
@@ -81,7 +81,7 @@ def temp_tree(tmp, now):
     return root, old, new, dp_old, dp_new
 
 
-def sweep(tmp, host, *, free_gb=30, margin=15, now=None, globs=("dp-integration-*",), roots=(),
+def sweep(tmp, host, *, free_gb=30, margin=15, now=None, globs=("mytool-integration-*",), roots=(),
           **kw):
     lines = []
     out = tc.sweep(tmp / "st", policy(tmp, margin, globs=globs, roots=roots), run=host,
@@ -230,7 +230,7 @@ def test_no_configured_glob_means_no_other_tool_temp_is_touched(tmp_path, tools)
     _, lines = sweep(tmp_path, Host(tmp_path), now=now, globs=())
     assert not old.exists()      # pytest's own temp still goes
     assert dp_old.exists()
-    assert not any("dp-integration" in l for l in lines)
+    assert not any("mytool-integration" in l for l in lines)
 
 
 def test_allowed_roots_refuse_and_log_paths_outside_them(tmp_path, tools):
@@ -342,3 +342,78 @@ def test_job_end_and_pressure_reap_call_the_cleaner_only_when_due(
     entry_points(tmp_path, monkeypatch)[entry]()
     assert bool(cleaner) is expect, cleaner
     assert (tmp_path / "storage" / "tool-caches-at").exists() is expect
+
+
+def test_a_glob_with_a_slash_does_not_walk_a_planted_link(tmp_path, tools):
+    import time
+    now = time.time()
+    root, *_ = temp_tree(tmp_path, now)
+    # Outside the temp root, old, and reachable only through the planted link "sub".
+    victim = tmp_path / "victim" / "mytool-integration-9"
+    (victim / "x").mkdir(parents=True)
+    for p in (victim / "x", victim):
+        age(p, now)
+    (root / "sub").symlink_to(tmp_path / "victim")
+    _, lines = sweep(tmp_path, Host(tmp_path), now=now, globs=("sub/mytool-integration-*",))
+    assert victim.exists()
+    assert any("refused glob 'sub/mytool-integration-*'" in l for l in lines)
+
+
+def test_matches_keeps_only_direct_children_of_the_temp_root(tmp_path):
+    root = tmp_path / "T"
+    (root / "mytool-integration-1").mkdir(parents=True)
+    (tmp_path / "victim" / "mytool-integration-2").mkdir(parents=True)
+    (root / "sub").symlink_to(tmp_path / "victim")
+    assert tc.matches(root, ["mytool-integration-*", "sub/mytool-integration-*", "*/*"]) == [
+        root / "mytool-integration-1"]
+
+
+@pytest.mark.parametrize("glob", ["sub/x-*", "*/x-*", "..", "."])
+def test_config_refuses_a_glob_that_leaves_the_temp_root(tmp_path, glob):
+    (tmp_path / "shantytown.toml").write_text(f'[ephemeral]\ntool_cache_temp_globs = ["{glob}"]\n')
+    with pytest.raises(config.ConfigError):
+        config.load(tmp_path)
+
+
+class Clock:
+    """Each tool call advances time by `step` seconds; records the timeouts it was given."""
+
+    def __init__(self, host, step):
+        self.host, self.step, self.t, self.timeouts = host, step, 0.0, []
+
+    def __call__(self):
+        return self.t
+
+    def run(self, cmd, **kw):
+        if Path(cmd[0]).name != "pgrep":
+            self.timeouts.append(kw.get("timeout"))
+            self.t += self.step
+        return self.host(cmd, **kw)
+
+
+def test_one_pass_spends_at_most_its_budget_and_logs_the_cut(tmp_path, tools):
+    import time
+    now = time.time()
+    _, old, *_ = temp_tree(tmp_path, now)
+    host = Host(tmp_path)
+    clock = Clock(host, step=tc.PASS_BUDGET_S / 3)
+    lines = []
+    tc.sweep(tmp_path / "st", policy(tmp_path), run=clock.run, usage=usage(30), log=lines.append,
+             now=now, user="u", tmp=tmp_path / "T", clock=clock)
+    # go: env, du and clean spend the whole budget; uv and the temp steps are cut.
+    assert host.ran("clean", "-cache") and not host.ran("cache", "prune")
+    assert old.exists()
+    assert sum("pass cut short" in l for l in lines) == 1
+    assert all(t is not None and t <= tc.PASS_BUDGET_S for t in clock.timeouts)
+    # Each call gets only what is left: clean -cache had a third of the budget.
+    assert clock.timeouts[2] == pytest.approx(tc.PASS_BUDGET_S / 3)
+
+
+def test_a_pass_within_its_budget_is_not_cut(tmp_path, tools):
+    host = Host(tmp_path)
+    clock = Clock(host, step=1)
+    lines = []
+    tc.sweep(tmp_path / "st", policy(tmp_path), run=clock.run, usage=usage(30), log=lines.append,
+             now=1_000_000.0, user="u", tmp=tmp_path / "T", clock=clock)
+    assert host.ran("cache", "prune")
+    assert not any("cut short" in l for l in lines)

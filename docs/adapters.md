@@ -310,7 +310,8 @@ tool_cache_temp_globs = ["mytool-integration-*"]   # relative to the user's temp
 tool_cache_allowed_roots = ["/Users/me/workspace"] # optional bound on every step
 ```
 
-Each glob is matched in the temp root only (no absolute path, no `..`). A match is
+Each glob names folders directly in the temp root: a glob with `/` is refused, since
+walking a folder there would follow a link anyone can plant in a shared `/tmp`. A match is
 removed under the same rules as pytest's folders: unchanged for an hour, not a
 symlink, owned by the current user, and no test run live. The default list is
 empty, so with nothing configured no other tool's folder is touched.
