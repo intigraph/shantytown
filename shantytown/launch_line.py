@@ -93,15 +93,26 @@ def turn(root, entry: dict, deadline: float, *, say=lambda ahead: None):
     entry = {k: entry.get(k) for k in ("id", "priority", "rank", "submission_retry",
                                        "enqueued_at")}
     mine, said = _key(entry), False
+
+    def more_urgent():
+        # Strictly: two launches with the same key must never both step back.
+        return [e for e in waiting(root) if _key(e) < mine]
+
     with _place(root, entry), _lock_file(root, _TURN, line_dir(root)) as front:
         while True:
-            ahead = [e for e in waiting(root) if _key(e) < mine]
+            ahead = more_urgent()
             if not ahead:
                 try:
                     fcntl.flock(front, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
                 except BlockingIOError:
                     pass        # someone took the front before this one arrived
+                else:
+                    # A launch paused between the look and the lock used to pass
+                    # a more urgent one that joined the line in the meantime.
+                    ahead = more_urgent()
+                    if not ahead:
+                        break
+                    fcntl.flock(front, fcntl.LOCK_UN)
             if not said:
                 said = True
                 say(len(ahead) or 1)
