@@ -1161,10 +1161,35 @@ new review.
 
 ## The spawn queue
 
-When another launch holds the account admission lock, the queue keeps the
-item claimed. Each requeue increments `attempts` and updates `last_reason`
+**Order.** Tickets start by priority, then by board rank (ranked items first),
+then by age. A drain that claims a ticket reserves a free slot for it, so
+concurrent drains never claim more tickets than there are slots. A reservation
+for less urgent work does not hold up a more urgent ticket, and a claimer that
+died reserves nothing.
+
+A start by hand stands in the same line. When queued tickets that sort before it
+would take the free slots, it is queued behind them and a drain starts at once.
+`--retry`, scoped recruitment, workflow starts and starts exempt from host
+pressure do not wait for queued tickets.
+
+**Waiting for account admission.** One launch at a time holds the account
+admission lock. The launches of a host wait for it in the queue's order, and only
+the first of them asks for the lock. A launch waits up to five minutes
+(`launch_line.WAIT_S`) and prints how many are ahead of it. The lock covers the
+census, the checks that depend on it and the start of the runtime. It is released
+once the job's pane runs, so jobs wait for their harness and receive their prompt
+side by side. The order is per host: hosts that share an admission owner each send
+their first launch.
+
+A launch whose wait runs out goes back to the queue and the item stays claimed.
+Each requeue increments `attempts` and updates `last_reason`
 on the same ticket. It leaves no job record, evidence or result notification
-and starts no six-hour recruitment backoff.
+and starts no six-hour recruitment backoff. A refusal for any other reason does
+not wait: it ends the launch and is recorded as before.
+
+A drain whose ticket finds no room in its harness, or a harness nobody is signed
+in to, goes on to tickets for other harnesses. A drain runs one storage pass for
+all jobs that ended in it, after the last one.
 
 A requeued launch keeps every admission override the caller gave, with its
 reason: `--despite-landed`, `--despite-done`, `--despite-governor`, `--despite-credential`,
@@ -1242,8 +1267,9 @@ observation can still leave UNKNOWN facts; historical deaths are not rebuilt.
 
 **Account slot releases.** Job end and explicit crew stop trigger drains locally
 and on configured peer hosts over the existing SSH transport. There is no timer
-or polling loop. Each launch rechecks account admission under its normal lock;
-a competing launch that takes the slot leaves the ticket queued. Transport
+or polling loop. Each launch rechecks account admission under its normal lock,
+for which it waits in line; a launch that takes the last account slot first
+leaves the ticket queued. Transport
 failure leaves remote tickets for the next release event or explicit drain.
 A queued ticket expires after 24 hours at the next drain. The requester receives
 one durable start or drop event and one live notice attempt; uncertain notice
@@ -2020,7 +2046,7 @@ ledger, which holds the replay keys and the hourly count.
 
 aegis-fye. Slice 1 drained into ANY free slot. Two routing rules now apply at
 drain and at admission; both are OFF unless configured, and with neither
-configured the drain order is slice 1's exactly (priority, then age).
+configured the drain order is priority, then board rank, then age.
 
 - **Harness.** An automatic task can use either enabled harness with room.
   `[ephemeral.max_agents_by_harness]` caps each harness; a harness with no
@@ -2030,8 +2056,9 @@ configured the drain order is slice 1's exactly (priority, then age).
   a claude ticket's slot either). A harness capped at `0` is off: its spawns
   are refused, never queued, because nothing could ever drain them.
 - **Track.** Every ticket and job carries a track (`--track`, default
-  `roadmap`). With `[ephemeral.track_shares]` set, the drain picks the track
-  furthest below its share of live jobs, then priority, then age. Shares are
+  `roadmap`). With `[ephemeral.track_shares]` set, the drain picks, among tickets
+  of the same priority, the track furthest below its share of live jobs, then
+  rank, then age. A share never passes a more urgent ticket. Shares are
   weights (normalised to their sum); a track with no entry has share 0.
 
 `--list` shows harness and track on each live job and ticket;
