@@ -93,6 +93,8 @@ st agent                      one agent
                               settings; --allow-root REASON (administrator only) lifts that.
                               --list and --pool status say when this host gives jobs root, or that
                               it is UNKNOWN (`sudo -n true`, run by st at a launch, kept for a day).
+                              A job whose harness settings differ at --report from what st wrote
+                              ends failed, its item unfinished, the changed files named on it.
                               A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
                               nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME

@@ -2900,7 +2900,14 @@ _ROOT_PATHS = {"sudo": ("sudo", "/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/su
                         "/opt/homebrew/bin/doas")}
 #: Wrappers that run their argument as a command: `env sudo x`, `xargs sudo x`.
 #: The review of the first version found each of these walked past it.
-_ROOT_WRAPPERS = ("env", "command", "command -p", "exec", "xargs", "nohup", "nice", "time")
+#: `timeout 60 sudo x` and `stdbuf -oL sudo x` came from the second review.
+_ROOT_WRAPPERS = ("env", "command", "command -p", "exec", "xargs", "nohup", "nice", "time",
+                  "timeout", "stdbuf")
+#: Programs that run text they are given: `find . -exec sudo x {} +` and
+#: `python3 -c 'import os; os.system("sudo x")'`. Like the shells, any mention
+#: in the call is denied. A one-liner can still build the word at run time
+#: ("su" + "do"); that is what the seat-belt note below means.
+_ROOT_RUNNERS = ("find", "python", "python3", "perl", "ruby", "node")
 #: Shells that run a string: `bash -lc 'sudo x'` is one command to the harness,
 #: and the `sudo` inside it is never checked as a command of its own. Any
 #: mention in the string is denied; a false hit (`bash -c 'grep pseudo'`) costs
@@ -2915,10 +2922,12 @@ def _root_deny_rules() -> list:
         # `env FOO=1 sudo x`, `xargs -n1 sudo x`, `nice -n 5 doas x`.
         rules += [f"Bash({wrapper} *sudo*)", f"Bash({wrapper} *doas*)",
                   f"Bash({wrapper} * su *)"]
-    for shell in _ROOT_SHELLS:
+    for shell in _ROOT_SHELLS + _ROOT_RUNNERS:
         rules += [f"Bash({shell} *sudo*)", f"Bash({shell} *doas*)",
                   f"Bash({shell} *'su *)", f'Bash({shell} *"su *)', f"Bash({shell} * su *)",
-                  f"Bash({shell} *;su *)", f"Bash({shell} *administrator privileges*)"]
+                  f"Bash({shell} *;su *)", f"Bash({shell} *administrator privileges*)",
+                  # An argv list: subprocess.run(["su", "-"]).
+                  f"Bash({shell} *'su'*)", f'Bash({shell} *"su"*)']
     # osascript: `with administrator privileges` may be split into pieces
     # ("with " & "administrator privileges"), so either word is enough; a
     # `do shell script "sudo ..."` is caught by the sudo word.
@@ -2935,7 +2944,9 @@ ROOT_DENY = _root_deny_rules()
 CODEX_ROOT_FORBID = tuple(
     [(path,) for paths in _ROOT_PATHS.values() for path in paths]
     + [(*wrapper.split(), word) for wrapper in _ROOT_WRAPPERS
-       if wrapper not in ("exec", "time") for word in _ROOT_PATHS]
+       # A duration or an option sits between these and the command, and a
+       # prefix rule has no wildcard for it.
+       if wrapper not in ("exec", "time", "timeout", "stdbuf") for word in _ROOT_PATHS]
     + [("osascript",), ("/usr/bin/osascript",)])
 ROOT_REFUSED = ("Root is refused: this job's harness denies sudo, su, doas and osascript with "
                 "administrator privileges; a brief that needs root must be re-spawned by the "
@@ -3378,6 +3389,43 @@ def prepare_source_worktree(shared, rec, *, ensure):
 def kit_settings_sha256(body_path: Path | None) -> str | None:
     """sha256 of the settings.local.json st just wrote, for trust_surface_refusal."""
     return hashlib.sha256(Path(body_path).read_bytes()).hexdigest() if body_path else None
+
+
+def changed_harness_settings(rec: dict) -> list[str]:
+    """The harness settings st wrote for this job that no longer hold its bytes.
+
+    A job could open its own .claude/settings.local.json, drop the root denies,
+    and go on: Claude Code reloads that file during a session. The deny rules
+    are only as good as the file, so the report compares it with the digest st
+    recorded when it wrote it. Only files st recorded a digest for are checked;
+    a protected job UID's settings are staged by the operator, not st."""
+    if rec.get("uid_binding"):
+        return []
+    files = []
+    if rec.get("kit_settings_sha256") and rec.get("workspace"):
+        files.append((Path(rec["workspace"]) / ".claude" / "settings.local.json",
+                      rec["kit_settings_sha256"], ".claude/settings.local.json"))
+    if rec.get("codex_rules") and rec.get("codex_rules_sha256"):
+        files.append((Path(rec["codex_rules"]), rec["codex_rules_sha256"],
+                      f"Codex rules/{Path(rec['codex_rules']).name}"))
+    changed = []
+    for path, want, label in files:
+        try:
+            if path.is_symlink():
+                changed.append(f"{label} (now a symlink)")
+            elif not path.is_file():
+                changed.append(f"{label} (removed)")
+            elif hashlib.sha256(path.read_bytes()).hexdigest() != want:
+                changed.append(label)
+        except OSError as error:
+            changed.append(f"{label} (unreadable: {type(error).__name__})")
+    return changed
+
+
+#: The first line of the result when changed_harness_settings() names a file.
+SETTINGS_CHANGED = ("REPORT REFUSED: this job changed its own harness settings after st wrote "
+                    "them: {files}. Its verdict is not taken; it ends failed and the item goes "
+                    "back unfinished.")
 
 
 #: What a harness loads from a trusted folder: Claude Code's hooks, skills and

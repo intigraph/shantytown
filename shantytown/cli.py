@@ -6507,6 +6507,30 @@ def _spawn_summary(a) -> str:
     return a.summary or ""
 
 
+def _spawn_settings_changed(a, name, changed):
+    """End a job whose harness settings differ from what st wrote: failed, the
+    item back unfinished, and the changed files named on the item."""
+    from . import ephemeral as eph
+    line = eph.SETTINGS_CHANGED.format(files=", ".join(changed))
+    print(line, file=sys.stderr, flush=True)
+    if a.dry_run:
+        return REFUSED
+    # Inline text only: an attended job may not publish a file by path.
+    own = (a.summary or "").strip()
+    summary = line + (f"\n\nThe job's own report ({a.verdict or 'no verdict'}), not taken:\n{own}"
+                      if own else "")
+    with eph.lock(a.root):
+        rec = eph.read(a.root, name)
+        if rec is not None and rec.get("result") is None:
+            rec["harness_settings_changed"] = list(changed)
+            eph.write(a.root, rec)
+    _rec, problems = _spawn_end(a, name, "failed", summary, "report", detached=True,
+                                statement=None)
+    for p in problems:
+        print(f"  ⚠ {p}", file=sys.stderr)
+    return REFUSED
+
+
 def _spawn_statement(a, job):
     """What a task job says about its item; other jobs never change its status."""
     from . import ephemeral as eph, job_item_status
@@ -6915,6 +6939,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # Migrated hosts require the verified job principal. Compatibility
             # mode retains the workspace/ancestry and matching-claim checks.
             me = _report_identity(a, policy, actor, inside)
+            # Before the verdict is read: a job that dropped its own deny rules
+            # has no verdict worth taking, whatever it says.
+            if changed := eph.changed_harness_settings(eph.read(a.root, me) or {}):
+                return _spawn_settings_changed(a, me, changed)
             if member:
                 from . import bound_haul
                 if a.dry_run or getattr(a, "summary_file", None) or (begin and a.verdict):
