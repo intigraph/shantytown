@@ -86,9 +86,8 @@ def archived_path(root, name: str) -> Path | None:
 
 def archived_names(root) -> set[str]:
     """Every archived job name: directory listings only, nothing is parsed."""
-    from .ephemeral import BINDING_SUFFIX
-    return {p.stem for month in _months(root) for p in month.glob("eph-*.json")
-            if not p.name.endswith(BINDING_SUFFIX)}
+    from .ephemeral import record_files
+    return {p.stem for month in _months(root) for p in record_files(month)}
 
 
 def index_rows(root) -> dict[str, dict]:
@@ -116,10 +115,10 @@ def archived_records(root, where: Callable[[dict], bool] | None = None) -> list[
     """Archived records. Without `where`, every archived file. With it, only the
     files whose index row matches: a row whose file is missing is a move that
     has not happened yet, and that record is still read from the hot directory."""
-    from .ephemeral import BINDING_SUFFIX, _read_record
+    from .ephemeral import BINDING_SUFFIX, _read_record, record_files
     out = []
     if where is None:
-        paths = [p for month in _months(root) for p in sorted(month.glob("eph-*.json"))]
+        paths = [p for month in _months(root) for p in record_files(month)]
     else:
         base = archive_dir(root)
         paths = [base / str(row.get("month")) / f"{name}.json"

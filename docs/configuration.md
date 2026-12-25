@@ -721,6 +721,30 @@ it. Allocation and the ledger write share the existing spawn admission lock.
 The full `eph-<job>-<name>` identity remains in panes, inbox senders and comments.
 Explicit controller-bound identities retain their assigned names.
 
+#### Plain names
+
+`[ephemeral] plain_names = true` names every new job `<word>-<6 hex>`, for example
+`raptor-3f9a1c`, whatever its kind. The default is `false`.
+
+- The word and the token are both random. Nothing counts and nothing reads older
+  names, so hosts with separate records can launch at the same time. If this host
+  already uses a name (a record, a runtime home, a held name, a mini or a branch
+  `wt/<name>`), `st` draws again, at most 8 times, and then refuses the launch.
+- `names` may choose some of the built-in words shown above; without it, all 18
+  are used. Other words and an empty list are refused while the setting is on:
+  without a prefix, the built-in list is what tells a job from another name.
+- The name does not say the kind. The job's record does, and `st agent spawn
+  --list`, result lines and the job's own messages show it as a separate word. A
+  check that needs the kind and has no record gets no proof from a plain name.
+- A crew member cannot have a name of this shape.
+- Older names stay valid, and jobs in flight keep theirs.
+
+Turn it on only when every tool that reads job names or `wt/<name>` branches
+knows this shape too. Each host sets it for itself, and setting it back to
+`false` is the way back: new jobs then get the older names at once. An `st`
+version from before this setting does not recognise a plain name as a job, so
+let those jobs end before you install one.
+
 ### Release bot authors
 
 `[ephemeral] forge_token_ref` optionally names a credential reference such as

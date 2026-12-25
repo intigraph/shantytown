@@ -4449,6 +4449,12 @@ def _cmd_new(a) -> int:
     except LookupError as e:
         print(f"  refused: {e}", file=sys.stderr)
         return REFUSED
+    from . import ephemeral, job_names
+    if job_names.is_plain(card.name) and ephemeral.read(a.root, card.name) is None:
+        # Everything that sees only the name would take this crew member for a job.
+        print(f"  refused: {card.name} has the shape of a job name, and no job record says it "
+              "is one; give the crew member another name", file=sys.stderr)
+        return REFUSED
     runtime = _runtime(a, panes)
     return _launch(a, card, panes, runtime, dry_run=a.dry_run)
 
@@ -16203,7 +16209,8 @@ def _cmd_crew(a) -> int:
         if work.startswith(triage_mod.IDLE):
             # An idle ephemeral agent is between turns of ITS job, not free
             # for board work (aegis-c01c.2); it is listed on its own line.
-            if not ag.name.startswith("eph-"):
+            from .job_names import looks_like_job
+            if not looks_like_job(ag.name):
                 free.append(ag.name)
         elif work == "stalled":
             stalled.append(ag.name)

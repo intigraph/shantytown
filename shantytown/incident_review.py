@@ -17,7 +17,7 @@ import re
 import stat
 from typing import Protocol
 
-from .ephemeral import Request, is_ephemeral_name, validate
+from .ephemeral import Request, record_is_job, validate
 from .incident_consumer import _canonical, _create_once, _digest, _journal_dir_ok
 from .incident_report import Refusal
 
@@ -48,7 +48,7 @@ def _bound(record, request, author):
             and type(record.get('pr')) is int
             and isinstance(record.get('name'), str)
             # The shared name rule: a configured names list allocates non-hex tokens.
-            and is_ephemeral_name(record['name']) and record['name'].startswith('eph-review-')
+            and record_is_job(record, 'review')
             and record['name'].casefold() != author.casefold())
 
 

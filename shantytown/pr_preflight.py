@@ -24,6 +24,7 @@ import urllib.request
 import urllib.error
 
 from .forgejo import parse_remote
+from .job_names import looks_like_job
 
 
 class Refused(ValueError):
@@ -931,7 +932,7 @@ def record_authorship(result, *, root=None, actor=None, quipu=None, policy=None,
 
     def failure(why):
         return authorship_failure(repo or result.get("repo", "?"), result.get("number", "?"),
-                                  why, loud=loud or os.environ.get("SHANTY_AGENT", "").startswith("eph-"))
+                                  why, loud=loud or looks_like_job(os.environ.get("SHANTY_AGENT")))
 
     stage = "config load"
     try:
@@ -991,7 +992,7 @@ def command(args):
             note = record_authorship(result, root=getattr(args, "root", None), repo=args.repository)
             result["authorship"] = note
             name = os.environ.get("SHANTY_AGENT", "")
-            if name.startswith("eph-"):
+            if looks_like_job(name):
                 from . import ephemeral as eph
                 try:
                     from .publication_receipt import submit
