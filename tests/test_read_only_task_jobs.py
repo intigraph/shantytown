@@ -4,6 +4,7 @@ the previewed prompt with the one actually delivered, direct and queued, and
 show every publication path refusing for a read-only job while still working
 for an ordinary one."""
 import json
+import os
 import subprocess
 import types
 
@@ -288,6 +289,67 @@ def test_provisioning_cannot_silently_drop_the_claude_denies(tmp_path):
     perms = json.loads(path.read_text())["permissions"]
     assert perms["allow"] == ["Bash(ls:*)"]
     assert {"AskUserQuestion", "Edit", "Bash(git push:*)"} <= set(perms["deny"])
+
+
+def _launch_env(tmp_path, harness, **rec):
+    """The git settings a real launch gives this job's commands."""
+    ws = tmp_path / f"ws-{harness}-{len(rec)}"
+    subprocess.run(["git", "init", "-q", str(ws)], check=True)
+    rec = dict(name="eph-task-abc123", job="task", item="it-1", harness=harness, workspace=str(ws),
+               worktree_of=str(ws), state=eph.LAUNCHING, **rec)
+    if harness == "codex":
+        args = eph.codex_job_sandbox(rec, unattended=False, cache_home=tmp_path / "cache")
+        assert all(eph._SANDBOX_ARG.fullmatch(a) for a in args[1::2])
+        pairs = (a.removeprefix("shell_environment_policy.set.").split("=", 1) for a in args[1::2]
+                 if a.startswith("shell_environment_policy.set.GIT_CONFIG"))
+        return {key: json.loads(value) for key, value in pairs}
+    path = ws / ".claude" / "settings.local.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"env": {"KEPT": "1"}}))
+    rec["kit_settings_sha256"] = eph.kit_settings_sha256(path)
+    eph.write(tmp_path, rec)
+    eph.reapply_attended_settings(tmp_path, rec["name"])
+    env = json.loads(path.read_text())["env"]
+    assert env.pop("KEPT") == "1"
+    return env
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_push_from_a_read_only_job_reaches_no_remote(tmp_path, harness):
+    """The push that got out was started by python, where no deny rule sees it."""
+    (tmp_path / "ordinary").mkdir()
+    assert _launch_env(tmp_path / "ordinary", harness) == {}
+    env = _launch_env(tmp_path, harness, read_only=True)
+    assert env == ro.NO_PUSH_ENV
+    tree, local = tmp_path / "tree", tmp_path / "local.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(local)], check=True)
+    subprocess.run(["git", "init", "-q", str(tree)], check=True)
+
+    def run(*args, given=env):
+        return subprocess.run(["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@example.org",
+                               *args], env={**os.environ, **given}, capture_output=True, text=True)
+    assert run("commit", "-q", "--allow-empty", "-m", "x").returncode == 0
+
+    # `get-url --push` is the address git itself would push to; the suite never
+    # tries a real one. The ordinary job's answer shows the check can fail.
+    for url in ("git@fixture.invalid:o/n.git", "ssh://git@fixture.invalid/o/n.git", "alias:o/n",
+                "https://fixture.invalid/o/n.git"):
+        run("config", "--replace-all", "remote.origin.url", url)
+        assert run("remote", "get-url", "--push", "origin").stdout.strip() == ro._NOWHERE + url
+        assert run("remote", "get-url", "--push", "origin", given={}).stdout.strip() == url
+        assert run("remote", "get-url", "origin").stdout.strip() == url     # reading still works
+    for url in (str(local), "file://" + str(local)):
+        assert run("remote", "set-url", "origin", url).returncode == 0
+        assert run("push", "-q", "origin", "HEAD:refs/heads/x").returncode == 0
+
+
+def test_the_job_after_a_read_only_job_can_push(tmp_path, monkeypatch):
+    for key, value in ro.NO_PUSH_ENV.items():
+        monkeypatch.setenv(key, value)
+    env = eph._drain_environment(tmp_path)
+    assert not set(ro.NO_PUSH_ENV) & set(env)
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "gc.auto")       # someone else's setting stays
+    assert eph._drain_environment(tmp_path)["GIT_CONFIG_KEY_0"] == "gc.auto"
 
 
 # --- completion ---------------------------------------------------------------

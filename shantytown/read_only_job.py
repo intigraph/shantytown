@@ -151,6 +151,27 @@ CODEX_FORBID = (
             "rescope", "ack", "comments", "label", "dep", "msg"]),
 )
 
+#: Git settings in a read-only job's environment that send every push nowhere.
+#: The deny rules above see only the command the harness runs. A push started by
+#: python inside a test run went to a public repository past all of them; every
+#: git the job starts inherits these. The empty prefix matches any address, and
+#: the longer ones keep pushes to local folders, which test suites need. Fetches
+#: are not changed. A remote with its own pushurl is not rewritten by git.
+_NOWHERE = "read-only-job-may-not-push:"
+_NO_PUSH = ((_NOWHERE, ""), ("/", "/"), ("file://", "file://"))
+NO_PUSH_ENV = {"GIT_CONFIG_COUNT": str(len(_NO_PUSH))}
+for _i, (_to, _prefix) in enumerate(_NO_PUSH):
+    NO_PUSH_ENV[f"GIT_CONFIG_KEY_{_i}"] = f"url.{_to}.pushInsteadOf"
+    NO_PUSH_ENV[f"GIT_CONFIG_VALUE_{_i}"] = _prefix
+
+
+def without_no_push(env: dict) -> dict:
+    """The environment for what follows an ended read-only job, such as the drain
+    that launches the next one: that job may push."""
+    if env.get("GIT_CONFIG_KEY_0") != NO_PUSH_ENV["GIT_CONFIG_KEY_0"]:
+        return env
+    return {key: value for key, value in env.items() if key not in NO_PUSH_ENV}
+
 
 # --- the prompt ---------------------------------------------------------------
 

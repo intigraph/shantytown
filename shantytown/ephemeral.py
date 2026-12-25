@@ -2446,7 +2446,8 @@ def _drain_environment(root, source=None) -> dict | None:
                 # for the existing controller drain; never guess a bus address.
                 return None
     env.pop("SHANTY_AGENT", None)
-    return env
+    from .read_only_job import without_no_push
+    return without_no_push(env)
 
 
 def _recruits(root) -> bool:
@@ -3165,6 +3166,10 @@ def reapply_attended_settings(root, name) -> Path | None:
     else:
         cfg["permissions"] = {"allow": list(job["permissions"]["allow"]),
                               "deny": sorted(set(deny) | set(job["permissions"]["deny"]))}
+    from . import read_only_job
+    if read_only_job.enabled(rec):
+        given = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+        cfg["env"] = {**given, **read_only_job.NO_PUSH_ENV}
     body = json.dumps(cfg, indent=2, sort_keys=True) + "\n"
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     emitted = body.encode("utf-8")
@@ -3533,7 +3538,11 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
             args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
     elif ssh := codex_job_ssh_command():
         args += ["-c", "shell_environment_policy.set.GIT_SSH_COMMAND=" + json.dumps(ssh)]
-    for key, value in codex_job_tool_env(rec).items():
+    tool_env = codex_job_tool_env(rec)
+    if rec.get("read_only"):
+        from .read_only_job import NO_PUSH_ENV
+        tool_env = {**tool_env, **NO_PUSH_ENV}
+    for key, value in tool_env.items():
         args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
     return args
 
@@ -3902,7 +3911,13 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
                           r'|ANSIBLE_REMOTE_TEMP|ANSIBLE_HOME|npm_config_cache|UV_CACHE_DIR|CARGO_HOME|GOCACHE|TMPDIR)="/[A-Za-z0-9_./-]+/\.work/job-env/'
                           r'(?:run|ansible-local|ansible-remote|ansible-home|npm-cache|uv-cache|cargo|go-cache|tmp)"'
                           r'|shell_environment_policy\.set\.TMPDIR="/tmp/stj-[0-9a-f]{16}"'
-                          r'|shell_environment_policy\.set\.XDG_RUNTIME_DIR="/tmp/stj-[0-9a-f]{16}/run"')
+                          r'|shell_environment_policy\.set\.XDG_RUNTIME_DIR="/tmp/stj-[0-9a-f]{16}/run"'
+                          # read_only_job.NO_PUSH_ENV's exact shape: it can only
+                          # change where a push goes, never run a command.
+                          r'|shell_environment_policy\.set\.GIT_CONFIG_COUNT="3"'
+                          r'|shell_environment_policy\.set\.GIT_CONFIG_KEY_[0-2]='
+                          r'"url\.(?:read-only-job-may-not-push:|/|file://)\.pushInsteadOf"'
+                          r'|shell_environment_policy\.set\.GIT_CONFIG_VALUE_[0-2]="(?:|/|file://)"')
 
 
 def codex_job_build_args() -> list:

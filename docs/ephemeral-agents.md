@@ -234,8 +234,8 @@ process up to the tmux server, so `env -u SHANTY_AGENT` does not hide it
 
 **This stops an accident, not a determined job.** It does not stop a job that runs
 `git push`, `tmux` or `rm` itself: a job runs as the operator's Unix user, with that
-user's SSH key and forge login. The deny rules of a read-only job catch the plain
-spelling of `git push` only. The limit for that is a separate Unix user for jobs, with
+user's SSH key and forge login. In a read-only job every `git push` to a real remote
+fails, but the job could clear the setting that does it. The limit for that is a separate Unix user for jobs, with
 its own credentials. Two cases are also not recognised: a process whose parents have
 exited and that has no `SHANTY_AGENT` itself, and, on a host without `/proc` (macOS),
 a process that removed the variable.
@@ -3914,6 +3914,10 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --no-pr \
 - Claude jobs lose the edit tools and the usual `git`, `gh`, `st` and `sd` write
   commands. Codex jobs get the same command rules and no writable Git directory.
   Other harnesses and unattended jobs are refused before launch.
+- Git in the job sends every push to an address that does not exist
+  (`url.<base>.pushInsteadOf` in its environment), also when a script or a test
+  starts it. Fetches and pushes to a local folder still work. A remote with its own
+  `pushurl` is not covered, nor is a command that clears `GIT_CONFIG_COUNT`.
 - A linked PR is still bound for reading unless `--no-pr` is given.
 
 These controls stop a job that misreads its request. They are not a security
