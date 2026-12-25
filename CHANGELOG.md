@@ -14,6 +14,7 @@
 
 ### Bug Fixes
 
+* An agent's `[session_budget.context_by_agent]` table that sets only thresholds no longer hides the `context_window` its role declares. Capacity resolves on its own: agent, then role, then harness, then fleet. Thresholds are unchanged.
 * The transcript scrub cleans only the records added since its last run, with output byte-identical to a full scrub. It falls back to a full scrub when the transcript was rewritten or shortened, or the policy changed. A refused relocation names its cause and no longer stops the other sessions; `st-history-scrub.sh --repair-relocations` corrects public modes. The archive worker runs at lower CPU priority.
 * The retained-workspace refresh reads git without optional locks. Its budget kills git mid-status, which had left zero-byte `index.lock` files that refused later writes in those trees (aegis-xk2).
 * CI RED owner notices are sent before the PR-event drain spawns any job, so a slow or refused launch no longer delays them (measured 0/12 within 120 s, median 316 s, worst 3387 s); deduplication, supersession and the one retry are unchanged (aegis-fh6.6).
