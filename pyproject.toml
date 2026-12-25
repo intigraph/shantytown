@@ -34,8 +34,6 @@ st-context = "shantytown.work_context_command:main"
 testpaths = ["tests"]
 timeout = 120
 timeout_method = "thread"
-# Keep only failed tests' temp folders; whole-suite runs left gigabytes behind.
-tmp_path_retention_policy = "failed"
 pythonpath = ["."]
 
 [tool.setuptools.package-data]

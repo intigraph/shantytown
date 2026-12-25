@@ -3864,7 +3864,9 @@ the worktree as its rootdir, and a `git` command in an uninitialised `tmp_path` 
 reach the job's own repository. The temp root rather than `--basetemp`: pytest empties
 a `--basetemp` directory at the start of each run, so two runs in one job would delete
 each other's files, while under a temp root each run keeps its own numbered folder.
-This repository also sets `tmp_path_retention_policy = "failed"`.
+This repository does not set `tmp_path_retention_policy = "failed"`: that removes each
+passing test's `tmp_path` at teardown, while tests that replace `os.scandir` still hold
+the patch, and those tests then fail.
 
 Repositories that need dependency preparation can declare a shell command in
 their committed `pyproject.toml`:
