@@ -2733,6 +2733,15 @@ the counting: `2` is once per message. A record without the field was written by
 the earlier line sum, which counted one message once per block (about 1.4x to
 2.9x on the Mac's job records, median 1.9x). Old records are not rewritten, so a
 reader that compares or sums Claude totals must check the field.
+A line naming only the request id counts with the message whose line names
+both ids, in the same file or another file of the job.
+
+The job economics snapshot and `st agent stats --tool-outcomes` read the field
+through `job_usage.counting_version`: an unversioned Claude record is version 1,
+an unversioned Codex record is current (Codex totals were never line sums).
+Version 1 Claude totals are shown apart (`tokens_by_counting`,
+`tokens_earlier_counting`, `usage_by_counting`) and never averaged or summed
+with current ones; one factor cannot convert them.
 
 ## Job-owned tool profiles and graph context
 

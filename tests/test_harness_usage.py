@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import io
 
+import pytest
+
 from shantytown.harness import ClaudeHarness, CodexHarness
 from shantytown import stats
 
@@ -189,3 +191,26 @@ def test_stop_hook_tokens_count_each_message_once(tmp_path):
                                       _block("msg_a", "tool_use", U1),
                                       _block("msg_b", "text", U2)])
     assert stats._transcript_tokens(str(p)) == (3, 35)
+
+
+def _only_request_id(mid, kind, usage):
+    """A line of the same message that names only its request id."""
+    line = _block(mid, kind, usage)
+    del line["message"]["id"]
+    return line
+
+
+@pytest.mark.parametrize("order", ["message_id_first", "request_id_first"])
+def test_claude_message_keyed_by_message_id_and_by_request_id_counts_once(tmp_path, order):
+    lines = [_block("msg_a", "text", U1), _only_request_id("msg_a", "tool_use", U1)]
+    if order == "request_id_first":
+        lines.reverse()
+    p = _write(tmp_path / "s.jsonl", lines + [_block("msg_b", "text", U2)])
+    assert ClaudeHarness().read_usage(p).total_tokens == 182 + 206
+
+
+def test_claude_request_id_alias_does_not_merge_distinct_requests(tmp_path):
+    """The alias check can fail: two request ids are two calls."""
+    p = _write(tmp_path / "s.jsonl", [_block("msg_a", "text", U1),
+                                      _only_request_id("msg_b", "text", U1)])
+    assert ClaudeHarness().read_usage(p).total_tokens == 2 * 182

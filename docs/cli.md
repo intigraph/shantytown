@@ -621,6 +621,11 @@ to get `calls.total`. Crew includes the `UNKNOWN` agent. The separate
 matching name and time interval, including `ambiguous_job_calls`. Family
 counts can overlap when one call touches several families.
 
+Each job's `usage` carries `counting_version` beside `total_tokens`, and
+`usage_by_counting` sums known job totals within each version only. A Claude
+record without the field is version 1, the line sum that counted a message
+once per content block, so its totals are not added to version 2 totals.
+
 `reconciliation.balanced` checks arithmetic against an independent count in
 the same SQLite snapshot. Check `fully_reconciled` for attribution as well.
 It requires balance, a complete ledger read and no unmatched or unknown

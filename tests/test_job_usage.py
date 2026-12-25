@@ -4,6 +4,8 @@ import json
 import os
 import time
 
+import pytest
+
 from shantytown import ephemeral as eph, job_usage
 from shantytown.stats import _claude_project_dir
 
@@ -288,3 +290,37 @@ def test_a_resumed_claude_session_does_not_recount_the_carried_messages(tmp_path
     resumed.write_text(_assistant("msg_a", u))
     got = job_usage.collect(rec, home=tmp_path / "home", state_base=tmp_path / "state")
     assert got["state"] == "known" and got["totals"]["total_tokens"] == 10
+
+
+def test_a_message_tied_to_its_request_id_only_in_a_later_file_counts_once(tmp_path):
+    """The older transcript names msg_a's lines by request id alone; the
+    resumed one carries the message with both ids. One message, one count."""
+    ws = tmp_path / "ws" / "eph-task-a1b2c3"
+    d = tmp_path / "home" / ".claude" / "projects" / _claude_project_dir(str(ws))
+    d.mkdir(parents=True)
+    u = {"input_tokens": 1, "output_tokens": 4}
+    first, resumed = d / "first.jsonl", d / "resumed.jsonl"
+    first.write_text(json.dumps({"type": "assistant", "requestId": "req_a",
+                                 "message": {"content": [], "usage": u}}) + "\n")
+    resumed.write_text(json.dumps({"type": "assistant", "requestId": "req_a",
+                                   "message": {"id": "msg_a", "content": [], "usage": u}}) + "\n"
+                       + _assistant("msg_b", u))
+    os.utime(first, (1_000, 1_000))
+    os.utime(resumed, (2_000, 2_000))
+    rec = {"name": "eph-task-a1b2c3", "harness": "claude", "workspace": str(ws)}
+    got = job_usage.collect(rec, home=tmp_path / "home", state_base=tmp_path / "state")
+    assert got["totals"]["total_tokens"] == 2 * 5
+    by_id = {s["id"]: s["usage"]["total_tokens"] for s in got["sessions"]}
+    assert by_id == {"first": 5, "resumed": 5}
+
+
+@pytest.mark.parametrize("rec, version", [
+    ({"harness": "claude", "usage": {"state": "known"}}, 1),
+    ({"harness": "claude", "usage": {"state": "known", "counting_version": 2}}, 2),
+    ({"harness": "codex", "usage": {"state": "known"}}, 2),
+    ({"usage": {"state": "known", "harness": "claude"}}, 1),
+    ({"harness": "claude"}, None),
+])
+def test_counting_version_reads_unversioned_claude_records_as_version_one(rec, version):
+    assert job_usage.counting_version(rec) == version
+    assert job_usage.comparable_totals(rec) is (version == 2)
