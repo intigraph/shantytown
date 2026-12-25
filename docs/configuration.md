@@ -759,9 +759,15 @@ enabling the reference.
 `[ephemeral] forge_review_token_ref` optionally names a second credential, the
 controller's own, for a review job's Forgejo verdict comment. It is unset by
 default, and then the review job posts the comment with its own token, as before.
-When it is set, a Forgejo review report posts nothing. It leaves the verdict on
-the job's record, and the controller's next reap pass (`st fleet tend`) posts it
-with this credential and reads it back. The body is the same as before:
+When it is set, a Forgejo review job posts nothing. The controller posts the
+comment with this credential and reads it back. For a verified verdict in the
+job's mailbox, the reap pass (`st fleet tend`) posts it before any landing step,
+using the summary as the job reported it, without the landing notes. A report
+that runs in the job's own process leaves the verdict on the job's record for
+the next reap pass instead. A verdict that is not posted first runs no landing
+step: an APPROVE waits for a lead, even after a later pass posts it, and a
+REQUEST CHANGES says `veto UNKNOWN until posted` on the item, because on Forgejo
+the comment is the veto. The body is the same as before:
 `APPROVE|REQUEST CHANGES at head <sha>`, the findings, then `Independent review by
 st.`. Its login must be one the verdict readers count as inside the repository.
 The job token then needs only read access to issues. On Forgejo, issue write also
@@ -771,7 +777,10 @@ put in a job's environment, files or argv. `env:` references are refused,
 because jobs inherit the controller's environment, and so is the same reference
 as `forge_token_ref`. A sent request that is not acknowledged is recorded as
 `acknowledgement UNKNOWN` and is never sent again. A credential that cannot be
-read sends nothing and leaves the comment queued. On a host where jobs run as
+read sends nothing and leaves the comment queued. A post that a stopped pass
+left half done is reported `acknowledgement UNKNOWN` on the item after 15
+minutes and is never sent again. A finished record whose comment is still
+queued stays out of the ledger archive, and each archive pass names it. On a host where jobs run as
 the controller's own user, the job can still read the credential's file or
 secret command: there this stops mistakes, not a job that looks for it.
 
