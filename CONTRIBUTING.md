@@ -92,7 +92,7 @@ and no external services.
 
 ```bash
 python3 -m pytest -q                       # everything, serial
-python3 -m pytest -q -n auto --dist loadfile # parallel, one worker per CPU
+python3 -m pytest -q -n auto --dist loadfile # parallel, one worker per CPU (in a job: its share)
 python3 -m pytest tests/test_worktree.py   # one file
 python3 -m pytest -k worktree              # by name
 ```

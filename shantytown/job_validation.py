@@ -178,6 +178,21 @@ import uuid
 _reports = []
 _selected = []
 
+try:
+    import pytest
+except ImportError:  # the plugin is only ever loaded by pytest itself
+    pytest = None
+
+if pytest is not None:
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_cmdline_main(config):
+        # Before xdist sizes the run: an explicit -n above the job's share is cut to it.
+        cap = int(os.environ.get("ST_VALIDATION_MAX_WORKERS") or 0)
+        if cap > 0 and hasattr(config.option, "maxprocesses"):
+            current = config.option.maxprocesses
+            config.option.maxprocesses = min(current, cap) if current else cap
+        yield
+
 def pytest_collection_modifyitems(session, config, items):
     wanted = json.loads(os.environ.get("ST_VALIDATION_IDS", "null"))
     if wanted is not None:
@@ -195,6 +210,24 @@ def pytest_sessionfinish(session, exitstatus):
     if int(exitstatus) == 1 or (int(exitstatus) == 5 and os.environ.get("ST_VALIDATION_IDS") != "null"):
         session.exitstatus = 0
 '''
+
+
+def _test_share_env(scratch, env):
+    """Workers and pytest temp for one validation run, set after any preparation.
+
+    The temp root is this run's own scratch, so it goes with the validation
+    directory; the job cannot point it elsewhere. Inside a job the worker cap is
+    the job's share (test_share.validation_workers) and also caps an explicit -n.
+    """
+    from . import test_share
+    temp = scratch / test_share.JOB_TEMP_LEAF
+    temp.mkdir(mode=0o700, exist_ok=True)
+    values = {test_share.TEMPROOT_ENV: str(temp)}
+    workers = test_share.validation_workers(env)
+    if workers:
+        values[test_share.WORKERS_ENV] = str(workers)
+        values["ST_VALIDATION_MAX_WORKERS"] = str(workers)
+    return values
 
 
 def _run_checks(command, checkout, scratch, *, ids=None, timeout=DEFAULT_TIMEOUT, prepare=None,
@@ -231,6 +264,7 @@ def _run_checks(command, checkout, scratch, *, ids=None, timeout=DEFAULT_TIMEOUT
     env["PYTEST_PLUGINS"] = ",".join(filter(None, [env.get("PYTEST_PLUGINS"), "st_validation_receipt"]))
     env["ST_VALIDATION_RECEIPTS"] = str(receipts)
     env["ST_VALIDATION_IDS"] = json.dumps(ids)
+    env.update(_test_share_env(scratch, env))
     returncode = _run_bounded(command, cwd=checkout, env=env, timeout=timeout,
                               stage="the check command", transcript=transcript)
     records = [json.loads(path.read_text()) for path in receipts.glob("*.json")]

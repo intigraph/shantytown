@@ -4604,6 +4604,10 @@ def _bounds_prompt(rec: dict) -> str:
     root = (ROOT_REFUSED + ROOT_STOP if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
+    if rec.get("test_workers"):
+        # Agents passed -n auto, or a larger -n, and several jobs overloaded one host.
+        root += (f"Test runs: this job's share of the host is {rec['test_workers']} test "
+                 f"workers. `pytest -n auto` uses that number; never pass a larger -n.\n")
     if not limits:
         return root
     suffix = ", whichever comes first" if len(limits) > 1 else ""

@@ -1,0 +1,180 @@
+"""A job's test runs take its share of the host, and keep their temp inside the job."""
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from shantytown import config, ephemeral, test_share
+from shantytown.harness import get
+from shantytown.job_validation import validate
+from shantytown.protocols import Agent
+from shantytown.task_attribution import environment
+
+JOB = 'eph-task-abcdef'
+
+
+def git(root, *args):
+    return subprocess.run(['git', '-C', str(root), *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    git(repo, 'config', 'user.name', 'Test')
+    (repo / 'source.py').write_text('answer = 42\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'initial')
+    return repo
+
+
+def job_root(tmp_path, **record):
+    root = tmp_path / 'root'
+    (root / 'ephemeral').mkdir(parents=True)
+    (root / 'ephemeral' / f'{JOB}.json').write_text(json.dumps(
+        {'name': JOB, 'job': 'task', **record}))
+    return root
+
+
+def in_job(monkeypatch, root, workers=None):
+    monkeypatch.setenv('SHANTY_ROOT', str(root))
+    monkeypatch.setenv('SHANTY_AGENT', JOB)
+    if workers is None:
+        monkeypatch.delenv(test_share.WORKERS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(test_share.WORKERS_ENV, str(workers))
+
+
+@pytest.mark.parametrize('cores, slots, deployment, expected', [
+    (10, 4, 0, 2),      # the measured host: four jobs of 2 workers, not 4 x 10
+    (10, 1, 0, None),   # one job slot: nothing set, the job has the whole host
+    (10, 0, 0, None),   # spawning off
+    (3, 4, 0, 1),       # never below one worker
+    (10, 4, 1, 1),      # a lower deployment value wins
+    (10, 4, 5, 2),      # a higher one never raises the share
+    (10, 1, 3, 3),      # a deployment cap applies on a one-slot host too
+])
+def test_share_of_the_host(cores, slots, deployment, expected):
+    assert test_share.share(cores, slots, deployment) == expected
+
+
+def test_policy_share_uses_the_cores_and_the_pool_size(monkeypatch):
+    monkeypatch.setattr(test_share, 'cores', lambda: 10)
+    policy = config.Ephemeral(max_agents=2)
+    assert test_share.for_policy(policy, 4) == 2
+    assert test_share.for_policy(policy, 1) is None
+    assert test_share.for_policy(config.Ephemeral(max_agents=4, test_workers=1)) == 1
+
+
+def test_test_workers_is_a_validated_setting(tmp_path):
+    assert config.load(tmp_path).ephemeral.test_workers == 0
+    (tmp_path / 'shantytown.toml').write_text('[ephemeral]\ntest_workers = 3\n')
+    assert config.load(tmp_path).ephemeral.test_workers == 3
+    (tmp_path / 'shantytown.toml').write_text('[ephemeral]\ntest_workers = -1\n')
+    with pytest.raises(config.ConfigError):
+        config.load(tmp_path)
+
+
+@pytest.mark.parametrize('program', ['claude', 'codex'])
+def test_job_launch_carries_its_share_and_a_temp_root_in_its_worktree(tmp_path, program):
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    root = job_root(tmp_path, test_workers=2, workspace=str(workspace))
+    card = Agent(JOB, role='worker', harness=program, workspace=str(workspace))
+    launch = get(program).launch(card, str(tmp_path / 'settings.json'), root=root)
+    assignments = dict(token.split('=', 1) for token in shlex.split(launch)
+                       if '=' in token and not token.startswith('-'))
+    assert assignments[test_share.WORKERS_ENV] == '2'
+    temp = Path(assignments[test_share.TEMPROOT_ENV])
+    assert temp == workspace / '.work' / 'job-env' / 'pytest-tmp'
+    assert temp.is_dir() and (temp.stat().st_mode & 0o777) == 0o700
+
+
+def test_one_slot_job_gets_no_worker_setting(tmp_path):
+    root = job_root(tmp_path, test_workers=None)
+    env = environment(Agent(JOB, role='worker'), root)
+    assert test_share.WORKERS_ENV not in env
+
+
+def test_start_text_names_the_share():
+    rec = {'deadline': None, 'max_turns': 0, 'test_workers': 2}
+    text = ephemeral._bounds_prompt(rec)
+    assert "share of the host is 2 test workers" in text
+    assert "never pass a larger -n" in text
+    assert "test workers" not in ephemeral._bounds_prompt(dict(rec, test_workers=None))
+
+
+def test_validation_cap_holds_against_a_larger_or_missing_env_value(tmp_path, monkeypatch):
+    root = job_root(tmp_path, test_workers=2)
+    for env_value, expected in ((None, 2), (8, 2), (1, 1)):
+        in_job(monkeypatch, root, env_value)
+        assert test_share.validation_workers() == expected
+    # Outside a job nothing is capped.
+    monkeypatch.delenv('SHANTY_AGENT')
+    monkeypatch.setenv(test_share.WORKERS_ENV, '3')
+    assert test_share.validation_workers() is None
+
+
+def env_dump_command(out):
+    return [sys.executable, '-c',
+            'import json, os, sys; open(sys.argv[1], "w").write(json.dumps(dict(os.environ)))',
+            str(out)]
+
+
+def test_validation_environment_carries_the_share_and_a_temp_root_it_removes(
+        repo, tmp_path, monkeypatch):
+    in_job(monkeypatch, job_root(tmp_path, test_workers=2), workers=8)
+    out = tmp_path / 'env.json'
+    assert validate(repo, env_dump_command(out)) == 0
+    env = json.loads(out.read_text())
+    assert env[test_share.WORKERS_ENV] == '2'
+    temp = Path(env[test_share.TEMPROOT_ENV])
+    assert temp.parent.parent.parent == (repo / '.work').resolve()
+    assert temp.parent.parent.name.startswith('validation-')
+    assert not temp.exists()          # gone with the validation directory
+
+
+def test_validation_outside_a_job_sets_no_worker_cap(repo, tmp_path, monkeypatch):
+    monkeypatch.delenv('SHANTY_AGENT', raising=False)
+    monkeypatch.delenv(test_share.WORKERS_ENV, raising=False)
+    out = tmp_path / 'env.json'
+    assert validate(repo, env_dump_command(out)) == 0
+    env = json.loads(out.read_text())
+    assert test_share.WORKERS_ENV not in env and 'ST_VALIDATION_MAX_WORKERS' not in env
+    assert test_share.TEMPROOT_ENV in env
+
+
+WORKER_COUNT_TEST = '''
+import os, pathlib
+def test_count():
+    pathlib.Path(os.environ["COUNT_OUT"]).write_text(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "0"))
+'''
+
+
+@pytest.mark.parametrize('job, flag, expected', [
+    (True, '8', '2'),       # an explicit -n above the share is cut to it
+    (True, 'auto', '2'),
+    (False, '3', '3'),      # the control: outside a job -n is untouched
+])
+def test_validation_caps_pytest_workers(repo, tmp_path, monkeypatch, job, flag, expected):
+    pytest.importorskip('xdist')
+    (repo / 'test_count.py').write_text(WORKER_COUNT_TEST)
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'count test')
+    if job:
+        in_job(monkeypatch, job_root(tmp_path, test_workers=2))
+    else:
+        monkeypatch.delenv('SHANTY_AGENT', raising=False)
+    out = tmp_path / 'count'
+    monkeypatch.setenv('COUNT_OUT', str(out))
+    command = [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '-n', flag,
+               'test_count.py']
+    assert validate(repo, command) == 0
+    assert out.read_text() == expected

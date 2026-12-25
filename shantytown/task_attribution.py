@@ -17,15 +17,18 @@ def environment(card, root=None):
     item = ""
     kind = None
     task = card.role
+    tests = {}
     if root is not None and ephemeral.is_ephemeral_name(card.name):
         rec = ephemeral.read(root, card.name)
         if rec is not None:
+            from .test_share import job_environment
+            tests = job_environment(rec)
             kind = rec.get('job')
             task = f"eph-{kind}" if kind else card.role
             if rec.get('item'):
                 item = rec["item"]
                 task += f"-{rec['item']}"
-    return {**capture_environment(root, card.name, item), **class_environment(kind),
+    return {**capture_environment(root, card.name, item), **class_environment(kind), **tests,
             'SHANTY_TASK': task, 'QUIPU_TASK': task, 'QUIPU_AGENT': card.name}
 
 
