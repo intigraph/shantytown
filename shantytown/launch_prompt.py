@@ -31,6 +31,7 @@ CONSTANTS = (
     "read_only_job._JOB", "read_only_job._BRIEF_OPEN", "read_only_job._BRIEF_CLOSE",
     "alert_triage_job.CONTRACT", "job_context.COMMENTS_UNREAD", "stale_draft.FINISH_TASK",
     "review_scope.IN", "review_scope.OUT", "read_only_job.VERDICTS", "ephemeral.ROOT_REFUSED",
+    "entities_used.BRIEF",
 )
 WRITERS = (
     "cli._spawn_prompt_text", "cli._spawn_main_red_prompt", "ephemeral.prompt",
