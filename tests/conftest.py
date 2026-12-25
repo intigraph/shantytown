@@ -109,7 +109,7 @@ def _no_host_verdict_signers(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _no_sudo_probe(monkeypatch):
-    """`st agent spawn --list` probes `sudo -n true` once per host. The suite
+    """A job launch runs `sudo -n true` once per host. The suite
     must never run sudo on the machine that runs it; tests of the probe pass
     their own probe or restore this one."""
     from shantytown import ephemeral

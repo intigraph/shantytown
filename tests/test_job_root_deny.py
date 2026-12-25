@@ -12,6 +12,7 @@ import pytest
 
 from shantytown import cli, config
 from shantytown import ephemeral as eph
+from test_ephemeral import _st, store  # noqa: F401 -- fixture
 
 NOW = 1_800_000_000.0
 ROLES = {"boss": "administrator", "lead1": "lead"}
@@ -241,17 +242,19 @@ def test_start_text_says_root_is_refused_and_how_to_get_it(tmp_path):
     rec = _plan(tmp_path)
     rec["name"] = "eph-task-000001"
     text = eph.prompt(rec)
-    assert eph.ROOT_REFUSED in text and "--allow-root REASON" in text
+    assert eph.ROOT_REFUSED + eph.ROOT_STOP in text and "--allow-root REASON" in text
+    for words in ("stop that step and report it", "no `bash -c`", "no script", "no other program"):
+        assert words in text
     rec["allow_root"] = {"reason": "enable safaridriver", "by": "boss"}
     text = eph.prompt(rec)
-    assert eph.ROOT_REFUSED not in text
+    assert eph.ROOT_REFUSED not in text and eph.ROOT_STOP not in text
     assert "--allow-root: enable safaridriver" in text
 
 
 # --- bypass forms the first version let through -----------------------------------
 # Each is one row so each can be shown red on its own. Read from the rules by
-# the model above, not run: these patterns are a speed bump, and the boundary is
-# the host's sudoers (see host_root below).
+# the model above, not run: these patterns are a seat belt, and the wall is
+# a job user without passwordless root (see the host check below).
 
 BYPASSES = [
     "sh -c 'sudo safaridriver --enable'",
@@ -352,70 +355,191 @@ def test_every_attended_codex_job_kind_forbids_root(job):
     assert '"allow"' not in body.split("\n", 2)[1] or job in ("task", "triage")
 
 
-# --- this host: would it give a job root? -----------------------------------------
+# --- this host: does it give a job root? -------------------------------------------
+# Every answer here is a test double. The suite never runs sudo.
 
-@pytest.mark.parametrize("answer, marker", [("passwordless", "host root: GIVEN"),
-                                            ("password", "host root: not given"),
-                                            ("absent", "No sudo on this host"),
-                                            ("unknown", "host root: UNKNOWN")])
-def test_host_root_is_probed_once_recorded_and_rendered(tmp_path, answer, marker):
-    calls = []
-
-    def probe():
-        calls.append(1)
-        return answer
-
-    state = eph.host_root(tmp_path, now=NOW, probe=probe)
-    assert state["sudo"] == answer and marker in eph.render_host_root(state, NOW + 7200)
-    eph.host_root(tmp_path, now=NOW, probe=probe)
-    # Recorded answers are not probed again; UNKNOWN is asked again next time.
-    assert len(calls) == (2 if answer == "unknown" else 1)
-    assert eph.host_root_path(tmp_path).exists() is (answer != "unknown")
+GIVES = "this host gives jobs root"
+UNKNOWN = "root for jobs: UNKNOWN"
 
 
-def test_a_recorded_host_root_answer_expires(tmp_path):
-    # Kept forever, "password" went on showing "not given" after the host's
-    # sudoers gained NOPASSWD. A day later the probe runs again.
-    answers = iter(["password", "passwordless"])
-    assert eph.host_root(tmp_path, now=NOW, probe=lambda: next(answers))["sudo"] == "password"
-    later = NOW + eph.HOST_ROOT_TTL_S - 1
-    assert eph.host_root(tmp_path, now=later, probe=lambda: "x")["sudo"] == "password"
-    state = eph.host_root(tmp_path, now=NOW + eph.HOST_ROOT_TTL_S, probe=lambda: next(answers))
-    assert state == {"sudo": "passwordless", "probed_at": NOW + eph.HOST_ROOT_TTL_S}
-    assert "GIVEN" in eph.render_host_root(eph.host_root(tmp_path, now=state["probed_at"]),
-                                           state["probed_at"])
+@pytest.fixture
+def probe(monkeypatch):
+    """Answers the check from `answer` and counts how often it was asked."""
+    class Probe:
+        answer, calls = "unknown", 0
+
+        def __call__(self):
+            self.calls += 1
+            return self.answer
+    double = Probe()
+    monkeypatch.setattr(eph, "_probe_sudo", double)
+    return double
 
 
-@pytest.mark.parametrize("record", [{"sudo": "password"},                       # no date
-                                    {"sudo": "password", "probed_at": NOW + 60},  # future
-                                    {"sudo": "password", "probed_at": "today"}])
-def test_an_undated_host_root_record_is_probed_again(tmp_path, record):
+def _record(root):
+    return json.loads(eph.host_root_path(root).read_text())
+
+
+def _shown(root, capsys, *command):
+    capsys.readouterr()
+    assert cli.main(["--root", str(root), "agent", "spawn", *command]) == cli.OK
+    return [line.strip() for line in capsys.readouterr().out.splitlines()
+            if GIVES in line or "root for jobs" in line]
+
+
+@pytest.mark.parametrize("command", [("--list",), ("--pool", "status")])
+@pytest.mark.parametrize("answer, line", [("passwordless", GIVES), ("unknown", UNKNOWN),
+                                          ("password", None)])
+def test_list_and_pool_status_show_the_answer_in_one_line(tmp_path, probe, capsys, command,
+                                                          answer, line):
+    probe.answer = answer
+    eph.check_host_root(tmp_path, now=time.time())
+    shown = _shown(tmp_path, capsys, *command)
+    assert [s.startswith(line) for s in shown] == [True] if line else shown == []
+
+
+def test_the_line_goes_away_when_the_host_stops_giving_root(tmp_path, probe, capsys):
+    probe.answer = "passwordless"
+    eph.check_host_root(tmp_path, now=time.time() - eph.HOST_ROOT_TTL_S["passwordless"])
+    assert GIVES in _shown(tmp_path, capsys, "--list")[0]
+    probe.answer = "password"
+    eph.check_host_root(tmp_path, now=time.time())
+    assert _shown(tmp_path, capsys, "--list") == []
+
+
+def test_the_record_names_the_host_and_the_time(tmp_path, probe, monkeypatch):
+    monkeypatch.setenv("SHANTY_PHYSICAL_HOST", "host-a")
+    probe.answer = "password"
+    eph.check_host_root(tmp_path, now=NOW)
+    assert _record(tmp_path) == {"sudo": "password", "host": "host-a", "probed_at": NOW}
+    assert eph.host_root_lines(tmp_path, NOW) == []
+    # Another host's "no" says nothing about this one.
+    monkeypatch.setenv("SHANTY_PHYSICAL_HOST", "host-b")
+    assert eph.host_root_lines(tmp_path, NOW)[0].startswith(UNKNOWN)
+    eph.check_host_root(tmp_path, now=NOW)
+    assert probe.calls == 2 and _record(tmp_path)["host"] == "host-b"
+
+
+@pytest.mark.parametrize("answer", ["passwordless", "password", "unknown"])
+def test_the_check_is_not_repeated_until_the_answer_is_old(tmp_path, probe, answer):
+    probe.answer = answer
+    ttl = eph.HOST_ROOT_TTL_S[answer]
+    for later in (0, 1, ttl - 1):
+        eph.check_host_root(tmp_path, now=NOW + later)
+    assert probe.calls == 1
+    eph.check_host_root(tmp_path, now=NOW + ttl)
+    assert probe.calls == 2 and _record(tmp_path)["probed_at"] == NOW + ttl
+
+
+def test_an_old_no_is_unknown_and_an_old_yes_stays(tmp_path, probe):
+    old = NOW + eph.HOST_ROOT_TTL_S["password"]
+    probe.answer = "password"
+    eph.check_host_root(tmp_path, now=NOW)
+    assert eph.host_root_lines(tmp_path, old)[0].startswith(UNKNOWN)
+    eph.host_root_path(tmp_path).unlink()
+    probe.answer = "passwordless"
+    eph.check_host_root(tmp_path, now=NOW)
+    assert eph.host_root_lines(tmp_path, old)[0].startswith(GIVES)
+
+
+@pytest.mark.parametrize("record", ["not json", "[]",
+                                    '{"sudo": "password", "probed_at": 1800000000.0}',  # no host
+                                    '{"sudo": "password", "host": "host-a"}',            # no time
+                                    '{"sudo": "password", "host": "host-a", "probed_at": "now"}',
+                                    '{"sudo": "absent", "host": "host-a", "probed_at": 1800000000.0}',
+                                    '{"sudo": "password", "host": "host-a", "probed_at": 1800000060.0}'])
+def test_a_record_that_proves_nothing_is_unknown_and_checked_again(tmp_path, probe, monkeypatch,
+                                                                   record):
+    monkeypatch.setenv("SHANTY_PHYSICAL_HOST", "host-a")
     path = eph.host_root_path(tmp_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record))
-    assert eph.host_root(tmp_path, now=NOW, probe=lambda: "passwordless")["sudo"] == "passwordless"
+    path.write_text(record)
+    assert eph.host_root_lines(tmp_path, NOW)[0].startswith(UNKNOWN)
+    eph.check_host_root(tmp_path, now=NOW)
+    assert probe.calls == 1
 
 
-def test_the_probe_runs_sudo_n_true_and_nothing_else(monkeypatch):
+def test_a_record_that_cannot_be_written_does_not_stop_the_launch(tmp_path, probe, monkeypatch,
+                                                                  capsys):
+    def full(*_a):
+        raise OSError("disk full")
+    monkeypatch.setattr(eph.os, "replace", full)
+    eph.check_host_root(tmp_path, now=NOW)
+    assert "not recorded" in capsys.readouterr().err
+    assert eph.host_root_lines(tmp_path, NOW)[0].startswith(UNKNOWN)
+
+
+def test_a_job_never_runs_the_check(tmp_path, probe, monkeypatch, capsys):
+    monkeypatch.setenv("SHANTY_AGENT", "eph-task-a1b2c3")
+    eph.check_host_root(tmp_path, now=NOW)
+    for command in (("--list",), ("--pool", "status")):
+        assert _shown(tmp_path, capsys, *command)[0].startswith(UNKNOWN)
+    assert probe.calls == 0 and not eph.host_root_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize("returncode, stderr, answer", [
+    (0, "", "passwordless"),
+    (1, "sudo: a password is required", "password"),
+    (1, "sudo: interactive authentication is required", "password"),
+    (1, "Sorry, user jo may not run sudo on host-a.", "password"),
+    (1, "jo is not in the sudoers file.", "password"),
+    (1, "", "unknown"),
+    (1, "sudo: The \"no new privileges\" flag is set, which prevents sudo from running as root.",
+     "unknown"),
+    (1, "sudo: /usr/bin/sudo must be owned by uid 0 and have the setuid bit set", "unknown"),
+])
+def test_the_probe_runs_sudo_n_true_and_nothing_else(monkeypatch, returncode, stderr, answer):
     seen = []
 
-    class Done:
-        returncode = 1
+    def run(argv, **kw):
+        seen.append((argv, kw))
+        return subprocess.CompletedProcess(argv, returncode, "", stderr)
 
     monkeypatch.setattr(eph.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(eph.subprocess, "run", lambda argv, **kw: seen.append((argv, kw)) or Done())
-    real = eph.probe_sudo  # the suite stubs _probe_sudo, which --list calls
-    assert real() == "password"
+    monkeypatch.setattr(eph.subprocess, "run", run)
+    assert eph.probe_sudo() == answer   # the suite stubs _probe_sudo, not this one
     (argv, kw), = seen
     assert argv == ["/usr/bin/sudo", "-n", "true"] and kw["stdin"] is subprocess.DEVNULL
-    Done.returncode = 0
-    assert real() == "passwordless"
+
+
+def test_a_check_that_cannot_be_run_is_unknown_not_no(monkeypatch):
     monkeypatch.setattr(eph.shutil, "which", lambda name: None)
-    assert real() == "absent"
+    assert eph.probe_sudo() == "unknown"
+    monkeypatch.setattr(eph.shutil, "which", lambda name: "/usr/bin/" + name)
+    for error in (OSError("exec"), subprocess.TimeoutExpired("sudo", 10)):
+        def run(*_a, _error=error, **_kw):
+            raise _error
+        monkeypatch.setattr(eph.subprocess, "run", run)
+        assert eph.probe_sudo() == "unknown"
 
 
-def test_list_shows_whether_this_host_gives_jobs_root(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(eph, "_probe_sudo", lambda: "passwordless")
-    assert cli.main(["--root", str(tmp_path), "agent", "spawn", "--list"]) == cli.OK
-    out = capsys.readouterr().out
-    assert "host root: GIVEN" in out and "--allow-root" in out
+# --- the spawn command asks, once -----------------------------------------------------
+
+def _spawn(root, item, *more):
+    return _st(root, "--ephemeral", "--job", "task", "--item", item, "--repo", "o/n", *more)
+
+
+def _room(root):
+    path = root / "shantytown.toml"
+    path.write_text(path.read_text().replace("max_agents = 1", "max_agents = 3"))
+
+
+def test_the_first_launch_checks_and_the_next_ones_do_not(store, probe, capsys):  # noqa: F811
+    root, _panes, launched = store
+    _room(root)
+    probe.answer = "passwordless"
+    assert _spawn(root, "it-1", "--dry-run") == cli.OK and probe.calls == 0
+    for n, item in enumerate(("it-1", "it-2"), 1):
+        assert _spawn(root, item) == cli.OK
+        assert len(launched) == n and probe.calls == 1
+    for command in (("--list",), ("--pool", "status")):
+        assert _shown(root, capsys, *command)[0].startswith(GIVES)
+    assert probe.calls == 1
+
+
+def test_a_job_that_tries_to_spawn_does_not_check(store, probe, monkeypatch):  # noqa: F811
+    root, _panes, launched = store
+    _room(root)
+    monkeypatch.setattr(cli, "_spawn_inside", lambda a, **k: "eph-task-a1b2c3")
+    assert _spawn(root, "it-1") == cli.REFUSED
+    assert not launched and probe.calls == 0

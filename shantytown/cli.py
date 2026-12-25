@@ -6825,8 +6825,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 lines += [eph.lost_text(f) for f in eph.lost_launches(a.root, time.time())]
                 print("\n".join("  " + line for line in lines) if lines
                       else "  no ephemeral jobs.")
-                print("  " + eph.render_host_root(eph.host_root(a.root, now=time.time()),
-                                                  time.time()))
+                for line in eph.host_root_lines(a.root, time.time()):
+                    print("  " + line)
             return OK
         if getattr(a, "startup_failures", False):
             from . import launch_failures
@@ -8031,6 +8031,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 expected_launch = json.loads(json.dumps(rec))
                 if drain_budget.get() is not None:
                     reservation = expected_launch
+        if not a.dry_run and not uid_launch:
+            # After plan(): only an admitted launch gets here, never a job. A
+            # protected job UID is another user, and this check says nothing of it.
+            eph.check_host_root(a.root, now=time.time())
         governor_refusal = _spawn_governor_refusal(a, probe)
         # Only a measured exclusion can be deliberately overridden. Account
         # identity, UNKNOWN accounting and capacity waits keep their gates.
