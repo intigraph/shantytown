@@ -1161,6 +1161,16 @@ Forge and item reads share a 90-second budget per pass. With the writer's
 15-minute expiry, leaving a minute for variation in the work before the census.
 Spending the budget makes the census incomplete and marks no item unverified.
 
+A pass held by a busy launch admission still reads one velocity census, with
+its own 90-second budget, after the held duty census has decided the pass's
+result. Its reads start only after the launch was refused, so they cannot
+delay or refuse a launch, and a failed or slow read never changes the pass's
+exit status. It is read-only: it never sends the stale-ready close, whatever
+`close_stale` says. A failure logs one line naming a fixed stage (`setup`,
+`lanes`, `ready`, `leads`, `idle`, `repositories`, `stale`, `assembly`) and a
+reason (`timeout`, `partial`, `unreadable`, `malformed`, `invalid`, `error`),
+with no exception text. A urllib connect timeout counts as `timeout`.
+
 A merge into `main` does not change, so each proven merge commit is kept in
 `velocity/merged-prs.json` under the state root and read again after 7 to 13
 days. Open, closed and unreadable PRs are read on every pass. Deleting the file
