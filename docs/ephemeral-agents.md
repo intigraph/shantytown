@@ -972,8 +972,9 @@ queued once in a fresh pane, ahead of its priority peers. A second unverified
 submission ends terminally. The original pane never receives a second body.
 
 **Pane without its own scope.** With MCP limits enabled, a launch is refused
-while its pane still shares a systemd scope. Nothing has been typed by then, so
-st replaces the pane once and checks again. If that pane has no scope of its
+while its pane still shares a systemd scope. st keeps the pane and waits up to
+15 seconds for the scope. Nothing has been typed by then, so after that st
+replaces the pane once and waits again. If that pane has no scope of its
 own either, the ticket is queued again with its age and overrides, up to three
 times. After that the job ends as `launch failed` with the scope named.
 
@@ -1161,6 +1162,16 @@ enabled and the last ready read found eligible work. It ignores ready observatio
 older than one hour. Missing or stale observations cannot prove a healthy
 interval. Run `promtool test rules examples/alerts/ephemeral-pool.test.yml`
 to check the threshold and recovery before installing the rule.
+
+**Launch health.** `st_launch_scope_wait_total{outcome}` counts waits for a new
+pane's own scope: `in_time`, `late` (more than one second) or `timeout`.
+`st_launch_failures_total{reason}` counts failed job launches as `pane_scope`,
+`source_unavailable`, `startup_unverified` or `other`.
+`st_launch_failures_in_row{reason}` is the current row of failures with one
+cause. A delivered job sets it to zero. Waiting for a free slot or for the
+admission lock changes nothing. The rule in `examples/alerts/launch-health.yml`
+fires at three in a row; check it with
+`promtool test rules examples/alerts/launch-health.test.yml`.
 
 **Cost.** A fill reads the ledger and the queue once, outside the lock, for
 everything the pick needs (claimed items, cooling, finished work), then reads
