@@ -2191,7 +2191,7 @@ def build_parser() -> argparse.ArgumentParser:
     df.add_argument("--dependency-reason", default="", help="one-line technical reason for a closed gate; queue order is not a dependency")
     df.add_argument("--window", action="store_true",
                     help="explicit real scheduled window; permits a short date instead of an event backstop")
-    df.add_argument("--sattler-reason", default="", help="Administrator rationale for an operator ask behind lower priority")
+    df.add_argument("--admin-reason", default="", help="Administrator rationale for an operator ask behind lower priority")
     df.add_argument("-n", "--dry-run", action="store_true")
 
     cr = sub.add_parser("crew", help="who exists, what state, what role")
@@ -15301,7 +15301,7 @@ def _cmd_defer(a) -> int:
         r = d.defer(a.item, a.kind, reason, dry_run=a.dry_run,
                     until=getattr(a, "until", "") or "",
                     dependency_reason=getattr(a, "dependency_reason", ""),
-                    sattler_reason=getattr(a, "sattler_reason", ""),
+                    admin_reason=getattr(a, "admin_reason", ""),
                     gate_authority=_me(a) or "", window=getattr(a, "window", False))
     except (DeferRefused, LookupError) as e:
         print(f"  refused: {e}", file=sys.stderr)
@@ -15312,7 +15312,7 @@ def _cmd_defer(a) -> int:
               file=sys.stderr)
         return CANNOT_TELL
     if "gate_scope_flag:" in r.reason:
-        print("  ⚠ gate scope flagged for Sattler on the next natural tend pass.", file=sys.stderr)
+        print("  ⚠ gate scope flagged for the administrator on the next natural tend pass.", file=sys.stderr)
     if r.gate_owner:
         verb = "already has" if r.noop else "would record" if a.dry_run else "recorded and verified"
         print(f"  {a.item} {verb} external gate for {r.gate_owner}, condition {r.condition!r}.")
