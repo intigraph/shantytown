@@ -30,6 +30,7 @@ import json
 from dataclasses import dataclass, field
 
 from . import config
+from .job_names import looks_like_job
 
 # Agent names become FILENAMES (crew/<name>.json) and tmux SESSION names
 # (st-<name>). Both constrain the character set, and a name that is legal in one
@@ -110,6 +111,8 @@ def validate_name(name: str, what: str = "agent name") -> str:
         raise ScaffoldError(f"{what} cannot be empty")
     if not _NAME.match(name):
         raise ScaffoldError(f"{what} {name!r} is not usable: expected {NAME_RULE}")
+    if looks_like_job(name):
+        raise ScaffoldError(f"{what} {name!r} is not usable: it has the shape of a job name")
     return name
 
 

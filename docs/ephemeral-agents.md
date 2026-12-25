@@ -484,6 +484,7 @@ Set `[ephemeral] names = ["rex", "raptor", "trike"]` to allocate readable names
 such as `eph-task-rex`. The default remains a random six-digit hex token. Names
 are reserved for as long as their ledger records exist; exhaustion adds `-2`,
 `-3`, and so on in list order. Retention, reap and hooks recognize both forms.
+`plain_names = true` drops the prefix and the count: `raptor-3f9a1c` for every kind.
 See [Agent names](configuration.md#agent-names) for validation and allocation details.
 
 ## Why polecats were retired, and what is different here

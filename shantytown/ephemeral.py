@@ -40,10 +40,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import job_profiles
+from . import job_names, job_profiles
 from .disk import PRESSURE_HEADROOM_GB
 
-PREFIX = "eph-"
+PREFIX = job_names.PREFIX
 JOBS = job_profiles.SPAWN_KINDS
 #: "enqueued" (aegis-1jtb): the guarded merge ADDED the PR to the forge's merge
 #: queue and it has not landed. Appended, so the legacy prefix stays stable.
@@ -87,7 +87,7 @@ LAUNCH_GRACE_S = 600
 #: The stop-event reason a job RESULT carries. It is a finished job, never a
 #: stopped crew member to re-dispatch (tier.GOVERNANCE_REASONS renders it apart).
 RESULT_REASON = "ephemeral-result"
-_NAME = re.compile(r"eph-[a-z]+-(?:[0-9a-f]{6}|[a-z][a-z0-9]{1,15}(?:-[0-9]+)?)")
+_NAME = re.compile(job_names.ANY)
 _ITEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
@@ -132,12 +132,63 @@ def is_ephemeral_name(name: str | None) -> bool:
 def is_job_name(name, *kinds: str) -> bool:
     """`name` is an allocated job name of one of `kinds` (review, task, ...).
 
-    The ONE rule for identity checks outside this module: hex tokens and
-    configured list names (with their -N reuse suffix) both qualify, exactly
-    what new_name issues. A hex-only regex elsewhere refused list names
-    (aegis-6b6, aegis-j91)."""
+    The ONE rule for identity checks that have only a name: hex tokens and
+    configured list names (with their -N reuse suffix) both qualify. A hex-only
+    regex elsewhere refused list names. A plain name
+    carries no kind, so it never qualifies here: use record_is_job."""
     return (isinstance(name, str) and is_ephemeral_name(name)
             and any(name.startswith(f"{PREFIX}{kind}-") for kind in kinds))
+
+
+def name_fits(name, *kinds: str) -> bool:
+    """`name` is a job name that does not contradict `kinds`. No proof of kind:
+    the caller still checks `job` in the record, which a plain name needs."""
+    return job_names.is_plain(name) or is_job_name(name, *kinds)
+
+
+def record_is_job(rec, *kinds: str) -> bool:
+    """The record says one of `kinds`, and its name does not say otherwise."""
+    return (isinstance(rec, dict) and rec.get("job") in kinds
+            and name_fits(rec.get("name"), rec["job"]))
+
+
+#: A second collision is already unlikely (6 hex digits per word), so eight in a
+#: row mean a broken random source or leftovers, not bad luck.
+_PLAIN_TRIES = 8
+
+
+def new_plain_name(token: Callable[[], str] = lambda: secrets.token_hex(3), *, root,
+                   words: tuple = (), checkout=None, pick: Callable = secrets.choice) -> str:
+    """A random word and a random token, the same for every kind of job.
+
+    Uniqueness comes from the token, not from a count, so hosts that cannot see
+    each other's records can allocate at the same time. The local checks only
+    draw again when this host already uses the name. Choose under the spawn
+    lock; the caller writes the ledger before unlocking."""
+    for _ in range(_PLAIN_TRIES):
+        name = f"{pick(words or job_names.WORDS)}-{token()}"
+        if not _name_taken(root, name, checkout):
+            return name
+    raise Refused(f"no free job name after {_PLAIN_TRIES} random tries: this host already uses "
+                  "each one (record, runtime home, held name, mini or branch)")
+
+
+def _name_taken(root, name: str, checkout=None) -> bool:
+    """This host still has something under `name`. Looks at this one name only."""
+    from .ephemeral_archive import archived_path
+    # A finished or unreadable receipt reserves its identity too, and a requeued
+    # attempt can still own a mini journal awaiting recovery.
+    if (os.path.lexists(_path(root, name)) or archived_path(root, name) is not None
+            or (Path(root) / "minis" / name).exists() or _runtime_home_taken(name)
+            or name_held(root, name)):
+        return True
+    if not checkout:
+        return False
+    try:
+        return _git("-C", str(checkout), "rev-parse", "--verify", "--quiet",
+                    f"refs/heads/wt/{name}").returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False        # the worktree step reports a checkout git cannot read
 
 
 def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
@@ -506,6 +557,36 @@ def read(root, name: str) -> dict | None:
         return None
 
 
+def reserved_name_refusal(root, name) -> str:
+    """Why no crew member may have this name; "" for every other name and for a
+    job that is running now.
+
+    The hot record decides, never the card: a card can be written by hand, and an
+    ended or archived job leaves its record behind.
+    """
+    if not job_names.is_plain(name):
+        return ""
+    why = f"{name} has the shape of a job name and no running job has it; use another name"
+    try:
+        rec = _read_record(root, _path(root, name))
+    except FileNotFoundError:
+        return why
+    except (OSError, ValueError, Refused):
+        return f"{name} has the shape of a job name and its job record cannot be read"
+    running = isinstance(rec, dict) and rec.get("state") in (LAUNCHING, LIVE, ENDING)
+    return "" if running else why
+
+
+def display_title(root, name: str) -> str:
+    """What a person sees on a plain-named job's window: the name and the kind.
+    UNKNOWN when no record says it; the title decides nothing."""
+    try:
+        kind = (read(root, name) or {}).get("job") if root else None
+    except (OSError, ValueError, Refused):
+        kind = None
+    return f"{name} {kind if kind in JOBS else 'UNKNOWN'} job"
+
+
 def record_path(root, name: str) -> Path:
     """The record's file: hot, else archived, else where a hot one would be."""
     p = _path(root, name)
@@ -518,10 +599,15 @@ def record_path(root, name: str) -> Path:
 BINDING_SUFFIX = ".binding-v1.json"
 
 
+def record_files(directory: Path) -> list[Path]:
+    """The job records directly in `directory`, sorted by name. Bindings are not records."""
+    return sorted(p for p in directory.glob("*.json")
+                  if job_names.is_record_file(p.name) and not p.name.endswith(BINDING_SUFFIX))
+
+
 def hot_names(root) -> set[str]:
     """Names of the hot (not archived) records, without parsing any."""
-    return {p.stem for p in ledger_dir(root).glob(f"{PREFIX}*.json")
-            if not p.name.endswith(BINDING_SUFFIX)}
+    return {p.stem for p in record_files(ledger_dir(root))}
 
 
 def ledger_names(root) -> set[str]:
@@ -634,9 +720,7 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
     ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
     files that can match are opened; hot records are always all returned."""
     out = []
-    for p in sorted(ledger_dir(root).glob(f"{PREFIX}*.json")):
-        if p.name.endswith(BINDING_SUFFIX):
-            continue
+    for p in record_files(ledger_dir(root)):
         try:
             rec = _read_ended(root, p) if ended else _read_record(root, p)
             if isinstance(rec, dict):
@@ -726,11 +810,15 @@ def task_holders(root, item: str, *, ticket: str | None = None,
     return held
 
 
-def _listed(directory: Path, pattern: str) -> list[Path]:
+def is_ticket_file(filename: str) -> bool:
+    return filename.startswith(TICKET_PREFIX) and filename.endswith(".json")
+
+
+def _listed(directory: Path, wanted: Callable[[str], bool]) -> list[Path]:
     # glob turns a permission failure into an empty listing, which would serve
     # every held item; only a missing directory really means "none".
     try:
-        return sorted(p for p in directory.iterdir() if p.match(pattern))
+        return sorted(p for p in directory.iterdir() if wanted(p.name))
     except FileNotFoundError:
         return []
 
@@ -750,11 +838,11 @@ def haul_holds(root) -> tuple[dict, dict, list[str]]:
     holds: dict[str, list[str]] = {}
     unknown: dict[str, str] = {}
     unreadable: list[str] = []
-    sources = ((ledger_dir(root), f"{PREFIX}*.json", (LAUNCHING, LIVE, ENDING), (DONE,)),
-               (queue_dir(root), f"{TICKET_PREFIX}*.json", (QUEUED, CLAIMED), ()))
-    for directory, pattern, holding, idle in sources:
+    sources = ((ledger_dir(root), job_names.is_record_file, (LAUNCHING, LIVE, ENDING), (DONE,)),
+               (queue_dir(root), is_ticket_file, (QUEUED, CLAIMED), ()))
+    for directory, wanted, holding, idle in sources:
         ticket = directory == queue_dir(root)
-        for p in _listed(directory, pattern):
+        for p in _listed(directory, wanted):
             if not ticket and p.name.endswith(BINDING_SUFFIX):
                 continue
             try:
@@ -1640,7 +1728,9 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         if refusal:
             # Queue, never drop (aegis-1jtb): a busy lane is a wait, not a defect.
             raise LaneWait(refusal, not_before)
-    name = name or new_name(req.job, root=root, names=policy.names)
+    name = name or (new_plain_name(root=root, words=policy.names, checkout=req.checkout)
+                    if policy.plain_names else
+                    new_name(req.job, root=root, names=policy.names))
     bounds = dict((getattr(policy, "limits", {}) or {}).get(req.job, {}))
     # aegis-js1 cause 4: a repository may raise (or lower) its own job bounds.
     bounds.update(((getattr(policy, "repo_limits", {}) or {}).get(req.repo or "", {}) or {})
@@ -1934,9 +2024,7 @@ def unreadable_since(root, when: float) -> list[str]:
     """Job records written since `when` that cannot be read. One of them may be
     the launch of a ticket that looks unlaunched."""
     out = []
-    for p in ledger_dir(root).glob(f"{PREFIX}*.json"):
-        if p.name.endswith(BINDING_SUFFIX):
-            continue
+    for p in record_files(ledger_dir(root)):
         try:
             if p.stat().st_mtime < when or isinstance(_read_record(root, p), dict):
                 continue

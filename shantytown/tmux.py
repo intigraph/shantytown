@@ -29,6 +29,7 @@ from pathlib import Path
 import sys
 import time
 
+from . import job_names
 from .protocols import SubmissionObserved
 
 
@@ -127,9 +128,9 @@ def _codex_launch_body(pane: str, text: str) -> bool:
     by the attributed sender and the completion marker launch delivery ends
     them with; an ordinary message never carries both.
     """
-    # Named-list jobs reuse a short name with a -N suffix once it is taken;
-    # without it, eph-task-dilo-3 got an unframed launch body.
-    if re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane):
+    # Every job-name shape: a narrower pattern gave eph-task-dilo-3 an unframed
+    # launch body.
+    if re.fullmatch('st-' + job_names.ANY, pane):
         return True
     last = text.rstrip('\n').rsplit('\n', 1)[-1]
     return (text.startswith('[from st startup] ')
@@ -1243,7 +1244,7 @@ class Tmux:
         was_busy = _codex_submission_busy(before)
         # The experiment adds a retained-frame gate; flag OFF preserves
         # the existing owned-composer retry for launches and crew alike.
-        launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane))
+        launch = bool(re.fullmatch('st-' + job_names.ANY, pane))
         guarded_retry = launch and os.environ.get('SHANTY_CODEX_ENTER_RETRY') == '1'
         local_deadline = time.monotonic() + _CODEX_DEADLINE_S
         deadline = local_deadline if deadline is None else min(deadline, local_deadline)
@@ -1495,8 +1496,26 @@ class Tmux:
                 subprocess.run(self._cmd("kill-session", "-t", name),
                                capture_output=True, text=True)
                 raise
+        self._title_job(name)
         self._bound_memory(name)
         return name
+
+    def _title_job(self, name: str) -> None:
+        """Show the kind of a plain-named job in its window's name.
+
+        Display only. Every command addresses the session, whose name stays
+        `st-<name>`; the title does not start with it, so tmux cannot take the
+        window for the target. The harness owns the pane's own title and
+        overwrites it, hence the window. A title that fails never stops a launch.
+        """
+        from .job_names import is_plain
+        if not name.startswith("st-") or not is_plain(name[3:]):
+            return
+        from .ephemeral import display_title
+        title = display_title(self.delivery_root, name[3:])
+        for argv in (("rename-window", "-t", f"={name}:", title),
+                     ("set-option", "-w", "-t", f"={name}:", "allow-rename", "off")):
+            subprocess.run(self._cmd(*argv), capture_output=True, text=True)
 
     def _bound_memory(self, name: str) -> None:
         """Put a MemoryMax around the new pane (aegis-0j0n1n). Never fatal.

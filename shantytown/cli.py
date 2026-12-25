@@ -12094,6 +12094,9 @@ def _launch(a, card, panes, runtime, *, dry_run: bool = False,
         return _refuse_gaming(a, gaming)
     if card is None:
         return _launch_refused(a, "launch card unavailable")
+    from .ephemeral import reserved_name_refusal
+    if why := reserved_name_refusal(a.root, card.name):
+        return _launch_refused(a, why)
     if dry_run:
         return _launch_locked(a, card, panes, runtime, dry_run=True,
             window_restore=window_restore, reuse_session=reuse_session)
@@ -16898,7 +16901,8 @@ def _cmd_crew(a) -> int:
         if work.startswith(triage_mod.IDLE):
             # An idle ephemeral agent is between turns of ITS job, not free
             # for board work (aegis-c01c.2); it is listed on its own line.
-            if not ag.name.startswith("eph-"):
+            from .job_names import looks_like_job
+            if not looks_like_job(ag.name):
                 free.append(ag.name)
         elif work == "stalled":
             stalled.append(ag.name)
