@@ -40,14 +40,20 @@ SomeLocalName reused
   - `corrected`: the work found the entity wrong or stale.
 - **At most ten entries.** Past ten, st keeps the first ten and records the
   excess as a problem. The list names what shaped the work, not everything the
-  job read. Ten lines take about 800 characters, which fits inside the
-  1,500-character guide for a summary.
+  job read. Ten lines take about 800 characters, so the block is counted
+  apart from the 1,500-character guide for a summary: the briefing says so,
+  because a review's findings alone can fill that guide.
 - **An explicit empty list** is the single line `none`. A missing block is
   never taken to mean "none": it is recorded as missing.
 
 The briefing of every task and review job (including the slim OpenCode task
 prompt) asks for this block. Other job kinds (triage, merge, apply, dream) are
 not asked for it, and st does not warn about them.
+
+A review with a review scope has its own summary format, in which every line
+after the follow-ups heading is a finding. The block may stand anywhere in such
+a summary: st removes it before it reads the scope format, so the block never
+counts as a malformed finding and never refuses the verdict.
 
 ## Where st stores it
 

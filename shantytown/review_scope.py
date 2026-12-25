@@ -43,7 +43,8 @@ Keep both headings, leaving empty sections blank. Use one line per finding.
 
 def groups(summary):
     """Parse the two sections without guessing the disposition of prose."""
-    lines = [line.strip() for line in summary.splitlines() if line.strip()]
+    from .entities_used import strip
+    lines = [line.strip() for line in strip(summary).splitlines() if line.strip()]
     if (len(lines) < 3 or lines[1] != IN or lines.count(IN) != 1 or lines.count(OUT) != 1
             or lines[0] not in ("APPROVE", "REQUEST CHANGES")):
         raise ValueError("expected verdict, in-scope findings and out-of-scope follow-ups")

@@ -139,3 +139,34 @@ def test_cli_report_warns_but_accepts_and_stores(store, monkeypatch, capsys, sum
     assert ("entities-used" in err and "warning:" in err) is warned
     result = eph.read(root, rec["name"])["result"]
     assert result["verdict"] == "done" and result["entities_used"]["state"] == state
+
+
+@pytest.mark.parametrize("verdict, block, state", [
+    ("approve", ["none"], "none"),
+    ("request-changes", ["http://example.org/RulingA constrained-by"], "listed"),
+])
+def test_scoped_review_report_with_the_block_is_accepted_and_stored(store, monkeypatch, verdict, block, state):
+    """A review_scope review read the briefed block as a malformed follow-up
+    and refused the verdict; the block is now outside the scope format."""
+    from shantytown import cli, review_scope
+    from test_ephemeral import _attended_review, _st
+    root, rec = _attended_review(store, monkeypatch)
+    rec = eph.read(root, rec["name"])
+    rec["review_scope"] = "Save data"
+    eph.write(root, rec)
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a, **k: ("", "posted"))
+    monkeypatch.setattr(cli, "_spawn_request_changes", lambda *a, **k: ([], ""))
+    heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
+    inside = [] if verdict == "approve" else ["1. Data overwritten | lost work"]
+    summary = "\n".join([heading, review_scope.IN, *inside, review_scope.OUT,
+                         "```entities-used", *block, "```"])
+    assert _st(root, "--report", "--verdict", verdict, "--head", "a" * 40,
+               "--summary", summary) in (cli.OK, cli.CANNOT_TELL)
+    result = eph.read(root, rec["name"])["result"]
+    assert result["verdict"] == verdict and result["entities_used"]["state"] == state
+
+
+def test_strip_removes_only_the_block():
+    text = "APPROVE\n```entities-used\nnone\n```\n```sh\nls\n```\ntail"
+    assert eu.strip(text) == "APPROVE\n```sh\nls\n```\ntail"
+    assert eu.strip("a\n```entities-used\nX reused") == "a"

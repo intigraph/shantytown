@@ -34,6 +34,7 @@ decided-by | constrained-by | reused | corrected:
 ```
 If none were relied on, write the block with the single line `none`. Never leave it out.
 Name only what changed or shaped the work, not everything you read.
+The block does not count toward the summary's length limit.
 """
 
 
@@ -97,6 +98,22 @@ def parse(summary: str) -> dict:
         entities = entities[:LIMIT]
     return {"state": "listed" if entities else "invalid", "entities": entities,
             "problems": problems}
+
+
+def strip(summary: str) -> str:
+    """The summary without its block(s), for parsers of the summary's own format.
+
+    A review_scope report reads every line after its follow-ups heading as a
+    finding, so a briefed block there turned a valid review into a refusal."""
+    kept, inside = [], False
+    for line in (summary or "").splitlines():
+        if inside:
+            inside = not _CLOSE.match(line)
+        elif _OPEN.match(line):
+            inside = True
+        else:
+            kept.append(line)
+    return "\n".join(kept)
 
 
 def briefed(rec: dict) -> bool:
