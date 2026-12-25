@@ -318,10 +318,80 @@ def test_ignored_paths_that_are_not_proven_kit_keep_the_tree(project, tmp_path, 
         (tree / '.claude' / 'skills' / 'bobbin').unlink()
         (tree / '.claude' / 'skills' / 'bobbin').symlink_to(tmp_path)
     result = ew.reap_worktrees(root, pane_alive=lambda _: False)
-    reason = {'changed-projection': 'projected kit changed'}.get(
+    reason = {'changed-projection': 'projected kit changed',
+              'no-record': ew.OPERATOR_DECISION + '.claude/settings.local.json, .mcp.json'}.get(
         case, 'ignored output is not known build debris')
     assert result[0].endswith(f'kept ({reason})') and tree.exists()
 
+
+@pytest.mark.parametrize('case', ['no-record', 'no-record-unknown-file', 'no-record-unpushed'])
+def test_an_orphan_without_a_record_is_named_for_an_operator_never_removed(project, tmp_path, case):
+    # A refused launch left a tree holding only st's settings file and no job
+    # record; the sweep kept it for ever as if it held build debris.
+    root, primary, tree = project
+    _ignored_kit(root, primary, tree, tmp_path, record=False)
+    if case == 'no-record-unknown-file':
+        (tree / 'unknown-output').mkdir()
+        (tree / 'unknown-output' / 'result.bin').write_text('agent output')
+    if case == 'no-record-unpushed':
+        (tree / 'source.txt').write_text('committed but private')
+        git(tree, 'add', '.')
+        git(tree, 'commit', '-qm', 'unpublished')
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert tree.exists() and (tree / '.claude' / 'settings.local.json').exists()
+    named = result[0].endswith(
+        f'kept ({ew.OPERATOR_DECISION}.claude/settings.local.json, .mcp.json)')
+    # Only a tree whose every other path is proven reaches the operator.
+    assert named is (case == 'no-record'), result
+
+
+def test_a_pytest_cache_listed_file_by_file_does_not_keep_an_ended_tree(project):
+    # pytest writes .pytest_cache/.gitignore containing '*', so git lists the
+    # cache's files one by one and none of their names is a cache name.
+    root, primary, tree = project
+    (tree / '.pytest_cache' / 'v' / 'cache').mkdir(parents=True)
+    (tree / '.pytest_cache' / '.gitignore').write_text('# Created by pytest automatically.\n*\n')
+    (tree / '.pytest_cache' / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+    (tree / '.pytest_cache' / 'README.md').write_text('# pytest cache directory #\n')
+    (tree / '.pytest_cache' / 'v' / 'cache' / 'nodeids').write_text('[]')
+    listed = git(tree, 'ls-files', '--others', '--ignored', '--exclude-standard', '--directory')
+    assert '.pytest_cache/README.md' in listed.splitlines()
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert result[0].endswith(': removed') and not tree.exists()
+
+
+def test_agent_output_beside_a_self_ignored_cache_still_keeps_the_tree(project):
+    root, primary, tree = project
+    with (primary / '.git' / 'info' / 'exclude').open('a') as exclude:
+        exclude.write('.playwright-mcp/\n')
+    (tree / '.pytest_cache').mkdir()
+    (tree / '.pytest_cache' / '.gitignore').write_text('*\n')
+    (tree / '.pytest_cache' / 'README.md').write_text('cache\n')
+    (tree / '.playwright-mcp').mkdir()
+    (tree / '.playwright-mcp' / 'shoot-before.js').write_text('// agent output\n')
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert result[0].endswith('kept (ignored output is not known build debris)') and tree.exists()
+
+
+@pytest.mark.parametrize('rel, folders, known', [
+    ('.pytest_cache/README.md', ['.pytest_cache'], True),
+    ('.pytest_cache/v/cache/nodeids', ['.pytest_cache', '.pytest_cache/v'], True),
+    ('pkg/__pycache__/m.cpython-311.pyc', ['pkg/__pycache__'], True),
+    ('.playwright-mcp/shoot.js', ['.playwright-mcp'], False),
+    ('.pytest_cache/README.md', [], False),           # the folder itself was not listed
+    ('notes/pytest_cache.md', ['notes'], False)])
+def test_under_derived_judges_by_a_listed_known_cache_folder_only(tmp_path, rel, folders, known):
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text('x')
+    assert ew.under_derived(tmp_path, rel, folders) is known
+
+
+def test_a_symlinked_cache_name_does_not_release_what_lies_under_it(tmp_path):
+    (tmp_path / 'elsewhere').mkdir()
+    (tmp_path / 'elsewhere' / 'work.txt').write_text('agent output')
+    (tmp_path / 'build').symlink_to(tmp_path / 'elsewhere', target_is_directory=True)
+    assert ew.under_derived(tmp_path, 'build/work.txt', ['build']) is False
 
 def _admits_within(root, seconds=2.0):
     """Whether a spawn's admission (the ephemeral ledger lock) gets in within `seconds`."""
@@ -523,6 +593,54 @@ def test_pytest_cache_and_mdbook_output_are_build_debris_only_by_proof(project, 
         assert result[0].endswith('kept (ignored output is not known build debris)') and tree.exists()
 
 
+@pytest.mark.parametrize('case,reaped', [
+    ('installed', True), ('no-project-file', False), ('no-pkg-info', False),
+    ('extra-file', False), ('nested-directory', False), ('symlink-inside', False),
+    ('beside-unpushed-commit', False)])
+def test_install_metadata_releases_an_ended_tree_only_by_proof(project, tmp_path, case, reaped):
+    root, primary, tree = project
+    with (primary / '.git' / 'info' / 'exclude').open('a') as exclude:
+        exclude.write('*.egg-info/\n')
+    if case != 'no-project-file':
+        (tree / 'pyproject.toml').write_text('[project]\nname = "fixture"\n')
+        git(tree, 'add', 'pyproject.toml')
+        git(tree, 'commit', '-qm', 'project file')
+        if case != 'beside-unpushed-commit':
+            git(tree, 'push', '-q', 'origin', 'HEAD:refs/heads/topic')
+    egg = tree / 'fixture.egg-info'
+    egg.mkdir()
+    for name in ('PKG-INFO', 'SOURCES.txt', 'dependency_links.txt', 'entry_points.txt',
+                 'requires.txt', 'top_level.txt'):
+        (egg / name).write_text('generated\n')
+    if case == 'no-pkg-info':
+        (egg / 'PKG-INFO').unlink()
+    if case == 'extra-file':
+        (egg / 'notes.md').write_text('agent output')
+    if case == 'nested-directory':
+        (egg / 'work').mkdir()
+        (egg / 'work' / 'notes.md').write_text('agent output')
+    if case == 'symlink-inside':
+        (egg / 'requires.txt').unlink()
+        (egg / 'requires.txt').symlink_to(tmp_path)
+    assert git(tree, 'status', '--porcelain') == ''
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    if reaped:
+        assert result[0].endswith(': removed') and not tree.exists()
+    else:
+        assert ': kept (' in result[0] and tree.exists() and egg.exists()
+        if case != 'beside-unpushed-commit':
+            assert result[0].endswith('kept (ignored output is not known build debris)')
+
+
+def test_install_metadata_is_not_a_cache_that_a_kept_tree_loses(tmp_path):
+    # An editable install in a tree that stays still reads this directory.
+    (tmp_path / 'pyproject.toml').write_text('[project]\n')
+    egg = tmp_path / 'fixture.egg-info'
+    egg.mkdir()
+    (egg / 'PKG-INFO').write_text('generated\n')
+    assert ew.install_metadata(egg) and not event_cleanup.derived(egg)
+
+
 def test_derived_names_a_book_dir_only_beside_book_toml(tmp_path):
     (tmp_path / 'book').mkdir()
     assert not event_cleanup.derived(tmp_path / 'book')
@@ -560,3 +678,64 @@ def test_new_stash_between_inspection_and_claim_keeps_tree(project, monkeypatch)
     assert 'kept (worktree changed or in use)' in result[0]
     assert tree.exists()
     assert git(tree, 'stash', 'list')
+
+
+@pytest.mark.parametrize('use, reason', [(True, 'worktree in use'),
+                                         (None, 'worktree process state unknown')])
+def test_a_kept_tree_says_whether_it_was_in_use_or_unknown(project, monkeypatch, use, reason):
+    # The two answers were joined in one reason, so a reader could not tell a
+    # process holding the tree from a probe that could not see.
+    root, primary, tree = project
+    monkeypatch.setattr(event_cleanup, 'in_use', lambda _: use)
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert result[0].endswith(f'kept ({reason})') and tree.exists()
+
+
+def _ended(root, tree, text):
+    eph.write(root, {'name': tree.name, 'state': eph.DONE, 'workspace': str(tree),
+                     'workspace_teardown': text})
+
+
+def test_the_list_shows_the_sweeps_latest_reason_for_a_kept_tree(project):
+    # The end-of-job text said "process state unknown"; the sweep later kept
+    # the tree for its agent output, and the list never said so.
+    root, primary, tree = project
+    _ended(root, tree, 'kept (worktree process state unknown)')
+    with (primary / '.git' / 'info' / 'exclude').open('a') as exclude:
+        exclude.write('.playwright-mcp/\n')
+    (tree / '.playwright-mcp').mkdir()
+    (tree / '.playwright-mcp' / 'shoot-before.js').write_text('// agent output\n')
+    ew.reap_worktrees(root, pane_alive=lambda _: False)
+    rec = eph.read(root, tree.name)
+    assert eph.latest_teardown(rec) == (
+        'kept (ignored output is not known build debris) (later sweep)')
+    first = rec['worktree_sweep']['at']
+    ew.reap_worktrees(root, pane_alive=lambda _: False, interval_s=0)
+    assert eph.read(root, tree.name)['worktree_sweep']['at'] == first  # unchanged: not rewritten
+    (tree / '.playwright-mcp' / 'shoot-before.js').unlink()
+    (tree / '.playwright-mcp').rmdir()
+    ew.reap_worktrees(root, pane_alive=lambda _: False, interval_s=0)
+    assert not tree.exists()
+    assert eph.latest_teardown(eph.read(root, tree.name)) == 'removed orphan (later sweep)'
+
+
+def test_an_orphan_awaiting_an_operator_is_named_in_the_list(project, tmp_path):
+    root, primary, tree = project
+    _ignored_kit(root, primary, tree, tmp_path, record=False)
+    assert ew.render_operator_decisions(root) == []
+    ew.reap_worktrees(root, pane_alive=lambda _: False)
+    lines = ew.render_operator_decisions(root)
+    assert len(lines) == 1 and tree.name in lines[0] and str(tree) in lines[0]
+    assert ew.OPERATOR_DECISION + '.claude/settings.local.json, .mcp.json' in lines[0]
+    # Once it holds output an operator need not judge, it is no longer theirs.
+    (tree / 'unknown-output').mkdir()
+    (tree / 'unknown-output' / 'result.bin').write_text('agent output')
+    ew.reap_worktrees(root, pane_alive=lambda _: False, interval_s=0)
+    assert ew.render_operator_decisions(root) == []
+
+
+def test_a_dry_run_names_no_orphan_for_an_operator(project, tmp_path):
+    root, primary, tree = project
+    _ignored_kit(root, primary, tree, tmp_path, record=False)
+    ew.reap_worktrees(root, pane_alive=lambda _: False, dry_run=True)
+    assert not (root / 'cleanup' / ew.DECISIONS).exists()

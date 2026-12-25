@@ -580,6 +580,21 @@ An altered origin, wrong hash, unsafe ownership/mode, dangling or mismatched lin
 is refused rather than replaced. Derivative links into the raw archive are
 refused. Editing the scrub policy triggers a normal re-scrub of old derivatives.
 
+A refusal names the failed condition, such as `target directory mode is 0775,
+need 0700`. A relocation made with a plain `mkdir` or `cp` gets the umask default
+and stays refused until its modes are corrected. To correct them, run:
+
+```bash
+scripts/st-history-scrub.sh --agent <agent> --repair-relocations
+```
+
+It removes group and other access from the target directory and file, then rebuilds
+that derivative from the raw transcript. It changes no mode when the name, owner,
+link count or digest is wrong, or when the target is inside the raw archive. The Stop
+hook never passes this option. It covers scrubbed derivatives, not raw captures. A refused
+file does not stop the other sessions from being scrubbed, but the run still exits
+nonzero.
+
 The raw transcript archive stays local and unindexed. `st-history-scrub.sh`
 creates a separate derivative: it omits supported harness tool-result objects
 wholesale, including nested Claude results and their `toolUseResult` mirrors,
@@ -595,13 +610,21 @@ credentials are absent: an unrecognized value pasted into dialogue can remain.
 A successful scrub proves only the named patterns and supported result types
 are absent. Off-host publication needs its own credential checks.
 
-Each derivative records the exact scrub policy that produced it. A policy
-change rebuilds older files despite their modification time; skipped files
-still undergo the residual check. Writes are private and atomic. The corpus
+When a transcript grows, only its new records are cleaned. The `.scrub-policy`
+file beside each derivative records the exact scrub policy, the source identity and
+sha256 digests of the bytes already processed; it holds no transcript text. The old
+output is reused only when the policy and both digests still match. A rewritten or
+shortened transcript, a policy change or a damaged record causes a full scrub of that
+file, and `--full` always does. The result is byte-identical to a full scrub. An
+incomplete last line gets the usual placeholder and is cleaned again on the next run.
+The residual check covers skipped files too: output whose digest matches an earlier
+passed check is not parsed again, and any other output is. The worker runs at lower
+CPU priority (`nice` 10). Writes are private and atomic. The corpus
 projector independently excludes tool results as a security boundary, and its
 version invalidates cached projections when that boundary changes.
 
-Run `python3 -m pytest -q tests/test_history_archiver.py tests/test_history_corpus.py`
+Run `python3 -m pytest -q tests/test_history_archiver.py
+tests/test_history_incremental_scrub.py tests/test_history_corpus.py`
 to exercise both directions: unshaped canaries are removed from results while
 ordinary dialogue controls survive, and a contaminated current derivative
 makes the scrub fail.

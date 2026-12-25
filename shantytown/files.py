@@ -15,7 +15,7 @@ from .answer import Answer
 from . import operator_policy
 from .deferral_notes import MARKER_PREFIX, merge_deferral_notes
 from .ask_visibility import is_ask
-from .inbox import is_board_message, is_unworkable
+from .inbox import is_board_message, is_ops_record, is_unworkable
 from .protocols import (Agent, BLOCKER_KIND_LABELS, WorkItem, blocker_kind,
                         _PLATE_RANK, plate_key)
 # The pane-naming policy lives with the tier that writes cards. Imported under a
@@ -463,6 +463,9 @@ def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
         # agent AND makes it read as busy to the coordinator. Deferred is a
         # DECISION not to work it now, which is at least as strong as blocked.
         and not is_ask(item)
+        # An operations record is not backlog work, whether it is marked by
+        # producer label or only by its type.
+        and not is_ops_record(item)
         and not is_unworkable(getattr(item, "status", None))
     ]
     if not mine:

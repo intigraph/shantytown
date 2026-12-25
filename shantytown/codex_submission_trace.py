@@ -76,9 +76,10 @@ def for_launch(root, pane, text):
     return None
 
 
-def record_unverified(root, name, panes, pane, *, text=None):
-    """Retain failure evidence in the job ledger before teardown/requeue."""
-    from . import ephemeral
+def record_unverified(root, name, panes, pane, *, text=None, error=None):
+    """Retain failure evidence before teardown/requeue: the full diagnostic in the job
+    ledger, and a receipt without terminal text that outlives that ledger."""
+    from . import ephemeral, launch_failures
     from .br import redact_cause
     from .triage import codex_composer, strip_attrs
     diagnostic = {'pane_tail': None, 'ms_since_spawn': None,
@@ -102,6 +103,11 @@ def record_unverified(root, name, panes, pane, *, text=None):
             spawned = rec.get('spawned_at')
             if isinstance(spawned, (int, float)):
                 diagnostic['ms_since_spawn'] = max(0, round((time.time() - spawned) * 1000))
+            try:
+                launch_failures.record(root, rec, diagnostic, error=error, now=time.time())
+            except Exception as exc:
+                print(f'  warning: launch failure receipt not retained '
+                      f'({type(exc).__name__})', file=sys.stderr)
             rec['submission_unverified'] = diagnostic
             ephemeral.write(root, rec)
     except Exception as exc:

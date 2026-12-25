@@ -7,6 +7,8 @@ import pytest
 
 from shantytown import resume_events, resume_idle_cycle as idle, triage
 
+LINUX_ONLY = pytest.mark.linux_only('the systemd journal and /proc boot_id')
+
 NOW = datetime(2026, 11, 10, 10, tzinfo=timezone.utc)
 BINDING = resume_events.REGISTRY['natural-idle-cycle-v1']
 BOOT = 'a' * 32
@@ -170,6 +172,7 @@ def test_completed_overbudget_cycle_keeps_receipt_and_reachable_cursor(
     assert len(calls) == 1
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('mode,expected', [('receipt', 'MET'), ('failed', 'UNKNOWN'), ('oversized', 'UNKNOWN')])
 def test_native_reader_bounds_real_subprocess_output(tmp_path, monkeypatch, mode, expected):
     import os

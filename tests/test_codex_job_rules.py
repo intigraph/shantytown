@@ -11,6 +11,8 @@ import pytest
 
 from shantytown import ephemeral as eph
 
+LINUX_ONLY = pytest.mark.linux_only('the bubblewrap Codex sandbox')
+
 REC = dict(job="review", repo="intigraph/example", pr=75, harness="codex", name="eph-review-x")
 APPROVAL = ("• Working\n\n  Would you like to run the following command?\n\n"
             "  $ gh pr view 76 --repo intigraph/example\n\n"
@@ -412,6 +414,7 @@ def _bwrap_ok():
         return False
 
 
+@LINUX_ONLY
 @pytest.mark.skipif(not Path("/etc/ssh/ssh_config").is_file() or os.geteuid() == 0,
                     reason="needs a root-owned system ssh config and a non-root runner")
 def test_real_sandbox_ssh_reads_config_only_with_the_override(tmp_path, monkeypatch):

@@ -3,6 +3,8 @@ import os
 import pytest
 from shantytown import codex_packages as packages
 
+LINUX_ONLY = pytest.mark.linux_only('/proc process custody scan')
+
 
 @pytest.fixture
 def disk(monkeypatch):
@@ -98,6 +100,7 @@ def test_current_repair_preserves_a_busy_native_installer_lock(tmp_path, disk, m
     assert os.readlink(current) == str(release)
 
 
+@LINUX_ONLY
 def test_selected_ram_release_refuses_without_replacing_current(tmp_path, disk, monkeypatch):
     home, durable = tmp_path / 'runtime', tmp_path / 'disk' / 'daemon'
     packages.prepare(home, durable)
@@ -412,6 +415,7 @@ def test_manifest_refuses_external_payload_link(tmp_path):
         packages.manifest(old)
 
 
+@LINUX_ONLY
 def test_actual_open_descriptor_positive_control(tmp_path):
     root = tmp_path / "payload"
     root.mkdir()
@@ -449,6 +453,7 @@ def proc_fixture(tmp_path, monkeypatch):
     return proc
 
 
+@LINUX_ONLY
 def test_missing_exe_still_checks_existing_descriptor(tmp_path, proc_fixture):
     payload = tmp_path / "payload"
     payload.mkdir()
@@ -459,6 +464,7 @@ def test_missing_exe_still_checks_existing_descriptor(tmp_path, proc_fixture):
         packages.assert_quiescent(payload)
 
 
+@LINUX_ONLY
 def test_missing_exe_still_checks_mapped_payload(tmp_path, proc_fixture):
     payload = tmp_path / "payload"
     payload.mkdir()
@@ -469,17 +475,20 @@ def test_missing_exe_still_checks_mapped_payload(tmp_path, proc_fixture):
         packages.assert_quiescent(payload)
 
 
+@LINUX_ONLY
 def test_existing_process_with_missing_metadata_refuses(tmp_path, proc_fixture):
     (proc_fixture / "status").unlink()
     with pytest.raises(RuntimeError, match="metadata custody is UNKNOWN"):
         packages.assert_quiescent(tmp_path / "payload")
 
 
+@LINUX_ONLY
 def test_confirmed_exited_process_is_not_a_live_reference(tmp_path, proc_fixture):
     packages.shutil.rmtree(proc_fixture)
     packages.assert_quiescent(tmp_path / "payload")
 
 
+@LINUX_ONLY
 def test_malformed_uid_is_unknown_not_a_foreign_process(tmp_path, proc_fixture):
     (proc_fixture / "status").write_text("Uid:\n")
     with pytest.raises(RuntimeError, match="UID custody is UNKNOWN"):
@@ -501,6 +510,7 @@ def protected(proc_fixture, monkeypatch):
     return proc
 
 
+@LINUX_ONLY
 def test_identified_protected_process_permits_retention_only(tmp_path, protected):
     root = tmp_path / "payload"
     report = packages.quarantine_custody(root)
@@ -511,6 +521,7 @@ def test_identified_protected_process_permits_retention_only(tmp_path, protected
         packages.assert_quiescent(root)
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize("argv", [b"/usr/bin/codex\0", b"/usr/bin/worker\0PAYLOAD\0"])
 def test_protected_payload_consumer_is_hold(tmp_path, protected, argv):
     root = tmp_path / "payload"
@@ -519,12 +530,14 @@ def test_protected_payload_consumer_is_hold(tmp_path, protected, argv):
         packages.quarantine_custody(root)
 
 
+@LINUX_ONLY
 def test_protected_unknown_identity_is_hold(tmp_path, protected):
     (protected / "stat").write_text("malformed")
     with pytest.raises(RuntimeError, match="custody is UNKNOWN"):
         packages.quarantine_custody(tmp_path / "payload")
 
 
+@LINUX_ONLY
 def test_protected_unreadable_cmdline_is_hold(tmp_path, protected, monkeypatch):
     original = Path.open
     def denied(path, *args, **kwargs):
@@ -536,6 +549,7 @@ def test_protected_unreadable_cmdline_is_hold(tmp_path, protected, monkeypatch):
         packages.quarantine_custody(tmp_path / "payload")
 
 
+@LINUX_ONLY
 def test_denied_maps_does_not_hide_readable_payload_descriptor(tmp_path, protected):
     root = tmp_path / "payload"
     root.mkdir()
@@ -561,6 +575,7 @@ def test_retained_absolute_links_restore_at_stopped_rollback(tmp_path, stopped):
     assert (parent / "daemon/current/bin/codex").read_bytes() == b"reviewed payload"
 
 
+@LINUX_ONLY
 def test_protected_pid_reuse_is_hold(tmp_path, protected, monkeypatch):
     original = Path.read_text
     count = 0

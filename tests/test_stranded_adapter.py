@@ -514,3 +514,251 @@ def test_inferred_absence_attention_uses_owner_priority_without_release(setup, p
     assert len(setup.inbox.unread('admin')) == 1
     finding = json.loads((setup.root / 'stranded-work/attention.json').read_text())['work-1']
     assert finding['attention'] and not finding['release_due']
+
+
+class _SlowInbox(FilesInbox):
+    """The real inbox behind a fake clock and a transport that fails for some owners.
+
+    `lost` never lands. `silent` lands, but neither its reply nor its read-back
+    arrives until the owner is taken out of the set, which is the late proof.
+    """
+
+    def __init__(self, root, world):
+        super().__init__(root)
+        self.world = world
+
+    def _owner(self, key):
+        return self.world.owners.get(key)
+
+    def deliver_once(self, to, body, key, frm=None):
+        name = self.world.owners[key] = body.split(' owner ')[1].split()[0]
+        self.world.sends.append((self.world.passes, name, key))
+        self.world.clock[0] += self.world.send_s
+        if name in self.world.lost:
+            raise TimeoutError('send not acknowledged')
+        message = super().deliver_once(to, body, key, frm=frm)
+        if name in self.world.silent:
+            raise TimeoutError('reply lost after the write')
+        return message
+
+    def find_delivery(self, to, key):
+        name = self._owner(key)
+        if name in self.world.lost | self.world.silent:
+            self.world.reads.append((self.world.passes, name))
+            self.world.clock[0] += self.world.read_s
+            if self.world.killed == name:
+                raise KeyboardInterrupt
+            raise TimeoutError('read-back not answered')
+        return super().find_delivery(to, key)
+
+
+@pytest.fixture
+def slow(setup, monkeypatch):
+    """Real sweep, policy, ledgers and inbox; fake board, clock and transport.
+
+    Every pass builds a new inbox and a new detector, so only disk state
+    carries over, exactly as between two tend processes.
+    """
+    from shantytown.stranded_work import StrandedWork
+    monkeypatch.setenv('SHANTY_STRANDED_WORK', 'release')
+    monkeypatch.setattr('shantytown.stranded_adapter.checkpoint', lambda card: dict(
+        worktree='/kept/' + card.name, branch='kept', head='0' * 40, checkpoint='kept'))
+    world = SimpleNamespace(clock=[0.0], sends=[], reads=[], released=[], owners={}, passes=0,
+                            lost=set(), silent=set(), killed=None, send_s=30.0, read_s=30.0,
+                            store={}, root=setup.root, durations=[])
+    monkeypatch.setitem(StrandedWork.tick.__kwdefaults__, 'clock', lambda: world.clock[0])
+
+    def stop(*names):
+        for name in names:
+            setup.cards[name] = Agent(name, 'worker', reports_to='lead', pane=name, host='test-host')
+            setup.states[name] = 'down'
+            FilesStops(setup.root / 'stopped').record(name, 0)
+            world.store[name + '-1'] = dict(id=name + '-1', assignee=name, status='open',
+                                            priority=1, title='work', labels=[], revision=1)
+
+    def release(row, comment, *, operator_stopped=False):
+        world.released.append((world.passes, row['id']))
+        world.store[row['id']].update(assignee='', revision=row['revision'] + 1)
+        return 'released'
+
+    def tend():
+        world.passes += 1
+        began = world.clock[0]
+        try:
+            return sweep(setup.root, setup.registry, setup.tracker, setup.panes,
+                         _SlowInbox(setup.root / 'inbox', world), now=world.passes * 1800)
+        finally:
+            world.durations.append(world.clock[0] - began)
+
+    setup.tracker.stranded_rows = lambda owners: [copy.deepcopy(r) for r in world.store.values()]
+    setup.tracker.stranded_read = lambda identity: copy.deepcopy(world.store[identity])
+    setup.tracker.release_stranded = release
+    world.stop, world.tend, world.tracker = stop, tend, setup.tracker
+    world.sent = lambda name: [p for p, n, _ in world.sends if n == name]
+    return world
+
+
+@pytest.mark.parametrize('read_s', [1.0, 29.0, 30.0, 31.0, 90.0])
+def test_failing_read_backs_do_not_take_the_send_budget_from_a_third_owner(slow, read_s):
+    """Two read-backs failing at 30s spent the shared 60s; c got no send in 12 passes."""
+    slow.stop('a', 'b', 'c')
+    slow.lost, slow.read_s = {'a', 'b'}, read_s
+    for _ in range(12):
+        slow.tend()
+    assert slow.sent('c') == [2]
+    assert slow.released == [(2, 'c-1')]
+    # The bound holds for the life of the stop, and stuck owners reach it.
+    assert len(slow.sent('a')) == len(slow.sent('b')) == 3
+    assert len({key for _, name, key in slow.sends if name == 'a'}) == 1
+    assert slow.store['a-1']['assignee'] == 'a' and slow.store['b-1']['assignee'] == 'b'
+
+
+def _ledger(world):
+    return json.loads((world.root / 'stranded-work/notice-intents.json').read_text())
+
+
+def test_each_pass_is_bounded_while_every_boundary_is_slow(slow):
+    """Separate budgets must not add up to an unbounded pass.
+
+    60s of notice read-backs plus 60s of sends and releases; the call in
+    flight when a budget runs out is allowed to finish.
+    """
+    slow.stop(*'abcdefgh')
+    slow.lost = set('abcdefgh')
+    slow.send_s = slow.read_s = 29.0
+    for _ in range(20):
+        slow.tend()
+    assert max(slow.durations) == (3 + 3) * 29.0
+    assert {name: len(slow.sent(name)) for name in 'abcdefgh'} == dict.fromkeys('abcdefgh', 3)
+    assert not slow.released
+
+
+def test_read_back_turns_rotate_and_no_turn_means_no_resend(slow):
+    """Only two of four read-backs fit; the other two must be asked next pass."""
+    slow.stop(*'abcd')
+    slow.lost, slow.send_s = set('abcd'), 1.0
+    for _ in range(5):
+        slow.tend()
+    assert slow.sends and [n for p, n in slow.reads if p == 2] == [n for p, n in slow.reads if p == 4]
+    assert {n for p, n in slow.reads if p in (2, 3)} == set('abcd')
+    # A resend happens only in a pass that first asked for that notice.
+    assert all((p, name) in slow.reads for p, name, _ in slow.sends if p > 1)
+
+
+@pytest.mark.parametrize('read_s', [29.0, 30.0])
+def test_late_proof_releases_without_another_send(slow, read_s):
+    """The notice landed and only its reply was lost; the proof arrives passes later."""
+    slow.stop('a', 'b', 'c')
+    slow.lost, slow.silent, slow.read_s = {'b'}, {'a'}, read_s
+    for _ in range(6):
+        slow.tend()
+    assert len(slow.sent('a')) == 3 and slow.released == [(2, 'c-1')]
+    slow.silent = set()
+    slow.tend()
+    assert slow.released == [(2, 'c-1'), (7, 'a-1')]
+    slow.tend()
+    assert len(slow.sent('a')) == 3
+    from_a = [m for m in FilesInbox(slow.root / 'inbox').unread('admin') if ' owner a ' in m.body]
+    assert len(from_a) == 1  # Three keyed sends, one message.
+    assert slow.store['b-1']['assignee'] == 'b'
+
+
+def test_proof_on_the_first_read_back_prevents_any_resend(slow):
+    slow.stop('a')
+    slow.silent = {'a'}
+    slow.tend()
+    slow.silent = set()
+    slow.tend()
+    assert slow.sent('a') == [1] and slow.released == [(2, 'a-1')]
+
+
+def test_restart_during_a_read_back_keeps_the_count_and_the_rotation(slow):
+    """A pass killed on one unanswered read-back must not restart on the same one."""
+    slow.stop('a', 'b', 'c')
+    slow.lost = {'a', 'b'}
+    slow.tend()
+    before = {entry['owner']: entry['attempts'] for entry in _ledger(slow).values()}
+    first = min((marker, entry['owner']) for marker, entry in _ledger(slow).items())[1]
+    slow.killed = first
+    with pytest.raises(KeyboardInterrupt):
+        slow.tend()
+    assert {entry['owner']: entry['attempts'] for entry in _ledger(slow).values()} == before
+    assert [n for p, n in slow.reads if p == 2] == [first]
+    slow.killed = None
+    for _ in range(10):
+        slow.tend()
+    assert [n for p, n in slow.reads if p == 3][0] == ({'a', 'b'} - {first}).pop()
+    assert slow.sent('c') == [3] and slow.released == [(3, 'c-1')]
+    assert len(slow.sent('a')) == len(slow.sent('b')) == 3
+
+
+@pytest.mark.parametrize('name', ['attention.json', 'notice-intents.json', 'release-intents.json'])
+@pytest.mark.parametrize('content', ['', '{broken'])
+def test_unreadable_state_sends_and_releases_nothing(slow, name, content):
+    slow.stop('a', 'c')
+    slow.lost = {'a'}
+    slow.tend()
+    path = slow.root / 'stranded-work' / name
+    path.write_text(content)
+    sends = list(slow.sends)
+    for _ in range(3):
+        with pytest.raises(ValueError):
+            slow.tend()
+    assert slow.sends == sends and not slow.released
+    assert path.read_text() == content  # Kept for a person, never reset.
+
+
+def test_unanswered_release_reads_do_not_take_the_send_budget(slow):
+    """Reads settling earlier releases ran first on the same 60s."""
+    slow.stop('c')
+    stuck = {f'm{i}:x-{i}': dict(owner=f'x{i}', item=f'x-{i}', outcome='unknown', comment='k')
+             for i in range(4)}
+    path = slow.root / 'stranded-work/release-intents.json'
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(stuck))
+    asked, answer = [], slow.tracker.stranded_read
+    def read(identity):
+        if identity.startswith('x-'):
+            asked.append((slow.passes, identity))
+            slow.clock[0] += 30.0
+            raise TimeoutError('board not answered')
+        return answer(identity)
+    slow.tracker.stranded_read = read
+    for _ in range(4):
+        slow.tend()
+    assert slow.sent('c') == [1] and slow.released == [(2, 'c-1')]
+    assert asked == [(1, 'x-0'), (2, 'x-1'), (3, 'x-2'), (4, 'x-3')]
+    journal = json.loads(path.read_text())
+    assert all(journal[key]['outcome'] == 'unknown' for key in stuck)
+
+
+def test_uncertain_notices_older_than_the_ledger_take_turns_too(tmp_path):
+    """Without a ledger entry their turn was not recorded, so two could hold it forever.
+
+    An inferred-down owner's notice is only read back, so no send adds the entry.
+    """
+    from contextlib import nullcontext
+    from shantytown.stranded_work import StrandedWork
+    rows = [dict(id=n + '-1', assignee=n, status='open', priority=1, title='work', labels=[],
+                 revision=1) for n in 'abc']
+    clock, asked = [0.0], []
+
+    def tick(now):
+        def confirm(to, body, marker):
+            asked.append((now, body.split(' owner ')[1].split()[0]))
+            clock[0] += 30.0
+            return False
+
+        def notify(*_):
+            raise TimeoutError('not acknowledged')
+        StrandedWork(tmp_path).tick(copy.deepcopy(rows), dict.fromkeys('abc'),
+            observe=lambda *_: dict(state='down', generation='g', resume_at=None),
+            recipient=lambda *_: 'admin', notify=notify, read=None, release=None,
+            checkpoint=None, fence=lambda _: nullcontext(), now=now,
+            operator_release_only=True, confirm=confirm, clock=lambda: clock[0])
+    tick(0)
+    tick(4000)  # Past the attention threshold: three first sends, all uncertain.
+    (tmp_path / 'stranded-work/notice-intents.json').unlink()
+    tick(5000)
+    tick(6000)
+    assert len(asked) == 4 and {name for _, name in asked} == set('abc')

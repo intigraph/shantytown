@@ -273,3 +273,36 @@ def test_archive_scan_rejects_directory_symlinks_and_shares_bound(tmp_path, monk
     assert not rows and errors == {'unreadable archive directory': 1}
     monkeypatch.setattr('shantytown.job_economics.MAX_FILES', 1)
     assert read_ledger(ledger)[1] == {'scan bound reached': 1}
+
+
+def test_mixed_counting_cohort_reports_claude_v1_totals_apart():
+    """One Claude cohort with unversioned (line-sum) and version-2 totals: the
+    v1 totals are 1.4x-2.9x high per job, so averaging them in is wrong."""
+    def claude(name, tokens, **usage):
+        return record(name, harness='claude', usage=dict(state='known', totals=dict(total_tokens=tokens), **usage))
+    rows = [claude('v1-a', 3000), claude('v1-b', 5000),
+            claude('v2-a', 1000, counting_version=2), claude('v2-b', 2000, counting_version=2),
+            record('unknown', harness='claude') | {'usage': {'state': 'unknown'}}]
+    snapshot = summarize(rows, 0, 86400, now=86400)
+    cohort, = snapshot['cohorts']
+    assert cohort['token_n'] == 2
+    assert cohort['tokens_per_job'] == 1500
+    assert cohort['tokens_by_counting'] == {'1': {'n': 2, 'per_job': 4000}, '2': {'n': 2, 'per_job': 1500}}
+    by_name = {a['name']: a for a in snapshot['attempts']}
+    assert by_name['v1-a']['tokens'] is None and by_name['v1-a']['tokens_earlier_counting'] == 3000
+    assert by_name['v1-a']['tokens_counting_version'] == 1
+    assert by_name['v2-a']['tokens'] == 1000 and by_name['v2-a']['tokens_earlier_counting'] is None
+    out = text(snapshot)
+    assert 'tokens: 2/5 known; median 1,000, total 3,000, 2 earlier counting, 1 UNKNOWN' in out
+    assert 'tokens (earlier counting' in out and 'total 8,000, not comparable' in out
+    assert ': tokens 2/5 known, 2 earlier counting, 1 UNKNOWN' in out
+    assert 'tokens_by_counting' in render(snapshot)
+
+
+def test_unversioned_codex_totals_stay_comparable():
+    """Codex was never a line sum, so its legacy records still average in."""
+    rows = [record('old', harness='codex', usage=dict(state='known', totals=dict(total_tokens=100))),
+            record('new', harness='codex', usage=dict(state='known', counting_version=2,
+                                                      totals=dict(total_tokens=300)))]
+    cohort, = summarize(rows, 0, 86400, now=86400)['cohorts']
+    assert cohort['token_n'] == 2 and cohort['tokens_per_job'] == 200

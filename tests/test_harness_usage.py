@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import io
 
+import pytest
+
 from shantytown.harness import ClaudeHarness, CodexHarness
 from shantytown import stats
 
@@ -116,3 +118,99 @@ def test_unknown_only_usage_does_not_claim_measured_zeros():
     rendered = stats._render_usage({"codex": (stats.Usage(), 2, 0)})
     assert "usage_known=" not in rendered
     assert "codex_tokens=0 (2 sessions unknown)" in rendered
+
+
+def _block(mid, kind, usage, **extra):
+    """One assistant line: Claude Code writes one per content block, each
+    repeating the whole message's usage."""
+    return dict({"type": "assistant", "requestId": "req_" + mid,
+                 "message": {"id": mid, "content": [{"type": kind}], "usage": usage}},
+                **extra)
+
+
+def _write(path, records):
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    return path
+
+
+U1 = {"input_tokens": 2, "cache_read_input_tokens": 100,
+      "cache_creation_input_tokens": 50, "output_tokens": 30}
+U2 = {"input_tokens": 1, "cache_read_input_tokens": 200, "output_tokens": 5}
+
+
+def test_claude_counts_a_message_once_however_many_blocks_repeat_its_usage(tmp_path):
+    p = _write(tmp_path / "s.jsonl", [
+        _block("msg_a", "thinking", U1), _block("msg_a", "text", U1),
+        _block("msg_a", "tool_use", U1), _block("msg_a", "tool_use", U1),
+        {"type": "user", "message": {"content": [{"type": "tool_result"}]}},
+        _block("msg_b", "text", U2)])
+    got = ClaudeHarness().read_usage(p)
+    assert (got.input_tokens, got.cached_input_tokens, got.cache_write_input_tokens,
+            got.output_tokens, got.total_tokens) == (3, 300, 50, 35, 388)
+    # The old line sum, which this must not equal, was 4x msg_a plus msg_b.
+    assert got.total_tokens != 4 * 182 + 206
+
+
+def test_claude_streaming_updates_of_one_message_keep_the_last_usage(tmp_path):
+    early = dict(U1, output_tokens=1)
+    p = _write(tmp_path / "s.jsonl", [
+        _block("msg_a", "text", early), _block("msg_a", "text", dict(U1, output_tokens=12)),
+        _block("msg_a", "tool_use", U1)])
+    got = ClaudeHarness().read_usage(p)
+    assert got.output_tokens == 30 and got.total_tokens == 182
+
+
+def test_claude_sidechain_messages_count_once_each_beside_the_main_thread(tmp_path):
+    p = _write(tmp_path / "s.jsonl", [
+        _block("msg_main", "tool_use", U1),
+        _block("msg_sub1", "text", U2, isSidechain=True),
+        _block("msg_sub1", "tool_use", U2, isSidechain=True),
+        _block("msg_sub2", "text", U2, isSidechain=True)])
+    assert ClaudeHarness().read_usage(p).total_tokens == 182 + 2 * 206
+
+
+def test_claude_api_request_blob_lines_add_nothing(tmp_path):
+    """A request blob replays the conversation sent to the API; even one
+    carrying a usage-shaped message must not count a call a second time."""
+    blob = {"type": "api-request-blob", "hash": "h",
+            "message": {"role": "assistant", "id": "msg_a",
+                        "content": [{"type": "tool_use"}], "usage": U1}}
+    p = _write(tmp_path / "s.jsonl", [_block("msg_a", "tool_use", U1), blob, blob,
+                                      dict(blob, message=dict(blob["message"], id="msg_z"))])
+    assert ClaudeHarness().read_usage(p).total_tokens == 182
+
+
+def test_claude_once_per_message_check_can_fail(tmp_path):
+    """Two distinct messages with equal usage are two calls, not one."""
+    p = _write(tmp_path / "s.jsonl", [_block("msg_a", "text", U1), _block("msg_b", "text", U1)])
+    assert ClaudeHarness().read_usage(p).total_tokens == 2 * 182
+
+
+def test_stop_hook_tokens_count_each_message_once(tmp_path):
+    p = _write(tmp_path / "s.jsonl", [_block("msg_a", "thinking", U1),
+                                      _block("msg_a", "tool_use", U1),
+                                      _block("msg_b", "text", U2)])
+    assert stats._transcript_tokens(str(p)) == (3, 35)
+
+
+def _only_request_id(mid, kind, usage):
+    """A line of the same message that names only its request id."""
+    line = _block(mid, kind, usage)
+    del line["message"]["id"]
+    return line
+
+
+@pytest.mark.parametrize("order", ["message_id_first", "request_id_first"])
+def test_claude_message_keyed_by_message_id_and_by_request_id_counts_once(tmp_path, order):
+    lines = [_block("msg_a", "text", U1), _only_request_id("msg_a", "tool_use", U1)]
+    if order == "request_id_first":
+        lines.reverse()
+    p = _write(tmp_path / "s.jsonl", lines + [_block("msg_b", "text", U2)])
+    assert ClaudeHarness().read_usage(p).total_tokens == 182 + 206
+
+
+def test_claude_request_id_alias_does_not_merge_distinct_requests(tmp_path):
+    """The alias check can fail: two request ids are two calls."""
+    p = _write(tmp_path / "s.jsonl", [_block("msg_a", "text", U1),
+                                      _only_request_id("msg_b", "text", U1)])
+    assert ClaudeHarness().read_usage(p).total_tokens == 2 * 182

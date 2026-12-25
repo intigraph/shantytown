@@ -3,6 +3,8 @@
 # arming: library; IdleFleetAlerter runs on every non-preview tend tick.
 """
 import json
+import math
+import subprocess
 import time
 from pathlib import Path
 
@@ -42,8 +44,72 @@ def clear_panels(root, reg, panes, log):
             log(f'idle-work: feedback recovery unavailable for {card.name} ({type(exc).__name__})')
 
 
-MAX_GAP = 900
+# Freshness is two timer intervals plus a run, so ONE late or incomplete run
+# is not a coverage gap. At 900 s a 12 minute timer left 180 s of slippage, and
+# complete observations 917 s and 1404 s apart went UNKNOWN with nothing wrong.
+TEND_INTERVAL_S = 720
+RUN_ALLOWANCE_S = 10
+MAX_GAP = 2 * TEND_INTERVAL_S + RUN_ALLOWANCE_S
 DAY = 86400
+
+# A failed census names where it stopped and a short code, never exception text:
+# both become metric labels, so each must stay a small fixed set. A bare
+# "ValueError" could not tell an unknown pane from a timed-out tracker read.
+STAGES = ('setup', 'workers', 'anchors', 'continuations', 'leads', 'ready',
+          'admission', 'publish')
+REASONS = ('timeout', 'partial', 'pane_unknown', 'unreadable', 'malformed',
+           'invalid', 'error')
+
+
+class CensusIncomplete(Exception):
+    def __init__(self, stage, reason):
+        assert stage in STAGES and reason in REASONS
+        super().__init__(f'stage={stage} reason={reason}')
+        self.stage, self.reason = stage, reason
+
+
+def reason_code(exc):
+    from .answer import PartialAnswer
+    from .feed_check import PaneUnknown
+    if isinstance(exc, CensusIncomplete):
+        return exc.reason
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or getattr(exc, 'code', None) == 408:
+        return 'timeout'
+    if isinstance(exc, PartialAnswer):
+        return 'partial'
+    if isinstance(exc, PaneUnknown):
+        return 'pane_unknown'
+    if isinstance(exc, (json.JSONDecodeError, KeyError, TypeError, AttributeError)):
+        return 'malformed'
+    if isinstance(exc, OSError):
+        return 'unreadable'
+    if isinstance(exc, ValueError):
+        return 'invalid'
+    return 'error'
+
+
+def incomplete(stage, exc):
+    return exc if isinstance(exc, CensusIncomplete) else CensusIncomplete(stage, reason_code(exc))
+
+
+def record_failure(root, stage, reason, *, now=None):
+    """Note the latest failed census beside, never inside, the last complete one."""
+    now = time.time() if now is None else now
+    path = Path(root) / 'notify/idle-work-failure.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(path, dict(stage=stage, reason=reason, at=now))
+
+
+def _failure(root, now):
+    try:
+        row = json.loads((Path(root) / 'notify/idle-work-failure.json').read_text())
+        at = row['at']
+        if (row['stage'] in STAGES and row['reason'] in REASONS
+                and type(at) in (int, float) and math.isfinite(at) and 0 <= at <= now):
+            return row
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
 
 
 def _history(report, now):
@@ -116,19 +182,40 @@ def observe(root, heads, reg, panes, *, push, log, now=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(path, dict(checked_at=now, agents=agents, over_15m=len(overdue),
                                  samples=samples))
+    # A complete observation supersedes any earlier failure.
+    (path.parent / 'idle-work-failure.json').unlink(missing_ok=True)
 
 
 def metrics(root, *, now):
+    freshness = f'shantytown_crew_idle_ready_freshness_seconds {MAX_GAP}\n'
+    failure = _failure(root, now)
+    census = _census_metrics(root, now)
+    stamp = census[1] if census else None
+    failed = ''
+    if failure is not None and (stamp is None or failure['at'] >= stamp):
+        failed = ('shantytown_crew_idle_ready_census_failure_timestamp_seconds'
+                  f'{{stage="{failure["stage"]}",reason="{failure["reason"]}"}} {failure["at"]}\n')
+    if not census and not failed:
+        return ''
+    return (census[0] if census else '') + failed + freshness
+
+
+def _census_metrics(root, now):
     try:
         report = json.loads((Path(root) / 'notify/idle-work.json').read_text())
         stamp = report['checked_at']
-        if not 0 <= now - stamp <= MAX_GAP:
-            raise ValueError('stale census')
         count = report['over_15m']
+        if (type(stamp) not in (int, float) or not math.isfinite(stamp)
+                or not 0 <= stamp <= now or type(count) is not int or count < 0):
+            return None
+        # A gateway PUT replaces the entire group. Preserve the last observation
+        # with its source time so consumers can distinguish stale from missing.
+        last = (f'shantytown_crew_idle_ready_timestamp_seconds {stamp}\n'
+                f'shantytown_crew_idle_ready_over_15m {count}\n')
+        if now - stamp > MAX_GAP:
+            return last, stamp
         crew, covered = _coverage(_history(report, stamp), stamp)
-        return (f'shantytown_crew_idle_ready_timestamp_seconds {stamp}\n'
-                f'shantytown_crew_idle_ready_over_15m {count}\n'
-                f'shantytown_crew_idle_ready_crew_seconds_24h {crew}\n'
-                f'shantytown_crew_idle_ready_coverage_seconds_24h {covered}\n')
-    except (OSError, ValueError, KeyError, TypeError):
-        return ''
+        return (last + f'shantytown_crew_idle_ready_crew_seconds_24h {crew}\n'
+                f'shantytown_crew_idle_ready_coverage_seconds_24h {covered}\n'), stamp
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return None

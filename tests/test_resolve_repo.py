@@ -113,6 +113,9 @@ def test_push_follows_source_alias_not_archived_same_name_worktree(
     archived.mkdir(parents=True)
     active.mkdir(parents=True)
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path / "workspace"))
+    # Away from the checkout: a checkout below a deployment directory otherwise
+    # finds that deployment's .shanty by walk-up and reads its checkout roots.
+    monkeypatch.chdir(tmp_path)
 
     assert _resolve_push_worktree("hank", "grant") == active
 

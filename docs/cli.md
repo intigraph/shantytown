@@ -80,7 +80,8 @@ st agent                      one agent
   spawn --run-apply  # inside the protected apply job only
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
         [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only]
-                              an EPHEMERAL agent for one job, managed by the administrator or a lead:
+                              an EPHEMERAL agent for one job, managed by the administrator or a lead
+                              (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
                               and the governor, reports its verdict to the administrator and the
                               item, then is torn down. Over cap it QUEUES a ticket (--priority N)
@@ -90,6 +91,7 @@ st agent                      one agent
                               A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
                               nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME
+                              · --startup-failures (unverified Codex launches, once each)
                               · --report (by the agent) · --reap (tend) · --drain
                               · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)
                               · --drain-events FILE (chaski pr-lifecycle events and old/conflicted/red PR triage, idempotent).
@@ -365,12 +367,27 @@ minute threshold plus 30 minutes). Busy observations reset the episode.
 The normal fleet tick publishes after idle observation. When launch admission is busy,
 the fleet owner observes idle work before publishing the duty census, without
 claiming work, waking agents, dismissing panels or paging. Unreadable inputs
-leave the previous idle timestamp unchanged. Idle metrics
-expire after 900 seconds. A longer gap also restarts consecutive observations.
+leave the last complete count and its original timestamp unchanged. Both remain
+visible after a failed read. Always check the timestamp before using the count.
+A missing observation or one older than the freshness window means current idle
+work is unknown, even when the last count was zero. The window is two 12 minute
+tend intervals plus a 10 second run allowance, 1450 seconds, so one late or
+incomplete run is not a gap; the exporter publishes it as
+`shantytown_crew_idle_ready_freshness_seconds`. The two rolling gauges expire
+after that window. A longer gap also restarts consecutive observations.
+
+A failed read publishes
+`shantytown_crew_idle_ready_census_failure_timestamp_seconds{stage,reason}`
+with the failure time, until the next complete observation removes it. The
+stage is one of `setup`, `workers`, `anchors`, `continuations`, `leads`, `ready`,
+`admission` or `publish`. The reason is one of `timeout`, `partial`,
+`pane_unknown`, `unreadable`, `malformed`, `invalid` or `error`. The tend log
+line names the same pair, never exception text. The note lives in
+`notify/idle-work-failure.json`, apart from the retained census.
 
 Two gauges cover the 24 hours ending at the idle observation timestamp.
 `shantytown_crew_idle_ready_crew_seconds_24h` sums the earlier idle-ready
-headcount times elapsed seconds between adjacent observations at most 900
+headcount times elapsed seconds between adjacent observations at most 1450
 seconds apart, clipping at the window boundary. This includes rotating agents
 and short episodes. Divide by 60 for observed crew-minutes.
 `shantytown_crew_idle_ready_coverage_seconds_24h` sums those same elapsed
@@ -616,6 +633,11 @@ to get `calls.total`. Crew includes the `UNKNOWN` agent. The separate
 `UNATTRIBUTED` row counts calls and distinct job agents without a unique
 matching name and time interval, including `ambiguous_job_calls`. Family
 counts can overlap when one call touches several families.
+
+Each job's `usage` carries `counting_version` beside `total_tokens`, and
+`usage_by_counting` sums known job totals within each version only. A Claude
+record without the field is version 1, the line sum that counted a message
+once per content block, so its totals are not added to version 2 totals.
 
 `reconciliation.balanced` checks arithmetic against an independent count in
 the same SQLite snapshot. Check `fully_reconciled` for attribution as well.

@@ -31,16 +31,19 @@ set -uo pipefail
 RAW="${ST_HISTORY_DIR:-$HOME/gt/shantytown/.shanty/history}"
 OUT="${ST_HISTORY_SCRUBBED_DIR:-$HOME/gt/shantytown/.shanty/history-scrubbed}"
 
-# --agent scopes the scrub to ONE agent's sessions, and INCREMENTAL skips a file
-# whose derivative is already current. Both exist for the Stop hook: a full
-# re-scrub is 21.1s over 966 MB / 332 files MEASURED 2026-09-02, and it grows
-# with the archive, so paying it on every agent's every stop is not viable.
+# --agent scopes the scrub to ONE agent's sessions. INCREMENTAL skips a file
+# whose derivative is already current and cleans only the records added to a file
+# that grew. All exist for the Stop hook: a full re-scrub is 21.1s over 966 MB /
+# 332 files MEASURED 2026-09-02, and it grows with the archive. Skipping alone was
+# not enough: a live session grows before every stop, so its whole transcript was
+# cleaned again each time.
 #
 # An EMPTY --agent is REFUSED for the same reason as in st-history-capture.sh:
 # the hook passes "$SHANTY_AGENT", and an unset identity must not silently
 # become a fleet-wide 21s re-scrub.
 ONLY_AGENT=""
 FULL=0
+REPAIR=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --agent) shift
@@ -55,6 +58,11 @@ while [ $# -gt 0 ]; do
     # incremental check would skip, and a derivative that silently kept an
     # old-pattern scrub would be the one thing this script must never produce.
     --full) FULL=1 ;;
+    # Remove group/other access from relocated derivatives that are refused only
+    # for their modes, then rebuild them. Explicit, never passed by the Stop hook:
+    # a scrub that changed modes behind a symlink on its own would make the
+    # private-mode check unable to refuse.
+    --repair-relocations) REPAIR=1 ;;
     *) ;;
   esac
   shift
@@ -67,13 +75,15 @@ if [ -n "$ONLY_AGENT" ] && [ ! -d "$RAW/$ONLY_AGENT" ]; then
 fi
 mkdir -p "$OUT"; chmod 700 "$OUT"
 
-python3 - "$RAW" "$OUT" "$ONLY_AGENT" "$FULL" "$0" <<'PY'
-import hashlib, json, os, pathlib, re, sys
+python3 - "$RAW" "$OUT" "$ONLY_AGENT" "$FULL" "$0" "$REPAIR" <<'PY'
+import fcntl, hashlib, json, os, pathlib, re, sys
+from contextlib import contextmanager
 raw, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 only_agent, full = sys.argv[3], sys.argv[4] == "1"
 # Each derivative records the exact policy that produced it. A new exclusion or
 # pattern must revisit old files even when the source mtime has not changed.
 policy = hashlib.sha256(pathlib.Path(sys.argv[5]).read_bytes()).hexdigest()
+repair = sys.argv[6] == "1"
 RESULT_TYPES = {"tool_result", "function_call_output", "custom_tool_call_output"}
 OMITTED = {"type": "omitted_tool_result"}
 PRIVATE_KEY = re.compile(
@@ -160,13 +170,17 @@ def strip_results(data):
 # Share the publication guard with raw capture: a full/policy re-scrub must
 # update the relocated derivative rather than replacing its citation symlink.
 sys.path.insert(0, str(pathlib.Path(sys.argv[5]).resolve().parent))
-from history_archive import atomic_write as publish_derivative, destination
+from history_archive import atomic_write as publish_derivative, destination, make_private
+
+
+def outside_raw(path):
+    if path.resolve().is_relative_to(raw.resolve()):
+        raise ValueError(f"refused derivative destination inside raw archive: {path}")
 
 
 def atomic_write(path, data):
-    target, _ = destination(path)
-    if target.resolve().is_relative_to(raw.resolve()):
-        raise ValueError(f"refused derivative destination inside raw archive: {path}")
+    destination(path)
+    outside_raw(path)
     publish_derivative(path, data)
 
 
@@ -186,64 +200,181 @@ PATS = [
 srcs = sorted((raw / only_agent).rglob("*.jsonl")) if only_agent \
     else sorted(raw.rglob("*.jsonl"))
 
-files = redacted = skipped = omitted = malformed = 0
-for f in srcs:
-    dst_pre = out / f.relative_to(raw)
-    marker = dst_pre.with_suffix(".jsonl.scrub-policy")
-    # INCREMENTAL. A capture is byte-append-only for a live session and
-    # immutable once its session ends, so a derivative at least as new as its
-    # source, and non-empty, is already current. mtime AND size: mtime alone
-    # trusts a clock, size alone misses a same-length rewrite.
-    if not full and dst_pre.exists():
-        try:
-            ss, ds = f.stat(), dst_pre.stat()
-            if (ds.st_mtime >= ss.st_mtime and ds.st_size > 0
-                    and marker.read_text() == policy):
-                skipped += 1
-                continue
-        except OSError:
-            pass
-    data, dropped, invalid, private_keys = strip_results(f.read_bytes())
-    omitted += dropped
-    malformed += invalid
-    n = 0
+
+
+def redact(data):
+    count = 0
     for name, p in PATS:
         def sub(m, _n=name):
-            global n
-            n += 1
             h = hashlib.sha256(m.group(0)).hexdigest()[:6]
             return b"[REDACTED:" + _n.encode() + b":" + h.encode() + b"]"
-        data = p.sub(sub, data)
+        data, n = p.subn(sub, data)
+        count += n
+    return data, count
+
+
+def residual(data):
+    _, results, invalid, private_keys = strip_results(data)
+    return results + invalid + private_keys + sum(len(p.findall(data)) for _, p in PATS)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def identity(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+STATE = {"source": list, "raw_bytes": int, "raw_sha256": str,
+         "clean_bytes": int, "clean_sha256": str, "derivative_sha256": str}
+
+
+def marker_of(dst):
+    return dst.with_suffix(".jsonl.scrub-policy")
+
+
+def read_state(dst):
+    """The record of the last scrub, or None: anything unusable means full."""
+    try:
+        state = json.loads(marker_of(dst).read_bytes())
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(state, dict) or state.get("policy") != policy
+            or any(type(state.get(k)) is not t for k, t in STATE.items())):
+        return None
+    return state
+
+
+@contextmanager
+def exclusive(directory):
+    # The derivative and its record are two files. Two scrubs that interleave
+    # their writes could leave a record that calls an older derivative current.
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def scrub(f, dst, full):
+    """Bring one derivative up to date; None when it already is.
+
+    The result is always byte-identical to a full scrub. That holds because both
+    passes work on whole lines: records are cleaned one by one, and no PATS entry
+    can match across a newline. Keep new patterns that way. A private key spans
+    lines only INSIDE one record's string, so it is never cut at a boundary.
+    """
+    state = None if full else read_state(dst)
+    with f.open("rb") as stream:
+        source = identity(os.fstat(stream.fileno()))
+        try:
+            if state and state["source"] == source and dst.stat().st_size > 0:
+                return None
+        except OSError:
+            state = None
+        data = stream.read()
+    kept, done = b"", 0
+    digest = hashlib.sha256()
+    if state:
+        # Reuse needs proof that both prefixes are unchanged. Size and time cannot
+        # tell an append from a rewrite, and hashing costs little beside parsing.
+        done = state["raw_bytes"]
+        digest.update(memoryview(data)[:done])
+        kept = dst.read_bytes()[:state["clean_bytes"]]
+        if (len(data) < done or digest.hexdigest() != state["raw_sha256"]
+                or sha(kept) != state["clean_sha256"]):
+            kept, done = b"", 0
+            digest = hashlib.sha256()
+    # The writer may be in the middle of the last line. It is rendered as a full
+    # scrub renders it (a placeholder if it does not parse), but never recorded as
+    # done, so the next run cleans it again from its first byte.
+    end = max(data.rfind(b"\n") + 1, done)
+    parts, counts = [], [0, 0, 0, 0]
+    for part in (data[done:end], data[end:]):
+        clean, dropped, invalid, keys = strip_results(part)
+        clean, n = redact(clean)
+        parts.append(clean)
+        counts = [a + b for a, b in zip(
+            counts, (n + keys, dropped, invalid, clean.count(b"\n")))]
+    digest.update(memoryview(data)[done:end])
+    complete = kept + parts[0]
+    derivative = complete + parts[1]
+    atomic_write(dst, derivative)
+    # Only bytes that passed the residual check may be vouched for below.
+    dirty = residual(b"".join(parts))
+    record = {"policy": policy} if dirty else {
+        "policy": policy, "source": source,
+        "raw_bytes": end, "raw_sha256": digest.hexdigest(),
+        "clean_bytes": len(complete), "clean_sha256": sha(complete),
+        "derivative_sha256": sha(derivative)}
+    atomic_write(marker_of(dst), json.dumps(record).encode())
+    return counts
+
+
+files = redacted = skipped = omitted = malformed = records = failed = repaired = 0
+for f in srcs:
     dst = out / f.relative_to(raw)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.parent.chmod(0o700)
-    atomic_write(dst, data)
-    atomic_write(marker, policy.encode())
-    files += 1; redacted += n + private_keys
+    # One refused file used to end the run, so every other session of that agent
+    # also stayed uncleaned. Report it, keep the run failed, and continue.
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.parent.chmod(0o700)
+        with exclusive(dst.parent):
+            rebuild = full
+            if repair:
+                for leaf in (dst, marker_of(dst)):
+                    if leaf.is_symlink():
+                        outside_raw(leaf)
+                        if make_private(leaf):
+                            repaired += 1
+                            rebuild = True  # others could have written it
+            counts = scrub(f, dst, rebuild)
+    except (OSError, ValueError, RecursionError) as error:
+        failed += 1
+        print(f"FAILED scrub: {error}", file=sys.stderr)
+        continue
+    if counts is None:
+        skipped += 1
+        continue
+    files += 1
+    redacted += counts[0]
+    omitted += counts[1]
+    malformed += counts[2]
+    records += counts[3]
 scope = f" for {only_agent!r}" if only_agent else ""
 print(f"scrubbed {files} file(s){scope}, {redacted} credential-shaped "
       f"value(s) replaced, {skipped} already current; "
-      f"{omitted} tool result(s) omitted, {malformed} unparseable record(s) omitted")
+      f"{omitted} tool result(s) omitted, {malformed} unparseable record(s) omitted; "
+      f"{records} record(s) cleaned, {failed} file(s) failed"
+      + (f", {repaired} relocation(s) made private" if repair else ""))
 
 # THE FALSIFIABLE CHECK: no pattern may survive into the derivative.
 #
 # It covers EXACTLY what this run is answerable for. Unscoped, that is the whole
 # derivative — unchanged from before. Scoped, it is that agent's subtree, and it
 # re-reads the SKIPPED files too, so an incremental run still proves the state it
-# leaves behind rather than only the bytes it happened to write. The printed
+# leaves behind rather than only the bytes it happened to write. Bytes whose sha256
+# matches the record of an earlier passed check are not parsed again: parsing every
+# session at every stop cost as much as the scrub. Any other byte is. The printed
 # verdict names its scope: a scoped CLEAN says nothing about anyone else's
 # sessions, and a check that let itself be read as fleet-wide would be worse than
 # no check at all.
 checked = out / only_agent if only_agent else out
 left = 0
 for f in checked.rglob("*.jsonl"):
-    d = f.read_bytes()
-    _, results, invalid, private_keys = strip_results(d)
-    left += results + invalid + private_keys
-    for _, p in PATS:
-        left += len(p.findall(d))
+    try:
+        d = f.read_bytes()
+    except OSError as error:
+        failed += 1  # unread is unknown, not clean
+        print(f"FAILED residual check: {error}", file=sys.stderr)
+        continue
+    state = read_state(f)
+    if not state or state["derivative_sha256"] != sha(d):
+        left += residual(d)
 print(f"residual credential-shaped hits or tool/unparseable records in {checked}: {left}")
-sys.exit(0 if left == 0 else 2)
+sys.exit(2 if left else 1 if failed else 0)
 PY
 rc=$?
 echo "derivative: $OUT${ONLY_AGENT:+/$ONLY_AGENT}"

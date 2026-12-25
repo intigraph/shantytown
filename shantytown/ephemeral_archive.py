@@ -173,6 +173,10 @@ def keep_reason(root, rec: dict, now: float) -> str | None:
     outbox = rec.get("terminal_reconciliation")
     if isinstance(outbox, dict) and outbox.get("state") in ("pending", "unknown"):
         return "terminal reconciliation pending"
+    from .job_item_status import open_step
+    if open_step(rec):
+        # The tick retries item status writes from the hot directory only.
+        return "item status write pending"
     if not result_event_delivered(root, rec["name"]):
         return "result not delivered"
     return None

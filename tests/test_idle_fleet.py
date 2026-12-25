@@ -705,3 +705,158 @@ def test_recovery_pages_unreadable_items_but_excludes_obsolete_work(tmp_path, mo
     assert len(pages) == (1 if item_state in ('owned', 'unknown') else 0)
     if item_state == 'unknown':
         assert 'item work UNREADABLE' in pages[0]
+
+
+def test_failed_plate_read_preserves_last_observation(tmp_path, monkeypatch):
+    from shantytown import idle_work
+    for stamp in (100, 800, 1100):
+        idle_work.observe(tmp_path, {'worker': 'old'}, None, None,
+                          push=None, log=None, now=stamp)
+    path = tmp_path / 'notify/idle-work.json'
+    previous = path.read_bytes()
+    for stage in ('ready', 'active', 'lead'):
+        alerter, _ = _hauling_world(tmp_path, monkeypatch, claims=[],
+                                    audit=FeedAudit(tmp_path, window_id=stage))
+
+        def timeout(*args, **kwargs):
+            raise TimeoutError('incomplete plate')
+
+        if stage == 'lead':
+            monkeypatch.setattr('shantytown.feed_check.idle_haulable_leads', timeout)
+        else:
+            setattr(alerter, '_bd_' + ('ready' if stage == 'ready' else 'in_progress'), timeout)
+        alerter.sweep([])
+        assert path.read_bytes() == previous, stage
+    retained = idle_work.metrics(tmp_path, now=2072)
+    assert 'idle_ready_timestamp_seconds 1100\n' in retained
+    assert 'idle_ready_over_15m 1\n' in retained
+
+
+def _raise(exc):
+    def fail(*args, **kwargs):
+        raise exc
+    return fail
+
+
+@pytest.mark.parametrize('stage,reason,target,exc', [
+    ('workers', 'timeout', 'shantytown.feed_check.free_feedable_workers', TimeoutError('slow')),
+    ('anchors', 'partial', '_bd_in_progress', None),
+    ('continuations', 'pane_unknown', 'shantytown.feed_check.idle_resumable_codex', None),
+    ('leads', 'unreadable', 'shantytown.feed_check.idle_haulable_leads', OSError('gone')),
+    ('ready', 'malformed', '_bd_ready', json.JSONDecodeError('bad', 'doc', 0)),
+    ('admission', 'invalid', 'shantytown.feed_check.admitted_haul', ValueError('secret text')),
+    ('publish', 'error', 'shantytown.idle_work.observe', RuntimeError('secret text')),
+])
+def test_census_failure_names_bounded_stage_and_keeps_last_complete_values(
+        tmp_path, monkeypatch, stage, reason, target, exc):
+    """Each kind of incomplete read keeps the last complete count and its source
+    time, publishes a bounded stage and reason, and the next complete read
+    replaces both. A stale nonzero count is never reset to zero by a failure."""
+    from shantytown import idle_work
+    from shantytown.answer import PartialAnswer
+    from shantytown.feed_check import PaneUnknown
+    exc = exc or (PartialAnswer('capped') if stage == 'anchors' else PaneUnknown('x'))
+    clock = {'t': 100.0}
+    monkeypatch.setattr(idle_work.time, 'time', lambda: clock['t'])
+    for stamp in (100, 1100):
+        idle_work.observe(tmp_path, {'worker': 'old'}, None, None,
+                          push=None, log=None, now=stamp)
+    path = tmp_path / 'notify/idle-work.json'
+    previous = path.read_bytes()
+    alerter, panes = _hauling_world(tmp_path, monkeypatch)
+    monkeypatch.setattr('shantytown.feed_check.haul_governor_verdict', lambda *a: None)
+    monkeypatch.setattr('shantytown.feed_check.admitted_haul',
+                        lambda candidates, *a, **k: candidates)
+    real_observe = idle_work.observe
+    if target.startswith('_'):
+        setattr(alerter, target, _raise(exc))
+    else:
+        monkeypatch.setattr(target, _raise(exc))
+    failure = 'shantytown_crew_idle_ready_census_failure_timestamp_seconds'
+    for now in (1200.0, 1100.0 + idle_work.MAX_GAP + 1):
+        clock['t'] = now
+        with pytest.raises(idle_work.CensusIncomplete) as raised:
+            alerter.sweep([], census_only=True)
+        assert (raised.value.stage, raised.value.reason) == (stage, reason)
+        assert str(raised.value) == f'stage={stage} reason={reason}'
+        idle_work.record_failure(tmp_path, raised.value.stage, raised.value.reason)
+        assert path.read_bytes() == previous
+        published = idle_work.metrics(tmp_path, now=now)
+        assert 'idle_ready_timestamp_seconds 1100\n' in published
+        assert 'idle_ready_over_15m 1\n' in published
+        assert f'{failure}{{stage="{stage}",reason="{reason}"}} {now}\n' in published
+        assert 'secret' not in published and 'Error' not in published
+    assert 'coverage_seconds_24h' not in published  # stale past freshness
+    assert panes.sent == []
+
+    monkeypatch.undo()
+    alerter, panes = _hauling_world(tmp_path, monkeypatch)
+    monkeypatch.setattr('shantytown.feed_check.haul_governor_verdict', lambda *a: None)
+    monkeypatch.setattr('shantytown.feed_check.admitted_haul',
+                        lambda candidates, *a, **k: candidates)
+    monkeypatch.setattr('shantytown.idle_work.observe', real_observe)
+    clock['t'] = 3000.0
+    monkeypatch.setattr(idle_work.time, 'time', lambda: clock['t'])
+    assert alerter.sweep([], census_only=True) == []
+    recovered = idle_work.metrics(tmp_path, now=3000.0)
+    assert 'idle_ready_timestamp_seconds 3000.0\n' in recovered
+    assert failure not in recovered
+    assert not (tmp_path / 'notify/idle-work-failure.json').exists()
+    assert panes.sent == []
+
+
+def test_normal_sweep_records_bounded_failure_and_keeps_census(tmp_path, monkeypatch):
+    from shantytown import idle_work
+    idle_work.observe(tmp_path, {'worker': 'old'}, None, None, push=None, log=None, now=100)
+    path = tmp_path / 'notify/idle-work.json'
+    previous = path.read_bytes()
+    alerter, _ = _hauling_world(tmp_path, monkeypatch, claims=[],
+                                in_progress=TimeoutError('slow tracker'))
+    alerter.sweep([])
+    assert path.read_bytes() == previous
+    row = json.loads((tmp_path / 'notify/idle-work-failure.json').read_text())
+    assert (row['stage'], row['reason']) == ('anchors', 'timeout')
+
+
+@pytest.mark.parametrize('row', [
+    dict(stage='nowhere', reason='timeout', at=10),
+    dict(stage='ready', reason='ValueError: text', at=10),
+    dict(stage='ready', reason='timeout', at=2000),
+    dict(stage='ready', reason='timeout', at=True),
+])
+def test_unbounded_failure_note_is_never_published(tmp_path, row):
+    from shantytown import idle_work
+    path = tmp_path / 'notify/idle-work-failure.json'
+    path.parent.mkdir()
+    path.write_text(json.dumps(row))
+    assert idle_work.metrics(tmp_path, now=1000) == ''
+
+
+def test_failure_older_than_last_complete_census_is_not_published(tmp_path):
+    from shantytown import idle_work
+    idle_work.record_failure(tmp_path, 'ready', 'timeout', now=50)
+    idle_work.observe(tmp_path, {}, None, None, push=None, log=None, now=100)
+    idle_work.record_failure(tmp_path, 'ready', 'timeout', now=90)  # late writer
+    assert 'census_failure' not in idle_work.metrics(tmp_path, now=200)
+
+
+def test_reason_codes_are_a_fixed_set():
+    from shantytown import idle_work
+    import subprocess
+    from urllib.error import HTTPError
+    assert idle_work.reason_code(subprocess.TimeoutExpired('sd', 1)) == 'timeout'
+    assert idle_work.reason_code(HTTPError('u', 408, 'm', None, None)) == 'timeout'
+    assert idle_work.reason_code(HTTPError('u', 500, 'm', None, None)) == 'unreadable'
+    assert idle_work.reason_code(KeyError('k')) == 'malformed'
+    assert idle_work.reason_code(Exception('anything')) == 'error'
+    with pytest.raises(AssertionError):
+        idle_work.CensusIncomplete('read', 'free text')
+
+
+def test_freshness_tolerates_one_late_run_but_not_two():
+    from shantytown import idle_work
+    assert idle_work.MAX_GAP == 2 * 720 + 10
+    # Observed complete-to-complete gaps with one late or failed run.
+    for gap in (917, 1404):
+        assert gap <= idle_work.MAX_GAP
+    assert 3 * 720 > idle_work.MAX_GAP

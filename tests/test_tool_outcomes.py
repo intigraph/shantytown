@@ -147,7 +147,7 @@ def test_weekly_totals_reconcile_to_job_records(emit, tmp_path):
     assert data["families"]["other"]["calls"] == 1
     a = next(r for r in data["jobs"] if r["job"] == "eph-task-a")
     assert (a["role"], a["harness"], a["item"], a["verdict"]) == ("task", "claude", "demo-1", "done")
-    assert a["usage"] == {"state": "known", "total_tokens": 1234}
+    assert a["usage"] == {"state": "known", "total_tokens": 1234, "counting_version": 1}
     assert next(r for r in data["jobs"] if r["job"] == "eph-task-idle")["calls"] == 0
     assert {r["agent"] for r in data["crew"]} == {"dearing", "UNKNOWN"}
     missing = data["unattributed"]
@@ -324,3 +324,19 @@ def test_store_bound_refuses_partial_week(emit, tmp_path, monkeypatch):
     emit("crew", *CALLS["quipu"], call="two", response={})
     with pytest.raises(ValueError, match="weekly tool call limit exceeded"):
         report(tmp_path, now=NOW, ledger=([], {}))
+
+
+def test_weekly_report_sums_job_tokens_only_within_one_counting_version(tmp_path):
+    """Unversioned Claude totals (line sum, 1.4x-2.9x high) and version-2 totals
+    are reported apart, never added together."""
+    jobs = [job("eph-task-old"), job("eph-task-old2"),
+            job("eph-task-new") | {"usage": dict(state="known", counting_version=2,
+                                                            totals=dict(total_tokens=500))},
+            job("eph-task-none") | {"usage": dict(state="unknown")}]
+    data = report(tmp_path, now=NOW, ledger=(jobs, {}))
+    assert data["usage_by_counting"] == {"1": {"jobs": 2, "total_tokens": 2468},
+                                         "2": {"jobs": 1, "total_tokens": 500}}
+    new = next(r for r in data["jobs"] if r["job"] == "eph-task-new")
+    assert new["usage"]["counting_version"] == 2
+    none = next(r for r in data["jobs"] if r["job"] == "eph-task-none")
+    assert none["usage"] == {"state": "unknown", "total_tokens": None, "counting_version": None}

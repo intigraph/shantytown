@@ -40,7 +40,11 @@ def test_idle_page_retry_and_metric_reset(tmp_path):
     assert push.call_count == 3
     tick(1900, {})
     assert 'shantytown_crew_idle_ready_over_15m 0' in idle_work.metrics(tmp_path, now=1901)
-    assert idle_work.metrics(tmp_path, now=3000) == ''
+    assert 'coverage_seconds_24h' in idle_work.metrics(tmp_path, now=1900 + idle_work.MAX_GAP)
+    expired = idle_work.metrics(tmp_path, now=1901 + idle_work.MAX_GAP)
+    assert 'idle_ready_timestamp_seconds 1900\n' in expired
+    assert 'idle_ready_over_15m 0\n' in expired
+    assert 'coverage_seconds_24h' not in expired
 
 
 def test_feedback_footer_requires_all_options_and_bounded_tail():
@@ -294,7 +298,7 @@ def test_coverage_follows_rotating_crew_and_excludes_long_gaps(tmp_path):
     tick(300, 'three')
     tick(600)
     tick(900, 'one')
-    sample = tick(1801, 'one')
+    sample = tick(901 + idle_work.MAX_GAP, 'one')
     assert sample[prefix + 'over_15m'] == '0'
     assert float(sample[prefix + 'crew_seconds_24h']) == 900
     assert float(sample[prefix + 'coverage_seconds_24h']) == 900
@@ -303,3 +307,14 @@ def test_coverage_follows_rotating_crew_and_excludes_long_gaps(tmp_path):
     assert float(sample[prefix + 'coverage_seconds_24h']) == 800
     sample = tick(10)
     assert float(sample[prefix + 'coverage_seconds_24h']) == 0
+
+
+@pytest.mark.parametrize('stamp,count', [
+    (1001, 0), (-1, 0), (True, 1), ('1', 0), (1, -1), (1, True), (1, '0'),
+])
+def test_invalid_census_cannot_be_retained(tmp_path, stamp, count):
+    assert idle_work.metrics(tmp_path, now=1000) == ''
+    path = tmp_path / 'notify/idle-work.json'
+    path.parent.mkdir()
+    path.write_text(json.dumps(dict(checked_at=stamp, over_15m=count)))
+    assert idle_work.metrics(tmp_path, now=1000) == ''

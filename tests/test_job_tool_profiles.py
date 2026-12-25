@@ -409,6 +409,65 @@ def test_a_genuine_crew_shadow_still_refuses_on_any_pass(present):
         jobs.filter_servers({"quipu-read": present}, spec)
 
 
+def _task_job(tmp_path, item, server=None):
+    ws = tmp_path / "ws"; ws.mkdir()
+    rec, card = record(tmp_path, ws, spec=_job_server_spec(server))
+    if item is not None:
+        eph.write(tmp_path, dict(rec, item=item))
+    return rec, card, ws
+
+
+def test_a_jobs_quipu_reads_name_its_item_and_the_bound_hash_is_unchanged(tmp_path):
+    rec, card, ws = _task_job(tmp_path, "it-7")
+    templates = tmp_path / "provision"; templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
+        "bobbin": {"type": "http", "url": "https://bobbin.example.invalid/mcp"}}}))
+    provision.provision(card, tmp_path)
+    kit = json.loads((ws / ".mcp.json").read_text())["mcpServers"]
+    assert kit == {"quipu-read": dict(ANON, headers={"X-Quipu-Client": "st-job", "X-Quipu-Task": "it-7"})}
+    stored = eph.read(tmp_path, card.name)["jobspec"]
+    assert stored == rec["jobspec"] and stored["resolved"]["server_defs"] == {"quipu-read": ANON}
+    assert provision.provision(card, tmp_path) == ["quipu-read"]  # a second pass admits its own kit
+
+
+@pytest.mark.parametrize("item", [None, "", "no_dash", "it-7\nX-Other: 1", "https://x.invalid/it-7", 7])
+def test_a_job_without_a_valid_item_id_sends_no_task_header(tmp_path, item):
+    _, card, _ = _task_job(tmp_path, item)
+    assert jobs.selected(tmp_path, card.name)["server_defs"] == {"quipu-read": ANON}
+
+
+def test_the_task_header_goes_only_to_the_bound_quipu_server():
+    crew = {"bobbin": {"type": "http", "url": "https://bobbin.example.invalid/mcp"}}
+    spec = jobs.validate_specs({"task": {"mcp_servers": ["bobbin", "quipu-read"],
+                                         "mcp_tools": {"quipu-read": ["quipu_query"]}}}, eph.JOBS,
+                               jobs.validate_job_servers({"quipu-read": dict(ANON)}))["task"]
+    kit = jobs.filter_servers(crew, jobs._with_task_header(spec, "it-7"))
+    assert kit["bobbin"] == crew["bobbin"]
+    assert kit["quipu-read"]["headers"]["X-Quipu-Task"] == "it-7"
+    assert spec["server_defs"] == {"quipu-read": ANON}  # the input is not changed
+
+
+def test_the_task_header_joins_the_header_table_the_server_already_uses():
+    server = {"url": ANON["url"], "http_headers": {"X-Quipu-Client": "st-job"}}
+    spec = jobs._with_task_header(_job_server_spec(server), "it-7")
+    assert spec["server_defs"]["quipu-read"] == {
+        "url": ANON["url"], "http_headers": {"X-Quipu-Client": "st-job", "X-Quipu-Task": "it-7"}}
+
+
+def test_a_kit_from_before_the_header_is_admitted_but_another_items_kit_is_not():
+    spec = jobs._with_task_header(_job_server_spec(), "it-7")
+    assert jobs.filter_servers({"quipu-read": ANON}, spec) == spec["server_defs"]
+    other = dict(ANON, headers=dict(ANON["headers"], **{"X-Quipu-Task": "it-8"}))
+    with pytest.raises(ValueError, match="shadow"):
+        jobs.filter_servers({"quipu-read": other}, spec)
+
+
+@pytest.mark.parametrize("key", ["headers", "http_headers"])
+def test_an_operator_cannot_declare_the_task_header(key):
+    with pytest.raises(ValueError, match="set by st"):
+        jobs.validate_job_servers({"quipu-read": {"url": ANON["url"], key: {"x-quipu-task": "it-7"}}})
+
+
 def _git_repo(root):
     import subprocess
     run = lambda *a: subprocess.run(["git", "-C", str(root), *a], check=True,

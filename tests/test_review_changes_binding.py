@@ -30,8 +30,12 @@ class ReviewForge(Forge):
         self.node["autoMergeRequest"] = {"enabledAt": "armed-by-the-author"}
         self.posted, self.dismissed, self.disarms = [], [], []
         self.post_reply = None  # None: GitHub accepts the review
+        self.events, self.label_writes = [], []
 
     def gh(self, path):
+        if path.startswith("repos/o/n/issues/7/events?per_page=100&page="):
+            page = int(path.rsplit("=", 1)[1])
+            return self.events[(page - 1) * 100:page * 100]
         prefix = "repos/o/n/pulls/7/reviews/"
         if path.startswith(prefix):
             rid = int(path[len(prefix):])
@@ -41,7 +45,11 @@ class ReviewForge(Forge):
     def run(self, argv, **kw):
         if argv[:2] == ["gh", "api"] and "-X" in argv:
             method, path = argv[argv.index("-X") + 1], argv[argv.index("-X") + 2]
-            payload = json.loads(kw["input"])
+            payload = json.loads(kw.get("input") or "null")
+            if method == "DELETE" and path == "repos/o/n/issues/7/labels/hold":
+                self.label_writes.append(("remove", None))
+                self.info["labels"] = [x for x in self.info["labels"] if x["name"] != "hold"]
+                return CompletedProcess(argv, 0, json.dumps(self.info["labels"]), "")
             if method == "POST" and path == "repos/o/n/pulls/7/reviews":
                 self.posted.append(payload)
                 if self.post_reply is not None:
@@ -51,6 +59,14 @@ class ReviewForge(Forge):
                               user={"login": "operator"}, submitted_at="2026-12-16T17:20:00Z")
                 self.reviews.append(review)
                 return CompletedProcess(argv, 0, json.dumps(review), "")
+            if method == "POST" and path == "repos/o/n/issues/7/labels":
+                self.label_writes.append(("add", payload))
+                for name in payload["labels"]:
+                    if name not in {x["name"] for x in self.info["labels"]}:
+                        self.info["labels"].append({"name": name})
+                        self.events.append({"id": 900 + len(self.events), "event": "labeled",
+                                            "label": {"name": name}})
+                return CompletedProcess(argv, 0, json.dumps(self.info["labels"]), "")
             if method == "PUT" and path.endswith("/dismissals"):
                 rid = int(path.split("/")[-2])
                 self.dismissed.append(rid)
@@ -91,9 +107,10 @@ def signed(monkeypatch, *states):
 
 # --- 1. a changes verdict posts a blocking review and disarms ------------------
 
-def test_changes_verdict_posts_a_real_review_and_disarms_with_read_back():
+def test_changes_verdict_posts_a_real_review_and_disarms_with_read_back(tmp_path):
     f = ReviewForge()
-    notes, problem = cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=f.run)
+    notes, problem = cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=f.run,
+                                                root=tmp_path)
     assert problem == ""
     (payload,) = f.posted
     assert payload["event"] == "REQUEST_CHANGES" and payload["commit_id"] == HEAD
@@ -488,7 +505,7 @@ def test_review_comment_keeps_public_link_private(store, monkeypatch, forge, ver
         assert not posted
 
 
-def test_unproved_scrub_withholds_findings_and_still_blocks(monkeypatch):
+def test_unproved_scrub_withholds_findings_and_still_blocks(monkeypatch, tmp_path):
     from shantytown import publication_text
 
     def unavailable(*args):
@@ -496,6 +513,7 @@ def test_unproved_scrub_withholds_findings_and_still_blocks(monkeypatch):
 
     monkeypatch.setattr(publication_text, "redact", unavailable)
     f = ReviewForge()
-    _, problem = cli._spawn_request_changes(JOB, HEAD, "private findings", gh=f.gh, run=f.run)
+    _, problem = cli._spawn_request_changes(JOB, HEAD, "private findings", gh=f.gh, run=f.run,
+                                            root=tmp_path)
     assert not problem and f.disarms
     assert "[redacted]" in f.posted[0]["body"] and "private" not in f.posted[0]["body"]

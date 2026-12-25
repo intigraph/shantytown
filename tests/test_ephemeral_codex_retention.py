@@ -5,6 +5,8 @@ import pytest
 
 from shantytown import ephemeral as eph
 
+LINUX_ONLY = pytest.mark.linux_only('/proc process inspection for Codex home custody')
+
 
 def home(root):
     path = root / 'settings/codex/agent-eph-task-abcdef'
@@ -19,6 +21,7 @@ def record():
     return dict(name='eph-task-abcdef', state=eph.DONE, harness='codex')
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('name', ['eph-task-abcdef', 'eph-task-raptor', 'eph-task-raptor-2'])
 def test_terminal_retirement_removes_credentials_and_preserves_history(codex_process_namespace, tmp_path, name):
     original = home(tmp_path)
@@ -44,6 +47,7 @@ def test_unproven_termination_keeps_home(tmp_path, state):
     assert (path / 'auth.json').exists()
 
 
+@LINUX_ONLY
 def test_card_and_dry_run_keep_home(codex_process_namespace, tmp_path):
     path = home(tmp_path)
     assert eph.retire_settings(tmp_path, record(), dry_run=True) == 'would retire'
@@ -84,6 +88,7 @@ def test_custody_failures_keep_credentials_and_source(tmp_path, monkeypatch, fau
     assert (path / 'sessions/2026/run.jsonl').exists()
 
 
+@LINUX_ONLY
 def test_open_session_is_a_live_holder(codex_process_namespace, tmp_path):
     path = home(tmp_path)
     with (path / 'sessions/2026/run.jsonl').open():
@@ -110,6 +115,7 @@ def test_reaper_retries_and_metrics_measure_remaining_homes(tmp_path, monkeypatc
     assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
 
 
+@LINUX_ONLY
 def test_interrupted_detach_is_recovered_and_counted(codex_process_namespace, tmp_path):
     from shantytown import ephemeral_codex_retention as retention
     path = home(tmp_path)
@@ -120,6 +126,7 @@ def test_interrupted_detach_is_recovered_and_counted(codex_process_namespace, tm
     assert not detached.exists() and not path.exists()
 
 
+@LINUX_ONLY
 def test_idle_process_environment_holds_home(codex_process_namespace, tmp_path):
     import os
     import subprocess
@@ -386,7 +393,7 @@ def test_new_session_during_final_holder_scans_keeps_home(tmp_path, scan):
     assert not (tmp_path / 'history/codex/eph-task-abcdef/sessions/2026/late.jsonl').exists()
 
 
-@pytest.mark.parametrize('fault', ['missing', 'denied'])
+@pytest.mark.parametrize('fault', ['missing', pytest.param('denied', marks=LINUX_ONLY)])
 def test_uninspectable_process_keeps_home(tmp_path, codex_process_namespace, fault):
     path = home(tmp_path)
     # A still-present same-UID process with missing inspection data is UNKNOWN.

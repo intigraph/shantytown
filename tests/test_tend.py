@@ -1566,16 +1566,28 @@ def test_busy_admission_observes_idle_before_publication(tmp_path, monkeypatch, 
     assert not (root / "logs/feed-audit.jsonl").exists()
 
     previous = path.read_bytes()
-    for now, unavailable in ((2900, "pane"), (3000, "active"), (3520, "ready"),
-                             (3521, "occupancy")):
+    failure = "shantytown_crew_idle_ready_census_failure_timestamp_seconds"
+    for now, unavailable, label in (
+            (2900, "pane", 'stage="workers",reason="pane_unknown"'),
+            (3000, "active", 'stage="anchors",reason="invalid"'),
+            (3520, "ready", 'stage="ready",reason="invalid"'),
+            (2621 + idle_work.MAX_GAP, "occupancy", 'stage="workers",reason="invalid"')):
         panes._screens["p-w"] = "" if unavailable == "pane" else IDLE
         assert cli._tend_once(args) == cli.CANNOT_TELL
         assert path.read_bytes() == previous
-    assert published[-2] == published[-3] and published[-1] == ""
+        assert f"{failure}{{{label}}} {now}\n" in published[-1]
+        assert "unavailable" not in published[-1]  # no raw exception text
+    retained = [[line for line in sample.splitlines() if not line.startswith(failure)]
+                for sample in published[-4:-1]]
+    assert retained[0] == retained[1] == retained[2]
+    assert "idle_ready_timestamp_seconds 2620\n" in published[-1]
+    assert "idle_ready_over_15m 1\n" in published[-1]
+    assert "idle_ready_coverage_seconds_24h" not in published[-1]
 
     unavailable = None
     ready.clear()
-    now = 3600
+    now = 2700 + idle_work.MAX_GAP
     assert cli._tend_once(args) == cli.CANNOT_TELL
-    assert json.loads(path.read_text())["samples"][-1] == [3600, 0]
+    assert json.loads(path.read_text())["samples"][-1] == [now, 0]
+    assert failure not in published[-1]
     assert "idle_ready_coverage_seconds_24h 1620\n" in published[-1]

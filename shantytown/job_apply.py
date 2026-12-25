@@ -25,15 +25,19 @@ def validate_scope(req):
         raise eph.Refused("apply needs one --limit group and explicit --tags")
 
 
-def require_merged(req, api):
+def require_merged(req, api, *, queued=False):
     if not ((provider := providers.lookup(req.forge)) and provider.apply):
         raise eph.Refused("the apply dispatcher requires Forgejo")
     try:
         branch = api(f"repos/{req.repo}/branches/main")
-        if branch["name"] == "main" and branch["commit"]["id"] == req.head:
+        current = branch["commit"]["id"]
+        if branch["name"] == "main" and current == req.head:
             return
     except Exception:
         raise eph.Refused("merged main ref UNKNOWN") from None
+    if queued:
+        raise eph.Refused(f"main moved on while this apply was queued: it asked for {req.head}, "
+                          f"main is now {current}; nothing was applied. Queue it again with the new --ref")
     raise eph.Refused("--ref must be the current merged main SHA")
 
 

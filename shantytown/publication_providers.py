@@ -45,6 +45,7 @@ class PublicationProvider(Protocol):
     title_recheck: bool
     whole_comments: bool
     review_states: frozenset[str]
+    not_foreign: str
 
     def event_repo(self, repo): ...
 
@@ -107,6 +108,7 @@ class GitHub:
     title_recheck = True
     whole_comments = False
     review_states = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"})
+    not_foreign = ""
     name = "github"
     page_size = 100
     page_query = "per_page=100"
@@ -228,6 +230,8 @@ class Forgejo:
     title_recheck = False
     whole_comments = True
     review_states = frozenset({"APPROVED", "REQUEST_CHANGES", "COMMENT", "PENDING", "REQUEST_REVIEW"})
+    # Regex guard: the same owner/repo written as a GitHub URL is another PR.
+    not_foreign = r"(?<!github\.com/)"
     name = "forgejo"
     page_size = 50
     page_query = "limit=50"
