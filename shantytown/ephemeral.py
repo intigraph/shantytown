@@ -134,7 +134,7 @@ def is_job_name(name, *kinds: str) -> bool:
 
     The ONE rule for identity checks that have only a name: hex tokens and
     configured list names (with their -N reuse suffix) both qualify. A hex-only
-    regex elsewhere refused list names (aegis-6b6, aegis-j91). A plain name
+    regex elsewhere refused list names. A plain name
     carries no kind, so it never qualifies here: use record_is_job."""
     return (isinstance(name, str) and is_ephemeral_name(name)
             and any(name.startswith(f"{PREFIX}{kind}-") for kind in kinds))

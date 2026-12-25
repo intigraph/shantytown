@@ -211,14 +211,14 @@ def test_a_plain_name_alone_proves_no_kind_and_grants_nothing():
         assert eph.name_fits(PLAIN, kind)
     assert not job_launch._NAME.fullmatch(PLAIN)
     pin = {"public_key": "a" * 64, "principal": PLAIN, "repo": "o/n", "pr": 7,
-           "pr_node": "PR_node7", "head": "b" * 40, "author_agent": "lex"}
+           "pr_node": "PR_node7", "head": "b" * 40, "author_agent": "crewmate"}
     assert not gate_verdict.valid_job_pin("st-job-verifier." + PLAIN, pin)
 
 
 @pytest.mark.parametrize("name,kind,ok", [
     (PLAIN, "task", True), (PLAIN, "review", False), (PLAIN, None, False),
     ("eph-task-raptor-2", "task", True), ("eph-task-raptor-2", "review", False),
-    ("eph-review-raptor-2", "task", False), ("lex", "task", False)])
+    ("eph-review-raptor-2", "task", False), ("crewmate", "task", False)])
 def test_the_record_decides_and_an_older_name_may_not_contradict_it(name, kind, ok):
     assert eph.record_is_job(dict(name=name, job=kind), "task") is ok
     assert not eph.record_is_job(None, "task")
@@ -227,8 +227,8 @@ def test_the_record_decides_and_an_older_name_may_not_contradict_it(name, kind, 
 def test_incident_jobs_accept_a_plain_name_with_the_right_record():
     request = types.SimpleNamespace(item="it-1", repo="o/n", pr=4, head="a" * 40)
     review = dict(name=PLAIN, job="review", item="it-1", repo="o/n", pr=4, head="a" * 40)
-    assert incident_review._bound(review, request, "lex")
-    assert not incident_review._bound(dict(review, job="task"), request, "lex")
+    assert incident_review._bound(review, request, "crewmate")
+    assert not incident_review._bound(dict(review, job="task"), request, "crewmate")
     task = dict(name=PLAIN, job="task", item="it-1", repo="o/n", pr=None, head=None)
     assert incident_task._bound(task, request)
     assert not incident_task._bound(dict(task, job="review"), request)
@@ -282,10 +282,10 @@ def test_an_archived_plain_record_is_still_found(tmp_path):
 
 def test_a_plain_worktree_belongs_to_the_job_ledger(tmp_path):
     trees = tmp_path / "worktrees" / "repo-wt"
-    for name in (PLAIN, "eph-task-raptor-2", "lex"):
+    for name in (PLAIN, "eph-task-raptor-2", "crewmate"):
         (trees / name).mkdir(parents=True)
     kinds = {path.name: kind for path, kind in fleet_storage.inventory(tmp_path)}
-    assert kinds == {PLAIN: "eph-worktree", "eph-task-raptor-2": "eph-worktree", "lex": "crew-worktree"}
+    assert kinds == {PLAIN: "eph-worktree", "eph-task-raptor-2": "eph-worktree", "crewmate": "crew-worktree"}
 
 
 # --- what people read ---------------------------------------------------------
@@ -294,8 +294,8 @@ def test_a_plain_sender_shows_its_kind_and_keeps_the_sender_marker(monkeypatch):
     monkeypatch.setenv("SHANTY_AGENT", PLAIN)
     monkeypatch.setenv("QUIPU_AGENT_CLASS", "eph-review")
     assert attribution.attribute("done", PLAIN) == f"[from {PLAIN}] (review job) done"
-    assert attribution.attribute("done", "lex") == "[from lex] done"
-    monkeypatch.setenv("SHANTY_AGENT", "lex")
+    assert attribution.attribute("done", "crewmate") == "[from crewmate] done"
+    monkeypatch.setenv("SHANTY_AGENT", "crewmate")
     assert attribution.attribute("done", PLAIN) == f"[from {PLAIN}] done"
     monkeypatch.setenv("SHANTY_AGENT", OLD[0])
     assert attribution.attribute("done", OLD[0]) == f"[from {OLD[0]}] done"
