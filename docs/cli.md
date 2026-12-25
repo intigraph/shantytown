@@ -79,7 +79,7 @@ st agent                      one agent
   spawn --ephemeral --job apply --item <id> --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS
   spawn --run-apply  # inside the protected apply job only
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
-        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only]
+        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead:
                               own worktree, deadline + turn/context budget, counted in the cap
                               and the governor, reports its verdict to the administrator and the

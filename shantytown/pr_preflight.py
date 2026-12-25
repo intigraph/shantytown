@@ -820,7 +820,8 @@ def run(*args, **kwargs):
 
 
 def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
-         create=False, draft=False, dry_run=False, api=None, patch_api=None, progress):
+         create=False, draft=False, dry_run=False, api=None, patch_api=None, hold=False,
+         progress):
     from . import pr_lineage
     if api is None:
         origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
@@ -954,13 +955,16 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
                                  item_exists=item_exists, public=public)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
-    if isinstance(api, ForgejoAPI) and draft and not title.startswith("WIP:"):
+    # No forge opens a pull request with a label in one call. A held one opens as
+    # a draft, which nothing can merge, until the label is read back.
+    opens_draft, ready_title = draft or hold, title
+    if isinstance(api, ForgejoAPI) and opens_draft and not title.startswith("WIP:"):
         title = "WIP: " + title
     progress["sent"] = True
     try:
         result = api(f"repos/{repo}/pulls", {"title": title, "body": body + appendix,
                                             "head": first_candidate["head_ref"],
-                                            "base": base, "draft": draft})
+                                            "base": base, "draft": opens_draft})
     except (Refused, OSError, subprocess.SubprocessError) as error:
         if not isinstance(api, ForgejoAPI) and isinstance(error, GitHubError) and error.status is not None \
                 and 400 <= error.status < 500 and error.status not in (408, 429):
@@ -984,13 +988,22 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     # head/base or missing number must not escape as AttributeError/KeyError and
     # lose the fact that the write may have committed (Wu's post-write control).
     if not _created_matches(result, repo, first_candidate, api):
-        raise Indeterminate("create outcome/head/base unverified; inspect remote PR before retrying")
+        raise Indeterminate("create outcome/head/base unverified; inspect remote PR before retrying"
+                            + ("; the hold label is not set" if hold else ""))
+    held_note = ""
+    if hold:
+        from . import pr_hold
+        review["hold"] = pr_hold.settle_new(api, patch_api, repo, result["number"],
+                                            title=ready_title, forge=forge, draft=draft)
+        held_note = "; " + pr_hold.line(review["hold"])
+        if review["hold"]["draft"] is not None:
+            review["draft"] = review["hold"]["draft"]
     try:
         lineage_receipts = pr_lineage.retire(api, patch_api, repo, lineage, result,
                                             bead, first_candidate)
     except (pr_lineage.LineageError, Refused, OSError, subprocess.SubprocessError) as error:
         raise Indeterminate(f"successor #{result['number']} exists; predecessor retirement "
-                            "unverified; inspect lineage before retrying") from error
+                            "unverified; inspect lineage before retrying" + held_note) from error
     review["warnings"].extend(record_overlap(api, repo, result["number"], review,
                                              item_exists=item_exists))
     return {**review, "created": result["html_url"], "number": result["number"],
@@ -1089,13 +1102,28 @@ def read_dispositions(path):
         return None  # dispositions() reports an advisory without leaking content.
 
 
+def _job_hold(args):
+    """Whether the calling job was launched with --hold, from its own record."""
+    name = os.environ.get("SHANTY_AGENT", "")
+    if not args.create or not name.startswith("eph-") or getattr(args, "root", None) is None:
+        return False
+    from . import ephemeral as eph, pr_hold
+    try:
+        return pr_hold.wanted(eph.read(args.root, name))
+    except (eph.Refused, OSError, ValueError) as error:
+        # A PR opened without its hold is what this option prevents.
+        raise Refused(f"job record unreadable ({type(error).__name__}); cannot tell whether "
+                      "this pull request must be held") from error
+
+
 def command(args):
     try:
+        options = {"hold": True} if _job_hold(args) else {}
         body = args.body_file.read_text() if args.body_file else ""
         decisions = read_dispositions(args.dispositions_file)
         result = run(args.checkout, args.repository, args.base, args.bead, body,
                      args.title or "", decisions, bead_families=args.bead_family,
-                     create=args.create, draft=args.draft, dry_run=args.dry_run)
+                     create=args.create, draft=args.draft, dry_run=args.dry_run, **options)
         if result.get("created"):
             note = record_authorship(result, root=getattr(args, "root", None), repo=args.repository)
             result["authorship"] = note

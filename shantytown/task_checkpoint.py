@@ -701,9 +701,11 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                                         [('PR title', title), ('PR body', body)])
         title, body = values['PR title'], values['PR body']
     reconcile_resumed_pr(rec, api)
+    from . import pr_hold
+    options = {'hold': True} if pr_hold.wanted(rec) else {}
     try:
         result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
-                               create=True, draft=as_draft, api=api)
+                               create=True, draft=as_draft, api=api, **options)
     except Exception as error:
         # The forge may have created the PR and lost only the reply: its
         # existence is UNKNOWN, never absent, until a forge read settles it.
@@ -726,6 +728,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': unverified_pr(number)}
         raise
     receipt = {**binding, 'verified': True, 'url': result['created']}
+    if options:
+        receipt['hold'] = result.get('hold') or {'set': False, 'reason': 'no hold outcome'}
     if redacted:
         receipt['redacted'] = redacted
     if note := record_author(root, rec, result):
@@ -774,6 +778,7 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
     _save(root, rec)
     left = []
     head = None
+    from . import pr_hold
     try:
         head = snapshot(rec, left=left)
         if rec.get('publication_refusal'):
@@ -813,6 +818,11 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             else:
                 outcome = {'state': 'local', 'head': head, 'branch': branch, 'pr': pr,
                            'workspace': rec['workspace']}
+            if pr_hold.wanted(rec):
+                # Nothing is published, but the pull request must still wait.
+                with (api_context() if api_context else nullcontext(api)) as request:
+                    outcome['hold'] = pr_hold.hold_existing(
+                        request, rec['repo'], pr, forge=rec.get('forge', 'github'))
         else:
             if receipt.get('verified') and receipt.get('pr'):
                 rec['pr'] = receipt['pr']
@@ -842,6 +852,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
                 outcome['draft'] = True
             if receipt.get('redacted'):
                 outcome['redacted'] = receipt['redacted']
+            if receipt.get('hold'):
+                outcome['hold'] = receipt['hold']
         if receipt.get('authorship'):
             outcome['authorship'] = receipt['authorship']
     except Exception as error:  # Ending and retention must survive failed publication.
@@ -851,6 +863,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
         if head and head != rec.get('worktree_base_sha'):
             # Not `head`: readers of the ledger take that key as a pushed commit.
             outcome['local_head'] = head
+        if pr_hold.wanted(rec):
+            outcome['hold'] = {'set': False, 'reason': 'publication failed'}
     if left:
         # Reported, never committed: provisioning's block is not the job's source.
         outcome['uncommitted'] = list(left)
@@ -888,6 +902,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
         where += '; PR kept as a draft (parked before this job)'
     if outcome.get('draft'):
         where += '; PR opened as a draft (commits of an unfinished haul member)'
+    if outcome.get('hold'):
+        where += '; ' + pr_hold.line(outcome['hold'])
     if left:
         where += '; left uncommitted (st tooling block only): ' + ', '.join(left)
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')

@@ -2405,7 +2405,8 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
                    f"waiting {age}m" + (f"  UNKNOWN: {t['unknown']}" if t.get("unknown") else
                       "  (launching)" if t.get("state") == CLAIMED else "")
                    + ("  OVERDUE" if t.get("overdue_reported_at") else "")
-                   + ("  read-only" if t.get("read_only") else ""))
+                   + ("  read-only" if t.get("read_only") else "")
+                   + ("  hold" if t.get("hold") else ""))
     return out
 
 
@@ -4160,6 +4161,11 @@ def prompt(rec: dict) -> str:
                      "On every ending the controller commits unfinished source and pushes the branch; "
                      "the result comment on the item names the branch and head, and the next job for the "
                      "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")
+    if rec.get("hold"):
+        metadata += ("\nMERGE HOLD: st sets the hold label on this job's pull request and reads it "
+                     "back before anything can arm a merge. You have no command for labels: do not try "
+                     "to set or remove one, and do not report it as missing. Never open the pull "
+                     "request with `gh pr create`; it would open without the hold.")
     if rec.get("resume_branch"):
         saved = rec["resume_branch"]
         metadata += (f"\nResume unfinished work: job {rec.get('resumed_from', 'a previous job')} pushed "
@@ -6046,7 +6052,7 @@ def _usage_ticket(rec):
         ticket["account"] = rec["account"]
     for key in ("request_id", "recruit", "main_red_event", "external_thread", "merge_queue_failure",
                 "preflight_overrides", "preflight_override_by", "task_brief",
-                "read_only", "no_pr", "automatic_pr", "auto_harness"):
+                "read_only", "no_pr", "hold", "automatic_pr", "auto_harness"):
         if rec.get(key):
             ticket[key] = rec[key]
     for key in ("despite_live", "despite_blocker"):
@@ -6780,6 +6786,7 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
         lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']}{target} · {r['harness']} · "
                      f"{track_of(r)} · {r['state']} · turn {turns}/{r['max_turns']} · {_left(r, now)}"
                      + (" · read-only" if r.get("read_only") else "")
+                     + (" · hold" if r.get("hold") else "")
                      + (f" · slot released by {r['terminal_release']['actor']}, evidence retained"
                         if released(r) else ""))
     done = sorted((r for r in recs if r.get("state") == DONE),

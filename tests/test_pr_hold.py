@@ -1,0 +1,391 @@
+"""--hold: a pull request that must wait shows the label before a merge can be armed.
+
+Every forge here is an in-memory fake; no test reaches a real one."""
+import json
+import subprocess
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from shantytown import cli, ephemeral as eph, pr_auto_merge, pr_hold, pr_preflight
+from shantytown import publication_text, task_checkpoint, task_publication as pub
+from test_ephemeral import _st, _task, _two_slots, store  # noqa: F401 - fixture
+from test_task_checkpoint import git, source  # noqa: F401 - fixture
+from test_task_publication import repair  # noqa: F401 - fixture
+
+SUMMARY = "Finished the module change; focused tests pass."
+TITLE = "fix(module): finish the change"
+
+
+class Forge:
+    """One repository and at most one pull request, with every write in order.
+
+    `faults`: label-call (refused), label-lost (applied, reply lost),
+    label-ignored (acknowledged, never shown), ready (refused), create-lost."""
+    base = "http://forge.example"
+
+    def __init__(self, repo, branch, head, base_sha, *, forge="github", faults=(), exists=False):
+        self.repo, self.branch, self.forge, self.faults = repo, branch, forge, set(faults)
+        self.shas = {"main": base_sha, branch: head}
+        self.log, self.pull = [], None
+        if exists:
+            self._open(TITLE, False)
+
+    def _open(self, title, draft):
+        url = (f"https://github.com/{self.repo}/pull/7" if self.forge == "github"
+               else f"{self.base}/{self.repo}/pulls/7")
+        self.pull = dict(number=7, state="open", merged=False, draft=draft, title=title, body="b",
+                         labels=[{"name": "keep"}], node_id="PR_node7", html_url=url,
+                         head=dict(ref=self.branch, sha=self.shas[self.branch],
+                                   repo={"full_name": self.repo}),
+                         base=dict(ref="main", sha=self.shas["main"], repo={"full_name": self.repo}))
+
+    @property
+    def names(self):
+        return [row["name"] for row in self.pull["labels"]]
+
+    def armable(self):
+        """Open, not a draft and without the label: a merge could be armed now."""
+        return bool(self.pull) and not self.pull["draft"] and "hold" not in self.names
+
+    def _write(self, kind):
+        self.log.append((kind, self.armable()))
+
+    def __call__(self, path, body=None, *, method=None, **_):
+        tail = urlsplit(path).path.removeprefix(f"repos/{self.repo}").strip("/")
+        if path == "graphql":
+            if "ready" in self.faults:
+                raise pr_preflight.GitHubError("POST", path, 1, 502, "bad gateway")
+            assert "markPullRequestReadyForReview" in body["query"]
+            self.pull["draft"] = False
+            self._write("ready")
+            return {"data": {}}
+        if body is None:
+            return self._get(tail, path)
+        if tail == "pulls":
+            title = body["title"]
+            self._open(title, body["draft"] if self.forge == "github" else title.startswith("WIP:"))
+            self._write("create")
+            if "create-lost" in self.faults:
+                raise OSError("reply lost")
+            return dict(self.pull)
+        if tail == "issues/7/labels":
+            assert method in (None, "POST")          # additive: never a replacement
+            assert body == {"labels": ["hold" if self.forge == "github" else 41]}
+            if "label-call" in self.faults:
+                raise pr_preflight.GitHubError("POST", path, 1, 403, "forbidden")
+            if "label-ignored" not in self.faults:
+                self.pull["labels"].append({"name": "hold"})
+            self._write("label")
+            if "label-lost" in self.faults:
+                raise OSError("reply lost")
+            return self.pull["labels"]
+        assert tail == "pulls/7" and method == "PATCH", (path, method)
+        if "ready" in self.faults and "title" in body:
+            raise pr_preflight.GitHubError("PATCH", path, 1, 502, "bad gateway")
+        self.pull.update(body)
+        if self.forge == "forgejo":
+            self.pull["draft"] = self.pull["title"].startswith("WIP:")
+        self._write("patch")
+        return dict(self.pull)
+
+    def _get(self, tail, path):
+        if tail == "":
+            return dict(id=1, full_name=self.repo, visibility="private", private=True, internal=False)
+        for prefix in ("git/ref/heads/", "branches/"):
+            if tail.startswith(prefix):
+                sha = self.shas[tail.removeprefix(prefix).replace("%2F", "/")]
+                return {"object": {"sha": sha}} if self.forge == "github" else {"commit": {"id": sha}}
+        if tail == "pulls/7":
+            return json.loads(json.dumps(self.pull))
+        first = parse_qs(urlsplit(path).query).get("page") == ["1"]
+        if tail == "pulls":
+            return [dict(self.pull)] if self.pull and first else []
+        if tail == "labels":
+            return [{"id": 41, "name": "hold"}] if first and "no-label" not in self.faults else []
+        raise AssertionError(path)
+
+
+class ForgejoForge(Forge, pr_preflight.ForgejoAPI):
+    origin_hosts = frozenset({"git.example"})
+
+
+@pytest.fixture
+def ending(source, monkeypatch):  # noqa: F811
+    """End a finished job DONE through real preflight and publication code."""
+    root, ws, rec = source
+    monkeypatch.setattr(publication_text, "policy", lambda: SimpleNamespace(
+        publication_denylist={}, publication_item_prefix="", publication_public_forgejo_repos=()))
+    monkeypatch.setattr(publication_text, "check_push", lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, "item_checker", lambda: None)
+    monkeypatch.setattr(pr_preflight, "record_authorship", lambda *a, **k: "recorded")
+
+    def end(*, forge="github", faults=(), hold=True, verdict="done"):
+        (ws / "module.py").write_text("finished\n")
+        git(ws, "commit", "-qam", TITLE)
+        head, branch = git(ws, "rev-parse", "HEAD"), f"wt/{rec['name']}"
+        rec.update(item="project-new", forge=forge)
+        if hold:
+            rec["hold"] = True
+        eph.write(root, rec)
+        fake = (Forge if forge == "github" else ForgejoForge)(
+            rec["repo"], branch, head, rec["worktree_base_sha"], forge=forge, faults=faults)
+        origin = f"https://{'github.com' if forge == 'github' else 'git.example'}/{rec['repo']}.git"
+        real = pr_preflight.git
+
+        def read_git(tree, *args):
+            if args[0] == "remote":
+                return origin
+            if args[0] == "fetch":
+                return ""
+            if args[:2] == ("rev-parse", "FETCH_HEAD^{commit}"):
+                return rec["worktree_base_sha"]
+            assert args[0] != "push"
+            return real(tree, *args)
+
+        monkeypatch.setattr(pr_preflight, "git", read_git)
+        monkeypatch.setattr(task_checkpoint, "push_branch", lambda record, at, **k: record.update(
+            branch_checkpoint=dict(repo=record["repo"], branch=branch, head=at)))
+        note = task_checkpoint.preserve(root, rec, api=fake, verdict=verdict, summary=SUMMARY)
+        return fake, note, eph.read(root, rec["name"])
+
+    return end
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_the_label_is_read_back_before_a_merge_can_be_armed(ending, forge):
+    fake, note, rec = ending(forge=forge)
+    assert [kind for kind, _ in fake.log] == ["create", "label", "ready" if forge == "github" else "patch"]
+    assert not any(armable for _, armable in fake.log), fake.log
+    assert fake.names == ["keep", "hold"] and fake.pull["draft"] is False
+    assert fake.pull["title"] == TITLE
+    assert rec["end_publication"]["hold"] == {"set": True, "draft": False}
+    assert note.endswith("hold label set and read back"), note
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_without_the_option_the_same_ending_opens_ready_and_unlabelled(ending, forge):
+    """The control: the fake does show an armable pull request when nothing holds it."""
+    fake, note, rec = ending(forge=forge, hold=False)
+    assert fake.log == [("create", True)]
+    assert fake.names == ["keep"] and "hold" not in note
+    assert "hold" not in rec["end_publication"] and "hold" not in rec["publication"]
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+@pytest.mark.parametrize("fault", ["label-call", "label-ignored"])
+def test_an_unproven_label_leaves_a_draft_and_says_so(ending, forge, fault):
+    fake, note, rec = ending(forge=forge, faults=[fault])
+    assert fake.pull["draft"] is True and not fake.armable()
+    assert not any(kind in ("ready", "patch") for kind, _ in fake.log)
+    assert "HOLD LABEL NOT PROVEN" in note and "the PR stays a draft" in note
+    assert rec["pr"] == 7 and rec["end_publication"]["hold"]["set"] is False
+
+
+def test_a_forgejo_repository_without_the_label_leaves_a_draft(ending):
+    fake, note, _ = ending(forge="forgejo", faults=["no-label"])
+    assert fake.pull["draft"] is True and "the repository has no 'hold' label" in note
+
+
+def test_a_lost_label_reply_is_settled_by_the_read_back(ending):
+    fake, note, _ = ending(faults=["label-lost"])
+    assert fake.pull["draft"] is False and "hold" in fake.names
+    assert "NOT PROVEN" not in note
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_a_held_pr_that_cannot_be_made_ready_is_reported(ending, forge):
+    fake, note, rec = ending(forge=forge, faults=["ready"])
+    assert fake.pull["draft"] is True and "hold" in fake.names
+    assert "hold label set; the PR stays a draft (" in note, note
+    assert rec["end_publication"]["hold"]["set"] is True
+
+
+def test_a_lost_create_reply_never_leaves_an_unheld_ready_pr(ending):
+    fake, note, _ = ending(faults=["create-lost"])
+    assert not any(armable for _, armable in fake.log)
+    assert fake.names == ["keep", "hold"] or "HOLD LABEL NOT PROVEN" in note
+
+
+def test_an_open_unheld_pr_is_named_loudly():
+    """A forge that ignored the draft request is reported as what it is."""
+    text = pr_hold.line({"set": False, "draft": False, "reason": "x"})
+    assert "OPEN AND NOT HELD" in text
+    assert "treat the PR as NOT HELD" in pr_hold.line({"set": False, "draft": None})
+    assert pr_hold.line(None) == ""
+
+
+# --- an existing pull request ---------------------------------------------------
+
+@pytest.fixture
+def existing(repair, monkeypatch):  # noqa: F811
+    rec, head, info, run, calls, remote, base = repair
+    rec["hold"] = True
+    order = []
+    monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **k: order.append("disarm") or ("unarmed", ""))
+    info["labels"] = [{"name": "keep"}]
+
+    def gh(path, body=None, **_):
+        if body is None:
+            return json.loads(json.dumps(info))
+        assert path == "repos/o/n/issues/7/labels" and body == {"labels": ["hold"]}
+        order.append("label")
+        if "refuse" in order:
+            raise OSError("forbidden")
+        if "ignore" not in order:
+            info["labels"].append({"name": "hold"})
+        return info["labels"]
+
+    def push(*args):
+        if args[2] == "push":
+            order.append("push")
+        return run(*args)
+
+    return SimpleNamespace(rec=rec, head=head, info=info, gh=gh, git=push, order=order)
+
+
+def test_existing_pr_is_labelled_and_disarmed_before_the_push(existing):
+    result = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert existing.order == ["label", "disarm", "push"]
+    assert result["hold"] == {"set": True}
+    assert existing.info["labels"] == [{"name": "keep"}, {"name": "hold"}]
+
+
+def test_an_armed_merge_is_withdrawn_even_when_the_head_is_already_published(existing):
+    """An armed merge does not read labels again, and no head move disarms it here."""
+    assert existing.git("-C", existing.rec["workspace"], "push", "origin",
+                        f"{existing.head}:feature/fix").returncode == 0
+    existing.info["head"]["sha"] = existing.rec["publication_binding"]["head"] = existing.head
+    existing.order.clear()
+    pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert existing.order[:2] == ["label", "disarm"]
+
+
+def test_existing_label_is_not_written_again(existing):
+    existing.info["labels"].append({"name": "hold"})
+    pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert existing.order == ["disarm", "push"]
+
+
+@pytest.mark.parametrize("fault", ["refuse", "ignore"])
+def test_existing_pr_without_a_proven_label_gets_no_push(existing, fault):
+    existing.order.append(fault)
+    with pytest.raises(eph.Refused, match="PR #7 is NOT HELD.*nothing was pushed"):
+        pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert "push" not in existing.order
+
+
+def test_existing_pr_without_the_option_gets_no_label(existing):
+    del existing.rec["hold"]
+    result = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert existing.order == ["disarm", "push"] and "hold" not in result
+
+
+@pytest.mark.parametrize("fault", [None, "refuse"])
+def test_a_blocked_ending_still_holds_its_existing_pr(existing, tmp_path, fault):
+    if fault:
+        existing.order.append(fault)
+    rec = {**existing.rec, "item": "it-1", "worktree_base_sha": "0" * 40, "spawned_at": 1}
+    eph.write(tmp_path, rec)
+    note = task_checkpoint.preserve(tmp_path, rec, api=existing.gh, verdict="blocked")
+    assert "push" not in existing.order
+    if fault:
+        assert "HOLD LABEL NOT PROVEN" in note and "disarm" not in existing.order
+    else:
+        assert existing.order == ["label", "disarm"] and "hold label set and read back" in note
+
+
+# --- launch, queue, retry -------------------------------------------------------
+
+def test_hold_reaches_the_record_the_prompt_and_the_list(store, monkeypatch, capsys):  # noqa: F811
+    root, _panes, _launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1", "--hold") == cli.OK
+    assert _task(root, "it-2") == cli.OK
+    held, plain = sorted(eph.live(root), key=lambda r: r["item"])
+    assert held["hold"] is True and "hold" not in plain
+    assert "MERGE HOLD: st sets the hold label" in eph.prompt(held)
+    assert "MERGE HOLD" not in eph.prompt(plain)
+    capsys.readouterr()
+    assert _st(root, "--list") == cli.OK
+    rows = {line.split()[2]: line for line in capsys.readouterr().out.splitlines() if "eph-task-" in line}
+    assert " · hold" in rows["it-1"] and " · hold" not in rows["it-2"]
+
+
+def test_a_queued_ticket_keeps_the_hold(store, monkeypatch, capsys):  # noqa: F811
+    root, _panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-2", "--hold") == cli.OK
+    (ticket,) = eph.tickets(root)
+    assert ticket["hold"] is True
+    assert eph.render_tickets([ticket], 0)[0].endswith("  hold")
+    _two_slots(root)
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 2 and eph.tickets(root) == []
+    assert {r["item"]: r.get("hold") for r in eph.live(root)} == {"it-1": None, "it-2": True}
+
+
+def test_a_retry_keeps_the_hold(store, monkeypatch):  # noqa: F811
+    root, _panes, _launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1", "--hold") == cli.OK
+    (first,) = eph.live(root)
+    assert _st(root, "--retry", first["name"]) == cli.OK
+    (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
+    assert second["hold"] is True
+
+
+def test_requeued_launches_keep_the_hold(store, monkeypatch):  # noqa: F811
+    """A usage-limit requeue and a busy-admission requeue build their own tickets."""
+    root, _panes, _launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1", "--hold") == cli.OK
+    (rec,) = eph.live(root)
+    assert eph._usage_ticket({**rec, "ended_at": 1})["hold"] is True
+    assert "hold" not in eph._usage_ticket({**rec, "ended_at": 1, "hold": None})
+
+
+@pytest.mark.parametrize("args,why", [
+    (["--ephemeral", "--job", "task", "--no-pr"], "conflicts with --no-pr"),
+    (["--ephemeral", "--job", "review", "--pr", "7"], "only to --job task"),
+    (["--publish", "--head", "a" * 40], "belongs to the launch"),
+])
+def test_hold_is_refused_where_it_cannot_be_kept(store, capsys, args, why):  # noqa: F811
+    root, _panes, launched = store
+    target = [] if "--publish" in args else ["--repo", "o/n", "--item", "it-1"]
+    assert _st(root, *args, *target, "--hold") == cli.REFUSED
+    assert why in capsys.readouterr().err
+    assert launched == [] and eph.records(root) == []
+
+
+def test_a_protected_job_cannot_promise_a_hold():
+    assert "not supported for a protected job" in pr_hold.refusal("task", unattended=True)
+    assert pr_hold.refusal("task") == ""
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_repo_pr_takes_the_hold_from_the_job_record(tmp_path, monkeypatch, capsys, held):
+    seen = {}
+    monkeypatch.setenv("SHANTY_AGENT", "eph-task-abc123")
+    monkeypatch.setattr(eph, "read", lambda root, name: {"name": name, "hold": held})
+    monkeypatch.setattr(pr_preflight, "run", lambda *a, **k: seen.update(k) or {})
+    args = SimpleNamespace(body_file=None, dispositions_file=None, checkout=tmp_path, repository="o/n",
+                           base="main", bead="it-1", title="t", bead_family=[], create=True,
+                           draft=False, dry_run=False, root=tmp_path)
+    assert pr_preflight.command(args) == 0
+    assert seen.get("hold", False) is held
+
+
+def test_repo_pr_refuses_when_the_job_record_is_unreadable(tmp_path, monkeypatch, capsys):
+    def unreadable(root, name):
+        raise ValueError("corrupt")
+    monkeypatch.setenv("SHANTY_AGENT", "eph-task-abc123")
+    monkeypatch.setattr(eph, "read", unreadable)
+    monkeypatch.setattr(pr_preflight, "run", lambda *a, **k: pytest.fail("opened a PR"))
+    assert pr_preflight.command(SimpleNamespace(create=True, root=tmp_path)) == 2
+    assert "must be held" in capsys.readouterr().err

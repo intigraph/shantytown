@@ -3355,6 +3355,43 @@ and the ending reads `end publication: pushed branch only: wt/<job> at <head>;
 no PR (--no-pr)`; the item comment says `Branch only: wt/<job>.` with the SHA.
 The branch is still pushed: to publish nothing at all, use `--read-only`.
 
+#### A pull request that must wait: `--hold`
+
+`--hold` on a task launch makes st set the label `hold` on the job's pull
+request. A brief that said "label hold" did not work: a job has no command for
+labels, so the pull request stood open and unheld until a person set the label.
+
+```bash
+st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
+```
+
+- **New pull request.** No forge creates a pull request with a label in one
+  step, so st opens it as a draft, sets the label, reads it back, and only then
+  marks it ready. This applies to the job's DONE ending and to `st repo pr`.
+  CI that must run on the ready state needs the `ready_for_review` event.
+- **The label is not proven.** If the label call or the read-back fails, the
+  pull request stays a draft and the job's result says `HOLD LABEL NOT PROVEN`
+  with the reason. If the label is set but the draft cannot be made ready, it
+  stays a held draft and the result says that. A later job does not make either
+  draft ready; a person does.
+- **Existing pull request** (`--pr`, or one the job adopted). st makes sure that
+  the label is there before it pushes, and withdraws a merge that was already
+  armed, because an armed merge does not read labels again. Without a proven
+  label the push is refused and the result says that the pull request is not
+  held. An ending that publishes nothing also sets the label. The label is not
+  set at launch: until the first publication or the ending, the pull request is
+  as you left it.
+- st never removes a label, and the job gets no command to set or remove one.
+  The job's prompt says that st does it.
+- The ledger keeps `hold: true`, `--list` shows `hold`, and a queued ticket, a
+  requeued launch and a retry keep it. A new job for the same item does not
+  inherit it: pass `--hold` again.
+- `--hold` is refused before launch with `--no-pr`, with a read-only job, on a
+  job other than `task`, and for a protected (unattended) job, whose publication
+  does not go through st.
+- On Forgejo the repository must define a label named `hold`; an organization
+  label is not found, and the pull request then stays a draft.
+
 #### Task briefs and read-only jobs
 
 `--summary BRIEF` (or `--summary-file FILE`) on a task launch is the task brief.
