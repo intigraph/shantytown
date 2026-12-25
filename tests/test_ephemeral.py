@@ -2552,6 +2552,30 @@ def test_a_review_on_a_forgejo_repo_uses_native_reads(store, monkeypatch, capsys
     assert "gh pr view" not in output
 
 
+def test_a_forgejo_review_launch_binds_its_verdict_target(
+        store, monkeypatch, tmp_path):
+    root, _panes, launched = store
+    checkout = _checkout_with_origin(tmp_path / "native", "git@forge.example:owner/repo.git")
+    subprocess.run(["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    info = dict(number=7, state='open',
+                head=dict(sha='a' * 40, ref='repair', repo={'full_name': 'owner/repo'}),
+                base=dict(ref='main', repo={'full_name': 'owner/repo'}))
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: info)
+    monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
+    assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "codex",
+               "--repo", "owner/repo", "--pr", "7") == cli.OK
+    (rec,) = eph.records(root)
+    path = eph.review_target_path(root, rec["name"])
+    assert json.loads(path.read_text()) == {"name": rec["name"], "forge": "forgejo",
+                                            "repo": "owner/repo", "pr": 7, "head": "a" * 40}
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert len(launched) == 1
+    # A job's own writes to its record do not move the target.
+    eph.write(root, {**rec, "pr": 8, "repo": "owner/other"})
+    assert eph.review_target(root, rec["name"])["pr"] == 7
+
+
 def test_a_review_on_a_github_repo_still_spawns_dry_run(store, monkeypatch, capsys, tmp_path):
     root, _panes, launched = store
     checkout = _checkout_with_origin(tmp_path / "n", "git@github.com:o/n.git")

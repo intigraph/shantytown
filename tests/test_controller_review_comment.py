@@ -19,10 +19,14 @@ def _cfg(ref="file:/example/controller-review", env=None):
                            env=env or {"SHANTY_FORGE_URL": "https://forge.example"})
 
 
-def _job(root, name="eph-review-abc123", **extra):
+def _job(root, name="eph-review-abc123", *, bind=True, **extra):
     rec = {**dict(name=name, job="review", state=eph.DONE, forge="forgejo",
                   repo="example/project", pr=7, item="it-1", spawned_at=1.0), **extra}
     eph.write(root, rec)
+    if bind:
+        # What the launch writes; `extra` is what the record says later.
+        eph.bind_review_target(root, dict(name=name, forge="forgejo", repo="example/project",
+                                           pr=7, head=HEAD))
     return rec
 
 
@@ -428,3 +432,169 @@ def test_an_already_posted_entry_reports_posted_not_handed(tmp_path, quiet_items
     # A posted verdict for another head or verdict is not this one.
     state, note = cli._spawn_controller_review_comment(a, _cfg(), rec["name"], "approve", "e" * 40, "1.")
     assert state == "handed" and "already handed" in note and "posted" in note
+
+
+# --- only the pull request bound at launch ------------------------------------
+
+def _drain(root, forge, **kwargs):
+    return cli._spawn_post_queued_review_comments(SimpleNamespace(root=root), _cfg(),
+                                                  request=forge, **kwargs)
+
+
+def _refused_once(root, name, forge, reason):
+    problems = _drain(root, forge)
+    assert forge.calls == []
+    assert len(problems) == 1 and problems[0].startswith(name) and reason in problems[0]
+    stored = eph.read(root, name)["review_comment"]
+    assert stored["state"] == "refused" and "summary" not in stored
+    # Reported once, never tried again.
+    assert _drain(root, forge) == [] and forge.calls == []
+
+
+@pytest.mark.parametrize("field, value", [
+    ("pr", 8), ("pr", "7"), ("pr", None), ("repo", "example/other"), ("repo", None)])
+def test_a_record_that_names_another_pull_request_is_refused(tmp_path, quiet_items, field, value):
+    rec = _job(tmp_path)
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1. sound")
+    eph.write(tmp_path, {**eph.read(tmp_path, rec["name"]), field: value})
+    _refused_once(tmp_path, rec["name"], Forge(), f"{field} is not the one bound at launch")
+    # Nothing was queued for a lead to land.
+    assert cli.REVIEW_COMMENT_QUEUED_APPROVE not in quiet_items[0][2]
+
+
+def test_a_verdict_on_another_head_is_refused(tmp_path, quiet_items):
+    rec = _job(tmp_path)
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", "e" * 40, "1. sound")
+    _refused_once(tmp_path, rec["name"], Forge(), "head is not the one bound at launch")
+
+
+def test_pr_one_is_not_the_boolean_true(tmp_path, quiet_items):
+    rec = _job(tmp_path, pr=True)
+    eph.bind_review_target(tmp_path, {**rec, "pr": 1, "head": HEAD})
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1. sound")
+    _refused_once(tmp_path, rec["name"], Forge(), "pr is not the one bound at launch")
+
+
+def test_a_job_without_a_bound_target_is_refused(tmp_path, quiet_items):
+    rec = _job(tmp_path, bind=False)
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1. sound")
+    _refused_once(tmp_path, rec["name"], Forge(), "no pull request was bound at launch")
+
+
+@pytest.mark.parametrize("body, reason", [
+    ("not json", "unreadable"), ("[]", "malformed"),
+    ('{"name": "eph-review-def456", "forge": "forgejo", "repo": "example/project", "pr": 7}', "malformed"),
+    ('{"name": "eph-review-abc123", "forge": "forgejo", "repo": "example/project", "pr": 7, "head": null}',
+     "no head was bound"),
+])
+def test_a_bound_target_that_is_not_whole_is_refused(tmp_path, quiet_items, body, reason):
+    rec = _job(tmp_path)
+    eph.review_target_path(tmp_path, rec["name"]).write_text(body)
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1. sound")
+    _refused_once(tmp_path, rec["name"], Forge(), reason)
+
+
+def test_a_bound_target_others_can_write_is_refused(tmp_path, quiet_items):
+    rec = _job(tmp_path)
+    eph.review_target_path(tmp_path, rec["name"]).chmod(0o666)
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1. sound")
+    _refused_once(tmp_path, rec["name"], Forge(), "unreadable")
+
+
+def test_a_mailbox_verdict_on_another_pull_request_runs_no_landing_step(
+        tmp_path, monkeypatch, quiet_items):
+    reap = Reap(tmp_path, monkeypatch, "approve")
+    reap.rec["pr"] = 8
+    eph.write(tmp_path, reap.rec)
+    ending = reap.run()
+    assert reap.order == [] and reap.forge.calls == []
+    assert "pr is not the one bound at launch" in ending[3]
+    assert cli.REVIEW_COMMENT_LANDING_HELD in ending[3]
+
+
+def test_archiving_a_record_drops_its_bound_target(tmp_path):
+    from shantytown import ephemeral_archive as archive
+    rec = _job(tmp_path)
+    with eph.lock(tmp_path):
+        archive.move(tmp_path, rec)
+    assert eph.read(tmp_path, rec["name"])["name"] == rec["name"]
+    assert not eph.review_target_path(tmp_path, rec["name"]).exists()
+
+
+# --- a malformed entry is marked and never stops the others -------------------
+
+def _beside_good_ones(root, entry, **extra):
+    """A bad entry between two good ones, by the drain's own order."""
+    good = [_job(root, name=name) for name in ("eph-review-aaaaaa", "eph-review-cccccc")]
+    for rec in good:
+        cli._spawn_queue_review_comment(root, rec["name"], "approve", HEAD, "1. sound")
+    bad = _job(root, name="eph-review-bbbbbb", **extra)
+    eph.write(root, {**bad, "review_comment": entry})
+    return [rec["name"] for rec in good], bad["name"]
+
+
+GOOD = {"state": "queued", "verdict": "approve", "head": HEAD, "summary": "1. sound"}
+
+
+@pytest.mark.parametrize("entry, extra, state", [
+    ({**GOOD, "state": "posting", "at": "yesterday"}, {}, "unknown"),
+    ({**GOOD, "state": "posting", "at": ["x"]}, {}, "unknown"),
+    ({**GOOD, "state": "posting", "at": True}, {}, "unknown"),
+    ({**GOOD, "state": "posting", "at": float("nan")}, {}, "unknown"),
+    ({**GOOD, "state": "posting", "at": 10 ** 400}, {}, "unknown"),
+    ({**GOOD, "state": "posting", "at": 9e12}, {}, "unknown"),
+    ({**GOOD, "state": "posting"}, {}, "unknown"),
+    ({**GOOD, "at": "yesterday"}, {}, "refused"),
+    ({"state": "queued"}, {}, "refused"),
+    ({**GOOD, "summary": None}, {}, "refused"),
+    ({**GOOD, "summary": 7}, {}, "refused"),
+    ({**GOOD, "head": 7}, {}, "refused"),
+    ({**GOOD, "verdict": ["approve"]}, {}, "refused"),
+    ({**GOOD, "state": ["queued"]}, {}, "refused"),
+    ({"verdict": "approve"}, {}, "refused"),
+    ("queued", {}, "refused"),
+    ([1], {}, "refused"),
+    (GOOD, {"item": 7}, "refused"),
+])
+def test_a_malformed_entry_is_marked_and_the_others_are_still_posted(
+        tmp_path, quiet_items, entry, extra, state):
+    good, bad = _beside_good_ones(tmp_path, entry, **extra)
+    forge = Forge()
+    problems = _drain(tmp_path, forge)
+    for name in good:
+        assert eph.read(tmp_path, name)["review_comment"]["state"] == "posted"
+    assert len(forge.calls) == 4
+    assert [p.split(":")[0] for p in problems] == [bad]
+    assert eph.read(tmp_path, bad)["review_comment"]["state"] == state
+    # Not tried again.
+    assert _drain(tmp_path, forge) == [] and len(forge.calls) == 4
+
+
+@pytest.mark.parametrize("named", ["eph-review-aaaaaa", None])
+def test_a_record_with_another_jobs_name_does_not_touch_that_job(tmp_path, quiet_items, named):
+    good, bad = _beside_good_ones(tmp_path, GOOD)
+    path = eph.record_path(tmp_path, bad)
+    import json
+    path.write_text(json.dumps({**json.loads(path.read_text()), "name": named}))
+    forge = Forge()
+    problems = _drain(tmp_path, forge)
+    assert len(forge.calls) == 4 and len(problems) == 1 and "names another job" in problems[0]
+    assert eph.read(tmp_path, good[0])["review_comment"]["state"] == "posted"
+    assert eph.read(tmp_path, bad)["review_comment"]["state"] == "refused"
+    assert _drain(tmp_path, forge) == [] and len(forge.calls) == 4
+
+
+def test_an_entry_that_cannot_be_marked_does_not_stop_the_others(tmp_path, quiet_items):
+    good, bad = _beside_good_ones(tmp_path, GOOD)
+    # The ledger refuses to replace a record that others can write.
+    eph.record_path(tmp_path, bad).chmod(0o666)
+    forge = Forge()
+    problems = _drain(tmp_path, forge)
+    assert len(forge.calls) == 4 and len(problems) == 1 and "not settled" in problems[0]
+    assert all(eph.read(tmp_path, n)["review_comment"]["state"] == "posted" for n in good)
+
+
+def test_a_second_report_over_a_malformed_entry_does_not_raise(tmp_path):
+    rec = _job(tmp_path, review_comment="queued")
+    _url, note = cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1.")
+    assert "already handed" in note

@@ -773,6 +773,40 @@ def slot_holders(jobs):
     return [r for r in jobs if not released(r)]
 
 
+def review_target_path(root, name: str) -> Path:
+    return ledger_dir(root) / "review-targets" / _path(root, name).name
+
+
+def bind_review_target(root, rec: dict) -> None:
+    """Write down which pull request this review job was launched on.
+
+    A job's own report rewrites its record, so a repo or PR read from there
+    could aim the controller's verdict comment at another pull request. Only
+    the launch writes this file. It is protected by its place, not by a
+    signature: a process of the same user can still change it."""
+    _write_record(root, review_target_path(root, rec["name"]),
+                  {"name": rec["name"], "forge": rec["forge"], "repo": rec["repo"],
+                   "pr": rec["pr"], "head": rec.get("head")})
+
+
+def review_target(root, name: str) -> dict:
+    """The pull request the job was launched on. Refused without a whole one."""
+    try:
+        target = _read_record(root, review_target_path(root, name), trusted=True)
+    except FileNotFoundError:
+        raise Refused("no pull request was bound at launch") from None
+    except _RECORD_ERRORS as error:
+        raise Refused(f"the target bound at launch is unreadable ({type(error).__name__})") from None
+    if (not isinstance(target, dict) or target.get("name") != name
+            or not isinstance(target.get("forge"), str)
+            or not isinstance(target.get("repo"), str) or not _REPO.fullmatch(target["repo"])
+            or type(target.get("pr")) is not int or target["pr"] < 1):
+        raise Refused("the target bound at launch is malformed")
+    if not isinstance(target.get("head"), str) or not _SHA.fullmatch(target["head"]):
+        raise Refused("no head was bound at launch")
+    return target
+
+
 def unreserve(root, name: str) -> bool:
     """Drop a spawn's bare admission reservation (aegis-wye3.2). Call under lock().
 
@@ -6728,6 +6762,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 enqueue(root, requeue)
                 hold_name(root, rec)
                 _path(root, name).unlink()
+                review_target_path(root, name).unlink(missing_ok=True)
         if "terminal_scope" in rec:
             # A crash or refusal here leaves DONE without a final receipt;
             # reap replays only this check, never the disposal above.
