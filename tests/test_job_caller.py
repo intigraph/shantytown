@@ -6,6 +6,9 @@ real reaper. The reaper pushed another job's commits to the tree's remote.
 """
 from __future__ import annotations
 
+import argparse
+import ast
+import inspect
 import os
 from pathlib import Path
 import subprocess
@@ -15,7 +18,8 @@ import types
 import pytest
 
 from shantytown import (cli, disk, ephemeral as eph, ephemeral_worktrees, event_cleanup,
-                        fleet_storage, job_caller, tool_caches, workspace, workspace_preservation)
+                        drain_log, fleet_storage, job_caller, queue_wake, tool_caches, workspace, workspace_preservation)
+from shantytown.surface import SURFACE
 
 JOB = "eph-task-abc123"
 OTHER = "eph-task-def456"
@@ -94,13 +98,15 @@ def test_control_the_same_cleanup_outside_a_job_does_push(
 # --- who the caller is --------------------------------------------------------
 
 def _proc(tmp_path, *processes):
-    """A /proc in which this process comes first and each next row is its parent."""
+    """A /proc in which this process comes first and each next row is its parent.
+    An environment of None is one this user may not read."""
     pids = [os.getpid(), *range(900_000, 900_000 + len(processes) - 1), 1]
     for pid, parent, (command, environ) in zip(pids, pids[1:], processes):
         folder = tmp_path / "proc" / str(pid)
         folder.mkdir(parents=True)
         (folder / "stat").write_text(f"{pid} ({command}) S {parent} 0 0")
-        (folder / "environ").write_bytes(b"\0".join(e.encode() for e in environ))
+        if environ is not None:
+            (folder / "environ").write_bytes(b"\0".join(e.encode() for e in environ))
     return tmp_path / "proc"
 
 
@@ -117,6 +123,8 @@ JOB_ENV = [f"SHANTY_AGENT={JOB}"]
     ({}, [("st", ["HOME=/x"]), ("systemd", [])], None),
     # A job's drain may have started the tmux server that later holds the crew.
     ({}, [("st", []), ("bash", []), ("tmux: server", JOB_ENV)], None),
+    ({}, [("st", []), ("systemd", JOB_ENV)], None),
+    ({}, [("st", []), ("closed", None), ("claude", JOB_ENV)], JOB),
 ])
 def test_the_caller_is_read_from_the_process_and_its_parents(
         tmp_path, _not_inside_a_job, environ, processes, want):
@@ -126,6 +134,23 @@ def test_the_caller_is_read_from_the_process_and_its_parents(
 def test_a_host_without_proc_answers_from_the_environment(tmp_path, _not_inside_a_job):
     assert _not_inside_a_job(environ={}, proc=tmp_path / "none") is None
     assert _not_inside_a_job(environ={"SHANTY_AGENT": JOB}, proc=tmp_path / "none") == JOB
+
+
+def test_a_parent_that_cannot_be_read_is_said_once_and_does_not_stop_the_crew(tmp_path, monkeypatch, capsys):
+    from shantytown.job_caller import _search
+    assert _search(_proc(tmp_path / "ssh", ("st", []), ("sshd", None))) == (None, "900000 (sshd)")
+    gone = _proc(tmp_path / "gone", ("st", []), ("bash", []))
+    (gone / "900000" / "stat").unlink()
+    assert _search(gone) == (None, "900000 (gone)")
+    # Nothing to say: the parents are known, or there is no /proc at all.
+    timer = _proc(tmp_path / "timer", ("st", []), ("systemd", None), ("systemd", None))
+    assert _search(timer) == _search(tmp_path / "none") == (None, "")
+
+    monkeypatch.setattr(job_caller, "_said_unread", False)
+    monkeypatch.setattr(job_caller, "unread_parent", lambda: "900000 (sshd)")
+    assert job_caller.refusal(tmp_path, "x") == job_caller.refusal(tmp_path, "x") == ""
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "900000 (sshd) could not be read" in err
 
 
 @pytest.fixture
@@ -159,6 +184,7 @@ def _never(*_a, **_k):
     raise AssertionError("an effect ran before the refusal")
 
 
+START_WAITER = queue_wake.start     # a fixture replaces it for every test
 POLICY = types.SimpleNamespace(disk_floor_gb=10 ** 6, scratch_reap="remove")
 WRITES = {
     "reap": lambda root: eph.reap(root, pane_alive=_never, end=_never, now=NOW),
@@ -174,6 +200,10 @@ WRITES = {
     "storage event": lambda root: fleet_storage.event(root, POLICY, job_end=True),
     "tool caches": lambda root: tool_caches.sweep(root, POLICY, run=_never),
     "build caches": lambda root: disk.purge_build_caches(root, git=_never, root=root, owner=OTHER),
+    "reap pass": lambda root: cli._spawn_reap(types.SimpleNamespace(root=root)),
+    "drain pass": lambda root: cli._spawn_drain(types.SimpleNamespace(root=root, dry_run=False), POLICY),
+    "slot released": lambda root: eph.account_slot_released(root),
+    "queue waiter": lambda root: START_WAITER(root),
     "end": lambda root: cli._spawn_end(types.SimpleNamespace(root=root), OTHER, "failed", "", "stopped",
                                        detached=False),
 }
@@ -185,6 +215,7 @@ def test_a_fleet_write_refuses_before_its_first_effect(tmp_path, inside, monkeyp
     root.mkdir()
     monkeypatch.setattr(eph, "abandoned_launches", lambda root: ["one"])   # the drain has work
     monkeypatch.setattr(eph.subprocess, "Popen", _never)
+    monkeypatch.setattr(cli, "_spawn_reap_pass", _never)
     try:
         said = str(WRITES[write](root))
     except eph.Refused as why:
@@ -200,14 +231,143 @@ def test_worktree_removal_refuses_inside_a_job(tmp_path, inside, monkeypatch):
         workspace.cleanup_worktree(tmp_path, OTHER, remove=_never, holds_work=_never, root=tmp_path)
 
 
+@pytest.mark.parametrize("start", [
+    lambda root: cli.main(["--root", str(root), "agent", "spawn", "--drain"]),
+    lambda root: eph.kick_drain(root), lambda root: eph.account_slot_released(root),
+    lambda root: START_WAITER(root)], ids=["command", "kick", "slot released", "waiter"])
+def test_a_refused_drain_leaves_one_line_in_the_drain_log(tmp_path, inside, monkeypatch, start):
+    """A drain runs detached: what it prints goes to the null device."""
+    eph.ledger_dir(tmp_path).mkdir()
+    monkeypatch.setattr(eph, "abandoned_launches", lambda root: ["one"])
+    monkeypatch.setattr(eph.subprocess, "Popen", _never)
+    start(tmp_path)
+    (line,) = drain_log.path(tmp_path).read_text().splitlines()
+    assert f"drain refused: {JOB} is a running job and may not " in line
+
+
+# --- every st command ---------------------------------------------------------
+
+#: One refused use of each command in job_caller.FLEET_WRITES, at the least.
 COMMANDS = [
     ["agent", "spawn", "--reap"], ["agent", "spawn", "--drain"], ["agent", "spawn", "--recruit"],
     ["agent", "spawn", "--stop", OTHER], ["agent", "spawn", "--retry", OTHER],
     ["agent", "spawn", "--pool", "pause"], ["agent", "spawn", "--drain-events", "x.jsonl"],
+    ["agent", "spawn", "--release-slot", OTHER], ["agent", "spawn", "--clear-apply", OTHER],
     ["agent", "spawn", "--ephemeral", "--job", "task", "--item", "it-1"],
     ["agent", "stop", "crewone"], ["agent", "cycle", "crewone", "-r", "x"],
-    ["fleet", "tend"], ["fleet", "tend", "--reauth"], ["fleet", "halt", "--clear"],
+    ["agent", "harness", "crewone", "codex", "--now"], ["agent", "account", "crewone", "main", "--now"],
+    ["agent", "new", "crewone"], ["fleet", "start"], ["attach", "crewone"], ["attach"],
+    ["agent", "answer", "crewone", "1"], ["agent", "input", "crewone", "--clear"],
+    ["agent", "input", "crewone", "--dismiss"], ["agent", "failure", "crewone", "--clear"],
+    ["work", "hold-feed", "crewone", "--clear"],
+    ["fleet", "tend"], ["fleet", "tend", "--reauth"], ["fleet", "tend", "--uninstall"],
+    ["fleet", "tend", "--retire", "crewone"], ["fleet", "halt", "--clear"],
+    ["fleet", "hold", "gaming", "--set"], ["fleet", "init", "--force"], ["fleet", "watch"],
+    *(["fleet", "window", step, "w1"] for step in ("plan", "drain", "clear", "release", "abort")),
+    ["fleet", "reclaim-builds", "--item", "it-1", "--reason", "x", "--apply"],
+    ["repo", "worktree", "app", "crewone", "--gc"], ["ops", "hooks", "unregister", "x"],
+    ["work", "jobs", "run", "x"],
 ]
+
+
+def _leaves(parser, path=()):
+    """Every command the parser takes, without its group: `window drain`, `stop`."""
+    subs = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    if path and not any(a.required for a in subs):
+        yield " ".join(path)
+    for action in subs:
+        for name, child in action.choices.items():
+            group = not path and SURFACE.get(name)
+            yield from _leaves(child, () if group else (*path, name))
+
+
+def _unanswered(leaves) -> set:
+    known = set(job_caller.FLEET_WRITES).union(*job_caller.NOT_FLEET_WRITES.values())
+    return set(leaves) - known
+
+
+def test_every_command_says_whether_it_can_act_on_another_agents_work():
+    """`st agent harness X Y --now` stopped other agents because nobody had asked."""
+    leaves = set(_leaves(cli.build_parser()))
+    assert {"harness", "window drain", "hooks unregister", "crew", "jobs", "jobs run"} <= leaves
+    assert _unanswered(leaves) == set(), "add the command to a table in job_caller.py"
+    assert _unanswered({*leaves, "obliterate"}) == {"obliterate"}       # a new command fails
+    harmless = [name for names in job_caller.NOT_FLEET_WRITES.values() for name in names]
+    assert len(harmless) == len(set(harmless)) and not set(harmless) & set(job_caller.FLEET_WRITES)
+    assert leaves == {*harmless, *job_caller.FLEET_WRITES}              # and none left behind
+
+
+def test_every_spawn_mode_says_whether_a_job_may_run_it():
+    modes = cli._spawn_parser_of(cli.build_parser())._mutually_exclusive_groups[0]
+    assert {a.dest for a in modes._group_actions} == {*job_caller.SPAWN_REFUSED, *job_caller.SPAWN_ALLOWED}
+    assert not set(job_caller.SPAWN_REFUSED) & set(job_caller.SPAWN_ALLOWED)
+
+
+def test_every_command_in_the_table_is_shown_refusing(tmp_path, inside):
+    shown = set()
+    for command in COMMANDS:
+        a = cli._parse_args(["--root", str(tmp_path), *command])
+        step = getattr(a, job_caller._SUBCOMMAND.get(a.cmd, ""), None)
+        assert job_caller.command_refusal(a), command
+        shown.add(f"{a.cmd} {step}" if step else a.cmd)
+    assert shown == set(job_caller.FLEET_WRITES)
+
+
+#: What stops, starts or removes something, as cli.py names it.
+EFFECTS = {"kill_session", "respawn", "teardown", "cleanup_worktree", "_window_systemctl", "_launch",
+           "kick_drain", "account_slot_released"}
+
+
+def _reaching(source: str) -> set:
+    """The commands whose branch in _run_command leads to one of EFFECTS."""
+    def names(nodes):
+        return {n.id if isinstance(n, ast.Name) else n.attr for node in nodes for n in ast.walk(node)
+                if isinstance(n, (ast.Name, ast.Attribute))}
+    functions = {f.name: f for f in ast.parse(source).body if isinstance(f, ast.FunctionDef)}
+    uses = {name: names([f]) for name, f in functions.items()}
+
+    def reaches(found):
+        seen = set()
+        while new := found - seen:
+            if found & EFFECTS:
+                return True
+            seen |= new
+            # _run_command itself is one command calling any other: `jobs run`.
+            found = found.union(*(uses[n] for n in new if n in uses))
+        return False
+    return {branch.test.comparators[0].value for branch in functions["_run_command"].body
+            if isinstance(branch, ast.If) and isinstance(branch.test, ast.Compare)
+            and isinstance(branch.test.comparators[0], ast.Constant) and reaches(names(branch.body))}
+
+
+def test_no_command_called_harmless_leads_to_a_stop_or_a_start():
+    source = inspect.getsource(cli)
+    checked = {name.split()[0] for name in job_caller.FLEET_WRITES}
+    found = _reaching(source)
+    assert {"harness", "stop", "window", "worktree"} <= found
+    assert found - checked == {"haul"}                  # which ends the job that calls it
+    # A command that gains such a call is found.
+    changed = source.replace("def _cmd_log(a) -> int:\n", "def _cmd_log(a) -> int:\n    _launch(a)\n", 1)
+    assert changed != source and "log" in _reaching(changed) - checked
+
+
+def test_a_job_cannot_restart_another_agent_through_its_harness(tmp_path, inside, monkeypatch, capsys):
+    from shantytown.protocols import Agent
+    crew = cli.FilesRegistry(tmp_path / "crew")
+    crew.set(Agent(name="crewone", role="worker", pane="st-crewone", harness="claude"))
+    card = (tmp_path / "crew" / "crewone.json").read_bytes()
+    killed = []
+    panes = types.SimpleNamespace(kill_session=killed.append, exists=lambda pane: True)
+    monkeypatch.setattr(cli, "_panes", lambda a: panes)
+    monkeypatch.setattr(cli, "_runtime", lambda *a: None)
+    monkeypatch.setattr(cli, "_launch", lambda *a, **k: cli.OK)
+    command = ["--root", str(tmp_path), "--registry", "files", "agent", "harness", "crewone", "codex",
+               "--model", "gpt-5", "--now", "--force"]
+    assert cli.main(command) == cli.REFUSED
+    assert killed == [] and (tmp_path / "crew" / "crewone.json").read_bytes() == card
+    assert f"{JOB} is a running job and may not restart an agent" in capsys.readouterr().err
+    monkeypatch.setattr(job_caller, "current", lambda **_kw: None)      # the crew still can
+    assert cli.main(command) == cli.OK and killed == ["st-crewone"]
 
 
 @pytest.mark.parametrize("command", COMMANDS, ids=" ".join)
@@ -232,7 +392,11 @@ def test_the_timer_and_the_crew_are_not_refused(tmp_path, command):
     ["agent", "spawn", "--list"], ["agent", "spawn", "--pool", "status"],
     ["agent", "spawn", "--reap", "--dry-run"], ["agent", "spawn", "--report", "--verdict", "done"],
     ["agent", "stop", JOB], ["agent", "cycle", "--self"], ["fleet", "tend", "--status"],
-    ["fleet", "halt", "--status"]], ids=" ".join)
+    ["fleet", "halt", "--status"], ["fleet", "tend", "--install"], ["fleet", "hold", "gaming"],
+    ["agent", "harness", "crewone"], ["agent", "harness", "crewone", "codex", "--now", "--dry-run"],
+    ["attach", "crewone", "--no-start"], ["agent", "input", "crewone"], ["fleet", "watch", "--no-repair"],
+    ["repo", "worktree", "app"], ["fleet", "reclaim-builds", "--item", "it-1", "--reason", "x"],
+    ["work", "jobs", "run", "x", "--dry-run"], ["ops", "hooks", "register", "x"]], ids=" ".join)
 def test_a_job_keeps_its_reads_and_its_own_ending(tmp_path, inside, command):
     a = cli._parse_args(["--root", str(tmp_path), *command])
     assert job_caller.command_refusal(a) == ""

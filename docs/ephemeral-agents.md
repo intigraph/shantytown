@@ -217,28 +217,58 @@ the reaper pushed one tree's commits to a public repository.
 `st` now refuses these inside a job, before the first effect and with one line,
 `<job> is a running job and may not ...; nothing was changed`:
 
-- the commands `st agent spawn` with `--ephemeral`, `--retry`, `--stop`, `--drain`,
-  `--drain-events`, `--recruit`, `--reap`, `--release-slot`, `--clear-apply` or a
-  `--pool` change; `st agent stop` and `st agent cycle` for another agent; a
-  `st fleet tend` pass; and `st fleet halt --set` or `--clear`;
+- the commands in the table below;
 - the functions behind them, for code that imports `shantytown`: teardown, both
-  reapers, worktree and storage cleanup, the rescue push and the drain kick.
+  reapers and the whole reap pass, worktree and storage cleanup, the rescue push, the
+  drain kick, the drain on other hosts after a slot is freed, and the queue waiter.
+
+| Command | Refused inside a job |
+|---|---|
+| `st agent spawn` | `--ephemeral`, `--retry`, `--stop`, `--drain`, `--drain-events`, `--recruit`, `--reap`, `--release-slot`, `--clear-apply`, a `--pool` change |
+| `st agent stop`, `cycle`, `answer` | for another agent |
+| `st agent input` | `--clear` and `--dismiss` for another agent |
+| `st agent harness`, `account` | with `--now`, which restarts the agent |
+| `st agent new`, `st fleet start` | always |
+| `st attach` | without `--no-start` |
+| `st agent failure` | with `--clear` |
+| `st work hold-feed` | without `--status` |
+| `st work jobs run` | always: a scheduled job can be any command |
+| `st fleet tend` | all but `--install`, `--status` and `--directives` |
+| `st fleet halt` | `--set`, `--clear` |
+| `st fleet hold` | `--set`, `--clear`, `--enable-detection`, `--disable-detection`, `--slowdown` |
+| `st fleet window` | every step |
+| `st fleet watch` | without `--no-repair` |
+| `st fleet init` | with `--force` |
+| `st fleet reclaim-builds` | with `--apply` |
+| `st repo worktree` | with `--gc` |
+| `st ops hooks unregister` | always |
+
+Every other command is listed in `shantytown/job_caller.py` with the reason why it is
+not refused. A test fails when a new command is in neither list, and when a command
+that is not refused leads to a call that stops or starts an agent.
 
 Reads and `--dry-run` still work. So does a job's own ending: once its result is in
 the ledger, its teardown and the drain that follows run as before. The timer and the
-crew are not affected.
+crew are not affected. A refused drain leaves one line in the
+drain's log, `<root>/ephemeral/queue-drain.log`, because it has no terminal to print to.
 
 The caller is a job when `SHANTY_AGENT` names one in this process or in any parent
-process up to the tmux server, so `env -u SHANTY_AGENT` does not hide it
-(`shantytown/job_caller.py`).
+process up to the tmux server or the user's service manager, so `env -u SHANTY_AGENT`
+does not hide it. When a parent cannot be read and no job was found, the command runs
+and prints one line that names the parent. Refusing would stop the crew: a login over
+ssh always has such a parent.
 
-**This stops an accident, not a determined job.** It does not stop a job that runs
-`git push`, `tmux` or `rm` itself: a job runs as the operator's Unix user, with that
-user's SSH key and forge login. In a read-only job every `git push` to a real remote
-fails, but the job could clear the setting that does it. The limit for that is a separate Unix user for jobs, with
-its own credentials. Two cases are also not recognised: a process whose parents have
-exited and that has no `SHANTY_AGENT` itself, and, on a host without `/proc` (macOS),
-a process that removed the variable.
+**This stops an accident, not a determined job.** These ways round are known:
+
+- A process with no `SHANTY_AGENT` whose parents have exited, or that a service
+  started for the job (tmux, `systemd-run`, cron). Nothing links it to the job.
+- A process in a new PID namespace. The parents outside are not visible there.
+- On a host without `/proc` (macOS), a process that removed the variable.
+- A job that runs `git push`, `tmux`, `ssh` or `rm` itself. A job runs as the
+  operator's Unix user, with that user's SSH key and forge login. For a read-only job
+  [some pushes are closed](#what-a-read-only-job-can-still-push).
+
+Only a separate Unix user for jobs, with its own credentials, closes these.
 
 ## Who may queue a job
 
@@ -3914,15 +3944,34 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --no-pr \
 - Claude jobs lose the edit tools and the usual `git`, `gh`, `st` and `sd` write
   commands. Codex jobs get the same command rules and no writable Git directory.
   Other harnesses and unattended jobs are refused before launch.
-- Git in the job sends every push to an address that does not exist
-  (`url.<base>.pushInsteadOf` in its environment), also when a script or a test
-  starts it. Fetches and pushes to a local folder still work. A remote with its own
-  `pushurl` is not covered, nor is a command that clears `GIT_CONFIG_COUNT`.
+- Every git the job starts, also from a script or a test, gets settings that refuse
+  a push. Fetches over ssh and from public addresses still work, and so do pushes to
+  a local folder. [What they close](#what-a-read-only-job-can-still-push) is below.
 - A linked PR is still bound for reading unless `--no-pr` is given.
 
 These controls stop a job that misreads its request. They are not a security
 boundary: an attended job shares its operator's credentials, and a command
 pattern cannot match every spelling of a write.
+
+#### What a read-only job can still push
+
+The settings are environment variables (`NO_PUSH_ENV` in `shantytown/read_only_job.py`).
+git starts ssh only to read, whatever remote, `pushurl` or `pushInsteadOf` the address
+came from. Other push addresses are rewritten to one that does not exist, and git has
+no stored login.
+
+| Push | Result |
+|---|---|
+| ssh: `url`, `pushurl`, any remote, also one added later, `pushDefault`, `pushInsteadOf`, `insteadOf`, a full address on the command line | refused; ssh is not started |
+| https: `url`, any remote, a full address on the command line | refused; the address is rewritten |
+| https: a `pushurl`, or a `pushInsteadOf` in the checkout | **reaches the forge** without a login, which refuses it |
+| the same, with a login in the address, in `.netrc` or in `http.extraHeader` | **not closed** |
+| `git://`, or a local folder that is another checkout | **not closed** |
+| a command that clears or replaces these variables | **not closed** |
+| `gh`, `curl` or `ssh` with the operator's login | **not closed** by these settings; the command rules above cover only some spellings |
+
+A fetch from a private repository over https fails too, because it needs a login. The
+rows that are not closed need a separate Unix user for jobs.
 
 A brief that says `read-only`, `no publication`, `no code changes` or `do not
 publish/push/commit` refuses to launch until the caller passes `--read-only` or

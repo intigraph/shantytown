@@ -10780,10 +10780,10 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     cleared, so free slots stayed empty until the next tend tick."""
     if a.dry_run:
         return _spawn_drain_pass(a, policy, alert_readers=alert_readers)
-    from . import job_caller
-    job_caller.require(a.root, "drain the job queue")
-    from . import drain_log, queue_wake
+    from . import drain_log, job_caller, queue_wake
     from . import ephemeral as eph
+    if why := job_caller.drain_refusal(a.root):
+        raise eph.Refused(why)
     with drain_log.keep(a.root), eph.storage_once(a.root):
         rc = _spawn_drain_pass(a, policy, alert_readers=alert_readers)
         queue_wake.start_if_held(a.root)
@@ -10973,7 +10973,10 @@ def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
 
     One pass fetches each repository once, shared by the orphan walk and the
     ended-tree sweep, never once per job tree."""
+    from . import job_caller
     from .event_cleanup import one_fetch_per_repository
+    if not dry_run:     # before the mailbox and the merges, which come first in a pass
+        job_caller.require(a.root, "clean up jobs")
     with one_fetch_per_repository():
         return _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet, orphan_budget_s=orphan_budget_s)
 

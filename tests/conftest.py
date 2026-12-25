@@ -236,6 +236,8 @@ def _not_inside_a_job(monkeypatch):
     from shantytown import job_caller
     real = job_caller.current
     monkeypatch.setattr(job_caller, "current", lambda **_kw: None)
+    # What the runner's own parents look like must not add a line to a test's output.
+    monkeypatch.setattr(job_caller, "unread_parent", lambda **_kw: "")
     return real
 
 

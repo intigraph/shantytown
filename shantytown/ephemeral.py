@@ -2476,7 +2476,7 @@ def kick_drain(root, *, source=None) -> bool:
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
     # next queued job fails containment before its runtime starts (za4f.12).
     from . import job_caller
-    if why := job_caller.refusal(root, "drain the job queue"):
+    if why := job_caller.drain_refusal(root):
         print(f"queue drain: {why}", file=sys.stderr)
         return False
     env = _drain_environment(root, source)
@@ -2509,7 +2509,11 @@ def account_slot_released(root, *, source=None):
     """Fan out a release event to configured hosts, without a timer or retry loop."""
     import shlex
 
-    from . import config
+    from . import config, job_caller
+    # Before the peers too: each of them would start a drain of its own.
+    if why := job_caller.drain_refusal(root):
+        print(f"queue drain: {why}", file=sys.stderr)
+        return
     if source is None:
         kick_drain(root)
     else:
@@ -3533,16 +3537,14 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
     args = ["-c", 'sandbox_mode="workspace-write"',
             "-c", "sandbox_workspace_write.network_access=true",
             "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots)]
-    if ssh_env := codex_job_ssh_env(rec):
-        for key, value in ssh_env.items():
-            args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
-    elif ssh := codex_job_ssh_command():
-        args += ["-c", "shell_environment_policy.set.GIT_SSH_COMMAND=" + json.dumps(ssh)]
-    tool_env = codex_job_tool_env(rec)
+    env = dict(codex_job_ssh_env(rec))
+    if not env and (ssh := codex_job_ssh_command()):
+        env["GIT_SSH_COMMAND"] = ssh
+    env.update(codex_job_tool_env(rec))
     if rec.get("read_only"):
-        from .read_only_job import NO_PUSH_ENV
-        tool_env = {**tool_env, **NO_PUSH_ENV}
-    for key, value in tool_env.items():
+        from .read_only_job import no_push_env
+        env.update(no_push_env(env.get("GIT_SSH_COMMAND")))
+    for key, value in env.items():
         args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
     return args
 
@@ -3911,13 +3913,18 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
                           r'|ANSIBLE_REMOTE_TEMP|ANSIBLE_HOME|npm_config_cache|UV_CACHE_DIR|CARGO_HOME|GOCACHE|TMPDIR)="/[A-Za-z0-9_./-]+/\.work/job-env/'
                           r'(?:run|ansible-local|ansible-remote|ansible-home|npm-cache|uv-cache|cargo|go-cache|tmp)"'
                           r'|shell_environment_policy\.set\.TMPDIR="/tmp/stj-[0-9a-f]{16}"'
-                          r'|shell_environment_policy\.set\.XDG_RUNTIME_DIR="/tmp/stj-[0-9a-f]{16}/run"'
-                          # read_only_job.NO_PUSH_ENV's exact shape: it can only
-                          # change where a push goes, never run a command.
-                          r'|shell_environment_policy\.set\.GIT_CONFIG_COUNT="3"'
-                          r'|shell_environment_policy\.set\.GIT_CONFIG_KEY_[0-2]='
-                          r'"url\.(?:read-only-job-may-not-push:|/|file://)\.pushInsteadOf"'
-                          r'|shell_environment_policy\.set\.GIT_CONFIG_VALUE_[0-2]="(?:|/|file://)"')
+                          r'|shell_environment_policy\.set\.XDG_RUNTIME_DIR="/tmp/stj-[0-9a-f]{16}/run"')
+
+
+def _no_push_arg(arg: str) -> bool:
+    """Exactly what read_only_job.no_push_env gives, around an ssh _SANDBOX_ARG
+    admits. The rest of it can only take a push away, never run a command."""
+    from .read_only_job import NO_PUSH_ENV, no_push_env
+    key, _, value = arg.removeprefix("shell_environment_policy.set.").partition("=")
+    if key not in NO_PUSH_ENV or not arg.startswith("shell_environment_policy.set."):
+        return False
+    ssh = re.search(r"ssh -F /[A-Za-z0-9_./-]+", value)
+    return value in (json.dumps(NO_PUSH_ENV[key]), json.dumps(no_push_env(ssh and ssh[0])[key]))
 
 
 def codex_job_build_args() -> list:
@@ -3954,7 +3961,7 @@ def codex_daemon_sandbox_args(name: str, home: Path) -> list:
     args = data.get("args") if isinstance(data, dict) else None
     if (data.get("name") != name or not isinstance(args, list) or len(args) % 2
             or any(args[i] != "-c" or not isinstance(args[i + 1], str)
-                   or not _SANDBOX_ARG.fullmatch(args[i + 1]) for i in range(0, len(args), 2))):
+                   or not (_SANDBOX_ARG.fullmatch(args[i + 1]) or _no_push_arg(args[i + 1])) for i in range(0, len(args), 2))):
         raise Refused(f"{path} is not an st job sandbox; refusing to launch with it")
     return build_args + args
 

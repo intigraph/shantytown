@@ -299,9 +299,10 @@ def _launch_env(tmp_path, harness, **rec):
                worktree_of=str(ws), state=eph.LAUNCHING, **rec)
     if harness == "codex":
         args = eph.codex_job_sandbox(rec, unattended=False, cache_home=tmp_path / "cache")
-        assert all(eph._SANDBOX_ARG.fullmatch(a) for a in args[1::2])
+        assert all(eph._SANDBOX_ARG.fullmatch(a) or eph._no_push_arg(a) for a in args[1::2])
+        assert not any(eph._no_push_arg(a[:-1] + ';id"') for a in args[1::2])
         pairs = (a.removeprefix("shell_environment_policy.set.").split("=", 1) for a in args[1::2]
-                 if a.startswith("shell_environment_policy.set.GIT_CONFIG"))
+                 if a.startswith("shell_environment_policy.set.GIT_"))
         return {key: json.loads(value) for key, value in pairs}
     path = ws / ".claude" / "settings.local.json"
     path.parent.mkdir()
@@ -314,33 +315,122 @@ def _launch_env(tmp_path, harness, **rec):
     return env
 
 
+@pytest.fixture
+def forge(tmp_path, monkeypatch):
+    """A tree whose forge is a bare repository in tmp_path, reached by a fake ssh.
+
+    The ssh runs the command it is given on this host and writes it down, so a push
+    that gets through changes the repository. Returns (git, address, commands, refs)."""
+    tree, bare, seen, tools = (tmp_path / n for n in ("tree", "forge.git", "ssh.log", "tools"))
+    tools.mkdir()
+    seen.touch()
+    (tools / "ssh").write_text(f'#!/bin/sh\nfor last; do :; done\n'
+                               f'echo "$last" >> {seen}\nexec sh -c "$last"\n')
+    (tools / "ssh").chmod(0o755)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tree)], check=True)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    # Nothing but the fake ssh and local files can carry anything.
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+
+    def run(*args, env):
+        # Through a shell, as a test suite's own child would be started.
+        return subprocess.run(["sh", "-c", 'exec "$@"', "x", "git", "-C", str(tree), "-c", "user.name=t",
+                               "-c", "user.email=t@example.org", *args],
+                              env={**os.environ, **env}, capture_output=True, text=True)
+
+    def refs():
+        return subprocess.run(["git", "-C", str(bare), "for-each-ref", "--format=%(refname:short)"],
+                              check=True, capture_output=True, text=True).stdout.split()
+    assert run("commit", "-q", "--allow-empty", "-m", "x", env={}).returncode == 0
+    return run, f"git@fixture.invalid:{bare}", lambda: seen.read_text().splitlines(), refs
+
+
+DEAD = "https://fixture.invalid/o/n"
+#: Settings a checkout can hold -> the push that would use them. {} is the address.
+PUSHES = {
+    "url": ([("remote.origin.url", "{}")], ["origin", "main"]),
+    "pushurl": ([("remote.origin.url", DEAD), ("remote.origin.pushurl", "{}")], ["origin", "main"]),
+    "a remote added later": ([("remote.late.url", DEAD), ("remote.late.pushurl", "{}")], ["late", "main"]),
+    "pushInsteadOf": ([("remote.origin.url", DEAD), ("url.{}.pushInsteadOf", DEAD)], ["origin", "main"]),
+    "insteadOf": ([("remote.origin.url", DEAD), ("remote.origin.pushurl", "x:y"),
+                   ("url.{}.insteadOf", "x:y")], ["origin", "main"]),
+    "pushDefault": ([("remote.fork.url", DEAD), ("remote.fork.pushurl", "{}"),
+                     ("remote.pushDefault", "fork"), ("push.default", "current")], []),
+    "a full address": ([], ["{}", "main"]),
+    "another receive-pack": ([], ["--receive-pack=/usr/bin/env git-receive-pack", "{}", "main"]),
+}
+
+
 @pytest.mark.parametrize("harness", ["claude", "codex"])
-def test_a_push_from_a_read_only_job_reaches_no_remote(tmp_path, harness):
-    """The push that got out was started by python, where no deny rule sees it."""
-    (tmp_path / "ordinary").mkdir()
-    assert _launch_env(tmp_path / "ordinary", harness) == {}
+@pytest.mark.parametrize("way", PUSHES)
+def test_no_push_from_a_read_only_job_reaches_the_forge(tmp_path, forge, harness, way):
+    """A pushurl is not rewritten by pushInsteadOf, and most checkouts have one."""
+    run, address, commands, refs = forge
+    settings, args = PUSHES[way]
     env = _launch_env(tmp_path, harness, read_only=True)
-    assert env == ro.NO_PUSH_ENV
-    tree, local = tmp_path / "tree", tmp_path / "local.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(local)], check=True)
-    subprocess.run(["git", "init", "-q", str(tree)], check=True)
+    assert env.keys() == ro.NO_PUSH_ENV.keys()
+    if harness == "codex":      # its ssh reads a file the fake one does not need
+        assert "ssh -F " in env["GIT_SSH_COMMAND"] or env == ro.NO_PUSH_ENV
+    for key, value in settings:
+        assert run("config", key.format(address), value.format(address), env={}).returncode == 0
+    push = ["push", "-q", *(a.format(address) for a in args)]
+    done = run(*push, env=env)
+    assert done.returncode and ro._NOWHERE in done.stderr, done.stderr
+    assert commands() == [] and refs() == []        # ssh was never started
+    # The same push from an ordinary job: this check can fail.
+    assert run(*push, env={}).returncode == 0
+    assert refs() == ["main"] and "receive-pack" in commands()[0]
 
-    def run(*args, given=env):
-        return subprocess.run(["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@example.org",
-                               *args], env={**os.environ, **given}, capture_output=True, text=True)
-    assert run("commit", "-q", "--allow-empty", "-m", "x").returncode == 0
 
-    # `get-url --push` is the address git itself would push to; the suite never
-    # tries a real one. The ordinary job's answer shows the check can fail.
-    for url in ("git@fixture.invalid:o/n.git", "ssh://git@fixture.invalid/o/n.git", "alias:o/n",
-                "https://fixture.invalid/o/n.git"):
-        run("config", "--replace-all", "remote.origin.url", url)
-        assert run("remote", "get-url", "--push", "origin").stdout.strip() == ro._NOWHERE + url
-        assert run("remote", "get-url", "--push", "origin", given={}).stdout.strip() == url
-        assert run("remote", "get-url", "origin").stdout.strip() == url     # reading still works
-    for url in (str(local), "file://" + str(local)):
-        assert run("remote", "set-url", "origin", url).returncode == 0
-        assert run("push", "-q", "origin", "HEAD:refs/heads/x").returncode == 0
+def test_an_https_push_is_rewritten_unless_the_checkout_names_a_push_address(forge):
+    run, _address, commands, _refs = forge
+    run("config", "remote.origin.url", DEAD, env={})
+    for push in (["origin", "main"], [DEAD, "main"]):
+        assert ro._NOWHERE in run("push", *push, env=ro.NO_PUSH_ENV).stderr
+        assert "'https' not allowed" in run("push", *push, env={}).stderr   # the suite's own limit
+    # The documented gap: only the missing login stops this one.
+    run("config", "remote.origin.pushurl", DEAD, env={})
+    assert "'https' not allowed" in run("push", "origin", "main", env=ro.NO_PUSH_ENV).stderr
+    assert commands() == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_read_only_job_still_fetches_and_pushes_to_local_folders(tmp_path, forge, harness):
+    run, address, commands, refs = forge
+    (tmp_path / "ordinary").mkdir()
+    assert not ro.NO_PUSH_ENV.keys() - {"GIT_SSH_COMMAND"} & _launch_env(tmp_path / "ordinary", harness).keys()
+    env = _launch_env(tmp_path, harness, read_only=True)
+    local = address.partition(":")[2]
+    for number, url in enumerate((local, "file://" + local)):
+        assert run("push", "-q", url, f"HEAD:refs/heads/x{number}", env=env).returncode == 0
+    assert refs() == ["x0", "x1"]
+    run("remote", "add", "origin", address, env={})
+    assert run("fetch", "-q", "origin", env=env).returncode == 0
+    assert len(commands()) == 1 and "upload-pack" in commands()[0]
+
+
+def test_the_checkouts_own_ssh_command_still_carries_a_fetch(tmp_path, forge):
+    run, address, _commands, _refs = forge
+    run("config", "core.sshCommand", f"echo own >> {tmp_path}/own; ssh", env={})
+    run("remote", "add", "origin", address, env={})
+    assert run("fetch", "-q", "origin", env=ro.NO_PUSH_ENV).returncode == 0
+    assert (tmp_path / "own").read_text() == "own\n"
+
+
+def test_git_in_a_read_only_job_has_no_login_for_an_https_address(forge, monkeypatch):
+    """An https pushurl reaches the forge, which refuses a push without a login."""
+    run, *_ = forge
+    run("config", "credential.helper", "!f() { echo username=u; echo password=p; }; f", env={})
+    monkeypatch.setenv("SSH_ASKPASS", "/bin/echo")
+
+    def fill(env):
+        return subprocess.run(["git", "-C", run("rev-parse", "--show-toplevel", env={}).stdout.strip(),
+                               "credential", "fill"], input="protocol=https\nhost=fixture.invalid\n\n",
+                              env={**os.environ, **env}, capture_output=True, text=True)
+    assert "password=p" in fill({}).stdout
+    assert fill(ro.NO_PUSH_ENV).returncode and "password" not in fill(ro.NO_PUSH_ENV).stdout
 
 
 def test_the_job_after_a_read_only_job_can_push(tmp_path, monkeypatch):
