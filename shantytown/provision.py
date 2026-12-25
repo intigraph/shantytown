@@ -1570,7 +1570,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             f"entry without headersHelper ({', '.join(bare)}). Quipu writes need a "
             f"bearer, and this shape either 401s or carries the secret in the file. "
             f"Route through the homelab proxy, or add a headersHelper that prints "
-            f"the header at connect time (aegis-g034ts, aegis-nvw6ye.1).")
+            f"the header at connect time.")
     target = mcp_path(ws, card.name)
     # Create privately BEFORE writing secret bytes, then atomically publish.
     # chmod after write leaves a newly created file readable for that window.
