@@ -1173,6 +1173,11 @@ Forge and item reads share a 90-second budget per pass. With the writer's
 15-minute expiry, leaving a minute for variation in the work before the census.
 Spending the budget makes the census incomplete and marks no item unverified.
 
+A ready-items read that the tracker refuses with `reason=proof_budget` is read
+again after 5 seconds, at most twice, inside the same budget. A third refusal,
+a refusal with no time left for the wait, and any other error make the census
+incomplete.
+
 A pass held by a busy launch admission still reads one velocity census, with
 its own 90-second budget, after the held duty census has decided the pass's
 result. Its reads start only after the launch was refused, so they cannot

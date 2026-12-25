@@ -88,6 +88,31 @@ def lane_rows(eph_records: Iterable[dict], harness_caps: dict[str, int], *,
 
 # ---------------------------------------------------------------- ready & idle
 
+# One ready read refused for exceeding its proof budget ended the whole census
+# within seconds and left most of the pass's read time unused, and three such
+# passes in a row alert. The refusal can come from a short CPU shortage on the
+# host, which a later read outlives. Every other failure ends the pass at once.
+REFUSED_REREADS = 2
+REFUSED_WAIT_S = 5
+_PROOF_BUDGET = "[reason=proof_budget]"
+
+
+def read_past_refusal(read: Callable, left: Callable[[], float]):
+    """`read()`, read again from the start after a proof-budget refusal.
+
+    `left` is the read time the pass still has. Without room for the wait the
+    refusal is raised as it is: waiting would only rename it to a spent budget.
+    """
+    for _ in range(REFUSED_REREADS):
+        try:
+            return read()
+        except RuntimeError as exc:
+            if _PROOF_BUDGET not in str(exc) or left() <= REFUSED_WAIT_S:
+                raise
+        time.sleep(REFUSED_WAIT_S)
+    return read()
+
+
 def ready_priority(rows: Iterable[dict]) -> tuple[int, int]:
     """Ready P0 and P1 counts. An unstated priority is neither, not P2."""
     p0 = p1 = 0

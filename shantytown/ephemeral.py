@@ -391,10 +391,11 @@ def _create_lock(filename, directory):
 
 
 @contextmanager
-def _lock_file(root, filename):
+def _lock_file(root, filename, within=None):
+    """Open a lock file in the ledger directory, or in `within` below it."""
     if Path(filename).name != filename:
         raise Refused("invalid ledger lock name")
-    with _ledger_directory(root, ledger_dir(root), create=True) as directory:
+    with _ledger_directory(root, within or ledger_dir(root), create=True) as directory:
         fd = _create_lock(filename, directory)
         with os.fdopen(fd, "w") as stream:
             meta = os.fstat(fd)
@@ -1481,30 +1482,42 @@ def job_cap(policy, job: str | None) -> int | None:
     return bounds.get("max_concurrent")
 
 
-def cap_refusal(root, policy, harness: str | None = None, job: str | None = None) -> str:
+def _slot(row) -> str:
+    """A slot by name. One that no agent runs in yet says so: "16/16 live" with
+    eleven jobs running sent its reader looking for five that did not exist."""
+    if row.get("state") == QUEUED:
+        return f"{row['id']} (queued ahead)"
+    if row.get("state") in (CLAIMED, LAUNCHING):
+        return f"{row.get('name') or row['id']} (starting)"
+    return row["name"]
+
+
+def cap_refusal(root, policy, harness: str | None = None, job: str | None = None,
+                ahead=()) -> str:
+    """`ahead`: tickets that take a slot before this launch does (slots_ahead)."""
     cap = policy.max_agents
     if cap <= 0:
         return "ephemeral spawning is off ([ephemeral] max_agents = 0)"
     if harness_off(policy, harness):
         return (f"{harness} ephemeral spawning is off "
                 f"([ephemeral.max_agents_by_harness] {harness} = 0)")
-    running = slot_holders(live(root))
+    running = [*slot_holders(live(root)), *ahead]
     if len(running) >= cap:
-        names = ", ".join(r["name"] for r in running)
-        return (f"over cap: {len(running)}/{cap} ephemeral agent(s) live ({names}); "
+        names = ", ".join(map(_slot, running))
+        return (f"over cap: {len(running)}/{cap} ephemeral slot(s) taken ({names}); "
                 "stop one or raise [ephemeral] max_agents")
     if harness is not None:
         hcap = harness_cap(policy, harness)
         mine = [r for r in running if r.get("harness") == harness]
         if len(mine) >= hcap:
-            names = ", ".join(r["name"] for r in mine)
+            names = ", ".join(map(_slot, mine))
             return (f"over {harness} cap: {len(mine)}/{hcap} {harness} ephemeral agent(s) "
                     f"live ({names}); stop one or raise "
                     f"[ephemeral.max_agents_by_harness] {harness}")
     if (jcap := job_cap(policy, job)) is not None:
         mine = [r for r in running if r.get("job") == job]
         if len(mine) >= jcap:
-            names = ", ".join(r["name"] for r in mine)
+            names = ", ".join(map(_slot, mine))
             return (f"over {job} concurrency: {len(mine)}/{jcap} {job} job(s) live "
                     f"({names}); raise [ephemeral.limits.{job}] max_concurrent")
     return ""
@@ -1564,9 +1577,10 @@ def _job_deadline(now: float, seconds: int, ceiling: int = 360) -> float:
 
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
          role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None, ticket=None,
-         pressure="") -> dict:
+         pressure="", ahead=()) -> dict:
     """Admit or refuse, and build the ledger record. Writes nothing.
 
+    `ahead` are the tickets whose turn for a slot comes before this launch.
     `pressure` is host_admission's refusal, read by the caller for THIS launch."""
     validate(req)
     authority(actor, role_of, require_verified=policy.require_verified_identity,
@@ -1608,7 +1622,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
             # Queue, never drop: the work is fine once someone signs in. Each
             # launch let through here spent ~30 s typing into the sign-in menu.
             raise OverCap(refusal)
-    if refusal := cap_refusal(root, policy, harness, req.job):
+    if refusal := cap_refusal(root, policy, harness, req.job, ahead):
         over = policy.max_agents > 0 and not harness_off(policy, harness)
         raise (OverCap if over else Refused)(refusal)
     if getattr(policy, "foreground_signal", None):
@@ -1791,14 +1805,29 @@ def enqueue(root, ticket: dict) -> None:
     _put(root, ticket)
 
 
-def _order(t: dict):
+def _priority(t: dict) -> int:
     p = t.get("priority")
-    return (p if isinstance(p, int) else UNRANKED,
-            0 if t.get("submission_retry") else 1, t.get("enqueued_at") or 0, t["id"])
+    return p if isinstance(p, int) else UNRANKED
+
+
+def _rank(t: dict):
+    """The item's board rank. Unranked, or a rank nobody can read, sorts last."""
+    from .protocols import rank_order
+    try:
+        return rank_order(t.get("rank"))[:2]
+    except ValueError:
+        return rank_order()[:2]
+
+
+def _order(t: dict):
+    # A retry of an unverified submission had its turn already: it goes first
+    # among its priority peers.
+    return (_priority(t), 0 if t.get("submission_retry") else 1, *_rank(t),
+            t.get("enqueued_at") or 0, t["id"])
 
 
 def tickets(root, *, strict=False) -> list[dict]:
-    """Every ticket, in drain order: priority (0 first), then age."""
+    """Every ticket, in drain order: priority (0 first), then rank, then age."""
     out = []
     for p in queue_dir(root).glob(f"{TICKET_PREFIX}*.json"):
         try:
@@ -1860,6 +1889,36 @@ def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
     _put(root, ticket)
     release(root, tid, not_before=not_before)
     return True
+
+
+def starting(root, jobs, now: float, *, pid_alive=None) -> list[dict]:
+    """Claimed tickets whose launch has no job record yet. Caller holds lock().
+
+    A claim reserves the slot it was made for. Drains that did not count each
+    other's claims all claimed for the same free slot, and all but one of them
+    were refused after their checks. A claimer that died reserves nothing."""
+    alive = pid_alive or _pid_alive
+    return [t for t in tickets(root) if t.get("state") == CLAIMED
+            and claim_record(t, jobs) is None and alive(t.get("claimed_by"))
+            and now - (t.get("claimed_at") or 0) <= LAUNCH_GRACE_S]
+
+
+def slots_ahead(root, me: dict, now: float, *, policy=None) -> list[dict]:
+    """The tickets that take a slot before the launch `me`. Caller holds lock().
+
+    Only those that sort before it: a reservation for later work never holds up
+    a more urgent launch. With `policy`, for a start by hand, also the queued
+    tickets the next drain would launch first: such a start stands in the same
+    line and does not pass a more urgent ticket."""
+    mine, jobs = _order(me), records(root)
+    ahead = [t for t in starting(root, jobs, now)
+             if t["id"] != me["id"] and _order(t) < mine]
+    if policy is not None:
+        from .investigate_alert import alert_ticket
+        queued = [t for t in tickets(root) if t.get("state") == QUEUED and _order(t) < mine
+                  and (t.get("not_before") or 0) <= now and not alert_ticket(t)]
+        ahead += drain_plan(queued, [*live_jobs(jobs), *ahead], **routing(policy))
+    return ahead
 
 
 def claim_record(ticket: dict, jobs: list[dict]) -> dict | None:
@@ -2133,10 +2192,12 @@ def _pid_alive(pid) -> bool:
 # the host ahead of ops work. Two rules, both OFF unless configured:
 #   harness : pinned tickets only launch into their own harness’s capacity
 #             ([ephemeral.max_agents_by_harness], default the single cap).
-#   track   : the track furthest below its configured share of live slots
-#             drains first ([ephemeral.track_shares]); then priority, then age.
+#   track   : among tickets of one priority, the track furthest below its
+#             configured share of live slots drains first
+#             ([ephemeral.track_shares]). Never across priorities: a share that
+#             was full once would hold a P0 behind another track's P2.
 # With neither configured every ticket has the same deficit and every harness
-# the host cap, so the order is slice 1's exactly.
+# the host cap, so the order is priority, then rank, then age.
 
 TRACKS = ("ops", "short-term", "roadmap", "backlog")
 DEFAULT_TRACK = "roadmap"
@@ -2151,7 +2212,7 @@ def track_of(rec: dict) -> str:
 
 def track_deficits(running: list[dict], shares: dict) -> dict:
     """{track: configured share minus current share of live jobs}. Empty
-    shares = routing off = every track at 0, which leaves priority-then-age."""
+    shares = routing off = every track at 0, which leaves rank, then age."""
     total = sum(shares.values()) if shares else 0
     if total <= 0:
         return {t: 0.0 for t in TRACKS}
@@ -2185,7 +2246,8 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
              and any(by_harness.get(h, 0) < harness_caps.get(h, cap)
                      for h in (BALANCE_HARNESSES if automatic_task(t) else (t.get("harness"),)))
              and by_job.get(t.get("job"), 0) < job_caps.get(t.get("job"), cap)]
-    return sorted(ready, key=lambda t: (-deficit.get(track_of(t), 0.0),) + _order(t))
+    return sorted(ready, key=lambda t: (_priority(t), -deficit.get(track_of(t), 0.0),
+                                        *_order(t)))
 
 
 def drain_plan(ts: list[dict], running: list[dict], **routing) -> list[dict]:
@@ -2251,9 +2313,10 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                job_caps: dict | None = None,
                disk_hold: str = "", host_hold: str = "", skip=(),
                alert_ids=None) -> tuple[dict | None, list[str]]:
-    """Recover interrupted claims, then claim the best routed ticket (track
-    share, priority, age; within its harness's capacity) whose item is open, if
-    a slot is free. Caller holds lock().
+    """Recover interrupted claims, then claim the best routed ticket (priority,
+    track share, rank, age; within its harness's capacity) whose item is open, if
+    a slot is free. The claim reserves that slot: a slot another live claim holds
+    for a more urgent ticket is not free. Caller holds lock().
 
     item_state(item) answers "open", "closed", "missing" or "unknown". Closed and
     missing tickets are dropped, never launched, except a closed one carrying the
@@ -2320,13 +2383,18 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         _put(root, ticket)
     held = False
     from . import host_admission
-    candidates = route(queue, live_jobs(jobs), cap=cap,
-                       harness_caps=harness_caps or {}, shares=shares or {},
-                       job_caps=job_caps or {})
+    running = live_jobs(jobs)
+    routes = dict(cap=cap, harness_caps=harness_caps or {}, shares=shares or {},
+                  job_caps=job_caps or {})
+    reserved = starting(root, jobs, now, pid_alive=pid_alive)
+    candidates = route(queue, running, **routes)
     for t in candidates:
         # Already tried this pass, or waiting out a merge lane's spacing
         # (aegis-1jtb): skip it and try the next ticket, never stop the drain.
         if t["id"] in skip or (t.get("not_before") or 0) > now:
+            continue
+        before = [c for c in reserved if _order(c) < _order(t)]
+        if before and not route([t], [*running, *before], **routes):
             continue
         if host_hold and not host_admission.overridden(t):
             held = True
@@ -2465,6 +2533,7 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
                       "  (launching)" if t.get("state") == CLAIMED else "")
                    + ("  OVERDUE" if t.get("overdue_reported_at") else "")
                    + ("  read-only" if t.get("read_only") else "")
+                   + ("  hold" if t.get("hold") else "")
                    + (f"  ROOT allowed: {t['allow_root']}" if t.get("allow_root") else "")
                    + (f"  {t.get('limit')}/{t.get('tags')} at {(t.get('head') or '?')[:12]}"
                       if t["job"] == "apply" else ""))
@@ -4375,6 +4444,12 @@ def _bounds_prompt(rec: dict) -> str:
     return "Bounds: you end " + " or ".join(limits) + suffix + ". " + root
 
 
+def _entities_brief(rec: dict) -> str:
+    """The entities-used instruction, for the jobs whose reports carry it."""
+    from .entities_used import BRIEF, briefed
+    return "\n" + BRIEF if briefed(rec) else ""
+
+
 def prompt(rec: dict) -> str:
     # The first work read used to precede the real hook-paired task declaration
     # (aegis-ssx5.6.12). A plate is not a session context: request the ordinary
@@ -4431,6 +4506,11 @@ def prompt(rec: dict) -> str:
                      "On every ending the controller commits unfinished source and pushes the branch; "
                      "the result comment on the item names the branch and head, and the next job for the "
                      "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")
+    if rec.get("hold"):
+        metadata += ("\nMERGE HOLD: st sets the hold label on this job's pull request and reads it "
+                     "back before anything can arm a merge. You have no command for labels: do not try "
+                     "to set or remove one, and do not report it as missing. Never open the pull "
+                     "request with `gh pr create`; it would open without the hold.")
     if rec.get("resume_branch"):
         saved = rec["resume_branch"]
         metadata += (f"\nResume unfinished work: job {rec.get('resumed_from', 'a previous job')} pushed "
@@ -4505,7 +4585,7 @@ The controller posts the verdict. Landing uses the native forge helper, which in
         return (first + metadata + "\n\n" + _SLIM_TASK.format(**fields).strip()
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
                 + read_only_job.brief_block(rec)
-                + "\n\n" + guidance + _directive_read() + _SLIM_REPORT.format(**fields) + findings + grant_line)
+                + "\n\n" + guidance + _directive_read() + _entities_brief(rec) + _SLIM_REPORT.format(**fields) + findings + grant_line)
     from .job_context import render as render_context
     if rec["job"] == "apply":
         if rec.get("apply_attended"):
@@ -4514,7 +4594,7 @@ The controller posts the verdict. Landing uses the native forge helper, which in
     return (first + (metadata + "\n\n" + common.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + members
             + read_only_job.brief_block(rec)
-            + "\n\n" + guidance + _directive_read() + _item_block(rec)
+            + "\n\n" + guidance + _directive_read() + _entities_brief(rec) + _item_block(rec)
             + render_context(rec.get("quipu_context"))
             + findings + grant_line)
 
@@ -5575,6 +5655,11 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 rec["usage"] = usage
             rec["result"] = {"verdict": verdict, "summary": summary,
                              "cause": cause, "at": now}
+            if cause == "report":
+                # Only the job's own report can say what it relied on; a
+                # timeout or teardown ending has no such words to parse.
+                from .entities_used import parse
+                rec["result"]["entities_used"] = parse(summary)
             if rec.get("job") == "review" and verdict == "request-changes":
                 from . import pr_events as pe
                 target = pe.scope(rec)
@@ -6156,8 +6241,34 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
     return 'kept (holds work): ' + str(dest) + '; ' + '; '.join(row['reason'] for row in rows)
 
 
+_STORAGE_PASS: ContextVar[dict | None] = ContextVar("ephemeral_storage_pass", default=None)
+
+
+@contextmanager
+def storage_once(root):
+    """Run at most one storage pass for all job ends inside, after the last one.
+
+    A drain that had six launches refused scanned the whole storage six times,
+    each time before it could try the next ticket."""
+    if _STORAGE_PASS.get() is not None:
+        yield
+        return
+    owed = {}
+    token = _STORAGE_PASS.set(owed)
+    try:
+        yield
+    finally:
+        _STORAGE_PASS.reset(token)
+        for path in owed.values():
+            _storage_job_end(path)
+
+
 def _storage_job_end(root) -> None:
     """A job's end is a storage event: registered paths past their TTL go (aegis-wye3)."""
+    owed = _STORAGE_PASS.get()
+    if owed is not None:
+        owed[str(root)] = root
+        return
     from . import config, fleet_storage
     try:
         cfg, _err = config.load_or_default(Path(root))
@@ -6350,7 +6461,7 @@ def _usage_ticket(rec):
         ticket["account"] = rec["account"]
     for key in ("request_id", "recruit", "main_red_event", "external_thread", "merge_queue_failure",
                 "preflight_overrides", "preflight_override_by", "task_brief",
-                "read_only", "no_pr", "automatic_pr", "auto_harness"):
+                "read_only", "no_pr", "hold", "automatic_pr", "auto_harness"):
         if rec.get(key):
             ticket[key] = rec[key]
     for key in ("despite_live", "despite_blocker"):
@@ -7087,6 +7198,7 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
         lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']}{target} · {r['harness']} · "
                      f"{track_of(r)} · {r['state']} · turn {turns}/{r['max_turns']} · {_left(r, now)}"
                      + (" · read-only" if r.get("read_only") else "")
+                     + (" · hold" if r.get("hold") else "")
                      + (f" · ROOT allowed by {r['allow_root'].get('by')}: "
                         f"{r['allow_root'].get('reason')}" if r.get("allow_root") else "")
                      + (f" · slot released by {r['terminal_release']['actor']}, evidence retained"
