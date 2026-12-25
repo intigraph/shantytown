@@ -390,6 +390,19 @@ stage is one of `setup`, `workers`, `anchors`, `continuations`, `leads`, `ready`
 line names the same pair, never exception text. The note lives in
 `notify/idle-work-failure.json`, apart from the retained census.
 
+A pane whose state is unclear is read once more after 3 seconds in the same run,
+only that pane. All second looks of one run share a limit of 10 seconds. If the
+pane is still unclear, the limit is reached, or an idle worker's wiring is
+unreadable, the count stays unknown (`pane_unknown`) in the normal tick and in the
+admission-busy one alike. It is never zero and never a count without that worker.
+A normal tick still wakes the workers it could read. The note's `workers` and the
+log line then name each such worker with `pane_unclear`, `pane_unreadable`,
+`wiring_unreadable` or `second_look_timeout`; neither holds pane contents, and the
+metric labels do not change. Each second look appends one row (`at`, `worker`, and
+`result`: `clear` or `still unclear`) to `notify/idle-work-second-looks.jsonl`, also
+when the count succeeds. A worker that is often still unclear points at how its pane
+is read, not at the count. Failure to write a row does not affect the count.
+
 Two gauges cover the 24 hours ending at the idle observation timestamp.
 `shantytown_crew_idle_ready_crew_seconds_24h` sums the earlier idle-ready
 headcount times elapsed seconds between adjacent observations at most 1450
