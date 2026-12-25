@@ -2846,6 +2846,28 @@ JobSpec (`server_defs`), so it is covered by the binding hash. It may not
 shadow a crew server name. Crew cards never render it, and the crew guard is
 unchanged.
 
+st adds one header to these servers for each job: `X-Quipu-Task` with the job's
+item ID, so the server's read log can be joined to the job. It carries only the
+ID and goes only to the servers in `server_defs`. A job without a valid item ID
+sends no such header. The header is added after the binding hash is checked, so
+the hash does not change. Declaring it in `job_servers` refuses configuration.
+
+The job record keeps `launch_prompt`, measured on the first message st sends:
+
+| Field | Meaning |
+|---|---|
+| `bytes` | size of that message in UTF-8 |
+| `st` | st version and commit that wrote it |
+| `template_sha256` | hash of st's own fixed prompt wording |
+
+The text itself is never stored there. Two jobs with the same `template_sha256`
+got the same fixed wording; their items, briefs and context can differ. A
+different hash means other wording or, rarely, another Python version or an
+edited docstring in a prompt function. `launch_prompt.py` lists the
+texts it covers, and a test fails when the prompt uses one that is not listed. The
+field says what st sent, not that it arrived: `delivery` says that. A record
+without `launch_prompt` was not measured.
+
 At spawn, generic stored queries `references_to` and `entity_facts` collect one
 bounded, one-hop snapshot: at most four exact IRIs, twelve facts each, a 64 KiB
 response bound and a five-second request budget. The item IRI is derived from

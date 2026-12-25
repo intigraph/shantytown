@@ -24,6 +24,9 @@ _NAME = re.compile(r"[A-Za-z0-9_-]+")
 # JobSpec (and its hash) never carries it.
 _BY_HARNESS = "by_harness"
 _JOB_HARNESSES = ("claude", "codex", "agy", "opencode")
+# Names the work item a job reads for, so the server's own read log can be
+# joined to the job. It carries the item ID and nothing else.
+TASK_HEADER = "X-Quipu-Task"
 
 
 def _names(value, field):
@@ -48,6 +51,8 @@ def validate_job_servers(value):
     for name, server in value.items():
         if not _NAME.fullmatch(str(name)) or not isinstance(server, dict):
             raise ValueError("ephemeral.job_servers entries must be named tables")
+        if TASK_HEADER.lower() in (_admitted_headers(server) or {}):
+            raise ValueError(f"{TASK_HEADER} is set by st for each job, not in ephemeral.job_servers")
         result[name] = json.loads(json.dumps(server))
     return result
 
@@ -182,7 +187,24 @@ def selected(root, name):
     digest = hashlib.sha256(json.dumps(parsed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     if digest != bound.get("sha256"):
         raise ValueError("job tool profile hash mismatch")
-    return parsed
+    return _with_task_header(parsed, rec.get("item"))
+
+
+def _with_task_header(spec, item):
+    """Add the job's item ID to its own bound Quipu read servers.
+
+    Runs after the hash check: the bound definition and its hash stay the
+    operator's. Only `server_defs` get it, which validate_specs has already
+    proved to be anonymous Quipu read endpoints. No valid ID, no header.
+    """
+    from .task_order import valid_task
+    if not spec.get("server_defs") or not valid_task(item):
+        return spec
+    defs = {}
+    for name, server in spec["server_defs"].items():
+        key = "http_headers" if "http_headers" in server and "headers" not in server else "headers"
+        defs[name] = dict(server, **{key: {**server.get(key, {}), TASK_HEADER: item}})
+    return dict(spec, server_defs=defs)
 
 
 _ADMITTED_FIELDS = {"url", "type", "headers", "http_headers", "enabled_tools",
@@ -210,8 +232,15 @@ def _same_admitted_server(present, admitted):
         return False
     if present.get("url") != admitted.get("url"):
         return False
-    headers = _admitted_headers(present)
-    return headers is not None and headers == _admitted_headers(admitted)
+    headers, expected = _admitted_headers(present), _admitted_headers(admitted)
+    if headers is None or expected is None:
+        return False
+    # A kit written before st sent the task header is still the same endpoint.
+    # A different task is not: it would book this job's reads on another item.
+    task = TASK_HEADER.lower()
+    if task not in headers:
+        expected.pop(task, None)
+    return headers == expected
 
 
 def filter_servers(servers, spec):
@@ -499,7 +528,7 @@ def anonymous_read_servers(servers, spec):
         # a narrow set of noncredential headers belong on this rail.
         safe_fields = {"url", "type", "headers", "http_headers", "enabled_tools",
                        "disabled_tools", "enabled", "startup_timeout_sec", "tool_timeout_sec"}
-        safe_headers = {"accept", "content-type", "x-quipu-client"}
+        safe_headers = {"accept", "content-type", "x-quipu-client", TASK_HEADER.lower()}
         header_maps = [server.get(key, {}) for key in ("headers", "http_headers")]
         headers_safe = all(isinstance(fields, dict) and
                            all(str(key).lower() in safe_headers and isinstance(value, str)

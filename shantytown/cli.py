@@ -11961,6 +11961,9 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                       f"`st inbox {card.name}`."]
     lines += ["", marker]
     prompt = "\n".join(lines)
+    if job is not None:
+        from .launch_prompt import record as record_launch_prompt
+        record_launch_prompt(a.root, card.name, attribute(prompt, "st startup"))
 
     if job is not None and harness_mod.name_for(card, root=a.root) != "codex":
         # AN EPHEMERAL JOB IS NOT DELIVERED UNTIL ITS TURN STARTS (aegis-g9w).
