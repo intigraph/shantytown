@@ -13,7 +13,8 @@ from pathlib import Path
 import sys
 import tomllib
 
-from .watch_program import Observation, WatchRefused, WatchSpec, evaluate_watch, next_sample_at
+from .watch_program import (BeforeSample, Observation, WatchRefused, WatchSpec, compare_windows,
+                            evaluate_watch, next_sample_at)
 
 MAX_BYTES = 4 * 1024 * 1024
 
@@ -61,6 +62,8 @@ def load_spec(path: Path) -> WatchSpec:
 def replay(spec: WatchSpec, value: dict) -> dict:
     fields = {'version', 'run_id', 'source_digest', 'deployment_receipt',
               'now', 'activation', 'samples'}
+    if spec.before is not None:
+        fields.add('before')
     if not isinstance(value, dict) or set(value) != fields or type(value['version']) is not int or value['version'] != 1:
         raise WatchRefused('exact versioned replay envelope required')
     for key in ('run_id', 'source_digest', 'deployment_receipt'):
@@ -74,16 +77,29 @@ def replay(spec: WatchSpec, value: dict) -> dict:
         if not isinstance(row, dict) or set(row) != {'at', 'identity', 'metrics'}:
             raise WatchRefused('exact observation fields required')
         observations.append(Observation(**row))
-    result = evaluate_watch(spec, observations, now=value['now'], activation=value['activation'])
+    before = []
+    if spec.before is not None:
+        rows = value['before']
+        if not isinstance(rows, list) or len(rows) > len(spec.before.grid()):
+            raise WatchRefused('bounded BEFORE sample list required')
+        if any(not isinstance(row, dict) or set(row) != {'at', 'metrics'} for row in rows):
+            raise WatchRefused('exact BEFORE sample fields required')
+        before = [BeforeSample(**row) for row in rows]
+    result = evaluate_watch(spec, observations, now=value['now'], activation=value['activation'],
+                            before=before)
     # A broken prefix has no safe resume cursor. Never silently skip a gap.
     points = [row.at for row in observations]
     valid_prefix = all(type(t) is int for t in points) and points == list(spec.grid()[:len(points)])
     next_at = next_sample_at(spec, points[-1] if points else None) if valid_prefix else None
-    return {'schema': 'shantytown.watch-replay/v1', 'mode': 'OFFLINE_UNAUTHENTICATED',
-            'run_id': spec.run_id, 'source_digest': spec.source_digest,
-            'deployment_receipt': spec.deployment_receipt,
-            'result': asdict(result), 'next_sample_at': next_at,
-            'actions_executed': [], 'jobs_launched': []}
+    report = {'schema': 'shantytown.watch-replay/v1', 'mode': 'OFFLINE_UNAUTHENTICATED',
+              'run_id': spec.run_id, 'source_digest': spec.source_digest,
+              'deployment_receipt': spec.deployment_receipt,
+              'result': asdict(result), 'next_sample_at': next_at,
+              'actions_executed': [], 'jobs_launched': []}
+    if spec.before is not None:
+        report['before'] = {'samples': len(before), 'grid': len(spec.before.grid()),
+                            'comparison': [asdict(c) for c in compare_windows(spec, before, observations)]}
+    return report
 
 
 def main(argv=None):

@@ -25,7 +25,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
-from .watch_program import Observation, WatchRefused, WatchSpec
+from .watch_program import BeforeSample, Observation, WatchRefused, WatchSpec
 
 MAX_QUERY_CHARS = 2048
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -119,22 +119,13 @@ def query_url(base_url: str, query: str, at: int) -> str:
     return base_url.rstrip('/') + '/api/v1/query?' + params
 
 
-def sample_at(spec: WatchSpec, queries: QuerySet, at: int, *, identity: str,
-              base_url: str, timeout: float = DEFAULT_TIMEOUT_S,
-              fetch: Fetch | None = None) -> Observation:
-    """Sample every limited metric at one grid point.
-
-    `identity` is the deployment identity the caller measured for this instant;
-    the evaluator marks the run SUPERSEDED when it differs from the spec's.
-    A metric that cannot be read is omitted, never defaulted.
-    """
-    if type(at) is not int or at not in spec.grid():
-        raise WatchRefused('sample time is not on the frozen grid')
+def _read_metrics(queries, at: int, *, base_url: str, timeout: float,
+                  fetch: Fetch | None) -> dict[str, float]:
     if not math.isfinite(timeout) or not 0 < timeout <= 60:
         raise WatchRefused('bounded positive timeout required')
     fetch = fetch or _http_fetch
     # Build every URL first: a bad base URL is a refusal, not a per-metric UNKNOWN.
-    urls = [(name, query_url(base_url, query, at)) for name, query in queries.queries]
+    urls = [(name, query_url(base_url, query, at)) for name, query in queries]
     metrics = {}
     for name, url in urls:
         try:
@@ -147,4 +138,35 @@ def sample_at(spec: WatchSpec, queries: QuerySet, at: int, *, identity: str,
         value = _scalar(body, at) if isinstance(body, (bytes, bytearray)) else None
         if value is not None:
             metrics[name] = value
-    return Observation(at=at, identity=identity, metrics=metrics)
+    return metrics
+
+
+def sample_before(spec: WatchSpec, queries: QuerySet, at: int, *, base_url: str,
+                  timeout: float = DEFAULT_TIMEOUT_S,
+                  fetch: Fetch | None = None) -> BeforeSample:
+    """Sample every compared metric at one BEFORE grid point.
+
+    The same reviewed query answers for both windows, so the comparison cannot
+    set two different measures against each other.
+    """
+    if spec.before is None or type(at) is not int or at not in spec.before.grid():
+        raise WatchRefused('sample time is not on the frozen BEFORE grid')
+    compared = dict(spec.before.maximum_increase)
+    return BeforeSample(at=at, metrics=_read_metrics(
+        [(name, query) for name, query in queries.queries if name in compared], at,
+        base_url=base_url, timeout=timeout, fetch=fetch))
+
+
+def sample_at(spec: WatchSpec, queries: QuerySet, at: int, *, identity: str,
+              base_url: str, timeout: float = DEFAULT_TIMEOUT_S,
+              fetch: Fetch | None = None) -> Observation:
+    """Sample every limited metric at one grid point.
+
+    `identity` is the deployment identity the caller measured for this instant;
+    the evaluator marks the run SUPERSEDED when it differs from the spec's.
+    A metric that cannot be read is omitted, never defaulted.
+    """
+    if type(at) is not int or at not in spec.grid():
+        raise WatchRefused('sample time is not on the frozen grid')
+    return Observation(at=at, identity=identity, metrics=_read_metrics(
+        queries.queries, at, base_url=base_url, timeout=timeout, fetch=fetch))
