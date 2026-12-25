@@ -298,24 +298,45 @@ def _save(root, name, step, values):
         return rec
 
 
-def _claim(root, rec, tracker, step):
+def _write(tracker, item, revision, fields, comment=None, children=()):
+    native = getattr(tracker, "job_status", None)
+    if native is not None:
+        closing = {"closed_children": children} if fields.get("status") == "closed" else {}
+        native(item, revision=revision, comment=comment, **closing, **fields)
+        return
+    if comment:
+        fields = dict(fields, transition_comment=comment)
+        if fields.get("status") == "closed":
+            fields["close_reason"] = comment.splitlines()[0]
+    tracker.update(item, **fields, if_revision=revision)
+
+
+def _claim(root, rec, tracker, step, row=None):
+    """Claim against `row`, the launch's own read, or a fresh one.
+
+    A launch reads its item once. The revision guard makes that row safe to write
+    from, however long provisioning took; only a refused guard costs a new read."""
+    from .br import UpdateConflict
     name = rec["name"]
-    row = read_row(tracker, rec["item"])
-    held = row.get("assignee") or ""
-    if row["status"] == "in_progress" and held == name:
-        return "done", "claimed"
-    if row["status"] not in CLAIMABLE:
-        return "left", f"status {row['status']} kept"
-    if held in _others(root, rec)[0]:
-        return "left", "another live task job holds it"
-    # Written ahead, so a crash after the write still knows whom to give it back to.
-    step["before"] = {"status": row["status"], "assignee": held}
-    _save(root, name, "claim", step)
-    tracker.update(rec["item"], status="in_progress", assignee=name, if_revision=row["revision"])
-    after = read_row(tracker, rec["item"])
-    if after["status"] != "in_progress" or after.get("assignee") != name:
-        raise RuntimeError("claim readback unproven")
-    return "done", "claimed"
+    while True:
+        known, row = row is not None, row or read_row(tracker, rec["item"])
+        held = row.get("assignee") or ""
+        if row["status"] == "in_progress" and held == name:
+            return "done", "claimed"
+        if row["status"] not in CLAIMABLE:
+            return "left", f"status {row['status']} kept"
+        if held in _others(root, rec)[0]:
+            return "left", "another live task job holds it"
+        # Written ahead, so a crash after the write still knows whom to give it back to.
+        step["before"] = {"status": row["status"], "assignee": held}
+        _save(root, name, "claim", step)
+        try:
+            _write(tracker, rec["item"], row["revision"], {"status": "in_progress", "assignee": name})
+            return "done", "claimed"
+        except UpdateConflict:
+            if not known:
+                raise
+            row = None
 
 
 def _landed(rec, row):
@@ -334,16 +355,7 @@ def _settle(root, rec, tracker):
     if change is None:
         return "left", f"status {row['status']} kept"
     children, comment = change.pop("children", ()), change.pop("comment")
-    fields = dict(change, if_revision=row["revision"])
-    if comment:
-        fields["transition_comment"] = comment
-    if change.get("status") == "closed" and hasattr(tracker, "close_settled"):
-        tracker.close_settled(rec["item"], revision=row["revision"], comment=comment,
-                              closed_children=children, assignee=change.get("assignee"))
-    else:
-        if change.get("status") == "closed":
-            fields["close_reason"] = comment.splitlines()[0]
-        tracker.update(rec["item"], **fields)
+    _write(tracker, rec["item"], row["revision"], change, comment, children)
     after = read_row(tracker, rec["item"])
     if comment and not _landed(rec, after) or after.get("assignee") == rec["name"]:
         raise RuntimeError("item status readback unproven")
@@ -358,7 +370,7 @@ def _cause(error):
     return f"{type(error).__name__}: {redact_cause(_one_line(error, 2000))[:160]}"
 
 
-def attempt(root, name, tracker_of, *, acting=None, timeout=None, now=None) -> str:
+def attempt(root, name, tracker_of, *, acting=None, timeout=None, now=None, row=None) -> str:
     """One bounded try at the job's open request. Returns a problem line or ''.
 
     Never raises: a tracker fault must not stop a launch, a report or a teardown."""
@@ -379,7 +391,7 @@ def attempt(root, name, tracker_of, *, acting=None, timeout=None, now=None) -> s
                     if timeout and isinstance(getattr(tracker, "timeout", None), (int, float)):
                         tracker.timeout = min(timeout, tracker.timeout)
                     with acting(tracker, name) if acting else contextlib.nullcontext():
-                        state, reason = (_claim(root, rec, tracker, step) if kind == "claim"
+                        state, reason = (_claim(root, rec, tracker, step, row) if kind == "claim"
                                          else _settle(root, rec, tracker))
                 step.update(state=state, reason=reason)
                 step.pop("error", None)

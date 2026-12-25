@@ -59,6 +59,8 @@ class Tracker(SdTracker):
             return subprocess.CompletedProcess(args, 0, json.dumps([self.raw]), "")
         if args[:2] in (("comments", ITEM), ("comments", "list")):
             return subprocess.CompletedProcess(args, 0, json.dumps(self.raw["comments"]), "")
+        if args[:3] == ("update", ITEM, "--status=in_progress"):
+            return subprocess.CompletedProcess(args, 0, "[]", "")
         raise AssertionError(f"unexpected sd call {args}")
 
 
@@ -329,4 +331,7 @@ def test_spawn_read_budget(store, monkeypatch, capsys, case, preview):
                   "governor": "--despite-governor", "merged": "PR head branch is unproved"}
         assert reason[case] in out.err
         assert not graphs and not queries
-    assert len(tracker.calls) == (0 if case in ("live", "queued") else 1)
+    # The claim is one write against that same read, never a second read.
+    assert [call[0] for call in tracker.calls] == (
+        [] if case in ("live", "queued") else
+        ["show", "update"] if case == "launch" and not preview else ["show"])

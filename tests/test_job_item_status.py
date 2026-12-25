@@ -15,6 +15,7 @@ from shantytown import ephemeral as eph
 from shantytown import ephemeral_archive as archive
 from shantytown import job_item_status as jis
 from shantytown.actor_identity import IdentityError
+from shantytown.br import UpdateConflict
 from shantytown.files import FilesTracker
 from shantytown.sd import SdTracker
 from shantytown.tmux import NullPanes
@@ -407,9 +408,25 @@ def test_the_protected_mailbox_carries_only_a_valid_statement():
             job_mailbox.payload(dict(message, item=bad))
 
 
+def test_the_claim_writes_from_the_launch_read_and_rereads_only_on_a_conflict(tmp_path, board, monkeypatch):
+    put(board, assignee="lea")
+    reads, real = [], jis.read_row
+    monkeypatch.setattr(jis, "read_row", lambda *a: reads.append(a) or real(*a))
+    seen = {"id": "it-1", "status": "open", "assignee": "lea", "revision": 1}
+    launch(tmp_path)
+    assert jis.attempt(tmp_path, NAME, lambda: board, row=seen) == "" and reads == []
+    assert (row(board)["status"], row(board)["assignee"]) == ("in_progress", NAME)
+    put(board, "it-2", assignee="lea")
+    board.update("it-2", assignee="max")          # after the launch read
+    launch(tmp_path, name="eph-task-0000bb", item="it-2")
+    assert jis.attempt(tmp_path, "eph-task-0000bb", lambda: board, row=dict(seen, id="it-2")) == ""
+    assert len(reads) == 1 and row(board, "it-2")["assignee"] == "eph-task-0000bb"
+    assert jis.previous_owner(eph.read(tmp_path, "eph-task-0000bb")) == "max"
+
+
 @pytest.mark.parametrize("quipu", ["http://store.invalid", None])
 def test_seeds_closes_and_releases_in_one_guarded_write(quipu):
-    calls = []
+    calls, code = [], [0]
 
     class Fake(SdTracker):
         def __init__(self):
@@ -417,17 +434,20 @@ def test_seeds_closes_and_releases_in_one_guarded_write(quipu):
 
         def _bd_for(self, item, *args):
             calls.append(args)
-            return subprocess.CompletedProcess(args, 4 if len(calls) > 1 else 0, "", "")
+            return subprocess.CompletedProcess(args, code[0], "", "")
 
-    def close():
-        Fake().close_settled("it-1", revision=3, comment="c", closed_children=("it-2",), assignee="")
+    def close(children=("it-2",)):
+        Fake().job_status("it-1", revision=3, comment="c", closed_children=children,
+                          status="closed", assignee="")
 
     close()
     args, = calls
     assert {"--status=closed", "--if-revision=3", "--assignee=", "--transition-comment=c"} <= set(args)
     # A local store refuses the child fence, so sending it would refuse every close.
     assert ('--if-closed-children=["it-2"]' in args) is bool(quipu)
-    with pytest.raises(RuntimeError, match="exit 4"):
-        close()
+    for code[0], error in ((4, UpdateConflict), (1, RuntimeError)):
+        with pytest.raises(error):
+            close()
     with pytest.raises(ValueError):
-        Fake().close_settled("it-1", revision=3, comment="c", closed_children=None)
+        close(None)
+    assert len(calls) == 3

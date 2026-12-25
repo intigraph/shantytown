@@ -361,25 +361,33 @@ class SdTracker(BrTracker):
         if result.returncode != 0:
             raise RuntimeError('fenced close outcome UNKNOWN; read back before retry')
 
-    def close_settled(self, item_id, *, revision, comment, closed_children, assignee=None):
-        """Close a job's finished item and release its claim in one guarded write.
+    def job_status(self, item_id, *, revision, comment=None, closed_children=None, **fields):
+        """One guarded write of a job's own item: claim it, release it or close it.
 
         `sd close` has no revision guard and would leave the claim to a second
-        write. The shared server also fences the children; a local store, which
-        refuses that flag, has only this host's writers.
+        write. Not update(): its capacity notice reads the owner's whole plate,
+        and giving an item back to its owner assigns no new work.
         """
-        from .crew_velocity import valid_children
-        if (type(revision) is not int or revision < 1 or not comment
-                or not valid_children(item_id, closed_children)):
-            raise ValueError('settled close requires a revision, a comment and exact closed children')
+        if type(revision) is not int or revision < 1 or set(fields) - {'status', 'assignee', 'external_ref'}:
+            raise ValueError('job status write requires an exact revision and known fields')
+        guard = []
+        if fields.get('status') == 'closed':
+            from .crew_velocity import valid_children
+            if not comment or not valid_children(item_id, closed_children):
+                raise ValueError('closing requires a comment and the exact closed children')
+            if self.close_fence_covers_children:
+                # A local store refuses this flag; only this host writes there.
+                guard = ['--if-closed-children=' + json.dumps(closed_children)]
         result = self._bd_for(
-            item_id, 'update', item_id, '--status=closed', f'--if-revision={revision}',
-            *(['--if-closed-children=' + json.dumps(closed_children)]
-              if self.close_fence_covers_children else []),
-            *([f'--assignee={assignee}'] if assignee is not None else []),
-            '--transition-comment=' + comment, '--json')
+            item_id, 'update', item_id,
+            *(f"--{key.replace('_', '-')}={value}" for key, value in fields.items()),
+            f'--if-revision={revision}', *guard,
+            *(['--transition-comment=' + comment] if comment else []), '--json')
+        if result.returncode == 4:
+            from .br import UpdateConflict
+            raise UpdateConflict(dict(code='CONFLICT', message='item revision changed', details={}))
         if result.returncode != 0:
-            raise RuntimeError(f'settled close refused or UNKNOWN (sd exit {result.returncode})')
+            raise RuntimeError(f'job status write refused or UNKNOWN (sd exit {result.returncode})')
 
     def release_stranded(self, row, comment, *, operator_stopped=False):
         """One CAS transaction includes its preservation comment; no fallback."""

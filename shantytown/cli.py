@@ -5974,11 +5974,14 @@ def _spawn_result_evidence(a):
     return EvidenceWriter()
 
 
-def _spawn_item_status(a, name, *, timeout=None) -> str:
+def _spawn_item_status(a, name, *, timeout=None, snapshot=None) -> str:
     """Try the job's open item status request once; the tick retries it."""
     from . import job_item_status
+    row = None
+    if type(getattr(snapshot, "revision", None)) is int:
+        row = {key: getattr(snapshot, key) for key in ("id", "status", "assignee", "revision")}
     return job_item_status.attempt(a.root, name, lambda: _tracker(a), acting=_declared_actor,
-                                   timeout=timeout)
+                                   timeout=timeout, row=row)
 
 
 def _spawn_item_assignee(a, rec=None):
@@ -7911,7 +7914,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # would require signing a failed run for every busy lock.
         eph.run_begin(a.root, rec["name"])
         eph.mark_live(a.root, rec["name"])
-        if problem := _spawn_item_status(a, rec["name"]):
+        if problem := _spawn_item_status(a, rec["name"],
+                                         snapshot=getattr(a, "_spawn_item_snapshot", None)):
             print(f"  ⚠ {problem}", file=sys.stderr)
         if ticket is not None:
             _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}",
