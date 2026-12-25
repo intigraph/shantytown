@@ -2098,6 +2098,48 @@ def test_a_failed_comment_is_reported_not_hidden(store, monkeypatch):
     assert "NOT posted" in eph.read(root, rec["name"])["result"]["summary"]
 
 
+def test_a_forgejo_review_report_with_a_controller_credential_does_not_post(store, monkeypatch):
+    """The job's report leaves the verdict for the controller: no forge call
+    from the job process, so the job token needs no issue write."""
+    root, rec = _attended_review(store, monkeypatch)
+    eph.write(root, {**eph.read(root, rec["name"]), "forge": "forgejo"})
+    toml = root / "shantytown.toml"
+    toml.write_text(toml.read_text() + 'forge_review_token_ref = "file:/example/controller-review"\n')
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a, **k: pytest.fail("job posted"))
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda *a, **k: pytest.fail("job reached the forge"))
+    head = "e" * 40
+    assert _st(root, "--report", "--verdict", "request-changes", "--head", head,
+               "--summary", "1. a test cannot fail") in (cli.OK, cli.CANNOT_TELL)
+    after = eph.read(root, rec["name"])
+    assert after["review_comment"] == {"state": "queued", "verdict": "request-changes",
+                                       "head": head, "summary": "1. a test cannot fail"}
+    assert cli.REVIEW_COMMENT_QUEUED in after["result"]["summary"]
+    assert "acknowledgement UNKNOWN" not in after["result"]["summary"]
+    # The comment is the Forgejo veto and it is not on the PR yet.
+    assert cli.REVIEW_COMMENT_VETO_UNKNOWN in after["result"]["summary"]
+
+
+def test_a_queued_forgejo_approve_runs_no_landing_step(store, monkeypatch):
+    """The controller posts the APPROVE after the report, so the report lands
+    nothing: no landing may run before the PR carries its verdict."""
+    root, rec = _attended_review(store, monkeypatch)
+    eph.write(root, {**eph.read(root, rec["name"]), "forge": "forgejo"})
+    toml = root / "shantytown.toml"
+    toml.write_text(toml.read_text() + 'forge_review_token_ref = "file:/example/controller-review"\n')
+    for step in ("_spawn_auto_merge", "_spawn_clear_own_changes", "_spawn_release_own_hold",
+                 "_spawn_post_review_comment"):
+        monkeypatch.setattr(cli, step, lambda *a, _s=step, **k: pytest.fail(f"{_s} ran"))
+    monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a, **k: pytest.fail("landed"))
+    head = "e" * 40
+    assert _st(root, "--report", "--verdict", "approve", "--head", head,
+               "--summary", "1. sound") in (cli.OK, cli.CANNOT_TELL)
+    after = eph.read(root, rec["name"])
+    assert after["review_comment"]["state"] == "queued"
+    assert cli.REVIEW_COMMENT_LANDING_HELD in after["result"]["summary"]
+    assert after["landing"] == {"state": "unproved", "head": head,
+                                "error": cli.REVIEW_COMMENT_LANDING_HELD}
+
+
 # --- codex job trust (aegis-e579) ------------------------------------------------
 # Codex 0.161 stops a folder with no trust record on "Trust this folder?"; the
 # job pane read as ready and st typed the job into the dialog. The spawner now

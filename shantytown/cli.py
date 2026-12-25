@@ -4995,6 +4995,226 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
     return url[0], f"verdict comment {url[0]}"
 
 
+#: The report note when the controller, not the job, posts the verdict comment.
+REVIEW_COMMENT_QUEUED = "forge verdict comment queued for the st controller"
+
+
+def _spawn_controller_posts_review(rec, policy):
+    """A Forgejo verdict comment goes through the controller when it has its own credential.
+
+    Posting from the report needs issue write on the job token, and on Forgejo
+    issue write also opens the label routes: a job could take a hold off a PR."""
+    return rec.get("forge") == "forgejo" and bool(getattr(policy, "forge_review_token_ref", None))
+
+
+def _spawn_queue_review_comment(root, name, verdict, head, summary):
+    """Leave the verdict on the job's record for the controller's next reap pass."""
+    from . import ephemeral as eph
+    with eph.lock(root):
+        rec = eph.read(root, name)
+        if rec is None:
+            raise eph.Refused(f"no ephemeral job named {name}")
+        if (rec.get("review_comment") or {}).get("state") not in (None, "queued"):
+            # A second report must not post a second verdict over the first.
+            return "", "forge verdict comment already handed to the st controller"
+        rec["review_comment"] = {"state": "queued", "verdict": verdict, "head": head,
+                                 "summary": summary}
+        eph.write(root, rec)
+    return "", REVIEW_COMMENT_QUEUED
+
+
+def _spawn_review_comment_environment(cfg, root, *, resolve=None, environ=None):
+    """The forge address plus the controller's review credential, for one pass.
+
+    Built from scratch: no inherited token, token file or auth error from the
+    controller's own environment reaches the request, and nothing here is ever
+    written to a job's environment, files or argv."""
+    from . import account_auth
+    from .deployment_values import FORGE_KEYS
+    resolve = resolve or account_auth.resolve_reference
+    source = {**(os.environ if environ is None else environ), **cfg.env}
+    env = {key: source[key] for suffix in ("URL", "HOST_ALIASES")
+           for key in FORGE_KEYS[suffix] if key in source}
+    value = resolve(cfg.ephemeral.forge_review_token_ref, root=root).rstrip("\r\n")
+    if not value or any(c in value for c in "\r\n\0"):
+        raise ValueError("invalid controller review credential")
+    env["SHANTY_FORGE_TOKEN"] = value
+    return env
+
+
+#: A "posting" entry older than this was left by a pass that stopped mid-request.
+#: Longer than any one request's timeout, so a pass still waiting is not judged.
+REVIEW_COMMENT_STALE_S = 900
+
+#: Why an APPROVE whose verdict comment is not on the PR runs no landing step.
+REVIEW_COMMENT_LANDING_HELD = ("landing not run: the forge verdict comment is not posted, "
+                               "and no landing runs on a verdict the PR does not carry")
+
+#: The item note when a queued APPROVE is posted later: still no landing step.
+REVIEW_COMMENT_QUEUED_APPROVE = "the APPROVE was queued, so st ran no landing step; a lead lands it"
+
+#: The REQUEST CHANGES note when the comment, the only Forgejo veto, is not posted.
+REVIEW_COMMENT_VETO_UNKNOWN = ("REQUEST CHANGES veto UNKNOWN until posted: the forge verdict "
+                               "comment is the Forgejo veto and it is not on the PR")
+
+
+def _spawn_review_comment_sender(a, cfg, *, environ=None):
+    """(send, problem): one forge request function for this pass, or why not.
+
+    `send` is None while the controller credential cannot be read, and then
+    nothing is sent at all."""
+    from . import forge_lifecycle
+    try:
+        env = _spawn_review_comment_environment(cfg, a.root, environ=environ)
+    except Exception as error:  # noqa: BLE001 - never a credential in the message
+        return None, ("forge verdict comments kept queued: controller credential unavailable "
+                      f"({type(error).__name__})")
+    return (lambda rec: forge_lifecycle.api(rec, _gh_json, environ=env)), ""
+
+
+def _spawn_review_entry_refusal(rec, entry):
+    """Why a queued verdict comment is not one the controller may post, or "".
+
+    A same-user job can write its own record, so without this the controller
+    credential would post whatever body and target an entry names."""
+    if rec.get("job") != "review":
+        return f"not a review job ({rec.get('job')!r})"
+    if rec.get("forge") != "forgejo":
+        return f"not a Forgejo job ({rec.get('forge')!r})"
+    if entry.get("verdict") not in ("approve", "request-changes"):
+        return f"unknown verdict ({str(entry.get('verdict'))[:40]!r})"
+    return ""
+
+
+def _spawn_post_review_entry(a, name, sender):
+    """Post one queued verdict comment. Returns (state, note); state is
+    posted, unknown, refused (not a review verdict the controller may post),
+    or None when the entry was no longer queued.
+
+    The body is built here by _public_review_body from the job's queued report,
+    so it is the same text the job would have posted. A request that was sent
+    and not acknowledged is UNKNOWN and is never sent again: a retry could post
+    a second verdict."""
+    from . import ephemeral as eph
+    with eph.lock(a.root):
+        rec = eph.read(a.root, name)
+        entry = (rec or {}).get("review_comment") or {}
+        if entry.get("state") != "queued":
+            return None, ""
+        refusal = _spawn_review_entry_refusal(rec, entry)
+        if refusal:
+            # The record is writable by the job's own user, so the controller
+            # credential posts only what a review job could have reported.
+            rec["review_comment"] = {"verdict": entry.get("verdict"), "head": entry.get("head"),
+                                     "state": "refused", "error": refusal, "at": time.time()}
+            eph.write(a.root, rec)
+            return "refused", "forge verdict comment refused: " + refusal
+        rec["review_comment"] = {**entry, "state": "posting", "at": time.time()}
+        eph.write(a.root, rec)
+    body = _public_review_body(rec, entry["verdict"], entry["head"], entry["summary"])
+    try:
+        send = sender(rec)
+        result = send(f"repos/{rec['repo']}/issues/{int(rec['pr'])}/comments", {"body": body})
+        comment_id = int(result["id"])
+        back = send(f"repos/{rec['repo']}/issues/comments/{comment_id}")
+        if back.get("body") != body:
+            raise ValueError("verdict comment read back differs")
+        url = str(result.get("html_url") or "")
+        outcome = {"state": "posted", "id": comment_id, "url": url}
+        note = f"forge verdict comment posted {url}".rstrip() + " (read back)"
+    except Exception as error:  # noqa: BLE001 - reported, the pass continues
+        outcome = {"state": "unknown", "error": type(error).__name__}
+        note = "forge verdict comment acknowledgement UNKNOWN: " + type(error).__name__
+    with eph.lock(a.root):
+        current = eph.read(a.root, name) or rec
+        current["review_comment"] = {"verdict": entry["verdict"], "head": entry["head"],
+                                     **outcome, "at": time.time()}
+        eph.write(a.root, current)
+    return outcome["state"], note
+
+
+def _spawn_controller_review_comment(a, cfg, name, verdict, head, summary, *, environ=None):
+    """Post a verified mailbox verdict now, before any landing step reads the PR.
+
+    Returns (state, note): posted, unknown, or queued when the credential
+    cannot be read; a queued entry is posted by a later pass, and the caller
+    runs no landing step on it."""
+    _url, queued = _spawn_queue_review_comment(a.root, name, verdict, head, summary)
+    if queued != REVIEW_COMMENT_QUEUED:
+        from . import ephemeral as eph
+        entry = (eph.read(a.root, name) or {}).get("review_comment") or {}
+        if (entry.get("state") == "posted" and entry.get("verdict") == verdict
+                and entry.get("head") == head):
+            return "posted", f"forge verdict comment already posted {entry.get('url') or ''}".rstrip()
+        return "handed", queued + f" (state {entry.get('state')})"
+    sender, problem = _spawn_review_comment_sender(a, cfg, environ=environ)
+    if sender is None:
+        return "queued", queued + "; " + problem
+    state, note = _spawn_post_review_entry(a, name, sender)
+    return state or "handed", note
+
+
+def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, now=None):
+    """Post every queued Forgejo verdict comment with the controller's credential.
+
+    Runs in the controller's reap pass, never in the job's report process. It
+    is the fallback for a verdict the report could not post first, so it runs
+    no landing step: an APPROVE posted here waits for a lead. A credential
+    that cannot be read sends nothing, so the comment stays queued for the next
+    pass. An entry a stopped pass left "posting" may have been sent, so it is
+    UNKNOWN and never sent again."""
+    from . import ephemeral as eph
+    if not getattr(cfg.ephemeral, "forge_review_token_ref", None):
+        return []
+    now = time.time() if now is None else now
+    problems, notes = [], []
+    for rec in eph.records(a.root):
+        entry = rec.get("review_comment") or {}
+        if entry.get("state") == "posting" and now - float(entry.get("at") or 0) > REVIEW_COMMENT_STALE_S:
+            with eph.lock(a.root):
+                current = eph.read(a.root, rec["name"]) or {}
+                stale = current.get("review_comment") or {}
+                if stale.get("state") != "posting" or stale.get("at") != entry.get("at"):
+                    continue
+                current["review_comment"] = {"verdict": stale.get("verdict"), "head": stale.get("head"),
+                                             "state": "unknown", "error": "interrupted", "at": now}
+                eph.write(a.root, current)
+            note = ("forge verdict comment acknowledgement UNKNOWN: a pass stopped while "
+                    "posting; not sent again")
+            problems.append(f"{rec['name']}: {note}")
+            notes.append((current, note))
+    pending = [r["name"] for r in eph.records(a.root)
+               if (r.get("review_comment") or {}).get("state") == "queued"]
+    if pending:
+        if request is not None:
+            sender = lambda rec: request  # noqa: E731
+        else:
+            sender, problem = _spawn_review_comment_sender(a, cfg, environ=environ)
+            if sender is None:
+                # Skip only the sends: an UNKNOWN note from above must still
+                # reach the item, since no later pass reports it again.
+                problems.append(problem)
+                pending = []
+        for name in pending:
+            state, note = _spawn_post_review_entry(a, name, sender)
+            if state is None:
+                continue
+            if state != "posted":
+                problems.append(f"{name}: {note}")
+            rec = eph.read(a.root, name) or {}
+            if (rec.get("review_comment") or {}).get("verdict") == "approve":
+                note += "; " + REVIEW_COMMENT_QUEUED_APPROVE
+            notes.append((rec, note))
+    for rec, note in notes:
+        if rec.get("item"):
+            try:
+                _spawn_item_comment(a, actor=rec["name"])(rec["item"], note)
+            except Exception as error:  # noqa: BLE001 - the forge outcome is on the record
+                problems.append(f"{rec['name']}: verdict comment note not on the item "
+                                f"({type(error).__name__})")
+    return problems
+
+
 #: Marks the GitHub reviews st posts for a review job's REQUEST CHANGES, so an
 #: approve report clears only st's own, never a human reviewer's.
 _CHANGES_REVIEW_MARK = "<!-- st: review-job request-changes -->"
@@ -6768,9 +6988,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if review_only and a.verdict == "approve":
                 # Before the comment is posted, so the PR says it as well.
                 summary = summary.rstrip() + "\n\n" + REVIEW_ONLY_LANDING
+            # The controller posts this comment after the report, so nothing
+            # this report would land may run on it (REVIEW_COMMENT_LANDING_HELD).
+            queued_comment = False
             if attended and a.verdict in ("approve", "request-changes") and not evidence:
                 try:
-                    evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
+                    if _spawn_controller_posts_review(job, policy):
+                        queued_comment = True
+                        evidence, posted = _spawn_queue_review_comment(
+                            a.root, me, a.verdict, a.head, summary)
+                    else:
+                        evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
                 except Exception as exc:  # noqa: BLE001 - still sign the veto and withdraw admission
                     if a.verdict != "request-changes":
                         raise
@@ -6794,23 +7022,30 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             landing = None
             if job.get("job") == "review" and a.verdict == "request-changes":
                 notes, refused = _spawn_request_changes(job, a.head, findings, root=a.root)
-                summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else [])]).strip()
+                summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else []),
+                                     *([REVIEW_COMMENT_VETO_UNKNOWN] if queued_comment else [])]).strip()
                 if refused:
                     problem = "; ".join(p for p in (problem, refused) if p)
                     # A refused fix round needs a decision, so this result
                     # still reaches a lead (eph.lifecycle_route).
                     _spawn_record_landing(a.root, me, refused[:300], field="lifecycle_refusal")
-            if job.get("job") == "review" and a.verdict == "approve":
+            landable = job.get("job") == "review" and a.verdict == "approve"
+            if landable and queued_comment:
+                landable = False
+                summary += "\n\n" + REVIEW_COMMENT_LANDING_HELD
+                _spawn_record_landing(a.root, me, {"state": "unproved", "head": a.head,
+                                                   "error": REVIEW_COMMENT_LANDING_HELD})
+            if landable:
                 cleared, uncleared = _spawn_clear_own_changes(job, a.head)
                 released, unreleased = _spawn_release_own_hold(a.root, job, a.head)
                 cleared, uncleared = cleared + released, "; ".join(
                     p for p in (uncleared, unreleased) if p)
                 if cleared or uncleared:
                     summary += "\n\n" + "\n".join(cleared + ([uncleared] if uncleared else []))
-            if job.get("job") == "review" and a.verdict == "approve" and review_only:
+            if landable and review_only:
                 _spawn_record_landing(a.root, me, {"state": "elsewhere", "head": a.head,
                                                    "receipt": REVIEW_ONLY_LANDING})
-            elif job.get("job") == "review" and a.verdict == "approve":
+            elif landable:
                 try:
                     if job.get("forge") == "forgejo":
                         from .forge_lifecycle import land
@@ -10981,6 +11216,7 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
     problems = []
 
     if not dry_run:
+        _policy, reap_cfg = _spawn_verdict_policy(a)
         jobs = eph.live(a.root)
         if orphan_budget_s is not None:
             print(f"  tend reap live_jobs={len(jobs)}", file=sys.stderr)
@@ -11006,6 +11242,16 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                     verified = job_review.confirmed(spec, result)
                             except (IdentityError, VerdictError, OSError, ValueError):
                                 pass
+                        # The verdict comment goes on the PR before any landing
+                        # step reads it. On Forgejo a REQUEST CHANGES comment is
+                        # the only veto, and a landing that ran first had none.
+                        comment = None
+                        if verified and _spawn_controller_posts_review(rec, reap_cfg.ephemeral):
+                            comment, comment_note = _spawn_controller_review_comment(
+                                a, reap_cfg, rec['name'], verdict, result['review']['head'], summary)
+                            if comment != 'posted':
+                                problems.append(f"{rec['name']}: {comment_note}")
+                        posted = comment in (None, 'posted')
                         if verdict == 'request-changes':
                             if verified:
                                 notes, refused = _spawn_request_changes(
@@ -11013,12 +11259,18 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                             else:
                                 notes, refused = _spawn_disarm_changes(rec, root=a.root)
                             summary = "\n".join([summary.rstrip(), "", *notes,
-                                                  *([refused] if refused else [])]).strip()
+                                                  *([refused] if refused else []),
+                                                  *([] if posted else [REVIEW_COMMENT_VETO_UNKNOWN])]).strip()
                             if refused:
                                 problems.append(f"{rec['name']}: {refused}")
                                 _spawn_record_landing(a.root, rec['name'], refused[:300],
                                                       field="lifecycle_refusal")
-                        if verified and verdict == 'approve':
+                        if verified and verdict == 'approve' and not posted:
+                            summary += "\n\n" + REVIEW_COMMENT_LANDING_HELD
+                            _spawn_record_landing(a.root, rec['name'], {
+                                "state": "unproved", "head": result["review"]["head"],
+                                "error": REVIEW_COMMENT_LANDING_HELD})
+                        elif verified and verdict == 'approve':
                             cleared, uncleared = _spawn_clear_own_changes(
                                 rec, result['review']['head'])
                             released, unreleased = _spawn_release_own_hold(
@@ -11043,6 +11295,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary
+                        elif comment is not None:
+                            summary = summary.rstrip() + "\n\n" + comment_note
                     _spawn_end(a, rec['name'], verdict, summary, 'report', detached=False,
                                statement=result.get('item'))
                 elif cause:
@@ -11050,6 +11304,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                cause, detached=False)
             except (IdentityError, eph.Refused, OSError, ValueError, subprocess.SubprocessError) as error:
                 problems.append(f"{rec['name']}: mailbox/lifecycle unproved ({type(error).__name__})")
+        try:
+            problems.extend(_spawn_post_queued_review_comments(a, reap_cfg))
+        except (eph.Refused, OSError, ValueError) as error:
+            problems.append(f"queued verdict comments unproved ({type(error).__name__})")
 
     def end(name, verdict, cause):
         try:
