@@ -364,3 +364,95 @@ def test_default_limit_fits_a_complete_suite():
     # Complete suites measured 1027 s and 1346 s with 8 workers on a shared
     # laptop; 900 s cut them at about 93%.
     assert job_validation.DEFAULT_TIMEOUT >= 2 * 1346
+
+
+def printing(text, status=0):
+    """A synthetic check command that prints a runner's output and exits."""
+    return [sys.executable, '-c', f'import sys; print({text!r}); sys.exit({status})']
+
+
+# Each runner's own wording of "the test never ran", exiting 0 the way the
+# Godot run that published untested code did.
+NO_TEST_OUTPUT = [
+    ("Godot 'Parse Error'",
+     'SCRIPT ERROR: Parse Error: Unexpected "Indent" in class body.\n'
+     '   at: GDScript::reload (res://test/test_battle.gd:12)'),
+    ("Godot 'Failed to load script'",
+     'ERROR: Failed to load script "res://test/test_battle.gd" with error "Parse error".'),
+    ('Python compile error',
+     '  File "test_battle.py", line 3\n    def broken(:\n               ^\nSyntaxError: invalid syntax'),
+    ("unittest 'Ran 0 tests'", '\n----------------------------------------------------------------------\n'
+                               'Ran 0 tests in 0.000s\n\nNO TESTS RAN'),
+    ("go 'no test files'", '?   \texample.com/battle\t[no test files]'),
+    ("go 'no tests to run'", 'testing: warning: no tests to run\nPASS\nok  \texample.com/battle\t0.002s'),
+]
+
+
+@pytest.mark.parametrize('signature,output', NO_TEST_OUTPUT, ids=[s for s, _ in NO_TEST_OUTPUT])
+def test_focused_run_that_ran_no_test_is_refused_and_names_it(repo, signature, output):
+    command = printing(output)
+    # Unfocused validation keeps judging by exit status alone, which is what
+    # reported these runs verified.
+    assert validate(repo, command) == 0
+    with pytest.raises(Refused, match='focused validation refused') as refused:
+        validate(repo, command, focused=True)
+    assert signature in str(refused.value)
+    assert 'ran no test' in str(refused.value)
+
+
+def test_focused_godot_parse_failure_is_refused_through_main(repo, monkeypatch, capsys):
+    from shantytown import job_validation
+    published = []
+    original = job_validation.subprocess.run
+
+    def run(argv, **kwargs):
+        if argv[:2] == ['st', 'agent']:
+            published.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+        return original(argv, **kwargs)
+
+    monkeypatch.setattr(job_validation.subprocess, 'run', run)
+    monkeypatch.chdir(repo)
+    command = printing('SCRIPT ERROR: Parse Error: Expected end of statement after expression.')
+    assert job_validation.main(['--focused', '--', *command]) == 2
+    assert "Godot 'Parse Error'" in capsys.readouterr().err
+    assert published == []
+    # The same command with a test that ran still publishes, unchanged.
+    assert job_validation.main(['--focused', '--', *printing('1 test passed')]) == 0
+    assert published == [['st', 'agent', 'spawn', '--publish', '--head', git(repo, 'rev-parse', 'HEAD')]]
+
+
+def test_focused_pytest_that_collected_nothing_is_refused(repo):
+    # Exit 5 is red already; the refusal now says why.
+    with pytest.raises(Refused, match=r'pytest exit 5 \(no tests collected\)'):
+        validate(repo, pytest_command(), focused=True)
+
+
+def test_focused_pytest_hidden_exit_5_is_still_refused(repo):
+    # A wrapper that swallows pytest's status cannot turn "nothing collected" green.
+    command = [sys.executable, '-c',
+               'import subprocess, sys; subprocess.run([sys.executable, "-m", "pytest", "-q"])']
+    with pytest.raises(Refused, match='UNKNOWN'):
+        validate(repo, command)
+    with pytest.raises(Refused, match='pytest exit 5'):
+        validate(repo, command, focused=True)
+
+
+def test_focused_pytest_with_only_skipped_tests_is_refused(repo):
+    commit_test(repo, 'import pytest\n\n@pytest.mark.skip\ndef test_later():\n    pass\n')
+    with pytest.raises(Refused, match='pytest ran zero tests'):
+        validate(repo, pytest_command(), focused=True)
+
+
+def test_focused_runs_that_ran_tests_still_pass(repo, capfd):
+    commit_test(repo, 'def test_ok():\n    pass\n')
+    assert validate(repo, pytest_command(), focused=True) == 0
+    assert '1 passed' in capfd.readouterr().out
+    # go test ./... names packages without tests next to ones that ran.
+    go = '?   \texample.com/assets\t[no test files]\nok  \texample.com/battle\t0.004s'
+    assert validate(repo, printing(go), focused=True) == 0
+    assert validate(repo, printing('All tests passed (3 assertions in 1 test case)'), focused=True) == 0
+
+
+def test_focused_failure_exit_status_is_kept(repo):
+    assert validate(repo, printing('1 failed', status=3), focused=True) == 3
