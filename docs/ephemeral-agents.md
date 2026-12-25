@@ -60,6 +60,10 @@ in. A job with no ledger entry is refused as well. Claude task jobs also get
 `settings.local.json` after provisioning. Their provisioned allowlist is kept.
 Codex task rules already forbid these commands.
 
+Job briefs for a repository say what to do with an approved, green pull request
+that is not armed: do not arm it, do not change a hold label, and report its
+number, head, verdict, labels, checks and auto-merge state. The drain arms it.
+
 ### Root
 
 A job does not get root. On a host where the login user has passwordless
@@ -1530,8 +1534,19 @@ The wait settles nothing and does not count towards the pending expiry, and ever
 drain asks the merge gate again. Unknown evidence and other merge refusals do not recruit reviewers.
 Workflow changes still require attended lead approval after review.
 Every arm uses `--match-head-commit`.
-After GitHub has admitted a PR, adding a label requires an explicit dequeue or
-auto-merge cancellation by the operator; this consumer does not automate removal.
+A hold set after GitHub admitted the PR also counts. While the event is still in
+the stream, the next drain finds the hold over an armed or queued head, reopens
+the settled event and disarms through the same path with read-back. After the
+hold is lifted, the next drain arms that head again if every gate still passes.
+An arm that something else already removed, such as a hold workflow, is not
+reopened under the hold; that head is armed again once it is green. Labels or an
+arm state that cannot be read are UNKNOWN: nothing changes and the drain exits 2.
+With a REST limit, a drain handles only some of the open PRs. Every second place
+goes to a PR whose landing request can act now: a pending request on an unheld
+current head, an admitted one whose arm is gone, or an arm under a hold. The
+limit and the number of reads stay the same.
+The disarm waits for a drain, so it does not replace a hold workflow or a
+required hold check.
 
 Only review/task/triage events recruit an agent. Deployment order: install this
 consumer before the Chaski producer emits the new event kind.
@@ -1747,6 +1762,14 @@ incomplete, the original stays open.
   that head. Ambiguous read-back settles `landing-unknown`. A missing
   checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
   fetch or classify stays pending.
+- **Classifier currency.** Before `classify`, the drain checks that the
+  execution copy of `pr-risk.py`, the scripts it loads, `scripts/lib` and its
+  configuration match `origin/main`, have no local changes, and that `main` was
+  fetched in the last two hours. Other commits do not matter. If any of this is
+  not proved, the landing prints `held` with an UNKNOWN reason, settles nothing,
+  and is offered again; the drain exits 2. Jobs ask the same question with
+  `python -m shantytown.classifier_currency` (exit 0 current, exit 2 UNKNOWN) and
+  report the tier as UNKNOWN when it does not pass. No other copy is used.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets
   one board item in the same drain, titled `Landing decision:`, labelled
   `landing-decision` and assigned to the administrator. It carries the reason,
@@ -2613,6 +2636,13 @@ On a review-only host, an APPROVE report:
   written because the host is review-only;
 - records the landing state as `elsewhere` in the job record and sends the
   result to a lead, who passes it to the landing host.
+
+The approval does not reach the landing host's gate by itself. That gate counts
+a forge review by a non-author or a trusted signed verdict from its own
+`verdict_graph`. The review-only host writes neither, and its verdict comment
+can block a merge but never approve one. In a repository that requires a review,
+lifting a hold therefore arms nothing until the landing host has such a verdict
+for the current head.
 
 Without the declaration, an empty `verdict_graph` still counts as a possible
 misconfiguration. The report still says `verdict record not written:

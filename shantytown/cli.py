@@ -9593,11 +9593,15 @@ def _drain_events(a, discovery=None) -> int:
                 if ev.get("forge") == "forgejo" or ev["job"] != "auto-merge" or done[eid].get("outcome") != "admitted":
                     continue
                 try:
-                    from .pr_auto_merge import dropped_arm
+                    from .pr_auto_merge import dropped_arm, held_arm
                     if discovery and not discovery.candidate(ev["repo"], ev["pr"]):
                         continue
-                    if not dropped_arm(ev["repo"], ev["pr"], ev["head"],
-                                       gh=discovery.read if discovery else _gh_json):
+                    read = discovery.read if discovery else _gh_json
+                    if held_arm(ev["repo"], ev["pr"], ev["head"], gh=read):
+                        reopened_by = f"merge hold set after the arm at {ev['head']}"
+                    elif dropped_arm(ev["repo"], ev["pr"], ev["head"], gh=read):
+                        reopened_by = f"arm unverified: auto_merge absent at {ev['head']}"
+                    else:
                         continue
                 except (eph.Refused, subprocess.TimeoutExpired, RuntimeError, ValueError,
                         OSError, KeyError, TypeError, AttributeError) as error:
@@ -9605,8 +9609,7 @@ def _drain_events(a, discovery=None) -> int:
                     rc = CANNOT_TELL
                     continue
                 if not a.dry_run:
-                    pe.settle(a.root, ev, "arm-unverified", time.time(),
-                              f"arm unverified: auto_merge absent at {ev['head']}")
+                    pe.settle(a.root, ev, "arm-unverified", time.time(), reopened_by)
                 del done[eid]
             # CI repair is once per observed failing set, including refusals
             # and crashes. Reoffering the same red head caused triage storms.
