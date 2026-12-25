@@ -4237,7 +4237,14 @@ classes, credentials, digests) to `[redacted]`, re-scans the result, and records
 redacted classes as `redacted` on `end_publication`. A job's own `--publish`
 title and body updates are sanitized the same way. A new PR is created ready
 for review, after the ending pushes the branch at the final head; an existing job PR (including one already published at this head) has
-its body replaced and is marked ready for review, then read back. Its title is
+its body replaced and is marked ready for review, then read back. A body the job
+set on that PR during its run with `--publish --pr-body-file` is kept instead:
+that `--publish` marks the PR in `.work/pr-metadata.json`, and the ending keeps
+the PR's current body and adds the summary under `## Result summary` (replacing
+such a section an earlier ending added). The ending once replaced install notes
+and deployment values a job had written there. A body the job never set is
+replaced as before, and a new PR still opens with the declared body, else the
+summary. Its title is
 replaced only when it is the WIP placeholder or not conventional: a follow-on job
 keeps the title the PR already carries. A job's own `--publish --pr-title` on an
 existing PR obeys the same rule, and replaces a real title only with

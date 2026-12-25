@@ -244,16 +244,38 @@ def declare_metadata(rec, title, body):
     The ledger is read-only inside the sandbox; like the publication receipt,
     the declaration lives in the job's own .work. A later declaration replaces
     only the fields it names."""
-    import json
-    import os
-    import tempfile
     if title is not None and not CONVENTIONAL.fullmatch(title):
         raise eph.Refused('PR title must be a conventional type(scope): summary title')
     if body is not None and (not body.strip() or len(body.encode()) > METADATA_BODY_MAX):
         raise eph.Refused('PR body must be nonempty and at most 60000 bytes')
     old_title, old_body = declared_metadata(rec)
-    doc = {'job': rec['name'], 'title': title if title is not None else old_title,
+    doc = {**_declared_doc(rec), 'title': title if title is not None else old_title,
            'body': body if body is not None else old_body}
+    return _write_declared(rec, doc)
+
+
+def record_body_set(rec, pr):
+    """Mark that this job set PR #pr's body itself, for the DONE ending.
+
+    A job on an existing PR wrote install notes and deployment values into the
+    body with --publish --pr-body-file; its DONE ending then replaced that body
+    with the report summary and the notes were lost without a word. The marker
+    tells finalize() to keep the body and add the summary below it. It is kept
+    apart from the declared body, which replaces the summary on a new PR."""
+    return _write_declared(rec, {**_declared_doc(rec), 'body_set_on': pr})
+
+
+def body_set_on(rec):
+    """The PR number whose body this job set during its run, or None."""
+    pr = _declared_doc(rec).get('body_set_on')
+    return pr if isinstance(pr, int) and not isinstance(pr, bool) else None
+
+
+def _write_declared(rec, doc):
+    import json
+    import os
+    import tempfile
+    doc = {**doc, 'job': rec['name']}
     path = Path(rec['workspace']) / DECLARED_FILE
     path.parent.mkdir(exist_ok=True)
     if path.parent.is_symlink():
@@ -268,33 +290,58 @@ def declare_metadata(rec, title, body):
     return str(path)
 
 
-def declared_metadata(rec):
-    """The (title, body) this job declared, each None when absent or unusable.
+def _declared_doc(rec):
+    """This job's declaration document, or {} when absent or unusable.
 
     The supervisor reads this from a job-writable tree: no symlinks, a size
-    bound, this job's name, and a conventional title, or it is ignored. The
-    sanitizer still scans whatever is used before any forge write."""
+    bound and this job's name, or it is ignored."""
     import json
     import os
     ws = rec.get('workspace')
     if not ws:
-        return None, None
+        return {}
     path = Path(ws) / DECLARED_FILE
     try:
         if path.parent.is_symlink():
-            return None, None
+            return {}
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd) as stream:
             raw = stream.read(_DECLARED_MAX + 1)
         doc = json.loads(raw) if len(raw) <= _DECLARED_MAX else None
     except (OSError, ValueError):
-        return None, None
+        return {}
     if not isinstance(doc, dict) or doc.get('job') != rec.get('name'):
-        return None, None
+        return {}
+    return doc
+
+
+def declared_metadata(rec):
+    """The (title, body) this job declared, each None when absent or unusable.
+
+    Beyond _declared_doc's checks, a non-conventional title is ignored. The
+    sanitizer still scans whatever is used before any forge write."""
+    doc = _declared_doc(rec)
     title, body = doc.get('title'), doc.get('body')
     title = title.strip() if isinstance(title, str) and CONVENTIONAL.fullmatch(title.strip()) else None
     body = body if isinstance(body, str) and body.strip() else None
     return title, body
+
+
+SUMMARY_HEADING = '## Result summary'
+
+
+def kept_body(current, summary):
+    """The PR body a job set during its run, with the ending's summary below it.
+
+    A section an earlier ending added is replaced, not repeated, and a trailing
+    item link is dropped so the caller appends exactly one. Returns None when
+    nothing of the job's own body remains, or when the result would exceed the
+    forge limit (then the caller keeps the current body as it is)."""
+    base = re.sub(r'(?:\n|\A)\s*Bead:\s*\S+\s*\Z', '', current or '')
+    base = re.split(rf'^{re.escape(SUMMARY_HEADING)}[ \t]*$', base, maxsplit=1, flags=re.M)[0].rstrip()
+    if not base.strip():
+        return None
+    return f'{base}\n\n{SUMMARY_HEADING}\n\n{summary.strip()}'
 
 
 def _sanitize(api, repo, forge, fields):
@@ -389,7 +436,14 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
         raise eph.Refused('PR metadata read-back UNKNOWN; inspect the PR before retrying')
     if was_draft and not _still_draft(info, forge):
         raise eph.Refused('PR draft state lost on metadata update; re-draft the PR by hand')
-    return {**receipt, 'metadata': sorted(patch), **({'redacted': redacted} if redacted else {}),
+    marker = {}
+    if 'body' in patch:
+        try:
+            record_body_set(rec, pr)
+        except (OSError, eph.Refused) as error:
+            # The body is set; only its protection at the DONE ending is lost.
+            marker = {'body_marker_refused': f'{type(error).__name__}: {error}'[:200]}
+    return {**receipt, 'metadata': sorted(patch), **marker, **({'redacted': redacted} if redacted else {}),
             **({'title_kept': kept} if kept else {})}
 
 
@@ -408,10 +462,6 @@ def finalize(rec, receipt, title, body, *, api):
     repo, pr, forge = rec['repo'], receipt['pr'], rec.get('forge', 'github')
     values, public, redacted = _sanitize(api, repo, forge, [('PR title', title), ('PR body', body)])
     title, body = values['PR title'], values['PR body']
-    try:
-        body += preflight.item_trailer(body, rec['item'], public)
-    except preflight.Refused as error:
-        raise eph.Refused(str(error)) from None
     path = f'repos/{repo}/pulls/{pr}'
 
     def bound(info):
@@ -421,6 +471,19 @@ def finalize(rec, receipt, title, body, *, api):
         return info
 
     info = bound(api(path))
+    body_kept = None
+    if body_set_on(rec) == pr:
+        # The job wrote this body during its run; replacing it with the summary
+        # silently lost its install notes and deployment values.
+        composed = kept_body(info.get('body'), body)
+        if composed is not None and len(composed.encode()) > METADATA_BODY_MAX:
+            body, body_kept = info.get('body') or '', 'kept as is; the summary would pass the size limit'
+        elif composed is not None:
+            body, body_kept = composed, f'kept; summary added under {SUMMARY_HEADING!r}'
+    try:
+        body += preflight.item_trailer(body, rec['item'], public)
+    except preflight.Refused as error:
+        raise eph.Refused(str(error)) from None
     parked = _parked(info, forge)
     # A follow-on job's DONE ending used to rename a feat PR to its own newest
     # subject; the PR keeps the title that already describes it.
@@ -443,6 +506,7 @@ def finalize(rec, receipt, title, body, *, api):
             or (info.get('body') or '').strip() != body.strip()):
         raise eph.Refused('final publication read-back UNKNOWN; inspect the PR before retrying')
     return {**receipt, 'final': True, **({'redacted': redacted} if redacted else {}),
+            **({'body_kept': body_kept} if body_kept else {}),
             **({'draft_kept': 'existing draft kept; a person un-drafts it'} if parked else {})}
 
 
