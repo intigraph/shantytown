@@ -34,7 +34,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -455,6 +455,107 @@ def launcher_gone(root, rec: dict) -> bool:
     finally:
         os.close(fd)
     return True
+
+
+# --- who is reporting a job -----------------------------------------------------
+#
+# The result is stored first, and the report then still writes the evidence, the
+# item comment, the event and the wake, and frees the lane and the item. It does so
+# from inside the scope teardown clears. A teardown started from outside stopped it
+# halfway, and a job that is already ended is not reported again. So the report
+# holds a file lock until it has returned: the kernel frees it however it ends.
+
+#: Counted from the stored result. The slowest writes after it are the evidence and
+#: the merge lane, 60 s each, and a harness cuts the whole command off at 120 s by
+#: default. A report still there after this hangs: it must not keep the job's slot
+#: or its left-over processes.
+REPORT_WAIT_S = 180
+_REPORT_POLL_S = 0.1
+
+
+def _reporter_file(name: str) -> str:
+    return f".reporter-{name}.lock"
+
+
+@contextmanager
+def reporting(root, name: str, pane_pid=None):
+    """Mark this process as the one that reports `name`, until the block ends.
+
+    A failure to do so never costs the job its report: it runs unmarked. A second
+    report of the same job runs unmarked too, because the first one is stored."""
+    from .job_scope import started
+    path = ledger_dir(root) / _reporter_file(name)
+    with ExitStack() as held:
+        try:
+            stream = held.enter_context(_lock_file(root, path.name))
+            # reporter() takes this lock for an instant to see whether it is held.
+            for attempt in range(20):
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.05)
+            # Before the stream closes, so no other report can hold this file yet.
+            held.callback(path.unlink, missing_ok=True)
+            stream.truncate(0)
+            stream.write(f"{os.getpid()} {started(os.getpid())}")
+            stream.flush()
+        except (OSError, Refused) as error:
+            print(f"  ⚠ report of {name} is not marked as running ({type(error).__name__})",
+                  file=sys.stderr)
+        # Ending the pane signals its whole process group. A report the harness
+        # started in that group leaves it, or it would die with the pane.
+        group = os.getpgrp()
+        if str(pane_pid) == str(group):
+            with suppress(OSError):
+                os.setpgid(0, 0)
+                held.callback(_rejoin, group)
+        yield
+
+
+def _rejoin(group: int) -> None:
+    with suppress(OSError):       # the pane, and its group with it, may be gone
+        os.setpgid(0, group)
+
+
+def reporter(root, name: str) -> dict | None:
+    """The process that still reports this job, or None when there is none.
+
+    Its `pid` is None when a report is running but cannot be identified. The pid
+    counts only with its start time, because a pid alone may be somebody else's."""
+    from .job_scope import started
+    try:
+        fd = os.open(ledger_dir(root) / _reporter_file(name), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"pid": None}
+    with os.fdopen(fd) as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return None
+        except OSError:
+            pid, _, start = stream.read(64).partition(" ")
+    known = pid.isdecimal() and start and started(int(pid)) == start
+    return {"pid": int(pid) if known else None}
+
+
+def report_wait(root, rec: dict) -> float:
+    """Seconds a teardown must still leave to this job's report; 0 when none runs.
+
+    Never more than the whole bound, so a clock step cannot extend it."""
+    if reporter(root, rec["name"]) is None:
+        return 0.0
+    since = rec.get("ended_at") or time.time()
+    return min(REPORT_WAIT_S, max(0.0, since + REPORT_WAIT_S - time.time()))
+
+
+def _await_report(root, rec: dict) -> None:
+    deadline = time.monotonic() + report_wait(root, rec)
+    while time.monotonic() < deadline and reporter(root, rec["name"]) is not None:
+        time.sleep(_REPORT_POLL_S)
 
 
 def abandoned_launches(root) -> list[dict]:
@@ -6288,7 +6389,11 @@ def _stop_left_over(root, name: str, snapshot: dict) -> None:
     Written at once and appended, not merged at the commit: a teardown that dies
     in between is run again, and by then there is nothing left to report."""
     from . import job_scope
-    receipt = job_scope.stop_left_over(snapshot)
+    late = reporter(root, name)
+    receipt = job_scope.stop_left_over(snapshot, reporter=lambda: reporter(root, name))
+    if late is not None:
+        receipt["reporter"] = dict(late, reason=f"still reporting {REPORT_WAIT_S} s after "
+                                                "the result; left running")
     with lock(root):
         current = read(root, name)
         if current is not None:
@@ -6357,6 +6462,9 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             write(root, rec)
     elif rec.get("state") == ENDING and not rec.get("result"):
         requeue = rec.get("requeue_ticket")
+    if requeue is None:
+        # Before the card, the pane and the scope: a report needs all three.
+        _await_report(root, rec)
     if 'uid_binding' in rec:
         from . import job_launch
         # No pane/tree observation can establish termination of a separate UID.
@@ -6444,6 +6552,9 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             (ledger_dir(root) / f".run-{name}.lock").unlink()
         except OSError:
             pass
+        # Left by a report that was killed. One that still runs removes its own.
+        if reporter(root, name) is None:
+            (ledger_dir(root) / _reporter_file(name)).unlink(missing_ok=True)
         # Commit: merge the results into a fresh read, so a field another writer
         # set meanwhile (a recorded result, a delivery) is kept.
         with lock(root):
@@ -6960,6 +7071,10 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                 out.append(f"{name}: release record invalid; slot and evidence retained")
             continue
         if rec["state"] == ENDING:
+            # Teardown would wait for it here, and hold up every other job's reap.
+            if left := report_wait(root, rec):
+                out.append(f"{name}: still reporting; teardown waits up to {left:.0f}s more")
+                continue
             out.append(f"{name}: finishing interrupted teardown")
             if not dry_run:
                 if end(name, None, None) is False:

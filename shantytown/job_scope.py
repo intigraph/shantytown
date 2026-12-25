@@ -47,6 +47,16 @@ def observe(pane_pid) -> dict:
     return entry
 
 
+def started(pid: int) -> str:
+    """When the kernel started this pid, or "" when it cannot say. With the pid it
+    names one process: a pid alone may belong to another one by now."""
+    try:
+        # The program name can contain spaces and parentheses; count after it.
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return ""
+
+
 def _invalid(entry) -> str:
     """Why this record does not name one private pane scope, or ""."""
     if not isinstance(entry, dict) or not entry.get("scope"):
@@ -79,9 +89,18 @@ def _left(path: str) -> list[int]:
     return [pid for pid in pids if not panemem._is_descendant(pid, os.getpid())]
 
 
-def _wait_empty(path: str, seconds: float) -> list[int]:
+def _without(pids: list[int], reporter) -> list[int]:
+    """`pids` without the process that still reports the job, and its children."""
+    if (who := reporter()) is None:
+        return pids
+    if who["pid"] is None:
+        raise ValueError("a report is running and cannot be identified")
+    return [pid for pid in pids if not panemem._is_descendant(pid, who["pid"])]
+
+
+def _wait_empty(look, seconds: float) -> list[int]:
     deadline = time.monotonic() + seconds
-    while (left := _left(path)) and time.monotonic() < deadline:
+    while (left := look()) and time.monotonic() < deadline:
         time.sleep(POLL_S)
     return left
 
@@ -118,11 +137,14 @@ def _signal(pid: int, path: str, sig: int) -> bool:
         os.close(fd)
 
 
-def stop_left_over(rec: dict) -> dict:
+def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
     """TERM, then KILL, what is left in an ended job's recorded scope -> receipt.
 
     Only a job that is being torn down with a stored result has ended. Anything
-    else may still be running, or be about to be launched again: not touched."""
+    else may still be running, or be about to be launched again: not touched.
+
+    `reporter()` names the process that still reports this job, if there is one.
+    It is asked again before every round, and it is never signalled."""
     from .ephemeral import ENDING
     receipt = {"at": time.time(), "result": "not touched"}
     result = rec.get("result")
@@ -137,8 +159,11 @@ def stop_left_over(rec: dict) -> dict:
         return dict(receipt, reason=why)
     receipt["scope"], path = entry["scope"], entry["cgroup"]
     seen: dict[int, dict] = {}
+
+    def look():
+        return _without(_left(path), reporter)
     try:
-        left = _wait_empty(path, SETTLE_S)
+        left = _wait_empty(look, SETTLE_S)
         if not left:
             return dict(receipt, result="nothing left")
         for sig, wait in ((signal.SIGTERM, TERM_WAIT_S), (signal.SIGKILL, KILL_WAIT_S)):
@@ -155,9 +180,10 @@ def stop_left_over(rec: dict) -> dict:
                         seen[pid] = dict(what, signal=sig.name)
                         told.add(pid)
                 time.sleep(POLL_S)
-                left = _left(path)
+                left = look()
     except (OSError, ValueError) as error:
-        receipt.update(result="unknown", reason=type(error).__name__)
+        receipt.update(result="unknown", reason=(
+            str(error) if isinstance(error, ValueError) else type(error).__name__))
     else:
         receipt["result"] = "still running" if left else "stopped"
         if left:

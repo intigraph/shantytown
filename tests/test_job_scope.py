@@ -1,14 +1,17 @@
 """A finished job's left-over processes are stopped, in that job's scope only.
 
 The first group runs real processes in real transient scopes of the user's
-systemd manager, and is skipped where there is none. The second group needs no
-systemd and covers what must never select a target.
+systemd manager, and is skipped where there is none. One CI job sets
+JOB_SCOPE_TESTS_REQUIRED, which turns that skip into a failure, so that these
+tests cannot all be skipped everywhere without anybody seeing it. The second group
+needs no systemd and covers what must never select a target.
 """
 import functools
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -21,6 +24,7 @@ from test_ephemeral import _rec
 
 RUNTIME = Path(f"/run/user/{os.getuid()}") if hasattr(os, "getuid") else Path("/nonexistent")
 SOURCE = str(Path(__file__).resolve().parents[1])
+REQUIRED = os.environ.get("JOB_SCOPE_TESTS_REQUIRED") == "1"
 
 # What an agent's pane looks like from outside: commands in sessions of their
 # own, one of which ignores TERM. On request it also starts the teardown, as a
@@ -59,6 +63,51 @@ Path(sys.argv[5]).touch()
 time.sleep(300)
 """
 
+# A pane whose agent reports. The report is cli's own ending with a comment that
+# blocks until the test releases it. "group" reports from the pane's own process
+# group, "session" from a session of its own, as an agent's tool shell does.
+REPORTING_PANE = r"""
+import os, subprocess, sys, time
+from pathlib import Path
+base, source, root, name, where = Path(sys.argv[1]), *sys.argv[2:]
+left = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                        start_new_session=True)
+(base / "left.pid").write_text(str(left.pid))
+subprocess.Popen([sys.executable, "-c", '''
+import os, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+base, root, name, pane = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5]
+from shantytown import cli, ephemeral as eph
+def comment(item, body):
+    (base / "reporter.pid").write_text(str(os.getpid()))
+    (base / "blocked").touch()
+    while not (base / "release").exists():
+        time.sleep(0.02)
+    with open(base / "comments", "a") as out:
+        out.write(item + "\\n")
+cli._panes = lambda a: SimpleNamespace(pane_pid=lambda s: pane)
+cli._spawn_result_route = lambda a, panes: (None, None, None)
+cli._spawn_item_assignee = lambda a, rec: None
+cli._spawn_item_comment = lambda a, actor=None: comment
+cli._spawn_result_evidence = lambda a: None
+cli._spawn_item_status = lambda a, n, timeout=None: ""
+def release(a, rec):
+    with open(base / "released", "a") as out:
+        out.write("x")
+cli._spawn_release_assignee = release
+eph.detached_teardown = lambda root, name: None
+end = getattr(cli, "_spawn_report_end", None)
+a = SimpleNamespace(root=root)
+if end:
+    end(a, name, "done", "what was done")
+else:
+    cli._spawn_end(a, name, "done", "what was done", "report", detached=True)
+''', source, str(base), root, name, str(os.getpid())], start_new_session=where == "session")
+time.sleep(300)
+"""
+
 
 def _user_env():
     return {**os.environ, "XDG_RUNTIME_DIR": str(RUNTIME),
@@ -82,6 +131,10 @@ def _no_scopes() -> str:
     return "" if probe.returncode == 0 else "the user manager refuses a transient scope"
 
 
+def _cannot_run(why, required=REQUIRED):
+    (pytest.fail if required else pytest.skip)(why)
+
+
 def _until(check, seconds=15.0):
     deadline = time.monotonic() + seconds
     while not (got := check()) and time.monotonic() < deadline:
@@ -97,14 +150,18 @@ def _alive(pid) -> bool:
 
 
 class Pane:
-    def __init__(self, base):
+    def __init__(self, base, *args, program=PANE, ready="ready", children=("polite", "stubborn")):
         self.base = base
         base.mkdir()
-        self.unit, argv = _in_scope(sys.executable, "-c", PANE, str(base), SOURCE)
+        self.unit, argv = _in_scope(sys.executable, "-c", program, str(base), SOURCE, *args)
         self.process = subprocess.Popen(argv, env=_user_env(), start_new_session=True)
-        assert _until((base / "ready").exists), "the pane did not start"
         self.pid = self.process.pid
-        self.children = [int((base / f"{k}.pid").read_text()) for k in ("polite", "stubborn")]
+        try:
+            assert _until((base / ready).exists, 60), "the pane did not start"
+        except AssertionError:
+            self.kill()
+            raise
+        self.children = [int((base / f"{k}.pid").read_text()) for k in children]
 
     def kill(self, _session=None):
         """What killing the tmux session does: the pane's process group."""
@@ -118,11 +175,11 @@ class Pane:
 @pytest.fixture
 def pane(tmp_path):
     if why := _no_scopes():
-        pytest.skip(why)
+        _cannot_run(why)
     panes = []
 
-    def start(name):
-        panes.append(Pane(tmp_path / name))
+    def start(name, *args, **kw):
+        panes.append(Pane(tmp_path / name, *args, **kw))
         return panes[-1]
     yield start
     for one in panes:
@@ -214,7 +271,146 @@ def test_a_scope_that_is_gone_has_nothing_left(tmp_path, pane):
     assert job_scope.stop_left_over(rec)["result"] == "nothing left"
 
 
+def _reporting(tmp_path, pane, where, monkeypatch):
+    """A live job whose report has stored its result and is blocked in its comment."""
+    monkeypatch.setattr(eph, "REPORT_WAIT_S", 60, raising=False)
+    rec = _rec(tmp_path, name="eph-task-abcdef", state=eph.LIVE)
+    job = pane("job", str(tmp_path), rec["name"], where, program=REPORTING_PANE,
+               ready="blocked", children=("left",))
+    with eph.lock(tmp_path):
+        current = eph.read(tmp_path, rec["name"])
+        assert current["state"] == eph.ENDING and current["result"]["verdict"] == "done"
+        current["process_scope"] = job_scope.observe(job.pid)
+        assert current["process_scope"]["scope"] == job.unit
+        eph.write(tmp_path, current)
+    return rec["name"], job, int((job.base / "reporter.pid").read_text())
+
+
+@pytest.mark.parametrize("where", ["group", "session"])
+def test_a_teardown_from_outside_lets_the_report_finish_first(tmp_path, pane, monkeypatch, where):
+    name, job, pid = _reporting(tmp_path, pane, where, monkeypatch)
+    done = []
+    outside = threading.Thread(target=lambda: done.append(
+        eph.teardown(tmp_path, name, kill_session=job.kill)))
+    outside.start()
+    # Longer than the settle time after which the sweep used to signal.
+    outside.join(job_scope.SETTLE_S + 1.5)
+    assert outside.is_alive() and _alive(pid) and job.process.poll() is None
+    (job.base / "release").touch()
+    outside.join(60)
+    assert done and done[0]["state"] == eph.DONE
+    assert (job.base / "comments").read_text().splitlines() == ["it-1"]
+    assert (job.base / "released").read_text() == "x", "the item was not freed"
+    assert len(list((tmp_path / "events").rglob("*.json"))) == 1
+    assert job.alive() == [False]
+    (receipt,) = done[0]["scope_stops"]
+    assert receipt["result"] == "stopped" and "reporter" not in receipt
+    assert job.children[0] in [p["pid"] for p in receipt["processes"]]
+    assert not list(eph.ledger_dir(tmp_path).glob(".reporter-*"))
+
+
+@pytest.mark.parametrize("where", ["group", "session"])
+def test_a_report_that_hangs_does_not_keep_the_left_overs(tmp_path, pane, monkeypatch, where):
+    name, job, pid = _reporting(tmp_path, pane, where, monkeypatch)
+    monkeypatch.setattr(eph, "REPORT_WAIT_S", 1, raising=False)
+    done = eph.teardown(tmp_path, name, kill_session=job.kill)
+    assert done["state"] == eph.DONE and job.alive() == [False]
+    assert _alive(pid), "the report was stopped"
+    (receipt,) = done["scope_stops"]
+    assert receipt["result"] == "stopped" and receipt["reporter"]["pid"] == pid
+    assert pid not in [p["pid"] for p in receipt["processes"]]
+    # It is only late: what it still had to say arrives, once.
+    (job.base / "release").touch()
+    assert _until(lambda: not _alive(pid), 60)
+    assert (job.base / "comments").read_text().splitlines() == ["it-1"]
+
+
 # --- no systemd needed ---------------------------------------------------------
+
+def test_a_required_run_fails_where_it_would_be_skipped():
+    with pytest.raises(pytest.fail.Exception):
+        _cannot_run("no systemd user manager", required=True)
+    with pytest.raises(pytest.skip.Exception):
+        _cannot_run("no systemd user manager", required=False)
+
+
+def test_one_ci_job_runs_the_real_scopes_and_cannot_skip_them():
+    import yaml
+    jobs = yaml.safe_load((Path(SOURCE) / ".github/workflows/ci.yml").read_text())["jobs"]
+    steps = [step for job in jobs.values() for step in job.get("steps", [])
+             if (step.get("env") or {}).get("JOB_SCOPE_TESTS_REQUIRED") == "1"]
+    assert len(steps) == 1 and "tests/test_job_scope.py" in steps[0]["run"]
+
+
+HOLDER = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from shantytown import ephemeral as eph
+with eph.reporting(Path(sys.argv[2]), sys.argv[3]):
+    print("held", flush=True)
+    time.sleep(300)
+"""
+
+
+@pytest.fixture
+def held(tmp_path):
+    """A job that is ending while another process still reports it."""
+    rec = _rec(tmp_path)
+    rec.update(state=eph.ENDING, ended_at=time.time(),
+               result={"verdict": "done", "summary": "s", "at": 1.0})
+    eph.write(tmp_path, rec)
+    process = subprocess.Popen([sys.executable, "-c", HOLDER, SOURCE, str(tmp_path), rec["name"]],
+                               stdout=subprocess.PIPE, text=True)
+    assert process.stdout.readline() == "held\n"
+    yield rec, process
+    process.kill()
+    process.wait()
+    process.stdout.close()
+
+
+def test_the_reaper_comes_back_later_while_a_job_still_reports(tmp_path, held):
+    rec, process = held
+    ended = []
+
+    def reap():
+        return "\n".join(eph.reap(tmp_path, pane_alive=lambda p: True, now=time.time(),
+                                  end=lambda *a: ended.append(a)))
+    assert "still reporting" in reap() and ended == []
+    # Killed, not finished: the kernel frees the lock, whatever the file says.
+    process.kill()
+    process.wait()
+    assert "finishing interrupted teardown" in reap() and ended == [(rec["name"], None, None)]
+
+
+def test_the_wait_for_a_report_counts_from_the_result_and_is_bounded(tmp_path, held):
+    rec, _process = held
+    assert 0 < eph.report_wait(tmp_path, rec) <= eph.REPORT_WAIT_S
+    assert eph.report_wait(tmp_path, dict(rec, ended_at=time.time() + 9e6)) <= eph.REPORT_WAIT_S
+    assert eph.report_wait(tmp_path, dict(rec, ended_at=time.time() - eph.REPORT_WAIT_S)) == 0
+
+
+def test_a_report_is_known_by_its_start_time_and_never_by_the_pid_alone(tmp_path, held, monkeypatch):
+    rec, process = held
+    if not job_scope.started(process.pid):
+        pytest.skip("no /proc")
+    assert eph.reporter(tmp_path, rec["name"]) == {"pid": process.pid}
+    monkeypatch.setattr(job_scope, "started", lambda pid: "1")
+    assert eph.reporter(tmp_path, rec["name"]) == {"pid": None}
+    # It runs, but which process it is cannot be said: nothing may be signalled.
+    fake = _fake_scope(monkeypatch, [process.pid])
+    monkeypatch.setattr(job_scope, "_signal", lambda *a: pytest.fail("signalled"))
+    receipt = job_scope.stop_left_over(fake, reporter=lambda: eph.reporter(tmp_path, rec["name"]))
+    assert receipt["result"] == "unknown" and "identified" in receipt["reason"]
+
+
+def test_a_second_report_does_not_wait_for_the_first(tmp_path, held, capsys):
+    rec, process = held
+    with eph.reporting(tmp_path, rec["name"]):
+        assert eph.reporter(tmp_path, rec["name"])["pid"] in (process.pid, None)
+    assert "not marked" in capsys.readouterr().err
+    assert eph.reporter(tmp_path, rec["name"]) is not None, "the first report lost its mark"
+
 
 def _path(scope, uid=None):
     uid = os.getuid() if uid is None else uid

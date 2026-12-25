@@ -120,6 +120,34 @@ jobs:
       - name: Console script runs
         run: st --version
 
+  # A runner has no systemd user manager until one is started, so every test that
+  # needs a real scope was skipped in the jobs above and nothing said so. Here the
+  # skip is a failure.
+  job-scopes:
+    name: Left-over processes in real job scopes
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install
+        run: python -m pip install -e ".[test]"
+      - name: Start the systemd user manager
+        run: |
+          sudo --non-interactive loginctl enable-linger "$(id -un)"
+          for _ in $(seq 50); do
+            test -S "/run/user/$(id -u)/bus" && exit 0
+            sleep 0.2
+          done
+          echo "::error::no systemd user manager on this runner"
+          exit 1
+      - name: Test in real scopes
+        env:
+          JOB_SCOPE_TESTS_REQUIRED: "1"
+        run: python -m pytest -q -rs -n auto tests/test_job_scope.py
+
   # The parallel `test` job above checks each interpreter. That is
   # a weaker statement than it looks: the suite was measured (aegis-rig9vu) to
   # be order-dependent in BOTH directions -- tests that fail alone and pass in

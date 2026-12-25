@@ -6217,6 +6217,18 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
     return (rec if detached else eph.read(a.root, name) or rec), problems
 
 
+def _spawn_report_end(a, name, verdict, summary, **kw):
+    """The ending a job reports from inside its own pane. Marked until it has
+    returned, so that the teardown it starts, or a reaper, does not stop it."""
+    from . import ephemeral as eph
+    try:
+        pane_pid = _panes(a).pane_pid(f"st-{name}")
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        pane_pid = None
+    with eph.reporting(a.root, name, pane_pid):
+        return _spawn_end(a, name, verdict, summary, "report", detached=True, **kw)
+
+
 def _spawn_release_slot(a, policy, actor, role_of):
     """Free the slot of an ended job whose evidence is retained (terminal_release)."""
     from . import ephemeral as eph, terminal_release as tr
@@ -6266,7 +6278,7 @@ def _report_identity(a, policy, actor, inside):
 
 
 def _end_haul(a, me, summary, verdict="blocked"):
-    _, problems = _spawn_end(a, me, verdict, summary, "report", detached=True)
+    _, problems = _spawn_report_end(a, me, verdict, summary)
     for problem in problems:
         print(problem, file=sys.stderr)
     return CANNOT_TELL if problems else OK
@@ -6777,8 +6789,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_record_landing(a.root, me, outcome)
             if job.get("job") == "review" and a.verdict in ("approve", "request-changes", "reject"):
                 _spawn_code_change_review(a, job, a.verdict, a.head, landing, summary)
-            rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
-                                       detached=True, statement=said)
+            rec, problems = _spawn_report_end(a, me, a.verdict, summary, statement=said)
             if problem:
                 problems = [problem, *problems]
             for p in problems:
