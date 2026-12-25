@@ -1362,6 +1362,10 @@ hold is lifted, the next drain arms that head again if every gate still passes.
 An arm that something else already removed, such as a hold workflow, is not
 reopened under the hold; that head is armed again once it is green. Labels or an
 arm state that cannot be read are UNKNOWN: nothing changes and the drain exits 2.
+With a REST limit, a drain handles only some of the open PRs. Every second place
+goes to a PR whose landing request can act now: a pending request on an unheld
+current head, an admitted one whose arm is gone, or an arm under a hold. The
+limit and the number of reads stay the same.
 The disarm waits for a drain, so it does not replace a hold workflow or a
 required hold check.
 

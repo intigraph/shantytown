@@ -1928,3 +1928,63 @@ def test_an_unproved_arm_state_under_a_hold_is_unknown(store, tmp_path, monkeypa
     assert d.drain() == cli.CANNOT_TELL
     assert "reconciliation UNKNOWN" in capsys.readouterr().err
     assert len(f.calls) == 1 and not d.disarmed
+
+
+def _listed(n, **over):
+    return {**Forge().info, "number": n, "auto_merge": None, **over}
+
+
+@pytest.mark.parametrize("outcome,over,first", [
+    (None, {}, True),
+    ("admitted", {}, True),
+    ("admitted", {"labels": [{"name": "hold"}], "auto_merge": {"enabled_by": {}}}, True),
+    ("admitted", {"auto_merge": {"enabled_by": {}}}, False),
+    (None, {"labels": [{"name": "hold"}]}, False),
+    (None, {"labels": None}, False),
+    (None, {"draft": True}, False),
+    (None, {"head": {"sha": "b" * 40}}, False),
+    ("expired", {}, False),
+])
+def test_only_a_landing_request_that_can_act_goes_first(outcome, over, first):
+    from shantytown.pr_drain_budget import _landing
+    assert _landing(_listed(7, **over), {("o/n", 7, HEAD): outcome}, "o/n") is first
+    assert not _landing(_listed(8, **over), {("o/n", 7, HEAD): outcome}, "o/n")
+
+
+def _plans(landing, held=()):
+    """The PRs each of 200 drains selects among 120 open ones, 16 at a time."""
+    from shantytown.pr_drain_budget import Budget, Discovery, active
+    numbers = range(1, 121)
+    events = [dict(repo="o/n", pr=n, event_id=f"r{n}", job="review", head=HEAD) for n in numbers]
+    events += [dict(repo="o/n", pr=n, event_id=f"m{n}", job="auto-merge", head=HEAD) for n in landing]
+    rows = [_listed(n, labels=[{"name": "hold"}] if n in held else []) for n in numbers]
+    out = []
+    for tick in range(200):
+        reads = []
+        def read(path):
+            reads.append(path)
+            page = int(path.rsplit("=", 1)[1])
+            return rows[(page - 1) * 100:page * 100]
+        token = active.set(Budget(100, 1000))
+        try:
+            scan = Discovery(read)
+            scan.plan(events, {}, tick)
+        finally:
+            active.reset(token)
+        assert len(reads) == 2 and len(scan.selected) == len(set(scan.selected)) == 16
+        out.append([n for _, n in scan.selected])
+    return out
+
+
+def test_a_lifted_hold_is_reached_by_the_next_drain_among_many_open_prs():
+    """Its request was written, but the rotation passed it by for three drains."""
+    assert not all(57 in picked for picked in _plans([57, 90], held=[57])), "held: its ordinary turn"
+    assert all({57, 90} <= set(picked[:4]) for picked in _plans([57, 90]))
+
+
+def test_landing_requests_that_are_always_refused_do_not_crowd_out_the_rest():
+    ordinary, crowded = _plans([]), _plans(range(1, 61))
+    # The first place is what guarantees a turn when one PR uses every read.
+    assert [p[0] for p in crowded] == [p[0] for p in ordinary]
+    assert {n for p in crowded for n in p} == set(range(1, 121))
+    assert all(set(range(1, 61)) <= {n for p in crowded[t:t + 8] for n in p} for t in range(0, 192, 8))
