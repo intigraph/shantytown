@@ -160,6 +160,9 @@ class Ephemeral:
     forge_token_ref: str | None = None
     forgejo_token_ref: str | None = field(default=None, repr=False)
     max_agents: int = 2
+    # True only when the file sets something in [ephemeral]. The defaults above
+    # allow a spawn anywhere, so they cannot say whether a deployment runs a pool.
+    declared: bool = field(default=False, kw_only=True)
     foreground_signal: str | None = field(default=None, kw_only=True)
     names: tuple = ()
     # An explicitly configured class-default value must still beat a pack default.
@@ -1863,7 +1866,8 @@ EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
 def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     _refuse_unknown(path, "ephemeral", tbl, _EPHEMERAL_KEYS)
-    values = {"declared_bounds": tuple(k for k in ("lifetime_minutes", "max_turns") if k in tbl)}
+    values = {"declared_bounds": tuple(k for k in ("lifetime_minutes", "max_turns") if k in tbl),
+              "declared": bool(tbl)}
     maximum = tbl.get("max_lifetime_minutes", 360)
     if type(maximum) is not int or not 1 <= maximum <= 360:
         raise ConfigError(f"{path}: ephemeral.max_lifetime_minutes must be an integer in 1..360")

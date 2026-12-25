@@ -37,6 +37,7 @@ from enum import Enum
 from typing import Callable
 
 from .ephemeral import is_ephemeral_name
+from .job_first import command
 from .tmux import shell_foreground
 from .protocols import Agent, Panes, WorkItem
 
@@ -94,6 +95,7 @@ class PrioritizedWorkflow:
     stood_down: bool = False
     deliberate: list[Candidate] = field(default_factory=list)   # `st agent stop`ped
     unknown: list[Candidate] = field(default_factory=list)
+    pool: bool = False                # the deployment declares an ephemeral pool
 
     def render(self) -> str:
         """The block appended into the admin's drain prompt. '' when nothing is
@@ -111,6 +113,10 @@ class PrioritizedWorkflow:
         for s in self.steps:
             lines.append(f"    {s.rank}. {s.action} {s.candidate.agent} — "
                          f"{_describe(s.candidate)}")
+        if self.pool and any(s.action.startswith(("start a job", "assign lane work"))
+                             for s in self.steps):
+            lines.append(f"    Start ready work as ephemeral jobs, independent items at the "
+                         f"same time: {command()}.")
         return "\n".join(lines + notes)
 
     def _stood_down_note(self) -> str:
@@ -238,7 +244,7 @@ def fold_events(candidates: list[Candidate], events, *,
 
 
 def prioritize(candidates: list[Candidate], *,
-               stood_down: bool = False) -> PrioritizedWorkflow:
+               stood_down: bool = False, pool: bool = False) -> PrioritizedWorkflow:
     """Order the actionable candidates. Rule-based baseline (deterministic):
     risen escalations first, then STOPPED, then IDLE; ties by weight desc then
     name. WORKING / NO_PANE / RETIRED / STOPPED_BY_OPERATOR are not actionable right
@@ -250,6 +256,9 @@ def prioritize(candidates: list[Candidate], *,
     #29 ratchet. Risen escalations still surface: standing the fleet down declines
     to hand out work, it does not decline to ANSWER. What was withheld is reported
     (render), never silently dropped.
+
+    `pool` changes the verb, not the order: with an ephemeral pool a held item is
+    started as a job, and an idle crew agent is offered lane work only.
     """
     actionable = [c for c in candidates if _tier(c) < _OMIT]
     # Reported, not ranked: a deliberate stop is a fact about the fleet, and a fact
@@ -262,9 +271,9 @@ def prioritize(candidates: list[Candidate], *,
         held = sorted((c for c in actionable if not c.rose), key=lambda c: c.agent)
         actionable = [c for c in actionable if c.rose]
     actionable.sort(key=lambda c: (_tier(c), -c.weight, c.agent))
-    steps = [WorkflowStep(rank=i + 1, candidate=c, action=_action(c))
+    steps = [WorkflowStep(rank=i + 1, candidate=c, action=_action(c, pool))
              for i, c in enumerate(actionable)]
-    return PrioritizedWorkflow(steps, held=held, stood_down=stood_down,
+    return PrioritizedWorkflow(steps, held=held, stood_down=stood_down, pool=pool,
                                unknown=[c for c in candidates if c.plate_unknown],
                                deliberate=deliberate)
 
@@ -286,15 +295,18 @@ def _tier(c: Candidate) -> int:
                             # nothing to DO about any of them right now
 
 
-def _action(c: Candidate) -> str:
+def _action(c: Candidate, pool: bool = False) -> str:
+    assign = "assign lane work" if pool else "assign work"
     if c.rose:
         return "decide"
     if c.state == AgentState.STOPPED:
         return "re-dispatch"
     if c.state == AgentState.TURN_ENDED:
-        return f"continue {c.item.id}" if c.item else "assign work"
+        if c.item and pool:
+            return f"start a job for {c.item.id}, held by"
+        return f"continue {c.item.id}" if c.item else assign
     if c.state == AgentState.IDLE:
-        return "assign work"
+        return assign
     return "review"
 
 
