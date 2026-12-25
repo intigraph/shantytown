@@ -10814,6 +10814,12 @@ def _pressure_reap(a, policy) -> list[str]:
                 print(f"  disk: {row['line']}", file=sys.stderr)
     except (OSError, ValueError, subprocess.SubprocessError, eph.Refused) as error:
         print(f"  disk: job scratch unknown: {type(error).__name__}", file=sys.stderr)
+    from . import tool_caches
+    try:
+        with _measure_sweep('tool-caches'):
+            tool_caches.sweep(a.root, policy)
+    except Exception as error:  # noqa: BLE001 - a cache pass never stops the sweep
+        print(f"  disk: tool caches unknown: {type(error).__name__}", file=sys.stderr)
     comment = _spawn_item_comment(a)
     for r in receipts:
         print(f"  disk: {r['line']}", file=sys.stderr)

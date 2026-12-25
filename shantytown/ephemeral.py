@@ -5869,6 +5869,12 @@ def _storage_job_end(root) -> None:
         fleet_storage.event(root, cfg.ephemeral, job_end=True)
     except Exception:  # noqa: BLE001 - teardown never fails on the storage pass
         pass
+    from . import tool_caches
+    try:
+        # Shared tool caches, when free space nears the floor (tool_caches.py).
+        tool_caches.sweep(root, cfg.ephemeral)
+    except Exception:  # noqa: BLE001 - teardown never fails on the cache pass
+        pass
 
 
 # A failed or blocked job's tree is the evidence of what went wrong; a day is

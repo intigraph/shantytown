@@ -233,6 +233,9 @@ class Ephemeral:
     # (default: the worktree storage root, else the st root).
     disk_floor_gb: int = 0
     disk_path: str = ""
+    # Below disk_floor_gb + this margin, the job end and the reap sweep clear shared
+    # tool caches that rebuild themselves (shantytown/tool_caches.py). 0 = off.
+    tool_cache_margin_gb: int = 0
     # Claude Code's scratch folder of an ended job (shantytown/job_scratch.py):
     # off, list (report only) or remove.
     scratch_reap: str = "off"
@@ -1856,7 +1859,7 @@ _EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foregr
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
+                   "disk_floor_gb", "disk_path", "tool_cache_margin_gb", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
@@ -1932,12 +1935,13 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
-                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb", "cpu_weight",
-                "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
+                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb", "tool_cache_margin_gb",
+                "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
-                             "disk_floor_gb", "cpu_weight", "lifetime_minutes",
+                             "disk_floor_gb", "tool_cache_margin_gb", "cpu_weight",
+                             "lifetime_minutes",
                              "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
