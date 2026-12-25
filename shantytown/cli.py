@@ -6331,6 +6331,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     message['review'] = job_review.write(spec, a.verdict, a.head, a.evidence)
                 job_launch.mailbox_call(spec, digest, 'submit', message)
                 print(f"queued result for {spec['principal']}; controller delivery and teardown pending")
+                from . import entities_used
+                # A protected job's report took this early return and never saw
+                # the warning the unbound path prints, though its block is stored.
+                if entities_used.briefed(spec.get('request', {})):
+                    if warned := entities_used.warning(entities_used.parse(message['summary'])):
+                        print(warned, file=sys.stderr, flush=True)
                 return OK
         except (IdentityError, VerdictError, OSError, ValueError, subprocess.SubprocessError) as error:
             print(f'  refused: protected job report unproved ({type(error).__name__})', file=sys.stderr)
