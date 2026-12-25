@@ -1,0 +1,24 @@
+rule_files:
+  - launch-health.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: st_launch_failures_in_row{reason="pane_scope"}
+        values: '0 1 2 3 4 0'
+      - series: st_launch_failures_in_row{reason="other"}
+        values: '0 0 0 0 0 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: JobLaunchesFailInARow
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: JobLaunchesFailInARow
+        exp_alerts:
+          - exp_labels: {severity: warning, reason: pane_scope}
+            exp_annotations:
+              summary: Job launches failed 3 times in a row (pane_scope)
+              description: Read the summaries of the last failed jobs. For pane_scope, time `systemctl --user show -p NJobs`; seconds mean a busy user manager.
+      - eval_time: 5m
+        alertname: JobLaunchesFailInARow
+        exp_alerts: []

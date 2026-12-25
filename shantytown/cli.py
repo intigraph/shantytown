@@ -7805,6 +7805,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             a._job_memory = None
         started = rec.get("bound_haul", {}).get("started")
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
+        from . import launch_health
+        launch_health.launch_ended(a.root, a)
         if not started and rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          str(a._capacity_wait), unverified=False)
@@ -11737,8 +11739,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             try:
                 mcp_limits.prepare_launch(a.root, card.name, panes, session)
             except mcp_limits.PaneScopeUnsettled as exc:
-                # tmux moves a pane into its own scope once, when it forks it.
-                # Waiting longer on this one may never help, so replace it once.
+                # tmux asks for the scope once, when it forks the pane. The full
+                # launch wait is over, so replace the pane once.
                 # Nothing has been typed yet, so no job can run twice.
                 print(f"  {exc}; retrying once in a fresh pane", file=sys.stderr)
                 panes.respawn(session, cwd=card.workspace)

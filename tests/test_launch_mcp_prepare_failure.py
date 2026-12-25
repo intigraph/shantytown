@@ -61,7 +61,7 @@ def test_an_unsettled_scope_gets_one_fresh_pane(tmp_path, monkeypatch, settles):
     scopes = iter([(None, "still in session-7.scope"),
                    ("tmux-spawn-1.scope", "ok") if settles else (None, "still in session-7.scope")])
     monkeypatch.setattr(mcp_limits, "enabled", lambda *a: True)
-    monkeypatch.setattr(mcp_limits.panemem, "resolve_pane_scope", lambda pid: next(scopes))
+    monkeypatch.setattr(mcp_limits.panemem, "resolve_pane_scope", lambda pid, **kw: next(scopes))
     prepared, calls = [], []
     monkeypatch.setattr(mcp_limits, "prepare", lambda root, agent, pid: prepared.append(pid))
     pids = iter(["11", "22"])
