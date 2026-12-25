@@ -30,7 +30,7 @@ CONSTANTS = (
     "ephemeral.TEST_DEPS_LINE", "ephemeral.WORKER_READ_GUIDANCE", "ephemeral.VERDICTS",
     "read_only_job._JOB", "read_only_job._BRIEF_OPEN", "read_only_job._BRIEF_CLOSE",
     "alert_triage_job.CONTRACT", "job_context.COMMENTS_UNREAD", "stale_draft.FINISH_TASK",
-    "review_scope.IN", "review_scope.OUT", "read_only_job.VERDICTS",
+    "review_scope.IN", "review_scope.OUT", "read_only_job.VERDICTS", "ephemeral.ROOT_REFUSED",
 )
 WRITERS = (
     "cli._spawn_prompt_text", "cli._spawn_main_red_prompt", "ephemeral.prompt",

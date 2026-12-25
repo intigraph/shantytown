@@ -1185,6 +1185,9 @@ class Request:
     bound_members: tuple[str, ...] = ()
     memory_max: int | None = None
     memory_swap_max: int | None = None
+    # The administrator's declared reason to let this job run as root. Only
+    # --allow-root sets it; the brief and the item are text and never do.
+    allow_root: str | None = None
 
     def memory_fields(self):
         return {key: value for key, value in (("memory_max", self.memory_max),
@@ -1267,6 +1270,12 @@ def validate(req: Request) -> None:
         raise Refused("unknown forge")
     if req.job not in JOBS:
         raise Refused(f"unknown job {req.job!r}; one of {', '.join(JOBS)}")
+    if req.allow_root is not None and (not isinstance(req.allow_root, str)
+                                       or not req.allow_root.strip()):
+        raise Refused("--allow-root needs a nonempty REASON; it is recorded on the job")
+    if req.allow_root is not None and req.job == "apply":
+        raise Refused("--allow-root does not apply to apply jobs: they run as the protected "
+                      "job UID and their dispatcher refuses sudo, su, doas and pkexec")
     if not req.item or not _ITEM.fullmatch(req.item):
         raise Refused("--item must be an opaque work item id")
     # The name half becomes a PATH ($GT_ROOT/<name>), so dot segments are refused.
@@ -1563,6 +1572,12 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     authority(actor, role_of, require_verified=policy.require_verified_identity,
               recruiter_scope=recruiter_scope, request=req, root=root, host=host,
               admit=spawn_admit(policy, req.job))
+    if req.allow_root is not None:
+        # Leads may spawn jobs; only the administrator may hand one root. This
+        # runs before any capacity or lane wait: checked after them, a lead's
+        # over-cap spawn queued a ticket carrying allow_root and --list showed it.
+        authority(actor, role_of, require_verified=policy.require_verified_identity,
+                  root=root, host=host, admit=ADMINISTRATOR_ONLY)
     if not administrator:
         raise Refused("no administrator card on this host; nobody would receive "
                       "the result, so nothing is spawned")
@@ -1662,6 +1677,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         record.update(limit=req.limit, tags=req.tags)
     if req.recruit is not None:
         record["recruit"] = dict(req.recruit)
+    if req.allow_root is not None:
+        record["allow_root"] = {"reason": req.allow_root, "by": actor or "operator"}
 
     if req.job == "triage":
         head = (req.repo, req.pr, req.head)
@@ -1746,6 +1763,7 @@ def ticket_for(req: Request, *, harness: str, priority: int | None,
         "requester": requester or "operator", "enqueued_at": now,
         "state": QUEUED, "claimed_by": None, "claimed_at": None,
         "despite_live": despite_live, "not_before": not_before,
+        **({"allow_root": req.allow_root} if req.allow_root is not None else {}),
         **({"limit": req.limit, "tags": req.tags} if req.job == "apply" else {}),
     }
 
@@ -2448,6 +2466,7 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
                    + ("  OVERDUE" if t.get("overdue_reported_at") else "")
                    + ("  read-only" if t.get("read_only") else "")
                    + ("  hold" if t.get("hold") else "")
+                   + (f"  ROOT allowed: {t['allow_root']}" if t.get("allow_root") else "")
                    + (f"  {t.get('limit')}/{t.get('tags')} at {(t.get('head') or '?')[:12]}"
                       if t["job"] == "apply" else ""))
     return out
@@ -2659,9 +2678,150 @@ _DENY = ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch",
 _TASK_DENY = ["Bash(gh pr merge:*)", "Bash(gh pr review:*)", "Bash(gh api:*)"]
 
 
+#: A task job on a host with passwordless sudo ran `sudo safaridriver --enable`
+#: unordered and changed a system setting only a person can switch back; a
+#: sentence in the brief was the only guard. These are harness deny rules:
+#: Claude Code checks each part of a pipeline or `&&` chain against them, so
+#: `echo x | sudo tee` is refused as well, and denies hold under
+#: --dangerously-skip-permissions. `su` is a whole word: `Bash(su:*)` does not
+#: match `sudo` or `sum`. Only --allow-root, set by the administrator at spawn,
+#: drops them (allow_root on the record); no brief text reaches that field.
+#:
+#: These are a SPEED BUMP, not the boundary. A pattern cannot see every way a
+#: shell can spell a command (a script file, a variable, a split string), so
+#: the boundary is the host's sudoers: a host whose login user has passwordless
+#: sudo gives root to anything that gets past these rules. host_root() probes
+#: that once per host and `st agent spawn --list` shows it.
+_ROOT_PATHS = {"sudo": ("sudo", "/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo",
+                        "/opt/homebrew/bin/sudo"),
+               "su": ("su", "/usr/bin/su", "/bin/su"),
+               "doas": ("doas", "/usr/bin/doas", "/usr/local/bin/doas",
+                        "/opt/homebrew/bin/doas")}
+#: Wrappers that run their argument as a command: `env sudo x`, `xargs sudo x`.
+#: The review of the first version found each of these walked past it.
+_ROOT_WRAPPERS = ("env", "command", "command -p", "exec", "xargs", "nohup", "nice", "time")
+#: Shells that run a string: `bash -lc 'sudo x'` is one command to the harness,
+#: and the `sudo` inside it is never checked as a command of its own. Any
+#: mention in the string is denied; a false hit (`bash -c 'grep pseudo'`) costs
+#: one rephrased command, a miss costs a host setting only a person can undo.
+_ROOT_SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
+
+
+def _root_deny_rules() -> list:
+    rules = [f"Bash({path}:*)" for paths in _ROOT_PATHS.values() for path in paths]
+    for wrapper in _ROOT_WRAPPERS:
+        rules += [f"Bash({wrapper} {word}:*)" for word in _ROOT_PATHS]
+        # `env FOO=1 sudo x`, `xargs -n1 sudo x`, `nice -n 5 doas x`.
+        rules += [f"Bash({wrapper} *sudo*)", f"Bash({wrapper} *doas*)",
+                  f"Bash({wrapper} * su *)"]
+    for shell in _ROOT_SHELLS:
+        rules += [f"Bash({shell} *sudo*)", f"Bash({shell} *doas*)",
+                  f"Bash({shell} *'su *)", f'Bash({shell} *"su *)', f"Bash({shell} * su *)",
+                  f"Bash({shell} *;su *)", f"Bash({shell} *administrator privileges*)"]
+    # osascript: `with administrator privileges` may be split into pieces
+    # ("with " & "administrator privileges"), so either word is enough; a
+    # `do shell script "sudo ..."` is caught by the sudo word.
+    for osa in ("osascript", "/usr/bin/osascript"):
+        rules += [f"Bash({osa} *administrator*)", f"Bash({osa} *privileges*)",
+                  f"Bash({osa} *sudo*)"]
+    return list(dict.fromkeys(rules))
+
+
+ROOT_DENY = _root_deny_rules()
+#: Codex spelling. Exec-policy rules match an argv prefix: they cannot see
+#: `with administrator privileges` at the end of an osascript argument, so a
+#: Codex job loses osascript whole, nor the `sudo` inside a `bash -c` string.
+CODEX_ROOT_FORBID = tuple(
+    [(path,) for paths in _ROOT_PATHS.values() for path in paths]
+    + [(*wrapper.split(), word) for wrapper in _ROOT_WRAPPERS
+       if wrapper not in ("exec", "time") for word in _ROOT_PATHS]
+    + [("osascript",), ("/usr/bin/osascript",)])
+ROOT_REFUSED = ("Root is refused: this job's harness denies sudo, su, doas and osascript with "
+                "administrator privileges; a brief that needs root must be re-spawned by the "
+                "administrator with --allow-root REASON.\n")
+
+
+def root_denied(rec: dict) -> bool:
+    """Does this job run without root? Yes unless the administrator declared it."""
+    return not rec.get("allow_root")
+
+
+def root_deny(rec: dict) -> list:
+    return list(ROOT_DENY) if root_denied(rec) else []
+
+
+def host_root_path(root) -> Path:
+    return ledger_dir(root) / "host-root.json"
+
+
+def probe_sudo() -> str:
+    """`sudo -n true`, once: -n never prompts for a password and `true` does
+    nothing, so the probe changes nothing even where it succeeds. Nothing
+    else is ever run as root to find out."""
+    exe = shutil.which("sudo")
+    if not exe:
+        return "absent"
+    try:
+        done = subprocess.run([exe, "-n", "true"], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return "passwordless" if done.returncode == 0 else "password"
+
+
+_probe_sudo = probe_sudo   # the test suite replaces this one: it never runs sudo
+HOST_ROOT_STATES = ("passwordless", "password", "absent")
+#: A recorded answer is probed again after this long. Kept forever, a host
+#: whose sudoers later gained NOPASSWD went on showing "not given".
+HOST_ROOT_TTL_S = 24 * 3600
+
+
+def host_root(root, *, now: float, probe: Callable[[], str] | None = None) -> dict:
+    """Would this host give a job root? Probed once per host and recorded.
+
+    An UNKNOWN probe is not recorded, so the next --list asks again. A record
+    older than HOST_ROOT_TTL_S (or dated in the future) is probed again, so a
+    sudoers change is seen within a day; delete the file to see it at once."""
+    path = host_root_path(root)
+    try:
+        state = json.loads(path.read_text())
+        when = state.get("probed_at") if isinstance(state, dict) else None
+        if (state.get("sudo") in HOST_ROOT_STATES and isinstance(when, (int, float))
+                and 0 <= now - when < HOST_ROOT_TTL_S):
+            return state
+    except (OSError, ValueError):
+        pass
+    result = (probe or _probe_sudo)()
+    state = {"sudo": result if result in HOST_ROOT_STATES else "unknown", "probed_at": now}
+    if state["sudo"] != "unknown":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+        os.replace(tmp, path)
+    return state
+
+
+def render_host_root(state: dict, now: float) -> str:
+    when = state.get("probed_at")
+    age = f", probed {int((now - when) // 3600)}h ago" if isinstance(when, (int, float)) else ""
+    sudo = state.get("sudo")
+    if sudo == "passwordless":
+        return ("host root: GIVEN. `sudo -n true` succeeds here" + age + ": any job "
+                "command that gets past its harness deny rules runs as root, and a job "
+                "spawned with --allow-root has root. The boundary is this host's sudoers.")
+    if sudo == "password":
+        return ("host root: not given. sudo needs a password here" + age
+                + ": no job gets root, --allow-root included.")
+    if sudo == "absent":
+        return "host root: not given. No sudo on this host" + age + "."
+    return ("host root: UNKNOWN. The `sudo -n true` probe did not answer" + age
+            + "; treat this host as one that gives jobs root.")
+
+
 def _task_deny(rec: dict) -> list:
     from . import read_only_job
-    return _TASK_DENY + (read_only_job.CLAUDE_DENY if read_only_job.enabled(rec) else [])
+    return (_TASK_DENY + root_deny(rec)
+            + (read_only_job.CLAUDE_DENY if read_only_job.enabled(rec) else []))
 
 
 def _attended_rules(rec: dict) -> dict | None:
@@ -2678,7 +2838,8 @@ def _attended_rules(rec: dict) -> dict | None:
     if rec.get("forge") == "forgejo":
         return {"allow": ["Read(./**)", "Bash(st agent spawn --read:*)",
                           "Bash(st agent spawn --report:*)",
-                          f"Bash(st agent stats --begin-task {rec['item']})"], "deny": list(_DENY)}
+                          f"Bash(st agent stats --begin-task {rec['item']})"],
+                "deny": list(_DENY) + root_deny(rec)}
     target = f"{pr} --repo {repo}"
     allow = ["Read(./**)", f"Bash(gh pr view {target}:*)", f"Bash(gh pr checks {target}:*)"]
     if job == "review":
@@ -2688,7 +2849,7 @@ def _attended_rules(rec: dict) -> dict | None:
     if _ITEM.fullmatch(str(rec.get("item") or "")):
         allow.append(f"Bash(st agent stats --begin-task {rec['item']})")
     allow.append("Bash(st agent spawn --report:*)")
-    return {"allow": allow, "deny": list(_DENY)}
+    return {"allow": allow, "deny": list(_DENY) + root_deny(rec)}
 
 
 def attended_settings(rec: dict, *, unattended: bool) -> dict | None:
@@ -2738,12 +2899,16 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     if unattended or rec.get("harness") != "codex" or rec.get("uid_binding"):
         return None
     report_only = rec.get("job") in ("triage", "task")
-    if not report_only and _attended_rules(rec) is None:
-        return None
-    repo, pr = str(rec.get("repo", "")), str(rec.get("pr", ""))
-    reads = ["view", "checks", "diff"] if rec["job"] == "review" else ["view", "checks"]
     q = json.dumps
     lines = [f"# st ephemeral job {rec['name']}: written by st before launch; do not edit."]
+    if not report_only and _attended_rules(rec) is None:
+        # Every other attended job kind gets no allowlist, but it still gets
+        # the root forbids: the first version wrote them for four kinds only.
+        if not root_denied(rec):
+            return None
+        return "\n".join(lines + [_codex_forbid(p) for p in CODEX_ROOT_FORBID]) + "\n"
+    repo, pr = str(rec.get("repo", "")), str(rec.get("pr", ""))
+    reads = ["view", "checks", "diff"] if rec["job"] == "review" else ["view", "checks"]
     if _ITEM.fullmatch(str(rec.get("item") or "")):
         lines.append(f"prefix_rule(pattern=[\"st\", \"agent\", \"stats\", \"--begin-task\", {q(rec['item'])}], "
                      "decision=\"allow\", justification=\"st job: declare its own session task\")")
@@ -2790,10 +2955,15 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
                      "decision=\"allow\", justification=\"st job: read its own item\")")
     from . import read_only_job
     for pattern in ((_CODEX_TASK_FORBID if source_job(rec) else _CODEX_FORBID)
+                    + (CODEX_ROOT_FORBID if root_denied(rec) else ())
                     + (read_only_job.CODEX_FORBID if read_only_job.enabled(rec) else ())):
-        lines.append(f"prefix_rule(pattern={q(list(pattern))}, decision=\"forbidden\", "
-                     "justification=\"st job: not part of this job\")")
+        lines.append(_codex_forbid(pattern))
     return "\n".join(lines) + "\n"
+
+
+def _codex_forbid(pattern) -> str:
+    return (f"prefix_rule(pattern={json.dumps(list(pattern))}, decision=\"forbidden\", "
+            "justification=\"st job: not part of this job\")")
 
 
 def write_codex_job_rules(rec: dict, home: Path, *, unattended: bool) -> Path | None:
@@ -2895,7 +3065,11 @@ def reapply_attended_settings(root, name) -> Path | None:
     # A Claude task keeps provisioning's allowlist and gains the task denies;
     # deny rules hold under --dangerously-skip-permissions as well.
     task = job is None and rec.get("job") == "task" and rec.get("harness") == "claude"
-    if job is None and not task:
+    # Any other Claude job (triage, dream) keeps its allowlist and gains the
+    # root denies. Apply runs as the protected job UID on its own route.
+    other = (job is None and not task and rec.get("harness") == "claude"
+             and rec.get("job") != "apply" and root_denied(rec))
+    if job is None and not task and not other:
         return None
     path = Path(rec["workspace"]) / ".claude" / "settings.local.json"
     if path.is_symlink() or path.parent.is_symlink():
@@ -2911,10 +3085,11 @@ def reapply_attended_settings(root, name) -> Path | None:
         raise Refused(f"{path} is not a JSON object after provisioning")
     perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
     deny = perms.get("deny") if isinstance(perms.get("deny"), list) else []
-    if task:
+    if task or other:
         allow = perms.get("allow") if isinstance(perms.get("allow"), list) else []
         cfg["permissions"] = {**perms, "allow": list(allow),
-                              "deny": sorted(set(deny) | set(_task_deny(rec)))}
+                              "deny": sorted(set(deny) | set(_task_deny(rec) if task
+                                                             else root_deny(rec)))}
     else:
         cfg["permissions"] = {"allow": list(job["permissions"]["allow"]),
                               "deny": sorted(set(deny) | set(job["permissions"]["deny"]))}
@@ -4153,10 +4328,13 @@ def _bounds_prompt(rec: dict) -> str:
         limits.append(f"at {deadline} UTC")
     if rec["max_turns"]:
         limits.append(f"after {rec['max_turns']} turns")
+    root = (ROOT_REFUSED if root_denied(rec) else
+            "Root is allowed for this job only because the administrator declared "
+            f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
     if not limits:
-        return ""
+        return root
     suffix = ", whichever comes first" if len(limits) > 1 else ""
-    return "Bounds: you end " + " or ".join(limits) + suffix + ". "
+    return "Bounds: you end " + " or ".join(limits) + suffix + ". " + root
 
 
 def prompt(rec: dict) -> str:
@@ -6875,6 +7053,8 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
                      f"{track_of(r)} · {r['state']} · turn {turns}/{r['max_turns']} · {_left(r, now)}"
                      + (" · read-only" if r.get("read_only") else "")
                      + (" · hold" if r.get("hold") else "")
+                     + (f" · ROOT allowed by {r['allow_root'].get('by')}: "
+                        f"{r['allow_root'].get('reason')}" if r.get("allow_root") else "")
                      + (f" · slot released by {r['terminal_release']['actor']}, evidence retained"
                         if released(r) else ""))
     done = sorted((r for r in recs if r.get("state") == DONE),
