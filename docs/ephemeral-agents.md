@@ -4289,9 +4289,13 @@ existing PR receives a normal fast-forward update through its publication bindin
 A focused run that ran no test is refused and publishes nothing, even when its
 command exits 0: pytest collected nothing (exit 5) or ran zero tests, or the
 output shows a load failure such as Godot `Parse Error` / `Failed to load
-script`, a Python `SyntaxError`, unittest `Ran 0 tests`, or go `no tests to
-run` / `[no test files]` with no package result. The refusal names the
-signature it saw. Unfocused validation keeps judging by exit status.
+script`, a Python `SyntaxError`, unittest `Ran 0 tests`, go `no tests to
+run` / `[no test files]` with no package result, or cargo `running 0 tests`
+with no target that ran a test. The refusal names the signature it saw. Output
+signatures are not read when pytest ran a test, so a `-v` pass whose test ids
+contain such words still verifies. A run that fails by its own status keeps
+that status; the signature is printed beside it. Unfocused validation keeps
+judging by exit status.
 Broad validation continues afterward; a pushed branch is preservation evidence,
 not proof that broad checks passed. Unfinished work is never a public PR
 (aegis-b3d9): the PR opens only when the job reports `done`. Branch checkpoints

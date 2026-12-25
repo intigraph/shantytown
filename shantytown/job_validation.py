@@ -124,6 +124,11 @@ _NO_TEST_SIGNATURES = (
     # so it refuses only when no package reported a result.
     ("go 'no test files'", re.compile(r"\[no test files\]"), re.compile(r"^(?:ok|FAIL)\s", re.M)),
     ("go 'no tests to run'", re.compile(r"\bno tests to run\b"), None),
+    # `cargo test <filter>` that matches nothing prints "running 0 tests" and
+    # "test result: ok. 0 passed" and exits 0; doc-test and empty targets print
+    # it beside targets that ran, so only a run where no target ran refuses.
+    ("cargo 'running 0 tests'", re.compile(r"^running 0 tests?$", re.M),
+     re.compile(r"^running [1-9]\d* tests?$", re.M)),
 )
 
 
@@ -134,6 +139,10 @@ def _no_test_signature(output, records):
             return "pytest exit 5 (no tests collected)"
     if records and not any(r["when"] == "call" for record in records for r in record["reports"]):
         return "pytest ran zero tests"
+    if records:
+        # pytest ran a test, so its output is its own: a -v run prints test ids,
+        # and this module's own ids name "Parse Error", which refused a pass.
+        return None
     for name, pattern, ran in _NO_TEST_SIGNATURES:
         match = pattern.search(output)
         if match and not (ran and ran.search(output)):
@@ -225,12 +234,15 @@ def _run_checks(command, checkout, scratch, *, ids=None, timeout=DEFAULT_TIMEOUT
     returncode = _run_bounded(command, cwd=checkout, env=env, timeout=timeout,
                               stage="the check command", transcript=transcript)
     records = [json.loads(path.read_text()) for path in receipts.glob("*.json")]
-    if transcript is not None:
-        signature = _no_test_signature("".join(transcript), records)
-        if signature:
-            raise Refused(f"focused validation refused: {signature}; the focused command ran no "
-                          "test, so it proves nothing about the change. Make the test load and run, "
-                          "then re-test")
+    signature = _no_test_signature("".join(transcript), records) if transcript is not None else None
+    if signature and returncode:
+        # The run failed by its own status, and that status is what it returns;
+        # the signature only says why.
+        print(f"focused validation: {signature}", file=sys.stderr)
+    elif signature:
+        raise Refused(f"focused validation refused: {signature}; the focused command ran no "
+                      "test, so it proves nothing about the change. Make the test load and run, "
+                      "then re-test")
     failures = {r["id"] for record in records for r in record["reports"] if r["outcome"] == "failed"}
     # A filtered base session may select nothing; coverage is proved across all
     # sessions below. Collection/internal errors never establish a test outcome.

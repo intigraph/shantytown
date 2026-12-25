@@ -385,6 +385,13 @@ NO_TEST_OUTPUT = [
                                'Ran 0 tests in 0.000s\n\nNO TESTS RAN'),
     ("go 'no test files'", '?   \texample.com/battle\t[no test files]'),
     ("go 'no tests to run'", 'testing: warning: no tests to run\nPASS\nok  \texample.com/battle\t0.002s'),
+    # `cargo test <filter>` whose filter matched nothing, in the unit, integration
+    # and doc-test targets alike.
+    ("cargo 'running 0 tests'",
+     '     Running unittests src/lib.rs (target/debug/deps/battle-1a2b)\n\nrunning 0 tests\n\n'
+     'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s\n\n'
+     '   Doc-tests battle\n\nrunning 0 tests\n\n'
+     'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'),
 ]
 
 
@@ -422,10 +429,10 @@ def test_focused_godot_parse_failure_is_refused_through_main(repo, monkeypatch, 
     assert published == [['st', 'agent', 'spawn', '--publish', '--head', git(repo, 'rev-parse', 'HEAD')]]
 
 
-def test_focused_pytest_that_collected_nothing_is_refused(repo):
-    # Exit 5 is red already; the refusal now says why.
-    with pytest.raises(Refused, match=r'pytest exit 5 \(no tests collected\)'):
-        validate(repo, pytest_command(), focused=True)
+def test_focused_pytest_that_collected_nothing_is_refused(repo, capfd):
+    # Exit 5 is red already and stays the run's own status; the note says why.
+    assert validate(repo, pytest_command(), focused=True) == 5
+    assert 'pytest exit 5 (no tests collected)' in capfd.readouterr().err
 
 
 def test_focused_pytest_hidden_exit_5_is_still_refused(repo):
@@ -452,7 +459,30 @@ def test_focused_runs_that_ran_tests_still_pass(repo, capfd):
     go = '?   \texample.com/assets\t[no test files]\nok  \texample.com/battle\t0.004s'
     assert validate(repo, printing(go), focused=True) == 0
     assert validate(repo, printing('All tests passed (3 assertions in 1 test case)'), focused=True) == 0
+    # cargo prints "running 0 tests" for its doc-tests beside a target that ran.
+    cargo = ('running 2 tests\ntest tests::wins ... ok\ntest tests::loses ... ok\n\n'
+             'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\n'
+             '   Doc-tests battle\n\nrunning 0 tests\n\n'
+             'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')
+    assert validate(repo, printing(cargo), focused=True) == 0
 
 
-def test_focused_failure_exit_status_is_kept(repo):
+def test_focused_verbose_pytest_pass_whose_ids_name_a_signature_still_passes(repo, capfd):
+    # `pytest -v` prints each test id, and this module's own ids name Godot's
+    # wording; a pass that prints them is still a pass.
+    commit_test(repo, 'import pytest\n\n'
+                      '@pytest.mark.parametrize("name", ["Parse Error", "Failed to load script"])\n'
+                      'def test_names(name):\n    pass\n')
+    assert validate(repo, [sys.executable, '-m', 'pytest', '-v', '-p', 'no:cacheprovider'], focused=True) == 0
+    out = capfd.readouterr().out
+    assert 'test_names[Parse Error] PASSED' in out
+    assert 'test_names[Failed to load script] PASSED' in out
+
+
+def test_focused_failure_exit_status_is_kept(repo, capfd):
     assert validate(repo, printing('1 failed', status=3), focused=True) == 3
+    # A failing run that also prints a signature keeps its own status, not the
+    # refusal's 2, and the signature is named beside it.
+    parse = 'SCRIPT ERROR: Parse Error: Unexpected "Indent" in class body.'
+    assert validate(repo, printing(parse, status=3), focused=True) == 3
+    assert "focused validation: Godot 'Parse Error'" in capfd.readouterr().err
