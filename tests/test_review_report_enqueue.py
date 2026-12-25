@@ -10,6 +10,8 @@ from test_job_review import job  # noqa: F401
 from test_review_enqueue import custody  # noqa: F401
 from shantytown import cli, config, ephemeral as eph, job_launch, review_enqueue
 
+LINUX_ONLY = pytest.mark.linux_only('enqueue custody on directory FDs')
+
 
 def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatch):
     root, directory, spec, q, message = custody
@@ -69,6 +71,7 @@ def test_disabled_or_unproved_report_cannot_call_action(custody, fault):
     assert not list(directory.glob('*.json'))
 
 
+@LINUX_ONLY
 def test_lost_action_reply_never_retries(custody):
     root, directory, spec, q, message = custody
     spec.update(controller_root=str(root.resolve()), controller_uid=review_enqueue.os.geteuid())

@@ -13,6 +13,11 @@ Where the transcripts are:
   jobs in the 2026-12 ledger).
 - claude jobs: ``~/.claude/projects/<encoded workspace>/*.jsonl``. Each job has
   its own workspace, so this directory is the job's alone.
+
+``counting_version`` on the record names how the totals were counted. Records
+without it (version 1) summed every Claude transcript line's usage, which counts
+one API message once per content block; version 2 counts each message once.
+Old records are left as written, so a reader must check the field.
 """
 from __future__ import annotations
 
@@ -136,9 +141,9 @@ def live_codex_turns(rec, root):
     return sum(counts) if counts and len(counts) <= MAX_SESSIONS and all(counts) else None
 
 
-def _sessions(rec: dict, home: Path, state_base: Path, root=None):
+def _sessions(rec: dict, home: Path, state_base: Path, root=None, transcript_roots=None):
     from .harness import get as harness_get
-    from .stats import _claude_project_dir
+    from .stats import _claude_project_dir, distinct_transcripts
     harness, workspace = rec.get("harness"), rec.get("workspace")
     if not workspace or harness not in ("claude", "codex"):
         raise LookupError(f"usage capture does not support harness {harness!r}")
@@ -147,19 +152,100 @@ def _sessions(rec: dict, home: Path, state_base: Path, root=None):
         for sid, model, path, turns in _codex_sessions(rec, state_base, root):
             yield sid, model, reader.read_usage(path), turns
     else:
-        base = home / ".claude" / "projects" / _claude_project_dir(str(workspace))
-        for path in sorted(base.glob("*.jsonl")):
-            yield path.stem, _claude_model(path), reader.read_usage(path), None
+        roots = transcript_roots or [home / ".claude" / "projects"]
+        project = _claude_project_dir(str(workspace))
+        paths = distinct_transcripts(path for base in roots
+                                     for path in sorted((Path(base) / project).glob("*.jsonl")))
+        yield from _claude_sessions(sorted(paths))
+
+
+def _claude_sessions(paths):
+    """Each API message counts once in the whole job, not once per file.
+
+    A resumed session starts a new transcript that carries the earlier
+    conversation's messages, ids and usage included, so the same message can
+    appear in two files of one job. It belongs to the oldest file holding it."""
+    from .harness import Usage, claude_message_usages, usage_from_messages
+    ordered = sorted(paths, key=_mtime_order)
+    # Read every file before deciding ownership: a request id seen alone in an
+    # older file may be tied to its message id only by a newer one.
+    aliases, read = {}, {}
+    for path in ordered:
+        try:
+            read[path] = claude_message_usages(path, aliases)
+        except OSError:
+            read[path] = None
+    owned, per_path = set(), {}
+    for path in ordered:
+        messages = read[path]
+        if messages is None:
+            per_path[path] = None
+            continue
+        # Line-position keys (no id) are per file and never shared. Keys that
+        # a later file tied together collapse here, the last record winning.
+        canonical = {}
+        for key, usage in messages.items():
+            key = aliases.get(key, key) if isinstance(key, str) else key
+            canonical.pop(key, None)
+            canonical[key] = usage
+        per_path[path] = (bool(messages), [usage for key, usage in canonical.items()
+                                           if key not in owned])
+        owned.update(key for key in canonical if not isinstance(key, tuple))
+    for path in paths:
+        read = per_path.get(path)
+        if read is None:
+            usage = None
+        else:
+            # A resumed copy whose every message an older file already holds
+            # observed usage: zero new tokens, not UNKNOWN.
+            had_usage, usages = read
+            usage = usage_from_messages(usages) or (Usage() if had_usage else None)
+        yield path.stem, _claude_model(path), usage, None
+
+
+def _mtime_order(path):
+    try:
+        return (path.stat().st_mtime_ns, path.name)
+    except OSError:
+        return (0, path.name)
+
+
+def counting_version(rec: dict) -> int | None:
+    """The counting a ledger record's usage totals were made with, for readers.
+
+    A record without ``usage.counting_version`` predates the field: for a Claude
+    job that is version 1, the line sum that counted each message once per
+    content block (1.4x to 2.9x high per job on the Mac's records, so no single
+    factor corrects it). Codex totals were never line sums, so an unversioned
+    Codex record counts as the current version. None when the record has no
+    usage dict at all."""
+    usage = rec.get("usage") if isinstance(rec, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    version = usage.get("counting_version")
+    if isinstance(version, int) and not isinstance(version, bool) and version >= 1:
+        return version
+    from .harness import USAGE_COUNTING_VERSION
+    harness = rec.get("harness") or usage.get("harness")
+    return 1 if harness == "claude" else USAGE_COUNTING_VERSION
+
+
+def comparable_totals(rec: dict) -> bool:
+    """True when the record's totals may be summed with what ``collect`` writes now."""
+    from .harness import USAGE_COUNTING_VERSION
+    return counting_version(rec) == USAGE_COUNTING_VERSION
 
 
 def collect(rec: dict, *, home: Path | None = None, state_base: Path | None = None,
-            now: float | None = None, root=None) -> dict:
+            now: float | None = None, root=None, transcript_roots=None) -> dict:
     home = Path(home) if home is not None else Path.home()
     state_base = Path(state_base) if state_base is not None else Path(
         os.environ.get("XDG_STATE_HOME", home / ".local" / "state"))
-    out = {"captured_at": time.time() if now is None else now, "harness": rec.get("harness")}
+    from .harness import USAGE_COUNTING_VERSION
+    out = {"captured_at": time.time() if now is None else now, "harness": rec.get("harness"),
+           "counting_version": USAGE_COUNTING_VERSION}
     try:
-        found = list(_sessions(rec, home, state_base, root))
+        found = list(_sessions(rec, home, state_base, root, transcript_roots))
     except (LookupError, OSError, ValueError) as error:
         return dict(out, state="unknown", reason=str(error)[:200])
     if not found:
@@ -190,6 +276,80 @@ def collect(rec: dict, *, home: Path | None = None, state_base: Path | None = No
     return dict(out, state="known" if not unknown else "partial",
                 sessions=sessions, totals=totals,
                 truncated=len(found) > MAX_SESSIONS)
+
+
+def _session_ids(usage):
+    return {s.get("id") for s in usage.get("sessions") or () if isinstance(s, dict)}
+
+
+def _recount_one(rec, *, home, state_base, now, root, transcript_roots):
+    """(status, new usage or None) for one ledger record; reads, never writes."""
+    from .harness import USAGE_COUNTING_VERSION
+    usage = rec.get("usage")
+    if not isinstance(usage, dict) or counting_version(rec) == USAGE_COUNTING_VERSION:
+        return "current", None
+    if usage.get("state") not in ("known", "partial") or not isinstance(usage.get("totals"), dict):
+        return "no_totals", None
+    new = collect(rec, home=home, state_base=state_base, now=now, root=root,
+                  transcript_roots=transcript_roots)
+    if new.get("state") == "unknown":
+        return "no_transcript", None
+    # Claude Code deletes transcripts after its cleanup period. A job whose
+    # older session file is gone would recount lower and look like a fix, so
+    # every session the first capture saw must still be there, in the same state.
+    if (not _session_ids(usage) <= _session_ids(new) or new.get("state") != usage.get("state")
+            or bool(new.get("truncated")) != bool(usage.get("truncated"))):
+        return "transcripts_changed", None
+    earlier = {"counting_version": counting_version(rec), "totals": usage["totals"],
+               "captured_at": usage.get("captured_at")}
+    return "recounted", dict(new, captured_at=usage.get("captured_at"), recounted_at=new["captured_at"],
+                             earlier_counting=earlier)
+
+
+def recount(root, *, apply: bool = False, home: Path | None = None,
+            state_base: Path | None = None, now: float | None = None,
+            transcript_roots=None) -> dict:
+    """Recount ledger records of an earlier counting from their transcripts.
+
+    Dry run unless ``apply``: every record is read and recounted, nothing is
+    written. With ``apply`` each recounted record keeps its first totals under
+    ``usage.earlier_counting`` and takes the current ``counting_version``, so a
+    second run finds nothing to do. A record whose transcripts are gone, or no
+    longer match what the first capture saw, is skipped and counted, never
+    guessed. Claude transcripts are read from every folder of
+    ``stats.claude_transcript_roots``, each session once. The transcripts are
+    read outside the ledger lock, as at an ending; the write re-reads the
+    record and keeps it if its usage changed meanwhile."""
+    from . import ephemeral
+    from .stats import claude_transcript_roots
+    now = time.time() if now is None else now
+    roots = claude_transcript_roots(home, transcript_roots)
+    counts = {k: 0 for k in ("current", "no_totals", "no_transcript", "transcripts_changed",
+                             "recounted", "raced")}
+    rows, before, after = [], 0, 0
+    for rec in ephemeral.records(root, include_archive=True):
+        if not isinstance(rec.get("name"), str):
+            continue
+        status, new = _recount_one(rec, home=home, state_base=state_base, now=now, root=root,
+                                   transcript_roots=roots)
+        if new is not None and apply:
+            with ephemeral.lock(root):
+                current = ephemeral.read(root, rec["name"])
+                if current is None or current.get("usage") != rec.get("usage"):
+                    status, new = "raced", None
+                else:
+                    ephemeral.write(root, dict(current, usage=new))
+        counts[status] += 1
+        if status in ("recounted", "no_transcript", "transcripts_changed", "raced"):
+            old = (rec["usage"].get("totals") or {}).get("total_tokens")
+            fresh = new["totals"]["total_tokens"] if new else None
+            rows.append({"name": rec["name"], "status": status,
+                         "old_total": old, "new_total": fresh})
+            if new is not None:
+                before += old or 0
+                after += fresh
+    return {"applied": apply, "records": rows, "counts": counts,
+            "recounted_old_total": before, "recounted_new_total": after}
 
 
 def _limit_reset(error):
@@ -251,3 +411,62 @@ def codex_usage_limit(rec, root):
     except (OSError, ValueError, RuntimeError, AttributeError, KeyError, TypeError):
         return None
     return None
+
+
+def _print_recount(ledger, tokens, out):
+    mode = "APPLIED" if ledger["applied"] else "DRY RUN (nothing written; --apply writes)"
+    print(f"usage recount: {mode}", file=out)
+    for row in ledger["records"]:
+        old, new = row["old_total"], row["new_total"]
+        ratio = f" {old / new:.2f}x" if old and new else ""
+        print(f"  ledger {row['name']}: {row['status']} total {old} -> "
+              f"{'UNKNOWN' if new is None else new}{ratio}", file=out)
+    counts = ledger["counts"]
+    print("ledger: " + ", ".join(f"{k} {v}" for k, v in counts.items())
+          + f"; recounted total {ledger['recounted_old_total']} -> {ledger['recounted_new_total']}",
+          file=out)
+    if tokens["store"] == "absent":
+        print("stats tokens: no store", file=out)
+        return
+    if tokens["store"] == "no_tokens_table":
+        print("stats tokens: no tokens table", file=out)
+        return
+    if tokens["missing_columns"]:
+        print("stats tokens: columns missing: would add "
+              + ", ".join(tokens["missing_columns"]), file=out)
+    for row in tokens["rows"]:
+        new = "UNKNOWN" if row["new"] is None else f"in {row['new'][0]} out {row['new'][1]}"
+        print(f"  tokens {row['session']} ({row['agent']}): {row['status']} "
+              f"in {row['old'][0]} out {row['old'][1]} -> {new}", file=out)
+    print("stats tokens: " + ", ".join(f"{k} {v}" for k, v in tokens["counts"].items()), file=out)
+
+
+def main(argv=None) -> int:
+    """`python -m shantytown.job_usage recount --root <shanty> [--apply] [--json]`."""
+    import argparse
+    import sys
+    from .stats import claude_transcript_roots, recount_tokens
+    parser = argparse.ArgumentParser(prog="shantytown.job_usage", description=recount.__doc__)
+    parser.add_argument("cmd", choices=["recount"])
+    parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--apply", action="store_true",
+                        help="write the recounted totals; without it nothing is written")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--transcript-root", action="append", type=Path, dest="transcript_roots",
+                        help="a folder shaped like ~/.claude/projects to read transcripts from;"
+                             " repeat for more (default: $SHANTY_CLAUDE_TRANSCRIPT_ROOTS,"
+                             " else ~/.claude/projects)")
+    args = parser.parse_args(argv)
+    now = time.time()
+    roots = claude_transcript_roots(None, args.transcript_roots)
+    ledger = recount(args.root, apply=args.apply, now=now, transcript_roots=roots)
+    tokens = recount_tokens(args.root, apply=args.apply, transcript_roots=roots)
+    if args.json:
+        print(json.dumps({"ledger": ledger, "stats_tokens": tokens}, sort_keys=True))
+    else:
+        _print_recount(ledger, tokens, sys.stdout)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -10,7 +10,9 @@ class PytestCustody(unittest.TestCase):
     def setUp(self):
         self.sandbox = tempfile.TemporaryDirectory()
         self.addCleanup(self.sandbox.cleanup)
-        self.home = Path(self.sandbox.name) / "home"
+        # Resolved: macOS hands out /var/folders/..., a link to /private/var, and
+        # the custody check rightly refuses any path that is not its own physical form.
+        self.home = Path(self.sandbox.name).resolve() / "home"
         self.home.mkdir()
         self.tmp = self.home / "short-tmp"
         self.tmp.mkdir(mode=0o700)

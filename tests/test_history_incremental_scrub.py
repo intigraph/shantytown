@@ -253,7 +253,8 @@ def test_one_refused_file_does_not_stop_the_other_sessions(archive, tmp_path):
 
 def test_worker_runs_the_hook_at_lower_priority(tmp_path):
     hook = tmp_path / "hook"
-    hook.write_text('#!/bin/sh\necho "nice=$(nice)"\n')
+    # Bare `nice` printing the niceness is GNU coreutils; BSD `nice` prints usage.
+    hook.write_text(f'#!/bin/sh\necho "nice=$({sys.executable} -c \'import os; print(os.nice(0))\')"\n')
     hook.chmod(0o700)
     subprocess.run([sys.executable, str(SCRIPTS / "history_worker.py"), str(tmp_path), str(hook)],
                    check=True, timeout=10)

@@ -6,7 +6,10 @@ import pytest
 
 from shantytown.tmux import Tmux
 
+LINUX_ONLY = pytest.mark.linux_only('/proc process start time and boot_id')
 
+
+@LINUX_ONLY
 def test_process_start_and_pid_are_bound_even_when_argv_and_tmux_birth_match(monkeypatch):
     panes = Tmux(socket='test-only')
     monkeypatch.setattr(panes, '_runtime_process', lambda _: ('123', 'codex --fixture'))

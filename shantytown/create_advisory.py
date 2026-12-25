@@ -158,9 +158,12 @@ def advise(request):
     finally:
         if process:
             # Kill the process GROUP, including br and the stdio MCP server.
+            # macOS answers EPERM, not ESRCH, when the group's only members are
+            # unreaped zombies; both mean nothing is left to kill (as in
+            # tmux._kill_tree).
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             process.wait()
     warning = record(result, request, started)

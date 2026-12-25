@@ -80,6 +80,24 @@ def test_unconfigured_is_skip_not_no_match(agent, monkeypatch):
     assert row['latency_ms'] < 2000
 
 
+def test_dead_group_answering_eperm_is_already_gone(agent, monkeypatch):
+    """macOS gives EPERM, not ESRCH, for a group left with only unreaped zombies."""
+    monkeypatch.delenv('SHANTY_CREATE_JEV_COMMAND', raising=False)
+    killpg, calls = os.killpg, []
+
+    def macos_killpg(pgid, sig):
+        calls.append(pgid)
+        try:
+            killpg(pgid, sig)
+        except ProcessLookupError:
+            raise PermissionError(1, 'Operation not permitted') from None
+
+    monkeypatch.setattr(a.os, 'killpg', macos_killpg)
+    assert a.advise(dict(title='foo')).startswith('advisory skipped:')
+    assert len(calls) == 1
+    assert json.loads(agent.read_text())['outcome'] == 'skipped'
+
+
 @pytest.mark.parametrize('stat_error', [None, FileNotFoundError, ProcessLookupError])
 def test_hung_worker_and_descendant_are_killed(agent, monkeypatch, tmp_path, stat_error):
     original = subprocess.Popen
@@ -141,7 +159,8 @@ def test_hung_worker_and_descendant_are_killed(agent, monkeypatch, tmp_path, sta
         for child in children:
             try:
                 killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            # macOS: EPERM while the killed descendant is an unreaped zombie.
+            except (ProcessLookupError, PermissionError):
                 pass
             child.wait(timeout=5)
             for stream in (child.stdin, child.stdout):

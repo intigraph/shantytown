@@ -35,6 +35,11 @@ client bytes, not browser CPU or server output: a single tool operation lasting
 longer than this interval is also terminated. The client must reconnect/restart
 its MCP server after timeout. Choose the interval with that constraint in mind.
 
+systemd keeps the drop-in of a pane scope after the pane is gone. Before st adds
+one, it removes those whose scope no longer exists, and keeps every other file.
+Thousands of dead drop-ins make each `systemctl --user list-unit-files` hold the
+user manager for seconds, and new panes then wait for their scope.
+
 To disable future launches, remove an agent from the cohort and reprovision it.
 Existing wrappers retain their limits until they exit. Runtime delegation and
 empty `st-runtime` disappear with the pane scope/reboot; do not move a running

@@ -55,8 +55,37 @@ def install_metadata(path):
         f.name in EGG_INFO_FILES and f.is_file() and not f.is_symlink() for f in files)
 
 
-def inspect_tree(tree, rec, run=event_cleanup.git):
-    """Prove the primary checkout, HEAD and owned kit stashes together."""
+def under_derived(tree, rel, folders):
+    """True when `rel` is known build output, or lies in one of `folders` (the
+    folders git listed as ignored) that is. A cache that carries its own
+    `.gitignore` of `*` (pytest writes one into .pytest_cache/) is listed by
+    git folder first and then file by file, and the files' own names are not
+    cache names: an ended tree that held nothing else was kept for ever. Only
+    a listed folder counts, so a tracked `book/` source folder beside its
+    book.toml never releases what lies in it."""
+    if event_cleanup.derived(Path(tree) / rel):
+        return True
+    for folder in folders:
+        path = Path(tree) / folder
+        if (rel.startswith(folder + '/') and event_cleanup.derived(path)
+                and event_cleanup.real_directory(path)):
+            return True
+    return False
+
+
+# Kit files proven by a hash that only the job record holds. A refused launch
+# left a tree with .claude/settings.local.json and no record, and the sweep
+# kept it for ever under a reason that pointed at build debris.
+OPERATOR_DECISION = 'operator decision: no job record proves st wrote '
+
+
+def inspect_tree(tree, rec, run=event_cleanup.git, *, orphan=False):
+    """Prove the primary checkout, HEAD and owned kit stashes together.
+
+    For an orphan (no job record at all) the kit files proven by a recorded
+    hash, such as the settings st writes at launch, cannot be proven; they are
+    never removed on a guess. When everything else is proven the tree is named
+    for an operator decision instead of being kept under another reason."""
     def git(*args):
         result = run('-C', tree, *args)
         if result.returncode:
@@ -110,8 +139,12 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
         if rel == TOOLING_RECEIPT:
             return _tooling_receipt_proven(tree)
         want = hashes.get(rel)
+        if orphan and rel in hashes and not want:
+            undecided.append(rel)
+            return True
         return bool(want) and not path.is_symlink() and hashlib.sha256(path.read_bytes()).hexdigest() == want
 
+    undecided = []
     runtime = {'.work'} | RUNTIME_DIRS  # Mutable provisioning receipts and runtime hook ledgers.
     extra = git('ls-files', '--others', '--exclude-standard', '-z')
     for rel in extra.split('\0'):
@@ -122,9 +155,10 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
     # .mcp.json/.shantytown-tooling.json/.work alone). The same proof applies,
     # file by file; anything else ignored keeps the tree unless event_cleanup.derived.
     ignored = git('ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z')
+    folders = [entry.rstrip('/') for entry in ignored.split('\0') if entry.endswith('/')]
     for entry in ignored.split('\0'):
         rel = entry.rstrip('/')
-        if (not rel or event_cleanup.derived(tree / rel) or install_metadata(tree / rel)
+        if (not rel or under_derived(tree, rel, folders) or install_metadata(tree / rel)
                 or rel.split('/')[0] in runtime):
             continue
         files = git('ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', entry)
@@ -136,6 +170,8 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
         raise ValueError('git proof unavailable: fetch')
     if not event_cleanup.remote_contains(tree, run, 'origin', head):
         raise ValueError('HEAD not contained in a verified origin branch')
+    if undecided:
+        raise ValueError(OPERATOR_DECISION + ', '.join(sorted(undecided)))
     return primary, head, stashes
 
 
@@ -206,7 +242,52 @@ def _settle(root, name, orphan, teardown=None):
         current.pop('worktree_reaping', None)
         if teardown:
             current.setdefault('worktree_teardowns', []).append(teardown)
+            current['worktree_sweep'] = dict(workspace=teardown['workspace'],
+                                             result=teardown['result'], at=time.time())
         eph.write(root, current)
+
+
+def _note_kept(root, name, tree, result):
+    """Record the sweep's latest word on a tree it kept.
+
+    Only the end-of-job text and a removal were stored, so `st agent spawn
+    --list` went on saying "kept ... process state unknown" for a tree the
+    sweep had kept for a different reason ever since. One entry per job,
+    replaced, and written only when the reason changes."""
+    from . import ephemeral as eph
+    with eph.lock(root):
+        current = eph.read(root, name)
+        if current is None or current.get('state') != eph.DONE:
+            return
+        last = current.get('worktree_sweep') or {}
+        if last.get('workspace') == str(tree) and last.get('result') == result:
+            return
+        current['worktree_sweep'] = dict(workspace=str(tree), result=result, at=time.time())
+        eph.write(root, current)
+
+
+# Orphans the sweep named for an operator decision. They have no job record,
+# so `st agent spawn --list` had nothing to show them by: they stayed silent.
+DECISIONS = 'orphan-decisions.json'
+
+
+def operator_decisions(root) -> dict:
+    """Tree path -> reason for each orphan awaiting an operator; unreadable is empty."""
+    import json
+    try:
+        data = json.loads((Path(root) / 'cleanup' / DECISIONS).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def render_operator_decisions(root) -> list[str]:
+    """Lines for `st agent spawn --list`: one per orphan tree still on disk."""
+    return [f"{Path(path).name:<20} orphan  no job record · worktree kept ({reason}) · {path}"
+            for path, reason in sorted(operator_decisions(root).items())
+            if Path(path).exists()]
 
 
 # Attempt times replace the rotation cursor so a small pool of held trees
@@ -261,6 +342,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
     # Never tried first, then least recently tried: a held tree goes to the back.
     trees.sort(key=lambda tree: tried.get(str(tree), float('-inf')))
     attempts = {}
+    decided = {}  # orphan tree -> operator-decision reason, or None once it is not one
     # The budget starts after the brief state read: waiting on another lock
     # holder is not work, and must not spend this pass's trees.
     deadline = clock() + budget_s
@@ -306,10 +388,10 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             if refusal:
                 raise ValueError(refusal)
             from .stash_retention import retain_stashes
-            proof = inspect_tree(tree, rec)
+            proof = inspect_tree(tree, rec, orphan=orphan)
             primary, _, stashes = proof
-            if event_cleanup.in_use(tree) is not False:
-                raise ValueError('worktree in use or process state unknown')
+            if (use := event_cleanup.in_use(tree)) is not False:
+                raise ValueError('worktree in use' if use else 'worktree process state unknown')
             if dry_run:
                 suffix = '; retain kit-only stash bundle' if stashes else ''
                 out.append(label + ': would remove (unchanged and landed' + suffix + ')')
@@ -320,10 +402,10 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             # force is needed solely for the accepted projected job kit.
             # A pass shares its fetch, but a branch can disappear between
             # trees. Recheck the advertised tip even on a cached fetch.
-            if inspect_tree(tree, rec) != proof or event_cleanup.in_use(tree) is not False:
+            if inspect_tree(tree, rec, orphan=orphan) != proof or event_cleanup.in_use(tree) is not False:
                 raise ValueError('worktree changed or in use')
             bundle = retain_stashes(root, tree, stashes)
-            if stashes and (inspect_tree(tree, rec) != proof
+            if stashes and (inspect_tree(tree, rec, orphan=orphan) != proof
                             or event_cleanup.in_use(tree) is not False):
                 raise ValueError('worktree or stash changed after retention')
             refusal = guard(root, tree.name, tree, run=event_cleanup.git, rec=rec, attempt_rescue=False)
@@ -335,6 +417,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             retire(root, tree.name, tree)
             pruned = event_cleanup.git('-C', primary, 'worktree', 'prune')
             claimed = False
+            decided[str(tree)] = None
             line = label + (': removed; prune unproved' if pruned.returncode else
                             ': removed' + (f'; stash bundle {bundle}' if bundle else ''))
             try:
@@ -344,7 +427,16 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                 line += f'; ledger not updated ({error})'
             out.append(line)
         except (*eph._RECORD_ERRORS, subprocess.SubprocessError) as error:
-            out.append(label + ': kept (' + str(error) + ')')
+            kept = 'kept (' + str(error) + ')'
+            out.append(label + ': ' + kept)
+            if not dry_run:
+                if orphan:
+                    decided[str(tree)] = str(error) if str(error).startswith(OPERATOR_DECISION) else None
+                else:
+                    try:
+                        _note_kept(root, tree.name, tree, kept)
+                    except eph._RECORD_ERRORS as note_error:
+                        out.append(label + f': sweep result not recorded ({note_error})')
         finally:
             if claimed:
                 try:
@@ -361,6 +453,16 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                     merged[path] = max(at, merged.get(path, at))
                 _save_sweep_state(root, {path: at for path, at in merged.items()
                                          if Path(path).exists()})
+                if decided or (Path(root) / 'cleanup' / DECISIONS).exists():
+                    from .workspace_preservation import _save
+                    named = operator_decisions(root)
+                    for path, reason in decided.items():
+                        if reason is None:
+                            named.pop(path, None)
+                        else:
+                            named[path] = reason
+                    _save(Path(root) / 'cleanup' / DECISIONS,
+                          {path: why for path, why in named.items() if Path(path).exists()})
         except OSError as error:
             out.append(f'job worktree sweep state not saved ({type(error).__name__}); '
                        'attempt times may be stale next pass')

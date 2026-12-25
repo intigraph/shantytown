@@ -33,6 +33,7 @@ import sys
 import time
 
 from shantytown import provision, stats
+from shantytown.harness import USAGE_COUNTING_VERSION
 from shantytown.runtime import _capture_cmd
 
 
@@ -111,12 +112,15 @@ def _store(tmp_path, *, ev_age_h, tok_age_h=None, agent="tim"):
     now = time.time()
     db = sqlite3.connect(tmp_path / "stats.sqlite")
     db.executescript(stats._SCHEMA)
+    db.execute("ALTER TABLE tokens ADD COLUMN counting_version INTEGER")
     db.execute("INSERT INTO events(ts, agent, kind, session) VALUES (?,?,?,?)",
                (now - ev_age_h * 3600, agent, "tool", "s1"))
     if tok_age_h is not None:
+        # A row the current capture wrote; rows of the earlier counting are
+        # left out of the sums (tests/test_usage_recount.py).
         db.execute("INSERT INTO tokens(session, agent, input_toks, output_toks,"
-                   " updated) VALUES (?,?,?,?,?)",
-                   ("s1", agent, 5, 500, now - tok_age_h * 3600))
+                   " updated, counting_version) VALUES (?,?,?,?,?,?)",
+                   ("s1", agent, 5, 500, now - tok_age_h * 3600, USAGE_COUNTING_VERSION))
     db.commit()
     db.close()
     return now
@@ -164,10 +168,12 @@ def test_a_measured_ZERO_still_prints_as_zero(tmp_path):
     now = time.time()
     db = sqlite3.connect(tmp_path / "stats.sqlite")
     db.executescript(stats._SCHEMA)
+    db.execute("ALTER TABLE tokens ADD COLUMN counting_version INTEGER")
     db.execute("INSERT INTO events(ts, agent, kind, session) VALUES (?,?,?,?)",
                (now - 3600, "tim", "tool", "s1"))
     db.execute("INSERT INTO tokens(session, agent, input_toks, output_toks,"
-               " updated) VALUES (?,?,?,?,?)", ("s1", "tim", 0, 0, now - 3600))
+               " updated, counting_version) VALUES (?,?,?,?,?,?)",
+               ("s1", "tim", 0, 0, now - 3600, USAGE_COUNTING_VERSION))
     db.commit(); db.close()
     out = _report(tmp_path)
     assert "tokens_in=0 tokens_out=0" in out, out

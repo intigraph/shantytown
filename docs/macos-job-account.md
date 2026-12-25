@@ -102,13 +102,49 @@ digest.
 The check prints one PASS, FAIL or SKIP line per fact and exits 0 only when
 nothing failed. Anything it cannot establish counts as a FAIL. It checks the
 account attributes and the root-owned chain. It checks that the job user has
-no admin rights, no extra groups and no sudo rights beyond `submit`. Running
+no admin rights, no direct group memberships, no group it cannot explain (see
+[groups every local account is in](#groups-every-local-account-is-in)) and no
+sudo rights beyond `submit`. Running
 as the job user, it then tries to read or enter the operator's home and the
 controller's home: `.ssh` and every key in it, `.claude`, `.claude.json`,
 `.config` (including `shantytown`, `quipu` and `gh`), `.netrc`,
 `.git-credentials`, `~/Library/Keychains`, and each `--target`. A positive
 control first proves that the job user can write its own home. Without it,
 each "denied" result could just mean the probe runner was broken.
+
+### Groups every local account is in
+
+`id -G` for a correctly isolated job user still lists more than its private
+group. Every local account is in `everyone` (12) and `localaccounts` (61), and
+macOS nests those two groups into others. Two show up on a typical Mac:
+
+- `com.apple.sharepoint.group.N` (GID 701 or near it, named after a user's
+  Public Folder): File Sharing makes one of these for each shared folder and
+  nests `everyone` in it, so every account may reach that share.
+- `_lpoperator` (GID 100, "Print Operator"): the printing system's operator
+  group, which may manage print queues. It nests `localaccounts` (and
+  `_lpadmin`).
+
+The check tells two kinds of membership apart. A **direct** one is the job
+user's name in a group's `GroupMembership` or its UUID in `GroupMembers`, in
+any group. That is always a FAIL. An **implied** one is a group the user is in
+only because the group nests `everyone` or `localaccounts`. The check prints
+each implied group on a `NOTE` line with its name, GID, `RealName` and the
+group it nests. It passes the group only if a second probe shows that no
+protected path carries an ACL entry for it (`ls -lde`, by name or by UUID).
+The read probes above already show that the group gives no read on those
+paths. A group that is neither direct nor implied, a GID that no group record
+names, and a record the check cannot read are FAILs.
+
+To have no implied groups at all, remove the nesting instead:
+
+- Stop sharing the Public Folder: in System Settings, General, Sharing, File
+  Sharing, remove it from the shared folders, or turn File Sharing off. Run
+  the check again and the sharepoint group should be gone from its output.
+- `_lpoperator` nests `localaccounts` so that local users can manage print
+  jobs. Removing that (`sudo dseditgroup -o edit -d localaccounts -t group
+  _lpoperator`) changes printing for every local account, so it is the
+  operator's decision, not the job account's.
 
 Readiness stays false until the check passes. After that, the operator sets
 `ephemeral.unattended_uid_ready = true` in the controller's configuration.
