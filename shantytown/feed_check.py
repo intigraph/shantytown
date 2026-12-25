@@ -926,6 +926,15 @@ def gate_inputs(root, reg, panes, runtime, me: str | None = None, admits=None,
     return sorted(targets) if ok else free, ok, held
 
 
+def pool_inputs(root, reg, ready_beads):
+    """(ready items, HELD-BY-GOVERNOR items) for a job pool.
+
+    gate_inputs' filters without a worker in them: a pool slot starts work
+    whether or not a crew agent is free, so none is looked for and no pane read."""
+    ready_beads = startable_here(root, reg, ready_beads)
+    return throttle(dispatchable(set(), ready_beads), ready_beads, governor_admits(root))
+
+
 def _br_tracker(root, reg):
     """The deployment's BrTracker, or None if this deployment is not on br.
 

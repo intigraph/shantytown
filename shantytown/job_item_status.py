@@ -129,6 +129,20 @@ def owns(rec) -> bool:
     return bool(step) and step.get("state") != "unsupported"
 
 
+def settled_status(rec) -> tuple[str, float] | None:
+    """(the item's status when this job's ending was settled, when), or None.
+
+    The other half of the reasons _settle() writes. A board that shows another
+    status later was changed by someone else: that is how a reopened item is told
+    from one whose finished job still speaks for it."""
+    step = ((rec or {}).get("item_status") or {}).get("settle") or {}
+    found = re.match(r"status (\w+)", str(step.get("reason") or ""))
+    at = step.get("attempted_at")
+    if step.get("state") not in ("done", "left") or not found or type(at) not in (int, float):
+        return None
+    return found[1], at
+
+
 def before(rec) -> dict:
     """The status and owner that this job's claim replaced."""
     return ((rec.get("item_status") or {}).get("claim") or {}).get("before") or UNOWNED

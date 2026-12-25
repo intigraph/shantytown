@@ -1956,7 +1956,8 @@ def settle(root, tid: str) -> None:
         pass
 
 
-def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
+def give_back(root, ticket: dict, *, not_before: float | None = None,
+              account_wait: tuple[str, str] | None = None) -> bool:
     """Return a claim that launched nothing. Caller holds lock().
 
     The caller, here or on another host, holds the only other copy, so a ticket
@@ -1965,7 +1966,7 @@ def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
     replaced returns nothing: queueing it would launch the work twice."""
     tid, since = ticket["id"], ticket.get("claimed_at") or 0
     if owns_claim(root, ticket):
-        release(root, tid, not_before=not_before)
+        release(root, tid, not_before=not_before, account_wait=account_wait)
         return True
     if (_ticket_path(root, tid).exists() or (removed_dir(root) / f"{tid}.json").exists()
             or (queue_dir(root) / "dropped" / f"{tid}.json").exists()
@@ -1977,7 +1978,7 @@ def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
             or unreadable_since(root, since)):
         return False
     _put(root, ticket)
-    release(root, tid, not_before=not_before)
+    release(root, tid, not_before=not_before, account_wait=account_wait)
     return True
 
 
@@ -2050,19 +2051,28 @@ def unreadable_tickets(root) -> list[str]:
     return sorted(out)
 
 
+def account_waiting(harness: str, why: str) -> dict:
+    """The ticket field that says an account had no room for it, and when."""
+    return {"account_wait": {"harness": harness, "why": why, "at": time.time()}}
+
+
 def release(root, tid: str, *, recovered: bool = False,
-            not_before: float | None = None) -> None:
+            not_before: float | None = None,
+            account_wait: tuple[str, str] | None = None) -> None:
     """Back to queued, keeping its age: the claimer found no slot after all.
     `recovered` counts a dead claimer, which claim_next() tolerates only once.
     `not_before` (a busy merge lane's spacing end) keeps the drain from
-    claiming it again before then."""
+    claiming it again before then. `account_wait` (harness, why) records that no
+    account had room: the stop gate took such a ticket for one about to launch."""
     t = read_ticket(root, tid)
     if t is not None:
+        t.pop("account_wait", None)
         t.pop("claim_id", None)
         t.pop("unknown", None)
         n = (t.get("recoveries") or 0) + (1 if recovered else 0)
         _put(root, dict(t, state=QUEUED, claimed_by=None, claimed_at=None, recoveries=n,
-                        not_before=not_before))
+                        not_before=not_before,
+                        **(account_waiting(*account_wait) if account_wait else {})))
 
 
 def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:

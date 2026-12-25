@@ -4005,8 +4005,12 @@ def test_account_capacity_queues_and_release_starts_priority_once(store, monkeyp
     assert 'queued #1' in capsys.readouterr().out
     assert not launched
     assert [t['item'] for t in eph.tickets(root)] == ['it-b', 'it-a', 'it-c']
+    # The ticket says what it waits for, or a stop takes it for one about to start.
+    waiting = eph.tickets(root)[0]['account_wait']
+    assert waiting['why'] == 'account cap codex 4/4'
     # A capacity wait during a drain preserves the ticket and terminates the pass.
     assert _st(root, '--drain') == cli.OK
+    assert eph.tickets(root)[0]['account_wait']['at'] > waiting['at']
     assert len(eph.tickets(root)) == 3 and not eph.dropped(root, NOW)
     full[0] = False
     monkeypatch.setattr(eph, 'kick_drain', lambda r: _st(r, '--drain'))

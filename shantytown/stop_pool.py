@@ -1,0 +1,165 @@
+"""The job pool as one administrator stop reads it.
+
+# arming: library; stop_policy is the caller.
+
+Where a deployment runs a job pool, ready work is started by the pool and its
+queue, so a free crew agent is no reason to block a stop. What is left to ask is
+whether a slot is free that nothing queued will take. Both halves were read too
+simply: every queued ticket counted as taking a slot, also one that waits for an
+account or for another job to end, and the gate let the administrator stop
+beside a slot that stayed empty.
+
+Local reads only: a Stop hook fires every turn. A pool that cannot be read is
+UNKNOWN, which is said and never blocks.
+"""
+from __future__ import annotations
+
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+
+from . import ephemeral as eph
+
+NO_SLOT = "without a free slot"
+NOT_DUE = "not due yet"
+NO_ACCOUNT = "waiting for an account"
+AT_LIMIT = "over a harness or job limit"
+LOST = "launch UNKNOWN"
+ALERT = "waiting for its alert check"
+
+
+@dataclass(frozen=True)
+class Pool:
+    size: int = 0
+    used: int = 0
+    queued: int = 0             # tickets that have no job yet
+    launchable: int = 0         # of those, how many can take a slot now
+    waiting: dict = field(default_factory=dict)     # why the others cannot -> count
+    hold: str = ""              # why no job can start here, whatever the slots
+    recruits: bool = False
+    unknown: str = ""
+
+    @property
+    def free(self) -> int:
+        return 0 if self.unknown or self.hold else max(0, self.size - self.used)
+
+    @property
+    def startable(self) -> int:
+        """Free slots that stay empty unless the administrator starts something."""
+        return 0 if self.recruits or self.launchable else self.free
+
+    def stuck(self) -> str:
+        """The queued tickets that leave a free slot empty, and why, or ''."""
+        if not self.waiting:
+            return ""
+        why = ", ".join(f"{n} {reason}" for reason, n in sorted(self.waiting.items()))
+        return f"{sum(self.waiting.values())} queued ticket(s) cannot launch now ({why})"
+
+    def note(self) -> str:
+        """The one line an allowed stop says about the pool, or ''."""
+        if self.unknown:
+            return (f"Job pool UNKNOWN ({self.unknown}): not blocking over slots that "
+                    "were not read.")
+        if self.hold:
+            return f"Job pool takes no new job now ({self.hold}); {self.queued} ticket(s) queued."
+        if not self.free:
+            return (f"Job pool full: {self.used} of {self.size} slot(s) in use, "
+                    f"{self.queued} ticket(s) queued.")
+        if self.launchable:
+            return (f"Job pool has {self.free} free slot(s) and {self.queued} ticket(s) queued, "
+                    f"{self.launchable} can launch now.")
+        if self.recruits:
+            return f"Job pool has {self.free} free slot(s) and recruits its own work."
+        return f"Job pool has {self.free} free slot(s); {self.stuck()}." if self.waiting else ""
+
+
+def launch_gate(root, cfg) -> str:
+    """Why spawn would refuse every job on this host, or ''. Spawn's own two
+    gates: a slot that no job may launch into must not block a stop."""
+    from .cli import _spawn_administrator
+    from .files import FilesRegistry
+    administrator, dangerous = _spawn_administrator(FilesRegistry(root / "crew"), cfg)
+    if not administrator:
+        return "this host has no administrator card"
+    policy = cfg.ephemeral
+    unattended = dangerous if policy.unattended is None else policy.unattended
+    if unattended and not policy.unattended_uid_ready:
+        return "unattended jobs have no ready account"
+    return ""
+
+
+def _account_waits(tickets, jobs) -> set:
+    """Harnesses whose account had no room when the drain last tried a ticket.
+
+    A drain skips the rest of that harness, so one ticket speaks for them all.
+    A job started there since proves that there is room again."""
+    waits: dict = {}
+    for t in tickets:
+        if isinstance(wait := t.get("account_wait"), dict):
+            waits[wait["harness"]] = max(wait["at"], waits.get(wait["harness"], 0))
+    return {h for h, at in waits.items()
+            if not any(j.get("harness") == h and (j.get("spawned_at") or 0) > at for j in jobs)}
+
+
+def queue(root, jobs, policy, now) -> tuple[int, int, dict]:
+    """(tickets without a job, how many can take a slot now, {why not: count}).
+
+    A claimed ticket whose job record is not written yet takes a slot; one with a
+    record is already among the jobs. What only the launch itself finds out, such
+    as a closed item, is not known here and counts as launchable. Raises when a
+    ticket cannot be read."""
+    from .investigate_alert import alert_ticket
+    tickets = eph.tickets(root, strict=True)
+    eph.release_usage_holds(tickets, jobs, now)      # in this copy; the drain writes it
+    no_account = _account_waits(tickets, jobs)
+    routes = eph.routing(policy)
+    routes["harness_caps"].update(dict.fromkeys(no_account, 0))
+    claimed = [t for t in tickets if t.get("state") == eph.CLAIMED
+               and eph.claim_record(t, jobs) is None]
+    starting = [t for t in claimed if not t.get("unknown")]
+    running = [*eph.live_jobs(jobs), *starting]
+    full = len(eph.slot_holders(running)) >= policy.max_agents
+    waiting: Counter = Counter()
+    if lost := len(claimed) - len(starting):
+        waiting[LOST] = lost
+    launchable, queued = len(starting), len(claimed)
+    for t in tickets:
+        if t.get("state", eph.QUEUED) != eph.QUEUED:
+            continue
+        queued += 1
+        if alert_ticket(t):
+            waiting[ALERT] += 1
+        elif (t.get("not_before") or 0) > now:
+            waiting[NOT_DUE] += 1
+        elif eph.route([dict(t, state=eph.QUEUED)], running, **routes):
+            launchable += 1
+        elif full:
+            waiting[NO_SLOT] += 1
+        else:
+            waiting[NO_ACCOUNT if t.get("harness") in no_account else AT_LIMIT] += 1
+    return queued, launchable, dict(waiting)
+
+
+def read(root, cfg, error, *, now=None) -> Pool | None:
+    """The pool of this deployment, or None where it declares none."""
+    from . import disk, host_admission, job_first
+    if error:
+        return Pool(unknown="the configuration is unreadable")
+    if not job_first.pool(root):
+        return None
+    now = time.time() if now is None else now
+    try:
+        for directory in (eph.ledger_dir(root), eph.queue_dir(root)):
+            eph._listed(directory, lambda name: False)      # a refused listing raises
+        jobs = eph.records(root, strict=True)
+        state = eph.pool_state(root)
+        policy = eph.pooled(cfg.ephemeral, state)
+        used = len(eph.slot_holders(eph.live_jobs(jobs)))
+        queued, launchable, waiting = queue(root, jobs, policy, now)
+        hold = launch_gate(root, cfg) or eph.pool_refusal(state)
+        if not hold and used < policy.max_agents:
+            hold = disk.read(policy, root).refusal() or host_admission.read(cfg).refusal
+    except Exception as exc:  # noqa: BLE001 - UNKNOWN is the answer, and it is said
+        return Pool(unknown=type(exc).__name__)
+    return Pool(size=policy.max_agents, used=used, queued=queued, launchable=launchable,
+                waiting=waiting, hold=hold, recruits=bool(policy.recruit))

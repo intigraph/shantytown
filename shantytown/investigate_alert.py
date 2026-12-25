@@ -214,7 +214,7 @@ def _intent_bytes(ticket, keeper, graph):
     # the board: another board can reuse the same item ID.
     frozen = {k: v for k, v in ticket.items()
               if k not in ('state', 'claimed_by', 'claimed_at', 'claim_id', 'recoveries', 'not_before',
-                           'alert_checked_at', 'unknown')}
+                           'alert_checked_at', 'unknown', 'account_wait')}
     return json.dumps(dict(version=2, keeper=keeper, graph=graph, ticket=frozen),
                       sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
 

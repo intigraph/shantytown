@@ -582,6 +582,6 @@ def test_gather_reads_the_recruit_switch(tmp_path, monkeypatch):
         inp = sp.gather(tmp_path, "hammond", reg=_Reg(), panes=object(),
                         runtime=object(), events=_Events(), p0_reader=reader)
         seen[expected] = (inp.capacity.pool_recruits, sp.decide(inp).by)
-    assert seen[True] == (True, sp.BY_NOTHING)
+    assert seen[True] == (True, sp.BY_POOL)
     # Off (the default), the slots are the administrator's to fill again.
     assert seen[False] == (False, sp.BY_P0_PLATE)

@@ -206,7 +206,7 @@ def test_the_measured_stop_replayed_does_not_block(tmp_path, monkeypatch):
     assert not sp.decide(inp).block
 
 
-# --- rank 2 (Rule Zero): same holdings, bounded text, a lead's own worker -----
+# --- rank 2 (Rule Zero): same holdings, bounded text ---------------------------
 
 def _rule_zero(monkeypatch, ready, *, free=("lex",)):
     from shantytown import feed_check as feed_mod
@@ -214,14 +214,6 @@ def _rule_zero(monkeypatch, ready, *, free=("lex",)):
     monkeypatch.setattr(feed_mod, "gate_inputs",
                         lambda *a, **k: (list(free), list(ready), []))
     monkeypatch.setattr(feed_mod, "governor_admits", lambda root: None)
-
-
-class _LeadReg(_Reg):
-    def get(self, n):
-        from shantytown.protocols import Agent
-        if n == "lex":
-            return Agent(name=n, role="worker", pane="p", reports_to="claire")
-        return super().get(n)
 
 
 def _rule_zero_gather(root, reg=None):
@@ -348,15 +340,3 @@ def test_rule_zero_leaves_out_items_a_job_or_report_holds(tmp_path, monkeypatch)
     _rule_zero(monkeypatch, [("aegis-1", "t1"), ("aegis-3", "t3")])
     v = sp.decide(_rule_zero_gather(tmp_path))
     assert v.block and "1 dispatchable item(s) (aegis-3)" in v.reason
-
-
-def test_full_pool_leaves_another_leads_worker_to_that_lead(tmp_path, monkeypatch):
-    monkeypatch.setattr(sp.job_first, "pool", lambda root: True)
-    _slots(monkeypatch, 0)
-    _rule_zero(monkeypatch, [("aegis-3", "t3")])
-    inp = _rule_zero_gather(tmp_path, _LeadReg())
-    assert inp.free_feedable == [] and not sp.decide(inp).block
-    # With a free slot and an empty queue the rank still fires.
-    _slots(monkeypatch, 1)
-    v = sp.decide(_rule_zero_gather(tmp_path, _LeadReg()))
-    assert v.block and v.by == sp.BY_RULE_ZERO

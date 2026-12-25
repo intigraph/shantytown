@@ -184,7 +184,8 @@ def test_prioritize_starts_a_job_instead_of_continuing_the_agent():
 
 
 def _policy_texts(pool):
-    base = dict(me="boss", role="administrator", job_pool=pool)
+    base = dict(me="boss", role="administrator",
+                pool=stop_policy.stop_pool.Pool(size=1) if pool else None)
     zero = stop_policy.decide(stop_policy.Inputs(
         free_feedable=["ana"], dispatchable=2, **base))
     p0 = stop_policy.decide(stop_policy.Inputs(
