@@ -735,7 +735,11 @@ class Dispatcher:
                 warning = 'cycle advice UNKNOWN (' + type(error).__name__ + ')'
         from .task_order import instruction
         text = f"Work is on your hook: {item_id} — {item.title}"
-        text += " — " + instruction(item_id)
+        # A dispatch to standing crew names the job route first; begin-task is
+        # then the by-hand case, not the order to start by hand.
+        from .job_first import hint
+        jobs = hint(self.root, agent, item_id)
+        text += " — " + (f"{jobs} If you do it by hand: " if jobs else "") + instruction(item_id)
         # Put measurement where work arrives, without reading the board again.
         text += (" — For a fix, note what is broken in one line and check it after."
                  " Skip this for new docs, features or research.")
