@@ -2359,7 +2359,11 @@ def build_parser() -> argparse.ArgumentParser:
                               "did not verify; keeps the evidence. Needs --proof and --reason; "
                               "--dry-run prints the proof")
     sp.add_argument("--proof", metavar="SHA256", help="with --release-slot: the proof --dry-run printed")
-    sp.add_argument("--reason", metavar="TEXT", help="with --release-slot: why, recorded in the job's ledger row")
+    sp.add_argument("--reason", metavar="TEXT", help="with --release-slot or --clear-apply: why; it is recorded")
+    sp_mode.add_argument("--clear-apply", metavar="NAME",
+                         help="administrator or lead: allow new apply jobs on the group that job NAME left "
+                              "with an unknown apply outcome. Check the forge run and the target first. "
+                              "Needs --reason")
     sp_mode.add_argument("--retry", metavar="NAME", help="end it if live, spawn the same job again")
     sp_mode.add_argument("--report", action="store_true",
                          help="run BY the ephemeral agent: post its verdict and end")
@@ -2407,7 +2411,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ref", dest="apply_ref", help="apply the exact merged main SHA")
     sp.add_argument("--limit", help="apply to one inventory group")
     sp.add_argument("--tags", help="comma-separated apply tags")
-    sp_mode.add_argument("--run-apply", action="store_true", help="execute the protected apply request")
+    sp_mode.add_argument("--run-apply", action="store_true", help="inside an apply job: execute its one recorded request")
     sp.add_argument("--item", help="the work item this job reports on")
     sp.add_argument("--priority", type=int, default=None,
                     help="queue priority if over cap, 0 highest (default: the item's)")
@@ -2427,6 +2431,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="override the " + gate + " spawn preflight; record the reason "
                              "without changing downstream authority or delivery checks")
     _add_despite_host(sp)
+    sp.add_argument("--allow-root", default=None, metavar="REASON",
+                    help="administrator only: let this job run sudo, su, doas or osascript "
+                         "with administrator privileges, which its harness settings deny "
+                         "by default; the reason is recorded on the job and shown in --list")
     sp.set_defaults(_spawn_parser=sp)    # setting_only_refused reads its options
     sp.add_argument("--despite-red-base", default=None, metavar="REASON",
                     help="launch a task job although CI on the repository's default "
@@ -6337,6 +6345,48 @@ def _haul_challenger(a, cfg, policy, tracker, rec, following):
         raise ValueError("pool eligibility UNKNOWN")
 
 
+def _spawn_run_apply(a) -> int | None:
+    """Run an attended apply job's recorded request; None = not such a job."""
+    from . import ephemeral as eph, job_apply_attended
+    from .deployment_values import forge_value
+    cfg, err = config.load_or_default(Path(a.root))
+    if err or not job_apply_attended.enabled(cfg.ephemeral):
+        return None
+    from . import job_launch
+    try:
+        if job_launch.local_job():
+            return None
+    except Exception:  # noqa: BLE001 -- the protected path reports its own identity failure
+        return None
+    try:
+        verified = cfg.ephemeral.require_verified_identity
+        actor = _spawn_actor(require_verified=verified)
+        me = _spawn_inside(a, principal=actor if verified else None)
+        if me is None or not (eph.read(a.root, me) or {}).get("apply_attended"):
+            return None
+        claimed = os.environ.get("SHANTY_AGENT")
+        if verified and actor != me or claimed and claimed != me:
+            raise eph.Refused("--run-apply requires this apply job's own identity")
+
+        def load():
+            current, error = config.load_or_default(Path(a.root))
+            if error:
+                raise eph.Refused("[ephemeral.apply] is unreadable; nothing further was started")
+            return current.ephemeral.apply
+
+        forge = forge_value("URL", {**os.environ, **cfg.env})
+        if not forge:
+            # An empty address would let the dispatcher pick its own default forge.
+            raise eph.Refused("SHANTY_FORGE_URL is not configured")
+        print(job_apply_attended.run(a.root, me, load=load, forge_url=forge))
+        return OK
+    except eph.Refused as error:
+        print(f"blocked: {error}")
+    except Exception as error:  # noqa: BLE001 -- an unproved step is reported, never retried
+        print(f"blocked: apply outcome UNKNOWN ({type(error).__name__})")
+    return REFUSED
+
+
 def _with_launcher_lock(spawn):
     """Let go of the launcher lock when the launch is over, however it ended."""
     @functools.wraps(spawn)
@@ -6423,6 +6473,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         from . import job_apply
         if a.dry_run:
             return REFUSED
+        if (rc := _spawn_run_apply(a)) is not None:
+            return rc
         return OK if job_apply.execute() else REFUSED
     member = getattr(a, "member", None)
     begin = getattr(a, "begin_member", False)
@@ -6506,6 +6558,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 lines += [eph.lost_text(f) for f in eph.lost_launches(a.root, time.time())]
                 print("\n".join("  " + line for line in lines) if lines
                       else "  no ephemeral jobs.")
+                print("  " + eph.render_host_root(eph.host_root(a.root, now=time.time()),
+                                                  time.time()))
             return OK
         if getattr(a, "startup_failures", False):
             from . import launch_failures
@@ -6627,6 +6681,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if a.verdict not in allowed:
                 raise eph.Refused(f"--verdict {a.verdict} is not one of this job's verdicts: "
                                   + "|".join(allowed))
+            from . import job_apply_attended
+            if why := job_apply_attended.report_refusal(job, a.verdict):
+                raise eph.Refused(why)
             if job.get("job") == "review" and a.verdict in ("approve", "request-changes"):
                 if not eph._SHA.fullmatch(a.head or ""):
                     raise eph.Refused("a review verdict needs --head <the 40-hex head you read>")
@@ -6902,8 +6959,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_reap(a, dry_run=a.dry_run)
         if getattr(a, "release_slot", None):
             return _spawn_release_slot(a, policy, inside or actor, role_of)
+        if getattr(a, "clear_apply", None):
+            from . import job_apply_attended
+            hold = job_apply_attended.clear(a.root, a.clear_apply, actor=inside or actor,
+                                            reason=a.reason, dry_run=a.dry_run)
+            print(f"  {hold['repo']} {hold['limit']}: {'would clear' if a.dry_run else 'cleared'} the hold of "
+                  f"{hold['job']}'s apply ({hold['head']}, tags {hold['tags']})")
+            return OK
         if getattr(a, "proof", None) or getattr(a, "reason", None):
-            raise eph.Refused("--proof and --reason need --release-slot")
+            raise eph.Refused("--proof needs --release-slot; --reason needs --release-slot or --clear-apply")
         if getattr(a, "pool", None):
             return _spawn_pool(a, cfg, actor)
         if a.stop and eph._TICKET.fullmatch(a.stop):
@@ -6996,6 +7060,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if req.forge == "github" and req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
                 import dataclasses
                 req = dataclasses.replace(req, repo=_spawn_canonical_repo(req.repo))
+        # Root comes from the flag of THIS spawn only: a retry or a brief that
+        # asks for it does not carry it over.
+        if (allow_root := getattr(a, "allow_root", None)) is not None:
+            import dataclasses
+            req = dataclasses.replace(req, allow_root=allow_root.strip())
+            eph.validate(req)
         # Before any tracker, forge or ledger write: a restriction st cannot
         # deliver and enforce refuses here, not after the job has started.
         from . import read_only_job
@@ -7109,9 +7179,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             import dataclasses
             req = dataclasses.replace(req, head=binding['head'])
 
-        def preflight_api(path):
+        def preflight_api(path, **kwargs):
             try:
-                return _spawn_api({"forge": req.forge}, cfg)(path)
+                return _spawn_api({"forge": req.forge}, cfg)(path, **kwargs)
             except Exhausted as error:
                 if req.job == "triage":
                     raise TriagePreflightDeferred(str(error)) from error
@@ -7177,8 +7247,23 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             read_only_job.require_enforceable(eph.harness_for(req, policy), unattended=unattended)
         if (recruiter_scope is not None or recruitment is not None) and not unattended:
             raise eph.Refused('scoped recruitment requires a separate protected job UID, never attended identity sharing')
-        if req.job == "apply" and not unattended:
-            raise eph.Refused("apply requires a distinct protected job UID; unattended mode is off")
+        attended_apply = req.job == "apply" and not unattended
+        if req.job == "apply":
+            from . import job_apply_attended
+            if attended_apply and not job_apply_attended.enabled(policy):
+                raise eph.Refused("apply requires a distinct protected job UID; unattended mode is off")
+            # Both kinds of apply job: the lists and the group's state are facts
+            # about the target, not about the account the job runs under.
+            if why := job_apply_attended.scope_refusal(req.limit, req.tags, policy.apply):
+                raise eph.Refused(why)
+            with eph.lock(a.root):
+                job_apply_attended.require_free(a.root, req.repo, req.limit)
+        if attended_apply:
+            signer = policy.apply.get("agent")
+            if signer and role_of(signer) is not None:
+                raise eph.Refused("[ephemeral.apply] agent names a crew member; apply jobs need "
+                                  "their own dispatcher identity")
+            job_apply_attended.require_green(req, preflight_api, policy.apply["ignore_checks"])
         if unattended and not policy.unattended_uid_ready:
             raise eph.Refused("unattended ephemeral launches are gated: "
                               "ephemeral.unattended_uid_ready is false; "
@@ -7434,6 +7519,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # queue a duplicate ticket either, and two leads racing from the
             # ready list serialise here (aegis-bmu3).
             held = check_holders()
+            if req.job == "apply":
+                job_apply_attended.require_free(a.root, req.repo, req.limit)
             # A fresh task spawn on an item whose last job just
             # reported blocked. A retry names its job and a drained ticket was
             # admitted at enqueue, so neither is checked again.
@@ -7505,6 +7592,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or recruitment is not None or workflow is not None):
                     raise
                 return _spawn_enqueue(a, req, policy, actor, over)
+            if attended_apply:
+                rec["apply_attended"] = True
             if pressure.active:
                 rec["host_admission"] = pressure.wire()
             if rec["harness"] == "codex":
@@ -7700,7 +7789,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["no_pr"] = True
         # From checkout onwards, never infer that launch had no effects.
         reservation = None
-        shared = _spawn_checkout(rec)
+        # An apply edits nothing: the dispatcher reads its own declared checkout.
+        shared = None if attended_apply else _spawn_checkout(rec)
         if shared is not None and rec.get("relaunch"):
             # As for a queued ticket: a later drain resolves names from another cwd.
             rec["relaunch"]["checkout"] = str(shared.resolve())
@@ -7784,7 +7874,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
                   f"{rec['harness']}, worktree of {shared or 'scratch'}, "
                   f"{eph.budget_preview(rec, policy)}, reports to {rec['administrator']})")
-            if req.job == "apply":
+            if attended_apply:
+                print("  attended apply under the ordinary job account ([ephemeral.apply])")
+            elif req.job == "apply":
                 print(f"  ephemeral.unattended_uid_ready={str(policy.unattended_uid_ready).lower()} "
                       "(operator declaration, matching slot found, native UID check skipped)")
             # Preview the prompt the job would get: a real launch records
@@ -8070,6 +8162,8 @@ def _spawn_carried_overrides(ticket) -> str:
         parts.append(f"--despite-blocker {ticket['despite_blocker']!r}")
     if ticket.get("despite_live"):
         parts.append(f"--despite-live {ticket['despite_live']!r}")
+    if ticket.get("allow_root"):
+        parts.append(f"--allow-root {ticket['allow_root']!r}")
     if not parts:
         return ""
     by = ticket.get("preflight_override_by") or ticket.get("requester") or "operator"
@@ -8129,6 +8223,8 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
         replacement["despite_blocker"] = blocker
     if rec.get("no_pr") or getattr(a, "no_pr", False):
         replacement["no_pr"] = True
+    if rec.get("allow_root"):
+        replacement["allow_root"] = rec["allow_root"]["reason"]
     for key in ("task_brief", "read_only"):
         if rec.get(key):
             replacement[key] = rec[key]
@@ -10683,6 +10779,8 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 argv += [flag, str(ticket[key])]
         if ticket.get("no_pr"):
             argv.append("--no-pr")
+        if ticket.get("allow_root"):
+            argv.append("--allow-root=" + ticket["allow_root"])   # one token, like the brief
         if ticket.get("task_brief"):
             # One token: a brief may start with a dash.
             argv.append("--summary=" + ticket["task_brief"])
