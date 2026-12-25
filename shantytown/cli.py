@@ -2499,6 +2499,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "(watch or main-only work), and end without one: a DONE ending "
                          "pushes the job branch only; without it a task job adopts the "
                          "item's unique open linked PR and says so")
+    sp.add_argument("--hold", action="store_true",
+                    help="with --job task: st sets the hold label on the job's pull request and "
+                         "reads it back before a merge can be armed; if it cannot, the pull "
+                         "request stays a draft and the result says so")
     sp.add_argument("--read-only", action=argparse.BooleanOptionalAction, default=None,
                     help="with --job task and --summary: the job may only read and report; st refuses "
                          "its publication and work-item writes and publishes nothing when it ends. "
@@ -6578,6 +6582,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 continue
         return None
     try:
+        if getattr(a, "hold", False) and not (getattr(a, "ephemeral", False) or getattr(a, "retry", None)):
+            # A job that passes it to --publish must not read silence as a hold.
+            raise eph.Refused("--hold belongs to the launch (--ephemeral --job task or --retry); "
+                              "st sets the label itself and no job command changes it")
         if a.list:
             recs = eph.listing(a.root, eph.records(a.root))
             queued = eph.tickets(a.root)
@@ -7114,6 +7122,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             req.job, given, getattr(a, "read_only", None), old=old if a.retry else None)
         # Requeue and enqueue build tickets from `a`, as they do for --no-pr.
         a._task_brief, a._read_only = task_brief, read_only
+        from . import pr_hold
+        if a.retry and pr_hold.wanted(old):
+            a.hold = True            # a retried held job stays held
+        if getattr(a, "hold", False) and (why := pr_hold.refusal(
+                req.job, no_pr=getattr(a, "no_pr", False) or bool(a.retry and old.get("no_pr")),
+                read_only=read_only)):
+            raise eph.Refused(why)
         if read_only:
             read_only_job.require_enforceable(eph.harness_for(req, policy), unattended=False)
         from . import spawn_preflight
@@ -7282,6 +7297,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                 binding=lambda item: _spawn_item_work_request(a, item))
         admin, admin_dangerous = _spawn_administrator(files, cfg)
         unattended = admin_dangerous if policy.unattended is None else policy.unattended
+        if getattr(a, "hold", False) and (why := pr_hold.refusal(req.job, unattended=unattended)):
+            raise eph.Refused(why)
         if read_only:
             read_only_job.require_enforceable(eph.harness_for(req, policy), unattended=unattended)
         if (recruiter_scope is not None or recruitment is not None) and not unattended:
@@ -7842,6 +7859,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["pr_adoption"] = dict(adopted_pr, binding=binding)
         if no_pr:
             rec["no_pr"] = True
+        if getattr(a, "hold", False):
+            rec["hold"] = True
         # From checkout onwards, never infer that launch had no effects.
         reservation = None
         # An apply edits nothing: the dispatcher reads its own declared checkout.
@@ -8298,6 +8317,8 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
         replacement["despite_blocker"] = blocker
     if rec.get("no_pr") or getattr(a, "no_pr", False):
         replacement["no_pr"] = True
+    if rec.get("hold") or getattr(a, "hold", False):
+        replacement["hold"] = True
     if rec.get("allow_root"):
         replacement["allow_root"] = rec["allow_root"]["reason"]
     for key in ("task_brief", "read_only"):
@@ -8510,6 +8531,8 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
         ticket["despite_blocker"] = blocker   # replayed by the drain as --despite-blocker
     if getattr(a, "no_pr", False):
         ticket["no_pr"] = True          # replayed by the drain as --no-pr
+    if getattr(a, "hold", False):
+        ticket["hold"] = True           # replayed by the drain as --hold
     # Replayed too: a queued job once launched without the request it was for.
     if getattr(a, "_task_brief", None):
         ticket["task_brief"] = a._task_brief
@@ -10857,6 +10880,8 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 argv += [flag, str(ticket[key])]
         if ticket.get("no_pr"):
             argv.append("--no-pr")
+        if ticket.get("hold"):
+            argv.append("--hold")
         if ticket.get("allow_root"):
             argv.append("--allow-root=" + ticket["allow_root"])   # one token, like the brief
         if ticket.get("task_brief"):

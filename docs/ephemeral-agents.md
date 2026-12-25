@@ -148,7 +148,8 @@ applies wherever the review reports, the Mac included.
 An approve at the PR's current head removes the `hold` label only when `st`
 set it. The label must still carry the labelling event `st` recorded. A hold
 that a person or anything else set, or set again after `st` set it, stays.
-So does a hold whose ownership `st` cannot prove.
+So does a hold whose ownership `st` cannot prove, and a hold that a task job
+launched with `--hold` took over (see "A pull request that must wait").
 
 A later approval can dismiss earlier `st` change reviews. Before each
 dismissal, `st` checks that the approved head is still the current PR head.
@@ -3805,6 +3806,54 @@ carries the title. The ledger's `end_publication` records `branch_only: true`,
 and the ending reads `end publication: pushed branch only: wt/<job> at <head>;
 no PR (--no-pr)`; the item comment says `Branch only: wt/<job>.` with the SHA.
 The branch is still pushed: to publish nothing at all, use `--read-only`.
+
+#### A pull request that must wait: `--hold`
+
+`--hold` on a task launch makes st set the label `hold` on the job's pull
+request. A brief that said "label hold" did not work: a job has no command for
+labels, so the pull request stood open and unheld until a person set the label.
+
+```bash
+st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
+```
+
+- **New pull request.** No forge creates a pull request with a label in one
+  step, so st opens it as a draft, sets the label, reads it back, and only then
+  marks it ready. This applies to the job's DONE ending and to `st repo pr`.
+  CI that must run on the ready state needs the `ready_for_review` event.
+- **The label is not proven.** If the label call or the read-back fails, the
+  pull request stays a draft and the job's result says `HOLD LABEL NOT PROVEN`
+  with the reason. If the label is set but the draft cannot be made ready, it
+  stays a held draft and the result says that. A later job does not make either
+  draft ready; a person does.
+- **Existing pull request** (`--pr`, or one the job adopted). st makes sure that
+  the label is there before it pushes. On GitHub it also withdraws a merge that
+  was already armed, because an armed merge does not read labels again. On
+  Forgejo an auto-merge that is already scheduled is NOT withdrawn: cancel it by
+  hand. Without a proven
+  label the push is refused and the result says that the pull request is not
+  held. An ending that publishes nothing also sets the label. The label is not
+  set at launch: until the first publication or the ending, the pull request is
+  as you left it.
+- **Label already set by a review.** st removes only a `hold` label that it set
+  itself after a REQUEST CHANGES and that nobody took over. `--hold` takes such a
+  hold over: st drops its record of the review hold when the job ends, and an
+  approve before that finds the `--hold` job in the ledger. In both cases the
+  label stays after the approve and no merge is armed. If st's record is
+  unreadable, the hold also stays and the result says so. A person lifts it.
+- The job gets no command to set or remove a label. Its prompt says that st does
+  it.
+- If `st repo pr` runs under a job name that has no ledger record, st cannot tell
+  whether `--hold` was given. It says so and opens the pull request without the
+  label.
+- The ledger keeps `hold: true`, `--list` shows `hold`, and a queued ticket, a
+  requeued launch and a retry keep it. A new job for the same item does not
+  inherit it: pass `--hold` again.
+- `--hold` is refused before launch with `--no-pr`, with a read-only job, on a
+  job other than `task`, and for a protected (unattended) job, whose publication
+  does not go through st.
+- On Forgejo the repository must define a label named `hold`; an organization
+  label is not found, and the pull request then stays a draft.
 
 #### Task briefs and read-only jobs
 
