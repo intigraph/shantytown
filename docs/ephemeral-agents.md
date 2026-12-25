@@ -236,7 +236,9 @@ The spawn is refused unless all of these hold:
   protected host's own name, and any other group that contains it, as well.
 - No other apply job is live for that group, and the last attended apply on it
   is known to have succeeded (see below). Jobs for different groups can run at the
-  same time, within the pool size. A full pool refuses; nothing is queued.
+  same time, within the pool size. When the pool is full the apply is queued, and
+  all of these are checked again when it starts; see
+  [An apply when the pool is full](#an-apply-when-the-pool-is-full).
 - `agent`, when set, is not a crew member. If the dispatcher needs a signing key
   for that identity, provision one for it. st never creates or borrows a key.
 
@@ -253,7 +255,8 @@ itself. If the job died part way, the comment says UNKNOWN and names the step. A
 
 The refuse lists and the one-apply-per-group rule also apply to jobs in a
 protected UID slot, whether or not `attended` is set. A protected job is checked
-at spawn only, not again before each step.
+when it is admitted, at spawn or at the start of its queued ticket, and not again
+before each step.
 
 #### A group whose apply has no known outcome
 
@@ -308,9 +311,13 @@ jobs on this controller. Use a dedicated controller configuration and keep
 When the pool is full an apply waits in [the spawn queue](#the-spawn-queue) with
 its exact commit, group and tags; it is not refused. Nothing is carried over from
 the time it was queued: at the start the whole admission runs again, including the
-read of merged main and the protected slot. If main moved on in the meantime, or
-cannot be read, the ticket is dropped and nothing is applied. The requester gets
-that reason as a wake, and it is written on the item. A second request for the same
+read of merged main and the protected slot. An attended apply also has its checks
+on that commit read again, and must still be complete and green. For either kind
+the refuse lists are read from the configuration again, and the group must have no
+live apply job and no unresolved hold: a ticket does not reserve its group, so an
+apply with other tags can take the group and leave it held while the ticket waits.
+If any of these fails, or cannot be read, the ticket is dropped and nothing is
+applied. The requester gets that reason as a wake, and it is written on the item. A second request for the same
 commit, group and tags is refused while the first is live or queued. An apply
 whose prompt delivery could not be verified is never queued again: the prompt
 may have reached the job, and a second launch could apply the change twice.

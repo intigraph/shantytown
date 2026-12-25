@@ -43,13 +43,13 @@ def site(store, tmp_path, monkeypatch):  # noqa: F811
     scripts.mkdir(parents=True)
     log = tmp_path / "calls"
     # One real executable stands for the dispatcher and the probe. A step named
-    # in `fail` exits 1, one in `quiet` prints nothing.
+    # in `fail` exits 1, one in `quiet` prints nothing. BSD wc pads its count.
     body = f"""#!/bin/sh
 step=probe
 case "$*" in *--dry-run*) step=rehearsal;; *--confirm*) step=apply;; esac
 echo "$step agent=$ST_AGENT repo=$APPLY_REPO drift=${{APPLY_ALLOW_SHA_DRIFT:-unset}} $*" >> {log}
 [ -e {tmp_path}/on-$step ] && sh {tmp_path}/on-$step
-[ -e {tmp_path}/quiet-$step ] || echo "$step: result $(wc -l < {log})"
+[ -e {tmp_path}/quiet-$step ] || echo "$step: result $(wc -l < {log} | tr -d ' ')"
 [ ! -e {tmp_path}/fail-$step ]
 """
     dispatcher = scripts / "ansible-apply-dispatch.sh"
@@ -208,11 +208,89 @@ def test_the_refuse_lists_also_bind_a_protected_apply(site, capsys, limit, tags,
     assert not site.launched and not eph.records(site.root)
 
 
-def test_a_full_pool_refuses_and_queues_nothing(site, capsys):
-    site.configure(base="max_agents = 1\nunattended = false\n")
+# --- a queued apply ------------------------------------------------------------
+#
+# A full pool queues an apply. Nothing decided when it was queued may carry over
+# to its start: the checks can turn red, a refuse list can grow and another apply
+# can leave the group held while the ticket waits.
+
+FULL = "max_agents = 1\nunattended = false\n"
+
+
+@pytest.fixture
+def queued(site, monkeypatch):
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda *a, **k: None)
+    site.comments = []
+    monkeypatch.setattr(cli, "_spawn_item_comment",
+                        lambda a, **k: lambda item, text: site.comments.append((item, text)))
+    return site
+
+
+def _queue(site, capsys):
+    """Fill the pool of one with an apply on db and queue one on web."""
+    site.configure(base=FULL)
+    assert site.spawn("db") == cli.OK
     assert site.spawn("web") == cli.OK
-    assert site.spawn("db") == cli.REFUSED
-    assert "cannot be queued" in capsys.readouterr().err and not eph.tickets(site.root)
+    assert "QUEUED" in capsys.readouterr().out
+    (ticket,) = eph.tickets(site.root)
+    assert (ticket["job"], ticket["limit"], ticket["tags"]) == ("apply", "web", "http")
+    return site.job()["name"]
+
+
+def _start_refused(site, capsys, line):
+    assert _st(site.root, "--drain") == cli.REFUSED
+    assert line in capsys.readouterr().err
+    assert len(site.launched) == 1 and not eph.tickets(site.root)
+    assert all(r["limit"] != "web" for r in eph.records(site.root))
+    assert site.calls() == []
+    ((item, text),) = site.comments
+    assert item == "it-1" and line in text
+
+
+def test_a_full_pool_queues_an_apply_that_starts_when_nothing_changed(queued, capsys):
+    site = queued
+    _end(site, _queue(site, capsys))
+    assert _st(site.root, "--drain") == cli.OK
+    assert len(site.launched) == 2 and not eph.tickets(site.root)
+    assert site.job()["limit"] == "web" and site.job()["apply_attended"]
+
+
+@pytest.mark.parametrize("checks, line", [
+    ((("ci / tests (push)", "failure"),), "checks on --ref are not complete and green: ci / tests (push)"),
+    ((("ci / tests (push)", "pending"),), "checks on --ref are not complete and green: ci / tests (push)"),
+    ((), "no checks are recorded on --ref; green is unproved")])
+def test_a_queued_apply_reads_the_checks_again_at_its_start(queued, capsys, checks, line):
+    site = queued
+    _end(site, _queue(site, capsys))
+    site.forge.checks = checks
+    _start_refused(site, capsys, line)
+
+
+@pytest.mark.parametrize("extra, line", [
+    ('refuse_groups = ["WEB"]\n', "group web is not for apply jobs"),
+    ('refuse_tags = ["http"]\n', "tag http is not for apply jobs")])
+def test_a_queued_apply_reads_the_refuse_lists_again_at_its_start(queued, capsys, extra, line):
+    site = queued
+    _end(site, _queue(site, capsys))
+    site.configure(base=FULL, extra=extra)
+    _start_refused(site, capsys, line)
+
+
+def test_a_queued_apply_is_refused_at_its_start_by_a_hold_on_its_group(queued, capsys):
+    site = queued
+    # The ticket does not reserve web, so an apply with other tags may take the
+    # free slot first and lose its dispatcher step; its group is then held.
+    _end(site, _queue(site, capsys))
+    other = _interrupt(site, scope=("web", "dns"))
+    _end(site, other)
+    assert eph.tickets(site.root)
+    capsys.readouterr()
+    assert _st(site.root, "--drain") == cli.REFUSED
+    err = capsys.readouterr().err
+    assert f"the outcome of {other}'s apply on web is UNKNOWN" in err and f"--clear-apply {other}" in err
+    assert len(site.launched) == 2 and not eph.tickets(site.root)
+    assert [r["name"] for r in eph.records(site.root) if r["limit"] == "web"] == [other]
 
 
 def test_the_job_may_only_run_and_report(site):
@@ -353,9 +431,9 @@ def _end(site, name):
         eph.write(site.root, dict(eph.read(site.root, name), state=eph.DONE, ended_at=1.0))
 
 
-def _interrupt(site, step="--confirm", error=KeyboardInterrupt):
+def _interrupt(site, step="--confirm", error=KeyboardInterrupt, scope=()):
     """Run a job and lose it during one dispatcher step."""
-    assert site.spawn() == cli.OK
+    assert site.spawn(*scope) == cli.OK
     name = site.job()["name"]
 
     def invoke(argv, **kwargs):
