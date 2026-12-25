@@ -41,6 +41,24 @@ class Indeterminate(Refused):
     """A create may have committed; never suggest a blind retry."""
 
 
+class CandidateChanged(Refused):
+    """The source changed between the two candidate reads. Both reads ride on
+    the refusal: an ending recorded only the message, so nobody could tell a
+    moved head from main advancing under an unchanged, pushed head."""
+
+    def __init__(self, first, final):
+        self.candidates = {"first": first, "final": final}
+        super().__init__("candidate changed; rerun preflight on the intended source")
+
+
+def base_moved_only(first, final):
+    """Only the live base SHA (and the base...head file list it yields) moved.
+    A PR landing on the base mid-preflight is not a change to the candidate."""
+    same = ("head", "head_ref", "base_ref")
+    return (first["base"] != final["base"]
+            and all(first[key] == final[key] for key in same))
+
+
 class GitHubError(Refused):
     """A failed `gh api` call, with the call, exit status, HTTP status and a
     redacted stderr tail. aegis-za4f.15: two jobs stranded committed work behind
@@ -717,8 +735,21 @@ def item_trailer(body, bead, public):
     return "" if public or primary else "\n\nBead: " + bead
 
 
-def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
-        create=False, draft=False, dry_run=False, api=None, patch_api=None):
+def run(*args, **kwargs):
+    """`_run`, with every exception raised before the create request marked
+    `create_sent = False`. A refusal there sent nothing, yet the ending recorded
+    the PR as UNKNOWN, so the next job had to reconcile a PR that never existed."""
+    progress = {"sent": False}
+    try:
+        return _run(*args, progress=progress, **kwargs)
+    except Exception as error:
+        if not progress["sent"]:
+            error.create_sent = False
+        raise
+
+
+def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
+         create=False, draft=False, dry_run=False, api=None, patch_api=None, progress):
     from . import pr_lineage
     if api is None:
         origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
@@ -791,13 +822,19 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                 "excluded_candidate_prs": existing, "warnings": warnings}
     if not title.strip() or not body.strip():
         raise Refused("creation needs title and body")
-    try:
-        lineage = pr_lineage.prepare(api, repo, body, bead, first_candidate)
-    except pr_lineage.LineageError as error:
-        raise Refused(str(error)) from error
-    final_candidate = candidate(checkout, repo, base, api)
-    if first_candidate != final_candidate:
-        raise Refused("candidate changed; rerun preflight on the intended source")
+    for rerun in (False, True):
+        try:
+            lineage = pr_lineage.prepare(api, repo, body, bead, first_candidate)
+        except pr_lineage.LineageError as error:
+            raise Refused(str(error)) from error
+        final_candidate = candidate(checkout, repo, base, api)
+        if first_candidate == final_candidate:
+            break
+        if rerun or not base_moved_only(first_candidate, final_candidate):
+            raise CandidateChanged(first_candidate, final_candidate)
+        # The base advanced under an unchanged head (a merge landed): run the
+        # checks once more against the new base, and refuse if it moves again.
+        first_candidate = final_candidate
     if candidate_prs(api, repo, final_candidate["head_ref"]):
         raise Refused("candidate branch already has an open PR; update it rather than create another")
     review = overlap_review(final_candidate)
@@ -848,6 +885,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         raise Refused(str(error)) from None
     if isinstance(api, ForgejoAPI) and draft and not title.startswith("WIP:"):
         title = "WIP: " + title
+    progress["sent"] = True
     try:
         result = api(f"repos/{repo}/pulls", {"title": title, "body": body + appendix,
                                             "head": first_candidate["head_ref"],

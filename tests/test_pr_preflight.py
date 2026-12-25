@@ -372,6 +372,61 @@ def test_candidate_race_during_recheck_refuses(candidate, monkeypatch):
     assert not forge.writes
 
 
+def test_base_advancing_between_candidate_reads_reruns_once_and_creates(candidate, monkeypatch):
+    """A PR landed on main between the two reads; head and branch are unchanged.
+    That once refused the ending's PR with nothing left to rerun it."""
+    reads = []
+    def advancing(*args):
+        value = deepcopy(candidate)
+        if not reads:
+            value['base'] = OTHER
+        reads.append(value['base'])
+        return value
+    monkeypatch.setattr(p, 'candidate', advancing)
+    forge = Forge()
+    result = create(forge)
+    assert result['number'] == 99 and len(forge.writes) == 1
+    assert reads == [OTHER, BASE, BASE]
+
+
+def test_base_advancing_again_on_the_rerun_refuses_with_both_reads(candidate, monkeypatch):
+    bases = iter(["1" * 40, "2" * 40, "3" * 40, "4" * 40])
+    def advancing(*args):
+        return {**deepcopy(candidate), 'base': next(bases)}
+    monkeypatch.setattr(p, 'candidate', advancing)
+    forge = Forge()
+    with pytest.raises(p.CandidateChanged) as raised:
+        create(forge)
+    assert not forge.writes and raised.value.create_sent is False
+    assert [raised.value.candidates[k]['base'] for k in ('first', 'final')] == ["2" * 40, "3" * 40]
+
+
+@pytest.mark.parametrize('field', ['head', 'head_ref'])
+def test_head_or_branch_change_with_a_moved_base_still_refuses(candidate, monkeypatch, field):
+    reads = []
+    def changing(*args):
+        value = deepcopy(candidate)
+        if reads:
+            value.update({field: 'd' * 40, 'base': OTHER})
+        reads.append(value)
+        return value
+    monkeypatch.setattr(p, 'candidate', changing)
+    forge = Forge()
+    with pytest.raises(p.CandidateChanged) as raised:
+        create(forge)
+    assert not forge.writes and len(reads) == 2
+    assert raised.value.candidates == {'first': reads[0], 'final': reads[1]}
+    assert raised.value.create_sent is False
+
+
+def test_refusal_after_the_create_request_is_not_marked_unsent(candidate):
+    forge = Forge()
+    forge.lost_response = True
+    with pytest.raises(p.Indeterminate) as raised:
+        create(forge)
+    assert forge.writes and not hasattr(raised.value, 'create_sent')
+
+
 @pytest.mark.parametrize('mutate', [
     lambda row: row['file_rows'][0].update(filename=''),
     lambda row: row['head'].update(sha=''),
