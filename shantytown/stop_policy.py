@@ -15,6 +15,7 @@ must be able to answer "why did my coordinator not stop?" from it alone.
   1a explicit admin routine-wake budget (opt-in) -> ALLOW: batch ordinary wakes
   2  RULE ZERO: free feedable AND dispatchable      -> BLOCK: dispatch
   2a P0 PLATE: ready P0 nobody works AND capacity    -> BLOCK once per state
+     (or a ready P0 whose job holdings are UNKNOWN)
   2b DIRECTIVE NOT FOLLOWED (tend's evaluation)       -> BLOCK once per evidence
   3  hibernate declines                             -> ALLOW, loudly
   4  a DELIVERABLE pending event                    -> BLOCK: deliver
@@ -50,6 +51,11 @@ member or a free ephemeral slot for unassigned work, a free self slot
 its own. It yields to stood-down and over-capacity exactly as rank 2 does, and
 it blocks ONCE per unchanged (plate, capacity) state: a second stop over the
 same state ALLOWS, loudly, so a deliberate "not now" cannot become a loop.
+A ready P0 whose job holdings are UNKNOWN (the other host's census missing,
+old, unreadable or job-less) blocks once per unchanged (items, reason) state
+too, in words that claim no more than was read. Allowing it outright left a
+hole: that census is unreadable exactly while that host is overloaded, so for
+hours no unowned ready P0 would have prompted the administrator.
 
 RANK 2b IS THE OPERATOR'S STANDING INSTRUCTIONS, CHECKED. Directives were
 recorded and nothing checked them: "full speed ahead" was in force while one
@@ -81,6 +87,7 @@ from .query_identity import declared_command
 
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 
@@ -336,25 +343,33 @@ def decide(inp: Inputs) -> Verdict:
                        f"say why not.{note}", BY_RULE_ZERO)
 
     startable = inp.p0_startable
-    if startable:
+    unknown_p0 = inp.p0_unknown_startable
+    if startable or unknown_p0:
         # RANK 2a. Same two restraint preconditions as Rule Zero, same words.
         if stood_down:
             return Verdict(False,
-                           f"the fleet is STOOD DOWN ({len(startable)} ready P0 "
+                           f"the fleet is STOOD DOWN "
+                           f"({len(startable) + len(unknown_p0)} ready P0 "
                            f"item(s) with capacity left alone). Clear `[fleet] "
                            f"stood_down` to resume.", BY_STOOD_DOWN)
         if over_capacity:
             return Verdict(False,
                            f"host load {inp.load_per_core:.1f}/core is over the "
                            f"{cap:.1f} ceiling — NOT demanding P0 starts on a "
-                           f"saturated box. {len(startable)} P0 item(s) wait.",
+                           f"saturated box. "
+                           f"{len(startable) + len(unknown_p0)} P0 item(s) wait.",
                            BY_STOOD_DOWN)
-    if startable and not _p0_unchanged(inp):
-        top, more = _top(startable)
+    if (startable or unknown_p0) and not _p0_unchanged(inp):
         note = ""
         if inp.hibernate is not None and inp.hibernate.enabled:
             note = (" Hibernate is enabled and was OVERRIDDEN: there is P0 work "
                     "to start.")
+        if not startable:
+            # UNKNOWN only: nothing was read that says nobody works these, so
+            # the words say what was not read and ask for a check.
+            return Verdict(True, f"{_unknown_note(inp)} Blocks once per "
+                           f"unchanged items and reason.{note}", BY_P0_PLATE)
+        top, more = _top(startable)
         return Verdict(True,
                        f"{len(startable)} ready P0 item(s) nobody is working on "
                        f"and capacity to start them ({inp.capacity.describe()}). "
@@ -422,6 +437,10 @@ def decide(inp: Inputs) -> Verdict:
                      f"plate or capacity re-arms it.")
 
     if unknown := _unknown_note(inp):
+        if not startable:
+            unknown = (f"{unknown} UNCHANGED since the last block — not "
+                       f"blocking twice; a changed item set or reason re-arms "
+                       f"it.")
         unchanged = f"{unchanged} {unknown}".strip()
 
     if bad:
@@ -476,13 +495,16 @@ def directive_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
 
 
 def _unknown_note(inp: Inputs, lead: str = "") -> str:
-    """The UNKNOWN line for P0s whose jobs could not be checked, or ''."""
+    """The UNKNOWN line for P0s whose jobs could not be checked, or ''.
+
+    It names what was not read (host, reason, census age) and asks for a
+    check: it must never say "nobody is working on" these items."""
     items = inp.p0_unknown_startable
     if not items:
         return ""
     top, more = _top(items)
-    return (f"{lead}{len(items)} ready P0 item(s) with job holdings UNKNOWN, "
-            f"not counted as unworked: {top}{more}. {inp.p0_unknown_why}.")
+    return (f"{lead}{len(items)} ready P0 item(s), job holdings UNKNOWN "
+            f"({inp.p0_unknown_why}): check or start: {top}{more}.")
 
 
 def p0_job_holdings(root, plate, *, peers=None, now=None, max_age=None):
@@ -535,15 +557,25 @@ def p0_state(inp: Inputs) -> str:
     """The (startable plate, capacity) fingerprint rank 2a refuses to block on
     twice. Order-insensitive in the plate; capacity by its three numbers and the
     free crew's names only when unassigned work can use them. Unrelated
-    capacity churn must not re-arm a block over the administrator's own P0s."""
+    capacity churn must not re-arm a block over the administrator's own P0s.
+
+    UNKNOWN items add their ids and reason, with the census age taken out:
+    the age grows on every stop, and a key that changes on every stop would
+    block on every stop. With nothing UNKNOWN the key is what it always was."""
+    startable = inp.p0_startable + inp.p0_unknown_startable
     ids = ",".join(sorted(i.id for i in inp.p0_startable))
     c = inp.capacity
-    unassigned = any(not item.owner for item in inp.p0_startable)
-    own = any(item.owner for item in inp.p0_startable)
+    unassigned = any(not item.owner for item in startable)
+    own = any(item.owner for item in startable)
     crew = c.free_crew if unassigned else ()
-    return (f"{ids}|crew={','.join(sorted(crew))}"
-            f"|eph={c.spawnable_slots if unassigned else 0}"
-            f"|self={c.self_slots if own else 0}")
+    key = (f"{ids}|crew={','.join(sorted(crew))}"
+           f"|eph={c.spawnable_slots if unassigned else 0}"
+           f"|self={c.self_slots if own else 0}")
+    if unknown := inp.p0_unknown_startable:
+        why = re.sub(r"\d+(?:s| min| h) old", "old", inp.p0_unknown_why)
+        key += (f"|unknown={','.join(sorted(i.id for i in unknown))}"
+                f"|why={why}")
+    return key
 
 
 def p0_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
@@ -565,7 +597,7 @@ def p0_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
     if verdict.by in (BY_URGENT, BY_ADMIN_BUDGET, BY_RULE_ZERO, BY_STOOD_DOWN,
                       BY_ERROR):
         return None
-    if inp.p0_startable and _p0_unchanged(inp):
+    if (inp.p0_startable or inp.p0_unknown_startable) and _p0_unchanged(inp):
         return inp.p0_last
     return ""
 

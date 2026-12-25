@@ -135,7 +135,8 @@ def cached_jobs(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
             continue
         jobs = census.get(KEY)
         if not isinstance(jobs, list) or not all(_valid(r) for r in jobs):
-            unknown.append(f'{peer.name} (census carries no readable job list)')
+            unknown.append(f'{peer.name} (census carries no readable job list, '
+                           f'{_age_text(age)} old)')
             continue
         rows += [(peer.name, r) for r in jobs]
     return rows, unknown
