@@ -5478,7 +5478,8 @@ def lifecycle_route(rec: dict) -> str | None:
     """How a PR-lifecycle job's result is routed; None for every other job.
 
     A lead hears only what needs its decision: the review cap is exhausted, the
-    job ended BLOCKED, the landing was refused, or the fix round was refused. A
+    job ended BLOCKED, the landing was refused or belongs to another host, or the
+    fix round was refused. A
     job that FAILED (crashed, timed out, never reported) is a fleet-health fact
     for the administrator, not a PR decision for a lead. Everything else is
     consumed by the lifecycle and kept on the item and in the job ledger."""
@@ -5486,7 +5487,9 @@ def lifecycle_route(rec: dict) -> str | None:
         return None
     if rec.get("review_capped") or rec.get("lifecycle_refusal"):
         return TO_LEAD
-    if (rec.get("landing") or {}).get("state") == "unproved":
+    # "elsewhere": a review-only host approved; nothing here lands it, so a
+    # lead must hand it to the landing host or it stays open unseen.
+    if (rec.get("landing") or {}).get("state") in ("unproved", "elsewhere"):
         return TO_LEAD
     verdict = (rec.get("result") or {}).get("verdict")
     if verdict == "blocked":

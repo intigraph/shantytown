@@ -248,6 +248,10 @@ class Ephemeral:
     verdict_graph: str = ""         # registered committed graph IRI for the records
     verdict_signer: str = ""        # verifier key id; default st-review.<host>
     verdict_key: str = ""           # signer key file; default $XDG_STATE_HOME/shantytown/verdict-signer.pk8
+    # A host that reviews but never lands: no verdict graph, no writer token, and
+    # an approve report says landing is done elsewhere. Declared, because an
+    # unset verdict_graph alone may be a misconfiguration and must still say so.
+    review_only: bool = False
     # chaski-github-work prefix for `lane release` when a merge job ends unmerged;
     # empty = leave it to chaski's lease.
     lane_release: tuple = ()
@@ -1848,7 +1852,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
 _EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
-                   "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
+                   "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
@@ -2041,6 +2045,14 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         if not isinstance(value, str) or any(c in value for c in '"<>\\\n '):
             raise ConfigError(f"{path}: ephemeral.{key} must be a plain string")
         values[key] = value
+    review_only = tbl.get("review_only", False)
+    if not isinstance(review_only, bool):
+        raise ConfigError(f"{path}: ephemeral.review_only must be true or false")
+    if review_only and values["verdict_graph"]:
+        # A review-only host writing verdicts would be the token path the
+        # declaration exists to rule out.
+        raise ConfigError(f"{path}: ephemeral.review_only excludes ephemeral.verdict_graph")
+    values["review_only"] = review_only
     release = tbl.get("lane_release", [])
     if not isinstance(release, list) or not all(isinstance(x, str) and x for x in release):
         raise ConfigError(f"{path}: ephemeral.lane_release must be a list of strings")
