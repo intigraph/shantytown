@@ -2770,6 +2770,20 @@ deleted file would recount low. A recounted record is of the current counting,
 so a second `--apply` changes nothing. Claude Code deletes its transcripts after
 `cleanupPeriodDays` (30 days by default), so a recount must run before then.
 
+Without `--apply` the stats store is opened read-only (SQLite `mode=ro`): no
+journal-mode change, no table created, no column added. A store written before
+the counting columns existed is still counted, and the output names the columns
+`--apply` would add (`columns missing: would add ...`); `--apply` adds them.
+
+Claude transcripts are read from `~/.claude/projects` by default. A host that
+keeps hard links of older transcripts in another folder of the same shape lists
+every folder to read, in order, with `--transcript-root` (repeatable) or
+`SHANTY_CLAUDE_TRANSCRIPT_ROOTS` (`os.pathsep`-separated); either replaces the
+default, so name the projects folder too. Each session is counted once: a
+session file in two folders, by the same inode or the same session id, is read
+from the first. A session found only in a later folder is recounted, not
+`no_transcript`.
+
 ## Job-owned tool profiles and graph context
 
 An optional `[ephemeral.jobs.<job>]` table narrows the MCP and workspace skill
