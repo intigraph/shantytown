@@ -336,3 +336,55 @@ def test_an_unreadable_main_still_refuses_a_queued_apply():
     req = eph.Request("apply", "it-1", repo="o/n", forge="forgejo", head=HEAD, limit="web", tags="x")
     with pytest.raises(eph.Refused, match="UNKNOWN"):
         job_apply.require_merged(req, lambda path: {}, queued=True)
+
+
+# --- requeued launches --------------------------------------------------------
+
+@pytest.mark.parametrize("cause", ["admission", "unverified"])
+def test_a_requeued_launch_of_an_inherited_p0_keeps_the_floor(worker, monkeypatch, cause):
+    # The first launch is direct (no ticket yet). When it is put back in the
+    # queue, the replacement ticket re-reads the item's P0 and once skipped the
+    # floor, so a worker's job jumped the shared queue after all.
+    from shantytown import work_item
+    monkeypatch.setattr(work_item, "exact", lambda tracker, item: types.SimpleNamespace(priority=0))
+    _allow(worker.root, 'jobs = ["worker"]\n')
+
+    def busy(a):
+        if cause == "admission":
+            a._admission_busy = True
+            a._startup_failure = "account admission busy"
+        else:
+            a._startup_unverified = True
+    worker.panes.behaviour.update(rc=cli.REFUSED if cause == "admission" else cli.OK,
+                                  delivered=False, during=busy)
+    assert _st(worker.root, *TASK, "it-1") == cli.OK
+    (ticket,) = eph.tickets(worker.root)
+    assert ticket["requester"] == "wkr" and ticket["priority"] == 1
+    assert not eph.live(worker.root)
+
+
+def test_a_lead_keeps_the_item_p0_when_its_launch_is_requeued(worker, monkeypatch):
+    from shantytown import work_item
+    monkeypatch.setattr(work_item, "exact", lambda tracker, item: types.SimpleNamespace(priority=0))
+    _allow(worker.root, 'jobs = ["lead", "worker"]\n')
+    worker.act("lea")
+    worker.panes.behaviour.update(delivered=False,
+                                  during=lambda a: setattr(a, "_startup_unverified", True))
+    assert _st(worker.root, *TASK, "it-1") == cli.OK
+    assert [t["priority"] for t in eph.tickets(worker.root)] == [0]
+
+
+def test_an_apply_whose_delivery_is_unverified_is_not_queued_again(applies, monkeypatch, capsys):
+    # The prompt may have reached the job and started the change; a second
+    # launch from the queue could apply it twice.
+    monkeypatch.setattr(eph, "trust_surface_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(job_launch, "stop", lambda root, rec: None)
+    _free(applies.root)
+    applies.panes.behaviour.update(delivered=False,
+                                   during=lambda a: setattr(a, "_startup_unverified", True))
+    capsys.readouterr()
+    _st(applies.root, *APPLY)
+    assert "requeued" not in capsys.readouterr().out
+    assert len(applies.launched) == 1 and eph.tickets(applies.root) == []
+    (rec,) = [r for r in eph.records(applies.root) if r["job"] == "apply"]
+    assert rec["state"] != eph.LAUNCHING

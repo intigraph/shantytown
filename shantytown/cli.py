@@ -7423,7 +7423,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if pressure.active:
                 rec["host_admission"] = pressure.wire()
             if rec["harness"] == "codex":
-                priority = (ticket or {}).get("priority", a.priority)
+                # A usage-limit requeue copies this into its ticket.
+                priority = _floored(a, (ticket or {}).get("priority", a.priority))
                 if priority is not None:
                     rec["priority"] = priority
                 for flag in ("automatic_pr", "auto_harness"):
@@ -7431,7 +7432,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         rec[flag] = True
             if group:
                 rec["bound_haul"] = group
-                rec["priority"] = a._bound_first.priority
+                rec["priority"] = _floored(a, a._bound_first.priority)
             if task_brief:
                 rec["task_brief"] = task_brief
             if read_only:
@@ -7535,8 +7536,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     # dies, nobody else can work out what it was asked to do.
                     rec["relaunch"] = _spawn_relaunch_ticket(
                         a, rec, req, actor, ticket,
-                        _floored(a, a.priority if a.priority is not None
-                                 else getattr(snapshot, "priority", None)))
+                        a.priority if a.priority is not None
+                        else getattr(snapshot, "priority", None))
                 if ticket is not None:
                     # A crashed claimer or capacity wait can release this same ticket.
                     eph.carry_deadline(ticket, rec)
@@ -8003,6 +8004,10 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
                             if k not in ("state", "claimed_by", "claimed_at", "claim_id")})
+    # Floored here, after the claimed ticket is folded in, so that no caller
+    # can forget it: the requeue path re-read the item's P0 without the floor,
+    # and a setting-only role's requeued launch went back to the queue at P0.
+    replacement["priority"] = _floored(a, replacement.get("priority"))
     if getattr(a, "_automatic_pr", False):
         replacement["automatic_pr"] = True
     if rec.get("attempt", 1) > 1:

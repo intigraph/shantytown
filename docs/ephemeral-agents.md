@@ -159,7 +159,8 @@ refused.
     refused to these roles until someone decides otherwise;
   - `--after-report`, `--max-context-k`, `--memory-max` or `--memory-swap-max`;
   - `--priority 0`. Its floor is P1, so P0 stays the leads' way to put a job at
-    the front. A job whose item is P0 is queued at P1 when such a role asks for it.
+    the front. A job whose item is P0 is queued at P1 when such a role asks for it,
+    and so is the ticket that puts its launch back in the queue.
 
   The refusal names the flag and changes nothing: no job, no ticket.
 - **The result goes to the agent that queued the job**, with a live wake. That
@@ -176,7 +177,9 @@ refused.
 `st agent spawn --ephemeral --job apply --item ID --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS`
 requires the current Forgejo main commit, one inventory group and explicit
 comma-separated tags. A fresh request must match a protected UID slot including
-`head`, `limit` and `tags`. Apply has no attended fallback or deferred queue.
+`head`, `limit` and `tags`. Apply has no attended fallback. When the pool is
+full it waits in the spawn queue and is admitted again in full when it starts;
+see [An apply when the pool is full](#an-apply-when-the-pool-is-full).
 Sites using registry profiles must publish an apply AgentType before use.
 
 ### Check the protected apply slot
@@ -214,7 +217,9 @@ the time it was queued: at the start the whole admission runs again, including t
 read of merged main and the protected slot. If main moved on in the meantime, or
 cannot be read, the ticket is dropped and nothing is applied. The requester gets
 that reason as a wake, and it is written on the item. A second request for the same
-commit, group and tags is refused while the first is live or queued.
+commit, group and tags is refused while the first is live or queued. An apply
+whose prompt delivery could not be verified is never queued again: the prompt
+may have reached the job, and a second launch could apply the change twice.
 
 ### Dispatcher policy
 
