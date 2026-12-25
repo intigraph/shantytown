@@ -190,7 +190,8 @@ class Ephemeral:
     mini: dict = field(default_factory=dict)
     unattended_uid_ready: bool = False
     # [ephemeral.apply]: whether apply jobs may run under the ordinary job
-    # account, and the groups and tags they may never take. Empty = off.
+    # account, and the groups and tags no apply job may ever take, attended or
+    # protected. Empty = attended off, nothing listed.
     apply: dict = field(default_factory=dict, kw_only=True)
     # Independent activation gate for the signed controller launch bridge.
     recruitment_launch_ready: bool = False

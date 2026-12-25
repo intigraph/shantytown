@@ -2359,7 +2359,11 @@ def build_parser() -> argparse.ArgumentParser:
                               "did not verify; keeps the evidence. Needs --proof and --reason; "
                               "--dry-run prints the proof")
     sp.add_argument("--proof", metavar="SHA256", help="with --release-slot: the proof --dry-run printed")
-    sp.add_argument("--reason", metavar="TEXT", help="with --release-slot: why, recorded in the job's ledger row")
+    sp.add_argument("--reason", metavar="TEXT", help="with --release-slot or --clear-apply: why; it is recorded")
+    sp_mode.add_argument("--clear-apply", metavar="NAME",
+                         help="administrator or lead: allow new apply jobs on the group that job NAME left "
+                              "with an unknown apply outcome. Check the forge run and the target first. "
+                              "Needs --reason")
     sp_mode.add_argument("--retry", metavar="NAME", help="end it if live, spawn the same job again")
     sp_mode.add_argument("--report", action="store_true",
                          help="run BY the ephemeral agent: post its verdict and end")
@@ -6815,8 +6819,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_reap(a, dry_run=a.dry_run)
         if getattr(a, "release_slot", None):
             return _spawn_release_slot(a, policy, inside or actor, role_of)
+        if getattr(a, "clear_apply", None):
+            from . import job_apply_attended
+            hold = job_apply_attended.clear(a.root, a.clear_apply, actor=inside or actor,
+                                            reason=a.reason, dry_run=a.dry_run)
+            print(f"  {hold['repo']} {hold['limit']}: {'would clear' if a.dry_run else 'cleared'} the hold of "
+                  f"{hold['job']}'s apply ({hold['head']}, tags {hold['tags']})")
+            return OK
         if getattr(a, "proof", None) or getattr(a, "reason", None):
-            raise eph.Refused("--proof and --reason need --release-slot")
+            raise eph.Refused("--proof needs --release-slot; --reason needs --release-slot or --clear-apply")
         if getattr(a, "pool", None):
             return _spawn_pool(a, cfg, actor)
         if a.stop and eph._TICKET.fullmatch(a.stop):
@@ -7091,12 +7102,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if (recruiter_scope is not None or recruitment is not None) and not unattended:
             raise eph.Refused('scoped recruitment requires a separate protected job UID, never attended identity sharing')
         attended_apply = req.job == "apply" and not unattended
-        if attended_apply:
+        if req.job == "apply":
             from . import job_apply_attended
-            if not job_apply_attended.enabled(policy):
+            if attended_apply and not job_apply_attended.enabled(policy):
                 raise eph.Refused("apply requires a distinct protected job UID; unattended mode is off")
+            # Both kinds of apply job: the lists and the group's state are facts
+            # about the target, not about the account the job runs under.
             if why := job_apply_attended.scope_refusal(req.limit, req.tags, policy.apply):
                 raise eph.Refused(why)
+            with eph.lock(a.root):
+                job_apply_attended.require_free(a.root, req.repo, req.limit)
+        if attended_apply:
             signer = policy.apply.get("agent")
             if signer and role_of(signer) is not None:
                 raise eph.Refused("[ephemeral.apply] agent names a crew member; apply jobs need "
@@ -7357,9 +7373,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # queue a duplicate ticket either, and two leads racing from the
             # ready list serialise here (aegis-bmu3).
             held = check_holders()
-            if attended_apply and (dup := job_apply_attended.holders(a.root, req.repo, req.limit)):
-                raise eph.Refused(f"group {req.limit} already has an apply job: {', '.join(dup)}; "
-                                  "nothing was launched")
+            if req.job == "apply":
+                job_apply_attended.require_free(a.root, req.repo, req.limit)
             # A fresh task spawn on an item whose last job just
             # reported blocked. A retry names its job and a drained ticket was
             # admitted at enqueue, so neither is checked again.

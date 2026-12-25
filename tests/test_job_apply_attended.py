@@ -2,8 +2,12 @@
 
 Off by default. Each rule an apply keeps is shown refusing here, because this
 path has no separate account behind it to catch a mistake."""
+import json
 import os
+from pathlib import Path
+import signal
 import subprocess
+import sys
 
 import pytest
 
@@ -11,6 +15,7 @@ from shantytown import cli, config, ephemeral as eph, forge_lifecycle, job_apply
 from test_ephemeral import _st, store  # noqa: F401
 
 SHA = "a" * 40
+REPO = Path(__file__).resolve().parents[1]
 GREEN = (("ci / tests (push)", "success"),)
 
 
@@ -181,6 +186,28 @@ def test_one_apply_per_group_and_several_groups_at_once(site, capsys):
     assert {r["limit"] for r in eph.live(site.root)} == {"web", "db"}
 
 
+def test_one_apply_per_group_ignores_the_case_of_the_repo(site, capsys):
+    assert site.spawn("web") == cli.OK
+    assert site.spawn("web", "http", "--repo", "O/N") == cli.REFUSED
+    assert "already has an apply job" in capsys.readouterr().err and len(site.launched) == 1
+
+
+@pytest.mark.parametrize("limit, tags, line", [
+    ("Storage-Main", "http", "group Storage-Main is not for apply jobs"),
+    ("web", "http,firewall", "tag firewall is not for apply jobs")])
+def test_the_refuse_lists_also_bind_a_protected_apply(site, capsys, limit, tags, line):
+    # attended stays off: the lists protect a group from every apply job.
+    protected = "unattended = true\nunattended_uid_ready = true\n"
+    lists = 'refuse_groups = ["storage-*"]\nrefuse_tags = ["firewall"]\n'
+    site.configure(on="false", extra=lists, base=protected)
+    assert site.spawn(limit, tags) == cli.REFUSED
+    assert line in capsys.readouterr().err
+    # Control: another scope passes the lists and stops at the slot check.
+    assert site.spawn("web", "http") == cli.REFUSED
+    assert "protected job UID admission failed" in capsys.readouterr().err
+    assert not site.launched and not eph.records(site.root)
+
+
 def test_a_full_pool_refuses_and_queues_nothing(site, capsys):
     site.configure(base="max_agents = 1\nunattended = false\n")
     assert site.spawn("web") == cli.OK
@@ -316,3 +343,177 @@ def test_a_long_run_is_not_idle_but_a_dead_one_is_unknown(site):
     assert eph._idle(site.root, rec, late) is True
     assert "UNKNOWN, interrupted at rehearsal" in attended.evidence(rec)
     assert attended.report_refusal(rec, "done")
+
+
+# --- an apply nobody saw finish ------------------------------------------------
+
+def _end(site, name):
+    """The job is over, as after a deadline, --stop or a usage limit."""
+    with eph.lock(site.root):
+        eph.write(site.root, dict(eph.read(site.root, name), state=eph.DONE, ended_at=1.0))
+
+
+def _interrupt(site, step="--confirm", error=KeyboardInterrupt):
+    """Run a job and lose it during one dispatcher step."""
+    assert site.spawn() == cli.OK
+    name = site.job()["name"]
+
+    def invoke(argv, **kwargs):
+        if step in argv:
+            raise error
+        return subprocess.CompletedProcess(argv, 0, "ok", "")
+    with pytest.raises((KeyboardInterrupt, eph.Refused)):
+        attended.run(site.root, name, load=lambda: config.load(site.root).ephemeral.apply,
+                     forge_url="https://forge.example", invoke=invoke)
+    return name
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, subprocess.TimeoutExpired("dispatch", 10800)])
+def test_an_interrupted_or_unknown_apply_holds_its_group(site, capsys, error):
+    name = _interrupt(site, error=error)
+    _end(site, name)
+    capsys.readouterr()
+    for more in ((), ("--repo", "O/N"), ("--dry-run",)):
+        assert site.spawn("WEB", "other", *more) == cli.REFUSED
+        err = capsys.readouterr().err
+        assert f"outcome of {name}'s apply on web is UNKNOWN" in err and f"--clear-apply {name}" in err
+    assert len(site.launched) == 1
+    assert f"--clear-apply {name}" in attended.evidence(eph.read(site.root, name))
+    # Another group is not affected.
+    assert site.spawn("db") == cli.OK
+
+
+def test_a_killed_process_leaves_the_group_held(site, capsys):
+    # SIGKILL runs no handler: only what was on disk before the step remains.
+    assert site.spawn() == cli.OK
+    name = site.job()["name"]
+    (site.tmp / "on-apply").write_text("kill -9 $(ps -o ppid= -p $PPID)\n")
+    child = (f"import sys; from shantytown import config, job_apply_attended as j; root = {str(site.root)!r}\n"
+             f"j.run(root, {name!r}, load=lambda: config.load(root).ephemeral.apply, "
+             "forge_url='https://forge.example')")
+    done = subprocess.run([sys.executable, "-c", child], cwd=REPO, capture_output=True, text=True)
+    assert done.returncode == -signal.SIGKILL, done.stderr
+    assert site.calls() == ["probe", "rehearsal", "apply"]
+    _end(site, name)
+    assert "UNKNOWN, interrupted at apply" in attended.evidence(eph.read(site.root, name))
+    assert site.spawn() == cli.REFUSED
+    assert "is UNKNOWN" in capsys.readouterr().err
+
+
+def test_the_hold_outlives_the_job_record(site, capsys):
+    name = _interrupt(site)
+    # Archiving and retention move or remove finished records.
+    eph.record_path(site.root, name).unlink()
+    assert site.spawn() == cli.REFUSED
+    assert name in capsys.readouterr().err
+    clear = ("--clear-apply", name, "--reason", "checked")
+    assert _st(site.root, *clear) == cli.OK
+    assert _st(site.root, *clear) == cli.REFUSED  # its audit is not a second hold
+    assert site.spawn() == cli.OK
+
+
+@pytest.mark.parametrize("marker", ["fail-apply", "quiet-apply"])
+def test_a_failed_or_silent_apply_also_holds_the_group(site, capsys, marker):
+    assert site.spawn() == cli.OK
+    name = site.job()["name"]
+    (site.tmp / marker).touch()
+    assert site.as_job(name, "--run-apply") == cli.REFUSED
+    _end(site, name)
+    (site.tmp / marker).unlink()
+    site.panes.verified_actor = "boss"
+    assert site.spawn() == cli.REFUSED
+    assert f"--clear-apply {name}" in capsys.readouterr().err
+
+
+def test_a_run_that_never_reached_the_apply_holds_nothing(site):
+    name = _interrupt(site, step="--dry-run")
+    _end(site, name)
+    assert site.spawn() == cli.OK
+
+
+def test_a_finished_apply_frees_the_group_even_when_the_last_probe_fails(site):
+    assert site.spawn() == cli.OK
+    name = site.job()["name"]
+    (site.tmp / "on-apply").write_text(f"touch {site.tmp}/fail-probe\n")
+    assert site.as_job(name, "--run-apply") == cli.REFUSED
+    assert site.calls() == ["probe", "rehearsal", "apply", "probe"]
+    assert "--clear-apply" not in attended.evidence(eph.read(site.root, name))
+    _end(site, name)
+    site.panes.verified_actor = "boss"
+    assert site.spawn() == cli.OK
+
+
+def test_no_apply_starts_when_the_hold_cannot_be_written(site, monkeypatch):
+    assert site.spawn() == cli.OK
+    real = eph._write_record
+
+    def full(root, path, data):
+        if path.parent.name == "apply-holds":
+            raise OSError("no space")
+        real(root, path, data)
+    monkeypatch.setattr(eph, "_write_record", full)
+    assert site.as_job(site.job()["name"], "--run-apply") == cli.REFUSED
+    assert site.calls() == ["probe", "rehearsal"]
+
+
+def test_a_lead_clears_the_exact_apply_with_a_reason(site, capsys):
+    (site.root / "crew" / "lea.json").write_text('{"role": "lead", "reports_to": "boss"}')
+    (site.root / "crew" / "wren.json").write_text('{"role": "worker", "reports_to": "lea"}')
+    name = _interrupt(site)
+
+    def clear(actor, job, *more):
+        site.panes.verified_actor = actor
+        return _st(site.root, "--clear-apply", job, *more)
+    why = ("--reason", "forge run ended, target checked")
+    assert clear("lea", name, *why) == cli.REFUSED
+    assert "still live" in capsys.readouterr().err
+    _end(site, name)
+    for actor in ("wren", name):
+        assert clear(actor, name, *why) == cli.REFUSED
+    assert clear("lea", name) == cli.REFUSED
+    assert "--reason" in capsys.readouterr().err
+    assert clear("lea", "eph-apply-other", *why) == cli.REFUSED
+    assert "holds no group" in capsys.readouterr().err
+    assert clear("lea", name, *why, "--dry-run") == cli.OK
+    assert site.spawn() == cli.REFUSED
+    assert clear("lea", name, *why) == cli.OK
+    (kept,) = (eph.ledger_dir(site.root) / "apply-holds").glob("cleared-*.json")
+    audit = json.loads(kept.read_text())
+    assert (audit["job"], audit["cleared_by"], audit["reason"]) == (name, "lea", why[1])
+    assert clear("lea", name, *why) == cli.REFUSED
+    assert site.spawn() == cli.OK
+
+
+def test_a_run_whose_process_survived_the_job_cannot_be_cleared(site, monkeypatch, capsys):
+    name = _interrupt(site)
+    _end(site, name)
+    rec = eph.read(site.root, name)
+    rec["apply_run"].update(state="running", pid=os.getpid())
+    eph.write(site.root, rec, _apply_update=True)
+    argv = {"line": "st agent spawn --run-apply"}
+    monkeypatch.setattr(attended, "_command", lambda pid: argv["line"])
+    clear = ("--clear-apply", name, "--reason", "checked")
+    assert _st(site.root, *clear) == cli.REFUSED
+    assert "still running" in capsys.readouterr().err
+    argv["line"] = None                  # unreadable is not proof that it ended
+    assert _st(site.root, *clear) == cli.REFUSED
+    argv["line"] = "/usr/bin/unrelated"  # the number was reused
+    assert _st(site.root, *clear) == cli.OK
+
+
+def test_an_unreadable_hold_refuses(site, capsys):
+    name = _interrupt(site)
+    _end(site, name)
+    (path,) = (eph.ledger_dir(site.root) / "apply-holds").glob("*.json")
+    path.write_text("{")
+    assert site.spawn() == cli.REFUSED
+    assert "UNKNOWN" in capsys.readouterr().err and len(site.launched) == 1
+
+
+def test_a_hold_also_refuses_a_protected_apply(site, capsys):
+    name = _interrupt(site)
+    _end(site, name)
+    site.configure(on="false", base="unattended = true\nunattended_uid_ready = true\n")
+    capsys.readouterr()
+    assert site.spawn("Web") == cli.REFUSED
+    assert f"--clear-apply {name}" in capsys.readouterr().err

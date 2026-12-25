@@ -169,8 +169,9 @@ The spawn is refused unless all of these hold:
 - The request names one group and explicit tags, none of them on a refuse list.
   Entries ignore case and may use `*`. They match names, not membership: list a
   protected host's own name, and any other group that contains it, as well.
-- No other apply job is live for that group. Jobs for different groups can run
-  at the same time, within the pool size. A full pool refuses; nothing is queued.
+- No other apply job is live for that group, and the last attended apply on it
+  is known to have succeeded (see below). Jobs for different groups can run at the
+  same time, within the pool size. A full pool refuses; nothing is queued.
 - `agent`, when set, is not a crew member. If the dispatcher needs a signing key
   for that identity, provision one for it. st never creates or borrows a key.
 
@@ -184,6 +185,31 @@ step. It does not recall a run the forge already accepted.
 st adds the probes, the results and the stopped step to the item's result comment
 itself. If the job died part way, the comment says UNKNOWN and names the step. A
 `done` report is refused unless the run passed. `--retry` is refused too.
+
+The refuse lists and the one-apply-per-group rule also apply to jobs in a
+protected UID slot, whether or not `attended` is set. A protected job is checked
+at spawn only, not again before each step.
+
+#### A group whose apply has no known outcome
+
+A deadline, `--stop`, a usage limit or a timeout can end the job while the forge
+run it started is still changing the target. st therefore writes a hold for the
+group before the apply step starts, and removes it only when the dispatcher
+reports success. If the apply is interrupted, times out, fails or prints nothing,
+the hold stays, and st refuses every new apply job for that group. Archiving or
+removing the job's record does not lift it, and an unreadable hold refuses too.
+
+Check the forge run and the target. Then the administrator or a lead runs:
+
+```console
+st agent spawn --clear-apply eph-apply-1a2b3c --reason "run finished; target checked"
+```
+
+`--dry-run` shows what would be cleared. The command is refused while the job is
+live or its apply process is still running. The hold is kept with the actor, the
+reason and the time as `ephemeral/apply-holds/cleared-<job>.json`. Holds belong to
+one controller root: another controller does not see them. Only attended runs
+write a hold; an interrupted run in a protected slot leaves none.
 
 ### Check the protected apply slot
 
