@@ -187,6 +187,33 @@ def test_task_prompt_names_the_comment_link_direction(tmp_path):
 
 
 @pytest.mark.parametrize("settings", [
+    {"job": "task"},
+    {"job": "review", "pr": 7},
+    {"job": "task", "read_only": True, "task_brief": "Report the count."},
+    {"job": "task", "harness": "opencode"},
+])
+def test_prompt_gives_the_exact_directive_query_and_its_warning(tmp_path, monkeypatch, settings):
+    monkeypatch.setenv("CAMAYOC_PLANE_NS", "https://memory.example/plane/")
+    monkeypatch.setenv("SHANTY_ONTO_NS", "http://example.test/ontology/")
+    text = eph.prompt(_rec(tmp_path, repo="o/n", **settings))
+    assert ("one name per query, with graph set to https://memory.example/plane/crew/declared:\n"
+            "SELECT ?p ?o WHERE { <EXACT-NAME> ?p ?o } LIMIT 60\n") in text
+    assert ("(<https://memory.example/mem/mem/directive/...> or "
+            "<http://example.test/ontology/mem/directive/...>) in a second query") in text
+    assert "Never put a list of names (VALUES) together with GRAPH ?g." in text
+    assert "A 408 is UNKNOWN; do not repeat the same query." in text
+
+
+def test_directive_query_uses_the_default_plane_and_refuses_a_bad_one(tmp_path, monkeypatch):
+    monkeypatch.delenv("CAMAYOC_PLANE_NS", raising=False)
+    text = eph.prompt(_rec(tmp_path, repo="o/n"))
+    assert "graph set to https://camayoc.local/plane/crew/declared:" in text
+    assert "ask for the other spelling of the name in a second query" in text
+    monkeypatch.setenv("CAMAYOC_PLANE_NS", "not an iri> }")
+    assert "<EXACT-NAME>" not in eph.prompt(_rec(tmp_path, repo="o/n"))
+
+
+@pytest.mark.parametrize("settings", [
     {},
     {"uid_binding": {"uid": 60000, "sha256": "a" * 64}},
     {"forge": "forgejo"},

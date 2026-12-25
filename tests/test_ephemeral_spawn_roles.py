@@ -146,6 +146,37 @@ def test_an_override_added_to_the_parser_later_is_refused_by_default(worker, mon
     assert not worker.launched
 
 
+def test_allow_root_is_outside_the_setting_only_set_because_its_gate_is_stricter():
+    # setting_only_refused lists what a lead may pass and a setting-only role
+    # may not. --allow-root is refused to leads as well, in plan(), before any
+    # queue or lane wait; listing it here would say a lead may pass it.
+    assert "--allow-root" not in REFUSED
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_a_role_admitted_to_queue_is_still_refused_allow_root(worker, capsys, full):
+    _allow(worker.root, 'jobs = ["worker"]\n')
+    if full:   # max_agents = 1: the spawn would otherwise be queued as a ticket
+        assert _st(worker.root, *TASK, "it-0") == cli.OK and len(worker.launched) == 1
+    capsys.readouterr()
+    assert _st(worker.root, *TASK, "it-1", "--allow-root", "because") == cli.REFUSED
+    assert "wkr is not the administrator" in capsys.readouterr().err
+    assert len(worker.launched) == int(full) and eph.tickets(worker.root) == []
+    assert _st(worker.root, *TASK, "it-1") == cli.OK           # the same spawn, no flag
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_an_admitted_lead_is_refused_allow_root_under_spawn_admit(worker, capsys, full):
+    _allow(worker.root, 'jobs = ["lead", "worker"]\n')
+    worker.act("lea")
+    if full:
+        assert _st(worker.root, *TASK, "it-0") == cli.OK
+    capsys.readouterr()
+    assert _st(worker.root, *TASK, "it-1", "--allow-root", "because") == cli.REFUSED
+    assert "lea is not the administrator" in capsys.readouterr().err
+    assert eph.tickets(worker.root) == []
+
+
 def test_a_setting_only_role_may_not_queue_at_p0(worker, capsys):
     _allow(worker.root, 'jobs = ["worker"]\n')
     assert _st(worker.root, *TASK, "it-1", "--priority", "0") == cli.REFUSED
