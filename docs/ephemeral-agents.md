@@ -71,6 +71,23 @@ queue and disable auto-merge.
 If the reaper cannot verify the verdict, it still attempts the disarm and
 reports the result. It leaves the job blocked and posts no review.
 
+Before the disarm, `st` puts the `hold` label on the PR, because a disarm
+alone was re-armed by the next scheduled auto-merge pass, and that pass skips
+only held PRs. It does this only when the refused head is still the PR's head:
+a refusal of an older head sets no label. `st` reads the label back and
+records which review set it, at which head and when, under
+`ephemeral/review-holds/` in the ledger root. A PR that already carries `hold`
+or `do-not-merge` is left as it is and recorded as not set by `st`. Labels it
+cannot read, or a label write that is refused or does not read back, put a
+`hold UNKNOWN ... set the hold label by hand now` line first in the job
+result. The result never says held without a label that was read back. This
+applies wherever the review reports, the Mac included.
+
+An approve at the PR's current head removes the `hold` label only when `st`
+set it. The label must still carry the labelling event `st` recorded. A hold
+that a person or anything else set, or set again after `st` set it, stays.
+So does a hold whose ownership `st` cannot prove.
+
 A later approval can dismiss earlier `st` change reviews. Before each
 dismissal, `st` checks that the approved head is still the current PR head.
 A stale approval leaves the remaining reviews intact. Human reviews and

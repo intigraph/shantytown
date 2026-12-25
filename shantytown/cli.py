@@ -4960,7 +4960,7 @@ def _spawn_gh_write(argv, payload, run):
     return (answer if isinstance(answer, dict) else None), ""
 
 
-def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
+def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
     """A review job's REQUEST CHANGES, made binding on the forge. Returns
     (notes, problem); never raises, because reporting and teardown follow.
 
@@ -4997,7 +4997,7 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
         except Exception as error:  # noqa: BLE001 - an unproved review is reported, not assumed
             problems.append("GitHub REQUEST_CHANGES review unproved: "
                             + f"{type(error).__name__}: {str(error)[:160]}")
-    receipts, problem = _spawn_disarm_changes(rec, gh=gh, run=run)
+    receipts, problem = _spawn_disarm_changes(rec, gh=gh, run=run, root=root, head=head)
     if problem:
         problems.insert(0, problem)
     return notes + receipts, "; ".join(problems)
@@ -5010,16 +5010,27 @@ def _spawn_current_head(repo, pr, gh):
     return current
 
 
-def _spawn_disarm_changes(rec, *, gh=None, run=None):
-    """Even an unverified report can stop a merge, but cannot post a review."""
+def _spawn_disarm_changes(rec, *, gh=None, run=None, root=None, head=None):
+    """Even an unverified report can stop a merge, but cannot post a review.
+
+    The hold label goes on first: a disarm alone was re-armed by the next
+    scheduled auto-merge pass, which skips only held PRs. `head` is the refused
+    head; an unverified report falls back to the review job's pinned head."""
     import subprocess
-    from . import pr_auto_merge
+    from . import pr_auto_merge, review_hold
     if rec.get("forge") == "forgejo":
         return [], ""
     gh = gh or _gh_json
     run = run or subprocess.run
     repo, pr = rec["repo"], int(rec["pr"])
     notes, problems = [], []
+    if root is None:
+        hold_problem = (f"hold UNKNOWN on {repo}#{pr}: no controller ledger to record it in; "
+                        "the PR is NOT proved held, set the hold label by hand now")
+    else:
+        held, hold_problem = review_hold.place(root, rec, head or rec.get("head"), gh=gh, run=run)
+        if held:
+            notes.append(held)
     try:
         # An older change request still stands until approval at the current head.
         current = _spawn_current_head(repo, pr, gh)
@@ -5036,7 +5047,21 @@ def _spawn_disarm_changes(rec, *, gh=None, run=None):
     if problems:
         problems.insert(0, f"{repo}#{pr}: check current head and merge status now, "
                            "dequeue and disable auto-merge if open")
+    if hold_problem:
+        # First, so the lead reading the result sets the label in the same turn.
+        problems.insert(0, hold_problem)
     return notes, "; ".join(problems)
+
+
+def _spawn_release_own_hold(root, rec, head, *, gh=None, run=None):
+    """An approve at the current head removes only the hold st itself set."""
+    import subprocess
+    from . import review_hold
+    if rec.get("forge") == "forgejo":
+        return [], ""
+    note, problem = review_hold.release(root, rec, head, gh=gh or _gh_json,
+                                        run=run or subprocess.run)
+    return ([note] if note else []), problem
 
 
 def _spawn_clear_own_changes(rec, head, *, gh=None, run=None):
@@ -6568,7 +6593,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     value for value in (note, problem) if value)).strip()
             landing = None
             if job.get("job") == "review" and a.verdict == "request-changes":
-                notes, refused = _spawn_request_changes(job, a.head, findings)
+                notes, refused = _spawn_request_changes(job, a.head, findings, root=a.root)
                 summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else [])]).strip()
                 if refused:
                     problem = "; ".join(p for p in (problem, refused) if p)
@@ -6577,6 +6602,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     _spawn_record_landing(a.root, me, refused[:300], field="lifecycle_refusal")
             if job.get("job") == "review" and a.verdict == "approve":
                 cleared, uncleared = _spawn_clear_own_changes(job, a.head)
+                released, unreleased = _spawn_release_own_hold(a.root, job, a.head)
+                cleared, uncleared = cleared + released, "; ".join(
+                    p for p in (uncleared, unreleased) if p)
                 if cleared or uncleared:
                     summary += "\n\n" + "\n".join(cleared + ([uncleared] if uncleared else []))
             if job.get("job") == "review" and a.verdict == "approve" and review_only:
@@ -10644,9 +10672,9 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         if verdict == 'request-changes':
                             if verified:
                                 notes, refused = _spawn_request_changes(
-                                    rec, result['review']['head'], summary)
+                                    rec, result['review']['head'], summary, root=a.root)
                             else:
-                                notes, refused = _spawn_disarm_changes(rec)
+                                notes, refused = _spawn_disarm_changes(rec, root=a.root)
                             summary = "\n".join([summary.rstrip(), "", *notes,
                                                   *([refused] if refused else [])]).strip()
                             if refused:
@@ -10656,6 +10684,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         if verified and verdict == 'approve':
                             cleared, uncleared = _spawn_clear_own_changes(
                                 rec, result['review']['head'])
+                            released, unreleased = _spawn_release_own_hold(
+                                a.root, rec, result['review']['head'])
+                            cleared, uncleared = cleared + released, "; ".join(
+                                p for p in (uncleared, unreleased) if p)
                             if cleared or uncleared:
                                 summary += "\n\n" + "\n".join(
                                     cleared + ([uncleared] if uncleared else []))
