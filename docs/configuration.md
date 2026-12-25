@@ -734,9 +734,11 @@ Explicit controller-bound identities retain their assigned names.
   are used. Other words and an empty list are refused while the setting is on:
   without a prefix, the built-in list is what tells a job from another name.
 - The name does not say the kind. The job's record does, and `st agent spawn
-  --list`, result lines and the job's own messages show it as a separate word. A
-  check that needs the kind and has no record gets no proof from a plain name.
-- A crew member cannot have a name of this shape.
+  --list`, result lines, the job's own messages and its tmux window name show it
+  as a separate word (`UNKNOWN` when the record cannot be read). A check that
+  needs the kind and has no record gets no proof from a plain name.
+- A crew member cannot have a name of this shape, also while the setting is off:
+  `[crew.<name>]`, card writes and launches refuse it.
 - Older names stay valid, and jobs in flight keep theirs.
 
 Turn it on only when every tool that reads job names or `wt/<name>` branches
