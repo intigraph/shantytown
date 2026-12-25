@@ -4258,8 +4258,10 @@ for review, after the ending pushes the branch at the final head; an existing jo
 its body replaced and is marked ready for review, then read back. A body the job
 set on that PR during its run with `--publish --pr-body-file` is kept instead:
 that `--publish` marks the PR in `.work/pr-metadata.json`, and the ending keeps
-the PR's current body and adds the summary under `## Result summary` (replacing
-such a section an earlier ending added). The ending once replaced install notes
+the PR's current body and adds the summary under `## Result summary`, preceded
+by the marker line `<!-- st:result-summary -->`. A later ending replaces only the
+section that marker starts, never one inside a fenced code block, so a body that
+quotes the heading or has a report section of its own keeps it. The ending once replaced install notes
 and deployment values a job had written there. A body the job never set is
 replaced as before, and a new PR still opens with the declared body, else the
 summary. Its title is

@@ -328,6 +328,33 @@ def declared_metadata(rec):
 
 
 SUMMARY_HEADING = '## Result summary'
+# The heading alone cannot say who wrote it: a job's body that quoted it, showed
+# it in a code block or kept a report section of its own lost everything after
+# its first occurrence. The marker line is st's, so only st's section is cut.
+SUMMARY_MARKER = '<!-- st:result-summary -->'
+SUMMARY_SECTION = f'{SUMMARY_MARKER}\n{SUMMARY_HEADING}'
+_FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
+
+
+def _summary_start(body):
+    """Offset of the line holding st's own summary marker, or None.
+
+    A marker inside a fenced code block is text the job wrote, not st's. The
+    last unfenced marker is taken because st appends its section at the end."""
+    fence, start, offset = None, None, 0
+    for line in body.splitlines(keepends=True):
+        bare = line.rstrip('\r\n')
+        opened = _FENCE.match(bare)
+        if fence is None and opened:
+            fence = opened.group(1)
+        elif fence is not None:
+            if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence) \
+                    and not bare[opened.end():].strip():
+                fence = None
+        elif bare.strip() == SUMMARY_MARKER:
+            start = offset
+        offset += len(line)
+    return start
 
 
 def kept_body(current, summary):
@@ -338,10 +365,13 @@ def kept_body(current, summary):
     nothing of the job's own body remains, or when the result would exceed the
     forge limit (then the caller keeps the current body as it is)."""
     base = re.sub(r'(?:\n|\A)\s*Bead:\s*\S+\s*\Z', '', current or '')
-    base = re.split(rf'^{re.escape(SUMMARY_HEADING)}[ \t]*$', base, maxsplit=1, flags=re.M)[0].rstrip()
+    start = _summary_start(base)
+    if start is not None:
+        base = base[:start]
+    base = base.rstrip()
     if not base.strip():
         return None
-    return f'{base}\n\n{SUMMARY_HEADING}\n\n{summary.strip()}'
+    return f'{base}\n\n{SUMMARY_SECTION}\n\n{summary.strip()}'
 
 
 def _sanitize(api, repo, forge, fields):
