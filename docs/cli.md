@@ -77,9 +77,10 @@ st agent                      one agent
                               see and manage the ephemeral pool: runtime size, pause (spawns queue),
                               drain (spawns refused, live jobs finish), resume. docs/ephemeral-agents.md
   spawn --ephemeral --job apply --item <id> --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS
-  spawn --run-apply  # inside the protected apply job only
+  spawn --run-apply  # inside an apply job only: its one recorded request, once
+  spawn --clear-apply NAME --reason TEXT  # allow applies again on the group NAME left with an unknown outcome
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
-        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only]
+        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold] [--allow-root REASON]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead
                               (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
@@ -88,6 +89,10 @@ st agent                      one agent
                               that the job end paths drain, routed by harness cap and --track
                               share. Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
+                              Jobs are denied sudo, su, doas and admin osascript in their harness
+                              settings; --allow-root REASON (administrator only) lifts that.
+                              --list ends with whether this host gives jobs root (`sudo -n true`,
+                              probed once per host and again after a day).
                               A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
                               nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME

@@ -511,7 +511,7 @@ def test_unknown_assignee_does_not_disable_rule_zero_or_p0_plate(tmp_path, monke
     monkeypatch.setattr(feed_check, "governor_admits", lambda root: None)
     inp = sp.gather(tmp_path, "hammond", reg=Reg(), panes=object(),
                     runtime=object(), events=_Events())
-    assert inp.dispatchable == [("aegis-2", "t2")]
+    assert inp.dispatchable == 1 and inp.dispatchable_items == [("aegis-2", "t2")]
     assert [i.id for i in inp.p0_plate] == ["aegis-2", "aegis-3"]
     assert sp.decide(inp).by == sp.BY_RULE_ZERO
 
