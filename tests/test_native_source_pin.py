@@ -218,7 +218,9 @@ def test_refresh_callback_inherits_verified_exclusive_descriptor(source,monkeypa
     root,_,_,_,_=source
     calls=[]
     def run(argv,**kw):
-        fd=int(kw['env']['AEGIS_NATIVE_SOURCE_REFRESH_FD'])
+        fd=int(kw['env']['SHANTY_NATIVE_SOURCE_REFRESH_FD'])
+        # The kept former name carries the same lease (deployed refreshers read it).
+        assert kw['env']['AEGIS_NATIVE_SOURCE_REFRESH_FD']==str(fd)
         assert kw['pass_fds']==(fd,)
         assert pin.check_refresh_fd(fd,root)['root']==str(root)
         calls.append(argv)
@@ -227,6 +229,63 @@ def test_refresh_callback_inherits_verified_exclusive_descriptor(source,monkeypa
     monkeypatch.setattr(sys,'argv',['native-source-pin','refresh','--','/operator/refresh','--check'])
     assert pin.main()==0
     assert calls==[['/operator/refresh','--check']]
+
+
+def _old_name_refresher(root,outcome):
+    """A refresher that, like the deployed one, reads only the former fd name.
+
+    Without it in its environment it re-enters refresh to take the lease, which
+    meets the lease its own parent holds and exits 0 having updated nothing.
+    """
+    def run(argv,**kw):
+        value=(kw.get('env') or {}).get('AEGIS_NATIVE_SOURCE_REFRESH_FD')
+        if value is None:
+            outcome.append(('recursed',pin.main()))
+        else:
+            fd=int(value)
+            assert kw['pass_fds']==(fd,)
+            assert pin.check_refresh_fd(fd,root)['root']==str(root)
+            outcome.append(('updated',fd))
+        return type('Result',(),{'returncode':0})()
+    return run
+
+
+def test_refresher_reading_only_the_former_fd_name_gets_the_lease(source,monkeypatch,capsys):
+    root,_,_,_,_=source
+    outcome=[]
+    monkeypatch.setattr(pin.subprocess,'run',_old_name_refresher(root,outcome))
+    monkeypatch.setattr(sys,'argv',['native-source-pin','refresh','--','/operator/refresh'])
+    assert pin.main()==0
+    assert [kind for kind,_ in outcome]==['updated']
+    assert 'SKIP source refresh' not in capsys.readouterr().out
+
+
+def test_new_fd_name_alone_sends_an_old_name_refresher_into_its_own_lock(source,monkeypatch,capsys):
+    # The red control for the test above: the failure the kept name prevents.
+    root,_,_,_,_=source
+    outcome=[]
+    monkeypatch.setattr(pin,'REFRESH_FD_ENV_NAMES',(pin.REFRESH_FD_ENV,))
+    monkeypatch.setattr(pin.subprocess,'run',_old_name_refresher(root,outcome))
+    monkeypatch.setattr(sys,'argv',['native-source-pin','refresh','--','/operator/refresh'])
+    assert pin.main()==0
+    assert outcome==[('recursed',0)]
+    assert 'SKIP source refresh: native source lease busy' in capsys.readouterr().out
+
+
+def test_real_child_reading_only_the_former_fd_name_holds_the_exclusive_lease(source,monkeypatch,capfd):
+    _,_,value,_,_=source
+    child=("import fcntl,os,sys\n"
+           "fd=int(os.environ['AEGIS_NATIVE_SOURCE_REFRESH_FD'])\n"
+           "assert os.environ['SHANTY_NATIVE_SOURCE_REFRESH_FD']==str(fd)\n"
+           "a,b=os.fstat(fd),os.stat(sys.argv[1])\n"
+           "assert (a.st_dev,a.st_ino)==(b.st_dev,b.st_ino)\n"
+           "fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)\n"
+           "other=os.open(sys.argv[1],os.O_RDONLY)\n"
+           "try:\n fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)\n"
+           "except BlockingIOError:print('LEASE_HELD_BY_PARENT_HANDOFF')\n")
+    monkeypatch.setattr(sys,'argv',['native-source-pin','refresh','--',sys.executable,'-I','-c',child,value['lock_file']])
+    assert pin.main()==0
+    assert "LEASE_HELD_BY_PARENT_HANDOFF" in capfd.readouterr().out
 
 
 def test_source_pin_demo_current_mutated_and_refresh_controls(source):

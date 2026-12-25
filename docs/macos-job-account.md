@@ -1,7 +1,7 @@
 # macOS protected job account
 
 Unattended ephemeral jobs need their own Unix identity. This page ports the
-Linux job-slot setup (the goldblum `shantytown_job_slots` role and
+Linux job-slot setup (the deployment's own Linux slot provisioning and
 [Check the protected apply slot](ephemeral-agents.md#check-the-protected-apply-slot))
 to macOS. It gives the operator three scripts in `scripts/macos/`: one sets the
 account up, one checks it, one undoes it. The operator runs them with an admin
@@ -107,7 +107,7 @@ no admin rights, no direct group memberships, no group it cannot explain (see
 sudo rights beyond `submit`. Running
 as the job user, it then tries to read or enter the operator's home and the
 controller's home: `.ssh` and every key in it, `.claude`, `.claude.json`,
-`.config` (including `aegis`, `shantytown` and `gh`), `.netrc`,
+`.config` (including `shantytown`, `quipu` and `gh`), `.netrc`,
 `.git-credentials`, `~/Library/Keychains`, and each `--target`. A positive
 control first proves that the job user can write its own home. Without it,
 each "denied" result could just mean the probe runner was broken.

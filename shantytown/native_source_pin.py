@@ -337,6 +337,12 @@ def normalize_refresh_metadata(fd, root):
         os.close(directory)
 
 
+REFRESH_FD_ENV = 'SHANTY_NATIVE_SOURCE_REFRESH_FD'
+# Kept compatibility name: deployed refreshers still read only this one.
+LEGACY_REFRESH_FD_ENV = 'AEGIS_NATIVE_SOURCE_REFRESH_FD'
+REFRESH_FD_ENV_NAMES = (REFRESH_FD_ENV, LEGACY_REFRESH_FD_ENV)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -375,7 +381,13 @@ def main():
         with refreshing() as lease:
             if lease is None:
                 return subprocess.run(argv).returncode
-            env = dict(os.environ, AEGIS_NATIVE_SOURCE_REFRESH_FD=str(lease.fd))
+            # Both names carry the same lease. A refresher that reads only the
+            # former name found it unset, re-entered refresh, met its own
+            # exclusive lock and exited 0 without updating. The former name is
+            # kept for compatibility; removing it is a later, separate change.
+            env = dict(os.environ)
+            for name in REFRESH_FD_ENV_NAMES:
+                env[name] = str(lease.fd)
             return subprocess.run(argv, env=env, pass_fds=(lease.fd,)).returncode
     except BlockingIOError:
         if args.command == 'refresh':

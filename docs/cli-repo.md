@@ -68,8 +68,9 @@ requested repository and its matching origin deliberately, then run preflight
 again. A legacy-owner `origin` can remain unchanged when the deployment's
 `scripts/lib/stack_repos.py canonical` helper maps it to the requested current
 slug **and** GitHub resolves it to that slug with the same stable repository ID.
-The optional helper lives under
-`${XDG_DATA_HOME:-~/.local/share}/aegis-exec-src/`; exact origins need no helper.
+The optional helper lives in the deployment's script checkout named by
+`SHANTY_FLEET_SCRIPTS`; exact origins need no helper, and with the setting unset a
+non-exact origin refuses with the same fix.
 Missing, unreadable or unmapped policy, a foreign host/owner, an unproven redirect,
 or a redirect race refuses before POST and names a concrete `git remote set-url`
 fix. The requested repository must still be the forge's canonical slug.
@@ -207,7 +208,7 @@ repeated pages or the inventory bound leave coverage unproved.
 
 Task recovery and existing-PR publication pushes keep their hooks enabled and
 allow at least 600 seconds, matching `st repo push`. If
-`AEGIS_PREPUSH_LINT_TIMEOUT` declares a longer hook allowance, the push allows
+`SHANTY_PREPUSH_LINT_TIMEOUT` declares a longer hook allowance, the push allows
 that value plus 60 seconds for transport (declared values: 1–3540 seconds).
 Recovery reports include the immutable pushed SHA only after remote read-back;
 a failed read-back stays UNKNOWN. A remote ref already at the local SHA counts

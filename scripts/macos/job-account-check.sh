@@ -226,7 +226,7 @@ targets=""
 for home in "$OPERATOR_HOME" "$CONTROLLER_HOME"; do
     [ -n "$home" ] || continue
     targets="$targets$home$nl$home/.ssh$nl$home/.claude$nl$home/.claude.json$nl$home/.config$nl"
-    targets="$targets$home/.config/aegis$nl$home/.config/shantytown$nl$home/.config/gh$nl"
+    targets="$targets$home/.config/shantytown$nl$home/.config/quipu$nl$home/.config/gh$nl"
     targets="$targets$home/.netrc$nl$home/.git-credentials$nl$home/Library/Keychains$nl"
     for key in "$home"/.ssh/id_*; do
         [ -e "$key" ] && targets="$targets$key$nl"

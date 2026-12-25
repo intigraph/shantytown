@@ -2667,7 +2667,7 @@ def build_parser() -> argparse.ArgumentParser:
     ib.add_argument("--json", action="store_true", help="with broadcast: per-recipient durable receipts")
     ib.add_argument("-d", "--durable", action="store_true",
                     help="must-survive: deliver to the recipient's INBOX (an item "
-                         "on the aegis store with the configured backend), then "
+                         "on the deployment's store with the configured backend), then "
                          "best-effort live send. Default is ephemeral send-keys.")
     ib.add_argument("--routine", action="store_true",
                     help="with -d only: opt-in batchable progress; scoped admin "

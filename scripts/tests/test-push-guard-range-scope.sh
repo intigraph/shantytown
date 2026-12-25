@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test-push-guard-range-scope.sh — the pre-push guard must scan the RANGE
-# per-commit, not the range's net diff (aegis-gsbs1).
+# per-commit, not the range's net diff.
 #
 # WHY THIS TEST EXISTS. The guard refused a push that added an internal
 # identifier — correctly. The author then added a SCRUB COMMIT rather than
@@ -28,7 +28,7 @@ PUBLIC_URL='https://github.com/example/shantytown.git'
 
 # The internal host is assembled at RUNTIME, per this file's own convention above.
 # It was a LITERAL here until 2026-08-07 and was PUBLIC on origin/main for as long
-# as this file existed (aegis-qtweq) — the leak arrived inside 75a952e, the commit
+# as this file existed — the leak arrived inside 75a952e, the commit
 # that HARDENED this very guard. That is the likeliest way this recurs: the fixture
 # a guard needs in order to prove it catches real hostnames is itself a real
 # hostname. The rest of the file already knew that; line 28 simply escaped the rule.
@@ -36,7 +36,7 @@ PUBLIC_URL='https://github.com/example/shantytown.git'
 # ⛔ DO NOT "simplify" this to a reserved name such as forge.invalid. It looks like
 # the obvious scrub and it SILENTLY INVERTS the assertion at the bottom of this file.
 # The guard classifies a remote as internal with internal_host_re taken from the
-# DEPLOYED config (~/.config/aegis/scrub-patterns.conf), which this test does not
+# DEPLOYED config ($SCRUB_PATTERNS_FILE or its default), which this test does not
 # synthesise — so, measured 2026-08-07 against that real config:
 #     the assembled host below     -> INTERNAL   (guard allows: what we assert)
 #     ssh://git@forge.invalid/…    -> public     (guard scans and REFUSES)
@@ -91,7 +91,7 @@ check() { # $1=label $2=actual $3=expected
 
 # THE REGRESSION. Net diff of BASE..TIP is empty — the leak is added and removed
 # inside the range — yet the push publishes the leaking blob. Must REFUSE.
-check "leak+scrub range refuses (the aegis-gsbs1 case)" "$(run "$TIP" "$BASE" "$PUBLIC_URL")" 1
+check "leak+scrub range refuses" "$(run "$TIP" "$BASE" "$PUBLIC_URL")" 1
 
 # Negative control. Without this, a guard that refuses everything passes the
 # test above and blocks all work — which is how a guard gets uninstalled.

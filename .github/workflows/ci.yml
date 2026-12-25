@@ -56,6 +56,10 @@ jobs:
       # Keep this in the already-required test jobs: an edited title must
       # invalidate their checks even when the source SHA has not changed.
       - name: Conventional squash title
+        # Tracker-ID prefixes are deployment detail, held as a repository
+        # variable; unset checks the conventional shape only.
+        env:
+          SHANTY_TRACKER_ID_PREFIXES: ${{ vars.SHANTY_TRACKER_ID_PREFIXES || '' }}
         run: python scripts/check-pr-title.py
 
       # `pip install -e .` installs the package and its console script. The

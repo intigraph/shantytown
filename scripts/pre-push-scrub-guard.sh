@@ -30,30 +30,44 @@ set -uo pipefail
 # So: this file holds the MECHANISM, the config holds the NAMES, and the config
 # lives outside the public repo.
 #
-#   $SCRUB_PATTERNS_FILE, else ~/.config/aegis/scrub-patterns.conf
+#   $SCRUB_PATTERNS_FILE, else $XDG_CONFIG_HOME/shantytown/scrub-patterns.conf
+#   (XDG_CONFIG_HOME defaults to ~/.config; the default names no deployment)
 #   two lines:  internal_host_re=...      the forge that may receive them
 #               patterns=...              ERE alternation of forbidden names
+#   or one:     scrub=off                 the explicit way to want no scan
 #
-# Source of truth is the policy graph (aegis-mqnl); the config is a generated
+# Source of truth is the policy graph; the config is a generated
 # projection of it, so this hook and the pre-edit guard cannot drift into
 # disagreeing about what is forbidden. Regenerate, do not hand-edit.
 #
-# NO CONFIG => FAIL OPEN, LOUDLY. A push guard that hard-failed when unconfigured
-# would block every push on every machine that had not been set up, and would be
-# removed the same day. Loud on stderr, exit 0, so "the guard did not run" is at
-# least visible rather than silent.
+# NO CONFIG => REFUSE. This guard used to fail open with a warning when its file
+# was absent, on the theory that a guard which blocks unconfigured machines gets
+# removed. What happened instead: the default path moved, a host kept its file at
+# the old path, and every public push from it went out unscanned behind a warning
+# nobody read. An INSTALLED guard is a host that asked to be guarded, so a missing,
+# empty or unreadable file now refuses the push with one line naming the path and
+# the key. Wanting no scan is possible, but only by saying so: `scrub=off` in the
+# file. Absence never means off.
 
-CONF="${SCRUB_PATTERNS_FILE:-$HOME/.config/aegis/scrub-patterns.conf}"
+SCRUB_KEY=SCRUB_PATTERNS_FILE
+CONF_DEFAULT="${XDG_CONFIG_HOME:-$HOME/.config}/shantytown/scrub-patterns.conf"
+# The default before it moved under shantytown/. Kept only to detect a file left
+# there, so the refusal can name both paths instead of a bare "missing".
+CONF_LEGACY="$HOME/.config/aegis/scrub-patterns.conf"
+CONF="${SCRUB_PATTERNS_FILE:-$CONF_DEFAULT}"
+# ok | off | missing | moved | unreadable | empty — decided once, below.
+CONF_STATE=ok
+SCRUB_OFF=""
 INTERNAL_HOST_RE=""
 PATTERNS=""
-# Ticket IDs (aegis-9cr1). Projected SEPARATELY from block-tier names because they
+# Ticket IDs. Projected SEPARATELY from block-tier names because they
 # are enforced differently: internal names are refused in the diff AND commit
 # messages; ticket IDs are refused only in FILE CONTENT (a public CHANGELOG or a
 # source comment — the quipu #38 leak), NOT in commit messages, which keep the
 # bead ref for internal git history. Same graph rule, distinct enforcement point.
 TICKET_PATTERNS=""
-# WHERE the ticket rule applies — a git pathspec list, projected from the graph
-# (aegis-4boql). Ticket IDs are refused in USER-FACING artefacts (a published
+# WHERE the ticket rule applies — a git pathspec list, projected from the graph.
+# Ticket IDs are refused in USER-FACING artefacts (a published
 # CHANGELOG, README, docs/) and ALLOWED in source comments and docstrings, which
 # is this fleet's documentation convention and the reason its comments are worth
 # reading: a citation next to the code is how the reasoning stays findable.
@@ -68,40 +82,61 @@ TICKET_PATTERNS=""
 # EMPTY MEANS EVERYWHERE, deliberately. An old or un-regenerated config must keep
 # TODAY's behaviour rather than silently checking nothing — a scope that fails
 # open is a guard that reports success while enforcing less than it says.
-# (Named TICKET_PATHS here until aegis-o4a3k; the reader below is
+# (Named TICKET_PATHS here until the broken-config fix; the reader below is
 # TICKET_EXEMPT_RE, so the rename left this variable with no default at all.
 # Under `set -u` a config missing the key then killed ticket_files' subshell —
 # an unbound-variable error on stderr and the ticket arm silently skipped for
-# that commit. Not hypothetical: the stale emitter in aegis-akh22 emitted no
+# that commit. Not hypothetical: a stale emitter once emitted no
 # ticket_exempt_path_re at all, which is exactly this config.)
 TICKET_EXEMPT_RE=""
-if [ -r "$CONF" ]; then
-  # shellcheck disable=SC1090
-  internal_host_re=""; patterns=""
-  while IFS='=' read -r k v; do
+if [ ! -e "$CONF" ]; then
+  CONF_STATE=missing
+  [ -z "${SCRUB_PATTERNS_FILE:-}" ] && [ -e "$CONF_LEGACY" ] && CONF_STATE=moved
+elif [ ! -f "$CONF" ] || [ ! -r "$CONF" ]; then
+  CONF_STATE=unreadable
+elif [ ! -s "$CONF" ]; then
+  CONF_STATE=empty
+else
+  while IFS='=' read -r k v || [ -n "$k" ]; do
     case "$k" in
       internal_host_re) INTERNAL_HOST_RE="$v" ;;
       patterns)         PATTERNS="$v" ;;
       ticket_patterns)  TICKET_PATTERNS="$v" ;;
       ticket_exempt_path_re) TICKET_EXEMPT_RE="$v" ;;
+      scrub)            SCRUB_OFF="$v" ;;
     esac
-  done < "$CONF"
+  done < "$CONF" 2>/dev/null || CONF_STATE=unreadable
+  if [ "$CONF_STATE" = ok ]; then
+    if [ "$SCRUB_OFF" = off ]; then CONF_STATE=off
+    elif [ -z "$PATTERNS" ]; then CONF_STATE=empty
+    fi
+  fi
 fi
+
+# config_refusal — the ONE line a refused push prints; empty when the file is usable.
+config_refusal() {
+  case "$CONF_STATE" in
+    missing) printf '%s' "patterns file $CONF is missing; set $SCRUB_KEY to the generated patterns file (or put scrub=off in it to want no scan)" ;;
+    moved) printf '%s' "patterns file $CONF is missing, but $CONF_LEGACY (the old default path) exists; move it to $CONF or set $SCRUB_KEY=$CONF_LEGACY" ;;
+    unreadable) printf '%s' "patterns file $CONF is unreadable; fix its permissions or set $SCRUB_KEY to a readable patterns file" ;;
+    empty) printf '%s' "patterns file $CONF names no patterns=; regenerate it, point $SCRUB_KEY at the generated file, or put scrub=off in it to want no scan" ;;
+  esac
+}
 
 # ── A PRESENT-BUT-BROKEN CONFIG DISARMS THIS GUARD, AND ONLY --selftest LOOKED ──
 # The no-config case above fails open LOUDLY, on purpose. The broken-config case
 # failed open SILENTLY, which is the worse half, and it is the half that happened.
 #
-# aegis-m3jpf: the governed private-IPv4 rule reached this file as PCRE `\d{1,3}`.
+# First: the governed private-IPv4 rule reached this file as PCRE `\d{1,3}`.
 # POSIX ERE has no `\d`, so grep -E read it as a literal letter d, the arm required
 # a `d` inside an IP address, and it matched nothing across five public repos.
-# aegis-akh22: the SAME break, four weeks later, from regenerating the config out of
+# Second: the SAME break, four weeks later, from regenerating the config out of
 # a 426-commit-stale checkout of the emitter. Both times --selftest caught it. Both
 # times only because somebody ran --selftest. Nothing looked at push time, and push
 # time is the only moment that decides anything.
 #
 # Three ways a config disarms this guard. All three measured on this host, with the
-# live grep, under aegis-o4a3k:
+# live grep:
 #
 #   1. `patterns` is not a valid ERE   -> grep -E exits 2 on every call, and every
 #                                         call site swallows it with `|| true`, so
@@ -113,7 +148,7 @@ fi
 #
 # (3) is the widest and the least visible: the guard is entirely off for public
 # pushes and prints nothing at all. It is not a what-if — the stale emitter in
-# aegis-akh22 dropped `ticket_exempt_path_re` from this same file, so silently
+# the second incident dropped `ticket_exempt_path_re` from this same file, so silently
 # dropping a key is a MEASURED behaviour of this config path.
 #
 # WHAT WE DO ABOUT IT: enforce MORE, never less, and say so on stderr. Same rule the
@@ -158,13 +193,13 @@ harden_config() {
     return 0
   fi
   # Non-vacuity, one probe per RFC1918 block — it was ONE arm that was dead in
-  # aegis-m3jpf and a single probe would have kept missing the other two. These
+  # the first incident and a single probe would have kept missing the other two. These
   # addresses are top-of-range in each block, in use on no estate this guard
   # protects, so they exercise every arm and publish nothing about anyone.
   for probe in 10.255.255.1 172.31.255.1 192.168.255.1; do
     printf '%s\n' "$probe" | grep -qE "$PATTERNS" && continue
     CONFIG_DEGRADED="patterns= does not match private address space (probe $probe).
-  That is the aegis-m3jpf/aegis-akh22 failure: a PCRE construct such as \\d reaching a
+  That is the known failure: a PCRE construct such as \\d reaching a
   grep -E consumer, or an emitter that dropped the arm. The rest of patterns= still
   applies; the private-address arm below is this guard's own reconstruction."
     PATTERNS="$PATTERNS|$BUILTIN_RFC1918"
@@ -178,14 +213,13 @@ warn_degraded() {
   echo "⚠ pre-push-scrub-guard: THE CONFIG WAS ENFORCING LESS THAN IT SAYS." >&2
   echo "  $CONFIG_DEGRADED" >&2
   echo "  Fix: regenerate from a checkout you have JUST FETCHED (a stale emitter is" >&2
-  echo "       how this breaks — aegis-akh22), then run:  $0 --selftest" >&2
-  echo "  Refs: aegis-m3jpf, aegis-akh22, aegis-o4a3k" >&2
+  echo "       how this breaks), then run:  $0 --selftest" >&2
 }
 
 # ticket_files <from> <to|commit> — the changed files this rule GOVERNS, i.e.
 # every changed file its exemption regex does not name. ONE definition, shared
 # with yupana, which matches the identical string against the same repo-relative
-# path (aegis-rdclc). Unset regex -> every file, the pre-scope behaviour, so a
+# path. Unset regex -> every file, the pre-scope behaviour, so a
 # stale config enforces MORE than the graph asks and never less.
 ticket_files() {
   if [ -n "${2:-}" ]; then
@@ -351,7 +385,7 @@ if [ "${1:-}" = "--selftest" ]; then
     printf '%s\n' "$ok" > "$tmp/clean"
     if grep -nEq "$PATTERNS" "$tmp/clean"; then echo "FAIL fires on clean: $ok"; fail=1; else echo "ok   silent on: $ok"; fi
   done
-  # Ticket IDs (aegis-9cr1). Synthetic prefix `zz-` so no real tracker prefix
+  # Ticket IDs. Synthetic prefix `zz-` so no real tracker prefix
   # appears in this public file. MUST detect a ticket in file content; MUST NOT
   # fire on ordinary prose that merely contains a hyphenated word.
   TICKET_PATTERNS='\bzz-[a-z0-9]{3,6}\b'
@@ -365,7 +399,7 @@ if [ "${1:-}" = "--selftest" ]; then
   done
   if printf 'ssh://git@forge.invalid/x/y.git' | grep -qE "$INTERNAL_HOST_RE"; then echo "ok   recognises the internal forge"; else echo "FAIL internal forge unrecognised"; fail=1; fi
   if printf 'git@github.com:example/x.git' | grep -qE "$INTERNAL_HOST_RE"; then echo "FAIL treats github as internal"; fail=1; else echo "ok   treats github as public"; fi
-  # ── THE LIVE CONFIG, not a stand-in (aegis-m3jpf) ──────────────────────────
+  # ── THE LIVE CONFIG, not a stand-in ──────────────────────────
   # Everything above asserts on a SYNTHETIC pattern, and this file used to say
   # that proving the mechanism was "the only thing this file is now responsible
   # for". That scoping IS the defect it let through.
@@ -420,11 +454,31 @@ if [ "${1:-}" = "--selftest" ]; then
     echo "SKIP live-config controls — no config at \$CONF (this is NOT a pass)"
   fi
 
-  # The unconfigured path must be VISIBLE, never silent.
-  out=$(SCRUB_PATTERNS_FILE=/nonexistent "$0" --check-unconfigured 2>&1 >/dev/null)
-  case "$out" in *"NOT CONFIGURED"*) echo "ok   unconfigured is loud" ;; *) echo "FAIL unconfigured is silent"; fail=1 ;; esac
+  # An unusable patterns file must REFUSE, naming the path and the key; only an
+  # explicit scrub=off may pass without patterns.
+  # In the selftest's own directory: a fixture allocation here would shift the
+  # numbering the setup-fault tests inject failures by.
+  r="$tmp/config-states"
+  mkdir -p "$r" || { echo "FAIL selftest config-state directory" >&2; exit 1; }
+  : > "$r/empty.conf"
+  printf 'scrub=off\n' > "$r/off.conf"
+  for arm in missing empty; do
+    cf="$r/does-not-exist"; [ "$arm" = empty ] && cf="$r/empty.conf"
+    out=$(SCRUB_PATTERNS_FILE="$cf" "$0" --check-unconfigured 2>&1 >/dev/null); rc=$?
+    if [ "$rc" -ne 0 ] && [[ "$out" == *REFUSED*"$cf"*SCRUB_PATTERNS_FILE* ]]; then
+      echo "ok   $arm patterns file refuses, naming path and key"
+    else
+      echo "FAIL $arm patterns file did not refuse (rc=$rc)"; fail=1
+    fi
+  done
+  if SCRUB_PATTERNS_FILE="$r/off.conf" "$0" --check-unconfigured >/dev/null 2>&1; then
+    echo "ok   explicit scrub=off is the one way to want no scan"
+  else
+    echo "FAIL explicit scrub=off was refused"; fail=1
+  fi
+  rm -rf "$r"
 
-  # NEW-REF REACHABILITY (aegis-5c9z): a real bare remote + clone, because this
+  # NEW-REF REACHABILITY: a real bare remote + clone, because this
   # control is about ref-walking, not pattern matching. A tag pointing at
   # already-public history must ADD nothing; a new branch with a new leak must
   # still be caught. Reserved .invalid names only.
@@ -445,7 +499,7 @@ if [ "${1:-}" = "--selftest" ]; then
       git tag v1
       if echo "refs/tags/v1 $(git rev-parse v1) refs/tags/v1 $Z" | SCRUB_PATTERNS_FILE="$cf" bash "$SELF" origin "$r/pub.git" >/dev/null 2>&1; then
         echo "ok   tag on public history is allowed"
-      else echo "FAIL tag on public history refused (aegis-5c9z)"; exit 1; fi
+      else echo "FAIL tag on public history refused"; exit 1; fi
       # new branch adding a new leak -> refuse
       git checkout -q -b feat; echo "new bad-thing.invalid" > g.txt; git add g.txt; git commit -qm feat
       if echo "refs/heads/feat $(git rev-parse feat) refs/heads/feat $Z" | SCRUB_PATTERNS_FILE="$cf" bash "$SELF" origin "$r/pub.git" >/dev/null 2>&1; then
@@ -455,7 +509,7 @@ if [ "${1:-}" = "--selftest" ]; then
     rm -rf "$r"
   fi
 
-  # ── A BROKEN CONFIG MUST NOT DISARM THE GUARD (aegis-o4a3k) ────────────────
+  # ── A BROKEN CONFIG MUST NOT DISARM THE GUARD ────────────────
   # Every arm above proves the guard works when the config is SOUND. None of them
   # could fail for the reason the guard has actually failed twice: a config that
   # loads cleanly and enforces nothing. So these arms break the config on purpose,
@@ -517,7 +571,7 @@ if [ "${1:-}" = "--selftest" ]; then
         echo "ok   an unparseable patterns= falls back and says so"
       else echo "FAIL refused, but not on the address and/or without naming the broken config"; exit 1; fi
 
-      # 3. THE aegis-m3jpf/akh22 BREAK ITSELF, verbatim: PCRE \d in an ERE
+      # 3. THE KNOWN BREAK ITSELF, verbatim: PCRE \d in an ERE
       #    consumer. Compiles, matches nothing, five public repos, four weeks.
       cf="$r/c3"; printf 'internal_host_re=forge\\.invalid\npatterns=192\\.168\\.\\d{1,3}\\.\\d{1,3}\n' > "$cf"
       out=$(echo "$LINE" | SCRUB_PATTERNS_FILE="$cf" bash "$SELF" origin "$r/pub.git" 2>&1); rc=$?
@@ -543,7 +597,7 @@ if [ "${1:-}" = "--selftest" ]; then
     rm -rf "$r"
   fi
 
-  # TICKET SCOPE (aegis-4boql). BOTH OUTCOMES, on a real repo, because the whole
+  # TICKET SCOPE. BOTH OUTCOMES, on a real repo, because the whole
   # ruling is that the rule must fire in one place and not another — and a scope
   # is exactly the kind of change that can silently degrade into "never fires".
   # A rule proven only to stay quiet is indistinguishable from a rule that was
@@ -568,10 +622,10 @@ if [ "${1:-}" = "--selftest" ]; then
       git add pkg/mod.py; git commit -qm "src comment"
       if echo "refs/heads/src $(git rev-parse src) refs/heads/src $Z" | SCRUB_PATTERNS_FILE="$cf" bash "$SELF" origin "$r/pub.git" >/dev/null 2>&1; then
         echo "ok   ticket in a source comment is allowed"
-      else echo "FAIL ticket in a source comment refused (aegis-4boql)"; exit 1; fi
+      else echo "FAIL ticket in a source comment refused"; exit 1; fi
 
       # 2. same id in a USER-FACING artefact -> ALLOWED, but it must WARN.
-      #    This case asserted REFUSED until aegis-krlog, which is what blocked
+      #    This case asserted REFUSED until the warn-tier fix; that is what blocked
       #    every shantytown push. The graph rates pattern_bead-reference `warn`
       #    while every other pattern is `block`, so refusing here was the guard
       #    disagreeing with its own source of truth.
@@ -585,7 +639,7 @@ if [ "${1:-}" = "--selftest" ]; then
       git add CHANGELOG.md; git commit -qm changelog
       out=$(echo "refs/heads/chg $(git rev-parse chg) refs/heads/chg $Z" | SCRUB_PATTERNS_FILE="$cf" bash "$SELF" origin "$r/pub.git" 2>&1); rc=$?
       if [ "$rc" -ne 0 ]; then
-        echo "FAIL ticket in a CHANGELOG was REFUSED — warn tier regressed to block (aegis-krlog)"; exit 1
+        echo "FAIL ticket in a CHANGELOG was REFUSED — warn tier regressed to block"; exit 1
       elif out_has 'bead references'; then
         echo "ok   ticket in a CHANGELOG is allowed AND warned about"
       else
@@ -658,7 +712,7 @@ if [ "${1:-}" = "--selftest" ]; then
     rm -rf "$r"
   fi
 
-  # ── THE CHAIN (aegis-tnpf6h) ───────────────────────────────────────────────
+  # ── THE CHAIN ───────────────────────────────────────────────
   # This guard is the only writable seam on .git/hooks/pre-push (the hook itself
   # is a re-asserted symlink), so every other push-time guard on this host hangs
   # off the pre-push.d chain below. Four properties, each of which has a real
@@ -670,7 +724,7 @@ if [ "${1:-}" = "--selftest" ]; then
   #                sees an empty list concludes the push touches nothing and
   #                allows it. This disarms in the ALLOW direction, silently.
   #   refuses    — a chained refusal must refuse the push
-  #   unconfigured — the scrub's own fail-open path must still run the chain, or
+  #   unconfigured — the scrub's own refusal must still run the chain, or
   #                deleting a config file disarms every guard hanging off it
   if command -v git >/dev/null 2>&1; then
     r=$(selftest_fixture) || { echo "FAIL selftest fixture allocation" >&2; exit 1; }
@@ -711,11 +765,13 @@ PROBE
       [ "$rc" != 0 ] && echo "ok   chained refusal refuses the push" \
                      || { echo "FAIL chained refusal was swallowed (rc=0)"; exit 1; }
 
-      # the scrub's UNCONFIGURED fail-open path must still run the chain
+      # an UNCONFIGURED scrub refuses, and the chain still runs behind it
       out=$(printf '%s\n' "$refline" | SCRUB_PATTERNS_FILE="$r/does-not-exist" \
-              bash "$SELF" origin https://example.com/x.git 2>&1)
+              bash "$SELF" origin https://example.com/x.git 2>&1); rc=$?
       case "$out" in *CHAIN-RAN*) echo "ok   chain runs even when the scrub is unconfigured";;
         *) echo "FAIL unconfigured scrub skipped the chain"; exit 1;; esac
+      [ "$rc" != 0 ] && echo "ok   unconfigured scrub refuses the push" \
+                     || { echo "FAIL unconfigured scrub allowed the push"; exit 1; }
     ) || fail=1
     rm -rf "$r"
   fi
@@ -830,7 +886,7 @@ PUBLIC_ARTIFACT_RECORD='  {"name": "nvidia-curand-cu12", "sha256": "b32331d4f4df
   exit "$fail"
 fi
 
-# ── CHAINING: this guard is a DISPATCHER as well as a check (aegis-tnpf6h) ──
+# ── CHAINING: this guard is a DISPATCHER as well as a check ──
 # install-scrub-guard.sh arms every public repo BY REFERENCE — `.git/hooks/pre-push`
 # is an absolute symlink to one read-only source, re-asserted twice an hour by cron.
 # That is deliberate and good, and it means .git/hooks/pre-push IS NOT AVAILABLE to
@@ -874,9 +930,17 @@ chain_exit() {
   exit "$rc"
 }
 
-if [ -z "$PATTERNS" ]; then
-  echo "⚠ pre-push-scrub-guard: NOT CONFIGURED ($CONF missing) — this push was" >&2
-  echo "  NOT checked for internal names. Failing open on purpose; see aegis-mqnl." >&2
+# --check-unconfigured answers for the installer's --check and the selftest with
+# the same verdict a push would get: exit 1 refused, exit 0 usable or explicitly off.
+refusal=$(config_refusal)
+if [ -n "$refusal" ]; then
+  echo "✖ pre-push-scrub-guard: REFUSED: $refusal" >&2
+  [ "${1:-}" = "--check-unconfigured" ] && exit 1
+  chain_exit 1
+fi
+if [ "$CONF_STATE" = off ]; then
+  echo "pre-push-scrub-guard: scrub=off in $CONF, so this push is not scanned for internal names (explicitly off)." >&2
+  [ "${1:-}" = "--check-unconfigured" ] && exit 0
   chain_exit 0
 fi
 [ "${1:-}" = "--check-unconfigured" ] && exit 0
@@ -891,7 +955,7 @@ GUARD_EXCLUDE=(
   ':(exclude,glob)**/test_no_internal_ids_in_output.py'
   # A guard's own TEST must be able to name the patterns it asserts on — same
   # reason this script and the ratchet tests above are excluded. Added when the
-  # guard refused the very commit that fixed it (aegis-gsbs1): the test needs a
+  # guard refused the very commit that fixed it: the test needs a
   # literal internal-forge URL for its "internal remote stays permissive" case.
   # Its leak FIXTURE is still assembled from runtime fragments, so the only
   # literal here is the one the test cannot avoid.
@@ -907,7 +971,7 @@ if [ -n "$INTERNAL_HOST_RE" ] && ! ere_usable "$INTERNAL_HOST_RE"; then
   echo "  so no remote can be recognised as the internal forge. Scanning as public." >&2
   INTERNAL_HOST_RE=""
 fi
-# EMPTY MEANS NO REMOTE IS INTERNAL — not every remote (aegis-o4a3k). `grep -qE ""`
+# EMPTY MEANS NO REMOTE IS INTERNAL — not every remote. `grep -qE ""`
 # matches any url, so the earlier form exited 0 RIGHT HERE on a public push whenever
 # the key was missing: the whole guard off, nothing scanned, nothing printed. Same
 # choice as the ticket scope above — an unset field enforces MORE and never less.
@@ -944,7 +1008,7 @@ warn_degraded
 # TO THAT BRANCH, not to the remote. So a commit sitting on the target's OWN main, pulled into
 # a topic branch by a merge or a rebase, was counted as introduced.
 #
-# Measured 2026-09-16 (kelly, aegis-1sehdu): a rebased PR branch was refused on 206bcc4b for
+# Measured 2026-09-16: a rebased PR branch was refused on 206bcc4b for
 # `/Users/<account>` in .beads/issues.jsonl:610, while `206bcc4b` was already on fork/main and
 # the push target WAS fork. The pusher had introduced nothing, could not amend shared history,
 # and the only action that would have "worked" was --no-verify — the one action that actually
@@ -977,7 +1041,7 @@ while read -r _lref lsha _rref rsha; do
   if [ "$rsha" = "0000000000000000000000000000000000000000" ]; then
     # NEW REF (branch or tag). The added content is the commits reachable from
     # lsha that are NOT already on the remote — NOT all of lsha's ancestry
-    # (aegis-5c9z: a release tag pointing at already-public history walked the
+    # (a release tag pointing at already-public history once walked the
     # whole repo as "added" and refused itself, training the --no-verify habit
     # the guard must not normalise).
     #
@@ -1018,7 +1082,7 @@ while read -r _lref lsha _rref rsha; do
       fi
     done
   else
-    # Branch update. PER-COMMIT, not the net diff of the range (aegis-gsbs1).
+    # Branch update. PER-COMMIT, not the net diff of the range.
     #
     # This was `git diff "$rsha" "$lsha"`, and the difference is the whole bug.
     # A push publishes every OBJECT in the range, not the range's net result — so
@@ -1070,16 +1134,16 @@ while read -r _lref lsha _rref rsha; do
   # Ticket IDs are checked in FILE CONTENT only (the diff), never in commit
   # messages — a bead ref in a subject is the fleet's deliberate internal habit,
   # but the same ref in a CHANGELOG or a source comment reaching a public repo is
-  # a leak a stranger cannot resolve (aegis-9cr1, the quipu #38 CHANGELOG).
+  # a leak a stranger cannot resolve.
   # ...and only in the USER-FACING files the graph scopes the rule to. A bead ref
-  # in a source comment is the convention, not a leak (aegis-4boql).
+  # in a source comment is the convention, not a leak.
   tickets=""
   [ -n "$TICKET_PATTERNS" ] && tickets=$(printf '%s\n' "$ticketlines" | grep -nE "$TICKET_PATTERNS" || true)
 
-  # ── BEAD REFS ARE **WARN** TIER, NOT BLOCK (aegis-krlog) ────────────────────
+  # ── BEAD REFS ARE **WARN** TIER, NOT BLOCK ────────────────────
   # This used to add `tickets` to the refusal condition, and that CONTRADICTED
   # the policy graph this guard is projected from. Measured in the graph, which
-  # aegis-mqnl makes the source of truth:
+  # is the source of truth:
   #
   #     pattern_internal-lan-host   block      pattern_internal-home-path  block
   #     pattern_internal-svc-host   block      pattern_guard-canary        block
@@ -1169,7 +1233,7 @@ if [ "$violations" -ne 0 ]; then
   reachable by sha forever. This guard now scans each commit in the range, so it
   will keep refusing until the leak is out of the COMMITS, not merely out of the
   tip. That is deliberate: it is the difference between the identifier being
-  published and not (aegis-gsbs1).
+  published and not.
 
   If the leaking commit has already reached ANOTHER remote and cannot be
   rewritten, you are past what this guard can prevent — that is a decision about

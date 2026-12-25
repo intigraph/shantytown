@@ -224,9 +224,13 @@ def test_forgejo_alias_does_not_follow_api_redirect(monkeypatch, status):
             thread.join()
 
 
-@pytest.mark.parametrize('declared,expected', [('120', 600), ('900', 960)])
+@pytest.mark.parametrize('declared,expected', [(None, 600), ('120', 600), ('900', 960)])
 def test_push_budget_covers_declared_hook(monkeypatch, declared, expected):
-    monkeypatch.setenv('AEGIS_PREPUSH_LINT_TIMEOUT', declared)
+    monkeypatch.delenv(eph._LEGACY_PREPUSH_LINT_TIMEOUT_ENV, raising=False)
+    if declared is None:
+        monkeypatch.delenv('SHANTY_PREPUSH_LINT_TIMEOUT', raising=False)
+    else:
+        monkeypatch.setenv('SHANTY_PREPUSH_LINT_TIMEOUT', declared)
     calls = []
     monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: calls.append(kw))
     eph._git('push', 'origin', 'feature')
@@ -235,8 +239,28 @@ def test_push_budget_covers_declared_hook(monkeypatch, declared, expected):
     assert [c['timeout'] for c in calls] == [expected, expected, 60]
 
 
+@pytest.mark.parametrize('new,expected,said', [(None, 960, 'honoured for now'),
+                                                 ('120', 600, 'ignored, the new name is set')])
+def test_old_hook_budget_name_gives_one_notice_naming_the_new_one(monkeypatch, capsys,
+                                                                  new, expected, said):
+    monkeypatch.setattr(eph, '_legacy_timeout_noticed', False)
+    monkeypatch.setenv(eph._LEGACY_PREPUSH_LINT_TIMEOUT_ENV, '900')
+    if new is None:
+        monkeypatch.delenv('SHANTY_PREPUSH_LINT_TIMEOUT', raising=False)
+    else:
+        monkeypatch.setenv('SHANTY_PREPUSH_LINT_TIMEOUT', new)
+    calls = []
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: calls.append(kw))
+    eph._git('push', 'origin', 'feature')
+    eph._git('push', 'origin', 'feature')
+    assert [c['timeout'] for c in calls] == [expected, expected]
+    notices = [line for line in capsys.readouterr().err.splitlines() if line.startswith('notice:')]
+    assert len(notices) == 1
+    assert 'SHANTY_PREPUSH_LINT_TIMEOUT' in notices[0] and said in notices[0]
+
+
 def test_invalid_hook_budget_never_pushes(monkeypatch):
-    monkeypatch.setenv('AEGIS_PREPUSH_LINT_TIMEOUT', 'unbounded')
+    monkeypatch.setenv('SHANTY_PREPUSH_LINT_TIMEOUT', 'unbounded')
     monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: pytest.fail('dispatched push'))
     with pytest.raises(ValueError):
         eph._git('push', 'origin', 'feature')

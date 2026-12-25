@@ -37,7 +37,7 @@ def case(custody, monkeypatch):
     write(binding, '.binding.json'); write(record, '.record.json')
     monkeypatch.setattr(adapter.config, 'load_or_default', lambda _: (
         SimpleNamespace(ephemeral=config.Ephemeral(review_enqueue_enabled=True)), None))
-    monkeypatch.setattr(adapter, 'controller_ready', lambda: None)
+    monkeypatch.setattr(adapter, 'controller_ready', lambda *_: None)
     monkeypatch.setattr(adapter, '_operator_file', lambda _: os.open('/dev/null', os.O_RDONLY))
     monkeypatch.setattr(adapter.native_source_pin, 'policy', lambda *a: {})
     @contextmanager
@@ -105,7 +105,7 @@ def test_unproved_identity_or_approval_never_reaches_native_queue(case, monkeypa
         monkeypatch.setattr(adapter.config, 'load_or_default', lambda _: (SimpleNamespace(
             ephemeral=config.Ephemeral()), None))
     elif fault == 'controller':
-        monkeypatch.setattr(adapter, 'controller_ready', lambda: (_ for _ in ()).throw(IdentityError('absent')))
+        monkeypatch.setattr(adapter, 'controller_ready', lambda *_: (_ for _ in ()).throw(IdentityError('absent')))
     elif fault == 'revoked': monkeypatch.setattr(adapter.gate_verdict, 'trusted_signers', lambda: {})
     elif fault == 'changes': case.verdict['approved'] = False
     elif fault == 'author': case.verdict['author_agent'] = 'other'
@@ -203,3 +203,63 @@ def test_process_entrypoint_refuses_bad_input_without_binding_or_native_effect(t
     assert result.stderr.startswith('native Action unproved: ')
     assert str(tmp_path) not in result.stderr
     assert not list(tmp_path.iterdir())
+
+
+def test_controller_policy_path_default_is_neutral_and_configured_path_is_read(tmp_path, monkeypatch):
+    # The protected file's location is deployment detail: a fresh install names
+    # a neutral path, and a configured one is the path the reader opens.
+    monkeypatch.delenv('SHANTY_REVIEW_ENQUEUE_CONTROLLER_POLICY', raising=False)
+    assert config.Ephemeral().review_enqueue_controller_policy == ''
+    (tmp_path / 'shantytown.toml').write_text(
+        '[ephemeral]\nreview_enqueue_controller_policy = "/etc/example/controller.json"\n')
+    assert config.load(tmp_path).ephemeral.review_enqueue_controller_policy == '/etc/example/controller.json'
+    opened = []
+    def operator_file(path):
+        opened.append(str(path))
+        raise IdentityError('absent')
+    monkeypatch.setattr(adapter, '_operator_file', operator_file)
+    with pytest.raises(IdentityError):
+        adapter.controller_ready('/etc/example/controller.json')
+    with pytest.raises(IdentityError):
+        adapter.controller_ready()
+    assert opened == ['/etc/example/controller.json', '/etc/shantytown/service-admission-controller.json']
+
+
+@pytest.mark.parametrize('value', ['relative/controller.json', '/etc/../controller.json', 7])
+def test_controller_policy_path_must_be_absolute(tmp_path, value):
+    (tmp_path / 'shantytown.toml').write_text(
+        f'[ephemeral]\nreview_enqueue_controller_policy = {json.dumps(value)}\n')
+    with pytest.raises(config.ConfigError):
+        config.load(tmp_path)
+
+
+def test_controller_policy_needs_no_config_key(tmp_path, monkeypatch):
+    # An older st refuses the key, so a host names the path through [env]
+    # first. Unset everywhere keeps the neutral default; a malformed [env]
+    # value refuses instead of reading the default file.
+    monkeypatch.delenv('SHANTY_REVIEW_ENQUEUE_CONTROLLER_POLICY', raising=False)
+    assert adapter.controller_policy_path('', {}) == Path('/etc/shantytown/service-admission-controller.json')
+    env = {'SHANTY_REVIEW_ENQUEUE_CONTROLLER_POLICY': '/etc/example/policy.json'}
+    assert adapter.controller_policy_path('', env) == Path('/etc/example/policy.json')
+    # The config key, when present, wins over [env].
+    assert adapter.controller_policy_path('/etc/key/policy.json', env) == Path('/etc/key/policy.json')
+    for bad in ('relative.json', '/etc/../policy.json', '/etc/a\nb'):
+        with pytest.raises(IdentityError, match='SHANTY_REVIEW_ENQUEUE_CONTROLLER_POLICY'):
+            adapter.controller_policy_path('', {'SHANTY_REVIEW_ENQUEUE_CONTROLLER_POLICY': bad})
+    # A config with no such key loads, and the [env] value reaches the reader.
+    (tmp_path / 'shantytown.toml').write_text(
+        '[env]\nSHANTY_REVIEW_ENQUEUE_CONTROLLER_POLICY = "/etc/example/policy.json"\n')
+    cfg = config.load(tmp_path)
+    assert cfg.ephemeral.review_enqueue_controller_policy == ''
+    assert adapter.controller_policy_path(cfg.ephemeral.review_enqueue_controller_policy,
+                                          cfg.env) == Path('/etc/example/policy.json')
+
+
+def test_missing_controller_policy_refuses_naming_both_settings():
+    # Directly under the root-owned /, so the ancestry check passes and the
+    # open itself is what fails.
+    with pytest.raises(IdentityError) as error:
+        adapter.controller_ready('/nonexistent-shantytown-fixture/policy.json')
+    message = str(error.value)
+    assert 'review_enqueue_controller_policy' in message
+    assert 'SHANTY_REVIEW_ENQUEUE_CONTROLLER_POLICY' in message

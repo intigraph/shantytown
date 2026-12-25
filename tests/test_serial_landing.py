@@ -142,12 +142,13 @@ def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
     if fault in ("armed", "missing-arms"):
         monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
     home = tmp_path
-    credential = home / '.config/aegis/pushgateway_password'
+    credential = home / '.config/example/pushgateway_password'
     credential.parent.mkdir(parents=True)
     credential.write_text('fixture-only' if fault != 'credential' else '')
     monkeypatch.setenv('QUIPU_SERVER', 'http://service.example')
     monkeypatch.setenv('SHANTY_SERIAL_METRICS_URL', 'http://metrics.example')
     monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE', str(credential))
+    monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_USER', 'metrics-reader')
     monkeypatch.setenv('SHANTY_SERIAL_HOLD_FILE', str(home / '.local/state/quipu-merge-hold'))
     if fault == 'hold':
         hold = home / '.local/state/quipu-merge-hold'
@@ -227,6 +228,7 @@ def test_recent_restart_hidden_by_previous_scrape_must_not_arm(tmp_path, monkeyp
     monkeypatch.setenv('QUIPU_SERVER','http://service.example')
     monkeypatch.setenv('SHANTY_SERIAL_METRICS_URL','http://metrics.example')
     monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE',str(password))
+    monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_USER', 'metrics-reader')
     monkeypatch.setenv('SHANTY_SERIAL_HOLD_FILE',str(tmp_path/'no-hold'))
     def gh(path):
         if path.endswith('/commits/main'):return {'sha':merge}
@@ -271,6 +273,7 @@ def test_same_sha_restart_with_existing_witness_must_not_arm(tmp_path, monkeypat
     monkeypatch.setenv('QUIPU_SERVER','http://service.example')
     monkeypatch.setenv('SHANTY_SERIAL_METRICS_URL','http://metrics.example')
     monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE',str(password))
+    monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_USER', 'metrics-reader')
     monkeypatch.setenv('SHANTY_SERIAL_HOLD_FILE',str(tmp_path/'no-hold'))
     def gh(path):
         if path.endswith('/commits/main'):return {'sha':merge}
@@ -477,6 +480,7 @@ def test_drain_machine_failure_is_bounded_and_retains_heads(tmp_path, monkeypatc
     monkeypatch.setenv("QUIPU_SERVER", "https://service.example")
     monkeypatch.setenv("SHANTY_SERIAL_METRICS_URL", "https://metrics.example")
     monkeypatch.setenv("ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE", "private-path")
+    monkeypatch.setenv("ST_GOVERNOR_PUSHGATEWAY_USER", "metrics-reader")
     if fault != "missing":
         monkeypatch.setenv("SHANTY_SERIAL_HOLD_FILE", str(tmp_path / "hold"))
     for pr in (7, 8):
@@ -605,3 +609,42 @@ def test_review_mode_none_drain_arms_green_head_without_approve(tmp_path, monkey
     serial.drain(tmp_path, machine=lambda _: proof, inspect=inspect, arm=arm, log=logs.append)
     assert len(forge.calls) == 1, logs
     assert any('enqueued' in line for line in logs), logs
+
+
+def test_metrics_basic_user_is_configured_not_built_in(tmp_path, monkeypatch):
+    password = tmp_path / 'password'
+    password.write_text('fixture-only')
+    monkeypatch.setenv('QUIPU_SERVER', 'http://service.example')
+    monkeypatch.setenv('SHANTY_SERIAL_METRICS_URL', 'http://metrics.example')
+    monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE', str(password))
+    monkeypatch.setenv('SHANTY_SERIAL_HOLD_FILE', str(tmp_path / 'no-hold'))
+    monkeypatch.delenv('ST_GOVERNOR_PUSHGATEWAY_USER', raising=False)
+
+    def unread(*args, **kwargs):
+        pytest.fail('read before the reader coordinates were complete')
+    # No built-in user name: an unset one holds admission before any read.
+    with pytest.raises(serial.EvidenceUnknown, match='ST_GOVERNOR_PUSHGATEWAY_USER'):
+        serial.machine_read(gh=unread, run=unread, get=unread, home=tmp_path)
+
+    for malformed in ('metrics:reader', 'metrics\x01reader'):
+        monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_USER', malformed)
+        with pytest.raises(serial.EvidenceUnknown, match='malformed'):
+            serial.machine_read(gh=unread, run=unread, get=unread, home=tmp_path)
+
+    monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_USER', 'metrics-reader')
+    merge = 'b' * 40
+    def gh(path):
+        if path.endswith('/commits/main'):
+            return {'sha': merge}
+        return [dict(number=6, merged_at='now', merge_commit_sha=merge, head={'sha': 'e' * 40},
+                     base={'ref': 'main', 'repo': {'full_name': serial.REPO}})]
+    sent = []
+    def get(url, authorization=None):
+        if authorization:
+            sent.append(authorization)
+            raise serial.EvidenceUnknown('stop after the first metrics query')
+        return {'git_sha': merge} if url.endswith('/version') else {'process_start_time_seconds': 7000}
+    with pytest.raises(serial.EvidenceUnknown, match='stop after'):
+        serial.machine_read(gh=gh, run=unread, get=get, now=lambda: 10000, home=tmp_path)
+    import base64
+    assert sent == ['Basic ' + base64.b64encode(b'metrics-reader:fixture-only').decode()]

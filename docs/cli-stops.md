@@ -432,7 +432,7 @@ with a 45-second wall deadline. Its default location is
 `$XDG_DATA_HOME/camayoc-src/camayoc/scripts/jev.py` (XDG defaults to
 `~/.local/share`). Set `SHANTY_JEV_CLIENT` to an installed canonical client file
 for other layouts. `SHANTY_PANE_MASKER` selects the fleet `mask-secrets.py`
-library (default `$XDG_DATA_HOME/aegis-exec-src/scripts/mask-secrets.py`). It must
+library (default `$SHANTY_FLEET_SCRIPTS/scripts/mask-secrets.py`; with neither set, inference refuses). It must
 export `mask(text)`; there is no unmasked fallback. Credentials stay with that client's file-first configuration;
 Shantytown does not fetch keys or add runtime dependencies. Peer commands use
 their own installed client/configuration and a 65-second SSH deadline.

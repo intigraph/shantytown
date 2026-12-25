@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install-scrub-guard — arm the pre-push scrub guard on every repo with a PUBLIC
 # remote, and make that arming a re-runnable MECHANISM rather than a one-time
-# manual state (aegis-oauk).
+# manual state.
 #
 # WHY THIS EXISTS AND NOT JUST `cp`. The bead this closes is about decay: a scrub
 # is a state and states rot. A hook hand-installed into .git/hooks is exactly such
@@ -13,7 +13,7 @@
 # WHAT COUNTS AS PUBLIC. A repo is public if ANY of its remotes is NOT the
 # internal forge. The internal-forge pattern is read from the SAME generated
 # config the guard uses (internal_host_re), so this installer and the guard agree
-# on "internal" by construction — the aegis-mqnl one-rule-one-place requirement
+# on "internal" by construction — the one-rule-one-place requirement
 # applied to the installer too.
 #
 # INSTALLATION BY REFERENCE. Every repo hook is an absolute symlink to one
@@ -33,7 +33,7 @@
 #                 SCRUB_GUARD_RECEIPT_MAX_AGE=0 to force the full walk.
 #     --selftest  prove the discovery + arm logic on throwaway repos, no network
 #
-# WHY THE SWEEP IS HOST-WIDE AND UNBOUNDED IN DEPTH (aegis-yi7o93). This walked
+# WHY THE SWEEP IS HOST-WIDE AND UNBOUNDED IN DEPTH. This walked
 # `<root>/*/.git` — ONE level — so a repo whose only checkout is a worktree at
 # `~/gt/<repo>-wt/<agent>` was INVISIBLE. On 2026-09-04 that put six public
 # checkouts (five under ~/gt/camayoc-wt, one under ~/gt/desire-path-wt) outside
@@ -44,9 +44,9 @@
 # `unarmed: 0` was TRUE and meaningless: it is computed over what the sweep
 # FOUND, so a checkout it cannot see is not a gap — it is absent from the
 # denominator. That is the same shape as a coverage check that passes while zero
-# guards compile (aegis-cd7rw) and a collector reading green over blind hosts
-# (aegis-dg9ckz). The fix is therefore NOT another named root — a root list you
-# must remember to extend is the thing that failed twice (aegis-v7joru, then
+# guards compile and a collector reading green over blind hosts.
+# The fix is therefore NOT another named root — a root list you
+# must remember to extend is the thing that failed twice (once for roots, then
 # this) — it is to make the default root $HOME and the depth unbounded, so a new
 # tree cannot appear outside the sweep's scope without leaving $HOME.
 #
@@ -59,17 +59,17 @@
 # is reported separately instead of looking like persistent coverage loss.
 set -uo pipefail
 
-CONF="${SCRUB_PATTERNS_FILE:-$HOME/.config/aegis/scrub-patterns.conf}"
+CONF="${SCRUB_PATTERNS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/shantytown/scrub-patterns.conf}"
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUARD="$SELF/pre-push-scrub-guard.sh"
 SOURCE_DIR="${SCRUB_GUARD_SOURCE_DIR:-$HOME/.local/share/shantytown-guard}"
 LIVE_GUARD="$SOURCE_DIR/pre-push-scrub-guard.sh"
-# Credentials are gitleaks' job, chained after the scrub (aegis-0mhzqo): the scrub
+# Credentials are gitleaks' job, chained after the scrub: the scrub
 # patterns are identifier regexes and never recognised a secret.
 GITLEAKS_HOOK="$SELF/pre-push-gitleaks.sh"
 LIVE_GITLEAKS="$SOURCE_DIR/pre-push-gitleaks.sh"
 
-# ONE SWEEP, TWO READERS (aegis-221). The schedule arms, then runs --check; each walk
+# ONE SWEEP, TWO READERS. The schedule arms, then runs --check; each walk
 # took five minutes of CPU. A clean arming sweep leaves a receipt, and the --check that
 # follows reuses it. Only a CLEAN result is ever stored: a failed, crashed, stale or
 # different sweep leaves nothing to reuse, so --check walks everything as before.
@@ -443,15 +443,17 @@ if [ "${1:-}" = "--selftest" ]; then
   export SCRUB_GUARD_TEXTFILE="$tmp/metrics/scrub_guard.prom"
   export SCRUB_GUARD_STATE_DIR="$tmp/state"  # never the host's own receipt
   mkdir -p "$tmp/metrics"
-  # HERMETIC, OR IT IS NOT A TEST YOU CAN WIRE INTO CI (aegis-n5b1rd).
+  # HERMETIC, OR IT IS NOT A TEST YOU CAN WIRE INTO CI.
   # The in-process arms below pass their own `re`, but every SUB-INVOCATION
   # re-reads the config from $HOME and REFUSES when internal_host_re is absent —
   # arming nothing and reporting it politely. So this selftest passed on a
-  # developer box purely because ~/.config/aegis/scrub-patterns.conf happened to
+  # developer box purely because the deployed scrub-patterns.conf happened to
   # exist there, and failed three assertions under `env -i` with a clean HOME.
   # Measured before wiring it into CI, which is the only reason it was found:
   # the whole point of adding it to CI is that it runs somewhere I do not control.
-  printf 'internal_host_re=forge\.invalid\n' > "$tmp/scrub-patterns.conf"
+  # patterns= too: the guard refuses a file that names none, and the installer
+  # asks the guard before arming anything.
+  printf 'internal_host_re=forge\.invalid\npatterns=[a-z0-9-]+\\.invalid\\b\n' > "$tmp/scrub-patterns.conf"
   export SCRUB_PATTERNS_FILE="$tmp/scrub-patterns.conf"
   SOURCE_DIR="$tmp/neutral-source"
   LIVE_GUARD="$SOURCE_DIR/pre-push-scrub-guard.sh"
@@ -500,7 +502,7 @@ if [ "${1:-}" = "--selftest" ]; then
   else
     echo "ok   unpublished source change is detected"
   fi
-  # ── MULTI-ROOT DISCOVERY (aegis-v7joru) ────────────────────────────────────
+  # ── MULTI-ROOT DISCOVERY ────────────────────────────────────
   # The arms above all call arm_one on a known path, so NONE of them exercise
   # the discovery loop — which is exactly why a single default root sat here
   # unnoticed while ~/workspace went unswept and the summary reported green.
@@ -524,7 +526,7 @@ if [ "${1:-}" = "--selftest" ]; then
   fi
   # The DEFAULT must be $HOME, or the fix is a flag nobody passes rather than a
   # behaviour change — and $HOME is what subsumes ~/gt, ~/workspace and ~/src,
-  # the three roots aegis-v7joru had to name one at a time. Checked against the
+  # the three roots the earlier fix had to name one at a time. Checked against the
   # source text because DEFAULT_ROOTS is not assigned this early in the script.
   if grep -q '^DEFAULT_ROOTS=("\$HOME")$' "$SELF/install-scrub-guard.sh"; then
     echo "ok   default root is \$HOME (subsumes gt / workspace / src)"
@@ -532,7 +534,7 @@ if [ "${1:-}" = "--selftest" ]; then
     echo "FAIL default root is not \$HOME"; fail=1
   fi
 
-  # ── DEPTH: A REPO WHOSE ONLY CHECKOUT IS A WORKTREE (aegis-yi7o93) ─────────
+  # ── DEPTH: A REPO WHOSE ONLY CHECKOUT IS A WORKTREE ─────────
   # THE regression. Every arm above, and every discovery assertion above, uses a
   # repo sitting one level under its root — which is why a one-level glob passed
   # this selftest for weeks while five public camayoc checkouts and one
@@ -639,7 +641,7 @@ if [ "${1:-}" = "--selftest" ]; then
     echo "FAIL a genuinely unwritable target was reported as published"; fail=1
   fi
 
-  # ── A SCOPED RUN NEVER OVERWRITES THE FLEET GAUGE (aegis-27ka8g) ─────────
+  # ── A SCOPED RUN NEVER OVERWRITES THE FLEET GAUGE ─────────
   # Arming ONE new repo with --root published "1 repo" as the host's coverage and
   # fired a false ScrubGuardCoverageShrinking. Stand a pre-seeded file in for the
   # fleet gauge and prove a --root run leaves it byte-identical, while the
@@ -676,7 +678,7 @@ if [ "${1:-}" = "--selftest" ]; then
 
   # ── NAMED EXCLUSIONS ARE COUNTED, NEVER SILENTLY DROPPED ──────────────────
   # An uncounted skip is the defect this whole file is about, one layer down.
-  # A BROKEN HOOK MUST DECIDE THE EXIT CODE, AND PAGE (aegis-221). With a directory
+  # A BROKEN HOOK MUST DECIDE THE EXIT CODE, AND PAGE. With a directory
   # where the hook belongs, `ln -sfn` links INSIDE it and succeeds: the arming run
   # said "armed (installed)" and exited 0 over an unguarded public repo.
   bh="$tmp/brokenhome"; mkdir -p "$bh"
@@ -855,7 +857,7 @@ if [ "${1:-}" = "--selftest" ]; then
   exit "$fail"
 fi
 
-# DEFAULT ROOTS ARE PLURAL (aegis-v7joru). This was a single ROOT defaulting to
+# DEFAULT ROOTS ARE PLURAL. This was a single ROOT defaulting to
 # the dir holding sibling repos — i.e. ~/gt — and NOTHING ELSE WAS EVER SWEPT.
 # Public-remote repos also live under ~/workspace, and on 2026-08-31 all 13 of
 # them were unarmed while the default sweep reported a clean 16 armed / 0 unarmed:
@@ -884,7 +886,7 @@ fi
 # location-dependence described above: run from a worktree it appends a tree of
 # worktrees, so the sweep's scope would again depend on which copy you invoked.
 # The list is de-duplicated by real path.
-# ONE ROOT, AND IT IS $HOME (aegis-yi7o93). The previous list — ~/gt, ~/workspace,
+# ONE ROOT, AND IT IS $HOME. The previous list — ~/gt, ~/workspace,
 # ~/src — was itself the second attempt at naming the right places, and it was
 # wrong again: it named the right TREES and still missed six public checkouts,
 # because the miss was in DEPTH, not in breadth. Naming a fourth root would fix
@@ -928,6 +930,17 @@ if [ ${#kept[@]} -eq 0 ]; then
   exit 1
 fi
 ROOTS=("${kept[@]}")
+
+# Ask the guard itself whether the patterns file is usable, so --check and a push
+# cannot disagree: a file the guard would refuse a push over arms nothing here.
+if ! cfg_line=$(bash "$GUARD" --check-unconfigured 2>&1 >/dev/null); then
+  printf '%s\n' "$cfg_line" >&2
+  echo "  Nothing armed; installed guards refuse every push until this is fixed." >&2
+  exit 1
+fi
+case "$cfg_line" in
+  *"explicitly off"*) printf '%s\n' "$cfg_line" >&2; echo "  Nothing to arm." >&2; exit 0 ;;
+esac
 
 RE="$(internal_re)"
 if [ -z "$RE" ]; then
@@ -1014,9 +1027,9 @@ done
 
 echo
 # Name the roots AND the depth in the summary. A count with no scope is what
-# made "16 armed, 0 unarmed" read as "the host is covered" (aegis-v7joru) and
-# "51 seen, 0 unarmed" read the same way while six public repos were invisible
-# (aegis-yi7o93). Both numbers were true; neither could state what it did not
+# made "16 armed, 0 unarmed" read as "the host is covered" and
+# "51 seen, 0 unarmed" read the same way while six public repos were invisible.
+# Both numbers were true; neither could state what it did not
 # look at. Print the denominator's provenance next to the denominator.
 echo "  roots swept: ${ROOTS[*]} (any depth)"
 echo "  checkouts scanned: $checkouts   third-party excluded: $excluded (${EXCLUDE_PREFIXES[*]}; managed test HOME pre-commit caches)"
@@ -1026,7 +1039,7 @@ echo "  public armed: $armed   unarmed: $unarmed"
 echo "  public persistent: $persistent_repos   ephemeral producer clones (still armed): $ephemeral_repos"
 # A --root run sees only its roots, so its counts are NOT the estate's coverage.
 # Publishing them to the fleet gauge reported "1 repo" for the whole host the
-# moment someone armed a single new repo (aegis-27ka8g, a false
+# moment someone armed a single new repo (a false
 # ScrubGuardCoverageShrinking). A scoped run publishes only where it is TOLD
 # to. It also leaves last_run_timestamp alone, so a sweep that silently became
 # scoped ages out through ScrubGuardSweepStale instead of reading healthy forever.

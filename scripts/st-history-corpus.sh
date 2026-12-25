@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # st-history-corpus.sh — project the scrubbed transcript archive into an
-# INDEXABLE corpus for bobbin (aegis-xfmon3 slice 2).
+# INDEXABLE corpus for bobbin.
 #
 # WHY A PROJECTION RATHER THAN INDEXING THE JSONL. The scrubbed derivative is
 # 967 MB of raw harness jsonl across two incompatible schemas. bobbin's existing
@@ -11,7 +11,7 @@
 # already lives, and lets bobbin index a directory of text files the way it
 # already indexes several.
 #
-# SCOPE IS wu's CAPACITY/RELEVANCE RULING (aegis-oeswpq): dialogue,
+# SCOPE IS wu's CAPACITY/RELEVANCE RULING: dialogue,
 # reasoning when plaintext exists, and tool INVOCATIONS — never tool RESULTS.
 # This exclusion is also a security boundary: arbitrary credentials may appear
 # in tool results without matching a known token pattern. Keep it independently

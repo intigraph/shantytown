@@ -141,6 +141,10 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_SERIAL_AUTO_ENQUEUE` | Set to `1` to rank and enqueue one waiting Quipu approval per PR event drain. See [serial landing](serial-landing.md). | off |
 | `SHANTY_SERIAL_METRICS_URL` | Existing metrics server for Quipu serial auto-arm admission. Missing coordinates hold admission; see [serial landing](serial-landing.md). | unset |
 | `SHANTY_SERIAL_HOLD_FILE` | Existing operator hold file for Quipu serial admission. Missing declaration holds admission; an existing file refuses it. | unset |
+| `SHANTY_FLEET_SCRIPTS` | Absolute path of the deployment's own script checkout (it holds `scripts/...`). Three helpers are read from it: `scripts/lib/stack_repos.py` (optional legacy-origin mapping in PR preflight; unset refuses a non-exact origin and names the fix), `scripts/pr-risk.py` (self-hosted forge landing; unset refuses the landing) and `scripts/mask-secrets.py` (pane advice, unless `SHANTY_PANE_MASKER` is set; unset refuses inference). A relative value refuses. | unset |
+| `SHANTY_PREPUSH_LINT_TIMEOUT` | the deployment's pre-push hook budget in seconds (1–3540). Job pushes allow that value plus 60 seconds, and never less than 600. Malformed values refuse the push. The variable's former name is still read when this one is unset, with one notice naming this one; when both are set the former name is ignored, also with the notice. | `120` |
+| `SHANTY_REVIEW_ENQUEUE_CONTROLLER_POLICY` | absolute path of the root-owned native review-enqueue controller policy, used when `ephemeral.review_enqueue_controller_policy` is not set. Set it in `[env]` so a host can name the file before it runs an st that knows the config key (older versions refuse that key). Malformed values refuse; a missing file refuses and names both settings. | `/etc/shantytown/service-admission-controller.json` |
+| `SHANTY_TRACKER_ID_PREFIXES` | Tracker-ID prefixes (space or comma separated lowercase identifiers, such as `example`) that a pull request title must not contain. `scripts/check-pr-title.py` and the drain's title-fixed check read the same value; a malformed list refuses every title. Unset checks only the conventional shape. | unset |
 | `SHANTY_SD_PREFIX` | REQUIRED for the seeds backend: the id prefix the seeds store must report (`sd where`). Unset or a mismatch refuses. | none (required) |
 | `SHANTY_SD_BIN` | the `sd` executable used by the `seeds` backend (`SHANTY_BACKEND="seeds"`, opt-in). | `sd` |
 | `SHANTY_BEADS_REPOS_EXTRA` | ADDITIONAL bead stores to read plates and hauls from, beyond `SHANTY_BEADS_REPO`. A `,`/newline/`os.pathsep`-separated list (a JSON array is also accepted). **In `shantytown.toml` write a STRING, not a TOML array** — `deployment_default()` is `str | None`, so an array value is silently dropped and the setting appears to do nothing. Set this when an agent's work lives in a repo's own embedded store: without it that agent can never **self-feed**, because `hauls()` cannot see its queue, so it never advances at its own stop *and* reads as having no work — landing back on the coordinator for a hand dispatch every cycle. Reads are unioned and **raise** if any listed store is unreadable (a partial union is indistinguishable from "no work"). Writes and the inbox still go to the primary store only. A malformed value degrades to single-store rather than failing. | none (single store) |
@@ -148,7 +152,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_CODEX_ENTER_RETRY` | Experimental ephemeral Codex retry gate: off preserves the existing owned-composer Enter/Tab retry; exactly `1` restricts it to one Enter-only retry after a retained capture proves the complete owned body, idle pane and no queue. Never resends the body; see [launch observation](ephemeral-agents.md#codex-launch-observation). | off |
 | `SHANTY_HOST` | WHICH RIG HOST this deployment is, as the graph and the cards spell it (for example `server-1`, `laptop`). **A `name` declared under `[host]` in `<root>/shantytown.toml` wins over this.** Never inferred from `hostname(1)`: the value decides which cards `roles sync` may write and where an ephemeral `st inbox` is relayed (`[host.peers.<name>] ssh/root`). Unset = single-host deployment. | unset |
 | `SHANTY_CREEL_ADMISSION_PROBE` | path to Creel's headless `tools/creel-admission.js` reader. `st crew --governor` and `st fleet tend` pass their measured usage snapshot to this executable and display its canonical `controller_line`; they do not implement the controller. Missing Node/probe dependencies render an explicit `advisory unavailable`, never a zero recommendation. | unavailable |
-| `SHANTY_PANE_MASKER` | Fleet `mask-secrets.py` library for pane advice; missing or failed masking refuses inference. | `$XDG_DATA_HOME/aegis-exec-src/scripts/mask-secrets.py` |
+| `SHANTY_PANE_MASKER` | Fleet `mask-secrets.py` library for pane advice; missing or failed masking refuses inference. | `$SHANTY_FLEET_SCRIPTS/scripts/mask-secrets.py`, else none |
 | `SHANTY_JEV_CLIENT` | Canonical Camayoc `scripts/jev.py` file for the explicit `crew --pane-state` advisory. Missing client/key fails loudly; no inference is used by dispatch. | `$XDG_DATA_HOME/camayoc-src/camayoc/scripts/jev.py` (XDG defaults to `~/.local/share`) |
 | `SHANTY_BASH_GUARD` | a command emitted as a PreToolUse Bash hook in every role's settings — the deployment's host-policy guard (e.g. blocking another orchestrator's start verbs on a shared host). Claude Code contract: exit 2 blocks, else allows. Unset = no hook emitted; shantytown ships no guard and hardcodes no path. | — |
 | `SHANTY_ADMIN_ARTIFACT_GUARD` | Deployment publication guard for administrator Claude `Artifact` calls; exit 2 refuses publication. Unset emits no hook. | — |
@@ -301,6 +305,19 @@ host, UTC timestamp and SHA-256 of the checkpoint body to the item.
 The default `"none"` posts nothing. Unknown routing context also suppresses
 pointers. Ordinary item comments are unchanged. Launch variables reflect
 the item at startup. Checkpoint writes resolve the policy again.
+
+
+### Kept compatibility names
+
+Some names carried one deployment's prefix and were renamed. Where a reader
+outside this repository still uses the old name, the old one is kept beside the
+new one; removing each is a later change of its own, after its readers move.
+
+| Former name | New name | Kept how | Read by |
+|---|---|---|---|
+| `AEGIS_NATIVE_SOURCE_REFRESH_FD` | `SHANTY_NATIVE_SOURCE_REFRESH_FD` | both set to the same descriptor for the refresh child | the deployment's refresh command |
+| `AEGIS_SERVICE_ADMISSION_GATE` (repository variable) | `SERVICE_ADMISSION_GATE` | the admission workflow reads the new one, else the old | `.github/workflows/service-admission.yml` |
+| `AEGIS_PREPUSH_LINT_TIMEOUT` | `SHANTY_PREPUSH_LINT_TIMEOUT` | read when the new one is unset, with a rename notice | job pushes |
 
 ## The operator (`[operator]`)
 
@@ -634,7 +651,12 @@ Stop can ingest it. Codex and OpenCode receive no generated-writeback adapter.
 select the controller UID and an existing private custody directory for attended
 reviews. The directory and its `intents` and `bindings` children need mode 0700
 and clean ancestry. `review_enqueue_enabled` defaults false and requires an
-absolute `review_enqueue_command` when enabled. See [attended review reports
+absolute `review_enqueue_command` when enabled. `review_enqueue_controller_policy`
+names the root-owned native controller policy file (absolute path). It is
+optional: unset, `SHANTY_REVIEW_ENQUEUE_CONTROLLER_POLICY` from `[env]` or the
+environment names it, else the default
+`/etc/shantytown/service-admission-controller.json`. Prefer the `[env]` form
+while any host still runs an st that refuses the key. See [attended review reports
 and enqueue](attended-review-enqueue.md) for enrollment, the ordinary native
 adapter, refusal behavior and the separate protected-job policy contract.
 

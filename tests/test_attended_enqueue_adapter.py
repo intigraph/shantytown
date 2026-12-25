@@ -52,7 +52,7 @@ def prepared(custody, monkeypatch, tmp_path):
     monkeypatch.setattr(Path, 'lstat', ancestry)
     # The protected rail is not consulted and then bypassed on refusal.
     monkeypatch.setattr(adapter.native_adapter, 'controller_ready',
-                        lambda: pytest.fail('protected controller policy consulted'))
+                        lambda *_: pytest.fail('protected controller policy consulted'))
     monkeypatch.setattr(adapter.native_adapter.native_source_pin, 'policy',
                         lambda _: pytest.fail('protected source policy consulted'))
     pr = forge()

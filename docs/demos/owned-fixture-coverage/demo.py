@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as tmp:
         suite=home/'.cache/aegis-metric-fixtures/suite-abcd1234';suite.mkdir(parents=True);suite.chmod(0o700)
         for target in [home/'ordinary',suite/'fixture']:
             target.mkdir();run(['git','init','-q',str(target)]);run(['git','-C',str(target),'remote','add','origin','https://example.org/repository.git'])
-        conf=stage/'patterns';conf.write_text('internal_host_re=forge\\.invalid\n')
+        conf=stage/'patterns';conf.write_text('internal_host_re=forge\\.invalid\npatterns=[a-z0-9-]+\\.invalid\\b\n')
         metrics=stage/'coverage.prom'
         env=dict(os.environ,HOME=str(home),SCRUB_PATTERNS_FILE=str(conf),SCRUB_GUARD_SOURCE_DIR=str(stage/'neutral'),SCRUB_GUARD_TEXTFILE=str(metrics))
         run(['bash',str(scripts/'install-scrub-guard.sh'),'--root',str(home)],env=env)

@@ -35,7 +35,7 @@ def moved(tmp_path, monkeypatch):
     git("remote", "add", "origin", "git@github.com:legacy-owner/yupana.git")
 
     data = tmp_path / "data"
-    helper = data / "aegis-exec-src/scripts/lib/stack_repos.py"
+    helper = data / "fleet/scripts/lib/stack_repos.py"
     helper.parent.mkdir(parents=True)
     # Synthetic external CLI: exercise the adapter, not a second owner map.
     helper.write_text('''import json, sys
@@ -45,7 +45,7 @@ mapping = json.loads(Path(__file__).with_suffix(".json").read_text())
 print(mapping.get(sys.argv[2], sys.argv[2]))
 ''')
     helper.with_suffix(".json").write_text(json.dumps({LEGACY: CURRENT}))
-    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    monkeypatch.setenv("SHANTY_FLEET_SCRIPTS", str(data / "fleet"))
     return checkout, git, base, head, helper
 
 
@@ -148,3 +148,19 @@ def test_redirect_race_refuses_dry_run_before_create(moved):
         p.run(moved[0], CURRENT, "main", "project-new", "Body", "Title", [],
               api=api, create=True, dry_run=True)
     assert forge.alias_reads == 2
+
+
+@pytest.mark.parametrize("value", [None, "relative/fleet"])
+def test_unset_or_relative_fleet_scripts_refuses_a_mapped_origin(moved, monkeypatch, value):
+    # The same mapped origin passes with the setting (test above); without it,
+    # or with a relative one, the helper is never run and the fix is named.
+    _, _, base, head, _helper = moved
+    if value is None:
+        monkeypatch.delenv("SHANTY_FLEET_SCRIPTS", raising=False)
+    else:
+        monkeypatch.setenv("SHANTY_FLEET_SCRIPTS", value)
+    forge = Forge(base, head)
+    with pytest.raises(p.Refused, match="SHANTY_FLEET_SCRIPTS") as error:
+        preflight(moved, forge)
+    assert "remote set-url origin" in str(error.value)
+    assert forge.alias_reads == 0

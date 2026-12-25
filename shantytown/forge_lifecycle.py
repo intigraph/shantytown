@@ -154,8 +154,21 @@ def _preflight(repo, pr, head, request):
 
 
 def _helper():
-    helper = Path.home() / '.local/share/aegis-exec-src/scripts/pr-risk.py'
-    return helper
+    """The deployment's landing helper under SHANTY_FLEET_SCRIPTS.
+
+    It used to sit at a built-in path named after one deployment. Unset or
+    relative now refuses the landing with the setting's name: landing policy
+    lives in that helper, and st has no fallback for it.
+    """
+    from .deployment_values import FLEET_SCRIPTS_ENV, fleet_scripts_dir
+    try:
+        scripts = fleet_scripts_dir()
+    except ValueError as error:
+        raise eph.Refused(f'forge landing refused: {error}') from error
+    if scripts is None:
+        raise eph.Refused(f'forge landing refused: {FLEET_SCRIPTS_ENV} is unset, '
+                          'so the landing helper scripts/pr-risk.py cannot be found')
+    return scripts / 'scripts/pr-risk.py'
 
 
 def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):

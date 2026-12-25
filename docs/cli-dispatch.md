@@ -552,7 +552,7 @@ python -m shantytown.create_advisory --envelope
 Pass the original hook JSON on stdin. `SHANTY_ADVISORY_PRIOR`, if present, contains
 the existing hook JSON envelope; its context and permission fields are preserved.
 The adapter requires both `SHANTY_AGENT` and a hook `session_id`, recognizes literal
-`br create`/`br-aegis create` titles and descriptions, and never executes shell
+`br create` titles (and those of the wrapper `SHANTY_BR_BIN` names) and descriptions, and never executes shell
 text. Compound creates, substitutions and unsupported options produce a skip.
 Quoted mentions and heredoc bodies are not creates. Producer scripts are not
 instrumented, and the tracker backend itself is unchanged.

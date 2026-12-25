@@ -177,6 +177,17 @@ def advise(request):
     return '\n'.join(s for s in (message, warning) if s)
 
 
+def _tracker_names():
+    """`br`, plus the deployment's own wrapper named by SHANTY_BR_BIN.
+
+    A wrapper name used to be built in after one deployment; the br backend
+    already reads SHANTY_BR_BIN for the executable, so the advisory recognizes
+    exactly what that setting names. Unset keeps plain `br` only.
+    """
+    configured = Path(os.environ.get('SHANTY_BR_BIN', '').strip() or 'br').name
+    return {'br', configured}
+
+
 def hook_request(payload):
     """Recognize literal br creates; never execute or expand shell input.
 
@@ -216,7 +227,7 @@ def hook_request(payload):
     for words in segments:
         while words and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0]) or words[0] in ('command', 'env')):
             words = words[1:]
-        if not words or Path(words[0]).name not in ('br', 'br-aegis') or 'create' not in words:
+        if not words or Path(words[0]).name not in _tracker_names() or 'create' not in words:
             continue
         base = dict(title='', source='hook', cwd=payload.get('cwd'), store_args=[])
         if len(segments) != 1 or '\n' in command or '$' in command or '`' in command or '<<' in command:

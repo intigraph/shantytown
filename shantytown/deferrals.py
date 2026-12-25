@@ -29,6 +29,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -190,23 +191,52 @@ def named_conditions(text: str) -> list[Condition]:
 # rule above still holds that prose is not parsed into a releasable gate. These are
 # the sentences an author writes when the real gate is another item closing but the
 # field got a date ("Resume as soon as qbl closes; the date is a backstop").
-_PROSE_GATE = re.compile(
-    r"\b(?:resume|un-?defer|restart|continue|pick (?:it|this) up)\b[^\n.]{0,80}?"
-    r"\b(?:when|once|after|as soon as)\s+(?:aegis-)?([a-z0-9]{3,8}(?:\.[0-9]+)*)\b"
-    r"[^\n.]{0,30}?\b(?:closes|closed|is closed|lands|has landed|merges|completes)\b",
-    re.IGNORECASE)
+_PROSE_GATE_SHAPE = (
+    r"\b(?:resume|un-?defer|restart|continue|pick (?:it|this) up)\b[^\n.]{{0,80}}?"
+    r"\b(?:when|once|after|as soon as)\s+{prefix}([a-z0-9]{{3,8}}(?:\.[0-9]+)*)\b"
+    r"[^\n.]{{0,30}}?\b(?:closes|closed|is closed|lands|has landed|merges|completes)\b")
 PROSE_GATE_LIMIT = 2
 
 
-def prose_gate_targets(notes: str) -> list[str]:
+@lru_cache(maxsize=8)
+def _prose_gate(prefix: str) -> re.Pattern:
+    optional = f"(?:{re.escape(prefix)})?" if prefix else ""
+    return re.compile(_PROSE_GATE_SHAPE.format(prefix=optional), re.IGNORECASE)
+
+
+def configured_item_prefix(root) -> str:
+    """The deployment's item id prefix, `publication.item_prefix`; "" without one.
+
+    The prefix used to be built in, so every install read prose gates as one
+    deployment's ids. A malformed or unreadable config ALSO returns "", and
+    that is deliberate: prose gates are report-only, so the cost of no prefix
+    is a bare token looked up as itself (usually reporting nothing), while
+    raising would take the whole deferral alert down with it. It is not
+    silent: one line on stderr names the failure, because a config that
+    stopped parsing otherwise reads exactly like one that never set a prefix.
+    """
+    if root is None:
+        return ""
+    from . import config
+    try:
+        return config.load(root).publication_item_prefix
+    except (config.ConfigError, OSError) as exc:
+        import sys
+        print(f"prose gates: config unreadable ({type(exc).__name__}); "
+              "publication.item_prefix treated as unset", file=sys.stderr)
+        return ""
+
+
+def prose_gate_targets(notes: str, prefix: str = "") -> list[str]:
     """Item ids that the notes' PROSE names as the resume gate, at most two.
 
-    Bare short ids ("qbl") are returned prefixed; whether one names a real item
-    is the caller's lookup to decide, and an unknown answer reports nothing.
+    Bare short ids ("qbl") are returned with `prefix`; whether one names a real
+    item is the caller's lookup to decide, and an unknown answer reports nothing.
     """
     out: list[str] = []
-    for token in _PROSE_GATE.findall(notes or ""):
-        target = token.lower() if token.lower().startswith("aegis-") else f"aegis-{token.lower()}"
+    prefix = prefix.lower()
+    for token in _prose_gate(prefix).findall(notes or ""):
+        target = prefix + token.lower()
         if target not in out:
             out.append(target)
     return out[:PROSE_GATE_LIMIT]
@@ -314,7 +344,8 @@ class Finding:
                 f"{' — ' + self.title if self.title else ''}")
 
 
-def evaluate(rows, now: datetime, is_closed=None, ruling_reader=None, forge_reader=None, *, root=None) -> list:
+def evaluate(rows, now: datetime, is_closed=None, ruling_reader=None, forge_reader=None, *, root=None,
+             item_prefix: str | None = None) -> list:
     """Findings for `rows`, newest-lapse last. Reads only; mutates nothing.
 
     `is_closed(bead_id) -> bool | None` decides a `closed:` condition. **None
@@ -567,7 +598,9 @@ def evaluate(rows, now: datetime, is_closed=None, ruling_reader=None, forge_read
         prose = ""
         if (not lapsed and not met and not untestable and is_closed is not None
                 and (cond is None or cond.kind == "date") and len(extra) <= 1):
-            for target in prose_gate_targets(notes_text):
+            if item_prefix is None:
+                item_prefix = configured_item_prefix(root)
+            for target in prose_gate_targets(notes_text, item_prefix):
                 try:
                     verdict = is_closed(target)
                 except Exception:

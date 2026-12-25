@@ -2305,13 +2305,16 @@ class DeferralAlerter:
                 and (r.get("status") == "deferred" or r.get("defer_until") is not None)]
         if rows and self._is_closed is None and self._show is None:
             targets = []
+            item_prefix = None
             for row in rows:
                 condition = pol.parse_condition(str(row.get("notes") or ""))
                 if condition is not None and condition.kind == "closed":
                     targets.append(condition.arg)
                 # Prose gates ride the same batch (aegis-152): no per-item reads.
                 if condition is None or condition.kind == "date":
-                    targets.extend(pol.prose_gate_targets(str(row.get("notes") or "")))
+                    if item_prefix is None:
+                        item_prefix = pol.configured_item_prefix(self._root)
+                    targets.extend(pol.prose_gate_targets(str(row.get("notes") or ""), item_prefix))
             targets = list(dict.fromkeys(targets))
             if targets:
                 try:
