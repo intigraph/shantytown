@@ -6311,10 +6311,14 @@ def detached_teardown(root, name: str, delay: float = 2.0) -> None:
 
     -P keeps the job's checkout, which is the working directory here, from
     supplying the module. -I would also hide a user-site editable install, and
-    the import error would go to /dev/null with the job never torn down."""
+    the import error would go to /dev/null with the job never torn down.
+
+    It starts outside the checkout: a teardown whose working directory is the
+    tree it removes holds that tree itself, and every normally ended job's own
+    pass kept it as "worktree in use or process state unknown" (2026-12-25)."""
     subprocess.Popen([sys.executable, "-P", "-m", "shantytown.ephemeral", "teardown",
-                      "--root", str(root), "--delay", str(delay), name],
-                     start_new_session=True, stdin=subprocess.DEVNULL,
+                      "--root", str(Path(root).absolute()), "--delay", str(delay), name],
+                     cwd=os.path.abspath(os.sep), start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -6763,6 +6767,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--delay", type=float, default=0.0)
     ap.add_argument("name")
     a = ap.parse_args(argv)
+    # A launcher from before the cwd fix still starts this inside the job's
+    # tree; leave it, or the probe finds this very process holding it.
+    a.root = a.root.absolute()
+    os.chdir(os.path.abspath(os.sep))
     if a.delay:
         time.sleep(a.delay)
     from .tmux import Tmux, declared_socket

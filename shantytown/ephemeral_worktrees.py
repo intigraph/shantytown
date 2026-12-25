@@ -344,8 +344,8 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             from .stash_retention import retain_stashes
             proof = inspect_tree(tree, rec, orphan=orphan)
             primary, _, stashes = proof
-            if event_cleanup.in_use(tree) is not False:
-                raise ValueError('worktree in use or process state unknown')
+            if (use := event_cleanup.in_use(tree)) is not False:
+                raise ValueError('worktree in use' if use else 'worktree process state unknown')
             if dry_run:
                 suffix = '; retain kit-only stash bundle' if stashes else ''
                 out.append(label + ': would remove (unchanged and landed' + suffix + ')')

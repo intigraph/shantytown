@@ -5323,6 +5323,56 @@ def test_end_of_job_wait_is_bounded_and_a_held_tree_stays(tmp_path, monkeypatch)
     assert tree.exists() and "process state unknown" in teardown
 
 
+class _OwnProcessOnly:
+    """libproc as macOS answers it for one process: this test's own."""
+
+    def pids(self):
+        return [os.getpid()]
+
+    def owner(self, pid):
+        return os.getuid(), False
+
+    def executable(self, pid):
+        return Path("/usr/local/bin/python3.12")
+
+    def cwd(self, pid):
+        return Path(os.getcwd()).resolve()
+
+    def files(self, pid):
+        return []
+
+
+def test_detached_teardown_starts_outside_the_job_tree(tmp_path, monkeypatch):
+    # The report runs in the job's tree, and the teardown it started inherited
+    # that working directory: the pass that removes the tree held it itself.
+    tree = tmp_path / "shantytown-wt" / "eph-task-own"
+    tree.mkdir(parents=True)
+    monkeypatch.chdir(tree)
+    calls = []
+    monkeypatch.setattr(eph.subprocess, "Popen", lambda argv, **kw: calls.append((argv, kw)))
+    eph.detached_teardown(Path("state"), "eph-task-own", delay=0)
+    argv, kw = calls[0]
+    assert kw.get("cwd") == os.path.abspath(os.sep)
+    assert argv[argv.index("--root") + 1] == str(tree / "state")
+
+
+def test_end_of_job_teardown_does_not_find_itself_in_the_tree(tmp_path, monkeypatch):
+    # A launcher from before the fix still starts the teardown inside the
+    # tree; on macOS its own cwd read as "worktree in use" at every job's end.
+    from shantytown import macos_processes, tmux
+    tree = tmp_path / "shantytown-wt" / "eph-task-own"
+    tree.mkdir(parents=True)
+    monkeypatch.chdir(tree)
+    seen = []
+    monkeypatch.setattr(tmux, "Tmux", lambda **kw: types.SimpleNamespace(kill_session=None, job_alive=None))
+    monkeypatch.setattr(tmux, "declared_socket", lambda root: None)
+    monkeypatch.setattr(eph, "account_slot_released", lambda *a, **k: None)
+    monkeypatch.setattr(eph, "teardown", lambda root, name, **kw: seen.append(
+        (root, macos_processes.in_use(tree, procs=_OwnProcessOnly()))))
+    assert eph.main(["teardown", "--root", "state", "eph-task-own"]) == 0
+    assert seen == [(tree / "state", False)]
+
+
 def test_list_shows_the_later_sweep_result_not_the_stored_end_of_job_text(tmp_path):
     ws = str(tmp_path / "shantytown-wt" / "eph-task-swept")
     rec = dict(name="eph-task-swept", job="task", item="it-1", state=eph.DONE, ended_at=NOW,
