@@ -4427,6 +4427,12 @@ def _bounds_prompt(rec: dict) -> str:
     return "Bounds: you end " + " or ".join(limits) + suffix + ". " + root
 
 
+def _entities_brief(rec: dict) -> str:
+    """The entities-used instruction, for the jobs whose reports carry it."""
+    from .entities_used import BRIEF, briefed
+    return "\n" + BRIEF if briefed(rec) else ""
+
+
 def prompt(rec: dict) -> str:
     # The first work read used to precede the real hook-paired task declaration
     # (aegis-ssx5.6.12). A plate is not a session context: request the ordinary
@@ -4561,7 +4567,8 @@ The controller posts the verdict. Landing uses the native forge helper, which in
         return (first + metadata + "\n\n" + _SLIM_TASK.format(**fields).strip()
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
                 + read_only_job.brief_block(rec)
-                + "\n\n" + WORKER_READ_GUIDANCE + _directive_read() + _SLIM_REPORT.format(**fields) + findings + grant_line)
+                + "\n\n" + WORKER_READ_GUIDANCE + _directive_read() + _entities_brief(rec) + _SLIM_REPORT.format(**fields)
+                + findings + grant_line)
     from .job_context import render as render_context
     if rec["job"] == "apply":
         if rec.get("apply_attended"):
@@ -4570,7 +4577,7 @@ The controller posts the verdict. Landing uses the native forge helper, which in
     return (first + (metadata + "\n\n" + common.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + members
             + read_only_job.brief_block(rec)
-            + "\n\n" + WORKER_READ_GUIDANCE + _directive_read() + _item_block(rec)
+            + "\n\n" + WORKER_READ_GUIDANCE + _directive_read() + _entities_brief(rec) + _item_block(rec)
             + render_context(rec.get("quipu_context"))
             + findings + grant_line)
 
@@ -5631,6 +5638,11 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 rec["usage"] = usage
             rec["result"] = {"verdict": verdict, "summary": summary,
                              "cause": cause, "at": now}
+            if cause == "report":
+                # Only the job's own report can say what it relied on; a
+                # timeout or teardown ending has no such words to parse.
+                from .entities_used import parse
+                rec["result"]["entities_used"] = parse(summary)
             if rec.get("job") == "review" and verdict == "request-changes":
                 from . import pr_events as pe
                 target = pe.scope(rec)

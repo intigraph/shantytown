@@ -6748,6 +6748,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             summary = _spawn_summary(a)
             if not summary.strip():
                 raise eph.Refused("--report needs a nonempty summary; use --summary '<summary>' directly")
+            from . import entities_used
+            if entities_used.briefed(job):
+                # Warn, never refuse: enforcement waits on the measured share.
+                if warned := entities_used.warning(entities_used.parse(summary)):
+                    print(warned, file=sys.stderr, flush=True)
             if job.get("review_scope") and a.verdict in ("approve", "request-changes"):
                 from . import review_scope
                 try:
