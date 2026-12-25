@@ -98,8 +98,9 @@ for a password and `true` does nothing; nothing else is run as root), records
 the answer in `ephemeral/host-root.json` under the shanty root, and
 `st agent spawn --list` shows it on its last line: `host root: GIVEN` where
 the probe succeeded, `not given` where sudo needs a password or is absent, and
-`UNKNOWN` where the probe did not answer (asked again next time). Delete the
-file to probe again after the host's sudoers changes. A cached sudo password
+`UNKNOWN` where the probe did not answer (asked again next time). A recorded
+answer is probed again once it is a day old, so a sudoers change shows within a
+day; delete the file to see it at once. A cached sudo password
 also makes the probe succeed, and is reported the same way: for its lifetime,
 that host does give root.
 

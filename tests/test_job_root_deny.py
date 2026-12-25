@@ -373,6 +373,29 @@ def test_host_root_is_probed_once_recorded_and_rendered(tmp_path, answer, marker
     assert eph.host_root_path(tmp_path).exists() is (answer != "unknown")
 
 
+def test_a_recorded_host_root_answer_expires(tmp_path):
+    # Kept forever, "password" went on showing "not given" after the host's
+    # sudoers gained NOPASSWD. A day later the probe runs again.
+    answers = iter(["password", "passwordless"])
+    assert eph.host_root(tmp_path, now=NOW, probe=lambda: next(answers))["sudo"] == "password"
+    later = NOW + eph.HOST_ROOT_TTL_S - 1
+    assert eph.host_root(tmp_path, now=later, probe=lambda: "x")["sudo"] == "password"
+    state = eph.host_root(tmp_path, now=NOW + eph.HOST_ROOT_TTL_S, probe=lambda: next(answers))
+    assert state == {"sudo": "passwordless", "probed_at": NOW + eph.HOST_ROOT_TTL_S}
+    assert "GIVEN" in eph.render_host_root(eph.host_root(tmp_path, now=state["probed_at"]),
+                                           state["probed_at"])
+
+
+@pytest.mark.parametrize("record", [{"sudo": "password"},                       # no date
+                                    {"sudo": "password", "probed_at": NOW + 60},  # future
+                                    {"sudo": "password", "probed_at": "today"}])
+def test_an_undated_host_root_record_is_probed_again(tmp_path, record):
+    path = eph.host_root_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record))
+    assert eph.host_root(tmp_path, now=NOW, probe=lambda: "passwordless")["sudo"] == "passwordless"
+
+
 def test_the_probe_runs_sudo_n_true_and_nothing_else(monkeypatch):
     seen = []
 

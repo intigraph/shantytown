@@ -2768,17 +2768,23 @@ def probe_sudo() -> str:
 
 _probe_sudo = probe_sudo   # the test suite replaces this one: it never runs sudo
 HOST_ROOT_STATES = ("passwordless", "password", "absent")
+#: A recorded answer is probed again after this long. Kept forever, a host
+#: whose sudoers later gained NOPASSWD went on showing "not given".
+HOST_ROOT_TTL_S = 24 * 3600
 
 
 def host_root(root, *, now: float, probe: Callable[[], str] | None = None) -> dict:
     """Would this host give a job root? Probed once per host and recorded.
 
-    An UNKNOWN probe is not recorded, so the next --list asks again. Delete
-    the file to probe again after the host's sudoers changes."""
+    An UNKNOWN probe is not recorded, so the next --list asks again. A record
+    older than HOST_ROOT_TTL_S (or dated in the future) is probed again, so a
+    sudoers change is seen within a day; delete the file to see it at once."""
     path = host_root_path(root)
     try:
         state = json.loads(path.read_text())
-        if isinstance(state, dict) and state.get("sudo") in HOST_ROOT_STATES:
+        when = state.get("probed_at") if isinstance(state, dict) else None
+        if (state.get("sudo") in HOST_ROOT_STATES and isinstance(when, (int, float))
+                and 0 <= now - when < HOST_ROOT_TTL_S):
             return state
     except (OSError, ValueError):
         pass
