@@ -153,6 +153,7 @@ admin_self_slots = 1
 # [ephemeral]
 # max_agents = 2
 # names = []                 # optional ordered names, e.g. ["rex", "raptor", "trike"]
+# plain_names = false        # true: raptor-3f9a1c for every kind of job
 # lifetime_minutes = 60
 # max_turns = 40
 # max_context_k = 300

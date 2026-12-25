@@ -884,6 +884,28 @@ def test_task_refuses_landed_or_approved_pr(store, repair, monkeypatch, capsys, 
     assert rec.get('pr') == (None if case == 'merged' else 7)
 
 
+@pytest.mark.parametrize('explicit', [True, False])
+def test_only_an_explicit_pr_passes_a_waiting_branch(store, repair, monkeypatch, capsys, explicit):
+    """A fix round on the pull request somebody opened is not a second build."""
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    info = repair[2]
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', repair[5], info['head']['sha']).returncode == 0
+    _linked_item(monkeypatch, info, [], link='Earlier work: o/n#7')
+    eph.write(root, dict(name='eph-task-abc124', job='task', item='it-1', repo='o/n', state=eph.DONE,
+                         spawned_at=1, ended_at=2,
+                         result=dict(verdict='done', cause='report', summary='done'),
+                         end_publication=dict(state='pushed', branch='wt/eph-task-abc124', head='d' * 40)))
+    args = ['--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1']
+    if explicit:
+        assert _st(root, *args, '--pr', '7') == cli.OK and len(launched) == 1
+        return
+    assert _st(root, *args) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert 'wt/eph-task-abc124' in err and 'pass --pr N' in err and not launched
+
+
 def test_unattended_task_refuses_approved_explicit_pr(store, repair, monkeypatch, capsys):
     from shantytown import cli, job_launch
     from test_ephemeral import _st

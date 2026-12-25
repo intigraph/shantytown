@@ -19,7 +19,12 @@ fails rather than falling back to the legacy form.
 
 `scripts/test-repository-share-publication.py` exercises the real packaging and
 independent readback helpers with synthetic native output, including refusal
-controls. This does not establish a native engine artifact, provider admission,
+controls. A download that lacks any of the three release assets is refused as
+an incomplete set that names the missing files. The polling form of
+`scripts/verify-repository-share.py` reads again, within its fixed attempt
+limit, only for that refusal or a failed download. A complete set that fails a
+check ends the wait at once. The publication-event form reads once and never
+retries. This does not establish a native engine artifact, provider admission,
 release publication or installed acceptance. Those require their own exact
 artifact and deployment evidence.
 

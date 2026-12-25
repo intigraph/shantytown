@@ -135,10 +135,35 @@ def haul_hold_reason(root, agent: str) -> str:
 
 
 class PaneUnknown(ValueError):
-    """A strict census could not tell a pane's state; never read as not idle."""
+    """A strict census could not tell a pane's state; never read as not idle.
+
+    `workers` maps each worker's name to a short reason code. Without the name
+    a voided count could not be traced to the pane that voided it. Never put
+    pane contents here: it reaches the failure note and the log."""
+
+    def __init__(self, message, workers=None):
+        super().__init__(message)
+        self.workers = dict(workers or {})
 
 
-def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, strict=False) -> list[str]:
+def _pane_state(panes, pane, runtime, **bounded) -> str:
+    """One read of one pane, as a verdict. The screen itself stays in here."""
+    from . import triage as triage_mod
+    from .runtime import asks_a_question, auth_expired, limit_reached
+    screen = panes.capture(pane, attrs=True, **bounded)
+    plain = triage_mod.strip_attrs(screen)
+    # A login-expired pane, or one out of model budget, renders idle but cannot
+    # run a single call. Counted as free, it once blocked the coordinator's stop
+    # to go feed agents that could not work, so both have their own verdict.
+    return triage_mod.work_state(
+        screen, runtime.shows_ready_ui(plain),
+        awaiting=asks_a_question(runtime, plain),
+        auth_dead=auth_expired(runtime, plain),
+        limited=limit_reached(runtime, plain))
+
+
+def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, strict=False,
+                          looks=None) -> list[str]:
     """IDLE workers st can actually dispatch to — the same idle verdict `st crew`
     shows, gated on the `send` wiring so a dark worker is never counted as free.
     When `root` is given, additionally gated on the launch stamp: agents st did
@@ -167,11 +192,15 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
     wiring) and each was added because it was measured missing. Re-deriving them
     for leads is exactly the drift the paragraph above forbids — the two would
     agree until the night they don't.
+
+    `looks` (idle_work.PaneLooks) is passed by the idle census only. It reads an
+    UNSURE pane once more and collects in `looks.unknown` every worker whose
+    pane or wiring stayed unknown. `strict` raises for those once every pane has
+    been read; any other caller that counts must check `looks.unknown` itself.
     """
     from . import session_budget as _sb
     from . import triage as triage_mod
-    from .runtime import (asks_a_question, auth_expired, limit_reached,
-                          live_wiring)
+    from .runtime import live_wiring
     # tend owns the retirement predicate; imported HERE rather than at module
     # level to match this function's other deferred imports and to keep
     # feed_check free of a top-level dependency on the supervisor.
@@ -180,7 +209,7 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
 
     dark = dark_agents(root)
     stamped = st_launched_agents(root) if root is not None else None
-    out = []
+    cards = []
     for ag in reg.all().exact():
         if ag.role not in roles or not ag.pane or not panes.exists(ag.pane):
             continue
@@ -201,24 +230,16 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
         if stamped is not None and ag.name not in stamped:
             continue                     # no launch stamp -> not launched by st
                                          # -> not ours to feed (st_launched_agents)
-        screen = panes.capture(ag.pane, attrs=True)
-        plain = triage_mod.strip_attrs(screen)
-        # auth_dead (aegis-arma): a login-expired pane renders idle, and counting
-        # it feedable is the measured failure — the coordinator was BLOCKED from
-        # stopping to go feed nine agents none of which could run a single call.
-        # An auth-dead worker's verdict is AUTH_DEAD, not IDLE, so it falls out
-        # of `free` here — dead panes must never hold the coordinator hostage.
-        # A LIMITED worker's verdict is LIMITED, not IDLE, so it falls out of
-        # `free` here for the same reason an auth-dead one does: a pane whose
-        # model is out of budget cannot run a single call, and feeding it spends
-        # a dispatch to produce a banner.
-        state = triage_mod.work_state(
-            screen, runtime.shows_ready_ui(plain),
-            awaiting=asks_a_question(runtime, plain),
-            auth_dead=auth_expired(runtime, plain),
-            limited=limit_reached(runtime, plain))
-        if strict and state == triage_mod.UNSURE:
-            raise PaneUnknown("pane state UNKNOWN")
+        cards.append(ag)
+    seen = [(ag, _pane_state(panes, ag.pane, runtime)) for ag in cards]
+    if looks is not None:
+        seen = looks.settle(
+            seen, lambda pane, **bounded: _pane_state(panes, pane, runtime, **bounded))
+    unknown = looks.unknown if looks is not None else {}
+    out = []
+    for ag, state in seen:
+        if state == triage_mod.UNSURE:
+            unknown.setdefault(ag.name, "pane_unclear")
         if state != triage_mod.IDLE:
             continue
         # AT ITS SESSION CEILING IS NOT FREE (aegis-qviejh). `st crew` already
@@ -232,11 +253,13 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
         if root is not None and _sb.at_ceiling(root, ag.name) is not None:
             continue
         wiring = live_wiring(ag.pane, panes.cmdline)
-        if strict and wiring is None:
-            raise PaneUnknown("pane wiring UNKNOWN")
+        if wiring is None:
+            unknown.setdefault(ag.name, "wiring_unreadable")
         if wiring is None or "send" not in wiring.directions:
             continue                     # dark or unreadable -> not feedable
         out.append(ag.name)
+    if strict and unknown:
+        raise PaneUnknown("worker pane UNKNOWN", unknown)
     from . import busy_wait
     try:
         waiting = busy_wait.workers(root, reg, out, strict=strict)
@@ -251,7 +274,7 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
     return sorted(name for name in out if name not in waiting)
 
 
-def idle_haulable_leads(reg, panes, runtime, root=None, *, strict=False) -> list[str]:
+def idle_haulable_leads(reg, panes, runtime, root=None, *, strict=False, looks=None) -> list[str]:
     """IDLE LEADS, for the HAUL feed only — never for the Rule Zero alert.
 
     THE HOLE THIS CLOSES (aegis-n9f2pc). tend's haul advance considers exactly
@@ -293,10 +316,12 @@ def idle_haulable_leads(reg, panes, runtime, root=None, *, strict=False) -> list
     assigned beads are not a haul, and feeding them would put the person who
     dispatches work head-down in a bead.
     """
-    return free_feedable_workers(reg, panes, runtime, root=root, roles=("lead",), strict=strict)
+    return free_feedable_workers(reg, panes, runtime, root=root, roles=("lead",), strict=strict,
+                                 looks=looks)
 
 
-def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict=False) -> list[str]:
+def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict=False,
+                         looks=None) -> list[str]:
     """Idle Codex workers/leads that still own an active anchor.
 
     This is the belt under the Stop-hook fast path.  A blocked Codex Stop can
@@ -304,17 +329,18 @@ def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict
     second Stop verdict.  Such an agent is excluded from Rule Zero precisely
     because its bead is in progress, so tend must recognize this narrow state
     explicitly.  It is *not* general lead capacity: only an existing anchor is
-    resumed and Claude remains untouched.
+    resumed and Claude remains untouched. `strict` and `looks` mean what they
+    mean in free_feedable_workers.
     """
     from . import harness as harness_mod
     from . import triage as triage_mod
-    from .runtime import (asks_a_question, auth_expired, limit_reached,
-                          live_wiring)
+    from .runtime import live_wiring
     from .tend import is_retired
 
     stamped = st_launched_agents(root) if root is not None else None
     names = sorted(hauls([], active_beads))
-    out = []
+    unknown = looks.unknown if looks is not None else {}
+    seen = []
     for name in names:
         try:
             card = reg.get(name)
@@ -330,24 +356,32 @@ def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict
         try:
             if harness_mod.name_for(card, root=Path(root)) != "codex":
                 continue
-            screen = panes.capture(card.pane, attrs=True)
-            plain = triage_mod.strip_attrs(screen)
-            state = triage_mod.work_state(
-                screen, runtime.shows_ready_ui(plain),
-                awaiting=asks_a_question(runtime, plain),
-                auth_dead=auth_expired(runtime, plain),
-                limited=limit_reached(runtime, plain))
+            seen.append((card, _pane_state(panes, card.pane, runtime)))
+        except Exception:
+            if strict:
+                raise
+            unknown.setdefault(name, "pane_unreadable")
+    if looks is not None:
+        seen = looks.settle(
+            seen, lambda pane, **bounded: _pane_state(panes, pane, runtime, **bounded))
+    out = []
+    for card, state in seen:
+        if state == triage_mod.UNSURE:
+            unknown.setdefault(card.name, "pane_unclear")
+        if state != triage_mod.IDLE:
+            continue
+        try:
             wiring = live_wiring(card.pane, panes.cmdline)
         except Exception:
             if strict:
                 raise
-            continue
-        if strict and (state == triage_mod.UNSURE or
-                       (state == triage_mod.IDLE and wiring is None)):
-            raise PaneUnknown("continuation pane UNKNOWN")
-        if (state == triage_mod.IDLE and wiring is not None
-                and "haul" in wiring.directions):
-            out.append(name)
+            wiring = None
+        if wiring is None:
+            unknown.setdefault(card.name, "wiring_unreadable")
+        elif "haul" in wiring.directions:
+            out.append(card.name)
+    if strict and unknown:
+        raise PaneUnknown("continuation pane UNKNOWN", unknown)
     return out
 
 

@@ -552,6 +552,35 @@ def _enable(repo, pr, head, *, read_back, run, dry_run, veto=None):
     return state, line
 
 
+def held_arm(repo, pr, head, *, gh, run=None):
+    """Whether a hold label now stands over an arm this head already received.
+
+    A settled admission was only ever reopened to arm again, so a hold set
+    after it left the arm in place wherever no workflow removes it, and GitHub
+    merged the held PR at green. The caller offers the event to the ordinary
+    arm path, whose own hold check disarms and reads back. An already unarmed
+    PR needs nothing. An unreadable label set or arm state raises Refused.
+    """
+    info = gh(f"repos/{repo}/pulls/{pr}")
+    if (info.get("number") != pr or (info.get("head") or {}).get("sha") != head
+            or info.get("state") != "open" or info.get("merged") is True):
+        return False
+    labels = info.get("labels")
+    if not isinstance(labels, list) or any(
+            not isinstance(x, dict) or not isinstance(x.get("name"), str) for x in labels):
+        raise eph.Refused("the PR labels are unproved; cannot exclude a merge hold")
+    if not any(x["name"].casefold() in {"hold", "do-not-merge"} for x in labels):
+        return False
+    node_id = info.get("node_id")
+    branch = (info.get("base") or {}).get("ref")
+    if (not isinstance(node_id, str) or not node_id
+            or not isinstance(branch, str) or not branch):
+        raise eph.Refused("auto-merge target node/base is unproved")
+    # GraphQL, not REST auto_merge: GitHub clears that field for a queued PR.
+    node = _read_node(repo, pr, head, run=run or subprocess.run, node_id=node_id, branch=branch)
+    return not node["merged"] and (node["isInMergeQueue"] or node.get("autoMergeRequest") is not None)
+
+
 def dropped_arm(repo, pr, head, *, gh, run=None):
     """Require fresh ready/green evidence before reopening a settled admission.
 

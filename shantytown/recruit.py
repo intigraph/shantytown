@@ -136,7 +136,7 @@ def skip_reason(row, state: State) -> str | None:
         # A job name is known before the report. A pre-existing label
         # must not authorize a retry when a later typo fix advances updated_at.
         ended, name = state.blocked_reports[item]
-        if not eph.is_job_name(name, "task") or f"retry-after:{name}:{ended}" not in labels:
+        if not eph.name_fits(name, "task") or f"retry-after:{name}:{ended}" not in labels:
             return "blocked-reported"
         try:
             updated = datetime.fromisoformat(row.get("updated_at"))
@@ -176,7 +176,7 @@ def rank(items, state: State) -> list[dict]:
         if row.get("issue_type") == "haul" or "bound_members" in row or skip_reason(row, state) is not None:
             continue
         picks.append({"item": row["id"], "repo": repo_of(row), "priority": priority(row),
-                      "tier": tier(row, state.focus, by_id)})
+                      "rank": row.get("rank"), "tier": tier(row, state.focus, by_id)})
     return sorted(picks, key=lambda p: TIERS.index(p["tier"]))
 
 
@@ -519,6 +519,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
             ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
                                     requester=REQUESTER, now=now)
             ticket["auto_harness"] = True
+            ticket["rank"] = pick.get("rank")
             ticket["recruit"] = {"source": source, "tier": pick["tier"]}
             eph.enqueue(root, ticket)
             taken.add(pick["item"])
@@ -739,6 +740,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
                               forge="forgejo" if repo in forgejo else "github")
         ticket = eph.ticket_for(req, harness=harness, priority=level,
                                 requester=REQUESTER, now=now)
+        ticket["rank"] = row.get("rank")
         if bound:
             from .pr_events import ready_work_wire
             ticket["ready_haul"] = ready_work_wire(ev)

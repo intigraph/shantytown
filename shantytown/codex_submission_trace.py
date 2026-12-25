@@ -10,6 +10,8 @@ import sys
 import time
 import uuid
 
+from . import job_names
+
 CAPTURE_BYTES = 16_384
 STAGES = ('paste-end', 'enter-sent', 'verify')
 RETRY_STAGES = ('retry-check', 'retry-enter-sent')
@@ -71,7 +73,7 @@ class Trace:
 
 def for_launch(root, pane, text):
     """Default on for ephemeral panes; no screen collection for other sends."""
-    if root and re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane):
+    if root and re.fullmatch('st-' + job_names.ANY, pane):
         return Trace(root, pane, text)
     return None
 

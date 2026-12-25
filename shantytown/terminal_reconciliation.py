@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 import time
 
+from .job_names import looks_like_job
+
 
 def capture(item):
     """Keep the exact pre-job owner/revision without changing the board."""
@@ -19,7 +21,7 @@ def capture(item):
     row = item if isinstance(item, dict) else {
         key: getattr(item, key, None) for key in ('id', 'assignee', 'revision')}
     owner, revision = row.get('assignee'), row.get('revision')
-    if (not isinstance(owner, str) or not owner or owner.startswith('eph-')
+    if (not isinstance(owner, str) or not owner or looks_like_job(owner)
             or type(revision) is not int or revision < 1):
         return None
     return dict(item=row['id'], owner=owner, revision=revision)
@@ -160,7 +162,7 @@ def consume(root, name, tracker, *, now=None):
                 binding = out.get('binding') or {}
                 owner = binding.get('owner')
                 if (binding.get('item') != rec['item'] or not isinstance(owner, str)
-                        or not owner or owner.startswith('eph-')
+                        or not owner or looks_like_job(owner)
                         or type(binding.get('revision')) is not int
                         or binding['revision'] > row['revision']):
                     out.update(state='recommendation', reason='permanent-owner-unknown', readback=row)
