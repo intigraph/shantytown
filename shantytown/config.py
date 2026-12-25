@@ -236,6 +236,12 @@ class Ephemeral:
     # Below disk_floor_gb + this margin, the job end and the reap sweep clear shared
     # tool caches that rebuild themselves (shantytown/tool_caches.py). 0 = off.
     tool_cache_margin_gb: int = 0
+    # Temp-root globs (e.g. "mytool-test-*") of folders the cache pass may also remove.
+    # Empty: st knows no other tool's data paths, so a deployment names its own.
+    tool_cache_temp_globs: tuple = ()
+    # When set, a cache path that resolves outside every root is refused, not removed.
+    # Empty = no limit (the paths each tool reports).
+    tool_cache_allowed_roots: tuple = ()
     # Claude Code's scratch folder of an ended job (shantytown/job_scratch.py):
     # off, list (report only) or remove.
     scratch_reap: str = "off"
@@ -1859,7 +1865,8 @@ _EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foregr
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "tool_cache_margin_gb", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
+                   "disk_floor_gb", "disk_path", "tool_cache_margin_gb",
+                   "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
@@ -1979,6 +1986,22 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f"{path}: ephemeral.disk_path must be an absolute path, "
                           f"got {disk_path!r}")
     values["disk_path"] = disk_path
+    globs = tbl.get("tool_cache_temp_globs", [])
+    # A glob is relative to the temp root and stays in it: no absolute path, no "..".
+    if (not isinstance(globs, list) or len(globs) > 32
+            or any(not isinstance(g, str) or not g.strip() or g.startswith(("/", "~"))
+                   or ".." in Path(g).parts or any(c in g for c in "\r\n\0")
+                   for g in globs)):
+        raise ConfigError(f"{path}: ephemeral.tool_cache_temp_globs must be a list of "
+                          "globs relative to the temp root")
+    values["tool_cache_temp_globs"] = tuple(globs)
+    roots = tbl.get("tool_cache_allowed_roots", [])
+    if (not isinstance(roots, list) or len(roots) > 32
+            or any(not isinstance(r, str) or not Path(os.path.expanduser(r)).is_absolute()
+                   or any(c in r for c in "\r\n\0") for r in roots)):
+        raise ConfigError(f"{path}: ephemeral.tool_cache_allowed_roots must be a list of "
+                          "absolute paths")
+    values["tool_cache_allowed_roots"] = tuple(os.path.expanduser(r) for r in roots)
     build_root = tbl.get("build_root", "")
     if (not isinstance(build_root, str) or any(c in build_root for c in "\r\n\0")
             or build_root and not Path(build_root).is_absolute()):

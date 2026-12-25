@@ -9,14 +9,22 @@ queues.
 `[ephemeral] tool_cache_margin_gb` (0 = off) runs, below disk_floor_gb + margin, only
 steps whose output each tool rebuilds or downloads again:
 
-- `go clean -cache`, skipped while `go build`, `go test` or `go run` is live;
+- `go clean -cache`, skipped while anything that shares GOCACHE is live: `go build`,
+  `go test`, `go run`, `go install`, `go vet`, `go generate` or gopls;
 - `uv cache prune` (never `uv cache clean`), skipped while `uv run` or `uv sync` is live;
 - folders under `pytest-of-<user>` in the user's temp root, skipped while pytest is live;
-- `dp-integration-*` folders there, skipped while a Go test is live.
+- folders matching `tool_cache_temp_globs` there (default none), skipped while a test
+  run is live.
 
-A temp folder goes only when nothing in it changed in the last hour. A live-process
-check without an answer counts as live, so the step is skipped. Every step logs its
-path and size first, and the free space after it. Nothing else is touched.
+st names no other tool's temp folders itself: 2026-12-25 review found a hard-coded
+glob for one stack tool's test temp here, a data path shantytown has no business
+knowing. A deployment that wants such folders gone lists them.
+
+A temp folder goes only when nothing in it changed in the last hour, it is not a link
+and the current user owns it. With `tool_cache_allowed_roots` set, a path that resolves
+outside every root is refused and logged instead. A live-process check without an
+answer counts as live, so the step is skipped. Every step logs its path and size first,
+and the free space after it. Nothing else is touched.
 """
 from __future__ import annotations
 
@@ -24,6 +32,7 @@ import getpass
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -37,11 +46,13 @@ INTERVAL_S = 30 * 60
 TOOL_TIMEOUT_S = 600
 LIVE, NONE, UNKNOWN = "live", "none", "unknown"
 
-GO_BUILD = r"(^|/)go (build|test|run)( |$)"
+# Every go subcommand that reads or writes GOCACHE, and gopls, which builds through it.
+GO_BUILD = r"(^|/)go (build|test|run|install|vet|generate)( |$)|(^|/)gopls( |$)"
 UV_RUN = r"(^|/)uv (run|sync)( |$)"
 PYTEST = r"pytest"
-# The desire-path integration test is a Go test: `go test` or its compiled binary.
-GO_TEST = r"(^|/)go (test|run)( |$)|\.test( |$)"
+# A configured temp glob names no tool, so any test run holds it: pytest, `go test`
+# or a compiled Go test binary.
+TEST_RUN = r"pytest|(^|/)go (test|run)( |$)|\.test( |$)"
 
 
 def live(pattern: str, *, run=subprocess.run) -> str:
@@ -92,13 +103,45 @@ def _gib(n) -> str:
     return "?" if n is None else f"{n / disk.GB:.2f} GiB"
 
 
+def inside(path: Path, roots) -> bool:
+    """Whether path, links resolved, lies under one of the roots (also resolved)."""
+    try:
+        real = Path(path).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    for root in roots:
+        try:
+            base = Path(root).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if real == base or base in real.parents:
+            return True
+    return False
+
+
+def mine(path: Path, *, uid=None) -> bool:
+    """Not a link, and owned by this user: on a shared /tmp anyone can plant a name."""
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    return st.st_uid == (os.getuid() if uid is None else uid)
+
+
 class Pass:
     """One pass over the steps; each line it logs is also kept in `lines`."""
 
-    def __init__(self, watched: Path, *, run, usage, log, now):
+    def __init__(self, watched: Path, *, run, usage, log, now, roots=(), uid=None):
         self.watched, self.run, self.usage, self.now = watched, run, usage, now
+        self.roots, self.uid = tuple(roots), uid
         self.lines: list[str] = []
         self._log = log
+
+    def allowed(self, step: str, path: Path) -> bool:
+        """Unset roots allow everything; set ones refuse, and log, a path outside them."""
+        if not self.roots or inside(path, self.roots):
+            return True
+        self.log(f"{step}: refused {path}, outside tool_cache_allowed_roots")
+        return False
 
     def log(self, line: str) -> None:
         self.lines.append(line)
@@ -135,6 +178,8 @@ class Pass:
         if found.returncode != 0 or not path or not Path(path).is_dir():
             self.log(f"{step}: skipped, no cache directory")
             return
+        if not self.allowed(step, Path(path)):
+            return
         self.log(f"{step}: {path} {_gib(size(Path(path), run=self.run))} before {' '.join(action)}")
         try:
             done = self.run([exe, *action], capture_output=True, text=True, timeout=TOOL_TIMEOUT_S)
@@ -151,11 +196,13 @@ class Pass:
         removed = 0
         for folder in folders:
             try:
-                if folder.is_symlink() or not folder.is_dir():
+                if not mine(folder, uid=self.uid) or not folder.is_dir():
                     continue
                 if self.now - newest_mtime(folder) < MIN_AGE_S:
                     continue
             except OSError:
+                continue
+            if not self.allowed(step, folder):
                 continue
             self.log(f"{step}: {folder} {_gib(size(folder, run=self.run))} before removal")
             shutil.rmtree(folder, ignore_errors=True)
@@ -172,11 +219,12 @@ def due(policy, watched: Path, *, usage=shutil.disk_usage) -> bool:
     return usage(watched).free < (floor + margin) * disk.GB
 
 
-def sweep(st_root, policy, *, run=subprocess.run, usage=shutil.disk_usage, log=None,
-          now=None, user=None, tmp=None, platform=sys.platform) -> list[str]:
+def sweep(st_root, policy, *, run=subprocess.run, usage=None, log=None,
+          now=None, user=None, tmp=None, platform=sys.platform, uid=None) -> list[str]:
     """One pass when free space is under floor + margin; the lines it logged.
 
     Callers are the job end and the reap sweep. Neither may fail on it."""
+    usage = usage or shutil.disk_usage
     log = log or (lambda line: print(f"  tool caches: {line}", file=sys.stderr))
     now = time.time() if now is None else now
     watched, blind = disk.watched_path(policy, st_root)
@@ -195,7 +243,8 @@ def sweep(st_root, policy, *, run=subprocess.run, usage=shutil.disk_usage, log=N
         pass
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(str(now))
-    p = Pass(Path(watched), run=run, usage=usage, log=log, now=now)
+    p = Pass(Path(watched), run=run, usage=usage, log=log, now=now, uid=uid,
+             roots=getattr(policy, "tool_cache_allowed_roots", ()) or ())
     p.log(f"below floor + margin on {watched}: {p.free()}")
     p.tool("go", "go", ["env", "GOCACHE"], ["clean", "-cache"], GO_BUILD,
            "go build, go test or go run")
@@ -206,10 +255,18 @@ def sweep(st_root, policy, *, run=subprocess.run, usage=shutil.disk_usage, log=N
         return p.lines
     user = user or getpass.getuser()
     pytest_dir = root / f"pytest-of-{user}"
+    runs = []
     try:
-        runs = sorted(c for c in pytest_dir.iterdir() if c.name.startswith("pytest-"))
+        # On Linux this sits in the shared /tmp: a link or another user's folder
+        # planted under our name must not steer the removal.
+        if mine(pytest_dir, uid=uid):
+            runs = sorted(c for c in pytest_dir.iterdir() if c.name.startswith("pytest-"))
+        else:
+            p.log(f"pytest temp: skipped, {pytest_dir} is a link or not owned by {user}")
     except OSError:
         runs = []
     p.temp("pytest temp", runs, PYTEST, "pytest")
-    p.temp("dp test temp", sorted(root.glob("dp-integration-*")), GO_TEST, "a Go test")
+    globs = getattr(policy, "tool_cache_temp_globs", ()) or ()
+    found = sorted({f for g in globs for f in root.glob(g)})
+    p.temp("configured temp", found, TEST_RUN, "a test run")
     return p.lines

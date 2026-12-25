@@ -44,8 +44,14 @@ def usage(free_gb):
     return lambda _path: SimpleNamespace(free=free_gb * GB, total=200 * GB)
 
 
-def policy(tmp, margin=15, floor=25):
-    return SimpleNamespace(tool_cache_margin_gb=margin, disk_floor_gb=floor, disk_path=str(tmp))
+def policy(tmp, margin=15, floor=25, globs=("dp-integration-*",), roots=()):
+    return SimpleNamespace(tool_cache_margin_gb=margin, disk_floor_gb=floor, disk_path=str(tmp),
+                           tool_cache_temp_globs=tuple(globs),
+                           tool_cache_allowed_roots=tuple(str(r) for r in roots))
+
+
+def age(path, now, hours=2):
+    os.utime(path, (now - hours * 3600, now - hours * 3600), follow_symlinks=False)
 
 
 @pytest.fixture
@@ -61,17 +67,25 @@ def temp_tree(tmp, now):
     for folder in (old, new, dp_old, dp_new):
         (folder / "sub").mkdir(parents=True)
         (folder / "sub" / "f").write_text("x")
-    for folder in (old, dp_old):
-        for p in (folder, folder / "sub", folder / "sub" / "f"):
-            os.utime(p, (now - 2 * 3600, now - 2 * 3600))
-    # A fresh file deep inside makes an old folder recent.
-    (root / "pytest-of-u" / "pytest-current").symlink_to(new)
+    # Outside the pytest folder, old, and reachable only through the link below.
+    target = tmp / "elsewhere"
+    (target / "sub").mkdir(parents=True)
+    (target / "sub" / "f").write_text("x")
+    for folder in (old, dp_old, target):
+        for p in (folder / "sub" / "f", folder / "sub", folder):
+            age(p, now)
+    # The link is old too, so only the link guard keeps it from the removal.
+    link = root / "pytest-of-u" / "pytest-current"
+    link.symlink_to(target)
+    age(link, now)
     return root, old, new, dp_old, dp_new
 
 
-def sweep(tmp, host, *, free_gb=30, margin=15, now=None, **kw):
+def sweep(tmp, host, *, free_gb=30, margin=15, now=None, globs=("dp-integration-*",), roots=(),
+          **kw):
     lines = []
-    out = tc.sweep(tmp / "st", policy(tmp, margin), run=host, usage=usage(free_gb),
+    out = tc.sweep(tmp / "st", policy(tmp, margin, globs=globs, roots=roots), run=host,
+                   usage=usage(free_gb),
                    log=lines.append, now=now, user="u", tmp=kw.pop("tmp_root", tmp / "T"), **kw)
     return out, lines
 
@@ -99,6 +113,8 @@ def test_below_margin_runs_each_step_and_logs_path_size_and_free(tmp_path, tools
     assert not old.exists() and not dp_old.exists()
     assert new.exists() and dp_new.exists()
     assert (root / "pytest-of-u" / "pytest-current").is_symlink()
+    assert (tmp_path / "elsewhere" / "sub" / "f").exists()
+    assert not any("pytest-current" in l for l in lines)
     assert any(f"{tmp_path / 'go-build'} 0.00 GiB before clean -cache" in l for l in lines)
     assert any(str(old) in l and "before removal" in l for l in lines)
     assert sum("GiB free" in l for l in lines) >= 4
@@ -123,11 +139,12 @@ def test_a_live_tool_means_its_cache_step_is_skipped(tmp_path, tools, pattern, a
     assert any("skipped" in l and "is live" in l for l in lines)
 
 
-def test_a_live_pytest_keeps_pytest_temp_and_a_live_go_test_keeps_dp_temp(tmp_path, tools):
+def test_a_live_pytest_keeps_pytest_temp_and_a_live_test_run_keeps_configured_temp(tmp_path,
+                                                                                    tools):
     import time
     now = time.time()
     _, old, _, dp_old, _ = temp_tree(tmp_path, now)
-    host = Host(tmp_path, live={tc.PYTEST, tc.GO_TEST})
+    host = Host(tmp_path, live={tc.PYTEST, tc.TEST_RUN})
     _, lines = sweep(tmp_path, host, now=now)
     assert old.exists() and dp_old.exists()
     assert sum("is live" in l for l in lines) == 2
@@ -160,10 +177,14 @@ def test_live_patterns_match_the_tools_they_guard():
     import re
     assert re.search(tc.GO_BUILD, "/opt/homebrew/bin/go test ./...")
     assert re.search(tc.GO_BUILD, "go build")
-    assert not re.search(tc.GO_BUILD, "gopls serve")
+    for shared in ("go install ./cmd/x", "go vet ./...", "go generate ./...",
+                   "/Users/u/go/bin/gopls serve", "gopls"):
+        assert re.search(tc.GO_BUILD, shared), shared
+    assert not re.search(tc.GO_BUILD, "go env GOCACHE")
     assert re.search(tc.UV_RUN, "uv run --no-project python -m pytest")
     assert not re.search(tc.UV_RUN, "uv cache prune")
-    assert re.search(tc.GO_TEST, "/var/folders/x/integration.test -test.v")
+    assert re.search(tc.TEST_RUN, "/var/folders/x/integration.test -test.v")
+    assert re.search(tc.TEST_RUN, "python -m pytest -q")
 
 
 def test_a_missing_tool_is_skipped_by_name(tmp_path, monkeypatch):
@@ -200,3 +221,124 @@ def test_config_margin_is_off_by_default_and_validated(tmp_path):
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\ntool_cache_margin_gb = -1\n")
     with pytest.raises(config.ConfigError):
         config.load(tmp_path)
+
+
+def test_no_configured_glob_means_no_other_tool_temp_is_touched(tmp_path, tools):
+    import time
+    now = time.time()
+    _, old, _, dp_old, _ = temp_tree(tmp_path, now)
+    _, lines = sweep(tmp_path, Host(tmp_path), now=now, globs=())
+    assert not old.exists()      # pytest's own temp still goes
+    assert dp_old.exists()
+    assert not any("dp-integration" in l for l in lines)
+
+
+def test_allowed_roots_refuse_and_log_paths_outside_them(tmp_path, tools):
+    import time
+    now = time.time()
+    root, old, _, dp_old, _ = temp_tree(tmp_path, now)
+    host = Host(tmp_path)
+    # Only the pytest folder is inside: go, uv and the configured temp are refused.
+    _, lines = sweep(tmp_path, host, now=now, roots=[root / "pytest-of-u"])
+    assert not host.ran("clean", "-cache") and not host.ran("cache", "prune")
+    assert dp_old.exists()
+    assert not old.exists()
+    for refused in (tmp_path / "go-build", tmp_path / "uv", dp_old):
+        assert f"refused {refused}, outside tool_cache_allowed_roots" in "\n".join(lines)
+
+
+def test_allowed_roots_judge_the_resolved_path_not_the_spelling(tmp_path, tools):
+    import time
+    now = time.time()
+    root, *_ = temp_tree(tmp_path, now)
+    outside = tmp_path / "outside-go-build"
+    outside.mkdir()
+    host = Host(tmp_path)
+    host.gocache = host.uvcache / "go-build"
+    host.gocache.symlink_to(outside)      # spelled inside the root, lives outside it
+    _, lines = sweep(tmp_path, host, now=now, roots=[tmp_path / "uv"])
+    assert not host.ran("clean", "-cache")
+    assert host.ran("cache", "prune")
+    assert any(l.startswith("go: refused") for l in lines)
+
+
+def test_a_planted_link_for_the_pytest_folder_is_not_followed(tmp_path, tools):
+    import time
+    now = time.time()
+    victim = tmp_path / "victim" / "pytest-9"
+    (victim / "sub").mkdir(parents=True)
+    for p in (victim / "sub", victim):
+        age(p, now)
+    root = tmp_path / "T"
+    root.mkdir()
+    (root / "pytest-of-u").symlink_to(tmp_path / "victim")
+    _, lines = sweep(tmp_path, Host(tmp_path), now=now, globs=())
+    assert victim.exists()
+    assert any("is a link or not owned by u" in l for l in lines)
+
+
+def test_a_pytest_folder_owned_by_another_user_is_left_alone(tmp_path, tools):
+    import time
+    now = time.time()
+    _, old, *_ = temp_tree(tmp_path, now)
+    _, lines = sweep(tmp_path, Host(tmp_path), now=now, globs=(), uid=os.getuid() + 1)
+    assert old.exists()
+    assert any("not owned by u" in l for l in lines)
+
+
+@pytest.mark.parametrize("key, value", [
+    ("tool_cache_temp_globs", '["/tmp/x-*"]'), ("tool_cache_temp_globs", '["../x-*"]'),
+    ("tool_cache_temp_globs", '"x-*"'), ("tool_cache_allowed_roots", '["relative"]'),
+    ("tool_cache_allowed_roots", '"/abs"')])
+def test_config_lists_refuse_paths_that_leave_their_bounds(tmp_path, key, value):
+    (tmp_path / "shantytown.toml").write_text(f"[ephemeral]\n{key} = {value}\n")
+    with pytest.raises(config.ConfigError):
+        config.load(tmp_path)
+
+
+def test_config_lists_default_empty_and_load(tmp_path):
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\n")
+    eph = config.load(tmp_path).ephemeral
+    assert eph.tool_cache_temp_globs == () and eph.tool_cache_allowed_roots == ()
+    (tmp_path / "shantytown.toml").write_text(
+        '[ephemeral]\ntool_cache_temp_globs = ["mytool-*"]\n'
+        'tool_cache_allowed_roots = ["/Users/u/workspace"]\n')
+    eph = config.load(tmp_path).ephemeral
+    assert eph.tool_cache_temp_globs == ("mytool-*",)
+    assert eph.tool_cache_allowed_roots == ("/Users/u/workspace",)
+
+
+@pytest.fixture
+def cleaner(tmp_path, monkeypatch):
+    """Records each cleaning step instead of running it; the temp root is the test's."""
+    called = []
+    monkeypatch.setattr(tc.Pass, "tool", lambda self, step, *a: called.append(step))
+    monkeypatch.setattr(tc.Pass, "temp", lambda self, step, *a: called.append(step))
+    monkeypatch.setattr(tc, "temp_root", lambda **_: tmp_path / "T")
+    return called
+
+
+def entry_points(tmp_path, monkeypatch):
+    from shantytown import cli, ephemeral as eph, fleet_storage, job_scratch
+    monkeypatch.setattr(fleet_storage, "event", lambda *a, **k: None)
+    monkeypatch.setattr(eph, "reap_ended", lambda *a, **k: [])
+    monkeypatch.setattr(job_scratch, "sweep", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, **_: lambda *x: None)
+    pol = lambda: config.load(tmp_path).ephemeral
+    return {"job end": lambda: eph._storage_job_end(tmp_path),
+            "pressure reap": lambda: cli._pressure_reap(SimpleNamespace(root=tmp_path), pol())}
+
+
+@pytest.mark.parametrize("entry", ["job end", "pressure reap"])
+@pytest.mark.parametrize("margin, free_gb, expect", [(0, 1, False), (None, 1, False),
+                                                     (15, 30, True), (15, 50, False)])
+def test_job_end_and_pressure_reap_call_the_cleaner_only_when_due(
+        tmp_path, monkeypatch, cleaner, entry, margin, free_gb, expect):
+    body = "[ephemeral]\ndisk_floor_gb = 25\n" f'disk_path = "{tmp_path}"\n'
+    if margin is not None:
+        body += f"tool_cache_margin_gb = {margin}\n"
+    (tmp_path / "shantytown.toml").write_text(body)
+    monkeypatch.setattr(tc.shutil, "disk_usage", usage(free_gb))
+    entry_points(tmp_path, monkeypatch)[entry]()
+    assert bool(cleaner) is expect, cleaner
+    assert (tmp_path / "storage" / "tool-caches-at").exists() is expect
