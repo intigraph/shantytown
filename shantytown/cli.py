@@ -22409,13 +22409,15 @@ def _cmd_hold(a) -> int:
         with tempfile.NamedTemporaryFile(mode="w", dir=a.metrics.parent,
                                          delete=False) as stream:
             tmp = Path(stream.name)
-            stream.write(quiet_time_mod.metrics(status))
+            from .deployment_values import metrics_prefix
+            prefix = metrics_prefix(root)
+            stream.write(quiet_time_mod.metrics(status, prefix=prefix))
             from . import quiet_notice
             stream.write(quiet_notice.metrics(root))
             if a.slowdown:
-                stream.write("# HELP aegis_gaming_slowdown_ok Requested scope operations verified.\n"
-                             "# TYPE aegis_gaming_slowdown_ok gauge\n"
-                             f"aegis_gaming_slowdown_ok {int(not slowdown_unknown)}\n")
+                stream.write(f"# HELP {prefix}_gaming_slowdown_ok Requested scope operations verified.\n"
+                             f"# TYPE {prefix}_gaming_slowdown_ok gauge\n"
+                             f"{prefix}_gaming_slowdown_ok {int(not slowdown_unknown)}\n")
         try:
             tmp.chmod(0o644)
             tmp.replace(a.metrics)

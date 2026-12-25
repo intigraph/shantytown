@@ -4,6 +4,7 @@ Aliases are read at the boundary, so neutral values always take precedence.
 """
 import logging
 import os
+import re
 
 
 def deprecated(old, new):
@@ -31,3 +32,20 @@ def ontology_base(root=None):
     from .deployment import deployment_default
     return (deployment_default(root or os.environ.get('SHANTY_ROOT'), 'SHANTY_ONTO_NS')
             or 'http://shantytown.example/ontology/')
+
+
+_METRIC_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+
+def metrics_prefix(root=None):
+    """The first word of every Prometheus series st writes.
+
+    A deployment's alert rules and dashboards are keyed on the series names, so
+    the prefix is its value to declare (SHANTY_METRICS_PREFIX), not a name st
+    picks for everyone. A value that is not a valid metric-name start falls
+    back to the neutral default: a series Prometheus refuses to parse would
+    take the whole textfile with it.
+    """
+    from .deployment import deployment_default
+    value = deployment_default(root or os.environ.get('SHANTY_ROOT'), 'SHANTY_METRICS_PREFIX') or ''
+    return value if _METRIC_NAME.fullmatch(value) else 'shantytown'

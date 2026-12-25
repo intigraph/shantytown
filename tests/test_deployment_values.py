@@ -65,3 +65,24 @@ def test_aliases_warn_and_neutral_names_win(tmp_path, caplog):
         'SHANTY_SECRET_COMMAND': 'example-secret {reference}'}, run=lambda *a, **k:
         SimpleNamespace(returncode=0, stdout='example-payload')) == 'example-payload'
     assert 'use secret:' in caplog.text
+
+
+def test_metric_prefix_is_neutral_until_a_deployment_declares_one(tmp_path, monkeypatch):
+    from shantytown import fleet_storage, gaming, quiet_notice, quiet_time
+    from shantytown.deployment_values import metrics_prefix
+    assert metrics_prefix(tmp_path) == 'shantytown'
+    assert gaming.metrics(gaming.Status()).startswith('# HELP shantytown_gaming_')
+    # A deployment keeps the series its alert rules already query by naming the prefix.
+    tmp_path.joinpath('shantytown.toml').write_text('[env]\nSHANTY_METRICS_PREFIX = "example"\n')
+    monkeypatch.setenv('SHANTY_ROOT', str(tmp_path))
+    for text in (quiet_time.metrics(quiet_time.read(tmp_path)), quiet_notice.metrics(tmp_path),
+                 fleet_storage.metrics(tmp_path)):
+        series = [line.split()[0] for line in text.splitlines() if line and not line.startswith('#')]
+        assert series and all(name.startswith('example_') for name in series), text
+
+
+@pytest.mark.parametrize('declared', ['', '9example', 'ex-ample', 'example prefix'])
+def test_an_invalid_metric_prefix_falls_back_to_the_neutral_one(tmp_path, declared):
+    from shantytown.deployment_values import metrics_prefix
+    tmp_path.joinpath('shantytown.toml').write_text(f'[env]\nSHANTY_METRICS_PREFIX = "{declared}"\n')
+    assert metrics_prefix(tmp_path) == 'shantytown'
