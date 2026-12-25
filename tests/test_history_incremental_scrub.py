@@ -168,6 +168,65 @@ def test_interrupted_append_is_completed_by_the_next_run(archive, tmp_path, writ
     assert archive.derived.read_bytes() == full(tmp_path, archive.source.read_bytes())
 
 
+def disk_calls(archive, tmp_path):
+    """Run a scrub; return its fsync and replace calls in order."""
+    hook, log = tmp_path / "audit", tmp_path / "audit/calls"
+    hook.mkdir(exist_ok=True)
+    (hook / "sitecustomize.py").write_text(
+        "import json, os\n"
+        f"log = os.open({str(log)!r}, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)\n"
+        "fsync, replace = os.fsync, os.replace\n"
+        "def note(*call): os.write(log, json.dumps(call).encode() + b'\\n')\n"
+        "def noted_fsync(fd):\n"
+        "    info = os.fstat(fd); fsync(fd); note('fsync', info.st_ino, info.st_size)\n"
+        "def noted_replace(old, new):\n"
+        "    replace(old, new); note('replace', os.stat(new).st_ino, str(new))\n"
+        "os.fsync, os.replace = noted_fsync, noted_replace\n")
+    result = archive.scrub(PYTHONPATH=str(hook))
+    assert result.returncode == 0, result.stdout + result.stderr
+    return [json.loads(call) for call in log.read_text().splitlines()]
+
+
+@pytest.mark.parametrize("shape", ["append", "full", "hardlink", "relocated-full"])
+def test_derivative_is_on_the_disk_before_its_record(archive, tmp_path, shape):
+    archive.source.write_bytes(BASE + line(text="more"))
+    if shape == "hardlink":
+        os.link(archive.derived, tmp_path / "other")
+    elif shape == "relocated-full":
+        relocate(archive, tmp_path)
+    if "full" in shape:
+        archive.marker.unlink()
+    calls = disk_calls(archive, tmp_path)
+    leaf = archive.derived.resolve()
+    record = calls.index(["replace", archive.marker.stat().st_ino, str(archive.marker)])
+    # The size shows that the buffered bytes were written before the fsync.
+    synced = calls.index(["fsync", leaf.stat().st_ino, leaf.stat().st_size])
+    assert synced < record
+    if shape != "append":
+        # A new file also needs its name on the disk, in its own directory.
+        named = calls.index(["replace", leaf.stat().st_ino, str(leaf)])
+        directory = [i for i, call in enumerate(calls)
+                     if call[:2] == ["fsync", leaf.parent.stat().st_ino]]
+        assert synced < named < directory[0] < record
+
+
+@pytest.mark.parametrize("shape", ["shorter", "longer"])
+def test_old_derivative_with_a_new_record_is_rebuilt(archive, tmp_path, shape):
+    if shape == "longer":
+        # The placeholder of a half-written line is longer than this whole record.
+        archive.source.write_bytes(BASE + b'{"a"')
+        archive.cleaned()
+    old = archive.derived.read_bytes()
+    archive.source.write_bytes(BASE + b'{"a": 1}\n')
+    archive.cleaned()
+    new = archive.derived.read_bytes()
+    assert (len(old) > len(new)) == (shape == "longer")
+    archive.derived.write_bytes(old)  # what a crash left when only the record was kept
+    assert archive.cleaned() == 5
+    assert archive.derived.read_bytes() == new == full(tmp_path, archive.source.read_bytes())
+    assert archive.cleaned() == 0
+
+
 def test_unchanged_sessions_are_judged_without_reading_them(archive, tmp_path):
     second = archive.raw / "tester/b.jsonl"
     second.write_bytes(BASE)
@@ -215,6 +274,20 @@ def test_contaminated_unchanged_session_is_reported_at_every_run(archive):
     for _ in range(2):
         result = archive.scrub()
         assert result.returncode == 2 and "NOT CLEAN" in result.stdout
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_hits_are_reported_when_their_count_cannot_be_kept(archive, dirty):
+    (archive.out / "tester/.scrub-residual.json").mkdir()  # cannot be replaced by a file
+    if dirty:
+        archive.derived.write_text(json.dumps({"text": TOKEN}) + "\n")
+    else:
+        os.utime(archive.derived, ns=(1, 1))
+    for _ in range(2):
+        result = archive.scrub()
+        assert result.returncode == (2 if dirty else 1)
+        assert f"{archive.out / 'tester'}: {int(dirty)}\n" in result.stdout
+        assert "FAILED to keep residual counts" in result.stderr
 
 
 @pytest.mark.parametrize("change", ["rewrite-same-length", "rewrite-and-grow", "truncate", "empty"])

@@ -120,8 +120,21 @@ run_once() {
   "$HERE/st-history-capture.sh" --agent "$AGENT" >&2 || rc=$?
   echo "st-history: agent=$AGENT phase=capture seconds=$((SECONDS-phase_start)) rc=$rc" >&2
   if [ "$rc" -eq 0 ]; then
+    # ONE SCRUB AT A TIME PER HOST. The lock above is per agent, so six stops ran
+    # six scrubs at once, and a policy change makes every agent's next one a full
+    # scrub. Only this detached worker waits, never the stop. The kernel drops the
+    # lock with the last process that holds it, so a killed holder cannot block.
+    # Stops that arrive during the wait leave the usual mark for one further run.
     phase_start=$SECONDS
-    "$HERE/st-history-scrub.sh" --agent "$AGENT" >&2 || rc=$?
+    if (umask 077; : >> "$RAW/.scrub.lock") && exec 8< "$RAW/.scrub.lock" && flock 8; then
+      echo "st-history: agent=$AGENT phase=scrub-wait seconds=$((SECONDS-phase_start))" >&2
+      phase_start=$SECONDS
+      "$HERE/st-history-scrub.sh" --agent "$AGENT" >&2 || rc=$?
+      exec 8<&-
+    else
+      echo "st-history: scrub lock failed for $AGENT" >&2
+      rc=1
+    fi
     echo "st-history: agent=$AGENT phase=scrub seconds=$((SECONDS-phase_start)) rc=$rc" >&2
   fi
 

@@ -179,10 +179,10 @@ def outside_raw(path):
         raise ValueError(f"refused derivative destination inside raw archive: {path}")
 
 
-def atomic_write(path, data):
+def atomic_write(path, data, durable=False):
     destination(path)
     outside_raw(path)
-    publish_derivative(path, data)
+    publish_derivative(path, data, durable)
 
 
 # gitleaks-shaped credential classes. Add here, never weaken: a smaller number
@@ -271,12 +271,14 @@ def scrub(f, dst, full):
     can match across a newline. Keep new patterns that way. A private key spans
     lines only INSIDE one record's string, so it is never cut at a boundary.
     """
-    state = None if full else read_state(dst)
+    state, resized = None if full else read_state(dst), False
     try:
-        # Only the source decides. A derivative that something else changed is
-        # left for the residual check: repairing it here would hide the finding.
-        if state and state["source"] == identity(f.stat()) and dst.stat().st_size > 0:
-            return None
+        if state and state["source"] == identity(f.stat()) and (size := dst.stat().st_size) > 0:
+            # Only the source decides, except for a derivative of another size
+            # than recorded: a crash can keep the record and lose the append.
+            if state["derivative"][2:3] == [size]:
+                return None
+            resized = True
     except OSError:
         state = None
     # Refuse BEFORE the work. A relocation with public modes was cleaned in full
@@ -285,6 +287,12 @@ def scrub(f, dst, full):
     for leaf in (dst, marker_of(dst)):
         destination(leaf)
         outside_raw(leaf)
+    if resized:
+        # Something else may have changed it. Contaminated output is left for the
+        # residual check: repairing it here would hide the finding.
+        if residual_entry(dst, read_verdicts(dst.parent))[1]:
+            return None
+        state = None
     with f.open("rb") as stream:
         source = identity(os.fstat(stream.fileno()))
         digest, done = hashlib.sha256(), 0
@@ -319,7 +327,7 @@ def scrub(f, dst, full):
             return scrub(f, dst, True)
     else:
         clean_digest = hashlib.sha256()
-        atomic_write(dst, added)
+        atomic_write(dst, added, durable=True)
     clean_digest.update(parts[0])
     # Only bytes that passed the residual check may be vouched for below.
     record = {"policy": policy} if residual(added) else {
@@ -327,6 +335,7 @@ def scrub(f, dst, full):
         "raw_bytes": done + end, "raw_sha256": digest.hexdigest(),
         "clean_bytes": kept + len(parts[0]), "clean_sha256": clean_digest.hexdigest(),
         "derivative": identity(dst.stat())}
+    # The derivative is on the disk by now. The record must never get there first.
     atomic_write(marker_of(dst), json.dumps(record).encode())
     return counts
 
@@ -345,6 +354,16 @@ def read_verdicts(directory):
     return {}
 
 
+def residual_entry(path, known):
+    """[identity, residual count] of one file, parsed only when it is not known."""
+    entry = known.get(path.name)
+    if (isinstance(entry, list) and len(entry) == 2
+            and entry[0] == identity(path.stat()) and type(entry[1]) is int):
+        return entry
+    with path.open("rb") as stream:
+        return [identity(os.fstat(stream.fileno())), residual(stream.read())]
+
+
 def check_residual(directory, names):
     """Count what survived in these derivatives; return (hits, unreadable files).
 
@@ -358,12 +377,7 @@ def check_residual(directory, names):
         if proven(path, read_state(path)):
             continue
         try:
-            entry = known.get(name)
-            if not (isinstance(entry, list) and len(entry) == 2
-                    and entry[0] == identity(path.stat()) and type(entry[1]) is int):
-                with path.open("rb") as stream:
-                    now = identity(os.fstat(stream.fileno()))
-                    entry = [now, residual(stream.read())]
+            entry = residual_entry(path, known)
         except (OSError, RecursionError) as error:
             unread += 1  # unread is unknown, not clean
             print(f"FAILED residual check: {error}", file=sys.stderr)
@@ -371,8 +385,14 @@ def check_residual(directory, names):
         seen[name] = entry
         hits += entry[1]
     if seen != known:
-        atomic_write(directory / VERDICTS,
-                     json.dumps({"policy": policy, "files": seen}).encode())
+        try:
+            atomic_write(directory / VERDICTS,
+                         json.dumps({"policy": policy, "files": seen}).encode())
+        except (OSError, ValueError) as error:
+            # The run fails, but the hits it found must still be reported: they
+            # were lost here once, and the run said 0 with exit 1 instead of 2.
+            unread += 1
+            print(f"FAILED to keep residual counts: {error}", file=sys.stderr)
     return hits, unread
 
 

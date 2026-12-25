@@ -555,7 +555,10 @@ The history Stop hook launches a detached, single-agent archive worker and retur
 without waiting for capture or scrub. Both inherited output pipes are disconnected
 from the harness. One nonblocking lock per agent prevents overlapping workers;
 an overlapping stop leaves a mark, and the active worker then runs once more, for all
-stops that came in between. Completion and failure remain in `hook.log`;
+stops that came in between. Workers of different agents capture at the same time but
+scrub one after another: each waits for `.scrub.lock` in the raw archive, which the
+kernel releases when its holder ends or is killed. The stop itself never waits for it.
+Completion and failure remain in `hook.log`;
 worker diagnostics go to the private raw archive's `worker.log`. A successful
 launch is not archival acceptance. The worker retains the scrub residual check
 and never publishes raw history. `--worker` runs the same work in the foreground
@@ -621,11 +624,15 @@ a full scrub of that file, and `--full` always does. The result is byte-identica
 full scrub. An incomplete last line gets the usual placeholder and is cleaned again on
 the next run, and an interrupted append is completed by the next run. A derivative with
 a second hard link, a public mode or a `.recaptured-` name is replaced, not appended to.
+The derivative is synced to the disk before its record is written. If its size still
+differs from the recorded one, it is rebuilt, unless it holds residual hits: those stay
+for the check below to report.
 
 The residual check covers skipped files too. A derivative that still has the recorded
 identity passed the check when it was written. Any other one, such as a refused
 relocation, is parsed once, and `.scrub-residual.json` in the same directory keeps its
-count until the file or the policy changes. A refused relocation is refused before its
+count until the file or the policy changes. If that file cannot be written, the run
+fails and still reports its hits. A refused relocation is refused before its
 transcript is read. The worker runs at lower CPU priority (`nice` 10). A full write
 replaces the file atomically, and all output is private. The corpus
 projector independently excludes tool results as a security boundary, and its
