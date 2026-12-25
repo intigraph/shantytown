@@ -282,7 +282,7 @@ class Inputs:
         """
         out = []
         for e in self.pending:
-            if is_notice(e.reason) or e.id in self.quiet:
+            if is_notice(e.reason) or getattr(e, "id", None) in self.quiet:
                 continue
             if (is_governance(e.reason) or e.rose
                     or getattr(e, "frm", None) not in self.busy_senders):
