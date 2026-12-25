@@ -4246,6 +4246,11 @@ or the administrator, newest first, with at most 2400 UTF-8 bytes of text each.
 These comments supersede older item notes where they conflict; unreadable comments
 remain UNKNOWN. This bounded read happens once at spawn.
 
+Task, review and triage briefs, read-only jobs included, carry one exact query for reading
+a directive by name: one name per query, in Camayoc's declared plane (`CAMAYOC_PLANE_NS`,
+default `https://camayoc.local/plane/`, plus `crew/declared`). They warn against a `VALUES`
+list beside `GRAPH ?g`, which makes the server read the whole store until its time limit.
+
 Worker verdict guidance treats advisory stats/task-order UNKNOWN and Quipu NO CONTEXT
 as observations to record while continuing. A refused optional read is preserved and
 skipped. Required-action refusals remain gates. Tasks may use already authorized,

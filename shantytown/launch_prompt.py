@@ -35,7 +35,8 @@ CONSTANTS = (
 WRITERS = (
     "cli._spawn_prompt_text", "cli._spawn_main_red_prompt", "ephemeral.prompt",
     "ephemeral.task_pr_metadata", "ephemeral._bounds_prompt", "ephemeral._item_block",
-    "ephemeral._boundary_read", "ephemeral.validation_command", "read_only_job.job_text",
+    "ephemeral._boundary_read", "ephemeral._directive_read",
+    "ephemeral.validation_command", "read_only_job.job_text",
     "read_only_job.brief_block", "pr_events.thread_prompt", "pr_events.queue_failure_prompt",
     "alert_triage_job.frozen_prompt", "mini_dispatch.proposal_instructions",
     "bound_haul.instructions", "bound_haul.brief", "review_scope.prompt", "job_context.render",
