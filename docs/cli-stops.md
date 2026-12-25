@@ -348,6 +348,8 @@ For an ephemeral job, `st agent stop <job>` runs the same ending as `st agent sp
 slot is freed. It needs the same administrator or lead authority. Repeating it on an
 ended job is refused and reports nothing twice. `--after-turn`, `--resume-at` and
 `--repool-work` are refused for a job, because its card does not outlive the stop.
+A job whose ledger record is not trusted (for example, group-writable) is refused
+before anything is stopped or removed; the message names the recovery step.
 
 For Codex agents, stop also terminates the card's remote-control server, updater,
 and code-mode host, even when its pane is already down. Each process must have

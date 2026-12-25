@@ -96,6 +96,10 @@ class Refused(Exception):
     """A spawn/stop/retry/report the rules do not allow. The message is the reason."""
 
 
+class UntrustedRecord(Refused):
+    """A job's record fails its file checks, so nothing may act on what it says."""
+
+
 class OverCap(Refused):
     """Refused only because every slot is taken. A fresh spawn turns this into a
     queued ticket (aegis-cui); every other refusal still refuses."""
@@ -490,10 +494,10 @@ def abandoned_ticket(root, rec: dict) -> dict | None:
                 last_reason=rec.get("launch_crash") or "launcher died before the job started")
 
 
-def read(root, name: str) -> dict | None:
+def read(root, name: str, *, trusted: bool = False) -> dict | None:
     """The record by name: hot first, then the archive (aegis-wye3.2)."""
     try:
-        return _read_record(root, _path(root, name))
+        return _read_record(root, _path(root, name), trusted=trusted)
     except FileNotFoundError:
         pass
     from .ephemeral_archive import archived_path
@@ -501,9 +505,28 @@ def read(root, name: str) -> dict | None:
     if archived is None:
         return None
     try:
-        return _read_record(root, archived)
+        return _read_record(root, archived, trusted=trusted)
     except FileNotFoundError:
         return None
+
+
+def read_for_ending(root, name: str) -> dict | None:
+    """The record, checked before the first step that ends its job.
+
+    Only writes checked the file, and the first write of a teardown comes after
+    the card and the pane are gone: a group-writable record lost both and was
+    then refused, which left a job half ended. No mode is repaired here. The
+    mode says nothing about the content, so a person has to look at it."""
+    path = record_path(root, name)
+    try:
+        return read(root, name, trusted=True)
+    except (Refused, OSError):
+        raise UntrustedRecord(
+            f"ledger record of {name} is not trusted (owner, mode, link count or file type); "
+            "nothing was stopped or removed. Recovery: an administrator compares the content of "
+            f"{path} with the job's item, pane and worktree, makes it a regular file with one "
+            "link, owned by the controller, mode 0600, and repeats the command. Correcting the "
+            "mode does not prove the content") from None
 
 
 def record_path(root, name: str) -> Path:
@@ -6457,7 +6480,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
              requeue: dict | None = None, session_exists=None) -> dict:
     """Card first, then pane, then worktree. In that order so a tend pass that
     lands mid-teardown finds no card for the dead pane and cannot respawn it."""
-    rec = read(root, name)
+    rec = read_for_ending(root, name)
     if rec is None:
         raise Refused(f"no ledger entry for {name}")
     if "terminal_release" in rec:
@@ -6824,6 +6847,17 @@ def _ended_trees(rec: dict) -> list[str]:
         if p and Path(p).is_dir()]
 
 
+def _own_tree(rec: dict, tree: str) -> bool:
+    """Is this folder the job's own? Every job worktree is `<repo>-wt/<job name>`.
+
+    The path comes from the record, and a record whose mode was repaired may
+    have been changed by someone else before. The checks on the folder (clean,
+    pushed, idle) also pass for another agent's finished tree, so without this
+    one such a record alone chose which tree was deleted. The branch is no
+    substitute: a job may leave its tree on a pull request's branch."""
+    return Path(tree).name == rec["name"]
+
+
 def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | None:
     """One ended job's cleanup, receipted on its ledger record."""
     # Recheck under lock before any destructive work, not just at receipt time.
@@ -6832,9 +6866,11 @@ def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | Non
     entry = rec.get("shuttle_run") or {}
     if "registration" in entry and not entry.get("destroyed"):
         _destroy_run(root, rec["name"])
+    trees = _ended_trees(rec)
+    foreign = [tree for tree in trees if not _own_tree(rec, tree)]
     from . import event_cleanup
     try:
-        rows = event_cleanup.cleanup(root, rec["name"], _ended_trees(rec), trigger=trigger,
+        rows = event_cleanup.cleanup(root, rec["name"], [t for t in trees if t not in foreign], trigger=trigger,
                                      run=git, rec=rec, busy=busy, log=lambda _l: None,
                                      retain_until=retain_until(rec), dry_run=False)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -6853,7 +6889,8 @@ def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | Non
     evidence = (current or rec).get("report_evidence") or {}
     target = evidence.get("item") if evidence.get("kind") == "child" else rec.get("item")
     return dict(receipt, name=rec["name"], item=target,
-                line=f"{rec['name']}: {trigger} reap freed {receipt['bytes']} bytes")
+                line=f"{rec['name']}: {trigger} reap freed {receipt['bytes']} bytes"
+                     + "".join(f"; kept {tree} (not this job's worktree)" for tree in foreign))
 
 
 def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> list[dict]:
