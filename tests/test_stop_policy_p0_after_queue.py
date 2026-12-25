@@ -12,6 +12,7 @@ ready board (64.5 KB) and named items none of which could start.
 """
 from __future__ import annotations
 
+import json
 import time
 
 from shantytown import config, ephemeral as eph, fleet_governor as fg, peer_items
@@ -228,13 +229,114 @@ def _rule_zero_gather(root, reg=None):
                      events=_Events(), p0_reader=lambda: ([], []))
 
 
-def test_rule_zero_names_at_most_ten_items_never_the_board(tmp_path, monkeypatch):
-    ready = [(f"aegis-{n}", "t" * 200) for n in range(1, 41)]
-    _rule_zero(monkeypatch, ready)
-    v = sp.decide(_rule_zero_gather(tmp_path))
-    assert v.block and v.by == sp.BY_RULE_ZERO
-    assert "40 dispatchable item(s) (aegis-1, " in v.reason and "+30 more" in v.reason
-    assert "aegis-11" not in v.reason and "t" * 200 not in v.reason
+def _board(monkeypatch, rows, *, free=("lex",)):
+    """Rule Zero through the real gate_inputs, over a board of `rows`."""
+    from shantytown import feed_check as feed_mod
+    monkeypatch.setattr(sp, "_load_per_core", lambda: 0.0)
+    monkeypatch.setattr(feed_mod, "free_feedable_workers", lambda *a, **k: list(free))
+    monkeypatch.setattr(feed_mod, "queue_state", lambda *a, **k: (list(rows), []))
+    monkeypatch.setattr(feed_mod, "worker_governor_admissions",
+                        lambda *a: {w: lambda item: "" for w in free})
+    monkeypatch.setattr(feed_mod, "governor_admits", lambda root: None)
+
+
+def _ready_rows(first, last, **extra):
+    return [dict(_row(n), priority=2, title="t" * 200, rank=str(n), **extra)
+            for n in range(first, last + 1)]
+
+
+def _stop(root, capsys):
+    """One real stop: gather, decide, emit, record. Returns the block reason or ''."""
+    code = sp.run(root, "hammond", reg=_Reg(), panes=object(), runtime=object(),
+                  events=_Events())
+    assert code == 0
+    out = capsys.readouterr().out.strip()
+    return json.loads(out)["reason"] if out else ""
+
+
+def test_300_ready_items_give_a_short_block_with_the_right_number(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SHANTY_BACKEND", "seeds")
+    # The board arrives in no order: the first five are by priority, then rank.
+    rows = _ready_rows(1, 300)[::-1]
+    rows[-9] = dict(rows[-9], priority=1)
+    _board(monkeypatch, rows)
+    reason = _stop(tmp_path, capsys)
+    assert len(reason.encode()) <= 2048
+    assert ("300 dispatchable item(s) (aegis-9, aegis-1, aegis-2, aegis-3, aegis-4 "
+            "+295 more: `sd ready --unassigned`)") in reason
+    assert "say why not" in reason and "ttt" not in reason
+
+
+def test_zero_ready_items_do_not_block(tmp_path, monkeypatch, capsys):
+    _board(monkeypatch, [])
+    assert _stop(tmp_path, capsys) == ""
+
+
+def test_the_same_first_five_block_once(tmp_path, monkeypatch, capsys):
+    _board(monkeypatch, _ready_rows(1, 300))
+    assert "300 dispatchable" in _stop(tmp_path, capsys)
+    # Items beyond the first five come and go: the same plate.
+    _board(monkeypatch, _ready_rows(1, 200))
+    assert _stop(tmp_path, capsys) == ""
+    # The state survives the allow, and one of the first five changes it.
+    _board(monkeypatch, _ready_rows(2, 300))
+    assert "299 dispatchable" in _stop(tmp_path, capsys)
+    assert _stop(tmp_path, capsys) == ""
+    # So does another free worker.
+    _board(monkeypatch, _ready_rows(2, 300), free=("lex", "kelly"))
+    assert "2 free feedable worker(s) (kelly, lex)" in _stop(tmp_path, capsys)
+
+
+def test_ready_work_that_goes_away_and_returns_blocks_again(tmp_path, monkeypatch, capsys):
+    rows = _ready_rows(1, 9)
+    _board(monkeypatch, rows)
+    assert _stop(tmp_path, capsys)
+    _board(monkeypatch, [])
+    assert _stop(tmp_path, capsys) == ""
+    _board(monkeypatch, rows)
+    assert "9 dispatchable" in _stop(tmp_path, capsys)
+
+
+def test_the_final_allow_names_the_unchanged_ready_work(tmp_path, monkeypatch, capsys):
+    _board(monkeypatch, _ready_rows(1, 9))
+    _stop(tmp_path, capsys)
+    assert sp.run(tmp_path, "hammond", reg=_Reg(), panes=object(), runtime=object(),
+                  events=_Events()) == 0
+    err = capsys.readouterr().err
+    assert f"ALLOW ({sp.BY_ZERO_UNCHANGED})" in err
+    assert "9 dispatchable item(s) (aegis-1, " in err
+
+
+def test_p0s_rule_zero_offered_are_not_a_second_block(tmp_path, monkeypatch, capsys):
+    """Rank 2a sees the same unassigned P0s. It still blocks over the
+    administrator's own, which Rule Zero never names."""
+    rows = [_row(n) for n in range(1, 9)]
+    _board(monkeypatch, rows)
+    assert "8 dispatchable" in _stop(tmp_path, capsys)
+    assert _stop(tmp_path, capsys) == ""
+    _board(monkeypatch, [*rows, _row(9, owner="hammond")])
+    reason = _stop(tmp_path, capsys)
+    assert "1 ready P0 item(s) nobody is working on" in reason and "aegis-9" in reason
+    assert _stop(tmp_path, capsys) == ""
+
+
+def test_a_p0_outside_the_first_five_does_not_change_the_plate():
+    def inp(ids, last=None):
+        return sp.Inputs(me="hammond", role="administrator", p0_last=last,
+                         p0_plate=[sp.P0Item(id=f"p{n}") for n in ids],
+                         capacity=sp.Capacity(ephemeral_slots=1))
+    last = sp.p0_state(inp(range(1, 9)))
+    assert not sp.decide(inp([1, 2, 3, 4, 5, 9], last)).block
+    assert sp.decide(inp([1, 2, 3, 4, 9], last)).block
+
+
+def test_one_malformed_rank_does_not_switch_rule_zero_off(tmp_path, monkeypatch, capsys):
+    rows = _ready_rows(1, 3)
+    rows[0] = dict(rows[0], rank="not a rank")
+    rows[1] = dict(rows[1], priority=None)
+    _board(monkeypatch, rows)
+    assert "(aegis-3, aegis-1, aegis-2)" in _stop(tmp_path, capsys)
 
 
 def test_rule_zero_leaves_out_items_a_job_or_report_holds(tmp_path, monkeypatch):
