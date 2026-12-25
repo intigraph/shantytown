@@ -84,6 +84,8 @@ echo "$step agent=$ST_AGENT repo=$APPLY_REPO drift=${{APPLY_ALLOW_SHA_DRIFT:-uns
 
 def test_off_by_default_and_when_switched_off(site, capsys):
     assert config.Ephemeral().apply == {} and not attended.enabled(config.Ephemeral())
+    # Naming protected groups first must not switch the setting on.
+    assert attended.configuration({"refuse_groups": ["db"]})["attended"] is False
     for write in (lambda: site.configure(on="false"),
                   lambda: (site.root / "shantytown.toml").write_text(
                       "[ephemeral]\nunattended = false\nrequire_verified_identity = true\n")):
