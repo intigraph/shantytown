@@ -4086,6 +4086,23 @@ def validation_command() -> str:
     return f"{shlex.quote(sys.executable)} -m shantytown.job_validation"
 
 
+def landing_guidance() -> str:
+    """What a job does with a PR that looks ready to merge but is not armed.
+
+    Jobs met one after a hold was lifted and found only a denied command. One
+    also took its tier from an old clone of the classifier."""
+    import shlex
+    return ("APPROVED, GREEN, NOT ARMED: a pull request in that state is not yours to arm. "
+            "`gh pr merge` is denied to jobs on purpose; do not look for another way, and do not "
+            "change a hold label. The controller arms it on a later event drain, through the normal "
+            "gates, once no hold is on it and the newest signed verdict approves its current head. "
+            "Report the PR number, full head, newest verdict and its head, hold labels, check state "
+            "and auto-merge state in your result, then go on with your own task.\n"
+            "PR RISK TIER: use only the host's execution copy of the classifier, never a clone. First run "
+            f"`{shlex.quote(sys.executable)} -m shantytown.classifier_currency`. If it does not exit 0, "
+            "or you cannot run it, the tier is UNKNOWN: report that, and take no answer from any copy.\n")
+
+
 def public_source(rec: dict) -> bool:
     if "publication_public" in rec:
         return rec["publication_public"]
@@ -4267,6 +4284,7 @@ The controller posts the verdict. Landing uses the native forge helper, which in
         # Selected by the recruit source, never by producer text: the event's
         # own instruction is checked against the fixed one and then dropped.
         findings += stale_draft.prompt_addendum()
+    guidance = WORKER_READ_GUIDANCE + (landing_guidance() if rec.get("repo") else "")
     if slim_task(rec):
         ctx = rec.get("item_context")
         body = (ctx or "").strip() or ("UNKNOWN: st could not read the item at spawn. "
@@ -4274,14 +4292,14 @@ The controller posts the verdict. Landing uses the native forge helper, which in
         return (first + metadata + "\n\n" + _SLIM_TASK.format(**fields).strip()
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
                 + read_only_job.brief_block(rec)
-                + "\n\n" + WORKER_READ_GUIDANCE + _SLIM_REPORT.format(**fields) + findings + grant_line)
+                + "\n\n" + guidance + _SLIM_REPORT.format(**fields) + findings + grant_line)
     from .job_context import render as render_context
     if rec["job"] == "apply":
         return first + _COMMON.format(**fields) + job_prompt.format(**fields) + grant_line
     return (first + (metadata + "\n\n" + common.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + members
             + read_only_job.brief_block(rec)
-            + "\n\n" + WORKER_READ_GUIDANCE + _item_block(rec) + render_context(rec.get("quipu_context"))
+            + "\n\n" + guidance + _item_block(rec) + render_context(rec.get("quipu_context"))
             + findings + grant_line)
 
 
