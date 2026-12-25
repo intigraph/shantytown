@@ -228,6 +228,8 @@ class Ephemeral:
     # queue a job, {"jobs": (...), "apply": (...)}. "jobs" is task, review and
     # triage. A key left out keeps leads only (ephemeral.spawn_admit).
     spawn_roles: dict = field(default_factory=dict, kw_only=True)
+    # [ephemeral.ssh_gates]: read gates a job may reach with `ssh-gate NAME`.
+    ssh_gates: dict = field(default_factory=dict, kw_only=True)
     # aegis-js1 cause 4: per-repository overrides of the per-job bounds,
     # {"owner/name": {job: {"lifetime_minutes": n, "max_turns": n}}}. quipu's
     # full `just check` outlasts a 40-turn task bound, so four quipu task jobs
@@ -1878,7 +1880,7 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
                    "disk_floor_gb", "disk_path", "tool_cache_margin_gb",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
-                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "spawn_roles"}
+                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "spawn_roles", "ssh_gates"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
 
@@ -2131,6 +2133,11 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             raise ConfigError(f"{path}: ephemeral.spawn_roles.{key} must be a list of crew roles "
                               f"({', '.join(known)}), got {roles!r}")
     values["spawn_roles"] = {key: tuple(roles) for key, roles in spawn_roles.items()}
+    from .job_ssh import parse_gates
+    try:
+        values["ssh_gates"] = parse_gates(tbl.get("ssh_gates", {}))
+    except ValueError as error:
+        raise ConfigError(f"{path}: [ephemeral.ssh_gates] {error}") from None
     repo_limits = tbl.get("repo_limits", {})
     if not isinstance(repo_limits, dict):
         raise ConfigError(f"{path}: [ephemeral.repo_limits] must be a table")

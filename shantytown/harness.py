@@ -625,10 +625,11 @@ class ClaudeHarness:
         st_roles = f"ST_ROLES={','.join(card.effective_roles())} "
         st_domain = f"ST_ROLE_DOMAIN={card.domain} " if card.domain else ""
         st_reports = f"ST_REPORTS_TO={card.reports_to} " if card.reports_to else ""
+        from .job_ssh import claude_env
         # Isolation introduces a noninteractive shell: replace it after setup so
         # tmux observes the agent as the foreground process-group leader.
         launch = (
-            f"exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
+            f"exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{claude_env(root, card.name)}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
             f"claude {flags} --settings {settings_path}"
         )

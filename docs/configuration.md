@@ -711,6 +711,14 @@ keep leads. A role admitted only by this setting may not pass any `--despite-*`
 override, `--after-report`, `--max-context-k` or the memory caps, and may not queue
 at P0. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
 
+### Read gates on other hosts
+
+A job may not log in on another host. `[ephemeral.ssh_gates]` names the exceptions:
+each entry has exactly `login` (`user@host`) and `key` (an absolute or `~/` path),
+and a job reaches it as `ssh-gate NAME 'COMMAND'`. List only keys that the host pins
+to a forced command which allows reads: `st` does not check the command. The default
+is none. See [Other hosts](ephemeral-agents.md#other-hosts).
+
 ### Agent names
 
 `[ephemeral] names` is an optional ordered list of unique names matching

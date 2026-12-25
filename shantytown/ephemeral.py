@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import job_profiles
+from . import job_ssh
 from .disk import PRESSURE_HEADROOM_GB
 
 PREFIX = "eph-"
@@ -2723,7 +2724,8 @@ def _root_deny_rules() -> list:
     for osa in ("osascript", "/usr/bin/osascript"):
         rules += [f"Bash({osa} *administrator*)", f"Bash({osa} *privileges*)",
                   f"Bash({osa} *sudo*)"]
-    return list(dict.fromkeys(rules))
+    # Root on another host is one `ssh root@host` away with the crew's key.
+    return list(dict.fromkeys([*rules, *job_ssh.CLAUDE_DENY]))
 
 
 ROOT_DENY = _root_deny_rules()
@@ -2734,7 +2736,7 @@ CODEX_ROOT_FORBID = tuple(
     [(path,) for paths in _ROOT_PATHS.values() for path in paths]
     + [(*wrapper.split(), word) for wrapper in _ROOT_WRAPPERS
        if wrapper not in ("exec", "time") for word in _ROOT_PATHS]
-    + [("osascript",), ("/usr/bin/osascript",)])
+    + [("osascript",), ("/usr/bin/osascript",)]) + job_ssh.CODEX_FORBID
 ROOT_REFUSED = ("Root is refused: this job's harness denies sudo, su, doas and osascript with "
                 "administrator privileges; a brief that needs root must be re-spawned by the "
                 "administrator with --allow-root REASON.\n")
@@ -3707,6 +3709,52 @@ def codex_job_ssh_env(rec: dict) -> dict:
             "PATH": str(base / "bin") + ":" + os.environ.get("PATH", os.defpath)}
 
 
+def _save_job_ssh(path: Path, body: str, mode: int = 0o600) -> None:
+    import stat
+    if path.is_symlink():
+        raise Refused("job ssh file is a symlink")
+    if path.exists():
+        if (path.read_text() == body and path.stat().st_uid == os.getuid()
+                and stat.S_IMODE(path.stat().st_mode) == mode):
+            return
+        raise Refused("job ssh file already exists with different content or owner")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, "w") as stream:
+        stream.write(body)
+
+
+def _job_ssh_dirs(rec: dict) -> Path:
+    make_job_tool_dirs(rec["workspace"], ["ssh"])
+    base = job_ssh.base_dir(rec)
+    parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for leaf in ("bin", "peer"):
+            os.close(_private_dir_at(parent, leaf))
+    finally:
+        os.close(parent)
+    return base
+
+
+def _write_job_ssh_files(rec: dict, config: Path | None) -> None:
+    ssh = job_ssh.real_ssh()
+    if not ssh:
+        raise Refused("ssh executable unavailable for job wrapper")
+    for name, body in job_ssh.files(rec, ssh, config).items():
+        _save_job_ssh(job_ssh.base_dir(rec) / name, body, 0o700)
+
+
+def write_claude_job_ssh(rec: dict) -> Path | None:
+    """The same gate for a Claude job, whose tool shells take PATH from the
+    launch line. No copied config: Claude runs without Codex's uid namespace,
+    so ssh can read the system's own. A host without ssh has nothing to gate."""
+    if (rec.get("harness") != "claude" or not rec.get("workspace") or rec.get("uid_binding")
+            or not job_ssh.gated(rec) or not job_ssh.real_ssh()):
+        return None
+    base = _job_ssh_dirs(rec)
+    _write_job_ssh_files(rec, None)
+    return base / "bin"
+
+
 def write_codex_job_ssh(rec: dict) -> None:
     """Copy configuration only; existing identity files and known_hosts stay in HOME."""
     import glob
@@ -3715,27 +3763,8 @@ def write_codex_job_ssh(rec: dict) -> None:
     env = codex_job_ssh_env(rec)
     if not env:
         return
-    base = Path(rec["workspace"]).absolute() / ".work" / "job-env" / "ssh"
-    make_job_tool_dirs(rec["workspace"], ["ssh"])
-    parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.close(_private_dir_at(parent, "bin"))
-    finally:
-        os.close(parent)
-
-    def save(path, body, mode=0o600):
-        import stat
-        if path.is_symlink():
-            raise Refused("job ssh file is a symlink")
-        if path.exists():
-            if (path.read_text() == body and path.stat().st_uid == os.getuid()
-                    and stat.S_IMODE(path.stat().st_mode) == mode):
-                return
-            raise Refused("job ssh file already exists with different content or owner")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
-        with os.fdopen(fd, "w") as stream:
-            stream.write(body)
-
+    base = _job_ssh_dirs(rec)
+    save = _save_job_ssh
     home = Path.home()
     counter = 0
 
@@ -3773,12 +3802,7 @@ def write_codex_job_ssh(rec: dict) -> None:
         copy_config(config, base / "config")
     else:
         save(base / "config", "")
-    # A nested launch must not capture another job's wrapper from PATH.
-    ssh = shutil.which("ssh", path=os.defpath)
-    if not ssh:
-        raise Refused("ssh executable unavailable for job wrapper")
-    save(base / "bin" / "ssh", "#!/bin/sh\nexec " + shlex.quote(ssh)
-         + " -F " + shlex.quote(str(base / "config")) + ' "$@"\n', 0o700)
+    _write_job_ssh_files(rec, base / "config")
 
 
 def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
@@ -4327,7 +4351,7 @@ def _bounds_prompt(rec: dict) -> str:
         limits.append(f"at {deadline} UTC")
     if rec["max_turns"]:
         limits.append(f"after {rec['max_turns']} turns")
-    root = (ROOT_REFUSED if root_denied(rec) else
+    root = (ROOT_REFUSED + job_ssh.start_text(rec) if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
     if not limits:

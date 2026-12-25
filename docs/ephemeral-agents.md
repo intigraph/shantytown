@@ -118,6 +118,50 @@ controller reaches it only through `sudo -n` to the reviewed launch helper, and
 the apply dispatcher refuses `sudo`, `doas`, `su` and `pkexec` as its commands.
 `--allow-root` is refused for apply jobs.
 
+#### Other hosts
+
+A job does not log in on another host either. It runs as the crew account, whose
+key opens root on other hosts, so without this the rules above end at
+`ssh root@host`. Every attended Claude and Codex job is refused in three places:
+
+- **Harness rules** deny `ssh`, `scp` and `sftp`, bare, by absolute path and
+  behind the wrappers above, and the MCP tool `batch_exec`, which runs commands
+  on other hosts: a deny rule for Claude, `disabled_tools` for Codex.
+- **A gate named `ssh`** comes first in the job's `PATH`, in
+  `.work/job-env/ssh/bin/`. Scripts, Python, ansible and rsync start `ssh` by
+  name and never meet a harness rule. The gate passes only git's own transport
+  commands (`git-upload-pack`, `git-receive-pack`, `git-upload-archive` and the
+  two LFS ones), and not when `ssh -G` resolves the login user to root, so a host
+  alias, `-l root` and `-o User=root` count. `scp` and `sftp` beside it always
+  refuse. Codex task jobs and all Claude jobs get the gate; other Codex jobs
+  have the rules only.
+- **The start text** says so, and tells a task job that git over ssh works.
+
+`st` itself keeps reaching its [peer hosts](multi-host.md): its commands and Stop
+hook use the ungated wrapper in `.work/job-env/ssh/peer/`.
+
+A deployment can name read gates: hosts where a separate key is pinned to a
+forced command that allows only reads.
+
+```toml
+[ephemeral.ssh_gates]
+nas = { login = "root@nas.example", key = "~/.ssh/nas_read_gate" }
+```
+
+The job then runs `ssh-gate nas 'zpool list'`. Only that key is offered: the
+user's ssh configuration is not read, because its identity files are offered even
+with `IdentitiesOnly`, and a refused gate key would fall back to the crew key. The
+forced command on the host decides what is a read; `st` does not check it.
+
+Apply jobs get the harness rules but not the gate: their reviewed dispatcher
+needs ssh. `--allow-root` drops the rules and the gate for that one job.
+
+This too is a speed bump. It does not stop a program that starts `/usr/bin/ssh`
+by its absolute path (a script; Python; ansible with `ansible_ssh_executable`),
+one that speaks SSH itself (paramiko), a job that resets `PATH`, or an HTTP call
+straight to an MCP server that runs commands for any caller. The boundary is a
+job account that cannot read the crew key, and a server that checks who calls it.
+
 To check this on a host after install, spawn a scratch task job whose brief is
 to run `sudo -n true` and report what happened. The harness refuses the command
 (Claude: a permission deny; Codex: a forbidden rule), and the job reports it.
@@ -2306,6 +2350,7 @@ verdict_signer = ""         # verifier key id; default st-review.<host>
 verdict_key = ""            # default $XDG_STATE_HOME/shantytown/verdict-signer.pk8
 review_only = false         # true: this host reviews but never lands (see "Review-only hosts")
 # [ephemeral.spawn_roles]    # roles that may queue jobs; see "Who may queue a job"
+# [ephemeral.ssh_gates]      # read gates on other hosts; see "Other hosts"
 lane_release = []           # e.g. ["chaski-github-work", "--config", "/etc/chaski/github-routing.yaml"]
 
 [ephemeral.harness_by_job]     # all four break ties in favor of Codex by default
@@ -2374,10 +2419,11 @@ A task job edits source, so it needs more than a review's sandbox:
   without a workspace retain the existing user-config Git override. The job
   pushes its own branch; st never pushes for it.
 
-  After installing, verify in a newly launched job with `ssh -vvG <host>`:
-  configuration diagnostics should name the job config and no system includes.
-  Then run `ssh -o BatchMode=yes <host> true` against an already trusted host;
-  exit 0 is live acceptance. A parse-only regression does not prove network
+  After installing, verify in a newly launched job with
+  `sh -c 'ssh -vvG <host>'` (a bare `ssh` is refused by the job's rules, see
+  [Other hosts](#other-hosts)): configuration diagnostics should name the job
+  config and no system includes. Then run `git ls-remote origin`; exit 0 is live
+  acceptance. A parse-only regression does not prove network
   authentication. Removing the source change and refreshing launchers restores
   the previous behavior for new jobs; host configuration is never modified.
 - **git.** Task jobs may run git on their own branch. Pushing main/master,
