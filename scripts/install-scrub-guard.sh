@@ -826,6 +826,31 @@ if [ "${1:-}" = "--selftest" ]; then
     echo "FAIL managed test dependency cache exclusion escaped its scope"; fail=1
   fi
 
+  # A re-run must republish a stale GITLEAKS copy even when the scrub guard is
+  # current: that is how an installed guard picks up a fix to the gitleaks hook.
+  gh_home="$tmp/gitleaks-refresh-home"; gl_src="$tmp/gitleaks-refresh-src"
+  git init -q "$gh_home/pub"; git -C "$gh_home/pub" remote add origin https://example.com/g.git
+  refresh() {
+    HOME="$gh_home" SCRUB_GUARD_SOURCE_DIR="$gl_src" "$SELF/install-scrub-guard.sh" --root "$gh_home" "$@" 2>&1
+  }
+  refresh >/dev/null
+  chmod u+w "$gl_src/pre-push-gitleaks.sh"
+  printf '\n# the copy an older install published\n' >> "$gl_src/pre-push-gitleaks.sh"
+  chmod a-w "$gl_src/pre-push-gitleaks.sh"
+  gl_check="$(refresh --check)"  # exits 1 while the repo reads unarmed: not a pipe
+  if printf '%s' "$gl_check" | grep -qF "SOURCE STALE  $gl_src/pre-push-gitleaks.sh"; then
+    echo "ok   stale published gitleaks hook is reported by --check"
+  else
+    echo "FAIL stale published gitleaks hook not reported"; printf '%s\n' "$gl_check"; fail=1
+  fi
+  refresh >/dev/null
+  if cmp -s "$SELF/pre-push-gitleaks.sh" "$gl_src/pre-push-gitleaks.sh" \
+     && [ "$(readlink -f "$gh_home/pub/.git/hooks/pre-push.d/50-gitleaks")" = "$(physical_dir_of "$gl_src/pre-push-gitleaks.sh")" ]; then
+    echo "ok   re-run republishes the gitleaks hook every armed repo links to"
+  else
+    echo "FAIL re-run left the published gitleaks hook stale"; fail=1
+  fi
+
   [ "$fail" -eq 0 ] && echo "selftest PASSED" || echo "selftest FAILED"
   exit "$fail"
 fi
@@ -911,11 +936,18 @@ if [ -z "$RE" ]; then
   exit 1
 fi
 
+# Both published hooks decide "current": a fix to the gitleaks hook alone left the
+# scrub guard byte-identical, so a re-run skipped the publish and every armed repo
+# kept linking to the old gitleaks copy.
+live_current() {  # $1 reviewed source, $2 published copy
+  [ -x "$2" ] && [ ! -w "$2" ] && cmp -s "$1" "$2"
+}
 source_current=0
-if [ -x "$LIVE_GUARD" ] && [ ! -w "$LIVE_GUARD" ] && cmp -s "$GUARD" "$LIVE_GUARD"; then
+if live_current "$GUARD" "$LIVE_GUARD" && live_current "$GITLEAKS_HOOK" "$LIVE_GITLEAKS"; then
   source_current=1
 elif [ "$CHECK" -eq 1 ]; then
-  echo "  SOURCE STALE  $LIVE_GUARD" >&2
+  live_current "$GUARD" "$LIVE_GUARD" || echo "  SOURCE STALE  $LIVE_GUARD" >&2
+  live_current "$GITLEAKS_HOOK" "$LIVE_GITLEAKS" || echo "  SOURCE STALE  $LIVE_GITLEAKS" >&2
 else
   publish_source || { echo "failed to publish locked guard source" >&2; exit 1; }
   source_current=1
