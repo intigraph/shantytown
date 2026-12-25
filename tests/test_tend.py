@@ -1518,7 +1518,7 @@ def test_busy_admission_census_only(tmp_path, monkeypatch, role, result):
     assert rc == (cli.REFUSED if result == "failed" else cli.CANNOT_TELL)
 
 
-def test_busy_admission_observes_idle_before_publication(tmp_path, monkeypatch, settings):
+def test_busy_admission_observes_idle_before_publication(tmp_path, monkeypatch, settings, capsys):
     from shantytown import busy_wait, feed_check, fleet_governor, idle_work, stranded_adapter
 
     root = _roster(tmp_path, {"w": {"role": "worker", "pane": "p-w"}})
@@ -1553,6 +1553,7 @@ def test_busy_admission_observes_idle_before_publication(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(stranded_adapter, "sweep", census)
     monkeypatch.setattr(cli.time, "time", lambda: now)
+    monkeypatch.setattr(idle_work, "SECOND_LOOK_AFTER_S", 0)
     args = _Args(root, backend="files")
     path = root / "notify/idle-work.json"
     unavailable = None
@@ -1577,6 +1578,10 @@ def test_busy_admission_observes_idle_before_publication(tmp_path, monkeypatch, 
         assert path.read_bytes() == previous
         assert f"{failure}{{{label}}} {now}\n" in published[-1]
         assert "unavailable" not in published[-1]  # no raw exception text
+        note = json.loads((root / "notify/idle-work-failure.json").read_text())
+        assert note.get("workers") == ({"w": "pane_unclear"} if unavailable == "pane" else None)
+        if unavailable == "pane":
+            assert "reason=pane_unknown workers=w:pane_unclear" in capsys.readouterr().err
     retained = [[line for line in sample.splitlines() if not line.startswith(failure)]
                 for sample in published[-4:-1]]
     assert retained[0] == retained[1] == retained[2]
