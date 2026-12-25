@@ -696,6 +696,67 @@ class Sources:
     check_budget: Callable = lambda: None
 
 
+# A failed census names where it stopped and a short code from fixed sets,
+# the vocabulary the idle census uses, so the held-admission log line and any
+# label built from it stay bounded. The free-text `why` stays in the partial
+# census itself, as before.
+STAGES = ("setup", "lanes", "ready", "leads", "idle", "repositories", "stale",
+          "assembly", "publish")
+REASONS = ("timeout", "partial", "pane_unknown", "unreadable", "malformed",
+           "invalid", "error")
+_STEP_STAGE = {"lanes": "lanes", "ready items": "ready", "leads": "leads",
+               "idle clock": "idle", "repositories": "repositories",
+               "ready counts": "ready", "merged items": "stale", "assembly": "assembly"}
+
+
+def _timed_out(exc: BaseException) -> bool:
+    import urllib.error
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return True
+    # A connect timeout through urllib arrives as URLError, an OSError, and
+    # was read as "unreadable": the reason it carries is the timeout.
+    if isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError):
+        reason = exc.reason
+        return isinstance(reason, TimeoutError) or (
+            isinstance(reason, str) and "timed out" in reason.lower())
+    return getattr(exc, "code", None) == 408
+
+
+def reason_code(exc: BaseException) -> str:
+    from .answer import PartialAnswer
+    # BudgetSpent is an Unknown, but what it says is that time ran out.
+    if isinstance(exc, BudgetSpent) or _timed_out(exc):
+        return "timeout"
+    if isinstance(exc, (Unknown, PartialAnswer)):
+        return "partial"
+    if isinstance(exc, (json.JSONDecodeError, KeyError, TypeError, AttributeError)):
+        return "malformed"
+    if isinstance(exc, OSError):
+        return "unreadable"
+    if isinstance(exc, ValueError):
+        return "invalid"
+    return "error"
+
+
+@dataclass(frozen=True)
+class Failure:
+    stage: str
+    reason: str
+
+    def __post_init__(self):
+        # Not an assert: `python -O` strips those, and an unbounded value
+        # would then reach a log line or label unchecked.
+        if self.stage not in STAGES or self.reason not in REASONS:
+            raise ValueError("velocity failure outside the fixed stage/reason sets")
+
+    def __str__(self) -> str:
+        return f"stage={self.stage} reason={self.reason}"
+
+
+def failure(stage: str, exc: BaseException) -> Failure:
+    return Failure(stage, reason_code(exc))
+
+
 def _cause(exc: Exception) -> str:
     """An unexpected failure on one bounded line, with credentials masked."""
     from .br import redact_cause
@@ -705,8 +766,12 @@ def _cause(exc: Exception) -> str:
 
 def tend_callback(root: Path, census_path: Path, sources: Sources, *,
                   writer: str | None = None, now: float | None = None,
-                  run=subprocess.run) -> str:
-    """One census at one cutoff. Called from the existing tend pass only."""
+                  run=subprocess.run,
+                  on_failure: Callable[[Failure], None] | None = None) -> str:
+    """One census at one cutoff, from the tend pass or its held-admission census.
+
+    `on_failure` receives the bounded stage and reason of a partial census.
+    """
     stamp = int(time.time() if now is None else now)
     idle_path = Path(root) / "velocity" / "idle.json"
     step = "lanes"
@@ -743,6 +808,8 @@ def tend_callback(root: Path, census_path: Path, sources: Sources, *,
         sources.check_budget()
     except Exception as exc:  # noqa: BLE001 — partial reads invalidate the pass
         why = str(exc) if isinstance(exc, Unknown) else f"{step}: {_cause(exc)}"
+        if on_failure is not None:
+            on_failure(failure(_STEP_STAGE.get(step, "setup"), exc))
         return f"census PARTIAL ({why}); " + publish(census_path, partial(stamp, why),
                                                      writer, run=run)
     # Persist the idle clock only from a complete pass, so a failed read can

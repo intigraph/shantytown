@@ -1,0 +1,10 @@
+groups:
+  - name: launch-health
+    rules:
+      - alert: JobLaunchesFailInARow
+        expr: st_launch_failures_in_row >= 3
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Job launches failed {{ $value }} times in a row ({{ $labels.reason }})'
+          description: Read the summaries of the last failed jobs. For pane_scope, time `systemctl --user show -p NJobs`; seconds mean a busy user manager.

@@ -132,6 +132,23 @@ queue and disable auto-merge.
 If the reaper cannot verify the verdict, it still attempts the disarm and
 reports the result. It leaves the job blocked and posts no review.
 
+Before the disarm, `st` puts the `hold` label on the PR, because a disarm
+alone was re-armed by the next scheduled auto-merge pass, and that pass skips
+only held PRs. It does this only when the refused head is still the PR's head:
+a refusal of an older head sets no label. `st` reads the label back and
+records which review set it, at which head and when, under
+`ephemeral/review-holds/` in the ledger root. A PR that already carries `hold`
+or `do-not-merge` is left as it is and recorded as not set by `st`. Labels it
+cannot read, or a label write that is refused or does not read back, put a
+`hold UNKNOWN ... set the hold label by hand now` line first in the job
+result. The result never says held without a label that was read back. This
+applies wherever the review reports, the Mac included.
+
+An approve at the PR's current head removes the `hold` label only when `st`
+set it. The label must still carry the labelling event `st` recorded. A hold
+that a person or anything else set, or set again after `st` set it, stays.
+So does a hold whose ownership `st` cannot prove.
+
 A later approval can dismiss earlier `st` change reviews. Before each
 dismissal, `st` checks that the approved head is still the current PR head.
 A stale approval leaves the remaining reviews intact. Human reviews and
@@ -185,14 +202,62 @@ review a PR, merge a PR, triage a red CI run, do one small task, or apply a merg
 administrator or a lead manages these agents, and they report back to the
 administrator. This is step 3
 of the GitHub → quipu → chaski → st pipeline (aegis-c01c). chaski's routing
-rules call this command; the administrator or a lead can also run it by hand.
+rules call this command; the administrator or a lead can also run it by hand,
+and so can any crew role that [`[ephemeral.spawn_roles]`](#who-may-queue-a-job) names.
+
+## Who may queue a job
+
+By default only the administrator and leads may start or queue a job, so a
+worker's work waits for a lead. A deployment can name the roles instead:
+
+```toml
+[ephemeral.spawn_roles]
+jobs = ["lead", "worker"]   # task, review and triage jobs
+apply = ["lead"]            # apply jobs, named separately
+```
+
+Each list replaces the default for its own jobs; a key left out keeps leads. The
+administrator is always admitted, because the pool launches its own picks as the
+administrator. The roles are `lead`, `worker`, `keeper` and `administrator`. An
+unknown name is a configuration error, and an agent whose role st cannot read is
+refused.
+
+- **No limit moves.** The governor, the pool size and the CPU and memory limits
+  hold these jobs like any other.
+- **What a setting-only role may pass.** A role that only this setting admits, not
+  the administrator or a lead, may pass with `--ephemeral` only what describes the
+  job: `--job`, `--item`, `--repo`, `--pr`, `--head`, `--checkout`, `--harness`,
+  `--track`, `--summary` or `--summary-file`, `--no-pr`, `--read-only` or
+  `--no-read-only`, `--quipu-node`, the apply scope (`--ref`, `--limit`, `--tags`),
+  `--dry-run`, and `--priority` 1 to 4. It may not pass:
+  - any `--despite-*` override (`--despite-governor`, `--despite-host`,
+    `--despite-credential`, `--despite-publication`, `--despite-blocker`,
+    `--despite-red-base`, `--despite-live`, `--despite-landed`, `--despite-done`),
+    nor one added later: the list is read from the parser, so a new override is
+    refused to these roles until someone decides otherwise;
+  - `--after-report`, `--max-context-k`, `--memory-max` or `--memory-swap-max`;
+  - `--priority 0`. Its floor is P1, so P0 stays the leads' way to put a job at
+    the front. A job whose item is P0 is queued at P1 when such a role asks for it,
+    and so is the ticket that puts its launch back in the queue.
+
+  The refusal names the flag and changes nothing: no job, no ticket.
+- **The result goes to the agent that queued the job**, with a live wake. That
+  includes review and triage results, which a lead does not receive when the PR
+  lifecycle already acts on them.
+- **Queueing is not managing.** `--stop`, `--retry`, `--reap` and `--pool` changes
+  stay with the administrator and leads, and so does `--workflow-run`.
+- **A job still cannot start a job**, whatever the setting says.
+- The setting is read again when a queued ticket starts. A role removed in the
+  meantime is refused then.
 
 ## Scoped apply jobs
 
 `st agent spawn --ephemeral --job apply --item ID --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS`
 requires the current Forgejo main commit, one inventory group and explicit
 comma-separated tags. A fresh request must match a protected UID slot including
-`head`, `limit` and `tags`. Apply has no attended fallback or deferred queue.
+`head`, `limit` and `tags`. Apply has no attended fallback. When the pool is
+full it waits in the spawn queue and is admitted again in full when it starts;
+see [An apply when the pool is full](#an-apply-when-the-pool-is-full).
 Sites using registry profiles must publish an apply AgentType before use.
 
 ### Check the protected apply slot
@@ -221,6 +286,18 @@ jobs on this controller. Use a dedicated controller configuration and keep
    limit to an unreserved group and expect refusal. Preview skips the
    privileged native check and cannot establish account or key access.
    Keep readiness false if those checks are incomplete.
+
+### An apply when the pool is full
+
+When the pool is full an apply waits in [the spawn queue](#the-spawn-queue) with
+its exact commit, group and tags; it is not refused. Nothing is carried over from
+the time it was queued: at the start the whole admission runs again, including the
+read of merged main and the protected slot. If main moved on in the meantime, or
+cannot be read, the ticket is dropped and nothing is applied. The requester gets
+that reason as a wake, and it is written on the item. A second request for the same
+commit, group and tags is refused while the first is live or queued. An apply
+whose prompt delivery could not be verified is never queued again: the prompt
+may have reached the job, and a second launch could apply the change twice.
 
 ### Dispatcher policy
 
@@ -295,7 +372,9 @@ PR number, exact head, default base, merge commit and explicit item/job relation
 agree. Duplicate observations are idempotent; late observations retain the
 original terminal result. PR titles, URLs and webhook text are not acceptance.
 
-Automatic close is **not implemented or enabled** in this stage. An explicit
+Automatic close from a merge proof is **not implemented or enabled** in this stage.
+(A job's own statement can close its item, see
+[What a job does to its work item](#what-a-job-does-to-its-work-item).) An explicit
 `agent_context.terminal_acceptance` contract can produce a source-close
 recommendation only. Its version is `1`, scope is `source-only`, and it binds
 the current item revision, item ID, repository, PR, head, base and merge commit.
@@ -330,12 +409,12 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 
 | Gap                         | Rule here |
 |-----------------------------|-----------|
-| No owner                    | The card's `reports_to` is the administrator, and only the administrator or a lead (or a human shell) may spawn, stop or retry (leads admitted by aegis-za4f; a worker is still refused). Scoped recruitment and the recruit controller keep the administrator-only boundary. An ephemeral agent cannot spawn another one. The check does not depend on `$SHANTY_AGENT`, which a pane can unset: a process whose working directory is inside a live job's workspace, or that descends from a job's tmux pane shell, *is* that job. |
+| No owner                    | The card's `reports_to` is the administrator, and only the administrator or a lead (or a human shell) may spawn, stop or retry. A deployment may let more roles queue new jobs: see [Who may queue a job](#who-may-queue-a-job). Scoped recruitment and the recruit controller keep the administrator-only boundary. An ephemeral agent cannot spawn another one. The check does not depend on `$SHANTY_AGENT`, which a pane can unset: a process whose working directory is inside a live job's workspace, or that descends from a job's tmux pane shell, *is* that job. |
 | Unbounded life              | Jobs have a deadline (`lifetime_minutes`) capped by `max_lifetime_minutes` even when configured as `0`. Broker jobs always have a deadline capped by `SHANTY_JOB_BROKER_MAX_TTL`. The agent's Stop hook and every `st fleet tend` pass enforce it. Neither one is an agent poll. |
 | Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. Task jobs may request a [per-job context budget](#per-job-context-budget). These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
-| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, or the fix round was refused. A lifecycle job that FAILED goes to the administrator, and so does any lifecycle result whose item record could not be written. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
+| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake, unless a live worker or keeper queued the job itself: then that agent gets it. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, or the fix round was refused. A lifecycle job that FAILED goes to the administrator, and so does any lifecycle result whose item record could not be written. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`, whole, cut by the row wrap, or as the label's tail opening a row; any other text beside it still refuses), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
@@ -640,6 +719,71 @@ own default applies, usually the process user. Controller receipts that are not
 a job's result keep the process actor: queue-ticket comments, TTL notices and
 workspace-reap notes.
 
+### What a job does to its work item
+
+A task job moves its own item, so the board shows the work as it is.
+
+| When | The item |
+|---|---|
+| The job goes live | `in_progress`, assignee is the job. An item in review keeps its status and only gets the assignee |
+| It reports `--item-outcome completes` | closed, with the evidence in the closing comment |
+| It reports `--item-outcome waits-for-merge` | `in_review`, with the pull request as external reference. The merge consumer closes it when the pull request lands |
+| It reports `--item-outcome part --missing TEXT` | the status it had before the job, normally `open`. The first line of the comment is `Not finished: TEXT` |
+| It makes no statement, reports `blocked` or `failed`, is stopped, or expires | the status it had before the job. The first line of the comment says so |
+
+Every ending releases the claim and gives the item back to the owner it had
+before the job. A stale claim of an earlier job is not given back: that item
+returns to `open` without an owner.
+
+**A job changes the item only while the item carries the job's own claim.** st
+reads the assignee from the item at the end, before it looks at the statement. If
+a person or another job has the item, or the claim never landed, the job writes
+its result as a comment. Status, owner and external reference stay as they are,
+so a later merge does not close the item for this job either. An item that is
+already `in_progress` under a person is not claimed at all. If the item cannot be
+read, nothing changes, and `--list` shows it as `UNKNOWN` until a retry can read it.
+
+An item that was in review before the job is still in review after unfinished work,
+and the merge of its earlier pull request can still close it. Move it by hand if
+that merge no longer completes it.
+
+st checks the statement against its own ledger. `completes` with a known pull
+request becomes `waits-for-merge`, unless the verdict is `merged`.
+`waits-for-merge` without a recorded pull request, or with commits that never
+reached one, is unfinished work. `part` without `--missing` is refused before
+anything is written, so the job can report again.
+
+st never closes an epic, an item with open children, an item on hold or blocked,
+or an open request for a decision or a signature. It does not put them in review
+either, because the merge would then close them. They return to the status they
+had, and the comment names the reason. An item that is `blocked` or `deferred`
+keeps that status: a job neither claims it nor reopens it. While a second task job
+is live on the same item, the first one closes nothing and hands its claim to the
+second, which settles the item when it ends.
+
+st sees other jobs only in the ledger of its own host. It cannot see that a job on
+a second host works on the same item, and can take that job's claim for a stale
+one. What protects the item there is the revision guard: every write names the
+revision it was decided on, so of two concurrent writes the later one is refused
+and reads the item again. The job that lost its claim then only writes a comment.
+
+These jobs never change the item: review, triage, merge and apply jobs, read-only
+jobs, alert investigations, dream cycles, and bound hauls, which have their own
+start and finish.
+
+Each change is one revision-guarded write that carries its comment. The request
+is stored in the job ledger in the same commit as the launch or the result, and
+st tries it once at that moment. If the tracker does not answer, the job still
+ends, `st agent spawn --list` shows the item, the error and the number of
+attempts, and the reap that `st fleet tend` runs tries again. A retry reads the
+item first, so a write that landed without an answer is not sent twice. Only the
+Seeds and files trackers support this. On another tracker the job releases its
+assignee and leaves the status alone.
+
+A protected job sends its statement through the job mailbox. Install the mailbox
+helper of this version before such a job uses `--item-outcome`; an older helper
+refuses the extra field, and the job can then report without it.
+
 ## Lifecycle
 
 ### Review report to enqueue Action (default OFF)
@@ -705,6 +849,7 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
             (or deadline / budget / dead pane / --stop)
       ─► result: ledger + item comment + stop event (and live wake) to the spawner, else the item assignee, else the administrator
             (a review/merge/triage result stops at ledger + item comment unless it needs a lead's decision)
+      ─► item status: closed, in review or given back, claim released (task jobs)
       ─► teardown: card removed, tmux session killed, worktree removed iff unchanged
 ```
 
@@ -878,6 +1023,7 @@ st agent stop eph-review-1a2b3c [--reason TEXT]   # the same ending; TEXT is add
 st agent spawn --stop q-3f9a1c2b4d5e    # cancel a queued or claimed ticket: moved aside to ephemeral/queue-removed/
 st agent spawn --retry eph-review-1a2b3c   # new agent, same job, attempt+1 (max 3)
 st agent spawn --report --verdict done --summary 'Nonempty result'   # run BY the ephemeral agent
+st agent spawn --report --verdict done --item-outcome part --missing 'what is left' --summary 'Result'   # what the item becomes
 st agent spawn --report --verdict approve --head SHA --evidence URL --summary 'APPROVE: findings'   # a review job
 st agent spawn --merge --head <sha>     # legacy live jobs only; no new merge jobs
 st agent spawn --reap                   # the sweep tend runs; by hand for a dry look with -n
@@ -1016,8 +1162,9 @@ queued once in a fresh pane, ahead of its priority peers. A second unverified
 submission ends terminally. The original pane never receives a second body.
 
 **Pane without its own scope.** With MCP limits enabled, a launch is refused
-while its pane still shares a systemd scope. Nothing has been typed by then, so
-st replaces the pane once and checks again. If that pane has no scope of its
+while its pane still shares a systemd scope. st keeps the pane and waits up to
+15 seconds for the scope. Nothing has been typed by then, so after that st
+replaces the pane once and waits again. If that pane has no scope of its
 own either, the ticket is queued again with its age and overrides, up to three
 times. After that the job ends as `launch failed` with the scope named.
 
@@ -1043,7 +1190,7 @@ drain or reap acts at once instead of waiting for `LAUNCH_GRACE_S`:
 |---|---|
 | its prompt was not confirmed | the pane is removed and the ticket is queued again with its age, priority and overrides, once |
 | its prompt was delivered and the agent runs | the job is kept and becomes live |
-| a launch of that ticket died before, or the job cannot be queued (`apply`, scoped recruitment) | it ends as failed with the cause `launcher died` |
+| a launch of that ticket died before, or the job is never relaunched (`apply`, scoped recruitment) | it ends as failed with the cause `launcher died` |
 
 The detached process starts that drain itself when it sees its launcher die. A
 protected-UID job, or one from before this record existed, keeps the old grace.
@@ -1205,6 +1352,16 @@ enabled and the last ready read found eligible work. It ignores ready observatio
 older than one hour. Missing or stale observations cannot prove a healthy
 interval. Run `promtool test rules examples/alerts/ephemeral-pool.test.yml`
 to check the threshold and recovery before installing the rule.
+
+**Launch health.** `st_launch_scope_wait_total{outcome}` counts waits for a new
+pane's own scope: `in_time`, `late` (more than one second) or `timeout`.
+`st_launch_failures_total{reason}` counts failed job launches as `pane_scope`,
+`source_unavailable`, `startup_unverified` or `other`.
+`st_launch_failures_in_row{reason}` is the current row of failures with one
+cause. A delivered job sets it to zero. Waiting for a free slot or for the
+admission lock changes nothing. The rule in `examples/alerts/launch-health.yml`
+fires at three in a row; check it with
+`promtool test rules examples/alerts/launch-health.test.yml`.
 
 **Cost.** A fill reads the ledger and the queue once, outside the lock, for
 everything the pick needs (claimed items, cooling, finished work), then reads
@@ -1870,6 +2027,41 @@ its JSON) whenever a floor is set, and nothing when none is. Rollback: set
 `disk_floor_gb = 0` and run `st agent spawn --pool resume` to drain anything it
 held.
 
+**Shared tool caches.** No job owns the Go build cache, uv's cache or the temp
+folders that test runs leave in the user's temp root, so neither the job-end
+cleanup nor the reap sweep removed them. `[ephemeral] tool_cache_margin_gb`
+(default `0` = off) clears them at a job end and in the `st fleet tend` reap sweep
+while free space on the watched path is below `disk_floor_gb` plus the margin. It
+runs at most once every 30 minutes, and only these steps:
+
+| Step | Skipped while |
+|---|---|
+| `go clean -cache` | `go build`, `go test`, `go run`, `go install`, `go vet`, `go generate` or gopls is live |
+| `uv cache prune` (never `uv cache clean`) | `uv run` or `uv sync` is live |
+| folders under `pytest-of-<user>` in the temp root | pytest is live |
+| folders matching `tool_cache_temp_globs` in the temp root (default: none) | pytest, `go test` or a Go test binary is live |
+
+GOCACHE is not only `go build`'s: `go install`, `go vet`, `go generate` and gopls
+read and write it too, so each of them holds the Go step. The temp root is
+`getconf DARWIN_USER_TEMP_DIR` on macOS and `/tmp` elsewhere. A temp folder is
+removed only when nothing in it changed in the last hour, it is not a symlink and
+the current user owns it; the same holds for `pytest-of-<user>` itself, which on
+Linux sits in the shared `/tmp` where anyone can plant that name.
+
+st names no other tool's temp folders: a deployment lists its own in
+`tool_cache_temp_globs` (see [adapters](adapters.md#shared-tool-cache-paths)).
+`tool_cache_allowed_roots` (default empty = no limit) bounds every step: a cache
+directory or temp folder whose path, links resolved, is outside every listed root
+is refused and logged, not removed. On a host whose rule is to delete only under
+named folders, list them here; a cache that lives elsewhere is then never touched.
+`pgrep` decides what is live, and a check that gets no answer counts as live.
+Each step writes its path and size before it acts, and the free space after it,
+to the tend or teardown output. One pass spends at most 600 s in all, every `du`
+and tool call included; once that is spent the remaining steps are skipped and the
+cut is logged, so a job end never waits longer. A glob in `tool_cache_temp_globs`
+may not contain `/`. Each tool downloads or rebuilds its cache on the next use. To
+roll back, set the margin to `0`.
+
 **Host CPU and memory.** `[hostcpu] pressure_pct` and `[hostmem] floor_gib` hold new
 work while the host is already busy. Both are off unless set. CPU is read from the
 `some` line of `/proc/pressure/cpu`, the share of time a runnable task waited for a
@@ -1880,7 +2072,7 @@ burst does not hold and a long hold clears once the last minute is calm.
 | Start path | While held |
 |---|---|
 | `--ephemeral` spawn | queues, naming the reading, the limit and what clears it |
-| queue drain | launches nothing, except tickets carrying `--despite-host`; reads again before each launch |
+| queue drain | launches nothing, except `apply` tickets and tickets carrying `--despite-host`; reads again before each launch |
 | recruitment | reads and queues nothing |
 | `--retry` | refused before the original job is touched |
 | `st agent new`, `st fleet start`, `st attach` on a stopped agent | refused |
@@ -1888,8 +2080,8 @@ burst does not hold and a long hold clears once the last minute is calm.
 | `st go` to a stopped agent | refused; a running agent is held only by the memory floor |
 
 Never held: administrator starts, cycles and other replacements of a running agent
-(the old session is already stopped), window restores, and `apply` jobs, which can
-neither queue nor take an override and may be the fix.
+(the old session is already stopped), window restores, and `apply` jobs, which
+cannot take an override and may be the fix.
 
 A held queue drains on a job end and when the readings clear. Nothing announces the
 second, so a drain or spawn that the host holds leaves one waiting process per store
@@ -2013,12 +2205,16 @@ disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below 
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`
 disk_path = ""              # absolute path to watch; "" = worktree storage root, else the st root
                             # (set it when worktrees land beside checkouts on another mount)
+tool_cache_margin_gb = 0    # below disk_floor_gb + this, clear go/uv caches and old test temp; 0 = off
+tool_cache_temp_globs = []  # temp-root globs of other tools' test folders the pass may remove; [] = none
+tool_cache_allowed_roots = []  # absolute roots; a resolved cache path outside them is refused; [] = no limit
 
 # Signed review verdicts (aegis-c01c.7). All empty = off.
 verdict_graph = ""          # registered Quipu graph IRI the records go into
 verdict_signer = ""         # verifier key id; default st-review.<host>
 verdict_key = ""            # default $XDG_STATE_HOME/shantytown/verdict-signer.pk8
 review_only = false         # true: this host reviews but never lands (see "Review-only hosts")
+# [ephemeral.spawn_roles]    # roles that may queue jobs; see "Who may queue a job"
 lane_release = []           # e.g. ["chaski-github-work", "--config", "/etc/chaski/github-routing.yaml"]
 
 [ephemeral.harness_by_job]     # all four break ties in favor of Codex by default
@@ -4347,6 +4543,16 @@ change and run `python -m shantytown.job_validation --focused -- <test command>`
 Passing checks immediately invoke the job's identity-bound `--publish --head`
 path. A new task pushes its own `wt/<job>` branch and opens no pull request; an
 existing PR receives a normal fast-forward update through its publication binding.
+A focused run that ran no test is refused and publishes nothing, even when its
+command exits 0: pytest collected nothing (exit 5) or ran zero tests, or the
+output shows a load failure such as Godot `Parse Error` / `Failed to load
+script`, a Python `SyntaxError`, unittest `Ran 0 tests`, go `no tests to
+run` / `[no test files]` with no package result, or cargo `running 0 tests`
+with no target that ran a test. The refusal names the signature it saw. Output
+signatures are not read when pytest ran a test, so a `-v` pass whose test ids
+contain such words still verifies. A run that fails by its own status keeps
+that status; the signature is printed beside it. Unfocused validation keeps
+judging by exit status.
 Broad validation continues afterward; a pushed branch is preservation evidence,
 not proof that broad checks passed. Unfinished work is never a public PR
 (aegis-b3d9): the PR opens only when the job reports `done`. Branch checkpoints

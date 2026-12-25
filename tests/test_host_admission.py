@@ -209,7 +209,7 @@ def test_recruitment_reads_nothing_while_the_host_is_busy(pool):
 
 
 def test_an_apply_is_never_held_by_host_pressure(pool, monkeypatch):
-    # It cannot queue and refuses overrides, and may be the fix for the pressure.
+    # It refuses overrides, and may be the fix for the pressure.
     pool.host.cpu(67, 65)
     seen = []
 
@@ -218,7 +218,7 @@ def test_an_apply_is_never_held_by_host_pressure(pool, monkeypatch):
         raise eph.Refused("stop here")
     monkeypatch.setattr(eph, "plan", plan)
     from shantytown import job_apply
-    monkeypatch.setattr(job_apply, "require_merged", lambda *a: None)
+    monkeypatch.setattr(job_apply, "require_merged", lambda *a, **k: None)
     _st(pool.root, "--ephemeral", "--job", "apply", "--item", "it-1", "--repo", "o/n",
         "--ref", "a" * 40, "--limit", "h", "--tags", "t")
     _st(pool.root, *TASK, "it-2")

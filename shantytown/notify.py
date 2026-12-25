@@ -45,6 +45,7 @@ from typing import NamedTuple
 
 from . import governor_balance as balance_mod
 from . import harness as harness_mod
+from . import job_first
 from . import triage as triage_mod
 from .ask_visibility import is_ask
 from .attribution import ST_TEND, attribute
@@ -1360,7 +1361,8 @@ class IdleFleetAlerter:
                 target = push_to_own_pane(
                     self._reg, self._panes, worker,
                     feed_check.haul_resume_message(
-                        bead.get("id", "?"), bead.get("title") or "", examples=examples))
+                        bead.get("id", "?"), bead.get("title") or "", examples=examples,
+                        jobs=self._jobs(worker, bead.get("id", "?"))))
                 if target is not None:
                     nudged.append(worker)
                     self._log(f"haul: resumed idle Codex {worker} on active "
@@ -1484,7 +1486,8 @@ class IdleFleetAlerter:
                 message = feed_check.haul_feed_message(
                     nid, "", len(feedable) - 1,
                     headroom=sb.headroom(limits, spend), repeats=repeats,
-                    advisory=advisory, examples=examples)
+                    advisory=advisory, examples=examples,
+                    jobs=self._jobs(worker, nid))
                 message += f" — [st serve:{serve_id} worker:{worker}]"
             target = push_to_own_pane(self._reg, self._panes, worker, message)
             if target is None:
@@ -1546,7 +1549,8 @@ class IdleFleetAlerter:
 
         admin = self._push(self._reg, self._panes,
                            _idle_fleet_message(unhauled_free, newly, ready,
-                                               self._balance_line()))
+                                               self._balance_line(),
+                                               pool=job_first.pool(self._shanty_root)))
         if admin is None:
             self._log("idle-fleet: free workers + ready work, but no reachable "
                       "coordinator pane — NOT alerted, will retry")
@@ -1557,12 +1561,17 @@ class IdleFleetAlerter:
                   f"{len(ready)} ready")
         return newly + nudged
 
-
-
+    def _jobs(self, worker, item) -> str:
+        """The job advice for a fed worker; an unreadable card keeps the old text."""
+        try:
+            card = self._reg.get(worker)
+        except Exception:             # noqa: BLE001 — wording may not cost the feed
+            return ""
+        return job_first.hint(self._shanty_root, card, item)
 
 
 def _idle_fleet_message(free: list[str], newly: list[str], ready,
-                        balance_line: str = "") -> str:
+                        balance_line: str = "", *, pool: bool = False) -> str:
     top = "; ".join(f"{bid} {title}"[:60] for bid, title in ready[:3])
     fresh = f" (newly idle: {', '.join(newly)})" if newly != free else ""
     # The lane hint rides the alert that already interrupts the coordinator
@@ -1571,11 +1580,15 @@ def _idle_fleet_message(free: list[str], newly: list[str], ready,
     # being prompted -- so "we cannot tell you which lane" is information the
     # coordinator needs at that moment, not noise to suppress.
     lane = f" {balance_line}." if balance_line else ""
+    do = (f"START EPHEMERAL JOBS, independent items at the same time "
+          f"({job_first.command()}); give a worker (`st go <item> <worker>`) only lane "
+          f"work or what no job can do." if pool else
+          "DISPATCH — a free worker while work is ready is the coordinator's stall. "
+          "`st go <item> <worker>`.")
     return (
         f"⚠ st fleet tend — RULE ZERO: {len(free)} feedable worker(s) IDLE "
         f"({', '.join(free)}){fresh} with {len(ready)} dispatchable item(s) ready. "
-        f"DISPATCH — a free worker while work is ready is the coordinator's stall. "
-        f"`st go <item> <worker>`. Top ready: {top}.{lane} "
+        f"{do} Top ready: {top}.{lane} "
         f"(auto-alert from st fleet tend; you were not asked to sweep.)")
 
 
@@ -1752,7 +1765,8 @@ class StalledAlerter:
                 mins = (now - ep["since"]) / 60
                 if stage is None and now - ep["since"] >= self._threshold_s:
                     # STAGE 1: self-heal nudge to the agent's OWN pane.
-                    if self._deliver_agent(ag, self._nudge_message(items, mins)):
+                    if self._deliver_agent(ag, self._nudge_message(
+                            items, mins, job_first.hint(self._root, ag, items[0]))):
                         ep["stage"] = "nudged"
                         ep["nudged_at"] = now
                         nudged.append(ag.name)
@@ -1790,11 +1804,12 @@ class StalledAlerter:
             return False
 
     @staticmethod
-    def _nudge_message(items, mins) -> str:
+    def _nudge_message(items, mins, jobs="") -> str:
         one = items[0]
         return (f"⚠ st fleet tend (self-heal) — you are idle holding {', '.join(items)} "
                 f"with no progress for {mins:.0f}m. An in_progress item DAMS your "
-                f"haul until you resolve it. If it is DONE: `st work item close {one} --reason-file <reason>`. If "
+                f"haul until you resolve it. {jobs + ' ' if jobs else ''}If it is DONE: "
+                f"`st work item close {one} --reason-file <reason>`. If "
                 f"it is blocked or gated (nobody should work it yet): put why on "
                 f"the item, then `st work defer {one} "
                 f"<kind> --reason-file <file>` — "
@@ -1989,7 +2004,8 @@ class LeadStallAlerter:
             return False
         mins = (now - ep["since"]) / 60
         if self._push(self._reg, self._panes,
-                      self._message(ag.name, anchors, held, mins)) is None:
+                      self._message(ag.name, anchors, held, mins,
+                                    pool=job_first.pool(self._root))) is None:
             self._log(f"lead-stalled: administrator unreachable for "
                       f"{ag.name}; will retry")
             return False
@@ -1997,11 +2013,14 @@ class LeadStallAlerter:
         return True
 
     @staticmethod
-    def _message(name, anchors, held, mins) -> str:
+    def _message(name, anchors, held, mins, *, pool=False) -> str:
+        do = (f"Start ephemeral jobs for them, independent items at the same time "
+              f"({job_first.command()}), or wake {name} to do so." if pool else
+              f"Wake {name} with its next item, or take the work back.")
         return (f"⚠ st fleet tend: lead {name} has been stalled for {mins:.0f}m, "
                 f"idle on {', '.join(anchors)} while holding {len(held)} ready "
-                f"item(s): {', '.join(held)}. Wake {name} with its next item, or "
-                f"take the work back. This is the one notice for this stall.")
+                f"item(s): {', '.join(held)}. {do} "
+                f"This is the one notice for this stall.")
 
 
 # --- BLOCKED beads go silent forever (internal-ref) --------------------------

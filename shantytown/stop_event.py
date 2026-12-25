@@ -64,6 +64,7 @@ from .protocols import RankUnavailable
 from .runtime import ClaudeRuntime, live_wiring
 from .stopped import FilesStops
 from . import handoff_text
+from . import job_first
 from .tier import LeadStatus, deployment_catalog, is_governance, route_stop
 from .triage import running_shells, context_tokens_k, CYCLE_THRESHOLD_K
 from .tmux import Tmux, declared_socket
@@ -899,7 +900,9 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
             from .tracker_examples import for_deployment
             examples = for_deployment(root, reg)
             print(json.dumps({"decision": "block",
-                              "reason": haul_resume_message(rid, title, examples=examples)}))
+                              "reason": haul_resume_message(
+                                  rid, title, examples=examples,
+                                  jobs=job_first.hint(root, card, rid))}))
             return 0
         mine = []
         if resume is None:
@@ -1017,7 +1020,8 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
                           + "anchor closed ✓ — "
                           + haul_feed_message(nid, title, rest,
                                               headroom=headroom, repeats=repeats,
-                                              advisory=advisory, examples=examples)}))
+                                              advisory=advisory, examples=examples,
+                                              jobs=job_first.hint(root, card, nid))}))
         return 0
     except Exception:
         return 0                     # fail-open: never trap a worker's stop
@@ -1179,7 +1183,7 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
                     deferred: int = 0,
                     current_items: dict[
                         str, tuple[str | None, str | None]
-                    ] | None = None) -> str:
+                    ] | None = None, *, pool: bool = False) -> str:
     """One line per AGENT, not per event — and every line carries the three facts
     the old payload lacked: when, what it held, and whether it is free now.
 
@@ -1204,9 +1208,11 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
     for e in sorted(events, key=lambda x: (x.ts, x.id)):
         counts[e.frm] = counts.get(e.frm, 0) + 1
         latest[e.frm] = e                          # sorted -> last one wins
+    handle = (f"start an ephemeral job for the work it holds, {job_first.command()} / "
+              "leave it on its lane / escalate" if pool else "absorb / delegate / escalate")
     lines = ([head, ""] if head else []) + [
-             f"{len(latest)} agent(s) stopped — handle each (absorb / delegate / "
-             f"escalate); they will NOT be redelivered. A stop is a TURN boundary, "
+             f"{len(latest)} agent(s) stopped — handle each ({handle}); "
+             f"they will NOT be redelivered. A stop is a TURN boundary, "
              f"so `now:` is the pane verdict taken just now, and it is the one to "
              f"act on:"]
     for name in sorted(latest):
@@ -1305,7 +1311,7 @@ def discard_busy(events, me: str, busy: set, candidates=None) -> list:
 
 def _drain(events: FilesEvents, me: str, reg=None, panes=None,
            shows_ready_ui=None, awaiting_answer=None, *, plate=None, rank=None,
-           stood_down: bool = False, stopped=None, event_ids=None) -> int:
+           stood_down: bool = False, stopped=None, event_ids=None, root=None) -> int:
     """Deliver MY events — minus the ones whose sender is still working. For an
     administrator, also append a prioritized workflow over fleet state.
 
@@ -1360,8 +1366,9 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
                                        if item else (None, None))
             except Exception:                    # noqa: BLE001
                 current_items[name] = (None, "?")
+    pool = job_first.pool(root)
     reason = _compose_reason(got, verdicts, now,
-                             current_items=current_items)
+                             current_items=current_items, pool=pool)
     # ADMIN ENRICHMENT: only when a stop event actually fired (rides BLOCK-ONCE),
     # so a persistently-idle fleet can never re-block the admin every stop. A bare
     # _drain(events, me) is unaffected — the gate is inside _compose_workflow.
@@ -1373,7 +1380,7 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
         extra = _compose_workflow(reg, panes, plate, rank,
                                   [e for e in got if not is_governance(e.reason)], me,
                                   stood_down=stood_down, stopped=stopped, now=now,
-                                  verdicts=verdicts)
+                                  verdicts=verdicts, pool=pool)
         if extra:
             reason = reason + "\n\n" + extra
     payload = json.dumps({"decision": "block", "reason": reason})
@@ -1387,7 +1394,7 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
         return 0
     if {e.id for e in claimed} != prepared_ids:
         payload = json.dumps({"decision": "block", "reason": _compose_reason(
-            claimed, verdicts, now, current_items=current_items)})
+            claimed, verdicts, now, current_items=current_items, pool=pool)})
     # Deliver to the MODEL via the block protocol. reason, never systemMessage.
     print(payload, flush=True)
     return 0
@@ -1395,7 +1402,8 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
 
 def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
                       stood_down: bool = False, stopped=None,
-                      now: float | None = None, verdicts: dict | None = None) -> str:
+                      now: float | None = None, verdicts: dict | None = None,
+                      pool: bool = False) -> str:
     """Admin-only: a prioritized workflow over fleet state, appended to the drained
     stop events. Returns '' for a non-admin, or when nothing is actionable. NEVER
     raises — a down ranker degrades to the rule-based order; the hook must idle or
@@ -1438,7 +1446,7 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
             print(f"  note: {note}", file=sys.stderr)
     except RankUnavailable:
         pass                                      # degrade to the rule-based order
-    return workflow.prioritize(candidates, stood_down=stood_down).render()
+    return workflow.prioritize(candidates, stood_down=stood_down, pool=pool).render()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1572,7 +1580,7 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
     return _drain(events, me, reg, panes, runtime.shows_ready_ui,
                   runtime.awaiting_answer, plate=plate, rank=rank,
                   stood_down=_stood_down(root),
-                  stopped=FilesStops(root / "stopped").at, event_ids=event_ids)
+                  stopped=FilesStops(root / "stopped").at, event_ids=event_ids, root=root)
 
 
 def _stop_identity(reg, panes, me_env: str) -> str | None:
