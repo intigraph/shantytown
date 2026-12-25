@@ -88,8 +88,20 @@ in the harness itself, not in the brief:
   argument, so Codex jobs lose `osascript` entirely, and the `sudo` inside a
   `bash -c` string is not seen.
 - Unattended jobs run as a protected job UID whose settings the operator
-  stages and only that UID can read; `st` does not write them. That UID is
-  expected to have no sudo.
+  stages and only that UID can read; `st` does not write them. The operator
+  stages the same denies: `python -m shantytown.unattended_root_deny emit
+  --harness claude` prints the `permissions.deny` list to put in the staged
+  Claude settings, and `--harness codex` prints the `forbidden` rules for the
+  job's Codex rules file. `python -m shantytown.unattended_root_deny check
+  --harness claude|codex PATH` checks a staged copy. It answers OK (exit 0)
+  when every deny is there, MISSING (exit 1) with each absent one named, or
+  UNKNOWN (exit 2) when the file cannot be read or parsed. An unreadable copy
+  is never OK. Run it as the job UID or as root: run as the controller, it
+  answers UNKNOWN, because the file is private to the job UID. Both commands
+  read the same lists that attended jobs get, so a deny added for attended
+  jobs is required for unattended ones too, and a test fails if the two lists
+  ever differ. That UID must still have no sudo at all: its sudoers is the
+  boundary, and these denies only slow a job down.
 
 **These deny rules are a seat belt, not a wall.** A pattern cannot see every
 spelling of a command: `bash -c` with a string built at run time, a script
