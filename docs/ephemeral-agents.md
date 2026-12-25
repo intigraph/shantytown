@@ -234,7 +234,9 @@ PR number, exact head, default base, merge commit and explicit item/job relation
 agree. Duplicate observations are idempotent; late observations retain the
 original terminal result. PR titles, URLs and webhook text are not acceptance.
 
-Automatic close is **not implemented or enabled** in this stage. An explicit
+Automatic close from a merge proof is **not implemented or enabled** in this stage.
+(A job's own statement can close its item, see
+[What a job does to its work item](#what-a-job-does-to-its-work-item).) An explicit
 `agent_context.terminal_acceptance` contract can produce a source-close
 recommendation only. Its version is `1`, scope is `source-only`, and it binds
 the current item revision, item ID, repository, PR, head, base and merge commit.
@@ -579,6 +581,52 @@ own default applies, usually the process user. Controller receipts that are not
 a job's result keep the process actor: queue-ticket comments, TTL notices and
 workspace-reap notes.
 
+### What a job does to its work item
+
+A task job moves its own item, so the board shows the work as it is.
+
+| When | The item |
+|---|---|
+| The job goes live | `in_progress`, assignee is the job |
+| It reports `--item-outcome completes` | closed, with the evidence in the closing comment |
+| It reports `--item-outcome waits-for-merge` | `in_review`, with the pull request as external reference. The merge consumer closes it when the pull request lands |
+| It reports `--item-outcome part --missing TEXT` | `open`. The first line of the comment is `Not finished: TEXT` |
+| It makes no statement, reports `blocked` or `failed`, is stopped, or expires | `open`. The first line of the comment says so |
+
+Every ending releases the claim and gives the item back to the owner it had
+before the job. A stale claim of an earlier job is not given back.
+
+st checks the statement against its own ledger. `completes` with a known pull
+request becomes `waits-for-merge`, unless the verdict is `merged`.
+`waits-for-merge` without a recorded pull request, or with commits that never
+reached one, is unfinished work. `part` without `--missing` is refused before
+anything is written, so the job can report again.
+
+st never closes an epic, an item with open children, an item on hold or blocked,
+or an open request for a decision or a signature. It does not put them in review
+either, because the merge would then close them. They return to `open`, and the
+comment names the reason. An item that is `blocked` or `deferred` keeps that
+status: a job neither claims it nor reopens it. If another person takes the item
+over during the job, an unfinished job leaves it with them. While a second task
+job is live on the same item, the first one only releases its own claim.
+
+These jobs never change the item: review, triage, merge and apply jobs, read-only
+jobs, alert investigations, dream cycles, and bound hauls, which have their own
+start and finish.
+
+Each change is one revision-guarded write that carries its comment. The request
+is stored in the job ledger in the same commit as the launch or the result, and
+st tries it once at that moment. If the tracker does not answer, the job still
+ends, `st agent spawn --list` shows the item, the error and the number of
+attempts, and the reap that `st fleet tend` runs tries again. A retry reads the
+item first, so a write that landed without an answer is not sent twice. Only the
+Seeds and files trackers support this. On another tracker the job releases its
+assignee and leaves the status alone.
+
+A protected job sends its statement through the job mailbox. Install the mailbox
+helper of this version before such a job uses `--item-outcome`; an older helper
+refuses the extra field, and the job can then report without it.
+
 ## Lifecycle
 
 ### Review report to enqueue Action (default OFF)
@@ -644,6 +692,7 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
             (or deadline / budget / dead pane / --stop)
       ─► result: ledger + item comment + stop event (and live wake) to the spawner, else the item assignee, else the administrator
             (a review/merge/triage result stops at ledger + item comment unless it needs a lead's decision)
+      ─► item status: closed, in review or open again, claim released (task jobs)
       ─► teardown: card removed, tmux session killed, worktree removed iff unchanged
 ```
 
@@ -817,6 +866,7 @@ st agent stop eph-review-1a2b3c [--reason TEXT]   # the same ending; TEXT is add
 st agent spawn --stop q-3f9a1c2b4d5e    # cancel a queued or claimed ticket: moved aside to ephemeral/queue-removed/
 st agent spawn --retry eph-review-1a2b3c   # new agent, same job, attempt+1 (max 3)
 st agent spawn --report --verdict done --summary 'Nonempty result'   # run BY the ephemeral agent
+st agent spawn --report --verdict done --item-outcome part --missing 'what is left' --summary 'Result'   # what the item becomes
 st agent spawn --report --verdict approve --head SHA --evidence URL --summary 'APPROVE: findings'   # a review job
 st agent spawn --merge --head <sha>     # legacy live jobs only; no new merge jobs
 st agent spawn --reap                   # the sweep tend runs; by hand for a dry look with -n

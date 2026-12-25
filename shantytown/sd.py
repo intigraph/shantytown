@@ -361,6 +361,26 @@ class SdTracker(BrTracker):
         if result.returncode != 0:
             raise RuntimeError('fenced close outcome UNKNOWN; read back before retry')
 
+    def close_settled(self, item_id, *, revision, comment, closed_children, assignee=None):
+        """Close a job's finished item and release its claim in one guarded write.
+
+        `sd close` has no revision guard and would leave the claim to a second
+        write. The shared server also fences the children; a local store, which
+        refuses that flag, has only this host's writers.
+        """
+        from .crew_velocity import valid_children
+        if (type(revision) is not int or revision < 1 or not comment
+                or not valid_children(item_id, closed_children)):
+            raise ValueError('settled close requires a revision, a comment and exact closed children')
+        result = self._bd_for(
+            item_id, 'update', item_id, '--status=closed', f'--if-revision={revision}',
+            *(['--if-closed-children=' + json.dumps(closed_children)]
+              if self.close_fence_covers_children else []),
+            *([f'--assignee={assignee}'] if assignee is not None else []),
+            '--transition-comment=' + comment, '--json')
+        if result.returncode != 0:
+            raise RuntimeError(f'settled close refused or UNKNOWN (sd exit {result.returncode})')
+
     def release_stranded(self, row, comment, *, operator_stopped=False):
         """One CAS transaction includes its preservation comment; no fallback."""
         from .stranded_work import eligible

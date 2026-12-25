@@ -2464,6 +2464,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--member", help="with --report, record one bound haul member without ending")
     sp.add_argument("--begin-member", action="store_true", help="mark --member in progress")
     sp.add_argument("--verdict", default=None, metavar="VERDICT")
+    sp.add_argument("--item-outcome", choices=("completes", "waits-for-merge", "part"), default=None,
+                    help="with --report on a task job: completes closes the item, waits-for-merge puts it "
+                         "in review with the job's pull request, part opens it again (the default)")
+    sp.add_argument("--missing", default=None, metavar="TEXT",
+                    help="with --item-outcome part: one line that says what is not done yet")
     sp_sum = sp.add_mutually_exclusive_group()
     sp_sum.add_argument("--summary", default=None,
                         help="with --report: the result. With --ephemeral --job task: the task brief, "
@@ -5969,7 +5974,14 @@ def _spawn_result_evidence(a):
     return EvidenceWriter()
 
 
-def _spawn_item_assignee(a):
+def _spawn_item_status(a, name, *, timeout=None) -> str:
+    """Try the job's open item status request once; the tick retries it."""
+    from . import job_item_status
+    return job_item_status.attempt(a.root, name, lambda: _tracker(a), acting=_declared_actor,
+                                   timeout=timeout)
+
+
+def _spawn_item_assignee(a, rec=None):
     """assignee_of for eph.notify (aegis-0dh5): the job's item owner, read by
     exact ID when the result is routed. Built lazily so an unreachable tracker
     costs only this leg; eph.result_recipient treats a raise as UNKNOWN."""
@@ -5978,7 +5990,12 @@ def _spawn_item_assignee(a):
     def assignee_of(item_id):
         if not item_id:
             return None
-        return getattr(exact(_tracker(a), item_id), "assignee", None) or None
+        owner = getattr(exact(_tracker(a), item_id), "assignee", None) or None
+        if rec and owner == rec["name"]:
+            # The job's own claim hides whoever owns the outcome.
+            from .job_item_status import previous_owner
+            return previous_owner(rec) or None
+        return owner
     return assignee_of
 
 
@@ -6046,6 +6063,13 @@ def _spawn_keep_pane(a, panes, session, name):
 
 
 def _spawn_release_assignee(a, rec):
+    from .job_item_status import owns
+    if owns(rec):
+        return None               # settling the item status releases the claim
+    return _spawn_clear_assignee(a, rec)
+
+
+def _spawn_clear_assignee(a, rec):
     """aegis-dj67: an ended job must not keep its item. Clear the assignee only
     when it still names this job, with a revision guard; never touch status.
     Returns a problem line, or None. A failed read or write is reported, not raised:
@@ -6075,7 +6099,7 @@ def _spawn_kill_session(panes, session):
     panes.kill_session(session)
 
 
-def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
+def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statement=None):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
     a detached one kicks it from the teardown process once the pane is gone."""
@@ -6090,7 +6114,13 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
             _spawn_keep_pane(a, panes, session, name)
         _spawn_kill_session(panes, session)
 
+    status_problems = []
+
     def schedule(n):
+        # Before the teardown: a detached one kills the pane this runs in.
+        from .job_item_status import INLINE_TIMEOUT_S
+        if problem := _spawn_item_status(a, n, timeout=INLINE_TIMEOUT_S):
+            status_problems.append(problem)
         if detached:
             eph.detached_teardown(a.root, n)
         else:
@@ -6103,7 +6133,13 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
         current = eph.read(a.root, name) or rec
         lane = _spawn_lane_release(a, current) if 'uid_binding' in current else ''
         released = _spawn_release_assignee(a, current)
-        return current, [p for p in (lane, released) if p]
+        return current, [p for p in (lane, released, *status_problems) if p]
+    if statement is not None:
+        with eph.lock(a.root):
+            current = eph.read(a.root, name)
+            if current is not None and current.get("result") is None:
+                current["item_statement"] = statement
+                eph.write(a.root, current)
     if cause in NEVER_RAN:
         summary += drain_log.failure(name, cause)
     if rec["state"] == eph.LAUNCHING and not rec.get("shuttle_run"):
@@ -6131,7 +6167,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
                                create_evidence=_spawn_result_evidence(a),
                                schedule_teardown=schedule, now=time.time(),
                                card_of=card_of, is_up=is_up, wake=wake,
-                               assignee_of=_spawn_item_assignee(a))
+                               assignee_of=_spawn_item_assignee(a, rec))
+    problems = [*problems, *status_problems]
     if lane := _spawn_lane_release(a, rec):
         problems = [*problems, lane]
     if released := _spawn_release_assignee(a, rec):
@@ -6167,6 +6204,15 @@ def _spawn_summary(a) -> str:
     if getattr(a, "summary_file", None) is not None:
         return sys.stdin.read() if str(a.summary_file) == "-" else a.summary_file.read_text()
     return a.summary or ""
+
+
+def _spawn_statement(a, job):
+    """What a task job says about its item; other jobs never change its status."""
+    from . import ephemeral as eph, job_item_status
+    said = job_item_status.statement(getattr(a, "item_outcome", None), getattr(a, "missing", None))
+    if said and job.get("job") != "task":
+        raise eph.Refused("--item-outcome is for task jobs; this job does not change its item's status")
+    return said
 
 
 def _report_identity(a, policy, actor, inside):
@@ -6342,6 +6388,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     print(f"would queue report for {spec['principal']}")
                     return OK
                 message = {'kind': 'report', 'verdict': a.verdict, 'summary': _spawn_summary(a)}
+                if said := _spawn_statement(a, {'job': spec.get('request', {}).get('job')}):
+                    message['item'] = said
                 if spec.get('request', {}).get('job') == 'review' and a.verdict in ('approve', 'request-changes'):
                     from . import job_review, review_scope
                     # The protected UID cannot read the controller's item snapshot.
@@ -6351,6 +6399,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 job_launch.mailbox_call(spec, digest, 'submit', message)
                 print(f"queued result for {spec['principal']}; controller delivery and teardown pending")
                 return OK
+        except eph.Refused as error:
+            print(f'  refused: {error}', file=sys.stderr)
+            return REFUSED
         except (IdentityError, VerdictError, OSError, ValueError, subprocess.SubprocessError) as error:
             print(f'  refused: protected job report unproved ({type(error).__name__})', file=sys.stderr)
             return REFUSED
@@ -6516,6 +6567,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if job.get("job") == "review" and a.verdict in ("approve", "request-changes"):
                 if not eph._SHA.fullmatch(a.head or ""):
                     raise eph.Refused("a review verdict needs --head <the 40-hex head you read>")
+            # Before any write: a refused statement must leave the report free to run again.
+            said = _spawn_statement(a, job)
             attended = eph.attended_review(job)
             if (not job.get("uid_binding") and getattr(a, "summary_file", None) is not None
                     and str(a.summary_file) != "-"):
@@ -6602,7 +6655,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if job.get("job") == "review" and a.verdict in ("approve", "request-changes", "reject"):
                 _spawn_code_change_review(a, job, a.verdict, a.head, landing, summary)
             rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
-                                       detached=True)
+                                       detached=True, statement=said)
             if problem:
                 problems = [problem, *problems]
             for p in problems:
@@ -7858,6 +7911,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # would require signing a failed run for every busy lock.
         eph.run_begin(a.root, rec["name"])
         eph.mark_live(a.root, rec["name"])
+        if problem := _spawn_item_status(a, rec["name"]):
+            print(f"  ⚠ {problem}", file=sys.stderr)
         if ticket is not None:
             _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}",
                                 started=True)
@@ -10674,7 +10729,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary
-                    _spawn_end(a, rec['name'], verdict, summary, 'report', detached=False)
+                    _spawn_end(a, rec['name'], verdict, summary, 'report', detached=False,
+                               statement=result.get('item'))
                 elif cause:
                     _spawn_end(a, rec['name'], 'failed', 'job budget reached: ' + cause,
                                cause, detached=False)
@@ -10711,6 +10767,11 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
         except Exception as error:
             problems.append('terminal reconciliation UNKNOWN (' + type(error).__name__ + ')')
     if not dry_run:
+        from . import job_item_status
+        try:
+            problems += job_item_status.retry(a.root, lambda: _tracker(a), acting=_declared_actor)
+        except Exception as error:  # noqa: BLE001 — a status retry must never stop the reap
+            problems.append(f"item status retry unproved ({type(error).__name__})")
         try:
             lines += _spawn_report_lost(a)
         except Exception as error:  # noqa: BLE001 — a report must never stop the reap

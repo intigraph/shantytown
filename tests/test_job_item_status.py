@@ -1,0 +1,433 @@
+"""A task job claims its work item at the start and settles it at the end.
+
+Every rule that keeps an item open is shown saying no, because the failure this
+feature must never have is closing work that is not done."""
+from __future__ import annotations
+
+import json
+import subprocess
+import types
+
+import pytest
+
+from shantytown import cli, config, job_mailbox
+from shantytown import ephemeral as eph
+from shantytown import ephemeral_archive as archive
+from shantytown import job_item_status as jis
+from shantytown.actor_identity import IdentityError
+from shantytown.files import FilesTracker
+from shantytown.sd import SdTracker
+from shantytown.tmux import NullPanes
+
+NOW = 1_800_000_000.0
+NAME = "eph-task-0000aa"
+PR = "https://github.com/o/n/pull/7"
+
+
+@pytest.fixture
+def board(tmp_path):
+    return FilesTracker(tmp_path / "items")
+
+
+def put(board, item="it-1", **fields):
+    board.update(item, **{"title": "work", "status": "open", **fields})
+
+
+def row(board, item="it-1"):
+    return json.loads(board._path(item).read_text())
+
+
+def last(board, item="it-1"):
+    return row(board, item)["comments"][-1]["text"]
+
+
+def launch(root, *, job="task", name=NAME, item="it-1", **fields):
+    needs_pr = job != "task"
+    req = eph.Request(job=job, item=item, repo="o/n", pr=7 if needs_pr else None,
+                      head="a" * 40 if job == "merge" else None)
+    rec = eph.plan(req, root=root, policy=config.Ephemeral(max_agents=10), actor="boss",
+                   administrator="boss", host=None, now=NOW,
+                   role_of=lambda n: "administrator", name=name)
+    rec.update(fields)
+    eph.write(root, rec)
+    eph.mark_live(root, name)
+    return rec
+
+
+def end(root, verdict="done", cause="report", said=None, name=NAME, **fields):
+    rec = eph.read(root, name)
+    rec.update(fields, **({"item_statement": said} if said else {}))
+    eph.write(root, rec)
+    return eph.record_result(root, name, verdict, "before -> after", cause, NOW + 60)
+
+
+def attempt(root, board, name=NAME):
+    return jis.attempt(root, name, lambda: board)
+
+
+def run(root, board, *args, **kw):
+    """Launch, claim, end and settle one job; the item must be claimed between."""
+    launch(root)
+    assert attempt(root, board) == ""
+    assert (row(board)["status"], row(board)["assignee"]) == ("in_progress", NAME)
+    end(root, *args, **kw)
+    assert attempt(root, board) == ""
+    assert row(board).get("assignee") != NAME
+    return row(board)
+
+
+COMPLETES, WAITS = {"outcome": "completes"}, {"outcome": "waits-for-merge"}
+PUBLISHED = {"pr": 7, "end_publication": {"state": "published", "pr": 7, "head": "b" * 40}}
+
+
+# --- (a) the claim ------------------------------------------------------------
+
+@pytest.mark.parametrize("verdict, cause", [
+    ("done", "report"), ("blocked", "report"), ("failed", "report"),
+    ("stopped", "stopped by boss"), ("failed", "timeout"), ("failed", "died"),
+])
+def test_every_ending_releases_the_claim_to_the_previous_owner(tmp_path, board, verdict, cause):
+    put(board, assignee="lea")
+    after = run(tmp_path, board, verdict, cause)
+    assert (after["status"], after["assignee"]) == ("open", "lea")
+
+
+def test_a_dead_jobs_stale_claim_is_not_given_back(tmp_path, board):
+    put(board, assignee="eph-task-0000bb")
+    assert run(tmp_path, board)["assignee"] == ""
+
+
+@pytest.mark.parametrize("status", ["blocked", "deferred", "closed"])
+def test_a_held_or_closed_item_is_not_claimed(tmp_path, board, status):
+    put(board, status=status)
+    launch(tmp_path)
+    assert attempt(tmp_path, board) == ""
+    assert row(board)["status"] == status and "assignee" not in row(board)
+
+
+def test_a_hold_set_during_the_job_survives_its_ending(tmp_path, board):
+    put(board)
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    board.update("it-1", status="blocked")
+    end(tmp_path, "blocked")
+    attempt(tmp_path, board)
+    assert (row(board)["status"], row(board)["assignee"]) == ("blocked", "")
+
+
+def test_a_new_owner_keeps_an_unfinished_item(tmp_path, board):
+    put(board)
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    board.update("it-1", assignee="lea")
+    end(tmp_path)
+    attempt(tmp_path, board)
+    assert (row(board)["status"], row(board)["assignee"]) == ("in_progress", "lea")
+
+
+def test_the_first_of_two_jobs_leaves_the_item_in_progress(tmp_path, board):
+    put(board)
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    other = "eph-task-0000bb"
+    launch(tmp_path, name=other)
+    attempt(tmp_path, board, other)
+    assert row(board)["assignee"] == NAME
+    end(tmp_path, said=COMPLETES)
+    attempt(tmp_path, board)
+    assert (row(board)["status"], row(board)["assignee"]) == ("in_progress", "")
+    assert last(board).startswith("Not closed: another task job")
+    end(tmp_path, name=other, said=COMPLETES)
+    attempt(tmp_path, board, other)
+    assert row(board)["status"] == "closed"
+
+
+# --- (b) the statement --------------------------------------------------------
+
+def test_completes_closes_with_the_evidence(tmp_path, board):
+    put(board)
+    after = run(tmp_path, board, said=COMPLETES, report_evidence={"state": "posted", "item": "it-9"})
+    assert after["status"] == "closed" and after["close_reason"].startswith("Completed:")
+    assert "Evidence: it-9" in last(board)
+
+
+def test_waits_for_merge_goes_to_review_with_the_pull_request(tmp_path, board):
+    put(board)
+    after = run(tmp_path, board, said=WAITS, **PUBLISHED)
+    assert (after["status"], after["external_ref"]) == ("in_review", PR)
+    assert last(board).splitlines()[0] == f"Waiting for merge: {PR}"
+
+
+def test_another_producers_external_reference_is_kept(tmp_path, board):
+    put(board, external_ref="nightly:2027-01-15")
+    after = run(tmp_path, board, said=WAITS, **PUBLISHED)
+    assert (after["status"], after["external_ref"]) == ("in_review", "nightly:2027-01-15")
+    assert PR in last(board)
+
+
+def test_part_reopens_and_the_first_line_names_what_is_missing(tmp_path, board):
+    put(board)
+    said = {"outcome": "part", "missing": "the Mac half is not tested"}
+    after = run(tmp_path, board, said=said, **PUBLISHED)
+    assert after["status"] == "open"
+    assert last(board).splitlines()[:2] == [
+        "Not finished: the Mac half is not tested", f"Pull request: {PR}"]
+
+
+def test_no_statement_is_part_even_when_the_job_reports_done(tmp_path, board):
+    put(board)
+    assert run(tmp_path, board)["status"] == "open"
+    assert last(board).startswith("Not finished: the job did not state")
+
+
+@pytest.mark.parametrize("said, fields, verdict, status, first", [
+    # The job's words lose against its own ledger.
+    (COMPLETES, PUBLISHED, "done", "in_review", "Waiting for merge"),
+    (COMPLETES, PUBLISHED, "merged", "closed", "Completed"),
+    (COMPLETES, {}, "blocked", "open", "Not finished: the job reported blocked"),
+    (WAITS, {}, "done", "open", "Not finished: the job waits for a merge, but no pull request"),
+    (COMPLETES, {"end_publication": {"state": "pushed", "branch": "wt/x"}}, "done", "open",
+     "Not finished: the work is on branch wt/x"),
+    (WAITS, {"pr": 7, "end_publication": {"state": "local", "pr": 7}}, "done", "open",
+     "Not finished: the job's last commits were not published"),
+])
+def test_a_statement_the_ledger_contradicts_is_not_believed(tmp_path, board, said, fields,
+                                                            verdict, status, first):
+    put(board)
+    assert run(tmp_path, board, verdict, said=said, **fields)["status"] == status
+    assert last(board).startswith(first)
+
+
+def test_a_statement_needs_what_is_missing_and_a_known_word():
+    assert jis.statement(None) is None
+    assert jis.statement("part", " a\n b ") == {"outcome": "part", "missing": "a b"}
+    for bad in (("part", None), ("part", "  "), ("completes", "x"), (None, "x"), ("done", None),
+                ("part", "x" * 301)):
+        with pytest.raises(eph.Refused):
+            jis.statement(*bad)
+
+
+# --- (c) never closed ---------------------------------------------------------
+
+@pytest.mark.parametrize("fields, why", [
+    ({"issue_type": "epic"}, "an epic"),
+    ({"issue_type": "ask"}, "decision or a signature"),
+    ({"title": "ASK: which colour"}, "decision or a signature"),
+    ({"labels": ["decision-needed"]}, "decision or a signature"),
+    ({"labels": ["needs-signature"]}, "decision or a signature"),
+    ({"labels": ["hold"]}, "on hold"),
+    ({"defer_until": "2027-02-01"}, "on hold"),
+    ({"open_blockers": ["it-5"]}, "on hold"),
+    ({"agent_context": {"deploy_admission": {"phase": "planned"}}}, "deployment admission"),
+])
+@pytest.mark.parametrize("said, extra", [(COMPLETES, {}), (WAITS, PUBLISHED)])
+def test_these_items_are_never_closed_or_promised_to_a_merge(tmp_path, board, fields, why, said, extra):
+    put(board, **fields)
+    assert run(tmp_path, board, said=said, **extra)["status"] == "open"
+    assert last(board).startswith("Not closed: ") and why in last(board).splitlines()[0]
+
+
+def test_an_open_child_keeps_the_parent_open_and_a_closed_one_does_not(tmp_path, board):
+    put(board)
+    put(board, "it-2", parent="it-1")
+    assert run(tmp_path, board, said=COMPLETES)["status"] == "open"
+    assert "1 open child item" in last(board)
+    board.update("it-2", status="closed")
+    launch(tmp_path, name="eph-task-0000bb")
+    end(tmp_path, name="eph-task-0000bb", said=COMPLETES)
+    attempt(tmp_path, board, "eph-task-0000bb")
+    assert row(board)["status"] == "closed"
+
+
+@pytest.mark.parametrize("job", ["review", "merge", "triage"])
+def test_other_jobs_do_not_change_the_item(tmp_path, board, job):
+    put(board, assignee="lea")
+    before, name = row(board), f"eph-{job}-0000aa"
+    launch(tmp_path, job=job, name=name)
+    attempt(tmp_path, board, name)
+    end(tmp_path, name=name)
+    attempt(tmp_path, board, name)
+    assert row(board) == before and "item_status" not in eph.read(tmp_path, name)
+    with pytest.raises(eph.Refused, match="task jobs"):
+        cli._spawn_statement(types.SimpleNamespace(item_outcome="completes", missing=None), {"job": job})
+
+
+@pytest.mark.parametrize("fields", [{"read_only": True}, {"work_class": "dream"},
+                                    {"bound_haul": {"members": []}}])
+def test_task_jobs_with_another_lifecycle_do_not_change_the_item(fields):
+    rec = {"job": "task", "item": "it-1", "name": NAME}
+    assert jis.applies(rec) and not jis.applies(dict(rec, **fields))
+    assert jis.instructions(rec) and not jis.instructions(dict(rec, **fields))
+
+
+# --- (d) a failed write -------------------------------------------------------
+
+def _args(root):
+    a = cli._parse_args(["--root", str(root), "agent", "spawn", "--reap"])
+    a.registry = None
+    return a
+
+
+def test_a_failed_tracker_write_is_listed_and_the_tick_repairs_it(tmp_path, board, monkeypatch, capsys):
+    put(board, assignee="lea")
+    down = [True]
+    real = FilesTracker.update
+
+    def update(self, item_id, **fields):
+        if down[0]:
+            raise RuntimeError("tracker unavailable")
+        return real(self, item_id, **fields)
+
+    monkeypatch.setattr(FilesTracker, "update", update)
+    monkeypatch.setattr(cli, "_tracker", lambda a: board)
+    monkeypatch.setattr(cli, "_panes", lambda a: NullPanes())
+    launch(tmp_path)
+    assert "NOT written (claim)" in attempt(tmp_path, board)
+    end(tmp_path, said=COMPLETES)
+    assert "tracker unavailable" in attempt(tmp_path, board)
+    assert row(board)["status"] == "open"
+    rec = eph.read(tmp_path, NAME)
+    # No other outbox, so only the open status write can keep the record hot.
+    eph.write(tmp_path, dict(rec, state=eph.DONE, torn_down_at=NOW, terminal_reconciliation=None))
+    # Visible even behind newer endings, and never archived out of the tick's reach.
+    newer = [dict(rec, name=f"eph-task-1{i:05d}", state=eph.DONE, ended_at=NOW + 99 + i, item_status={})
+             for i in range(9)]
+    shown = "\n".join(eph.render([eph.read(tmp_path, NAME), *newer], NOW + 200))
+    assert f"{NAME:<20} item status of it-1 NOT written (final status)" in shown
+    assert archive.keep_reason(tmp_path, eph.read(tmp_path, NAME), NOW + 10**6) == "item status write pending"
+
+    assert cli._spawn_reap(_args(tmp_path), quiet=True) == cli.CANNOT_TELL
+    assert "2 attempt(s)" in capsys.readouterr().err
+    down[0] = False
+    cli._spawn_reap(_args(tmp_path), quiet=True)
+    assert (row(board)["status"], row(board)["assignee"]) == ("closed", "lea")
+    assert jis.open_step(eph.read(tmp_path, NAME)) is None
+    assert "NOT written" not in "\n".join(eph.render(eph.records(tmp_path), NOW + 200))
+
+
+def test_the_tick_leaves_a_new_ending_to_its_own_process(tmp_path, board):
+    put(board)
+    launch(tmp_path)
+    end(tmp_path, said=COMPLETES)                 # ended at NOW + 60, never tried inline
+    assert jis.retry(tmp_path, lambda: board, now=NOW + 70) == [] and row(board)["status"] == "open"
+    # Its process died before the inline attempt: the tick settles it after the grace.
+    assert jis.retry(tmp_path, lambda: board, now=NOW + 1000) == [] and row(board)["status"] == "closed"
+
+
+def test_a_write_that_landed_without_an_answer_is_not_sent_twice(tmp_path, board):
+    put(board)
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    end(tmp_path)
+    real, calls = board.update, []
+
+    def update(item_id, **fields):
+        calls.append(fields)
+        real(item_id, **fields)
+        raise subprocess.TimeoutExpired(["sd", "secret body"], 15)
+
+    board.update = update
+    problem = attempt(tmp_path, board)
+    assert "TimeoutExpired after 15 s" in problem and "secret" not in problem
+    # A person moves the item on before the tick: the late retry must not undo that.
+    real("it-1", status="closed", assignee="lea")
+    assert attempt(tmp_path, board) == ""
+    assert len(calls) == 1 and (row(board)["status"], row(board)["assignee"]) == ("closed", "lea")
+
+
+def test_a_concurrent_change_is_not_overwritten(tmp_path, board, monkeypatch):
+    put(board)
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    end(tmp_path, said=COMPLETES)
+    real = jis.read_row
+
+    def raced(tracker, item):
+        got = real(tracker, item)
+        board.update(item, notes="new scope", issue_type="epic")
+        return got
+
+    monkeypatch.setattr(jis, "read_row", raced)
+    assert "UpdateConflict" in attempt(tmp_path, board)
+    monkeypatch.setattr(jis, "read_row", real)
+    assert attempt(tmp_path, board) == ""
+    assert row(board)["status"] == "open" and "an epic" in last(board)
+
+
+def test_a_tracker_without_guarded_writes_is_left_alone(tmp_path):
+    launch(tmp_path)
+    end(tmp_path, said=COMPLETES)
+    assert jis.attempt(tmp_path, NAME, lambda: types.SimpleNamespace()) == ""
+    rec = eph.read(tmp_path, NAME)
+    # The older assignee-only release still runs there.
+    assert rec["item_status"]["settle"]["state"] == "unsupported" and not jis.owns(rec)
+
+
+# --- the wiring ---------------------------------------------------------------
+
+def test_an_ending_settles_the_item_before_the_teardown(tmp_path, board, monkeypatch):
+    put(board, assignee="lea")
+    monkeypatch.setattr(cli, "_tracker", lambda a: board)
+    monkeypatch.setattr(cli, "_panes", lambda a: NullPanes())
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    seen = []
+    monkeypatch.setattr(eph, "detached_teardown", lambda root, name: seen.append(row(board)["status"]))
+    cli._spawn_end(_args(tmp_path), NAME, "done", "before -> after", "report", detached=True,
+                   statement=COMPLETES)
+    # The detached teardown kills the pane that runs this code.
+    assert seen == ["closed"] and row(board)["assignee"] == "lea"
+    assert "Evidence: st-" in last(board)
+
+
+def test_the_result_is_routed_to_the_owner_behind_the_claim(tmp_path, board, monkeypatch):
+    put(board, assignee="lea")
+    monkeypatch.setattr(cli, "_tracker", lambda a: board)
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    rec = eph.read(tmp_path, NAME)
+    assert cli._spawn_item_assignee(None, rec)("it-1") == "lea"
+    assert cli._spawn_item_assignee(None)("it-1") == NAME
+
+
+def test_the_prompt_asks_a_task_job_for_the_statement(tmp_path):
+    text = eph.prompt(launch(tmp_path))
+    assert "--item-outcome waits-for-merge" in text and "--item-outcome part --missing" in text
+    slim = eph.prompt(launch(tmp_path, name="eph-task-0000bb", harness="opencode"))
+    assert "--item-outcome completes" in slim
+    assert "--item-outcome" not in eph.prompt(launch(tmp_path, job="review", name="eph-review-0000aa"))
+
+
+def test_the_protected_mailbox_carries_only_a_valid_statement():
+    message = {"kind": "report", "verdict": "done", "summary": "s"}
+    for good in (COMPLETES, {"outcome": "part", "missing": "x"}):
+        assert job_mailbox.payload(dict(message, item=good))["item"] == good
+    for bad in ({}, {"outcome": "part"}, {"outcome": "closed"}, {"outcome": "completes", "by": "x"}, "completes"):
+        with pytest.raises(IdentityError):
+            job_mailbox.payload(dict(message, item=bad))
+
+
+@pytest.mark.parametrize("quipu", ["http://store.invalid", None])
+def test_seeds_closes_and_releases_in_one_guarded_write(quipu):
+    calls = []
+
+    class Fake(SdTracker):
+        def __init__(self):
+            self.quipu = quipu
+
+        def _bd_for(self, item, *args):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 4 if len(calls) > 1 else 0, "", "")
+
+    def close():
+        Fake().close_settled("it-1", revision=3, comment="c", closed_children=("it-2",), assignee="")
+
+    close()
+    args, = calls
+    assert {"--status=closed", "--if-revision=3", "--assignee=", "--transition-comment=c"} <= set(args)
+    # A local store refuses the child fence, so sending it would refuse every close.
+    assert ('--if-closed-children=["it-2"]' in args) is bool(quipu)
+    with pytest.raises(RuntimeError, match="exit 4"):
+        close()
+    with pytest.raises(ValueError):
+        Fake().close_settled("it-1", revision=3, comment="c", closed_children=None)
