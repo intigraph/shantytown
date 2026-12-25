@@ -1,0 +1,316 @@
+"""Apply jobs under the ordinary job account ([ephemeral.apply] attended).
+
+Off by default. Each rule an apply keeps is shown refusing here, because this
+path has no separate account behind it to catch a mistake."""
+import os
+import subprocess
+
+import pytest
+
+from shantytown import cli, config, ephemeral as eph, forge_lifecycle, job_apply_attended as attended, job_launch
+from test_ephemeral import _st, store  # noqa: F401
+
+SHA = "a" * 40
+GREEN = (("ci / tests (push)", "success"),)
+
+
+class Forge:
+    head, checks = SHA, GREEN
+
+    def __call__(self, path, **kwargs):
+        if path.endswith("/branches/main"):
+            return {"name": "main", "commit": {"id": self.head}}
+        assert f"/commits/{SHA}/statuses" in path and kwargs == {"counted": True}
+        rows = [dict(id=i, context=c, status=s, url="https://forge.example/statuses/" + SHA)
+                for i, (c, s) in enumerate(self.checks, 1)]
+        return rows, len(rows)
+
+
+@pytest.fixture
+def site(store, tmp_path, monkeypatch):  # noqa: F811
+    root, panes, launched = store
+    forge = Forge()
+    monkeypatch.setenv("SHANTY_FORGE_URL", "https://forge.example")
+    monkeypatch.setattr(cli, "_request_forge", lambda *a, **kw: "forgejo")
+    monkeypatch.setattr(cli, "_spawn_api", lambda *a: forge)
+    monkeypatch.setattr(job_launch, "local_job", lambda: None)
+    scripts = tmp_path / "source/scripts"
+    scripts.mkdir(parents=True)
+    log = tmp_path / "calls"
+    # One real executable stands for the dispatcher and the probe. A step named
+    # in `fail` exits 1, one in `quiet` prints nothing.
+    body = f"""#!/bin/sh
+step=probe
+case "$*" in *--dry-run*) step=rehearsal;; *--confirm*) step=apply;; esac
+echo "$step agent=$ST_AGENT repo=$APPLY_REPO drift=${{APPLY_ALLOW_SHA_DRIFT:-unset}} $*" >> {log}
+[ -e {tmp_path}/on-$step ] && sh {tmp_path}/on-$step
+[ -e {tmp_path}/quiet-$step ] || echo "$step: result $(wc -l < {log})"
+[ ! -e {tmp_path}/fail-$step ]
+"""
+    dispatcher = scripts / "ansible-apply-dispatch.sh"
+    probe = tmp_path / "probe"
+    for path in (dispatcher, probe):
+        path.write_text(body)
+        path.chmod(0o755)
+
+    class Site:
+        pass
+    s = Site()
+    s.root, s.panes, s.launched, s.forge, s.tmp, s.log = root, panes, launched, forge, tmp_path, log
+
+    def configure(on="true", extra="", base="max_agents = 4\nunattended = false\n"):
+        (root / "shantytown.toml").write_text(
+            f"[ephemeral]\n{base}require_verified_identity = true\n"
+            f'[ephemeral.apply]\nattended = {on}\ndispatcher = "{dispatcher}"\n'
+            f'preflight_repo = "{tmp_path}"\nverify = ["{probe}"]\n{extra}')
+
+    def spawn(limit="web", tags="http", *more):
+        return _st(root, "--ephemeral", "--job", "apply", "--item", "it-1", "--repo", "o/n",
+                   "--ref", SHA, "--limit", limit, "--tags", tags, *more)
+
+    def as_job(name, *args):
+        rec = eph.read(root, name)
+        monkeypatch.chdir(rec["workspace"])
+        panes.verified_actor = name
+        return _st(root, *args)
+    s.configure, s.spawn, s.as_job = configure, spawn, as_job
+    s.calls = lambda: [line.split()[0] for line in log.read_text().splitlines()] if log.exists() else []
+    s.job = lambda: next(r for r in eph.records(root) if r["state"] == eph.LIVE)
+    configure()
+    return s
+
+
+# --- the setting ---------------------------------------------------------------
+
+def test_off_by_default_and_when_switched_off(site, capsys):
+    assert config.Ephemeral().apply == {} and not attended.enabled(config.Ephemeral())
+    for write in (lambda: site.configure(on="false"),
+                  lambda: (site.root / "shantytown.toml").write_text(
+                      "[ephemeral]\nunattended = false\nrequire_verified_identity = true\n")):
+        write()
+        assert site.spawn() == cli.REFUSED
+        assert "distinct protected job UID; unattended mode is off" in capsys.readouterr().err
+    assert not site.launched and not eph.records(site.root)
+
+
+@pytest.mark.parametrize("table, message", [
+    ({"attended": "yes"}, "attended"), ({"atended": True}, "unknown key"),
+    ({"attended": True}, "needs dispatcher"), ({"refuse_groups": "db"}, "refuse_groups"),
+    ({"refuse_tags": ["a,b"]}, "refuse_tags"), ({"refuse_groups": [""]}, "refuse_groups"),
+    ({"dispatcher": "/opt/other.sh"}, "manual apply dispatcher"), ({"lock_dir": "locks"}, "lock_dir"),
+    ({"verify": ["probe"]}, "verify"), ({"agent": "a b"}, "agent"), ([], "table")])
+def test_bad_configuration_is_refused(table, message):
+    with pytest.raises(ValueError, match=message):
+        attended.configuration(table)
+
+
+def test_config_error_names_the_file(site):
+    site.configure(extra='refuse_group = ["db"]\n')
+    with pytest.raises(config.ConfigError, match="shantytown.toml: ephemeral.apply has unknown key"):
+        config.load(site.root)
+
+
+# --- admission -----------------------------------------------------------------
+
+def test_only_the_current_merged_main(site, capsys):
+    site.forge.head = "b" * 40
+    assert site.spawn() == cli.REFUSED
+    assert "current merged main SHA" in capsys.readouterr().err and not site.launched
+
+
+@pytest.mark.parametrize("checks, message", [
+    ((), "no checks"), ((("ci / tests (push)", "pending"),), "not complete and green"),
+    ((*GREEN, ("lint (push)", "failure")), "lint (push)=failure"),
+    ((("Apply / run (workflow_dispatch)", "success"),), "no checks")])
+def test_only_complete_green_checks(site, capsys, checks, message):
+    site.forge.checks = checks
+    assert site.spawn() == cli.REFUSED
+    assert message in capsys.readouterr().err and not site.launched
+
+
+def test_unreadable_checks_are_unknown(monkeypatch):
+    def broken(*args):
+        raise OSError("down")
+    monkeypatch.setattr(forge_lifecycle, "commit_status", broken)
+    with pytest.raises(eph.Refused, match="UNKNOWN"):
+        attended.require_green(eph.Request(job="apply", item="i", repo="o/n", head=SHA), None)
+
+
+def test_other_applies_and_named_checks_do_not_make_main_red(site, capsys):
+    # Another group's rehearsal reports on this same commit while it runs.
+    site.forge.checks = (*GREEN, ("Apply / run (workflow_dispatch)", "pending"), ("Drift (push)", "failure"))
+    assert site.spawn("web", "http", "--dry-run") == cli.REFUSED
+    assert "Drift (push)=failure" in capsys.readouterr().err
+    site.configure(extra='ignore_checks = ["Drift (push)"]\n')
+    assert site.spawn("web", "http", "--dry-run") == cli.OK
+    assert "attended apply under the ordinary job account" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("limit, tags", [("all", "http"), ("web", "all"), ("web:db", "http"), ("web", "")])
+def test_one_group_and_explicit_tags(site, limit, tags):
+    assert site.spawn(limit, tags) == cli.REFUSED
+    assert not site.launched
+
+
+@pytest.mark.parametrize("limit, tags, line", [
+    ("storage-main", "http", "group storage-main is not for apply jobs"),
+    ("Storage-Main", "http", "group Storage-Main is not for apply jobs"),
+    ("web", "http,firewall", "tag firewall is not for apply jobs")])
+def test_protected_groups_and_tags(site, capsys, limit, tags, line):
+    site.configure(extra='refuse_groups = ["storage-*"]\nrefuse_tags = ["firewall"]\n')
+    assert site.spawn(limit, tags) == cli.REFUSED
+    assert line in capsys.readouterr().err and not site.launched
+    assert site.spawn("web", "http") == cli.OK
+
+
+def test_the_dispatcher_identity_is_not_a_crew_member(site, capsys):
+    site.configure(extra='agent = "boss"\n')
+    assert site.spawn() == cli.REFUSED
+    assert "crew member" in capsys.readouterr().err and not site.launched
+
+
+def test_one_apply_per_group_and_several_groups_at_once(site, capsys):
+    assert site.spawn("web") == cli.OK
+    assert site.spawn("WEB", "other") == cli.REFUSED
+    assert "already has an apply job" in capsys.readouterr().err
+    assert site.spawn("db") == cli.OK
+    assert len(site.launched) == 2
+    site.job()  # both stay live
+    assert {r["limit"] for r in eph.live(site.root)} == {"web", "db"}
+
+
+def test_a_full_pool_refuses_and_queues_nothing(site, capsys):
+    site.configure(base="max_agents = 1\nunattended = false\n")
+    assert site.spawn("web") == cli.OK
+    assert site.spawn("db") == cli.REFUSED
+    assert "cannot be queued" in capsys.readouterr().err and not eph.tickets(site.root)
+
+
+def test_the_job_may_only_run_and_report(site):
+    assert site.spawn() == cli.OK
+    rec = site.job()
+    assert rec["worktree_of"] is None and "never start it again" in eph.prompt(rec)
+    claude = eph.attended_settings(dict(rec, harness="claude"), unattended=False)["permissions"]
+    assert claude["allow"] == ["Read(./**)", "Bash(st agent spawn --run-apply)",
+                               "Bash(st agent spawn --report:*)", "Bash(st agent stats --begin-task it-1)"]
+    assert "Edit" in claude["deny"] and "Bash(git:*)" in claude["deny"]
+    rules = eph.codex_job_rules(dict(rec, harness="codex"), unattended=False)
+    allowed = [line for line in rules.splitlines() if '"allow"' in line]
+    assert len(allowed) == 3 and any("--run-apply" in line for line in allowed)
+    # A protected job keeps its own rules.
+    assert eph.attended_settings(dict(rec, harness="claude", apply_attended=False), unattended=False) is None
+
+
+# --- the run -------------------------------------------------------------------
+
+def test_rehearses_then_applies_once_with_probes_on_the_item(site, monkeypatch, capsys):
+    monkeypatch.setenv("APPLY_ALLOW_SHA_DRIFT", "1")
+    site.configure(extra='agent = "apply-jobs"\n')
+    assert site.spawn() == cli.OK
+    name = site.job()["name"]
+    assert site.as_job(name, "--run-apply") == cli.OK
+    assert site.calls() == ["probe", "rehearsal", "apply", "probe"]
+    lines = site.log.read_text().splitlines()
+    scope = f"--limit web --tags http --ref {SHA}"
+    assert lines[1] == f"rehearsal agent=apply-jobs repo=o/n drift=unset {scope} --identity scoped --dry-run"
+    assert lines[2].endswith(f"{scope} --identity scoped --confirm")
+    text = attended.evidence(eph.read(site.root, name))
+    assert "passed" in text and "before probe: probe: result 1" in text
+    assert "rehearsal: rehearsal: result 2" in text and "verify: probe: result 4" in text
+    rec = eph.read(site.root, name)
+    assert text in eph.report_text(dict(rec, result=dict(verdict="done", summary="ok", cause="report")))
+    # Never twice, not even after a success, and not from a stale snapshot.
+    eph.write(site.root, {k: v for k, v in rec.items() if k != "apply_run"})
+    capsys.readouterr()
+    assert site.as_job(name, "--run-apply") == cli.REFUSED
+    assert "never run twice" in capsys.readouterr().out and len(site.calls()) == 4
+
+
+@pytest.mark.parametrize("marker, step, calls", [
+    ("fail-probe", "before probe", ["probe"]), ("quiet-probe", "before probe", ["probe"]),
+    ("fail-rehearsal", "rehearsal", ["probe", "rehearsal"]),
+    ("quiet-rehearsal", "rehearsal", ["probe", "rehearsal"]),
+    ("fail-apply", "apply", ["probe", "rehearsal", "apply"])])
+def test_a_failed_or_unknown_step_stops_and_is_not_tried_again(site, capsys, marker, step, calls):
+    assert site.spawn() == cli.OK
+    name = site.job()["name"]
+    (site.tmp / marker).touch()
+    assert site.as_job(name, "--run-apply") == cli.REFUSED
+    assert f"blocked: {step}" in capsys.readouterr().out
+    assert site.calls() == calls
+    (site.tmp / marker).unlink()
+    assert site.as_job(name, "--run-apply") == cli.REFUSED
+    assert site.calls() == calls
+    assert _st(site.root, "--report", "--verdict", "done", "--summary", "all good") == cli.REFUSED
+    assert "no verified successful run" in capsys.readouterr().err
+    assert _st(site.root, "--report", "--verdict", "blocked", "--summary", "held", "--dry-run") == cli.OK
+    assert f"stopped: {step}" in attended.evidence(eph.read(site.root, name))
+
+
+def test_a_dispatcher_hold_stops_the_run(site, capsys):
+    assert site.spawn() == cli.OK
+    (site.tmp / "on-rehearsal").write_text("echo 'RESULT: DEPLOY_HELD window'\n")
+    assert site.as_job(site.job()["name"], "--run-apply") == cli.REFUSED
+    assert "rehearsal stopped (DEPLOY_HELD)" in capsys.readouterr().out
+    assert site.calls() == ["probe", "rehearsal"]
+
+
+@pytest.mark.parametrize("change, message", [
+    (dict(on="false"), "switched off"), (dict(extra='refuse_groups = ["web"]\n'), "group web")])
+def test_a_change_of_the_setting_during_rehearsal_stops_the_apply(site, monkeypatch, capsys, change, message):
+    assert site.spawn() == cli.OK
+    name = site.job()["name"]
+    real = subprocess.run
+
+    def invoke(argv, **kwargs):
+        done = real(argv, **kwargs)
+        if "--dry-run" in argv:
+            site.configure(**change)
+        return done
+    monkeypatch.setattr(attended.run, "__kwdefaults__", {"invoke": invoke})
+    assert site.as_job(name, "--run-apply") == cli.REFUSED
+    assert message in capsys.readouterr().out and site.calls() == ["probe", "rehearsal"]
+
+
+def test_a_stopped_job_never_applies(site):
+    assert site.spawn() == cli.OK
+    name = site.job()["name"]
+
+    def invoke(argv, **kwargs):
+        assert "--confirm" not in argv
+        rec = eph.read(site.root, name)
+        if "--dry-run" in argv:
+            eph.write(site.root, dict(rec, state=eph.ENDING))
+        return subprocess.CompletedProcess(argv, 0, "ok", "")
+    with pytest.raises(eph.Refused, match="job ended before apply"):
+        attended.run(site.root, name, load=lambda: config.load(site.root).ephemeral.apply,
+                     forge_url="https://forge.example", invoke=invoke)
+
+
+def test_no_other_job_can_run_an_apply(site, capsys):
+    site.panes.verified_actor = "boss"
+    assert _st(site.root, "--run-apply") == cli.REFUSED
+    assert "blocked" in capsys.readouterr().out and not site.calls()
+
+
+def test_retry_is_refused(site, capsys):
+    assert site.spawn() == cli.OK
+    name = site.job()["name"]
+    assert _st(site.root, "--retry", name) == cli.REFUSED
+    assert len(site.launched) == 1 and eph.read(site.root, name)["state"] == eph.LIVE
+
+
+def test_a_long_run_is_not_idle_but_a_dead_one_is_unknown(site):
+    assert site.spawn() == cli.OK
+    rec = site.job()
+    late = rec["spawned_at"] + eph.IDLE_TIMEOUT_S + 60
+    rec["apply_run"] = dict(state="running", pid=os.getpid(), step="rehearsal", observed={})
+    eph.write(site.root, rec)
+    assert eph._idle(site.root, rec, late) is False
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    rec["apply_run"]["pid"] = gone.pid
+    eph.write(site.root, rec, _apply_update=True)
+    assert eph._idle(site.root, rec, late) is True
+    assert "UNKNOWN, interrupted at rehearsal" in attended.evidence(rec)
+    assert attended.report_refusal(rec, "done")

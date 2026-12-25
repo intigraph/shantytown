@@ -87,31 +87,44 @@ def run(spec, digest, invoke=subprocess.run):
 
 def _dispatch(spec, digest, invoke=subprocess.run):
     policy, req = spec["apply"], spec["request"]
-    home = Path(spec["home"])
     # Inherited dispatcher overrides could switch the repo, lock namespace or agent.
-    env = dict(HOME=str(home), PATH=spec["environment"]["PATH"], ST_AGENT=spec["principal"],
+    env = dict(HOME=spec["home"], PATH=spec["environment"]["PATH"], ST_AGENT=spec["principal"],
                APPLY_REPO=req["repo"], FORGE_URL=policy["forge_url"],
                APPLY_LOCK_DIR=policy["lock_dir"], APPLY_PREFLIGHT_REPO=policy["preflight_repo"])
+    # An interrupted dispatch may already have changed the target. Never resume it.
+    job_launch.mailbox_call(spec, digest, "submit", {"kind": "consume-apply"})
+    return sequence(req, policy, env=env, cwd=Path(spec["home"]), invoke=invoke)
+
+
+def sequence(req, policy, *, env, cwd, invoke, verify_scope=(), admit=lambda step: None,
+             observe=lambda step, output: None):
+    """Guard, probe, rehearse, apply, probe. The first bad step ends it.
+
+    `admit` runs before every step and `observe` receives each step's output;
+    either may raise to stop. The protected path needs neither."""
     scope = ["--limit", req["limit"], "--tags", req["tags"], "--ref", req["head"], "--identity", "scoped"]
 
     def call(label, argv, timeout=120):
+        admit(label)
         try:
-            result = invoke(argv, env=env, cwd=home, capture_output=True, text=True, timeout=timeout)
+            result = invoke(argv, env=env, cwd=cwd, capture_output=True, text=True, timeout=timeout)
         except (OSError, subprocess.SubprocessError, UnicodeError) as error:
             raise eph.Refused(f"{label} outcome UNKNOWN ({type(error).__name__})") from None
         stop = _STOP.search(result.stdout + "\n" + result.stderr)
         if result.returncode or stop:
             reason = stop.group() if stop else f"exit {result.returncode}"
             raise eph.Refused(f"{label} stopped ({reason})")
-        return result.stdout.strip()
+        output = result.stdout.strip()
+        observe(label, output)
+        return output
 
     def guard():
-        call("scope and hold check", policy["guard"] + scope)
+        if "guard" in policy:
+            call("scope and hold check", policy["guard"] + scope)
 
-    # An interrupted dispatch may already have changed the target. Never resume it.
-    job_launch.mailbox_call(spec, digest, "submit", {"kind": "consume-apply"})
+    verify = [*policy["verify"], *verify_scope]
     guard()
-    before = call("before probe", policy["verify"])
+    before = call("before probe", verify)
     if not before:
         raise eph.Refused("before probe returned no evidence")
     print(f"before: {before[:300]}", flush=True)
@@ -122,7 +135,7 @@ def _dispatch(spec, digest, invoke=subprocess.run):
         guard()
         call(label, [policy["dispatcher"], *scope, flag], 10800)
         print(f"{label} succeeded", flush=True)
-    after = call("verify", policy["verify"])
+    after = call("verify", verify)
     if not after:
         raise eph.Refused("verify returned no evidence")
     return (f"{req['repo']} {req['head']} {req['limit']}/{req['tags']} "

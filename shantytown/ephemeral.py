@@ -578,6 +578,8 @@ def write(root, rec: dict, *, _run_update: bool = False, _apply_update: bool = F
         rec = dict(rec, shuttle_run=current["shuttle_run"])
     if not _apply_update and current is not None and "apply_messages" in current:
         rec = dict(rec, apply_messages=current["apply_messages"])
+    if not _apply_update and current is not None and "apply_run" in current:
+        rec = dict(rec, apply_run=current["apply_run"])
     # A stale lifecycle snapshot must never rearm a consumed deployment.
     if current is not None and "apply_consumed" in current:
         rec = dict(rec, apply_consumed=current["apply_consumed"])
@@ -2622,6 +2624,11 @@ def _task_deny(rec: dict) -> list:
 
 def _attended_rules(rec: dict) -> dict | None:
     job, repo, pr = rec.get("job"), rec.get("repo"), rec.get("pr")
+    if job == "apply" and rec.get("apply_attended"):
+        # Two commands: run the recorded request, report it. Neither takes a scope.
+        return {"allow": ["Read(./**)", "Bash(st agent spawn --run-apply)",
+                          "Bash(st agent spawn --report:*)",
+                          f"Bash(st agent stats --begin-task {rec['item']})"], "deny": list(_DENY)}
     if job not in ("review", "merge") or not repo or not pr:
         return None
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(repo)) or not str(pr).isdigit():
@@ -2703,6 +2710,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     if not report_only and rec.get("forge") != "forgejo":
         lines.append(f"prefix_rule(pattern=[\"gh\", \"pr\", {q(reads)}, {q(pr)}, \"--repo\", {q(repo)}], "
                      "decision=\"allow\", justification=\"st job: read its own PR\")")
+    if rec["job"] == "apply":
+        lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--run-apply"], '
+                     'decision="allow", justification="st job: run its one recorded apply")')
     if rec["job"] == "merge":
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--merge\"], "
                      "decision=\"allow\", justification=\"st job: guarded merge\")")
@@ -3835,6 +3845,9 @@ Run exactly once: st agent spawn --run-apply
 Report the printed before -> after recap. Only a successful verified run permits done.
 On any hold, refusal, failure or uncertainty report blocked to the lead.
 Never retry, change scope, obtain credentials or invoke deployment tools directly.""",
+    "apply_wait": """
+The command can run for hours. Use the longest wait your shell tool offers, or its background
+mode, and wait for that same process. If the wait ends first, wait again; never start it again.""",
     "review": """JOB: an INDEPENDENT, NON-AUTHOR review of {repo}#{pr}.
 1. Read the PR at its current head: `gh pr view {pr} --repo {repo} --json headRefOid,author,title,body,files,commits`
    and `gh pr diff {pr} --repo {repo}`. Record the head SHA you reviewed.
@@ -4235,6 +4248,8 @@ The controller posts the verdict. Landing uses the native forge helper, which in
                 + "\n\n" + WORKER_READ_GUIDANCE + _SLIM_REPORT.format(**fields) + findings + grant_line)
     from .job_context import render as render_context
     if rec["job"] == "apply":
+        if rec.get("apply_attended"):
+            job_prompt += _JOBS["apply_wait"]
         return first + _COMMON.format(**fields) + job_prompt.format(**fields) + grant_line
     return (first + (metadata + "\n\n" + common.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + members
@@ -5374,6 +5389,9 @@ def report_text(rec: dict) -> str:
     for field, label in (('publication', 'Publication'), ('end_publication', 'End publication')):
         if rec.get(field):
             text += '\n\n' + label + ': ' + json.dumps(rec[field], sort_keys=True)
+    from .job_apply_attended import evidence
+    if applied := evidence(rec):
+        text += '\n\n' + applied
     return text
 
 
@@ -6387,6 +6405,9 @@ def _idle(root, rec, now):
 
     cutoff = now - IDLE_TIMEOUT_S
     if rec.get("last_turn_at", rec["spawned_at"]) > cutoff:
+        return False
+    from .job_apply_attended import running
+    if running(rec):
         return False
     # A single tool-heavy turn can run for hours without a Stop hook.
     if recent_transcript(rec, root, cutoff):

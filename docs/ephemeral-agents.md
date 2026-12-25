@@ -130,14 +130,65 @@ rules call this command; the administrator or a lead can also run it by hand.
 
 `st agent spawn --ephemeral --job apply --item ID --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS`
 requires the current Forgejo main commit, one inventory group and explicit
-comma-separated tags. A fresh request must match a protected UID slot including
-`head`, `limit` and `tags`. Apply has no attended fallback or deferred queue.
+comma-separated tags. By default a fresh request must match a protected UID slot
+including `head`, `limit` and `tags`. A deployment can instead allow
+[attended apply jobs](#attended-apply-jobs). Apply has no deferred queue.
 Sites using registry profiles must publish an apply AgentType before use.
+
+### Attended apply jobs
+
+Without a separate Unix account per slot, every install waits for a person to run
+the dispatcher by hand. `[ephemeral.apply] attended = true` lets an apply job run
+under the ordinary job account while unattended mode is off. The default is
+`false`, and the spawn is then refused as before.
+
+```toml
+[ephemeral.apply]
+attended = true
+dispatcher = "/opt/deploy/scripts/ansible-apply-dispatch.sh"
+preflight_repo = "/srv/checkouts/site"        # the declared inventory checkout
+verify = ["/opt/deploy/bin/probe"]            # read-only probe, run before and after
+refuse_groups = ["database", "storage-*"]     # groups no apply job may take
+refuse_tags = ["credentials", "firewall"]     # tags no apply job may take
+# agent = "apply-jobs"                        # dispatcher identity; default: the job's name
+# lock_dir = "/var/lib/deploy/locks"          # default: the dispatcher's own directory
+# guard = ["/opt/deploy/bin/check-holds"]     # extra check before every step
+# ignore_checks = ["Drift / gate (push)"]     # exact check names left out of the green test
+```
+
+This is not an isolation boundary. The job has the reach of the account it runs
+under, and the dispatcher's holds, locks and gates remain the authority. The
+job's permission rules allow two commands: run the one recorded request, and
+report it. Both probes receive `--limit`, `--tags` and `--ref`.
+
+The spawn is refused unless all of these hold:
+
+- `--ref` is the current merged main commit, and its checks are complete and
+  green. Manual workflow runs are left out, because each rehearsal and apply
+  reports on that same commit. An unreadable answer is UNKNOWN and refuses.
+- The request names one group and explicit tags, none of them on a refuse list.
+  Entries ignore case and may use `*`. They match names, not membership: list a
+  protected host's own name, and any other group that contains it, as well.
+- No other apply job is live for that group. Jobs for different groups can run
+  at the same time, within the pool size. A full pool refuses; nothing is queued.
+- `agent`, when set, is not a crew member. If the dispatcher needs a signing key
+  for that identity, provision one for it. st never creates or borrows a key.
+
+`st agent spawn --run-apply` then runs the before probe, the rehearsal, the apply
+and the after probe. A step that fails, is held, prints nothing or cannot be read
+ends the run, and st refuses to start it again. Before each step st checks that
+the job is still live and rereads the configuration, so stopping the job,
+switching the setting off or adding the group to a refuse list prevents the next
+step. It does not recall a run the forge already accepted.
+
+st adds the probes, the results and the stopped step to the item's result comment
+itself. If the job died part way, the comment says UNKNOWN and names the step. A
+`done` report is refused unless the run passed. `--retry` is refused too.
 
 ### Check the protected apply slot
 
 The refusal “apply requires a distinct protected job UID” means effective
-unattended mode is off. Check `[ephemeral].unattended` and, when omitted,
+unattended mode is off and attended apply jobs are not enabled. Check `[ephemeral].unattended` and, when omitted,
 the administrator card. The next gate checks `unattended_uid_ready`, an
 operator declaration that defaults to false. Both settings affect other
 jobs on this controller. Use a dedicated controller configuration and keep
@@ -1946,6 +1997,7 @@ unattended = false          # keep approval prompts; omission inherits the admin
 require_verified_identity = false # opt in after protected UID migration
 unattended_uid_ready = false # unattended gate: OFF until distinct job UID isolation is verified
 recruitment_launch_ready = false # separate signed-controller gate; no runtime wiring
+# [ephemeral.apply] attended = false # apply jobs under this account; see "Attended apply jobs"
 queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
