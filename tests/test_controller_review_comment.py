@@ -1,0 +1,430 @@
+"""The controller, not the review job, posts a Forgejo verdict comment when it
+has its own credential: the job token then needs no issue write, which on
+Forgejo would also open the label routes a job could use to take a hold off."""
+import os
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from shantytown import cli, config, ephemeral as eph, job_forgejo_auth as auth
+
+JOB_TOKEN = "synthetic-job-token"
+CONTROLLER_TOKEN = "synthetic-controller-review-token"
+HEAD = "d" * 40
+
+
+def _cfg(ref="file:/example/controller-review", env=None):
+    return SimpleNamespace(ephemeral=SimpleNamespace(forge_review_token_ref=ref),
+                           env=env or {"SHANTY_FORGE_URL": "https://forge.example"})
+
+
+def _job(root, name="eph-review-abc123", **extra):
+    rec = {**dict(name=name, job="review", state=eph.DONE, forge="forgejo",
+                  repo="example/project", pr=7, item="it-1", spawned_at=1.0), **extra}
+    eph.write(root, rec)
+    return rec
+
+
+class Forge:
+    """A Forgejo issue-comment API that remembers what it was sent."""
+
+    def __init__(self, fail=None, altered=False):
+        self.calls, self.fail, self.altered = [], fail, altered
+
+    def __call__(self, path, body=None, **kwargs):
+        self.calls.append((path, body))
+        if self.fail:
+            raise self.fail
+        if body is not None:
+            self.body = body["body"]
+            return {"id": 41, "html_url": "https://forge.example/example/project/pulls/7#issuecomment-41"}
+        assert path == "repos/example/project/issues/comments/41"
+        return {"id": 41, "body": self.body + ("x" if self.altered else "")}
+
+
+@pytest.fixture
+def quiet_items(monkeypatch):
+    notes = []
+    monkeypatch.setattr(cli, "_spawn_item_comment",
+                        lambda a, actor=None: lambda item, body: notes.append((actor, item, body)))
+    return notes
+
+
+# --- configuration ------------------------------------------------------------
+
+def test_the_controller_reference_is_unset_by_default(tmp_path):
+    assert config._ephemeral(tmp_path, {}).forge_review_token_ref is None
+    assert config.Ephemeral().forge_review_token_ref is None
+
+
+@pytest.mark.parametrize("ref", ["secret:EXAMPLE_REVIEW", "file:/example/review-token"])
+def test_the_controller_reference_accepts_file_and_secret(tmp_path, ref):
+    assert config._ephemeral(tmp_path, {"forge_review_token_ref": ref}).forge_review_token_ref == ref
+
+
+def test_the_controller_reference_refuses_the_environment(tmp_path):
+    # Every job the controller launches inherits its environment.
+    with pytest.raises(config.ConfigError, match="never env:"):
+        config._ephemeral(tmp_path, {"forge_review_token_ref": "env:EXAMPLE_REVIEW"})
+
+
+def test_the_controller_reference_refuses_a_literal_or_the_job_reference(tmp_path):
+    with pytest.raises(config.ConfigError, match="reference, never a value"):
+        config._ephemeral(tmp_path, {"forge_review_token_ref": "a-literal-token"})
+    with pytest.raises(config.ConfigError, match="must differ"):
+        config._ephemeral(tmp_path, {"forge_token_ref": "secret:SAME",
+                                     "forge_review_token_ref": "secret:SAME"})
+
+
+def test_only_a_forgejo_job_with_the_reference_is_routed_to_the_controller():
+    policy = SimpleNamespace(forge_review_token_ref="secret:EXAMPLE_REVIEW")
+    assert cli._spawn_controller_posts_review({"forge": "forgejo"}, policy)
+    assert not cli._spawn_controller_posts_review({"forge": "github"}, policy)
+    assert not cli._spawn_controller_posts_review(
+        {"forge": "forgejo"}, SimpleNamespace(forge_review_token_ref=None))
+
+
+# --- the job never holds the controller credential ----------------------------
+
+def test_the_job_environment_lacks_the_controller_credential(tmp_path, monkeypatch):
+    job_file = tmp_path / "job-token"
+    job_file.write_text(JOB_TOKEN + "\n")
+    controller_file = tmp_path / "controller-token"
+    controller_file.write_text(CONTROLLER_TOKEN + "\n")
+    tmp_path.joinpath("shantytown.toml").write_text(
+        '[env]\nSHANTY_FORGE_URL = "https://forge.example"\n[ephemeral]\n'
+        f'forge_token_ref = "file:{job_file}"\nforge_review_token_ref = "file:{controller_file}"\n')
+    rec = dict(name="eph-review-abc123", repo="example/project", workspace=str(tmp_path))
+
+    def run(argv, **kwargs):
+        assert argv[0] == "git", "only the job reference may be resolved"
+        return SimpleNamespace(returncode=0, stdout="git@forge.example:example/project.git")
+    # Even a controller that holds the review token in its own environment
+    # hands a job none of it.
+    inherited = {"SHANTY_FORGE_TOKEN": CONTROLLER_TOKEN, "PATH": os.environ.get("PATH", "")}
+    env = auth.environment(tmp_path, rec, environ=inherited, run=run)
+    assert env["SHANTY_FORGE_TOKEN"] == JOB_TOKEN
+    assert all(CONTROLLER_TOKEN not in value for value in env.values())
+    launch = auth.wrap(SimpleNamespace(name=rec["name"]), "/usr/bin/example-harness", tmp_path)
+    assert CONTROLLER_TOKEN not in launch and str(controller_file) not in launch
+
+
+def test_the_controller_request_uses_only_the_controller_credential(tmp_path):
+    seen = []
+
+    def resolve(ref, **kwargs):
+        seen.append(ref)
+        return CONTROLLER_TOKEN + "\n"
+    env = cli._spawn_review_comment_environment(
+        _cfg(), tmp_path, resolve=resolve,
+        environ={"SHANTY_FORGE_TOKEN": JOB_TOKEN, "SHANTY_FORGE_TOKEN_FILE": "/job/token",
+                 "SHANTY_FORGE_AUTH_ERROR": "1", "SHANTY_FORGE_HOST_ALIASES": "alias.example"})
+    assert seen == ["file:/example/controller-review"]
+    assert env == {"SHANTY_FORGE_URL": "https://forge.example",
+                   "SHANTY_FORGE_HOST_ALIASES": "alias.example",
+                   "SHANTY_FORGE_TOKEN": CONTROLLER_TOKEN}
+
+
+# --- queue in the job, post in the controller ---------------------------------
+
+def test_the_job_queues_and_the_controller_posts_the_same_body(tmp_path, quiet_items):
+    rec = _job(tmp_path)
+    url, note = cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1. sound")
+    assert (url, note) == ("", cli.REVIEW_COMMENT_QUEUED)
+    assert eph.read(tmp_path, rec["name"])["review_comment"]["state"] == "queued"
+    forge = Forge()
+    a = SimpleNamespace(root=tmp_path)
+    assert cli._spawn_post_queued_review_comments(a, _cfg(), request=forge) == []
+    expected = cli._public_review_body(rec, "approve", HEAD, "1. sound")
+    assert forge.calls[0] == ("repos/example/project/issues/7/comments", {"body": expected})
+    assert forge.body.startswith(f"APPROVE at head {HEAD}\n")
+    # The verdict reader accepts exactly this first line.
+    assert eph._VERDICT_COMMENT.fullmatch(forge.body.split("\n", 1)[0])
+    stored = eph.read(tmp_path, rec["name"])["review_comment"]
+    assert stored["state"] == "posted" and stored["id"] == 41 and stored["head"] == HEAD
+    assert "summary" not in stored
+    assert quiet_items == [(rec["name"], "it-1", "forge verdict comment posted "
+                            "https://forge.example/example/project/pulls/7#issuecomment-41 (read back); "
+                            + cli.REVIEW_COMMENT_QUEUED_APPROVE)]
+    # Posted once: the next pass sends nothing.
+    assert cli._spawn_post_queued_review_comments(a, _cfg(), request=forge) == []
+    assert len(forge.calls) == 2
+
+
+def test_an_unacknowledged_post_is_unknown_and_never_sent_again(tmp_path, quiet_items):
+    rec = _job(tmp_path)
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "request-changes", HEAD, "1. broken")
+    forge = Forge(fail=OSError("timed out"))
+    a = SimpleNamespace(root=tmp_path)
+    problems = cli._spawn_post_queued_review_comments(a, _cfg(), request=forge)
+    assert problems == [f"{rec['name']}: forge verdict comment acknowledgement UNKNOWN: OSError"]
+    assert eph.read(tmp_path, rec["name"])["review_comment"]["state"] == "unknown"
+    assert cli._spawn_post_queued_review_comments(a, _cfg(), request=forge) == []
+    assert len(forge.calls) == 1
+
+
+def test_a_read_back_that_differs_is_not_posted(tmp_path, quiet_items):
+    rec = _job(tmp_path)
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1. sound")
+    problems = cli._spawn_post_queued_review_comments(
+        SimpleNamespace(root=tmp_path), _cfg(), request=Forge(altered=True))
+    assert problems and "UNKNOWN: ValueError" in problems[0]
+    assert eph.read(tmp_path, rec["name"])["review_comment"]["state"] == "unknown"
+
+
+def test_an_unreadable_credential_sends_nothing_and_keeps_the_comment(tmp_path, quiet_items, monkeypatch):
+    rec = _job(tmp_path)
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1. sound")
+    monkeypatch.setattr(cli, "_gh_json", lambda *a, **k: pytest.fail("forge reached"))
+    problems = cli._spawn_post_queued_review_comments(
+        SimpleNamespace(root=tmp_path), _cfg(ref=f"file:{tmp_path / 'missing'}"))
+    assert len(problems) == 1 and "controller credential unavailable" in problems[0]
+    assert eph.read(tmp_path, rec["name"])["review_comment"]["state"] == "queued"
+    assert quiet_items == []
+
+
+def test_without_the_reference_the_controller_posts_nothing(tmp_path, quiet_items):
+    rec = _job(tmp_path)
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1. sound")
+    forge = Forge()
+    assert cli._spawn_post_queued_review_comments(
+        SimpleNamespace(root=tmp_path), _cfg(ref=None), request=forge) == []
+    assert forge.calls == []
+
+
+def test_a_second_report_does_not_queue_a_second_verdict(tmp_path, quiet_items):
+    rec = _job(tmp_path)
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1. sound")
+    cli._spawn_post_queued_review_comments(SimpleNamespace(root=tmp_path), _cfg(), request=Forge())
+    _url, note = cli._spawn_queue_review_comment(tmp_path, rec["name"], "request-changes", HEAD, "2.")
+    assert "already handed" in note
+    assert eph.read(tmp_path, rec["name"])["review_comment"]["state"] == "posted"
+
+
+def test_the_post_runs_in_the_controller_not_in_a_child_with_the_job_environment(tmp_path, quiet_items,
+                                                                                  monkeypatch):
+    """No subprocess is started to post: the request is made by this process,
+    the controller's reap pass, with the environment built for it."""
+    rec = _job(tmp_path)
+    cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1. sound")
+    token = tmp_path / "controller-token"
+    token.write_text(CONTROLLER_TOKEN)
+    used = []
+
+    def api(job, github, *, environ=None):
+        used.append(environ)
+        return Forge()
+    monkeypatch.setattr("shantytown.forge_lifecycle.api", api)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("child process"))
+    monkeypatch.setenv("SHANTY_FORGE_TOKEN", JOB_TOKEN)
+    assert cli._spawn_post_queued_review_comments(
+        SimpleNamespace(root=tmp_path), _cfg(ref=f"file:{token}")) == []
+    assert used and used[0]["SHANTY_FORGE_TOKEN"] == CONTROLLER_TOKEN
+
+
+# --- the reap pass posts a verified verdict before any landing step -----------
+
+class Reap:
+    """One verified mailbox verdict through the controller's reap pass."""
+
+    def __init__(self, tmp_path, monkeypatch, verdict, *, token=True, forge=None):
+        from shantytown import job_launch, job_review
+        self.root, self.order, self.endings = tmp_path, [], []
+        ref = tmp_path / "controller-token"
+        if token:
+            ref.write_text(CONTROLLER_TOKEN)
+        self.forge = forge or Forge()
+        self.rec = _job(tmp_path, state=eph.LIVE, uid_binding={"uid": 1, "sha256": "s"})
+        self.result = {"verdict": verdict, "summary": "1. as found",
+                       "review": {"head": HEAD}, "item": None}
+        cfg = SimpleNamespace(ephemeral=SimpleNamespace(forge_review_token_ref=f"file:{ref}"),
+                              env={"SHANTY_FORGE_URL": "https://forge.example"})
+        monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (cfg.ephemeral, cfg))
+        monkeypatch.setattr(cli, "_panes", lambda _: SimpleNamespace(exists=lambda _: True))
+        monkeypatch.setattr(eph, "live", lambda _: [self.rec])
+        monkeypatch.setattr(eph, "reap", lambda *a, **kw: [])
+        monkeypatch.setattr(job_launch, "poll", lambda *a: {})
+        monkeypatch.setattr(job_launch, "load", lambda name: ({"uid": 1}, "s"))
+        monkeypatch.setattr(job_review, "confirmed", lambda spec, result: True)
+        monkeypatch.setattr(eph, "apply_mailbox", lambda *a: (self.result, None))
+        monkeypatch.setattr(cli, "_spawn_end", lambda *a, **kw: self.endings.append(a))
+
+        def api(job, github, *, environ=None):
+            assert environ["SHANTY_FORGE_TOKEN"] == CONTROLLER_TOKEN
+            def send(path, body=None):
+                self.order.append("comment")
+                return self.forge(path, body)
+            return send
+        monkeypatch.setattr("shantytown.forge_lifecycle.api", api)
+
+        def step(name, value):
+            def run(*a, **k):
+                self.order.append(name)
+                return value
+            monkeypatch.setattr(cli, name, run)
+        step("_spawn_clear_own_changes", ([], ""))
+        step("_spawn_release_own_hold", ([], ""))
+        step("_spawn_auto_merge", ("armed", "auto-merge armed (read back)"))
+        step("_spawn_request_changes", ([], ""))
+
+    def run(self):
+        cli._spawn_reap(SimpleNamespace(root=self.root, dry_run=False), quiet=True)
+        (ending,) = self.endings
+        return ending
+
+
+def test_a_verified_approve_is_posted_before_the_landing_and_without_its_receipt(
+        tmp_path, monkeypatch, quiet_items):
+    reap = Reap(tmp_path, monkeypatch, "approve")
+    ending = reap.run()
+    # The comment exists before any landing step reads the PR.
+    assert reap.order == ["comment", "comment", "_spawn_clear_own_changes",
+                          "_spawn_release_own_hold", "_spawn_auto_merge"]
+    # The public body is the report as the job gave it, never the landing notes.
+    assert reap.forge.body == cli._public_review_body(reap.rec, "approve", HEAD, "1. as found")
+    assert "auto-merge" not in reap.forge.body
+    assert ending[2] == "approve" and "auto-merge armed" in ending[3]
+    assert "forge verdict comment posted" in ending[3]
+    assert eph.read(tmp_path, reap.rec["name"])["review_comment"]["state"] == "posted"
+
+
+@pytest.mark.parametrize("failure", ["credential", "unacknowledged"])
+def test_an_approve_whose_comment_is_not_posted_runs_no_landing_step(
+        tmp_path, monkeypatch, quiet_items, failure):
+    reap = Reap(tmp_path, monkeypatch, "approve", token=failure != "credential",
+                forge=Forge(fail=OSError("timed out")) if failure == "unacknowledged" else None)
+    ending = reap.run()
+    assert not {"_spawn_clear_own_changes", "_spawn_release_own_hold",
+                "_spawn_auto_merge"} & set(reap.order)
+    assert cli.REVIEW_COMMENT_LANDING_HELD in ending[3]
+    stored = eph.read(tmp_path, reap.rec["name"])
+    assert stored["landing"]["state"] == "unproved"
+    assert stored["review_comment"]["state"] == ("queued" if failure == "credential" else "unknown")
+    # Sent once at most, even with the pass's own queue drain after it.
+    assert reap.order.count("comment") == (0 if failure == "credential" else 1)
+
+
+def test_a_forgejo_request_changes_not_posted_says_the_veto_is_unknown(
+        tmp_path, monkeypatch, quiet_items):
+    reap = Reap(tmp_path, monkeypatch, "request-changes", token=False)
+    ending = reap.run()
+    assert ending[2] == "request-changes"
+    assert cli.REVIEW_COMMENT_VETO_UNKNOWN in ending[3]
+    assert eph.read(tmp_path, reap.rec["name"])["review_comment"]["state"] == "queued"
+
+
+def test_a_posted_request_changes_relies_on_the_veto_without_a_warning(
+        tmp_path, monkeypatch, quiet_items):
+    reap = Reap(tmp_path, monkeypatch, "request-changes")
+    ending = reap.run()
+    assert reap.order[:2] == ["comment", "comment"]
+    assert reap.order.index("_spawn_request_changes") == 2
+    assert cli.REVIEW_COMMENT_VETO_UNKNOWN not in ending[3]
+    assert reap.forge.body.startswith(f"REQUEST CHANGES at head {HEAD}\n")
+
+
+# --- a pass that stopped mid-post, and the archive ---------------------------
+
+def _posting(root, at):
+    rec = _job(root)
+    eph.write(root, {**rec, "review_comment": {"state": "posting", "verdict": "approve",
+                                               "head": HEAD, "summary": "1.", "at": at}})
+    return rec
+
+
+def test_a_post_a_stopped_pass_left_is_unknown_on_the_item_and_never_resent(tmp_path, quiet_items):
+    rec = _posting(tmp_path, at=1000.0)
+    forge = Forge()
+    a = SimpleNamespace(root=tmp_path)
+    now = 1000.0 + cli.REVIEW_COMMENT_STALE_S + 1
+    problems = cli._spawn_post_queued_review_comments(a, _cfg(), request=forge, now=now)
+    assert problems and "a pass stopped while posting" in problems[0]
+    stored = eph.read(tmp_path, rec["name"])["review_comment"]
+    assert stored["state"] == "unknown" and stored["error"] == "interrupted"
+    assert "summary" not in stored
+    assert [n[1] for n in quiet_items] == ["it-1"] and "UNKNOWN" in quiet_items[0][2]
+    assert forge.calls == []
+    # Reported once: the next pass finds nothing left to judge.
+    assert cli._spawn_post_queued_review_comments(a, _cfg(), request=forge, now=now) == []
+
+
+def test_a_post_still_in_flight_is_left_alone(tmp_path, quiet_items):
+    rec = _posting(tmp_path, at=1000.0)
+    assert cli._spawn_post_queued_review_comments(
+        SimpleNamespace(root=tmp_path), _cfg(), request=Forge(), now=1010.0) == []
+    assert eph.read(tmp_path, rec["name"])["review_comment"]["state"] == "posting"
+    assert quiet_items == []
+
+
+@pytest.mark.parametrize("state", ["queued", "posting"])
+def test_an_unposted_verdict_is_reported_and_kept_hot_not_archived(tmp_path, monkeypatch, state):
+    from shantytown import ephemeral_archive as archive, terminal_verification
+    rec = _job(tmp_path, result={"verdict": "approve", "summary": "s", "at": 1.0},
+               review_comment={"state": state, "verdict": "approve", "head": HEAD, "summary": "s"})
+    monkeypatch.setattr(archive, "result_event_delivered", lambda root, name: True)
+    monkeypatch.setattr(terminal_verification, "finalized", lambda rec: True)
+    monkeypatch.setattr(eph, "_ended_trees", lambda rec: [])
+    now = 1.0 + archive.ARCHIVE_AFTER_S + 10
+    assert archive.keep_reason(tmp_path, eph.read(tmp_path, rec["name"]), now) == \
+        archive.VERDICT_COMMENT_PENDING
+    lines = archive.archive_pass(tmp_path, now)
+    assert lines == [f"ledger archive: kept 1 records hot, verdict comment not yet posted: {rec['name']}"]
+    assert archive.archived_path(tmp_path, rec["name"]) is None
+    # Once posted it archives as before.
+    eph.write(tmp_path, {**eph.read(tmp_path, rec["name"]),
+                         "review_comment": {"state": "posted", "verdict": "approve", "head": HEAD}})
+    assert archive.keep_reason(tmp_path, eph.read(tmp_path, rec["name"]), now) is None
+
+
+def test_a_missing_credential_still_puts_the_interrupted_note_on_the_item(tmp_path, quiet_items):
+    """The stale entry is now UNKNOWN, so no later pass reports it: the note
+    must reach the item even when the queued sends are skipped."""
+    stale = _posting(tmp_path, at=1000.0)
+    waiting = _job(tmp_path, name="eph-review-def456", item="it-2")
+    cli._spawn_queue_review_comment(tmp_path, waiting["name"], "approve", HEAD, "1. sound")
+    now = 1000.0 + cli.REVIEW_COMMENT_STALE_S + 1
+    problems = cli._spawn_post_queued_review_comments(
+        SimpleNamespace(root=tmp_path), _cfg(ref=f"file:{tmp_path / 'missing'}"), now=now)
+    assert any("a pass stopped while posting" in p for p in problems)
+    assert any("controller credential unavailable" in p for p in problems)
+    assert [(actor, item) for actor, item, _ in quiet_items] == [(stale["name"], "it-1")]
+    assert "UNKNOWN" in quiet_items[0][2]
+    assert eph.read(tmp_path, waiting["name"])["review_comment"]["state"] == "queued"
+
+
+@pytest.mark.parametrize("field, value, reason", [
+    ("job", "task", "not a review job"),
+    ("forge", "github", "not a Forgejo job"),
+    ("verdict", "merged", "unknown verdict"),
+])
+def test_the_drain_posts_only_a_review_verdict_on_forgejo(tmp_path, quiet_items, field, value, reason):
+    rec = _job(tmp_path, **({field: value} if field != "verdict" else {}))
+    cli._spawn_queue_review_comment(tmp_path, rec["name"],
+                                    value if field == "verdict" else "approve", HEAD, "1. sound")
+    forge = Forge()
+    problems = cli._spawn_post_queued_review_comments(
+        SimpleNamespace(root=tmp_path), _cfg(), request=forge)
+    assert forge.calls == []
+    assert len(problems) == 1 and reason in problems[0]
+    stored = eph.read(tmp_path, rec["name"])["review_comment"]
+    assert stored["state"] == "refused" and "summary" not in stored
+    # Reported once, never posted later.
+    assert cli._spawn_post_queued_review_comments(
+        SimpleNamespace(root=tmp_path), _cfg(), request=forge) == []
+    assert forge.calls == []
+
+
+def test_an_already_posted_entry_reports_posted_not_handed(tmp_path, quiet_items, monkeypatch):
+    rec = _job(tmp_path)
+    url = "https://forge.example/example/project/pulls/7#issuecomment-41"
+    eph.write(tmp_path, {**rec, "review_comment": {"state": "posted", "verdict": "approve",
+                                                   "head": HEAD, "id": 41, "url": url}})
+    monkeypatch.setattr(cli, "_spawn_review_comment_sender",
+                        lambda *a, **k: pytest.fail("nothing to send"))
+    a = SimpleNamespace(root=tmp_path)
+    assert cli._spawn_controller_review_comment(a, _cfg(), rec["name"], "approve", HEAD, "1.") == \
+        ("posted", f"forge verdict comment already posted {url}")
+    # A posted verdict for another head or verdict is not this one.
+    state, note = cli._spawn_controller_review_comment(a, _cfg(), rec["name"], "approve", "e" * 40, "1.")
+    assert state == "handed" and "already handed" in note and "posted" in note

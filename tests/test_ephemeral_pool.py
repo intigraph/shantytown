@@ -21,11 +21,15 @@ def test_a_runtime_pool_size_replaces_the_config_cap(store, monkeypatch, capsys)
     # At the config cap the second spawn queues ...
     assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2") == cli.OK
     assert "QUEUED" in capsys.readouterr().out and len(launched) == 1
-    # ... and after a resize to 2 the third launches straight away.
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    # ... and after a resize to 2 a job launches straight away. It is the one that
+    # waited: the third used to take the new slot and pass it.
     assert _st(root, "--pool", "size", "2") == cli.OK
     assert eph.pool_state(root)["size"] == 2
     assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-3") == cli.OK
-    assert len(launched) == 2
+    assert len(launched) == 1
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 2 and [t["item"] for t in eph.tickets(root)] == ["it-3"]
     assert _st(root, "--pool", "status") == cli.OK
     out = capsys.readouterr().out
     assert "pool: open; 2/2 slot(s) live (set by boss, config 1); 1 queued" in out

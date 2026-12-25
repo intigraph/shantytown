@@ -38,6 +38,7 @@ from .br import BrTracker, _failure_reason
 from . import operator_policy
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
+from .job_names import looks_like_job
 from .protocols import ExternalGateConflict, WorkItem
 from .inbox import MESSAGE_PREFIXES, NATIVE_INBOX_LIMIT, is_message, is_board_message, is_unworkable
 
@@ -127,7 +128,7 @@ class SdTracker(BrTracker):
     def terminal_restore(self, prepared):
         row = prepared['before']
         if (not isinstance(row.get('assignee'), str)
-                or not row['assignee'].startswith('eph-')
+                or not looks_like_job(row['assignee'])
                 or type(row.get('revision')) is not int):
             raise ValueError('terminal ownership CAS precondition unknown')
         self.update(row['id'], assignee=prepared['owner'],
@@ -360,6 +361,34 @@ class SdTracker(BrTracker):
             raise CloseConflict(item_id)
         if result.returncode != 0:
             raise RuntimeError('fenced close outcome UNKNOWN; read back before retry')
+
+    def job_status(self, item_id, *, revision, comment=None, closed_children=None, **fields):
+        """One guarded write of a job's own item: claim it, release it or close it.
+
+        `sd close` has no revision guard and would leave the claim to a second
+        write. Not update(): its capacity notice reads the owner's whole plate,
+        and giving an item back to its owner assigns no new work.
+        """
+        if type(revision) is not int or revision < 1 or set(fields) - {'status', 'assignee', 'external_ref'}:
+            raise ValueError('job status write requires an exact revision and known fields')
+        guard = []
+        if fields.get('status') == 'closed':
+            from .crew_velocity import valid_children
+            if not comment or not valid_children(item_id, closed_children):
+                raise ValueError('closing requires a comment and the exact closed children')
+            if self.close_fence_covers_children:
+                # A local store refuses this flag; only this host writes there.
+                guard = ['--if-closed-children=' + json.dumps(closed_children)]
+        result = self._bd_for(
+            item_id, 'update', item_id,
+            *(f"--{key.replace('_', '-')}={value}" for key, value in fields.items()),
+            f'--if-revision={revision}', *guard,
+            *(['--transition-comment=' + comment] if comment else []), '--json')
+        if result.returncode == 4:
+            from .br import UpdateConflict
+            raise UpdateConflict(dict(code='CONFLICT', message='item revision changed', details={}))
+        if result.returncode != 0:
+            raise RuntimeError(f'job status write refused or UNKNOWN (sd exit {result.returncode})')
 
     def release_stranded(self, row, comment, *, operator_stopped=False):
         """One CAS transaction includes its preservation comment; no fallback."""

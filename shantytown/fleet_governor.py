@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from .query_identity import context_map
 from dataclasses import asdict, dataclass, field, replace
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import hashlib
 import os
@@ -56,6 +56,10 @@ def _save_peer(path, snapshot, error):
 
 class AdmissionUnavailable(GovernorError):
     pass
+
+
+class AdmissionBusy(AdmissionUnavailable):
+    """Another launch holds the lock: the one refusal that waiting can clear."""
 
 
 @dataclass(frozen=True)
@@ -121,7 +125,7 @@ def _local_lock(root, holder=None):
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     handle.seek(0)
-                    raise AdmissionUnavailable(
+                    raise AdmissionBusy(
                         f'account admission busy ({held_by(handle.read(_LOCK_LINE_MAX))}); '
                         'retry after the current launch')
                 time.sleep(.05)
@@ -279,12 +283,30 @@ def admission_lock(root, host, peers, *, owner=None, local_required=False, hold_
     if busy:
         raw = next((line[len(b'holder '):].decode('utf-8', 'replace') for line in seen
                     if line.startswith(b'holder ')), None)
-        raise AdmissionUnavailable(f'account admission authority {owner} busy ({held_by(raw)}); '
-                                   'retry after the current launch')
+        raise AdmissionBusy(f'account admission authority {owner} busy ({held_by(raw)}); '
+                            'retry after the current launch')
     # Transport failure, a hung connection, or no working lock helper on the
     # owner: the owner is out of reach. Degrade to this host's own lock.
     with _local_lock(root, _holder_text(holder, host)):
         yield Admission(lock_host=host, owner=owner, unreachable=owner)
+
+
+@contextmanager
+def patient(make_lock, deadline):
+    """Enter `make_lock()`, trying again while it is busy, until `deadline`.
+
+    Every other refusal passes at once. Each try is a new lock with its own
+    hold time, so the wait never uses up the hold of a remote lock."""
+    while True:
+        with ExitStack() as stack:
+            try:
+                admission = stack.enter_context(make_lock())
+            except AdmissionBusy:
+                if time.monotonic() >= deadline:
+                    raise
+                continue
+            yield admission
+            return
 
 
 def _release(process, grace=3):
@@ -441,6 +463,7 @@ def snapshot(host, governors, agents, *, now=None, hosts=None, admission_owner=N
                                for j in ephemeral.live(root) if j.get('work_class') == 'dream']
         from . import peer_items
         value[peer_items.KEY] = peer_items.census_rows(root)
+        value[peer_items.REPORTS_KEY] = peer_items.census_reports(root, now=now)
         value['admission_lock_warning'] = admission_hold_warning(root)
     value['admission_owner'] = admission_owner or (host if not hosts or len(hosts) == 1 else None)
     return value

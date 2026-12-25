@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from . import config, disk, ephemeral as eph, event_cleanup, fleet_storage, item_status, session_budget, work_item
+from . import config, disk, ephemeral as eph, event_cleanup, fleet_storage, item_status, job_names, session_budget, work_item
 
 
 def require(condition, reason):
@@ -45,7 +45,7 @@ def _workspace_key(path, identity):
 
 def _records(root, skipped):
     for directory, filename in eph.ledger_entries(eph.ledger_dir(root), on_error=lambda reason: skipped.update([reason])):
-        if not filename or not filename.startswith(eph.PREFIX) or not filename.endswith('.json'):
+        if not filename or not job_names.is_record_file(filename):
             continue
         name = filename[:-5]
         try:
@@ -99,8 +99,7 @@ def _claims(root, builds, targets, *, report=True):
             matches.update(clones.get(owner, ()))
         workspace = row.get('workspace')
         extra = row.get('worktrees', [])
-        valid = (owner == name and eph.is_job_name(name, *config.EPHEMERAL_JOBS)
-                 and eph.is_job_name(name, row.get('job')) and isinstance(workspace, str)
+        valid = (owner == name and eph.record_is_job(row, *config.EPHEMERAL_JOBS) and isinstance(workspace, str)
                  and Path(workspace).is_absolute() and Path(workspace).name == name
                  and isinstance(extra, list))
         for tree in [row, *(extra if isinstance(extra, list) else [])]:

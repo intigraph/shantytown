@@ -152,7 +152,10 @@ class FilesRegistry:
         the card and the hooks cannot disagree. Preserves fields the tier does
         not own (pane).
         """
+        from .ephemeral import reserved_name_refusal
         from .harness_options import validate
+        if why := reserved_name_refusal(self.root.parent, agent.name):
+            raise ValueError(why)
         options = validate(agent.harness_options)
         self.root.mkdir(parents=True, exist_ok=True)
         p = self.root / f"{agent.name}.json"

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from shantytown import (ephemeral, gate_verdict, job_launch, job_mailbox,
-                        job_manifest, recruit_adapter, recruit_request)
+                        job_manifest, job_names, recruit_adapter, recruit_request)
 
 ISSUED = ["eph-review-a1b2c3", "eph-review-raptor", "eph-review-raptor-2"]
 REFUSED = ["eph-review-", "eph-review-RAPTOR", "eph-task-raptor", "eph-review-raptor-x",
@@ -47,14 +47,15 @@ def test_registered_principal_shape_accepts_list_names():
     assert not job_launch._NAME.fullmatch("eph-other-raptor")
 
 
-def test_no_hex_only_job_name_regex_remains():
-    """A new hex-only check would refuse list names again."""
-    hex_only = re.compile(r"eph-[a-z|()]+-\[0-9a-f\]\{6\}")
+def test_only_job_names_spells_out_the_shapes():
+    """A second hand-written pattern or prefix test misses a shape again."""
+    by_hand = re.compile(r"""eph-(?:\[a-z|\([a-z|]+\)-|[a-z]+-\[)|startswith\(['"]eph-['"]\)"""
+                         r"""|glob\(f?['"](?:agent-)?(?:eph-\*|\{(?:eph\.)?PREFIX)""")
     root = Path(ephemeral.__file__).parent
-    # incident_review/incident_task are fixed by intigraph/shantytown#1280.
-    allowed = {"ephemeral.py", "incident_review.py", "incident_task.py"}
+    # These two read REGISTERED slot names, which stay eph-<kind>-<hex>.
+    registered = {"job_launch.py", "job_manifest.py"}
     offenders = [p.name for p in root.glob("*.py")
-                 if p.name not in allowed and hex_only.search(p.read_text())]
+                 if p.name not in registered | {"job_names.py"} and by_hand.search(p.read_text())]
     assert offenders == []
 
 

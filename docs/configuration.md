@@ -701,6 +701,16 @@ on a [shared offload host](multi-host.md#single-job-offload-peer). This requires
 `max_agents = 1` (or `0` to disable launches). Runtime pool overrides cannot
 raise this limit. Other peers retain normal pool sizing and launch behavior.
 
+### Roles that may queue jobs
+
+`[ephemeral.spawn_roles]` names the crew roles that may start or queue a new job:
+`jobs` for task, review and triage, `apply` for apply jobs. Each is a list of
+`lead`, `worker`, `keeper` or `administrator`; a key left out keeps the default,
+the administrator and leads. A list replaces that default, so name `lead` in it to
+keep leads. A role admitted only by this setting may not pass any `--despite-*`
+override, `--after-report`, `--max-context-k` or the memory caps, and may not queue
+at P0. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
+
 ### Agent names
 
 `[ephemeral] names` is an optional ordered list of unique names matching
@@ -722,6 +732,32 @@ its identity, including completed and unreadable records, until retention remove
 it. Allocation and the ledger write share the existing spawn admission lock.
 The full `eph-<job>-<name>` identity remains in panes, inbox senders and comments.
 Explicit controller-bound identities retain their assigned names.
+
+#### Plain names
+
+`[ephemeral] plain_names = true` names every new job `<word>-<6 hex>`, for example
+`raptor-3f9a1c`, whatever its kind. The default is `false`.
+
+- The word and the token are both random. Nothing counts and nothing reads older
+  names, so hosts with separate records can launch at the same time. If this host
+  already uses a name (a record, a runtime home, a held name, a mini or a branch
+  `wt/<name>`), `st` draws again, at most 8 times, and then refuses the launch.
+- `names` may choose some of the built-in words shown above; without it, all 18
+  are used. Other words and an empty list are refused while the setting is on:
+  without a prefix, the built-in list is what tells a job from another name.
+- The name does not say the kind. The job's record does, and `st agent spawn
+  --list`, result lines, the job's own messages and its tmux window name show it
+  as a separate word (`UNKNOWN` when the record cannot be read). A check that
+  needs the kind and has no record gets no proof from a plain name.
+- A crew member cannot have a name of this shape, also while the setting is off:
+  `[crew.<name>]`, card writes and launches refuse it.
+- Older names stay valid, and jobs in flight keep theirs.
+
+Turn it on only when every tool that reads job names or `wt/<name>` branches
+knows this shape too. Each host sets it for itself, and setting it back to
+`false` is the way back: new jobs then get the older names at once. An `st`
+version from before this setting does not recognise a plain name as a job, so
+let those jobs end before you install one.
 
 ### Release bot authors
 
@@ -745,6 +781,38 @@ Codex ephemeral launches disable shell snapshots to prevent environment capture.
 Any job token is readable by the job: pair it with branch protection so it can open
 PRs without pushing the default branch. Configure and verify that protection before
 enabling the reference.
+
+`[ephemeral] forge_review_token_ref` optionally names a second credential, the
+controller's own, for a review job's Forgejo verdict comment. It is unset by
+default, and then the review job posts the comment with its own token, as before.
+When it is set, a Forgejo review job posts nothing. The controller posts the
+comment with this credential and reads it back. For a verified verdict in the
+job's mailbox, the reap pass (`st fleet tend`) posts it before any landing step,
+using the summary as the job reported it, without the landing notes. A report
+that runs in the job's own process leaves the verdict on the job's record for
+the next reap pass instead. A verdict that is not posted first runs no landing
+step: an APPROVE waits for a lead, even after a later pass posts it, and a
+REQUEST CHANGES says `veto UNKNOWN until posted` on the item, because on Forgejo
+the comment is the veto. The body is the same as before:
+`APPROVE|REQUEST CHANGES at head <sha>`, the findings, then `Independent review by
+st.`. Its login must be one the verdict readers count as inside the repository.
+The job token then needs only read access to issues. On Forgejo, issue write also
+allows adding and removing labels, so a job holding it could take a hold label
+off a pull request. The reference is resolved only in the controller and is never
+put in a job's environment, files or argv. `env:` references are refused,
+because jobs inherit the controller's environment, and so is the same reference
+as `forge_token_ref`. A sent request that is not acknowledged is recorded as
+`acknowledgement UNKNOWN` and is never sent again. A credential that cannot be
+read sends nothing and leaves the comment queued. A post that a stopped pass
+left half done is reported `acknowledgement UNKNOWN` on the item after 15
+minutes and is never sent again; that note reaches the item even when the
+credential cannot be read. The controller posts a queued entry only for a review
+job on Forgejo with an `approve` or `request-changes` verdict, because the job's
+user can write its own record; any other entry is marked `refused`, reported
+once and never posted. A finished record whose comment is still
+queued stays out of the ledger archive, and each archive pass names it. On a host where jobs run as
+the controller's own user, the job can still read the credential's file or
+secret command: there this stops mistakes, not a job that looks for it.
 
 `[ephemeral] task_publish_first` defaults to `true`. Task jobs push their own
 branch after their first committed focused validation passes, preserve unfinished
@@ -1162,6 +1230,21 @@ Forge and item reads share a 90-second budget per pass. With the writer's
 30-second limit that fits between a 12-minute tend interval and the consumer's
 15-minute expiry, leaving a minute for variation in the work before the census.
 Spending the budget makes the census incomplete and marks no item unverified.
+
+A ready-items read that the tracker refuses with `reason=proof_budget` is read
+again after 5 seconds, at most twice, inside the same budget. A third refusal,
+a refusal with no time left for the wait, and any other error make the census
+incomplete.
+
+A pass held by a busy launch admission still reads one velocity census, with
+its own 90-second budget, after the held duty census has decided the pass's
+result. Its reads start only after the launch was refused, so they cannot
+delay or refuse a launch, and a failed or slow read never changes the pass's
+exit status. It is read-only: it never sends the stale-ready close, whatever
+`close_stale` says. A failure logs one line naming a fixed stage (`setup`,
+`lanes`, `ready`, `leads`, `idle`, `repositories`, `stale`, `assembly`) and a
+reason (`timeout`, `partial`, `unreadable`, `malformed`, `invalid`, `error`),
+with no exception text. A urllib connect timeout counts as `timeout`.
 
 A merge into `main` does not change, so each proven merge commit is kept in
 `velocity/merged-prs.json` under the state root and read again after 7 to 13
