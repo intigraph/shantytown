@@ -388,3 +388,16 @@ def test_repo_pr_refuses_when_the_job_record_is_unreadable(tmp_path, monkeypatch
     monkeypatch.setattr(pr_preflight, "run", lambda *a, **k: pytest.fail("opened a PR"))
     assert pr_preflight.command(SimpleNamespace(create=True, root=tmp_path)) == 2
     assert "must be held" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["eph-test", "someone", ""])
+def test_repo_pr_by_a_caller_that_is_no_job_is_unchanged(tmp_path, monkeypatch, name):
+    """Only a real job has a record; any other caller opened its PR before --hold existed."""
+    seen = []
+    monkeypatch.setenv("SHANTY_AGENT", name)
+    monkeypatch.setattr(pr_preflight, "run", lambda *a, **k: seen.append(k) or {})
+    args = SimpleNamespace(body_file=None, dispositions_file=None, checkout=tmp_path, repository="o/n",
+                           base="main", bead="it-1", title="t", bead_family=[], create=True,
+                           draft=False, dry_run=False, root=tmp_path)
+    assert pr_preflight.command(args) == 0
+    assert len(seen) == 1 and "hold" not in seen[0]

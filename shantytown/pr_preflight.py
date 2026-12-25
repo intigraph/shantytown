@@ -1104,10 +1104,12 @@ def read_dispositions(path):
 
 def _job_hold(args):
     """Whether the calling job was launched with --hold, from its own record."""
-    name = os.environ.get("SHANTY_AGENT", "")
-    if not args.create or not name.startswith("eph-") or getattr(args, "root", None) is None:
-        return False
     from . import ephemeral as eph, pr_hold
+    name = os.environ.get("SHANTY_AGENT", "")
+    # The ledger's own name rule, not the "eph-" prefix: the ledger refuses a name
+    # no job can have, and that refusal once read as an unreadable job record.
+    if not args.create or not eph.is_ephemeral_name(name) or getattr(args, "root", None) is None:
+        return False
     try:
         return pr_hold.wanted(eph.read(args.root, name))
     except (eph.Refused, OSError, ValueError) as error:
