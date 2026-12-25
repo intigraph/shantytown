@@ -1997,3 +1997,62 @@ def test_only_an_idle_ending_without_a_pr_adds_the_kept_line(source, monkeypatch
     # A lost create reply may have left a PR: never claim there is none.
     lost = {**idle, 'branch_checkpoint': {**idle['branch_checkpoint'], 'pr': 'unknown'}}
     assert '(pushed, PR state UNKNOWN)' in eph.work_kept(lost)
+
+
+def _branch_push(pushed):
+    def push(record, at, **kwargs):
+        pushed.append(at)
+        return {'repo': record['repo'], 'branch': f"wt/{record['name']}", 'head': at,
+                'verified': True, 'pr': None, 'branch_only': True}
+    return push
+
+
+@pytest.mark.parametrize('subject', ['fix(module): finish the change', 'Finish the change'])
+def test_no_pr_done_ending_pushes_the_branch_only_and_opens_no_pr(source, monkeypatch, subject):
+    """A job spawned with --no-pr ended DONE and the end publication opened a PR
+    anyway; a non-conventional head subject must not refuse its branch push."""
+    from shantytown import job_evidence, task_publication
+    root, ws, rec = source
+    rec['no_pr'] = True
+    eph.write(root, rec)
+    (ws / 'module.py').write_text('finished\n')
+    git(ws, 'commit', '-qam', subject)
+    head = git(ws, 'rev-parse', 'HEAD')
+    monkeypatch.setattr(checkpoint.preflight, 'run', lambda *a, **k: pytest.fail('opened a PR'))
+    monkeypatch.setattr(task_publication, 'publish', lambda *a, **k: pytest.fail('PR push'))
+    pushed = []
+    monkeypatch.setattr(checkpoint, 'push_branch', _branch_push(pushed))
+    note = checkpoint.preserve(root, rec, api=lambda *a, **k: pytest.fail('PR API'),
+                               verdict='done', summary=SUMMARY)
+    branch = f"wt/{rec['name']}"
+    assert pushed == [head]
+    assert note == f"end publication: pushed branch only: {branch} at {head}; no PR (--no-pr)"
+    saved = eph.read(root, rec['name'])
+    assert saved['end_publication'] == {'state': 'pushed', 'head': head, 'branch': branch,
+                                        'branch_only': True}
+    assert not saved.get('pr') and 'publication_binding' not in saved
+    saved['result'] = {'verdict': 'done'}
+    assert f"Branch only: {branch}. SHA: {head}." in job_evidence.summary(saved, 'run-1')
+
+
+def test_without_no_pr_a_done_ending_still_opens_its_pr(source, monkeypatch):
+    """The control: the same DONE ending without --no-pr reaches PR creation."""
+    _, ws, rec = source
+    (ws / 'module.py').write_text('finished\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    head = git(ws, 'rev-parse', 'HEAD')
+    pushed, created = [], []
+    monkeypatch.setattr(checkpoint, 'push_branch', _branch_push(pushed))
+
+    class Created(Exception):
+        pass
+
+    def run(*args, **kwargs):
+        created.append(kwargs.get('create'))
+        raise Created
+    monkeypatch.setattr(checkpoint.preflight, 'run', run)
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, values:
+                        (dict(values), True, []))
+    with pytest.raises(Created):
+        checkpoint.publish(rec, head, api=lambda *a, **k: [], verdict='done', summary=SUMMARY)
+    assert pushed == [head] and created == [True]

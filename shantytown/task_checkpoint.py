@@ -585,6 +585,11 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     """
     from . import read_only_job, task_publication
     read_only_job.refuse_publication(rec)
+    if rec.get('no_pr') and not rec.get('pr'):
+        # --no-pr covered launch only, so a DONE ending of a job told to push
+        # its branch and open no PR still opened one. The DONE title gate is
+        # skipped too: no PR carries that title, so it cannot refuse the push.
+        return push_branch(rec, head, api=api, git=git)
     final = verdict == 'done'
     if final:
         try:
@@ -762,6 +767,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
                 # Unfinished: the branch is the checkpoint, named in the ending's
                 # item comment; no pull request exists for it (aegis-b3d9).
                 outcome = {'state': 'pushed', 'head': head, 'branch': receipt['branch']}
+                if rec.get('no_pr'):
+                    outcome['branch_only'] = True
             if receipt.get('final'):
                 outcome['final'] = True
             if receipt.get('draft_kept'):
@@ -790,6 +797,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
     warning = _save(root, rec, publication_items=(publication_items or {}) if final else None)
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
+    if outcome.get('branch_only'):
+        where = f" branch only: {outcome['branch']} at {outcome['head']}; no PR (--no-pr)"
     if outcome['state'] == 'pushed' and outcome.get('pr'):
         where = f" {outcome['branch']} at {head}; PR #{outcome['pr']} head unchanged"
     if outcome['state'] == 'local':
