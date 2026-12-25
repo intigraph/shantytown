@@ -87,25 +87,42 @@ in the harness itself, not in the brief:
   stages and only that UID can read; `st` does not write them. That UID is
   expected to have no sudo.
 
-**These rules are a speed bump, not the boundary.** A pattern cannot see every
-spelling of a command: a script file, a variable, a string built at run time.
-The boundary is the host's sudoers. A host whose login user has passwordless
-sudo (a `NOPASSWD` rule, for example in a drop-in under `/etc/sudoers.d/`)
-gives root to any command that gets past these rules.
+**These deny rules are a seat belt, not a wall.** A pattern cannot see every
+spelling of a command: `bash -c` with a string built at run time, a script
+file, a variable, another program. **The wall is a job user that has no
+passwordless root.** While the user that jobs run as has it (a `NOPASSWD` rule,
+for example in a drop-in under `/etc/sudoers.d/`), any command that gets past
+these rules runs as root.
 
-`st` therefore probes each host once with `sudo -n true` (`-n` never prompts
-for a password and `true` does nothing; nothing else is run as root), records
-the answer in `ephemeral/host-root.json` under the shanty root, and
-`st agent spawn --list` shows it on its last line: `host root: GIVEN` where
-the probe succeeded, `not given` where sudo needs a password or is absent, and
-`UNKNOWN` where the probe did not answer (asked again next time). A recorded
-answer is probed again once it is a day old, so a sudoers change shows within a
-day; delete the file to see it at once. A cached sudo password
-also makes the probe succeed, and is reported the same way: for its lifetime,
-that host does give root.
+Until a host has that wall, `st` shows it. When `st` launches a job, it runs
+`sudo -n true` itself as the user that attended jobs run as (`-n` never prompts
+for a password and `true` does nothing; nothing else is run as root). It
+records the answer with the host and the time in `ephemeral/host-root.json`
+under the shanty root. `st agent spawn --list` and `st agent spawn --pool
+status` then show one line:
 
-The job's start text says, in one line, that root is refused and that a brief
-needing it must be re-spawned with the flag. Only the administrator can grant
+| Answer | Line |
+|---|---|
+| yes, `sudo -n true` succeeds | `this host gives jobs root` |
+| the check gave no answer, or was not made yet | `root for jobs: UNKNOWN` |
+| no, sudo asks for a password or does not admit the user | no line |
+
+A check that cannot be run is UNKNOWN, never "no". That includes a host where
+`st` finds no `sudo`, and a `sudo` that fails for a reason of its own. The
+check is not repeated at every launch: yes and no are kept for a day, UNKNOWN
+for an hour, and the next launch after that checks again. A "no" older than a
+day shows as UNKNOWN until then. To check at once after a sudoers change, delete
+the file; the next launch checks. A cached sudo password also makes the check
+succeed: for its lifetime, that host does give root.
+
+A job never runs the check. It cannot launch jobs, and the two status commands
+only read the record. Launches under a protected job UID do not run it either,
+because it would not describe that user.
+
+The job's start text says that root is refused and that a brief needing it must
+be re-spawned with the flag. It also says what to do when a root command is
+refused: stop that step and report it, and look for no other way to run it (no
+`bash -c`, no script, no other program). Only the administrator can grant
 root, at spawn: `--allow-root REASON` drops these denies for that one job. The
 check runs before any capacity or lane wait, so a lead's spawn that would have
 queued is refused instead of becoming a ticket that carries the flag. The

@@ -2655,6 +2655,7 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
     if ttl:
         late = [t for t in queued if now - (t.get("enqueued_at") or now) > ttl * 60]
         lines.append(f"queue TTL {ttl}m: {len(late)} ticket(s) past it")
+    lines += host_root_lines(root, now)
     return lines + render(retained, now, recent=0) + render_tickets(queued, now)
 
 
@@ -2755,11 +2756,11 @@ _TASK_DENY = ["Bash(gh pr merge:*)", "Bash(gh pr review:*)", "Bash(gh api:*)"]
 #: match `sudo` or `sum`. Only --allow-root, set by the administrator at spawn,
 #: drops them (allow_root on the record); no brief text reaches that field.
 #:
-#: These are a SPEED BUMP, not the boundary. A pattern cannot see every way a
-#: shell can spell a command (a script file, a variable, a split string), so
-#: the boundary is the host's sudoers: a host whose login user has passwordless
-#: sudo gives root to anything that gets past these rules. host_root() probes
-#: that once per host and `st agent spawn --list` shows it.
+#: These are a SEAT BELT, not a wall. A pattern cannot see every way a shell
+#: can spell a command (a script file, a variable, a split string). The wall is
+#: a job user that has no passwordless root: while the user has it, anything
+#: that gets past these rules is root. check_host_root() asks that at spawn, and
+#: `st agent spawn --list` and `--pool status` show it until the answer is no.
 _ROOT_PATHS = {"sudo": ("sudo", "/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo",
                         "/opt/homebrew/bin/sudo"),
                "su": ("su", "/usr/bin/su", "/bin/su"),
@@ -2807,6 +2808,10 @@ CODEX_ROOT_FORBID = tuple(
 ROOT_REFUSED = ("Root is refused: this job's harness denies sudo, su, doas and osascript with "
                 "administrator privileges; a brief that needs root must be re-spawned by the "
                 "administrator with --allow-root REASON.\n")
+#: Told only "refused", a job looks for another spelling, and the deny rules
+#: cannot see all of them. The next step has to be named: stop and report.
+ROOT_STOP = ("When a root command is refused, stop that step and report it. Look for no other way "
+             "to run it: no `bash -c`, no script, no other program.\n")
 
 
 def root_denied(rec: dict) -> bool:
@@ -2822,68 +2827,97 @@ def host_root_path(root) -> Path:
     return ledger_dir(root) / "host-root.json"
 
 
+#: What sudo says when it answered and the answer is no. Any other failure (no
+#: setuid bit, "no new privileges", a broken sudoers file) says nothing about
+#: the job user, so it is UNKNOWN: read as "no" it would hide the warning.
+_SUDO_SAID_NO = re.compile(r"(password|authentication) is required|not in the sudoers file|"
+                           r"may not run sudo|is not allowed to (execute|run)", re.IGNORECASE)
+
+
 def probe_sudo() -> str:
     """`sudo -n true`, once: -n never prompts for a password and `true` does
     nothing, so the probe changes nothing even where it succeeds. Nothing
     else is ever run as root to find out."""
     exe = shutil.which("sudo")
     if not exe:
-        return "absent"
+        return "unknown"
     try:
-        done = subprocess.run([exe, "-n", "true"], stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=10)
+        done = subprocess.run([exe, "-n", "true"], stdin=subprocess.DEVNULL, text=True,
+                              errors="replace", capture_output=True, timeout=10,
+                              env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.SubprocessError):
         return "unknown"
-    return "passwordless" if done.returncode == 0 else "password"
+    if done.returncode == 0:
+        return "passwordless"
+    return "password" if _SUDO_SAID_NO.search(done.stderr or "") else "unknown"
 
 
 _probe_sudo = probe_sudo   # the test suite replaces this one: it never runs sudo
-HOST_ROOT_STATES = ("passwordless", "password", "absent")
-#: A recorded answer is probed again after this long. Kept forever, a host
-#: whose sudoers later gained NOPASSWD went on showing "not given".
-HOST_ROOT_TTL_S = 24 * 3600
+#: Each answer is checked again after this long. Kept forever, a host whose
+#: sudoers later gained NOPASSWD went on showing "not given". UNKNOWN is asked
+#: again sooner, but not at every spawn: a check that hangs costs 10 seconds.
+HOST_ROOT_TTL_S = {"passwordless": 24 * 3600, "password": 24 * 3600, "unknown": 3600}
 
 
-def host_root(root, *, now: float, probe: Callable[[], str] | None = None) -> dict:
-    """Would this host give a job root? Probed once per host and recorded.
-
-    An UNKNOWN probe is not recorded, so the next --list asks again. A record
-    older than HOST_ROOT_TTL_S (or dated in the future) is probed again, so a
-    sudoers change is seen within a day; delete the file to see it at once."""
-    path = host_root_path(root)
+def read_host_root(root) -> dict | None:
+    """This host's recorded answer, or None. Runs nothing, so a job may call it."""
+    from .host_identity import physical_hostname
     try:
-        state = json.loads(path.read_text())
-        when = state.get("probed_at") if isinstance(state, dict) else None
-        if (state.get("sudo") in HOST_ROOT_STATES and isinstance(when, (int, float))
-                and 0 <= now - when < HOST_ROOT_TTL_S):
-            return state
+        state = json.loads(host_root_path(root).read_text())
+        host = physical_hostname()
     except (OSError, ValueError):
-        pass
-    result = (probe or _probe_sudo)()
-    state = {"sudo": result if result in HOST_ROOT_STATES else "unknown", "probed_at": now}
-    if state["sudo"] != "unknown":
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
-        os.replace(tmp, path)
+        return None
+    if (not isinstance(state, dict) or state.get("sudo") not in HOST_ROOT_TTL_S
+            or not isinstance(state.get("probed_at"), (int, float))
+            or state.get("host") != host):
+        return None
     return state
 
 
-def render_host_root(state: dict, now: float) -> str:
-    when = state.get("probed_at")
-    age = f", probed {int((now - when) // 3600)}h ago" if isinstance(when, (int, float)) else ""
-    sudo = state.get("sudo")
-    if sudo == "passwordless":
-        return ("host root: GIVEN. `sudo -n true` succeeds here" + age + ": any job "
-                "command that gets past its harness deny rules runs as root, and a job "
-                "spawned with --allow-root has root. The boundary is this host's sudoers.")
-    if sudo == "password":
-        return ("host root: not given. sudo needs a password here" + age
-                + ": no job gets root, --allow-root included.")
-    if sudo == "absent":
-        return "host root: not given. No sudo on this host" + age + "."
-    return ("host root: UNKNOWN. The `sudo -n true` probe did not answer" + age
-            + "; treat this host as one that gives jobs root.")
+def _host_root_current(state: dict | None, now: float) -> bool:
+    return state is not None and 0 <= now - state["probed_at"] < HOST_ROOT_TTL_S[state["sudo"]]
+
+
+def check_host_root(root, *, now: float) -> None:
+    """At spawn: does the user that jobs run as have passwordless root?
+
+    Asked once per host, then recorded with the host and the time. Only the
+    process that launches a job asks. The probe used to run from `--list`, which
+    a job may call: that job then ran sudo on the host through st."""
+    if is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
+        return
+    if _host_root_current(read_host_root(root), now):
+        return
+    from .host_identity import physical_hostname
+    path = host_root_path(root)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        state = {"host": physical_hostname(), "sudo": _probe_sudo(), "probed_at": now}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+        os.replace(tmp, path)
+    except (OSError, ValueError) as error:
+        # The check informs people; a launch does not depend on it. Without a
+        # record the lists say UNKNOWN.
+        print(f"  host root check not recorded: {type(error).__name__}", file=sys.stderr)
+
+
+def host_root_lines(root, now: float) -> list[str]:
+    """The line for `--list` and `--pool status`; none while the answer is no.
+
+    A "no" that is due for another check is UNKNOWN, not silence. An old "yes"
+    stays: nothing has shown that the host changed."""
+    state = read_host_root(root)
+    if state is None:
+        return ["root for jobs: UNKNOWN (not checked on this host yet; the next job launch checks)"]
+    age = f"checked {max(0, int((now - state['probed_at']) // 3600))}h ago"
+    if state["sudo"] == "passwordless":
+        return [f"this host gives jobs root (`sudo -n true` succeeds, {age}): the deny rules in "
+                "a job's settings are only a seat belt"]
+    if state["sudo"] == "password" and _host_root_current(state, now):
+        return []
+    why = "the answer was no" if state["sudo"] == "password" else "`sudo -n true` gave no answer"
+    return [f"root for jobs: UNKNOWN ({why}, {age}; a job launch checks again)"]
 
 
 def _task_deny(rec: dict) -> list:
@@ -4418,7 +4452,7 @@ def _bounds_prompt(rec: dict) -> str:
         limits.append(f"at {deadline} UTC")
     if rec["max_turns"]:
         limits.append(f"after {rec['max_turns']} turns")
-    root = (ROOT_REFUSED if root_denied(rec) else
+    root = (ROOT_REFUSED + ROOT_STOP if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
     if not limits:
