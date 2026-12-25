@@ -3981,7 +3981,7 @@ def test_queue_expiry_drops_even_without_pool_capacity(tmp_path):
     claimed, notes = eph.claim_next(tmp_path, cap=0, now=NOW + 86400,
                                     item_state=lambda i: pytest.fail('expired first'))
     assert claimed is None and eph.tickets(tmp_path) == []
-    assert 'expired after 24h' in notes[0]
+    assert 'queue age limit: waited 24h without launching' in notes[0]
     assert eph.dropped(tmp_path, NOW + 86400)[0]['id'] == t['id']
 
 
@@ -4087,7 +4087,8 @@ def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
         if attempt > 1:
             assert _st(root, '--drain') == cli.OK
         ticket, = eph.tickets(root)
-        assert ticket['deadline'] == original['deadline']
+        # A launch that never started leaves no deadline on its ticket.
+        assert 'deadline' not in ticket
         assert ticket['id'] == original['id']
         assert ticket['attempts'] == attempt
         assert ticket['last_reason'] == f'busy {attempt}'
@@ -4096,7 +4097,7 @@ def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
     panes.behaviour.update(rc=cli.OK, delivered=True, during=None)
     assert _st(root, '--drain') == cli.OK
     rec, = eph.records(root)
-    assert rec['deadline'] == original['deadline']
+    assert rec['deadline'] > rec['spawned_at'] + 60
     assert rec['state'] == eph.LIVE and rec['ticket'] == original['id']
     assert not eph.tickets(root) and calls == ['run_begin']
 
@@ -6755,7 +6756,7 @@ def test_bound_haul_requeues_before_start(bound_store, wait):
     ticket, = eph.tickets(root)
     assert ticket["id"] == original["id"] and ticket["attempts"] == 2
     assert ticket["bound_members"] == ["it-a", "it-b"]
-    assert ticket["deadline"] == original["deadline"]
+    assert "deadline" not in ticket
     assert eph.task_holders(root, "it-a") and eph.task_holders(root, "it-b")
     assert not launched and not eph.records(root)
     assert all(call == ("show",) for call in sd.calls)

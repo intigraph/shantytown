@@ -4830,9 +4830,15 @@ target of zero local-only endings; fixtures alone cannot establish that result.
 
 Every new job has a deadline. The controller caps global, job-type and
 repository lifetimes at `[ephemeral].max_lifetime_minutes` (1–360, default 360).
-Zero requests the ceiling. A shorter broker limit still applies. Launch time
-counts and a requeued launch keeps its earlier absolute deadline. An expired
-ticket cannot launch. Zero `max_turns` disables the turn limit.
+Zero requests the ceiling. A shorter broker limit still applies. The lifetime
+starts when the job launches, not when its ticket is queued: a launch handed
+back to the queue before its agent started leaves no deadline on the ticket,
+so a ticket that waits behind a full pool still launches with a full
+lifetime. Waiting is bounded separately by the queue age limit (24 hours): a
+ticket queued that long is dropped with `queue age limit: waited 24h without
+launching`. A task's terminal verification window still ends its deadline,
+and a launch after that window is refused with `job deadline expired:
+terminal verification window ended ...`. Zero `max_turns` disables the turn limit.
 Existing jobs retain their recorded limits. Context limits,
 usage governor controls, dead-pane detection and unanswered approval detection
 remain active. Dream jobs retain their separate admission bounds.

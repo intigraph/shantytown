@@ -7790,7 +7790,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         else getattr(snapshot, "priority", None))
                 if ticket is not None:
                     # A crashed claimer or capacity wait can release this same ticket.
-                    eph.carry_deadline(ticket, rec)
+                    eph.carry_scope(ticket, rec)
                     eph.enqueue(a.root, ticket)
                 eph.write(a.root, rec)
                 expected_launch = json.loads(json.dumps(rec))
@@ -8524,7 +8524,7 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
                             not_before=getattr(over, "not_before", None))
     ticket["rank"] = rank
     if reservation is not None:
-        eph.carry_deadline(ticket, reservation)
+        eph.carry_scope(ticket, reservation)
     if getattr(a, "_auto_harness", False):
         ticket["auto_harness"] = True
     if getattr(a, "_automatic_pr", False):
