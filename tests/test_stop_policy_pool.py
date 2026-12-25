@@ -225,6 +225,15 @@ def test_an_unlaunchable_ticket_leaves_the_slot_free_without_a_pool_too(tmp_path
     assert v.block and "1 free ephemeral slot(s), after 0 queued ticket(s)" in v.reason
 
 
+def test_a_refused_ticket_for_either_harness_is_not_about_to_launch(tmp_path):
+    """The drain tried it: its other harness did not admit it either."""
+    _deployment(tmp_path)
+    _ticket(tmp_path, 1, harness="codex", auto_harness=True, account_wait=_wait("claude"))
+    assert sp.ephemeral_queued(tmp_path) == 0
+    _ticket(tmp_path, 2, harness="claude", auto_harness=True)   # not tried: codex may take it
+    assert sp.ephemeral_queued(tmp_path) == 1
+
+
 def test_a_job_started_after_the_account_wait_ends_it(tmp_path):
     _deployment(tmp_path)
     _ticket(tmp_path, 1, account_wait=_wait("claude", at=100.0))

@@ -131,6 +131,10 @@ def queue(root, jobs, policy, now) -> tuple[int, int, dict]:
             waiting[ALERT] += 1
         elif (t.get("not_before") or 0) > now:
             waiting[NOT_DUE] += 1
+        elif (t.get("account_wait") or {}).get("harness") in no_account:
+            # Tried itself. One that may use either harness was refused the other
+            # one too, by its priority, which the caps below do not show.
+            waiting[NO_ACCOUNT] += 1
         elif eph.route([dict(t, state=eph.QUEUED)], running, **routes):
             launchable += 1
         elif full:
