@@ -2731,8 +2731,8 @@ lines add nothing, and a message carried into a resumed session's transcript
 counts once, in the oldest file that holds it. `usage.counting_version` names
 the counting: `2` is once per message. A record without the field was written by
 the earlier line sum, which counted one message once per block (about 1.4x to
-2.9x on the Mac's job records, median 1.9x). Old records are not rewritten, so a
-reader that compares or sums Claude totals must check the field.
+2.9x on the Mac's job records, median 1.9x). Capture never rewrites an old
+record, so a reader that compares or sums Claude totals must check the field.
 A line naming only the request id counts with the message whose line names
 both ids, in the same file or another file of the job.
 
@@ -2743,7 +2743,32 @@ Version 1 Claude totals are shown apart (`tokens_by_counting`,
 `tokens_earlier_counting`, `usage_by_counting`) and never averaged or summed
 with current ones; one factor cannot convert them.
 The stats `tokens` table records `counting_version` on each row it writes; a
-row written before the column has NULL, the line sum. Old rows are not rewritten.
+row written before the column has NULL, the line sum. `st agent stats` sums only
+rows of the current counting: an agent's earlier-counting rows are counted
+beside its totals (`+N earlier-counting rows not summed`) and one note line
+gives their number.
+
+### Recounting earlier records
+
+```bash
+python -m shantytown.job_usage recount --root <shanty root>          # dry run
+python -m shantytown.job_usage recount --root <shanty root> --apply
+```
+
+The command recounts, from their transcripts and with the installed counting,
+every ledger record (hot and archived) of an earlier counting and every stats
+`tokens` row still NULL. Without `--apply` it writes nothing: it prints each
+record's old and new total and the counts per outcome (`--json` for the data).
+With `--apply` a ledger record keeps its first totals under
+`usage.earlier_counting` (with their version and capture time), takes the
+current `counting_version` and the new totals, and gains `recounted_at`; a
+`tokens` row keeps its first totals in `earlier_input_toks` and
+`earlier_output_toks` and keeps its `updated` time. A record or row whose
+transcript is gone is skipped and counted (`no_transcript`), as is a job that no
+longer has every session file its first capture saw (`transcripts_changed`): a
+deleted file would recount low. A recounted record is of the current counting,
+so a second `--apply` changes nothing. Claude Code deletes its transcripts after
+`cleanupPeriodDays` (30 days by default), so a recount must run before then.
 
 ## Job-owned tool profiles and graph context
 

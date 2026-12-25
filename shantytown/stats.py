@@ -80,12 +80,87 @@ def _db(root: Path) -> sqlite3.Connection:
             pass
     # A row without it was counted by the line sum, which counted a Claude
     # message once per content block; a finished session's row is never
-    # recounted, so NULL keeps those rows distinguishable from version 2.
-    try:
-        conn.execute("ALTER TABLE tokens ADD COLUMN counting_version INTEGER")
-    except sqlite3.OperationalError:
-        pass
+    # recounted by capture, so NULL keeps those rows distinguishable from
+    # version 2. `recount_tokens` keeps such a row's first totals in the
+    # earlier_* columns when it recounts it.
+    for col in ("counting_version INTEGER", "earlier_input_toks INTEGER",
+                "earlier_output_toks INTEGER"):
+        try:
+            conn.execute(f"ALTER TABLE tokens ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass
     return conn
+
+
+# Readers sum only rows of the current counting. A NULL row is a line sum
+# (about 1.4x-2.9x high per Claude session), and adding it to version 2 rows
+# gives a number that is neither; it is counted and named instead.
+def _current_counting():
+    from .harness import USAGE_COUNTING_VERSION
+    return USAGE_COUNTING_VERSION
+
+
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+
+def _session_transcript(home: Path, session: str) -> Path | None:
+    """The one Claude transcript named after a session, or None (gone or ambiguous)."""
+    if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
+        return None
+    found = [p for p in (home / ".claude" / "projects").glob(f"*/{session}.jsonl") if p.is_file()]
+    return found[0] if len(found) == 1 else None
+
+
+def recount_tokens(root: Path, *, apply: bool = False, home: Path | None = None) -> dict:
+    """Recount tokens rows of an earlier counting from their transcripts.
+
+    Dry run unless ``apply``. A row whose transcript is gone is skipped and
+    counted. An applied row keeps its first totals in earlier_input_toks and
+    earlier_output_toks, takes the current counting_version and keeps its
+    ``updated`` time, so it stays in the window it was captured in. The UPDATE
+    matches only a row still of the earlier counting: a second run, or a Stop
+    hook that rewrote the row meanwhile, changes nothing."""
+    home = Path(home) if home is not None else Path.home()
+    counts = {"recounted": 0, "no_transcript": 0, "raced": 0}
+    rows = []
+    if not (Path(root) / "stats.sqlite").is_file():
+        return {"applied": apply, "rows": rows, "counts": counts, "store": "absent"}
+    version = _current_counting()
+    conn = _db(root)
+    try:
+        legacy = conn.execute(
+            "SELECT session, agent, input_toks, output_toks FROM tokens"
+            " WHERE counting_version IS NULL OR counting_version<? ORDER BY updated",
+            (version,)).fetchall()
+        for session, agent, inp, out in legacy:
+            path = _session_transcript(home, session)
+            row = {"session": session, "agent": agent, "old": [inp, out], "new": None}
+            if path is None:
+                counts["no_transcript"] += 1
+                rows.append(dict(row, status="no_transcript"))
+                continue
+            try:
+                new_in, new_out = _transcript_tokens(str(path))
+            except OSError:
+                counts["no_transcript"] += 1
+                rows.append(dict(row, status="no_transcript"))
+                continue
+            status = "recounted"
+            if apply:
+                changed = conn.execute(
+                    "UPDATE tokens SET earlier_input_toks=input_toks,"
+                    " earlier_output_toks=output_toks, input_toks=?, output_toks=?,"
+                    " counting_version=? WHERE session=? AND input_toks=? AND output_toks=?"
+                    " AND (counting_version IS NULL OR counting_version<?)",
+                    (new_in, new_out, version, session, inp, out, version)).rowcount
+                status = "recounted" if changed else "raced"
+            counts[status] += 1
+            rows.append(dict(row, status=status, new=[new_in, new_out]))
+        if apply:
+            conn.commit()
+    finally:
+        conn.close()
+    return {"applied": apply, "rows": rows, "counts": counts, "store": "present"}
 
 
 def _agent() -> str:
@@ -699,7 +774,8 @@ def _maybe_export(root: Path, agent: str) -> None:
             (agent,)).fetchone()
         inp, out = conn.execute(
             "SELECT COALESCE(SUM(input_toks),0), COALESCE(SUM(output_toks),0)"
-            " FROM tokens WHERE agent=?", (agent,)).fetchone()
+            " FROM tokens WHERE agent=? AND counting_version=?",
+            (agent, _current_counting())).fetchone()
     finally:
         conn.close()
     body = (
@@ -906,7 +982,8 @@ def stats_report(root: Path, agent: str | None = None, since_h: float = 24.0,
         print(f"st agent stats — last {since_h:g}h", file=out)
         if not rows and not observed:
             print("  (no activity captured in the window)", file=out)
-        measured = 0
+        measured = earlier_rows = 0
+        version = _current_counting()
         for ag in sorted(set(row_by_agent) | set(observed)):
             _, ev, files, stops = row_by_agent.get(ag, (ag, 0, 0, 0))
             # BOUNDED BY THE SAME WINDOW AS THE EVENTS BESIDE IT (aegis-u5u98).
@@ -918,11 +995,16 @@ def stats_report(root: Path, agent: str | None = None, since_h: float = 24.0,
             # with rows left over from the last day the Stop path ever fired,
             # and the bug report reasonably went hunting for what made those
             # four special. Nothing did. The window did.
-            n, inp, outt = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(input_toks),0),"
-                " COALESCE(SUM(output_toks),0)"
-                " FROM tokens WHERE agent=? AND updated>?", (ag, cutoff)).fetchone()
-            measured += n
+            n, inp, outt, earlier = conn.execute(
+                "SELECT COALESCE(SUM(counting_version=?),0),"
+                " COALESCE(SUM(CASE WHEN counting_version=? THEN input_toks END),0),"
+                " COALESCE(SUM(CASE WHEN counting_version=? THEN output_toks END),0),"
+                " COALESCE(SUM(counting_version IS NOT ?),0)"
+                " FROM tokens WHERE agent=? AND updated>?",
+                (version, version, version, version, ag, cutoff)).fetchone()
+            # An earlier-counting row still proves the Stop hook fired.
+            measured += n + earlier
+            earlier_rows += earlier
             # NO ROW IS NOT A ZERO, and this is the whole reason the outage was
             # invisible for twelve days. `tokens_out=0` is a MEASUREMENT — it
             # says this agent ran and produced nothing — and it renders
@@ -931,7 +1013,9 @@ def stats_report(root: Path, agent: str | None = None, since_h: float = 24.0,
             # `roles --check` follows with `hooks: ?`, and `crew --governor`
             # with `?/?/?`: never print a word you did not measure.
             toks = (f"tokens_in={inp} tokens_out={outt}" if n
-                    else "tokens=? (none captured)")
+                    else "tokens=?" if earlier else "tokens=? (none captured)")
+            if earlier:
+                toks += f" (+{earlier} earlier-counting rows not summed)"
             print(f"  {ag:<14} events={ev:<6} files={files:<4} stops={stops:<4}"
                   f" {toks}{_render_usage(observed.get(ag, {}))}", file=out)
         if rows and not measured:
@@ -946,6 +1030,11 @@ def stats_report(root: Path, agent: str | None = None, since_h: float = 24.0,
                   " PostToolUse and prove the store itself is healthy. Check that"
                   " `shantytown.stats capture` is registered on Stop —"
                   " `st ops doctor` reports it.", file=out)
+        if earlier_rows:
+            print(f"  note: {earlier_rows} token rows of the earlier counting (a Claude"
+                  " message once per content block, 1.4x-2.9x high) are left out of"
+                  " the totals; `python -m shantytown.job_usage recount --root <root>`"
+                  " shows what a recount from their transcripts would give.", file=out)
         sk = conn.execute(
             f"SELECT skill, COUNT(*) FROM events WHERE skill IS NOT NULL"
             f" AND ts>? {where} GROUP BY skill ORDER BY 2 DESC LIMIT 10",
