@@ -16,6 +16,10 @@ from shantytown.protocols import Agent as Card
 from test_job_root_deny import denied
 
 PUSH = "git-receive-pack 'o/n.git'"
+#: What the gate puts in front of the caller's own arguments.
+PINS = [word for option in ("User=USER", "HostName=HOST", "Port=22", "ProxyCommand=none",
+                            "PermitLocalCommand=no", "KnownHostsCommand=none")
+        for word in ("-o", option)]
 
 
 @pytest.fixture
@@ -92,8 +96,10 @@ def test_git_transport_passes_with_the_checked_login_in_front(box, argv):
     assert run(box, *argv).returncode == 0
     (call,) = connected(box)
     sent = eval(call)
-    assert sent[6:] == list(argv[1:])
-    assert sent[:4:2] == ["-o", "-o"] and sent[1].startswith("User=")
+    assert sent[len(PINS):] == list(argv[1:])
+    user = "git" if argv[-2] == "git@h" else "crew"
+    assert sent[:len(PINS)] == [p.replace("USER", user).replace("HOST", argv[-2].split("@")[-1])
+                                for p in PINS]
 
 
 def _refusal(box, *argv):
@@ -129,7 +135,7 @@ def test_an_option_git_does_not_need_is_refused_by_name(box, argv, named):
     ("-o", "IdentityFile=/k", "-o", "IdentitiesOnly=yes")], ids=lambda v: " ".join(v)[:40])
 def test_an_option_git_needs_passes(box, argv):
     assert run(box, "ssh", *argv, "git@h", PUSH).returncode == 0
-    assert eval(connected(box)[0])[6:] == [*argv, "git@h", PUSH]
+    assert eval(connected(box)[0])[len(PINS):] == [*argv, "git@h", PUSH]
 
 
 def test_the_accounts_own_config_file_passes_because_git_settings_name_it(box):
@@ -211,6 +217,124 @@ exec {ssh} -G "$@" > {log}
     bare = subprocess.run([ssh, "-F", str(box.home / ".ssh" / "config"), "-G", "forge"],
                           env=env, capture_output=True, text=True, timeout=20)
     assert "user root" in bare.stdout
+
+
+@pytest.fixture
+def resolving(box, tmp_path, monkeypatch):
+    """Real OpenSSH that only ever resolves: the gate's last call becomes `ssh -G`
+    into a log. `later` is what a config file says once the check has run."""
+    ssh = shutil.which("ssh", path=os.defpath)
+    if not ssh:
+        pytest.skip("OpenSSH is unavailable")
+    marker, log, included = tmp_path / "checked", tmp_path / "resolved", tmp_path / "included"
+    later, real = tmp_path / "later", tmp_path / "ssh-resolve-only"
+    later.write_text(""), included.write_text("")
+    real.write_text(f"""#!/bin/sh
+case " $* " in *" -G "*) {ssh} "$@"; code=$?; touch {marker}; cat {later} > {included}; exit $code ;; esac
+exec {ssh} -G "$@" > {log}
+""")
+    real.chmod(0o755)
+    monkeypatch.setattr(job_ssh, "real_ssh", lambda: str(real))
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    config = box.home / ".ssh" / "config"
+    config.parent.mkdir()
+
+    def start(text):
+        config.write_text(text + "Host *\n  User git\n  HostName forge.invalid\n")
+        # Named, because ssh finds its default config by the passwd entry, not HOME.
+        result = run(box, "ssh", "-F", str(config), "forge", PUSH)
+        return result, log.read_text().splitlines() if log.exists() else None
+
+    return types.SimpleNamespace(start=start, marker=marker, included=included, later=later,
+                                 config=config, ssh=ssh)
+
+
+#: {config keyword: (its line, what `ssh -G` prints when it is active)}
+ROUTES = {
+    "ProxyJump": ("ProxyJump root@jump.invalid", "proxyjump root@jump.invalid"),
+    "ProxyCommand": ("ProxyCommand /bin/false %h", "proxycommand /bin/false %h"),
+    "KnownHostsCommand": ("KnownHostsCommand /bin/false", "knownhostscommand /bin/false"),
+    "PermitLocalCommand": ("PermitLocalCommand yes\nLocalCommand /bin/false", "permitlocalcommand yes"),
+}
+
+
+@pytest.mark.parametrize("where", ["plain", "Include", "Match exec"])
+@pytest.mark.parametrize("keyword", ["ProxyJump", "ProxyCommand", "KnownHostsCommand"])
+def test_a_config_that_sets_another_route_is_refused_by_name(resolving, keyword, where):
+    line = ROUTES[keyword][0] + "\n"
+    resolving.included.write_text(line), resolving.later.write_text(line)
+    result, started = resolving.start({"plain": line, "Include": f"Include {resolving.included}\n",
+                                       "Match exec": f'Match exec "true"\n{line}'}[where])
+    assert result.returncode == 255 and started is None
+    assert f"refused: the ssh config sets {keyword} for this host" in result.stderr
+
+
+@pytest.mark.parametrize("how", ["Include", "Match exec"])
+@pytest.mark.parametrize("keyword", ROUTES)
+def test_a_config_that_changes_after_the_check_brings_no_route_back(box, resolving, keyword, how):
+    line, active = ROUTES[keyword]
+    resolving.later.write_text(line + "\n")
+    result, started = resolving.start(
+        f"Include {resolving.included}\n" if how == "Include"
+        else f'Match exec "test -e {resolving.marker}"\n{line}\n')
+    assert result.returncode == 0, result.stderr
+    assert {"user git", "hostname forge.invalid"} <= set(started)
+    assert active not in started
+    assert [l for l in started if l.startswith(("proxyjump ", "proxycommand ", "knownhostscommand "))] == []
+    # The same file does set it for a call that pins nothing.
+    bare = subprocess.run([resolving.ssh, "-F", str(resolving.config), "-G", "forge"],
+                          capture_output=True, text=True, timeout=20)
+    assert active in bare.stdout.splitlines()
+
+
+def test_a_local_command_in_the_config_is_switched_off(resolving):
+    result, started = resolving.start(ROUTES["PermitLocalCommand"][0] + "\n")
+    assert result.returncode == 0, result.stderr
+    assert "permitlocalcommand no" in started
+
+
+def test_a_proxy_set_to_none_is_no_proxy(resolving):
+    result, started = resolving.start("ProxyCommand none\nKnownHostsCommand none\n")
+    assert result.returncode == 0 and started, result.stderr
+
+
+@pytest.mark.parametrize("link", [".ssh/config", ".ssh", ""], ids=["file", "folder", "home"])
+def test_a_link_in_place_of_the_accounts_config_is_refused(box, tmp_path, link):
+    (box.home / ".ssh").mkdir()
+    (box.home / ".ssh" / "config").write_text("Host x\n")
+    argv = ("ssh", "-F", f"{box.home}/.ssh/config", "git@h", PUSH)
+    assert run(box, *argv).returncode == 0 and len(connected(box)) == 1
+    path = box.home / link
+    path.rename(tmp_path / "moved")
+    path.symlink_to(tmp_path / "moved")
+    result = run(box, *argv)
+    assert result.returncode == 255 and len(connected(box)) == 1
+    assert f"{path} is a symbolic link" in result.stderr
+
+
+@pytest.mark.parametrize("link", ["ssh/config", "ssh"], ids=["file", "folder"])
+def test_a_link_in_place_of_the_job_copy_is_refused(box, tmp_path, link):
+    rec = dict(box.rec, harness="codex")
+    # A link above the workspace is the host's own layout, and git must work there.
+    (tmp_path / "layout").symlink_to(box.ws)
+    rec["workspace"] = str(tmp_path / "layout")
+    eph.write_codex_job_ssh(rec)
+    env = {**os.environ, **eph.codex_job_ssh_env(rec)}
+    gate = job_ssh.base_dir(rec) / "bin" / "ssh"
+    copy = tmp_path / "gate"
+    copy.write_text(gate.read_text()), copy.chmod(0o755)
+
+    def push():
+        return subprocess.run([str(copy), "-F", str(job_ssh.base_dir(rec) / "config"), "git@h", PUSH],
+                              env=env, capture_output=True, text=True, timeout=20)
+
+    assert push().returncode == 0 and len(connected(box)) == 1
+    path = tmp_path / "layout" / ".work" / "job-env" / link
+    path.rename(tmp_path / "moved")
+    path.symlink_to(tmp_path / "moved")
+    result = push()
+    assert result.returncode == 255 and len(connected(box)) == 1
+    assert f"{path} is a symbolic link" in result.stderr
 
 
 def test_queries_pass_because_they_do_not_connect(box):

@@ -155,7 +155,10 @@ Codex job is refused in three places:
   two LFS ones), and not when `ssh -G` resolves the login user to root, so a host
   alias counts. The checked user, host and port are then given to `ssh`
   explicitly, so a `Match exec` in the config cannot change them after the
-  check. `scp` and `sftp` beside it always refuse. Codex task jobs and all Claude jobs get the gate; other Codex jobs
+  check. If the config sets `ProxyJump`, `ProxyCommand` or `KnownHostsCommand`
+  for the host, the gate refuses and names the keyword; all three, and
+  `PermitLocalCommand`, are also switched off in the call that connects. That
+  call needs OpenSSH 8.5 or later. `scp` and `sftp` beside it always refuse. Codex task jobs and all Claude jobs get the gate; other Codex jobs
   have the rules only.
 - **The start text** says so, and tells a task job that git over ssh works.
 
@@ -169,7 +172,8 @@ name, for example `-J`, `-L`, `-S` and `-o ProxyCommand`:
   `SendEnv=GIT_PROTOCOL`;
 - `-F` with the account's own `~/.ssh/config` or the job's copy of it, because
   `core.sshCommand` and `GIT_SSH_COMMAND` may name that file. Any other file is
-  refused.
+  refused, and so is a symbolic link in place of `~/.ssh/config` or of a folder
+  on the way to it (for the job's copy: a folder inside the workspace).
 
 A login name belongs in the URL (`git@host:...`); `-l` and `-o User` are refused.
 `-G`, `-V` and `-Q` pass, because they print and exit.

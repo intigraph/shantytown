@@ -100,7 +100,8 @@ def parse_gates(table) -> dict:
 # which open a second connection the check on the login user never sees.
 #
 # -F: only the file ssh would read anyway. `core.sshCommand = ssh -F ~/.ssh/config`
-# is a real git setting, and refusing it would stop every job on that host.
+# is a real git setting, and refusing it would stop every job on that host. The
+# name alone proved nothing: a link there made ssh read any other file.
 _GATE = r'''#!/bin/sh
 # Written by st for this job. Only git's own transport passes.
 peer=@PEER@
@@ -119,6 +120,14 @@ option() {
         *) refuse "option $name is not one that git needs" ;;
     esac
 }
+# $1 is the file itself: no link in its place, nor in a folder between $2 and it.
+direct() {
+    path=$1
+    while [ -n "$path" ] && [ "$path" != "$2" ]; do
+        [ ! -L "$path" ] || refuse "option -F names $1, but $path is a symbolic link"
+        path=${path%/*}
+    done
+}
 query=
 check() {
     OPTIND=1
@@ -128,7 +137,7 @@ check() {
             4|6|T|q|v|i|p) ;;
             o) option "$OPTARG" ;;
             F) case $OPTARG in
-                   @CONFIGS@) ;;
+@CONFIGS@
                    *) refuse "option -F may only name the account's own ssh config" ;;
                esac ;;
             :) refuse "option -$OPTARG has no value" ;;
@@ -158,9 +167,19 @@ case $user in
 esac
 case $host in ''|-*|*[!A-Za-z0-9._:-]*) refuse "the host could not be resolved" ;; esac
 case $port in ''|*[!0-9]*) refuse "the port could not be resolved" ;; esac
-# ssh reads its config again now, and a `Match exec` in it may answer
-# differently. The first value of an option wins, so what was checked is used.
-exec "$peer" -o "User=$user" -o "HostName=$host" -o "Port=$port" "$@"
+# Each of these opens another connection or starts a program. The pins below
+# would drop them, and a host behind a jump host would then only time out.
+for keyword in ProxyJump ProxyCommand KnownHostsCommand; do
+    case $(field "$(printf %s "$keyword" | tr A-Z a-z)") in
+        ''|none) ;;
+        *) refuse "the ssh config sets $keyword for this host" ;;
+    esac
+done
+# ssh reads its config again now, and a `Match exec` or a changed Include may
+# answer differently. The first value of an option wins, so what was checked is
+# used. ProxyCommand=none drops a ProxyJump too.
+exec "$peer" -o "User=$user" -o "HostName=$host" -o "Port=$port" \
+    -o ProxyCommand=none -o PermitLocalCommand=no -o KnownHostsCommand=none "$@"
 '''
 
 _REFUSE = '''#!/bin/sh
@@ -211,10 +230,13 @@ def files(rec: dict, ssh: str, config: Path | None = None) -> dict:
             + (" -F " + shlex.quote(str(config)) if config else "") + ' "$@"\n')
     if not gated(rec):
         return {"bin/ssh": peer}
-    configs = [Path.home() / ".ssh" / "config", *([config] if config else [])]
+    # Links above the workspace are the host's own layout; st made what is below.
+    own = [(Path.home() / ".ssh" / "config", ""), *([(config, base.parents[2])] if config else [])]
+    configs = "\n".join(f"{'':19}{shlex.quote(str(c))}) direct \"$OPTARG\" {shlex.quote(str(top))} ;;"
+                        for c, top in own)
     out = {"peer/ssh": peer,
            "bin/ssh": (_GATE.replace("@PEER@", shlex.quote(str(base / "peer" / "ssh")))
-                       .replace("@CONFIGS@", "|".join(shlex.quote(str(c)) for c in configs))),
+                       .replace("@CONFIGS@", configs)),
            "bin/scp": _REFUSE.replace("@NAME@", "scp"),
            "bin/sftp": _REFUSE.replace("@NAME@", "sftp")}
     if gates := rec.get("ssh_gates"):
