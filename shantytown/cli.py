@@ -211,7 +211,7 @@ from . import scaffold
 from . import traits as traits_mod
 from . import triage as triage_mod
 from .deployment import deployment_default, resolve_root, root_note
-from .tmux import PaneNotAgent, PaneSubmissionUnverified
+from .tmux import PaneCodexSignedOut, PaneNotAgent, PaneSubmissionUnverified
 from .dispatch import (Dispatcher, TriageRefused, SendUnverified,
                        DispatchedButUntracked, AlreadyAssigned, Blocked, Closed,
                        HasOpenBlocker,
@@ -2359,7 +2359,11 @@ def build_parser() -> argparse.ArgumentParser:
                               "did not verify; keeps the evidence. Needs --proof and --reason; "
                               "--dry-run prints the proof")
     sp.add_argument("--proof", metavar="SHA256", help="with --release-slot: the proof --dry-run printed")
-    sp.add_argument("--reason", metavar="TEXT", help="with --release-slot: why, recorded in the job's ledger row")
+    sp.add_argument("--reason", metavar="TEXT", help="with --release-slot or --clear-apply: why; it is recorded")
+    sp_mode.add_argument("--clear-apply", metavar="NAME",
+                         help="administrator or lead: allow new apply jobs on the group that job NAME left "
+                              "with an unknown apply outcome. Check the forge run and the target first. "
+                              "Needs --reason")
     sp_mode.add_argument("--retry", metavar="NAME", help="end it if live, spawn the same job again")
     sp_mode.add_argument("--report", action="store_true",
                          help="run BY the ephemeral agent: post its verdict and end")
@@ -2407,7 +2411,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ref", dest="apply_ref", help="apply the exact merged main SHA")
     sp.add_argument("--limit", help="apply to one inventory group")
     sp.add_argument("--tags", help="comma-separated apply tags")
-    sp_mode.add_argument("--run-apply", action="store_true", help="execute the protected apply request")
+    sp_mode.add_argument("--run-apply", action="store_true", help="inside an apply job: execute its one recorded request")
     sp.add_argument("--item", help="the work item this job reports on")
     sp.add_argument("--priority", type=int, default=None,
                     help="queue priority if over cap, 0 highest (default: the item's)")
@@ -2427,6 +2431,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="override the " + gate + " spawn preflight; record the reason "
                              "without changing downstream authority or delivery checks")
     _add_despite_host(sp)
+    sp.set_defaults(_spawn_parser=sp)    # setting_only_refused reads its options
     sp.add_argument("--despite-red-base", default=None, metavar="REASON",
                     help="launch a task job although CI on the repository's default "
                          "branch head is failing; the reason is recorded on the job")
@@ -2468,6 +2473,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--member", help="with --report, record one bound haul member without ending")
     sp.add_argument("--begin-member", action="store_true", help="mark --member in progress")
     sp.add_argument("--verdict", default=None, metavar="VERDICT")
+    sp.add_argument("--item-outcome", choices=("completes", "waits-for-merge", "part"), default=None,
+                    help="with --report on a task job: completes closes the item, waits-for-merge puts it "
+                         "in review with the job's pull request, part gives it back as it was (the default)")
+    sp.add_argument("--missing", default=None, metavar="TEXT",
+                    help="with --item-outcome part: one line that says what is not done yet")
     sp_sum = sp.add_mutually_exclusive_group()
     sp_sum.add_argument("--summary", default=None,
                         help="with --report: the result. With --ephemeral --job task: the task brief, "
@@ -4836,6 +4846,8 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
         return "", ""
     policy, cfg = _spawn_verdict_policy(a)
     if not policy.verdict_graph:
+        if getattr(policy, "review_only", False):
+            return "no signed verdict record: this host is review-only ([ephemeral] review_only)", ""
         return "", "verdict record not written: [ephemeral] verdict_graph is unset"
     try:
         gh = gh or _lifecycle_api(rec)
@@ -4901,6 +4913,22 @@ def _public_review_body(rec, verdict, head, summary):
     return f"{heading} at head {head}\n\n{findings}\n\nIndependent review by st.\n"
 
 
+#: An approve on a review-only host: the review counts, the landing is elsewhere.
+REVIEW_ONLY_LANDING = "Landing is done on the landing host; no auto-merge from here."
+
+
+def _spawn_review_only(a, job):
+    """True when this host declared itself review-only and has no verdict graph.
+
+    An unset verdict_graph alone stays a misconfiguration: a review reported
+    "auto-merge unproved (Refused)" on a host that was meant never to land,
+    which read as a failure, so only the explicit declaration changes that."""
+    if job.get("job") != "review":
+        return False
+    policy, _cfg = _spawn_verdict_policy(a)
+    return bool(getattr(policy, "review_only", False)) and not policy.verdict_graph
+
+
 def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
     """Post the attended verdict and return its URL and private report note."""
     import subprocess
@@ -4946,7 +4974,7 @@ def _spawn_gh_write(argv, payload, run):
     return (answer if isinstance(answer, dict) else None), ""
 
 
-def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
+def _spawn_request_changes(rec, head, summary, *, gh=None, run=None, root=None):
     """A review job's REQUEST CHANGES, made binding on the forge. Returns
     (notes, problem); never raises, because reporting and teardown follow.
 
@@ -4983,7 +5011,7 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
         except Exception as error:  # noqa: BLE001 - an unproved review is reported, not assumed
             problems.append("GitHub REQUEST_CHANGES review unproved: "
                             + f"{type(error).__name__}: {str(error)[:160]}")
-    receipts, problem = _spawn_disarm_changes(rec, gh=gh, run=run)
+    receipts, problem = _spawn_disarm_changes(rec, gh=gh, run=run, root=root, head=head)
     if problem:
         problems.insert(0, problem)
     return notes + receipts, "; ".join(problems)
@@ -4996,16 +5024,27 @@ def _spawn_current_head(repo, pr, gh):
     return current
 
 
-def _spawn_disarm_changes(rec, *, gh=None, run=None):
-    """Even an unverified report can stop a merge, but cannot post a review."""
+def _spawn_disarm_changes(rec, *, gh=None, run=None, root=None, head=None):
+    """Even an unverified report can stop a merge, but cannot post a review.
+
+    The hold label goes on first: a disarm alone was re-armed by the next
+    scheduled auto-merge pass, which skips only held PRs. `head` is the refused
+    head; an unverified report falls back to the review job's pinned head."""
     import subprocess
-    from . import pr_auto_merge
+    from . import pr_auto_merge, review_hold
     if rec.get("forge") == "forgejo":
         return [], ""
     gh = gh or _gh_json
     run = run or subprocess.run
     repo, pr = rec["repo"], int(rec["pr"])
     notes, problems = [], []
+    if root is None:
+        hold_problem = (f"hold UNKNOWN on {repo}#{pr}: no controller ledger to record it in; "
+                        "the PR is NOT proved held, set the hold label by hand now")
+    else:
+        held, hold_problem = review_hold.place(root, rec, head or rec.get("head"), gh=gh, run=run)
+        if held:
+            notes.append(held)
     try:
         # An older change request still stands until approval at the current head.
         current = _spawn_current_head(repo, pr, gh)
@@ -5022,7 +5061,21 @@ def _spawn_disarm_changes(rec, *, gh=None, run=None):
     if problems:
         problems.insert(0, f"{repo}#{pr}: check current head and merge status now, "
                            "dequeue and disable auto-merge if open")
+    if hold_problem:
+        # First, so the lead reading the result sets the label in the same turn.
+        problems.insert(0, hold_problem)
     return notes, "; ".join(problems)
+
+
+def _spawn_release_own_hold(root, rec, head, *, gh=None, run=None):
+    """An approve at the current head removes only the hold st itself set."""
+    import subprocess
+    from . import review_hold
+    if rec.get("forge") == "forgejo":
+        return [], ""
+    note, problem = review_hold.release(root, rec, head, gh=gh or _gh_json,
+                                        run=run or subprocess.run)
+    return ([note] if note else []), problem
 
 
 def _spawn_clear_own_changes(rec, head, *, gh=None, run=None):
@@ -5955,7 +6008,18 @@ def _spawn_result_evidence(a):
     return EvidenceWriter()
 
 
-def _spawn_item_assignee(a):
+def _spawn_item_status(a, name, *, timeout=None, snapshot=None) -> str:
+    """Try the job's open item status request once; the tick retries it."""
+    from . import job_item_status
+    row, keys = None, ("id", "status", "assignee", "revision")
+    # A row without its owner would claim an item that a person is working on.
+    if type(getattr(snapshot, "revision", None)) is int and all(hasattr(snapshot, k) for k in keys):
+        row = {key: getattr(snapshot, key) for key in keys}
+    return job_item_status.attempt(a.root, name, lambda: _tracker(a), acting=_declared_actor,
+                                   timeout=timeout, row=row)
+
+
+def _spawn_item_assignee(a, rec=None):
     """assignee_of for eph.notify (aegis-0dh5): the job's item owner, read by
     exact ID when the result is routed. Built lazily so an unreachable tracker
     costs only this leg; eph.result_recipient treats a raise as UNKNOWN."""
@@ -5964,7 +6028,12 @@ def _spawn_item_assignee(a):
     def assignee_of(item_id):
         if not item_id:
             return None
-        return getattr(exact(_tracker(a), item_id), "assignee", None) or None
+        owner = getattr(exact(_tracker(a), item_id), "assignee", None) or None
+        if rec and owner == rec["name"]:
+            # The job's own claim hides whoever owns the outcome.
+            from .job_item_status import previous_owner
+            return previous_owner(rec) or None
+        return owner
     return assignee_of
 
 
@@ -6032,6 +6101,13 @@ def _spawn_keep_pane(a, panes, session, name):
 
 
 def _spawn_release_assignee(a, rec):
+    from .job_item_status import owns
+    if owns(rec):
+        return None               # settling the item status releases the claim
+    return _spawn_clear_assignee(a, rec)
+
+
+def _spawn_clear_assignee(a, rec):
     """aegis-dj67: an ended job must not keep its item. Clear the assignee only
     when it still names this job, with a revision guard; never touch status.
     Returns a problem line, or None. A failed read or write is reported, not raised:
@@ -6061,7 +6137,7 @@ def _spawn_kill_session(panes, session):
     panes.kill_session(session)
 
 
-def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
+def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statement=None):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
     a detached one kicks it from the teardown process once the pane is gone."""
@@ -6076,7 +6152,13 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
             _spawn_keep_pane(a, panes, session, name)
         _spawn_kill_session(panes, session)
 
+    status_problems = []
+
     def schedule(n):
+        # Before the teardown: a detached one kills the pane this runs in.
+        from .job_item_status import INLINE_TIMEOUT_S
+        if problem := _spawn_item_status(a, n, timeout=INLINE_TIMEOUT_S):
+            status_problems.append(problem)
         if detached:
             eph.detached_teardown(a.root, n)
         else:
@@ -6089,7 +6171,13 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
         current = eph.read(a.root, name) or rec
         lane = _spawn_lane_release(a, current) if 'uid_binding' in current else ''
         released = _spawn_release_assignee(a, current)
-        return current, [p for p in (lane, released) if p]
+        return current, [p for p in (lane, released, *status_problems) if p]
+    if statement is not None:
+        with eph.lock(a.root):
+            current = eph.read(a.root, name)
+            if current is not None and current.get("result") is None:
+                current["item_statement"] = statement
+                eph.write(a.root, current)
     if cause in NEVER_RAN:
         summary += drain_log.failure(name, cause)
     if rec["state"] == eph.LAUNCHING and not rec.get("shuttle_run"):
@@ -6117,7 +6205,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
                                create_evidence=_spawn_result_evidence(a),
                                schedule_teardown=schedule, now=time.time(),
                                card_of=card_of, is_up=is_up, wake=wake,
-                               assignee_of=_spawn_item_assignee(a))
+                               assignee_of=_spawn_item_assignee(a, rec))
+    problems = [*problems, *status_problems]
     if lane := _spawn_lane_release(a, rec):
         problems = [*problems, lane]
     if released := _spawn_release_assignee(a, rec):
@@ -6153,6 +6242,15 @@ def _spawn_summary(a) -> str:
     if getattr(a, "summary_file", None) is not None:
         return sys.stdin.read() if str(a.summary_file) == "-" else a.summary_file.read_text()
     return a.summary or ""
+
+
+def _spawn_statement(a, job):
+    """What a task job says about its item; other jobs never change its status."""
+    from . import ephemeral as eph, job_item_status
+    said = job_item_status.statement(getattr(a, "item_outcome", None), getattr(a, "missing", None))
+    if said and job.get("job") != "task":
+        raise eph.Refused("--item-outcome is for task jobs; this job does not change its item's status")
+    return said
 
 
 def _report_identity(a, policy, actor, inside):
@@ -6247,6 +6345,48 @@ def _haul_challenger(a, cfg, policy, tracker, rec, following):
         raise ValueError("pool eligibility UNKNOWN")
 
 
+def _spawn_run_apply(a) -> int | None:
+    """Run an attended apply job's recorded request; None = not such a job."""
+    from . import ephemeral as eph, job_apply_attended
+    from .deployment_values import forge_value
+    cfg, err = config.load_or_default(Path(a.root))
+    if err or not job_apply_attended.enabled(cfg.ephemeral):
+        return None
+    from . import job_launch
+    try:
+        if job_launch.local_job():
+            return None
+    except Exception:  # noqa: BLE001 -- the protected path reports its own identity failure
+        return None
+    try:
+        verified = cfg.ephemeral.require_verified_identity
+        actor = _spawn_actor(require_verified=verified)
+        me = _spawn_inside(a, principal=actor if verified else None)
+        if me is None or not (eph.read(a.root, me) or {}).get("apply_attended"):
+            return None
+        claimed = os.environ.get("SHANTY_AGENT")
+        if verified and actor != me or claimed and claimed != me:
+            raise eph.Refused("--run-apply requires this apply job's own identity")
+
+        def load():
+            current, error = config.load_or_default(Path(a.root))
+            if error:
+                raise eph.Refused("[ephemeral.apply] is unreadable; nothing further was started")
+            return current.ephemeral.apply
+
+        forge = forge_value("URL", {**os.environ, **cfg.env})
+        if not forge:
+            # An empty address would let the dispatcher pick its own default forge.
+            raise eph.Refused("SHANTY_FORGE_URL is not configured")
+        print(job_apply_attended.run(a.root, me, load=load, forge_url=forge))
+        return OK
+    except eph.Refused as error:
+        print(f"blocked: {error}")
+    except Exception as error:  # noqa: BLE001 -- an unproved step is reported, never retried
+        print(f"blocked: apply outcome UNKNOWN ({type(error).__name__})")
+    return REFUSED
+
+
 def _with_launcher_lock(spawn):
     """Let go of the launcher lock when the launch is over, however it ended."""
     @functools.wraps(spawn)
@@ -6255,6 +6395,39 @@ def _with_launcher_lock(spawn):
             a._launcher_lock = stack
             return spawn(a, **kwargs)
     return run
+
+
+#: Besides every --despite-*, the options a role admitted only by
+#: [ephemeral.spawn_roles] may not pass: each raises a budget or skips a check
+#: that before the setting only a lead could.
+_SETTING_ONLY_REFUSED = ("after_report", "max_context_k", "memory_max", "memory_swap_max")
+#: Such a role queues behind P0, which stays the leads' way to jump the queue.
+SETTING_ONLY_PRIORITY_FLOOR = 1
+
+
+def setting_only_refused(parser: argparse.ArgumentParser) -> list[argparse.Action]:
+    """The spawn options refused to a setting-only role, read from the parser so
+    that an override added later is refused without anyone remembering to."""
+    return [act for act in parser._actions if act.option_strings
+            and (act.dest.startswith("despite_") or act.dest in _SETTING_ONLY_REFUSED)]
+
+
+def _spawn_parser_of(a) -> argparse.ArgumentParser:
+    """The parser this spawn was read with; a namespace built some other way
+    gets a fresh one, so the check never runs against an empty list."""
+    if (parser := getattr(a, "_spawn_parser", None)) is not None:
+        return parser
+    sub = next(act for act in build_parser()._actions
+               if isinstance(act, argparse._SubParsersAction))
+    agent = next(act for act in sub.choices["agent"]._actions
+                 if isinstance(act, argparse._SubParsersAction))
+    return agent.choices["spawn"]
+
+
+def _floored(a, priority):
+    """An inherited P0 (the item's) is queued at the requester's floor."""
+    floor = getattr(a, "_priority_floor", None)
+    return floor if floor is not None and priority is not None and priority < floor else priority
 
 
 @_with_launcher_lock
@@ -6300,6 +6473,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         from . import job_apply
         if a.dry_run:
             return REFUSED
+        if (rc := _spawn_run_apply(a)) is not None:
+            return rc
         return OK if job_apply.execute() else REFUSED
     member = getattr(a, "member", None)
     begin = getattr(a, "begin_member", False)
@@ -6328,6 +6503,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     print(f"would queue report for {spec['principal']}")
                     return OK
                 message = {'kind': 'report', 'verdict': a.verdict, 'summary': _spawn_summary(a)}
+                if said := _spawn_statement(a, {'job': spec.get('request', {}).get('job')}):
+                    message['item'] = said
                 if spec.get('request', {}).get('job') == 'review' and a.verdict in ('approve', 'request-changes'):
                     from . import job_review, review_scope
                     # The protected UID cannot read the controller's item snapshot.
@@ -6337,6 +6514,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 job_launch.mailbox_call(spec, digest, 'submit', message)
                 print(f"queued result for {spec['principal']}; controller delivery and teardown pending")
                 return OK
+        except eph.Refused as error:
+            print(f'  refused: {error}', file=sys.stderr)
+            return REFUSED
         except (IdentityError, VerdictError, OSError, ValueError, subprocess.SubprocessError) as error:
             print(f'  refused: protected job report unproved ({type(error).__name__})', file=sys.stderr)
             return REFUSED
@@ -6503,9 +6683,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if a.verdict not in allowed:
                 raise eph.Refused(f"--verdict {a.verdict} is not one of this job's verdicts: "
                                   + "|".join(allowed))
+            from . import job_apply_attended
+            if why := job_apply_attended.report_refusal(job, a.verdict):
+                raise eph.Refused(why)
             if job.get("job") == "review" and a.verdict in ("approve", "request-changes"):
                 if not eph._SHA.fullmatch(a.head or ""):
                     raise eph.Refused("a review verdict needs --head <the 40-hex head you read>")
+            # Before any write: a refused statement must leave the report free to run again.
+            said = _spawn_statement(a, job)
             attended = eph.attended_review(job)
             if (not job.get("uid_binding") and getattr(a, "summary_file", None) is not None
                     and str(a.summary_file) != "-"):
@@ -6529,6 +6714,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             evidence = a.evidence
             if evidence and job.get("job") == "review" and a.verdict in ("approve", "request-changes"):
                 summary = summary.rstrip() + f"\n\nverdict comment {evidence}"
+            review_only = _spawn_review_only(a, job)
+            if review_only and a.verdict == "approve":
+                # Before the comment is posted, so the PR says it as well.
+                summary = summary.rstrip() + "\n\n" + REVIEW_ONLY_LANDING
             if attended and a.verdict in ("approve", "request-changes") and not evidence:
                 try:
                     evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
@@ -6554,7 +6743,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     value for value in (note, problem) if value)).strip()
             landing = None
             if job.get("job") == "review" and a.verdict == "request-changes":
-                notes, refused = _spawn_request_changes(job, a.head, findings)
+                notes, refused = _spawn_request_changes(job, a.head, findings, root=a.root)
                 summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else [])]).strip()
                 if refused:
                     problem = "; ".join(p for p in (problem, refused) if p)
@@ -6563,8 +6752,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     _spawn_record_landing(a.root, me, refused[:300], field="lifecycle_refusal")
             if job.get("job") == "review" and a.verdict == "approve":
                 cleared, uncleared = _spawn_clear_own_changes(job, a.head)
+                released, unreleased = _spawn_release_own_hold(a.root, job, a.head)
+                cleared, uncleared = cleared + released, "; ".join(
+                    p for p in (uncleared, unreleased) if p)
                 if cleared or uncleared:
                     summary += "\n\n" + "\n".join(cleared + ([uncleared] if uncleared else []))
+            if job.get("job") == "review" and a.verdict == "approve" and review_only:
+                _spawn_record_landing(a.root, me, {"state": "elsewhere", "head": a.head,
+                                                   "receipt": REVIEW_ONLY_LANDING})
+            elif job.get("job") == "review" and a.verdict == "approve":
                 try:
                     if job.get("forge") == "forgejo":
                         from .forge_lifecycle import land
@@ -6584,7 +6780,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if job.get("job") == "review" and a.verdict in ("approve", "request-changes", "reject"):
                 _spawn_code_change_review(a, job, a.verdict, a.head, landing, summary)
             rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
-                                       detached=True)
+                                       detached=True, statement=said)
             if problem:
                 problems = [problem, *problems]
             for p in problems:
@@ -6744,14 +6940,36 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             eph.authority(actor, role_of, require_verified=True, recruiter_scope=recruiter_scope,
                           request=proposed, root=a.root, host=cfg.host_name)
         else:
+            fresh = a.ephemeral and not a.retry and workflow is None
             eph.authority(inside or actor, role_of, require_verified=policy.require_verified_identity,
-                          admit=eph.JOB_MANAGERS)
+                          admit=eph.spawn_admit(policy, a.job) if fresh else eph.JOB_MANAGERS)
+            if fresh and actor is not None and role_of(actor) not in eph.JOB_MANAGERS:
+                # The setting admits a role to queue work, not to waive the limits
+                # that then are the only thing holding its jobs back. A hand list
+                # once missed seven of the overrides, so the parser is the list.
+                waived = [act.option_strings[0] for act in setting_only_refused(_spawn_parser_of(a))
+                          if getattr(a, act.dest, act.default) != act.default]
+                if waived:
+                    raise eph.Refused(f"{', '.join(waived)} needs the administrator or a lead; "
+                                      f"{actor} may queue this job without it")
+                if a.priority is not None and a.priority < SETTING_ONLY_PRIORITY_FLOOR:
+                    raise eph.Refused(f"--priority {a.priority} needs the administrator or a lead; "
+                                      f"{actor} may queue at P{SETTING_ONLY_PRIORITY_FLOOR} "
+                                      "or lower")
+                a._priority_floor = SETTING_ONLY_PRIORITY_FLOOR
         if a.reap:
             return _spawn_reap(a, dry_run=a.dry_run)
         if getattr(a, "release_slot", None):
             return _spawn_release_slot(a, policy, inside or actor, role_of)
+        if getattr(a, "clear_apply", None):
+            from . import job_apply_attended
+            hold = job_apply_attended.clear(a.root, a.clear_apply, actor=inside or actor,
+                                            reason=a.reason, dry_run=a.dry_run)
+            print(f"  {hold['repo']} {hold['limit']}: {'would clear' if a.dry_run else 'cleared'} the hold of "
+                  f"{hold['job']}'s apply ({hold['head']}, tags {hold['tags']})")
+            return OK
         if getattr(a, "proof", None) or getattr(a, "reason", None):
-            raise eph.Refused("--proof and --reason need --release-slot")
+            raise eph.Refused("--proof needs --release-slot; --reason needs --release-slot or --clear-apply")
         if getattr(a, "pool", None):
             return _spawn_pool(a, cfg, actor)
         if a.stop and eph._TICKET.fullmatch(a.stop):
@@ -6964,9 +7182,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             import dataclasses
             req = dataclasses.replace(req, head=binding['head'])
 
-        def preflight_api(path):
+        def preflight_api(path, **kwargs):
             try:
-                return _spawn_api({"forge": req.forge}, cfg)(path)
+                return _spawn_api({"forge": req.forge}, cfg)(path, **kwargs)
             except Exhausted as error:
                 if req.job == "triage":
                     raise TriagePreflightDeferred(str(error)) from error
@@ -6977,7 +7195,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             eph.validate(req)
             if preflight_overrides:
                 raise eph.Refused("apply refuses preflight overrides")
-            job_apply.require_merged(req, preflight_api)
+            job_apply.require_merged(req, preflight_api, queued=ticket is not None)
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
             info = preflight_api(f"repos/{req.repo}/pulls/{req.pr}")
@@ -7034,8 +7252,23 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             read_only_job.require_enforceable(eph.harness_for(req, policy), unattended=unattended)
         if (recruiter_scope is not None or recruitment is not None) and not unattended:
             raise eph.Refused('scoped recruitment requires a separate protected job UID, never attended identity sharing')
-        if req.job == "apply" and not unattended:
-            raise eph.Refused("apply requires a distinct protected job UID; unattended mode is off")
+        attended_apply = req.job == "apply" and not unattended
+        if req.job == "apply":
+            from . import job_apply_attended
+            if attended_apply and not job_apply_attended.enabled(policy):
+                raise eph.Refused("apply requires a distinct protected job UID; unattended mode is off")
+            # Both kinds of apply job: the lists and the group's state are facts
+            # about the target, not about the account the job runs under.
+            if why := job_apply_attended.scope_refusal(req.limit, req.tags, policy.apply):
+                raise eph.Refused(why)
+            with eph.lock(a.root):
+                job_apply_attended.require_free(a.root, req.repo, req.limit)
+        if attended_apply:
+            signer = policy.apply.get("agent")
+            if signer and role_of(signer) is not None:
+                raise eph.Refused("[ephemeral.apply] agent names a crew member; apply jobs need "
+                                  "their own dispatcher identity")
+            job_apply_attended.require_green(req, preflight_api, policy.apply["ignore_checks"])
         if unattended and not policy.unattended_uid_ready:
             raise eph.Refused("unattended ephemeral launches are gated: "
                               "ephemeral.unattended_uid_ready is false; "
@@ -7218,8 +7451,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Refuse an unsupported retry before ending the original job.
         if not auto or unattended:
             check_window(req)
-        # An apply can neither queue nor take an override, and may be the fix for the
-        # pressure itself, so host pressure never holds one.
+        # An apply cannot take an override and may be the fix for the pressure
+        # itself, so host pressure never holds one, queued or not.
         host_exempt = req.job == "apply" or bool(preflight_overrides.get("host"))
         if a.retry and not host_exempt:
             if busy := _host_verdict(cfg).refusal:
@@ -7291,6 +7524,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # queue a duplicate ticket either, and two leads racing from the
             # ready list serialise here (aegis-bmu3).
             held = check_holders()
+            if req.job == "apply":
+                job_apply_attended.require_free(a.root, req.repo, req.limit)
             # A fresh task spawn on an item whose last job just
             # reported blocked. A retry names its job and a drained ticket was
             # admitted at enqueue, so neither is checked again.
@@ -7317,6 +7552,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused(
                     f"{req.item} already has a review of {req.repo}#{req.pr} at this head: "
                     f"{', '.join(dup)}; nothing was launched or queued")
+            if req.job == "apply" and (dup := eph.apply_holders(a.root, req, ticket=own)):
+                raise eph.Refused(f"this exact apply is already live or queued: {', '.join(dup)}; "
+                                  "nothing was launched or queued")
             from . import pr_events as pe
             automatic = (getattr(a, "_automatic_pr", False) or (ticket or {}).get("automatic_pr")
                          or (ticket or {}).get("requester") == pool_requester
@@ -7359,10 +7597,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or recruitment is not None or workflow is not None):
                     raise
                 return _spawn_enqueue(a, req, policy, actor, over)
+            if attended_apply:
+                rec["apply_attended"] = True
             if pressure.active:
                 rec["host_admission"] = pressure.wire()
             if rec["harness"] == "codex":
-                priority = (ticket or {}).get("priority", a.priority)
+                # A usage-limit requeue copies this into its ticket.
+                priority = _floored(a, (ticket or {}).get("priority", a.priority))
                 if priority is not None:
                     rec["priority"] = priority
                 for flag in ("automatic_pr", "auto_harness"):
@@ -7370,7 +7611,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         rec[flag] = True
             if group:
                 rec["bound_haul"] = group
-                rec["priority"] = a._bound_first.priority
+                rec["priority"] = _floored(a, a._bound_first.priority)
             if task_brief:
                 rec["task_brief"] = task_brief
             if read_only:
@@ -7474,7 +7715,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     # dies, nobody else can work out what it was asked to do.
                     rec["relaunch"] = _spawn_relaunch_ticket(
                         a, rec, req, actor, ticket,
-                        a.priority if a.priority is not None else getattr(snapshot, "priority", None))
+                        a.priority if a.priority is not None
+                        else getattr(snapshot, "priority", None))
                 if ticket is not None:
                     # A crashed claimer or capacity wait can release this same ticket.
                     eph.carry_deadline(ticket, rec)
@@ -7554,7 +7796,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["hold"] = True
         # From checkout onwards, never infer that launch had no effects.
         reservation = None
-        shared = _spawn_checkout(rec)
+        # An apply edits nothing: the dispatcher reads its own declared checkout.
+        shared = None if attended_apply else _spawn_checkout(rec)
         if shared is not None and rec.get("relaunch"):
             # As for a queued ticket: a later drain resolves names from another cwd.
             rec["relaunch"]["checkout"] = str(shared.resolve())
@@ -7638,7 +7881,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
                   f"{rec['harness']}, worktree of {shared or 'scratch'}, "
                   f"{eph.budget_preview(rec, policy)}, reports to {rec['administrator']})")
-            if req.job == "apply":
+            if attended_apply:
+                print("  attended apply under the ordinary job account ([ephemeral.apply])")
+            elif req.job == "apply":
                 print(f"  ephemeral.unattended_uid_ready={str(policy.unattended_uid_ready).lower()} "
                       "(operator declaration, matching slot found, native UID check skipped)")
             # Preview the prompt the job would get: a real launch records
@@ -7798,6 +8043,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             a._job_memory = None
         started = rec.get("bound_haul", {}).get("started")
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
+        from . import launch_health
+        launch_health.launch_ended(a.root, a)
         if not started and rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          str(a._capacity_wait), unverified=False)
@@ -7818,8 +8065,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=False,
                                          source_down=True)
+        # Never for an apply: an unverified prompt may still have started it.
         if (not started and not a._startup_delivered and getattr(a, "_startup_unverified", False)
-                and not (ticket or {}).get("submission_retry")
+                and req.job != "apply" and not (ticket or {}).get("submission_retry")
                 and recruitment is None and recruiter_scope is None and not a.retry):
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=True)
@@ -7851,6 +8099,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # would require signing a failed run for every busy lock.
         eph.run_begin(a.root, rec["name"])
         eph.mark_live(a.root, rec["name"])
+        if problem := _spawn_item_status(a, rec["name"],
+                                         snapshot=getattr(a, "_spawn_item_snapshot", None)):
+            print(f"  ⚠ {problem}", file=sys.stderr)
         if ticket is not None:
             _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}",
                                 started=True)
@@ -7942,6 +8193,10 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
                             if k not in ("state", "claimed_by", "claimed_at", "claim_id")})
+    # Floored here, after the claimed ticket is folded in, so that no caller
+    # can forget it: the requeue path re-read the item's P0 without the floor,
+    # and a setting-only role's requeued launch went back to the queue at P0.
+    replacement["priority"] = _floored(a, replacement.get("priority"))
     if getattr(a, "_automatic_pr", False):
         replacement["automatic_pr"] = True
     if rec.get("attempt", 1) > 1:
@@ -8141,8 +8396,6 @@ def _spawn_item_state(a, item) -> str:
 def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
     """Over cap: queue a ticket instead of refusing. Caller holds the ledger lock."""
     from . import ephemeral as eph
-    if req.job == "apply":
-        raise eph.Refused("apply capacity unavailable; scope cannot be queued for later execution")
     if eph.source_job({"job": req.job, "pr": req.pr, "repo": req.repo}) and req.repo:
         import dataclasses
         shared = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
@@ -8161,6 +8414,7 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
             priority = exact(_tracker(a), req.item).priority
         except Exception:  # noqa: BLE001 — no priority sorts it last, by age
             priority = None
+    priority = _floored(a, priority)
     despite = (getattr(a, "despite_live", None) or "").strip() or None
     if (_spawn_item_state(a, req.item) == "closed"
             and not (getattr(a, "despite_blocker", None) or "").strip()):
@@ -10248,8 +10502,9 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         return
     if not eph.claim_queue_notice(a.root, ticket["id"]):
         return
-    if ticket.get("lost"):
-        # No job record exists to carry this failure to the item.
+    if ticket.get("lost") or ticket["job"] == "apply" and not started:
+        # No job record exists to carry this failure to the item. An apply that
+        # waited and was then refused says so there too: the wake can be missed.
         try:
             _spawn_item_comment(a)(ticket["item"], f"Queued {ticket['job']} job {ticket['id']} "
                                    f"failed before it started: {ticket['reason']}. "
@@ -10515,7 +10770,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         argv = ["--root", str(a.root), "agent", "spawn", "--ephemeral",
                 "--job", ticket["job"], "--item", ticket["item"]]
         for flag, key in (("--repo", "repo"), ("--pr", "pr"), ("--checkout", "checkout"),
-                          ("--harness", "harness"), ("--head", "head"), ("--track", "track"),
+                          ("--harness", "harness"),
+                          ("--ref" if ticket["job"] == "apply" else "--head", "head"),
+                          ("--limit", "limit"), ("--tags", "tags"), ("--track", "track"),
                           ("--max-context-k", "max_context_k"),
                           ("--memory-max", "memory_max"), ("--memory-swap-max", "memory_swap_max"),
                           ("--despite-live", "despite_live"),
@@ -10643,9 +10900,9 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         if verdict == 'request-changes':
                             if verified:
                                 notes, refused = _spawn_request_changes(
-                                    rec, result['review']['head'], summary)
+                                    rec, result['review']['head'], summary, root=a.root)
                             else:
-                                notes, refused = _spawn_disarm_changes(rec)
+                                notes, refused = _spawn_disarm_changes(rec, root=a.root)
                             summary = "\n".join([summary.rstrip(), "", *notes,
                                                   *([refused] if refused else [])]).strip()
                             if refused:
@@ -10655,6 +10912,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         if verified and verdict == 'approve':
                             cleared, uncleared = _spawn_clear_own_changes(
                                 rec, result['review']['head'])
+                            released, unreleased = _spawn_release_own_hold(
+                                a.root, rec, result['review']['head'])
+                            cleared, uncleared = cleared + released, "; ".join(
+                                p for p in (uncleared, unreleased) if p)
                             if cleared or uncleared:
                                 summary += "\n\n" + "\n".join(
                                     cleared + ([uncleared] if uncleared else []))
@@ -10673,7 +10934,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary
-                    _spawn_end(a, rec['name'], verdict, summary, 'report', detached=False)
+                    _spawn_end(a, rec['name'], verdict, summary, 'report', detached=False,
+                               statement=result.get('item'))
                 elif cause:
                     _spawn_end(a, rec['name'], 'failed', 'job budget reached: ' + cause,
                                cause, detached=False)
@@ -10710,6 +10972,11 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
         except Exception as error:
             problems.append('terminal reconciliation UNKNOWN (' + type(error).__name__ + ')')
     if not dry_run:
+        from . import job_item_status
+        try:
+            problems += job_item_status.retry(a.root, lambda: _tracker(a), acting=_declared_actor)
+        except Exception as error:  # noqa: BLE001 — a status retry must never stop the reap
+            problems.append(f"item status retry unproved ({type(error).__name__})")
         try:
             lines += _spawn_report_lost(a)
         except Exception as error:  # noqa: BLE001 — a report must never stop the reap
@@ -10813,6 +11080,12 @@ def _pressure_reap(a, policy) -> list[str]:
                 print(f"  disk: {row['line']}", file=sys.stderr)
     except (OSError, ValueError, subprocess.SubprocessError, eph.Refused) as error:
         print(f"  disk: job scratch unknown: {type(error).__name__}", file=sys.stderr)
+    from . import tool_caches
+    try:
+        with _measure_sweep('tool-caches'):
+            tool_caches.sweep(a.root, policy)
+    except Exception as error:  # noqa: BLE001 - a cache pass never stops the sweep
+        print(f"  disk: tool caches unknown: {type(error).__name__}", file=sys.stderr)
     comment = _spawn_item_comment(a)
     for r in receipts:
         print(f"  disk: {r['line']}", file=sys.stderr)
@@ -11736,8 +12009,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             try:
                 mcp_limits.prepare_launch(a.root, card.name, panes, session)
             except mcp_limits.PaneScopeUnsettled as exc:
-                # tmux moves a pane into its own scope once, when it forks it.
-                # Waiting longer on this one may never help, so replace it once.
+                # tmux asks for the scope once, when it forks the pane. The full
+                # launch wait is over, so replace the pane once.
                 # Nothing has been typed yet, so no job can run twice.
                 print(f"  {exc}; retrying once in a fresh pane", file=sys.stderr)
                 panes.respawn(session, cwd=card.workspace)
@@ -11923,6 +12196,13 @@ def _agent_foreground(panes, session: str) -> bool | None:
     return fg not in SHELL_COMMANDS
 
 
+def _mark_codex_signed_out(a, job, session: str) -> None:
+    """Hold Codex launches on this host until its auth file changes."""
+    from . import codex_auth
+    codex_auth.mark(a.root, session,
+                    codex_auth.auth_file((job or {}).get("codex_trust_config")))
+
+
 def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
     """Inject unread durable mail into a verified new session, then acknowledge it.
 
@@ -12039,6 +12319,14 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 before = panes.capture(session, history=200, attrs=True,
                                        timeout=min(2, remaining))
                 state = input_state(before)
+                from .codex_auth import signed_out
+                if signed_out(before):
+                    # Without this the wait sees no composer for 60 s, and the
+                    # next ticket meets the same menu. Name it, hold Codex.
+                    _mark_codex_signed_out(a, job, session)
+                    a._startup_failure = ("Codex is signed out on this host (sign-in "
+                                          "screen, no composer); nothing typed")
+                    return False
                 if state not in (INPUT_EMPTY, INPUT_PLACEHOLDER, INPUT_ABSENT):
                     a._startup_failure = "startup composer is not confirmed empty; nothing typed"
                     return False
@@ -12054,6 +12342,10 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
             # aegis-js1 cause 7: observe longer for this launch's end marker;
             # recovery never sends input (codex_start_retry).
             if job is None or harness_mod.name_for(card, root=a.root) != "codex":
+                raise
+            if isinstance(unobserved, PaneCodexSignedOut):
+                # No turn can start behind a sign-in menu; waiting longer
+                # only delays the named failure.
                 raise
             from .codex_start_retry import recover_unobserved_start
             submitted = recover_unobserved_start(
@@ -12082,6 +12374,8 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 if marker in screen:
                     break
     except Exception as e:  # noqa: BLE001 -- keep the pointers as the recovery
+        if job is not None and isinstance(e, PaneCodexSignedOut):
+            _mark_codex_signed_out(a, job, session)
         if job is not None and isinstance(e, PaneSubmissionUnverified):
             from .codex_submission_trace import record_unverified
             record_unverified(a.root, card.name, panes, session,
@@ -22737,8 +23031,13 @@ def _cmd_tend(a) -> int:
         time.sleep(loop)
 
 
-def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
-    """One census, with any forge credential held only while it is read."""
+def _crew_velocity(a, cfg, agents, panes, governors, verdicts, *, read_only=False,
+                   budget=None, on_failure=None) -> str:
+    """One census, with any forge credential held only while it is read.
+
+    `read_only` withholds the stale-ready close whatever `[velocity]
+    close_stale` says, so the census writes nothing to the tracker.
+    """
     from contextlib import ExitStack
     from tempfile import TemporaryDirectory
     from . import forge_lifecycle, velocity_forge as vf
@@ -22752,9 +23051,10 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
                 home = held.enter_context(TemporaryDirectory(prefix='shantytown-credentials-'))
                 env = _spawn_forge_env(cfg, rows, home)
             return forge_lifecycle.api({"forge": "forgejo"}, None, environ=env)
-        budget = vf.Budget()
+        budget = budget or vf.Budget()
         return _crew_velocity_census(a, cfg, agents, panes, governors, verdicts,
-                                     vf.forges(forgejo_api, budget), budget)
+                                     vf.forges(forgejo_api, budget), budget,
+                                     read_only=read_only, on_failure=on_failure)
 
 
 def _velocity_links(records, forge_by_repo) -> dict:
@@ -22787,7 +23087,8 @@ def _velocity_links(records, forge_by_repo) -> dict:
     return links
 
 
-def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, budget) -> str:
+def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, budget, *,
+                          read_only=False, on_failure=None) -> str:
     """Bind the velocity census sources to this pass's own readings.
 
     Stale-ready closure is off unless `[velocity] close_stale` is set, and even
@@ -22885,7 +23186,8 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
             "children": list(item.closed_children),
         }
 
-    closer = getattr(tracker, "fenced_close", None) if cfg.velocity_close_stale else None
+    closer = (getattr(tracker, "fenced_close", None)
+              if cfg.velocity_close_stale and not read_only else None)
 
     def stale(rows):
         candidates = [r["id"] for r in rows if r.get("id") in links]
@@ -22925,7 +23227,8 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
                          repos=lambda: forges.inventory(cfg.velocity_repos), stale=stale,
                          check_budget=budget.timeout)
     return "crew velocity: " + cv.tend_callback(root, Path(cfg.velocity_census), sources,
-                                                writer=cfg.velocity_writer or None)
+                                                writer=cfg.velocity_writer or None,
+                                                on_failure=on_failure)
 
 
 def _code_fingerprint(pkg=None) -> str | None:
@@ -22948,8 +23251,42 @@ from .tend_read_reuse import scoped_pass as _tend_read_scope
 from .sweep_rotation import measure as _measure_sweep
 
 
-def _admission_denied_census(a, cfg, reg, panes, runtime, verdict_for):
-    """A busy launch lock must not also block the fleet owner's observations."""
+# The held pass has already been refused its launch, so these reads delay no
+# launch; the budget bounds how long they keep the unit running. It is the
+# normal pass's census budget: a smaller one would make every held census
+# partial on a fleet whose complete reads take a minute.
+HELD_VELOCITY_BUDGET_S = 90
+
+
+def _admission_denied_census(a, cfg, reg, panes, runtime, verdict_for, velocity=None):
+    """A busy launch lock must not also block the fleet owner's observations.
+
+    `velocity` runs one read-only crew velocity census AFTER the duty census
+    has decided this pass's result. Its failure is reported, never returned.
+    """
+    rc = _admission_denied_duties(a, cfg, reg, panes, runtime, verdict_for)
+    if velocity is not None and cfg.velocity_census and not a.dry_run and runs_fleet_sweeps(cfg):
+        _admission_held_velocity(velocity)
+    return rc
+
+
+def _admission_held_velocity(velocity):
+    """A held pass otherwise publishes no velocity, and the consumer expires it."""
+    from . import crew_velocity as cv, velocity_forge as vf
+    failed = []
+    try:
+        with _measure_sweep('crew-velocity-census', enabled=True):
+            velocity(read_only=True, budget=vf.Budget(HELD_VELOCITY_BUDGET_S),
+                     on_failure=failed.append)
+    except Exception as exc:  # noqa: BLE001 — the launch decision is already made
+        failed.append(cv.failure('setup', exc))
+    if failed:
+        print(f'  admission held, velocity census PARTIAL ({failed[-1]})', file=sys.stderr)
+    else:
+        print('  admission held, read-only velocity census published', file=sys.stderr)
+
+
+def _admission_denied_duties(a, cfg, reg, panes, runtime, verdict_for):
     if a.dry_run or not runs_fleet_sweeps(cfg):
         return CANNOT_TELL
     from .stranded_adapter import mode, sweep
@@ -22963,8 +23300,15 @@ def _admission_denied_census(a, cfg, reg, panes, runtime, verdict_for):
             IdleFleetAlerter(Path(a.root), reg, panes, runtime,
                              verdict_for=verdict_for).sweep([], census_only=True)
         except Exception as exc:
-            print(f'  admission held, idle census UNKNOWN ({type(exc).__name__})',
-                  file=sys.stderr)
+            # A bounded stage and reason, never exception text: the type name
+            # alone could not tell an unknown pane from a timed-out read.
+            from . import idle_work
+            failure = idle_work.incomplete('setup', exc)
+            print(f'  admission held, idle census UNKNOWN ({failure})', file=sys.stderr)
+            try:
+                idle_work.record_failure(a.root, failure.stage, failure.reason)
+            except OSError:
+                print('  admission held, idle census failure note UNKNOWN', file=sys.stderr)
         with _measure_sweep('stranded-owner-census', enabled=True):
             sweep(a.root, reg, _tracker(a), panes, None, census_only=True)
     except Exception as exc:
@@ -23344,7 +23688,8 @@ def _tend_once(a, quiet: bool = False) -> int:
                                                 budget_agents=agents)
         except fg.AdmissionUnavailable as exc:
             print('  held: administrator launch serialization: ' + str(exc), file=sys.stderr)
-            return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict)
+            return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict,
+                                            lambda **k: _crew_velocity(a, cfg, agents, panes, governors, verdicts, **k))
     # EPHEMERAL CARDS ARE NEVER RESPAWNED (aegis-c01c.2). A dead or expired
     # ephemeral agent is REAPED instead: its result is reported to the
     # administrator and it is torn down. Respawning one is exactly how a spawned
@@ -23373,7 +23718,8 @@ def _tend_once(a, quiet: bool = False) -> int:
         print('  held: ' + str(exc), file=sys.stderr)
         if admin_report is not None:
             print(admin_report.render())
-        return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict)
+        return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict,
+                                        lambda **k: _crew_velocity(a, cfg, agents, panes, governors, verdicts, **k))
     if admin_report is not None:
         rep.findings = admin_report.findings + rep.findings
     if a.dry_run:

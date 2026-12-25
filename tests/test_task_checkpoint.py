@@ -947,7 +947,7 @@ def test_done_ending_keeps_a_body_the_job_set_and_adds_the_summary(source, monke
     root, rec, head, api, writes = _job_set_body(source, monkeypatch, forge)
     note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
     assert note == 'end publication: published', note
-    want = f'{NOTES}\n\n{checkpoint.SUMMARY_HEADING}\n\n{SUMMARY}'
+    want = f'{NOTES}\n\n{checkpoint.SUMMARY_SECTION}\n\n{SUMMARY}'
     assert writes == [('patch', {'body': want})]
     assert api(f"repos/{rec['repo']}/pulls/7")['body'] == want
     assert 'body_kept' in eph.read(root, rec['name'])['publication']
@@ -955,12 +955,58 @@ def test_done_ending_keeps_a_body_the_job_set_and_adds_the_summary(source, monke
 
 def test_kept_body_replaces_an_earlier_summary_section_and_the_item_link():
     first = checkpoint.kept_body(NOTES + '\n\nBead: project-sample', 'first summary')
-    assert first == f'{NOTES}\n\n{checkpoint.SUMMARY_HEADING}\n\nfirst summary'
+    assert first == f'{NOTES}\n\n{checkpoint.SUMMARY_SECTION}\n\nfirst summary'
     # A second ending on the same PR replaces its section instead of stacking.
     assert checkpoint.kept_body(first + '\n\nBead: project-sample', 'second') == (
-        f'{NOTES}\n\n{checkpoint.SUMMARY_HEADING}\n\nsecond')
+        f'{NOTES}\n\n{checkpoint.SUMMARY_SECTION}\n\nsecond')
     assert checkpoint.kept_body('Bead: project-sample', 'summary') is None
     assert checkpoint.kept_body('', 'summary') is None
+
+
+QUOTED = (
+    'Install notes.\n\n'
+    'The ending adds a section headed:\n\n'
+    '## Result summary\n\n'
+    'Deployment values to set BEFORE install: A=1.\n\n'
+    '```markdown\n'
+    f'{checkpoint.SUMMARY_MARKER}\n'
+    '## Result summary\n'
+    '```\n\n'
+    '~~~~\n'
+    f'{checkpoint.SUMMARY_MARKER}\n'
+    '~~~\n'
+    '~~~~\n\n'
+    '## Result summary\n\n'
+    'A second report section of the job itself.'
+)
+
+
+def test_kept_body_keeps_the_heading_in_prose_and_a_marker_in_code_blocks():
+    """Cutting at the first '## Result summary' lost the deployment values the
+    job wrote after quoting the heading; only st's own marker line, outside a
+    fenced block, starts the section an ending replaces."""
+    first = checkpoint.kept_body(QUOTED, 'first')
+    assert first == f'{QUOTED}\n\n{checkpoint.SUMMARY_SECTION}\n\nfirst'
+    second = checkpoint.kept_body(first + '\n\nBead: project-sample', 'second')
+    assert second == f'{QUOTED}\n\n{checkpoint.SUMMARY_SECTION}\n\nsecond'
+    # st's section appears once beyond the job's own quoted copy.
+    sec = checkpoint.SUMMARY_SECTION
+    assert second.count(sec) == QUOTED.count(sec) + 1
+
+
+def test_kept_body_without_a_marker_leaves_the_job_body_whole():
+    body = 'Notes.\n\n## Result summary\n\nThe job wrote this one.'
+    assert checkpoint.kept_body(body, 'summary') == (
+        f'{body}\n\n{checkpoint.SUMMARY_SECTION}\n\nsummary')
+
+
+def test_kept_body_cuts_at_the_marker_when_no_fence_hides_it():
+    """The red case: a body whose only marker is st's loses that section."""
+    body = f'Notes.\n\n{checkpoint.SUMMARY_SECTION}\n\nold summary'
+    assert checkpoint.kept_body(body, 'new') == f'Notes.\n\n{checkpoint.SUMMARY_SECTION}\n\nnew'
+    # An unclosed fence hides everything after it, so nothing is cut.
+    open_fence = f'Notes.\n\n```\n{checkpoint.SUMMARY_MARKER}\nold'
+    assert checkpoint.kept_body(open_fence, 'new').startswith(open_fence + '\n\n')
 
 
 def test_kept_body_on_a_private_target_carries_one_item_link(source, monkeypatch):

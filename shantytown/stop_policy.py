@@ -15,6 +15,7 @@ must be able to answer "why did my coordinator not stop?" from it alone.
   1a explicit admin routine-wake budget (opt-in) -> ALLOW: batch ordinary wakes
   2  RULE ZERO: free feedable AND dispatchable      -> BLOCK: dispatch
   2a P0 PLATE: ready P0 nobody works AND capacity    -> BLOCK once per state
+     (or a ready P0 whose job holdings are UNKNOWN)
   2b DIRECTIVE NOT FOLLOWED (tend's evaluation)       -> BLOCK once per evidence
   3  hibernate declines                             -> ALLOW, loudly
   4  a DELIVERABLE pending event                    -> BLOCK: deliver
@@ -50,6 +51,11 @@ member or a free ephemeral slot for unassigned work, a free self slot
 its own. It yields to stood-down and over-capacity exactly as rank 2 does, and
 it blocks ONCE per unchanged (plate, capacity) state: a second stop over the
 same state ALLOWS, loudly, so a deliberate "not now" cannot become a loop.
+A ready P0 whose job holdings are UNKNOWN (the other host's census missing,
+old, unreadable or job-less) blocks once per unchanged (items, reason) state
+too, in words that claim no more than was read. Allowing it outright left a
+hole: that census is unreadable exactly while that host is overloaded, so for
+hours no unowned ready P0 would have prompted the administrator.
 
 RANK 2b IS THE OPERATOR'S STANDING INSTRUCTIONS, CHECKED. Directives were
 recorded and nothing checked them: "full speed ahead" was in force while one
@@ -81,11 +87,13 @@ from .query_identity import declared_command
 
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 
 from . import config
 from . import feed_check as feed_mod
+from . import job_first
 from . import stop_event
 from . import triage
 from .events import FilesEvents
@@ -102,6 +110,7 @@ BY_URGENT = "urgent"
 BY_RULE_ZERO = "rule-zero"
 BY_P0_PLATE = "p0-plate"
 BY_P0_UNCHANGED = "p0-plate-unchanged"
+BY_P0_UNKNOWN = "p0-jobs-unknown"
 BY_DIRECTIVE = "directive-not-followed"
 BY_DIRECTIVE_UNCHANGED = "directive-unchanged"
 BY_HIBERNATE = "hibernating"
@@ -148,11 +157,21 @@ class Capacity:
     ephemeral_slots: int = 0
     self_slots: int = 0
     pool_recruits: bool = False
+    # Tickets queued on this host that will take a free slot before a hand
+    # start could: None when the queue could not be read. Measured: a 5-slot
+    # pool at 5/5 with 4 tickets queued showed "1 free ephemeral slot" for the
+    # seconds the first ticket took to launch, and the administrator was told
+    # to start 23 items by hand.
+    queued: int | None = 0
 
     @property
     def spawnable_slots(self) -> int:
-        """Ephemeral slots the administrator is asked to fill by hand."""
-        return 0 if self.pool_recruits else self.ephemeral_slots
+        """Ephemeral slots the administrator is asked to fill by hand: the free
+        slots the local queue will not take first. An unreadable queue keeps
+        the free count, as before the queue was read; describe() says UNKNOWN."""
+        if self.pool_recruits:
+            return 0
+        return max(0, self.ephemeral_slots - (self.queued or 0))
 
     def can_start(self, item: "P0Item") -> bool:
         if item.owner:
@@ -164,7 +183,9 @@ class Capacity:
         if self.free_crew:
             parts.append(f"free crew: {', '.join(sorted(self.free_crew))}")
         if self.spawnable_slots:
-            parts.append(f"{self.spawnable_slots} free ephemeral slot(s)")
+            queue = ("queue UNKNOWN" if self.queued is None
+                     else f"after {self.queued} queued ticket(s)")
+            parts.append(f"{self.spawnable_slots} free ephemeral slot(s), {queue}")
         if self.self_slots:
             parts.append(f"{self.self_slots} free slot(s) of your own")
         return "; ".join(parts) or "none"
@@ -190,6 +211,11 @@ class Inputs:
     pending: list = field(default_factory=list)      # NOT consumed — a read
     free_feedable: list = field(default_factory=list)
     dispatchable: int = 0
+    # Rule Zero's dispatchable items as (id, title), for naming at most ten.
+    # The count used to be this list itself, so the block message printed the
+    # whole ready board (64.5 KB in one measured stop).
+    dispatchable_items: list = field(default_factory=list)
+    job_pool: bool = False      # the deployment declares an ephemeral pool
     # Ready, unassigned, claimable — and REFUSED BY THE GOVERNOR's priority floor
     # (aegis-diasw). Not folded into `dispatchable`: the whole defect was that
     # "throttle holding" and "feeder broken" were the same observation, and one
@@ -215,6 +241,16 @@ class Inputs:
     p0_held: int = 0
     throttled_ids: set[str] = field(default_factory=set)
     p0_held_ids: set[str] = field(default_factory=set)
+    # P0 plate items whose job holdings could not be read (this host's ledger,
+    # or another host's census missing or old), and why. They are left out of
+    # `p0_plate`: claiming "nobody is working on" an item a job on another
+    # host may hold blocked the administrator over work already running.
+    p0_unknown: list = field(default_factory=list)
+    p0_unknown_why: str = ""
+    # Why the items still on the plate count as unworked: what was read and
+    # found holding nothing, and what could not be read. One sentence for the
+    # whole plate, because every listed item passed the same reads.
+    p0_unworked_why: str = ""
     # RANK 2b: the last tend evaluation of every directive, and the state this
     # rank last blocked on (from its ledger).
     directives: list = field(default_factory=list)
@@ -245,6 +281,13 @@ class Inputs:
         if self.role != "administrator":
             return []
         return [i for i in self.p0_plate if self.capacity.can_start(i)]
+
+    @property
+    def p0_unknown_startable(self) -> list:
+        """Plate items capacity could start but whose jobs are UNKNOWN."""
+        if self.role != "administrator":
+            return []
+        return [i for i in self.p0_unknown if self.capacity.can_start(i)]
 
     @property
     def directive_bad(self) -> list:
@@ -318,35 +361,50 @@ def decide(inp: Inputs) -> Verdict:
         return Verdict(True,
                        f"{len(inp.free_feedable)} free feedable worker(s) "
                        f"({', '.join(sorted(inp.free_feedable))}) and "
-                       f"{inp.dispatchable} dispatchable item(s). Dispatch, or "
-                       f"say why not.{note}", BY_RULE_ZERO)
+                       f"{inp.dispatchable} dispatchable item(s){_dispatch_names(inp)}. "
+                       + (f"Start ephemeral jobs, independent items at the same time "
+                          f"({job_first.command()}); give a worker only lane work or what "
+                          f"no job can do. Or" if inp.job_pool else "Dispatch, or")
+                       + f" say why not.{note}", BY_RULE_ZERO)
 
     startable = inp.p0_startable
-    if startable:
+    unknown_p0 = inp.p0_unknown_startable
+    if startable or unknown_p0:
         # RANK 2a. Same two restraint preconditions as Rule Zero, same words.
         if stood_down:
             return Verdict(False,
-                           f"the fleet is STOOD DOWN ({len(startable)} ready P0 "
+                           f"the fleet is STOOD DOWN "
+                           f"({len(startable) + len(unknown_p0)} ready P0 "
                            f"item(s) with capacity left alone). Clear `[fleet] "
                            f"stood_down` to resume.", BY_STOOD_DOWN)
         if over_capacity:
             return Verdict(False,
                            f"host load {inp.load_per_core:.1f}/core is over the "
                            f"{cap:.1f} ceiling — NOT demanding P0 starts on a "
-                           f"saturated box. {len(startable)} P0 item(s) wait.",
+                           f"saturated box. "
+                           f"{len(startable) + len(unknown_p0)} P0 item(s) wait.",
                            BY_STOOD_DOWN)
-    if startable and not _p0_unchanged(inp):
-        top, more = _top(startable)
+    if (startable or unknown_p0) and not _p0_unchanged(inp):
         note = ""
         if inp.hibernate is not None and inp.hibernate.enabled:
             note = (" Hibernate is enabled and was OVERRIDDEN: there is P0 work "
                     "to start.")
+        if not startable:
+            # UNKNOWN only: nothing was read that says nobody works these, so
+            # the words say what was not read and ask for a check.
+            return Verdict(True, f"{_unknown_note(inp)} Blocks once per "
+                           f"unchanged items and reason.{note}", BY_P0_PLATE)
+        top, more = _top(startable)
         return Verdict(True,
                        f"{len(startable)} ready P0 item(s) nobody is working on "
                        f"and capacity to start them ({inp.capacity.describe()}). "
-                       f"Top by priority+rank: {top}{more}. Start them — hand "
-                       f"out, spawn, or take your own — or re-rank/defer and "
-                       f"say why. Blocks once per unchanged plate.{note}",
+                       f"Top by priority+rank: {top}{more}.{_unworked_note(inp)} Start them — "
+                       + (f"a job for each, at the same time ({job_first.command()}); by "
+                          f"hand only what no job can do" if inp.job_pool else
+                          "hand out, spawn, or take your own")
+                       + f" — or re-rank/defer and "
+                       f"say why. Blocks once per unchanged plate.{note}"
+                       f"{_unknown_note(inp, lead=' ')}",
                        BY_P0_PLATE)
 
     bad = inp.directive_bad
@@ -406,6 +464,13 @@ def decide(inp: Inputs) -> Verdict:
                      f"blocking twice for the same state; a change to the "
                      f"plate or capacity re-arms it.")
 
+    if unknown := _unknown_note(inp):
+        if not startable:
+            unknown = (f"{unknown} UNCHANGED since the last block — not "
+                       f"blocking twice; a changed item set or reason re-arms "
+                       f"it.")
+        unchanged = f"{unchanged} {unknown}".strip()
+
     if bad:
         keys = ", ".join(r.key for r in bad)
         unchanged = (f"{unchanged} Directive(s) still not followed, evidence "
@@ -427,8 +492,9 @@ def decide(inp: Inputs) -> Verdict:
                        f"{inp.throttled_why} {unchanged}".strip(),
                        BY_THROTTLED)
     if unchanged:
-        return Verdict(False, unchanged,
-                       BY_P0_UNCHANGED if startable else BY_DIRECTIVE_UNCHANGED)
+        by = (BY_P0_UNCHANGED if startable else
+              BY_DIRECTIVE_UNCHANGED if bad else BY_P0_UNKNOWN)
+        return Verdict(False, unchanged, by)
     return Verdict(False, "", BY_NOTHING)
 
 
@@ -456,6 +522,136 @@ def directive_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
     return ""
 
 
+def _dispatch_names(inp: Inputs, limit: int = 10) -> str:
+    """At most `limit` dispatchable item ids, never the whole board."""
+    ids = [str(item[0]) for item in inp.dispatchable_items[:limit]]
+    if not ids:
+        return ""
+    more = inp.dispatchable - len(ids)
+    return f" ({', '.join(ids)}{f' +{more} more' if more > 0 else ''})"
+
+
+def _unworked_note(inp: Inputs) -> str:
+    return f" Why unworked: {inp.p0_unworked_why}." if inp.p0_unworked_why else ""
+
+
+def _unknown_note(inp: Inputs, lead: str = "") -> str:
+    """The UNKNOWN line for P0s whose jobs could not be checked, or ''.
+
+    It names what was not read (host, reason, census age) and asks for a
+    check: it must never say "nobody is working on" these items."""
+    items = inp.p0_unknown_startable
+    if not items:
+        return ""
+    top, more = _top(items)
+    return (f"{lead}{len(items)} ready P0 item(s), job holdings UNKNOWN "
+            f"({inp.p0_unknown_why}): check or start: {top}{more}.")
+
+
+@dataclass
+class Holdings:
+    """What the job ledger and the peer censuses say holds an item, read once
+    per stop for rank 2 and rank 2a alike.
+
+    `held` maps an item to why it is worked: a live, launching or ending task
+    job or a queued or claimed task ticket on any host; a finished task job on
+    any host whose report still holds it (done or merged: in review or
+    awaiting acceptance; blocked: within the spawn guard's window); or a child
+    item that one of these holds. `unknown` is why the job half could not be
+    read (rank 2a then says UNKNOWN). `unread` lists what was not read but
+    leaves today's behaviour: finished jobs of a host whose census predates
+    them, this host's unreadable finished-job record, pull requests (no
+    network read at Stop time)."""
+    held: dict = field(default_factory=dict)
+    unknown: str = ""
+    unread: list = field(default_factory=list)
+    peers: tuple = ()
+
+    def why_unworked(self) -> str:
+        where = "this host" + (f" or {', '.join(self.peers)}" if self.peers else "")
+        text = (f"no live or queued task job or ticket, no done or recently blocked "
+                f"job report, and no child holding one, on {where}")
+        notes = [*self.unread, "pull requests are not read at Stop time"]
+        return f"{text} ({'; '.join(notes)})"
+
+
+def _report_why(host: str, row: dict) -> str:
+    pr = (f" on {row['repo']}#{row['pr']}" if row.get("repo") and row.get("pr") else
+          " with no pull request")
+    state = ("in review or awaiting acceptance" if row.get("verdict") != "blocked"
+             else "held after a blocked report")
+    return f"{row['name']}{f' on {host}' if host else ''} reported {row['verdict']}{pr}: {state}"
+
+
+def job_holdings(root, *, peers=None, parents=None, now=None, max_age=None) -> Holdings:
+    """Read the holdings (Holdings) from this host's ledger and queue and the
+    peer census cache. A Stop hook fires every turn, so the other hosts are
+    read from the census cache that admission and tend keep, never over ssh.
+
+    `parents` maps an item id to its parent's id, from the board rows already
+    read; a parent is held while a child is, because the child carries its
+    work. Nothing is inferred from the spelling of an id."""
+    from . import peer_items
+    local = peer_items.census_rows(root)
+    rows = [("", r) for r in local or ()]
+    unknown = "this host's job ledger is unreadable" if local is None else ""
+    mine = peer_items.census_reports(root, now=now)
+    reports = [("", r) for r in mine or ()]
+    unread = [] if mine is not None else ["this host's finished-job record is unreadable"]
+    names: tuple = ()
+    if peers:
+        names = tuple(sorted(p.name for p in peers.values()))
+        remote, theirs, missing, unreported = peer_items.cached_census(
+            root, peers, now=now,
+            max_age=peer_items.JOBS_MAX_AGE if max_age is None else max_age)
+        rows += remote
+        reports += theirs
+        if missing:
+            unknown = "; ".join(filter(None, (
+                unknown, f"jobs on other host(s) UNKNOWN: {', '.join(missing)}")))
+        if unreported:
+            unread.append(f"finished jobs on {', '.join(unreported)} UNKNOWN: "
+                          "its census predates them")
+    held: dict = {}
+    for host, r in rows:
+        why = f"{r['name']}{f' on {host}' if host else ''} ({r['state']})"
+        for key in (r["item"], *(r.get("members") or ())):
+            held.setdefault(key, why)
+    newest: dict = {}
+    for host, r in reports:
+        if r["item"] not in newest or r["ended_at"] > newest[r["item"]][1]["ended_at"]:
+            newest[r["item"]] = (host, r)
+    for item, (host, r) in newest.items():
+        held.setdefault(item, _report_why(host, r))
+    for child, why in list(held.items()):
+        seen, up = {child}, (parents or {}).get(child)
+        while up and up not in seen:
+            held.setdefault(up, f"child {child}: {why}")
+            seen.add(up)
+            up = (parents or {}).get(up)
+    return Holdings(held=held, unknown=unknown, unread=unread, peers=names)
+
+
+def p0_job_holdings(root, plate, *, peers=None, now=None, max_age=None,
+                    holdings=None):
+    """(plate without held items, UNKNOWN items, why) for rank 2a.
+
+    The gate counted unowned P0s as unworked while a job on the other host ran
+    them, and while a finished job's pull request waited in review: of 8 P0s
+    one stop listed as unworked that a dry-run spawn would have queued, all 8
+    had a job that ended today with a pull request or a result. A missing or
+    old census makes every unheld unassigned item UNKNOWN, never "nobody is
+    working"."""
+    h = holdings if holdings is not None else job_holdings(
+        root, peers=peers, now=now, max_age=max_age)
+    free = [i for i in plate if i.id not in h.held]
+    if not h.unknown:
+        return free, [], ""
+    # The administrator's own items stay countable: it holds them, so another
+    # host's unread census cannot turn them into somebody else's work.
+    return ([i for i in free if i.owner], [i for i in free if not i.owner], h.unknown)
+
+
 def _top(items) -> tuple[str, str]:
     top = ", ".join(_name(i) for i in items[:3])
     return top, (f" (+{len(items) - 3} more)" if len(items) > 3 else "")
@@ -474,15 +670,25 @@ def p0_state(inp: Inputs) -> str:
     """The (startable plate, capacity) fingerprint rank 2a refuses to block on
     twice. Order-insensitive in the plate; capacity by its three numbers and the
     free crew's names only when unassigned work can use them. Unrelated
-    capacity churn must not re-arm a block over the administrator's own P0s."""
+    capacity churn must not re-arm a block over the administrator's own P0s.
+
+    UNKNOWN items add their ids and reason, with the census age taken out:
+    the age grows on every stop, and a key that changes on every stop would
+    block on every stop. With nothing UNKNOWN the key is what it always was."""
+    startable = inp.p0_startable + inp.p0_unknown_startable
     ids = ",".join(sorted(i.id for i in inp.p0_startable))
     c = inp.capacity
-    unassigned = any(not item.owner for item in inp.p0_startable)
-    own = any(item.owner for item in inp.p0_startable)
+    unassigned = any(not item.owner for item in startable)
+    own = any(item.owner for item in startable)
     crew = c.free_crew if unassigned else ()
-    return (f"{ids}|crew={','.join(sorted(crew))}"
-            f"|eph={c.spawnable_slots if unassigned else 0}"
-            f"|self={c.self_slots if own else 0}")
+    key = (f"{ids}|crew={','.join(sorted(crew))}"
+           f"|eph={c.spawnable_slots if unassigned else 0}"
+           f"|self={c.self_slots if own else 0}")
+    if unknown := inp.p0_unknown_startable:
+        why = re.sub(r"\d+(?:s| min| h) old", "old", inp.p0_unknown_why)
+        key += (f"|unknown={','.join(sorted(i.id for i in unknown))}"
+                f"|why={why}")
+    return key
 
 
 def p0_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
@@ -504,7 +710,7 @@ def p0_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
     if verdict.by in (BY_URGENT, BY_ADMIN_BUDGET, BY_RULE_ZERO, BY_STOOD_DOWN,
                       BY_ERROR):
         return None
-    if inp.p0_startable and _p0_unchanged(inp):
+    if (inp.p0_startable or inp.p0_unknown_startable) and _p0_unchanged(inp):
         return inp.p0_last
     return ""
 
@@ -605,6 +811,7 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
         # the tier while the delegating half kept running.
         return inp
 
+    inp.job_pool = job_first.pool(root)
     # Rule Zero and rank 2a must judge the same board snapshot. Include my
     # plate in Rule Zero's scoped read so rank 2a never needs a second query.
     queue = None
@@ -615,10 +822,45 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
             queue = feed_mod.queue_state(root, reg, owners=sorted(set(owners) | {me}))
         return queue
 
+    cfg, err = config.load_or_default(root)
+    slots = ephemeral_free_slots(root)
+    queued = ephemeral_queued(root) if slots else 0
+    holdings = None
+
+    def read_holdings(rows=()):
+        nonlocal holdings
+        if holdings is None:
+            parents = {str(r.get("id")): str(r["parent"]) for r in rows
+                       if isinstance(r, dict) and r.get("parent")}
+            holdings = job_holdings(root, peers=cfg.host_peers, parents=parents, now=now)
+        return holdings
+
     try:
         free, ready, held = feed_mod.gate_inputs(
             root, reg, panes, runtime, me, queue_reader=queue_reader)
-        inp.free_feedable, inp.dispatchable = free, ready
+        count = ready if isinstance(ready, int) else None  # a bare count names nothing
+        ready = [] if count is not None else list(ready)
+        if free and ready:
+            # The same holdings rank 2a reads: an item a job, ticket or
+            # finished job's report holds is not dispatchable work. Measured:
+            # of six items this rank offered, none could start (merged pull
+            # requests, one approved and on hold, one gated).
+            try:
+                # The board gate_inputs already read, for parents; never a
+                # second read.
+                board = queue or ((), ())
+                h = read_holdings([*board[0], *board[1]])
+                ready = [item for item in ready if item[0] not in h.held]
+            except Exception as exc:  # noqa: BLE001 — keep the unfiltered list
+                print(f"stop_policy: Rule Zero holdings read FAILED ({exc!r}) — "
+                      "judging the unfiltered ready list", file=sys.stderr)
+        if free and (ready or count) and inp.job_pool and max(0, slots - (queued or 0)) == 0:
+            # No job can start, so the only dispatch left is to a worker; one
+            # that reports to another lead is that lead's to feed.
+            free = [w for w in free if _lead_of(reg, w) in ("", me)]
+        inp.free_feedable = free
+        inp.dispatchable_items = ready if free else []
+        inp.dispatchable = (count if count is not None else len(ready)) if free else 0
         inp.throttled = len(held)
         inp.throttled_ids = {item[0] for item in held}
         inp.throttled_why = held[0][2] if held else ""
@@ -626,22 +868,24 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
         print(f"stop_policy: Rule Zero feed-path read FAILED ({exc!r}) — "
               "ALLOWING this stop because the gate cannot prove work is dispatchable",
               file=sys.stderr)
-        inp.free_feedable, inp.dispatchable = [], 0
+        inp.free_feedable, inp.dispatchable, inp.dispatchable_items = [], 0, []
 
-    cfg, err = config.load_or_default(root)
     try:
-        slots = ephemeral_free_slots(root)
         # No possible capacity, no board read: the rank could not fire.
         if inp.free_feedable or slots or cfg.fleet.admin_self_slots:
+            rows: list = []
             plate, in_flight, inp.p0_held = gather_p0(
                 root, reg, me,
                 p0_reader=p0_reader or (lambda: queue_reader(owners=[me])),
-                held_ids=inp.p0_held_ids)
-            inp.p0_plate = plate
+                held_ids=inp.p0_held_ids, rows_out=rows)
+            h = read_holdings(rows)
+            inp.p0_plate, inp.p0_unknown, inp.p0_unknown_why = p0_job_holdings(
+                root, plate, holdings=h)
+            inp.p0_unworked_why = h.why_unworked()
             inp.capacity = Capacity(
                 free_crew=tuple(inp.free_feedable), ephemeral_slots=slots,
                 self_slots=max(0, cfg.fleet.admin_self_slots - in_flight),
-                pool_recruits=bool(cfg.ephemeral.recruit))
+                pool_recruits=bool(cfg.ephemeral.recruit), queued=queued)
             inp.p0_last = (p0_ledger or P0Ledger(root)).last(me)
     except Exception as exc:      # noqa: BLE001 — fail open: no plate, no block
         print(f"stop_policy: P0-plate read FAILED ({exc!r}) — rank 2a is OFF "
@@ -685,6 +929,32 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
         log = wake_log if wake_log is not None else WakeLog(root)
         inp.minutes_quiet = log.minutes_since(me, now or time.time())
     return inp
+
+
+def _lead_of(reg, name: str) -> str:
+    try:
+        return str(reg.get(name).reports_to or "")
+    except Exception:  # noqa: BLE001 — an unreadable card keeps the worker
+        return ""
+
+
+def ephemeral_queued(root) -> int | None:
+    """Tickets queued on this host that will take a free slot first, or None
+    when the queue cannot be read.
+
+    A queued ticket counts, and so does a claimed one whose launch has not
+    written its job record yet: that record is what slot_holders counts, so a
+    claim with a record is already out of the free slots."""
+    try:
+        from . import ephemeral as eph
+        jobs = eph.records(root)
+        return sum(1 for t in eph.tickets(root, strict=True)
+                   if t.get("state", eph.QUEUED) == eph.QUEUED
+                   or (t.get("state") == eph.CLAIMED and eph.claim_record(t, jobs) is None))
+    except Exception as exc:  # noqa: BLE001 — UNKNOWN, named by describe()
+        print(f"stop_policy: ephemeral queue read FAILED ({exc!r}) — queue UNKNOWN",
+              file=sys.stderr)
+        return None
 
 
 def ephemeral_free_slots(root) -> int:
@@ -797,9 +1067,11 @@ def p0_plate(ready_rows, active_rows, me: str, *, admits=None, now=None, held_id
     return plate, in_flight, held
 
 
-def gather_p0(root, reg, me: str, *, p0_reader=None, held_ids=None):
+def gather_p0(root, reg, me: str, *, p0_reader=None, held_ids=None, rows_out=None):
     """Read the board ONCE for rank 2a: ready rows scoped to me + unassigned,
-    and my active rows. Raises; the caller fails open."""
+    and my active rows. `rows_out`, when given, receives every row read, so
+    the holdings can walk parents without a second read. Raises; the caller
+    fails open."""
     if p0_reader is not None:
         ready_rows, active_rows = p0_reader()
     else:
@@ -818,6 +1090,8 @@ def gather_p0(root, reg, me: str, *, p0_reader=None, held_ids=None):
     except Exception as exc:
         # Advisory ordering must not erase an independently proven P0 plate.
         print(f"focus epic ordering UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+    if rows_out is not None:
+        rows_out.extend(focus_rows)
     return p0_plate(feed_mod.startable_here(root, reg, ready_rows), active_rows, me,
                     focus_epics=focus, focus_rows=focus_rows,
                     admits=feed_mod.governor_admits(root), held_ids=held_ids)

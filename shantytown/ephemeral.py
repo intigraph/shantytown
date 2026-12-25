@@ -578,6 +578,8 @@ def write(root, rec: dict, *, _run_update: bool = False, _apply_update: bool = F
         rec = dict(rec, shuttle_run=current["shuttle_run"])
     if not _apply_update and current is not None and "apply_messages" in current:
         rec = dict(rec, apply_messages=current["apply_messages"])
+    if not _apply_update and current is not None and "apply_run" in current:
+        rec = dict(rec, apply_run=current["apply_run"])
     # A stale lifecycle snapshot must never rearm a consumed deployment.
     if current is not None and "apply_consumed" in current:
         rec = dict(rec, apply_consumed=current["apply_consumed"])
@@ -1107,6 +1109,20 @@ def review_holders(root, item: str, repo, pr, head, *, ticket: str | None = None
     return held
 
 
+def apply_holders(root, req: Request, *, ticket: str | None = None) -> list[str]:
+    """Live apply jobs and queued tickets for this exact scope. Repeating a
+    command that only queued must not apply the same change twice. Caller holds
+    lock()."""
+    def scope(r):
+        return (r.get("job"), r.get("repo"), r.get("head"), r.get("limit"),
+                frozenset((r.get("tags") or "").split(",")))
+    wanted = scope(vars(req))
+    held = [f"{r['name']} ({r.get('state')})" for r in live(root) if scope(r) == wanted]
+    held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
+             if scope(t) == wanted and t.get("id") != ticket]
+    return held
+
+
 def free_slots(root) -> int:
     """Ephemeral slots free on this host: the cap minus live jobs. The plug
     stop_policy.ephemeral_free_slots reads (aegis-c01c.1, Rule Zero)."""
@@ -1384,6 +1400,20 @@ def model_for(harness: str, policy) -> str | None:
 # administrator boundary unless they opt in explicitly.
 ADMINISTRATOR_ONLY = ("administrator",)
 JOB_MANAGERS = ("administrator", "lead")
+#: [ephemeral.spawn_roles] key -> the job kinds it covers. Apply changes live
+#: hosts, so a deployment names its roles separately.
+SPAWN_ROLE_KEYS = {"jobs": ("task", "review", "triage"), "apply": ("apply",)}
+
+
+def spawn_admit(policy, job: str | None) -> tuple[str, ...]:
+    """The roles that may queue a NEW job of this kind. Stop, retry, reap and
+    pool changes act on other agents' jobs and stay with JOB_MANAGERS."""
+    roles = next(((getattr(policy, "spawn_roles", {}) or {}).get(key)
+                  for key, jobs in SPAWN_ROLE_KEYS.items() if job in jobs), None)
+    if roles is None:
+        return JOB_MANAGERS
+    # The pool launches its own picks as the administrator, so it always stays.
+    return ("administrator", *(role for role in roles if role != "administrator"))
 
 
 def authority(actor: str | None, role_of: Callable[[str], str | None], *,
@@ -1410,7 +1440,11 @@ def authority(actor: str | None, role_of: Callable[[str], str | None], *,
         return
     if is_ephemeral_name(actor):
         raise Refused("an ephemeral agent cannot spawn, stop or retry ephemeral agents")
-    if role_of(actor) not in admit:
+    role = role_of(actor)
+    if role not in admit:
+        if admit not in (ADMINISTRATOR_ONLY, JOB_MANAGERS):
+            raise Refused(f"{actor} has role {role or 'UNKNOWN'}; [ephemeral.spawn_roles] admits "
+                          f"{', '.join(admit)} for this job (route the ask to one of them)")
         if admit == ADMINISTRATOR_ONLY:
             raise Refused(f"{actor} is not the administrator; ephemeral agents are "
                           "managed by the administrator (route the ask there)")
@@ -1528,7 +1562,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     validate(req)
     authority(actor, role_of, require_verified=policy.require_verified_identity,
               recruiter_scope=recruiter_scope, request=req, root=root, host=host,
-              admit=JOB_MANAGERS)
+              admit=spawn_admit(policy, req.job))
     if not administrator:
         raise Refused("no administrator card on this host; nobody would receive "
                       "the result, so nothing is spawned")
@@ -1553,6 +1587,12 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     if pressure:
         # Busy host: the work is fine, so it queues, exactly as for disk.
         raise OverCap(pressure)
+    if harness == "codex":
+        from .codex_auth import refusal as codex_signed_out
+        if refusal := codex_signed_out(root):
+            # Queue, never drop: the work is fine once someone signs in. Each
+            # launch let through here spent ~30 s typing into the sign-in menu.
+            raise OverCap(refusal)
     if refusal := cap_refusal(root, policy, harness, req.job):
         over = policy.max_agents > 0 and not harness_off(policy, harness)
         raise (OverCap if over else Refused)(refusal)
@@ -1706,6 +1746,7 @@ def ticket_for(req: Request, *, harness: str, priority: int | None,
         "requester": requester or "operator", "enqueued_at": now,
         "state": QUEUED, "claimed_by": None, "claimed_at": None,
         "despite_live": despite_live, "not_before": not_before,
+        **({"limit": req.limit, "tags": req.tags} if req.job == "apply" else {}),
     }
 
 
@@ -2406,7 +2447,9 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
                       "  (launching)" if t.get("state") == CLAIMED else "")
                    + ("  OVERDUE" if t.get("overdue_reported_at") else "")
                    + ("  read-only" if t.get("read_only") else "")
-                   + ("  hold" if t.get("hold") else ""))
+                   + ("  hold" if t.get("hold") else "")
+                   + (f"  {t.get('limit')}/{t.get('tags')} at {(t.get('head') or '?')[:12]}"
+                      if t["job"] == "apply" else ""))
     return out
 
 
@@ -2623,6 +2666,11 @@ def _task_deny(rec: dict) -> list:
 
 def _attended_rules(rec: dict) -> dict | None:
     job, repo, pr = rec.get("job"), rec.get("repo"), rec.get("pr")
+    if job == "apply" and rec.get("apply_attended"):
+        # Two commands: run the recorded request, report it. Neither takes a scope.
+        return {"allow": ["Read(./**)", "Bash(st agent spawn --run-apply)",
+                          "Bash(st agent spawn --report:*)",
+                          f"Bash(st agent stats --begin-task {rec['item']})"], "deny": list(_DENY)}
     if job not in ("review", "merge") or not repo or not pr:
         return None
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(repo)) or not str(pr).isdigit():
@@ -2704,6 +2752,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     if not report_only and rec.get("forge") != "forgejo":
         lines.append(f"prefix_rule(pattern=[\"gh\", \"pr\", {q(reads)}, {q(pr)}, \"--repo\", {q(repo)}], "
                      "decision=\"allow\", justification=\"st job: read its own PR\")")
+    if rec["job"] == "apply":
+        lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--run-apply"], '
+                     'decision="allow", justification="st job: run its one recorded apply")')
     if rec["job"] == "merge":
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--merge\"], "
                      "decision=\"allow\", justification=\"st job: guarded merge\")")
@@ -3735,7 +3786,7 @@ When you are done, report EXACTLY ONCE (this posts your result on {item}, tells 
   st agent spawn --report --verdict <{verdicts}> --summary '<nonempty summary, under 1500 chars>'
 Run this command directly with the summary as ONE quoted argument. Do not wrap it in a heredoc,
 pipe, shell script or bash -c: the attended Codex report permission matches the direct command only.
-If you cannot do the job, report --verdict blocked with what is missing. Do not keep trying past your bounds.
+{item_outcome}If you cannot do the job, report --verdict blocked with what is missing. Do not keep trying past your bounds.
 """
 
 WORKER_READ_GUIDANCE = """Worker reads and verdict guidance:
@@ -3836,6 +3887,9 @@ Run exactly once: st agent spawn --run-apply
 Report the printed before -> after recap. Only a successful verified run permits done.
 On any hold, refusal, failure or uncertainty report blocked to the lead.
 Never retry, change scope, obtain credentials or invoke deployment tools directly.""",
+    "apply_wait": """
+The command can run for hours. Use the longest wait your shell tool offers, or its background
+mode, and wait for that same process. If the wait ends first, wait again; never start it again.""",
     "review": """JOB: an INDEPENDENT, NON-AUTHOR review of {repo}#{pr}.
 1. Read the PR at its current head: `gh pr view {pr} --repo {repo} --json headRefOid,author,title,body,files,commits`
    and `gh pr diff {pr} --repo {repo}`. Record the head SHA you reviewed.
@@ -3988,7 +4042,7 @@ New failures or UNKNOWN/missing/timed-out base evidence block publication. CI st
 _SLIM_REPORT = """
 When the task is done, run this ONE command, with the summary as ONE quoted argument, and then stop:
   st agent spawn --report --verdict <{verdicts}> --summary '<what you did and what you found>'
-If you cannot do the task, run the same command with --verdict blocked and say what is missing."""
+{item_outcome}If you cannot do the task, run the same command with --verdict blocked and say what is missing."""
 
 
 def slim_task(rec: dict) -> bool:
@@ -4127,7 +4181,7 @@ def prompt(rec: dict) -> str:
         from .grants import briefing
         from .job_context import render as render_context
         fields = dict(rec, target=target, verdicts="|".join(job_verdicts(rec)),
-                      bounds=_bounds_prompt(rec))
+                      bounds=_bounds_prompt(rec), item_outcome="")
         return (first + _COMMON.format(**fields) + "\n" + read_only_job.job_text(rec)
                 + _item_block(rec) + render_context(rec.get("quipu_context"))
                 + ("\n\n" + briefing(rec["grant"]) if rec.get("grant") else ""))
@@ -4181,11 +4235,12 @@ def prompt(rec: dict) -> str:
                      "Fetch that bundle into this worktree, verify its head and ancestry against "
                      "the leased PR head, merge the saved commit, rerun focused tests, then "
                      "publish through --publish. Reuse this repair instead of redoing it.")
+    from .job_item_status import instructions as item_statement
     fields = dict(rec, pr_metadata=metadata if rec["job"] == "task" and not slim_task(rec) else "",
                   target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
-                  bounds=_bounds_prompt(rec))
+                  bounds=_bounds_prompt(rec), item_outcome=item_statement(rec))
     # Protected jobs must never inherit the attended triage prompt's permission
     # to fix and publish. UID binding is controller ledger data, not an agent
     # environment declaration. Endpoint permissions still need native proof.
@@ -4241,6 +4296,8 @@ The controller posts the verdict. Landing uses the native forge helper, which in
                 + "\n\n" + WORKER_READ_GUIDANCE + _SLIM_REPORT.format(**fields) + findings + grant_line)
     from .job_context import render as render_context
     if rec["job"] == "apply":
+        if rec.get("apply_attended"):
+            job_prompt += _JOBS["apply_wait"]
         return first + _COMMON.format(**fields) + job_prompt.format(**fields) + grant_line
     return (first + (metadata + "\n\n" + common.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + members
@@ -5031,6 +5088,8 @@ def mark_live(root, name: str) -> None:
         # Only a launch in progress needs them.
         rec.pop("relaunch", None)
         rec.pop("launcher", None)
+        from .job_item_status import request_claim
+        request_claim(rec)
         write(root, rec)
     run_step(root, name, "claim")
 
@@ -5322,6 +5381,8 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
             outbox = request(rec)
             if outbox is not None:
                 rec['terminal_reconciliation'] = outbox
+            from .job_item_status import request_settle
+            request_settle(rec)
             write(root, rec)
     return rec
 
@@ -5380,6 +5441,9 @@ def report_text(rec: dict) -> str:
     for field, label in (('publication', 'Publication'), ('end_publication', 'End publication')):
         if rec.get(field):
             text += '\n\n' + label + ': ' + json.dumps(rec[field], sort_keys=True)
+    from .job_apply_attended import evidence
+    if applied := evidence(rec):
+        text += '\n\n' + applied
     return text
 
 
@@ -5484,7 +5548,8 @@ def lifecycle_route(rec: dict) -> str | None:
     """How a PR-lifecycle job's result is routed; None for every other job.
 
     A lead hears only what needs its decision: the review cap is exhausted, the
-    job ended BLOCKED, the landing was refused, or the fix round was refused. A
+    job ended BLOCKED, the landing was refused or belongs to another host, or the
+    fix round was refused. A
     job that FAILED (crashed, timed out, never reported) is a fleet-health fact
     for the administrator, not a PR decision for a lead. Everything else is
     consumed by the lifecycle and kept on the item and in the job ledger."""
@@ -5492,7 +5557,9 @@ def lifecycle_route(rec: dict) -> str | None:
         return None
     if rec.get("review_capped") or rec.get("lifecycle_refusal"):
         return TO_LEAD
-    if (rec.get("landing") or {}).get("state") == "unproved":
+    # "elsewhere": a review-only host approved; nothing here lands it, so a
+    # lead must hand it to the landing host or it stays open unseen.
+    if (rec.get("landing") or {}).get("state") in ("unproved", "elsewhere"):
         return TO_LEAD
     verdict = (rec.get("result") or {}).get("verdict")
     if verdict == "blocked":
@@ -5500,6 +5567,16 @@ def lifecycle_route(rec: dict) -> str | None:
     if verdict == "failed":
         return TO_ADMINISTRATOR
     return LIFECYCLE
+
+
+def queued_by_crew(rec: dict, card_of, is_up) -> bool:
+    """A live worker or keeper queued this job itself. Automation launches as the
+    operator or the administrator, so such a spawner is waiting for the answer."""
+    spawner = rec.get("spawned_by")
+    if (not spawner or spawner in ("operator", rec.get("administrator"))
+            or card_of is None or is_up is None or _live_crew(spawner, card_of, is_up)):
+        return False
+    return card_of(spawner).role not in JOB_MANAGERS
 
 
 def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
@@ -5536,6 +5613,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     if authorship_failure(rec) and AUTHOR_WARNING not in text[:600]:
         text = AUTHOR_WARNING + " " + text
     route = lifecycle_route(rec)
+    if route is not None and queued_by_crew(rec, card_of, is_up):
+        route = TO_LEAD     # result_recipient below names the spawner
     if route == LIFECYCLE:
         # The item comment (or the posted evidence item) and the ledger are the
         # record; no stop event and no wake. Only when that record could not be
@@ -5871,6 +5950,12 @@ def _storage_job_end(root) -> None:
         cfg, _err = config.load_or_default(Path(root))
         fleet_storage.event(root, cfg.ephemeral, job_end=True)
     except Exception:  # noqa: BLE001 - teardown never fails on the storage pass
+        pass
+    from . import tool_caches
+    try:
+        # Shared tool caches, when free space nears the floor (tool_caches.py).
+        tool_caches.sweep(root, cfg.ephemeral)
+    except Exception:  # noqa: BLE001 - teardown never fails on the cache pass
         pass
 
 
@@ -6391,6 +6476,9 @@ def _idle(root, rec, now):
     cutoff = now - IDLE_TIMEOUT_S
     if rec.get("last_turn_at", rec["spawned_at"]) > cutoff:
         return False
+    from .job_apply_attended import running
+    if running(rec):
+        return False
     # A single tool-heavy turn can run for hours without a Stop hook.
     if recent_transcript(rec, root, cutoff):
         return False
@@ -6795,6 +6883,9 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
         res = r.get("result") or {}
         lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']} · ended {res.get('verdict', '?')}"
                      f" ({res.get('cause', '?')}) · worktree {latest_teardown(r)}")
+    # Not cut to `recent`: a write that keeps failing outlives the newest jobs.
+    from .job_item_status import line as status_line
+    lines += [text for r in recs if (text := status_line(r))]
     return lines
 
 

@@ -92,8 +92,8 @@ able to answer "why did my coordinator not stop?" from this list alone.
 |---|---|---|---|
 | 0 | *(side effect, never blocks)* route + persist my own stop event upward | — | survival before any decision; a verdict must not be able to lose the event |
 | 1 | a pending event is **urgent** — a governance alert, or one that ROSE past an unreachable lead | **BLOCK**: deliver | the alert's content is "an agent is working untracked right now"; a risen event means the tier already failed once |
-| 2 | **Rule Zero**: free feedable workers AND dispatchable work both exist | **BLOCK**: dispatch | there is work to hand out. Sleeping through this is the stall the gate exists to prevent, and it OVERRIDES hibernate |
-| 2a | **P0 plate**: a ready P0 nobody is working on AND capacity to start it, in a state not already blocked on | **BLOCK** once: start, or re-rank or record a real blocker; milestone CI/review waits stay in_progress and say why | Rule Zero for the administrator's own plate and for ephemeral slots (§3.1). Yields to stood-down and over-capacity; overrides hibernate out loud |
+| 2 | **Rule Zero**: free feedable workers AND dispatchable work both exist | **BLOCK**: dispatch | there is work to hand out. Sleeping through this is the stall the gate exists to prevent, and it OVERRIDES hibernate. Dispatchable leaves out items the rank 2a holdings hold (§3.1); the block names at most ten item ids and the count, never the board. With a job pool and no free slot after this host's queue, a worker that reports to another lead is that lead's to feed and is not counted |
+| 2a | **P0 plate**: a ready P0 nobody is working on, or one whose job holdings are UNKNOWN, AND capacity to start it, in a state not already blocked on | **BLOCK** once: start, or re-rank or record a real blocker; milestone CI/review waits stay in_progress and say why | Rule Zero for the administrator's own plate and for ephemeral slots (§3.1). Yields to stood-down and over-capacity; overrides hibernate out loud |
 | 2b | **directive not followed**: the last `st fleet tend` evaluation has a FAIL or UNKNOWN directive, in evidence not already blocked on | **BLOCK** once: `DIRECTIVE NOT FOLLOWED: <key> "<excerpt>" \| evidence: … \| do: …` | the operator's standing instructions, checked (§3.2). Reads tend's record, never re-measures. Yields to stood-down and over-capacity |
 | 3 | **hibernate** declines (policy on, schedule not elapsed) | **ALLOW**, loudly | nothing to dispatch and nothing urgent: quiet is correct. Says how many events stay pending |
 | 4 | a **deliverable** pending event (sender not mid-flight) | **BLOCK**: deliver | the ordinary drain |
@@ -161,7 +161,7 @@ number rather than as a new rank:
 | source | starts | measured as |
 |---|---|---|
 | free crew | unassigned items | Rule Zero's free feedable workers (idle, unhauled) |
-| ephemeral slots | unassigned items | `shantytown.ephemeral.free_slots(root)`; counted only while `[ephemeral] recruit = false`. With recruitment on, the pool fills its own slots from ranked ready work, and the administrator is not asked to hand-spawn into them |
+| ephemeral slots | unassigned items | `shantytown.ephemeral.free_slots(root)` minus this host's queued tickets (and claimed tickets whose job record is not written yet), which take a free slot before a hand start could; counted only while `[ephemeral] recruit = false`. With recruitment on, the pool fills its own slots from ranked ready work, and the administrator is not asked to hand-spawn into them. An unreadable queue keeps the free count and the block says `queue UNKNOWN` |
 | self slots | the administrator's own items | `[fleet] admin_self_slots` (default 1) minus the administrator's own `in_progress` items — its in-flight (subagent) work is counted HERE, as occupancy |
 
 A coordinator is never told to execute unassigned work itself: a self slot
@@ -179,6 +179,48 @@ ledger is untouched when a rank above 2a decided (2a never looked), kept while
 the plate is unchanged, and cleared when nothing is startable — a plate that
 empties and refills is a new state. A missing or unreadable ledger reads as
 "never judged": the worst case is one extra block, never a silent one.
+
+**A job is work.** An item is not "nobody is working on" while a task job for
+it is live, launching or ending, or a task ticket for it is queued or claimed,
+on this host or on a declared peer host. The peer's jobs come from the census
+cache that launch admission and the tend pass already save
+(`<root>/governor/peers/`), never over ssh from the hook. When that census is
+missing, unreadable, older than 15 minutes, or carries no job list (or this
+host's own job ledger cannot be read), the unassigned items it could have held
+are **UNKNOWN**: left out of the "nobody is working on" count. The
+administrator's own items stay countable. With no declared peers the census is
+not read.
+
+**A finished job's report is work too.** A task job that ended with its own
+report still holds its item when that report is done or merged (in review or
+awaiting acceptance: the pool never recruits such an item again) or blocked
+within the spawn guard's window (`ephemeral.AFTER_REPORT_WINDOW_S`); a newer
+report of another verdict releases it. Each host's census carries these as
+`item_reports` beside `item_jobs`, so a peer's finished jobs are read from the
+same cache. A census without `item_reports` comes from an older `st`: the plate
+stays as before and the block says that host's finished jobs are UNKNOWN. A
+parent is held while a child (by the board rows' `parent`, never by the id's
+spelling) holds a job, ticket or report. Pull requests are not read at Stop
+time; the block says so. Measured: of 8 P0s a stop called unworked and a
+dry-run spawn would have queued, all 8 had a job that ended that day with a
+pull request in review or a result.
+
+**Why unworked.** The block names what was read and found holding nothing for
+the listed items, and what could not be read, so the reader need not prove it
+again: `Why unworked: no live or queued task job or ticket, no done or recently
+blocked job report, and no child holding one, on this host or <peers> (...)`.
+
+**UNKNOWN blocks once.** A ready P0 with capacity whose job holdings are
+UNKNOWN blocks rank 2a once per unchanged state, in words that claim only what
+was read: `N ready P0 item(s), job holdings UNKNOWN (<host> (<reason>, <census
+age>)): check or start: <items>` — never "nobody is working on". The state key
+is the plate key plus the UNKNOWN item ids and the reason, with the census age
+taken out (an age that grows every stop would block every stop). The next stop
+over the same state allows, naming the items again (`p0-jobs-unknown` when
+nothing else decided); a changed item set or reason blocks once again, and a
+fresh census that shows the jobs clears it. Allowing UNKNOWN outright was a
+hole: a peer's census is unreadable exactly while that host is overloaded, so
+for hours no unowned ready P0 would have prompted the administrator.
 
 **Fail-open.** A failed board read leaves the plate empty and says
 `P0-plate read FAILED` on stderr; a failed ephemeral read counts 0 slots. When
