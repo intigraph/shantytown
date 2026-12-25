@@ -2742,6 +2742,8 @@ an unversioned Codex record is current (Codex totals were never line sums).
 Version 1 Claude totals are shown apart (`tokens_by_counting`,
 `tokens_earlier_counting`, `usage_by_counting`) and never averaged or summed
 with current ones; one factor cannot convert them.
+The stats `tokens` table records `counting_version` on each row it writes; a
+row written before the column has NULL, the line sum. Old rows are not rewritten.
 
 ## Job-owned tool profiles and graph context
 
