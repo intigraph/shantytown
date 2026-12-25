@@ -79,7 +79,8 @@ for the restrictions.
 | `[memory]` | crew file-memory sync | [Per-crew file memory](#per-crew-file-memory-default-off) below, [Crew memory](crew-memory.md) |
 | `[dream]` | spare-capacity reflection | [Sleep / dream](dream.md) |
 | `[hostmem]` | the host memory floor for admitting a launch | `SHANTY_HOSTMEM_FLOOR_GIB` in the table below |
-| `[hostcpu]` | the CPU pressure at which new work is held (`pressure_pct`, `clear_pct`, `settle_seconds`) | [host CPU and memory](ephemeral-agents.md) |
+| `[hostcpu]` | the CPU pressure at which new work is held (`pressure_pct`, `clear_pct`, `settle_seconds`) | [host CPU, disk IO and memory](ephemeral-agents.md) |
+| `[hostio]` | the disk IO pressure at which new work is held: the same keys as `[hostcpu]`, set separately | [host CPU, disk IO and memory](ephemeral-agents.md) |
 | `[escalation_poller]` | carrier records for an escalation poller | the paragraph above |
 
 It is `shantytown.toml`, never `shanty.toml` — `shanty` is a different program on the same PATH, for

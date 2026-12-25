@@ -582,8 +582,11 @@ class Config:
     # will admit an agent onto a box that cannot hold it.
     hostmem: HostMemLimits = field(default_factory=HostMemLimits)
     # [hostcpu]: the same brake for CPU pressure (shantytown/hostcpu.py). Off by
-    # omission. host_admission combines the two for every start path.
+    # omission. host_admission combines them for every start path.
     hostcpu: HostCpuLimits = field(default_factory=HostCpuLimits)
+    # [hostio]: the same rule over disk IO pressure, with its own numbers. A host can
+    # be blocked on its disk while its CPU pressure is low.
+    hostio: HostCpuLimits = field(default_factory=HostCpuLimits)
     # [dream] — bounded background reflection on measured spare provider budget.
     # Default OFF: silence must never start spending tokens.
     dream: DreamPolicy = field(default_factory=DreamPolicy)
@@ -773,7 +776,7 @@ def load_or_default(root) -> tuple[Config, str | None]:
 # --- parsing ----------------------------------------------------------------
 
 _TOP_KEYS = {"capture", "triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
-             "roles", "precedence", "governor", "session_budget", "hostmem", "hostcpu", "quiet_time", "halt",
+             "roles", "precedence", "governor", "session_budget", "hostmem", "hostcpu", "hostio", "quiet_time", "halt",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "velocity", "memory",
              "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene", "operator",
@@ -1009,7 +1012,8 @@ def _resolve(data: dict, path: Path) -> Config:
                   session_budget=_session_budget(
                       path, _table(path, data, "session_budget")),
                   hostmem=_hostmem(path, _table(path, data, "hostmem")),
-                  hostcpu=_hostcpu(path, _table(path, data, "hostcpu")),
+                  hostcpu=_pressure(path, data, "hostcpu"),
+                  hostio=_pressure(path, data, "hostio"),
                   dream=_dream(path, _table(path, data, "dream")),
                   cycle_advice=_cycle_advice(path, _table(path, data, "cycle_advice")),
                   ephemeral=_ephemeral(path, _table(path, data, "ephemeral")),
@@ -1486,10 +1490,10 @@ def _hostmem(path: Path, tbl: dict) -> HostMemLimits:
         raise ConfigError(f"{path}: {e}") from e
 
 
-def _hostcpu(path: Path, tbl: dict) -> HostCpuLimits:
-    """[hostcpu]: hostcpu.py owns what a valid limit is, as for [hostmem]."""
+def _pressure(path: Path, data: dict, table: str) -> HostCpuLimits:
+    """[hostcpu] and [hostio]: hostcpu.py owns what a valid limit is, as for [hostmem]."""
     try:
-        return hostcpu_mod.parse(tbl)
+        return hostcpu_mod.parse(_table(path, data, table), table)
     except hostcpu_mod.HostCpuError as e:
         raise ConfigError(f"{path}: {e}") from e
 

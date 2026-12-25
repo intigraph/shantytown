@@ -2232,12 +2232,24 @@ cut is logged, so a job end never waits longer. A glob in `tool_cache_temp_globs
 may not contain `/`. Each tool downloads or rebuilds its cache on the next use. To
 roll back, set the margin to `0`.
 
-**Host CPU and memory.** `[hostcpu] pressure_pct` and `[hostmem] floor_gib` hold new
-work while the host is already busy. Both are off unless set. CPU is read from the
+**Host CPU, disk IO and memory.** `[hostcpu] pressure_pct`, `[hostio] pressure_pct` and
+`[hostmem] floor_gib` hold new work while the host is already busy. Each is off unless
+set, and any one alone holds. CPU is read from the
 `some` line of `/proc/pressure/cpu`, the share of time a runnable task waited for a
 CPU. New work is held when either the 60 s or the 300 s average is at or above
 `pressure_pct` and both are at or above `clear_pct` (default 75% of it), so one short
 burst does not hold and a long hold clears once the last minute is calm.
+
+`[hostio]` applies the same rule and the same keys to `/proc/pressure/io`, the share of
+time a task waited for the disk. Its numbers are its own and nothing is inherited from
+`[hostcpu]`. CPU pressure does not count a task that waits for the disk, so a host can
+be blocked on its disk while its CPU reading is calm.
+
+```toml
+[hostio]
+pressure_pct = 60
+clear_pct = 50
+```
 
 | Start path | While held |
 |---|---|
@@ -2258,15 +2270,16 @@ second, so a drain or spawn that the host holds leaves one waiting process per s
 (`shantytown/queue_wake.py`). It reads the limits every 10 s, only while the host is
 the one thing that keeps a ticket waiting, then starts an ordinary drain and exits.
 The drain reads the host again before each launch, so the waiter bypasses no limit.
-The `st fleet tend` reap sweep replaces a waiter that is gone. `[hostcpu] settle_seconds` (default 0, at most 120)
-makes a drain wait that long after the newest launch before it reads again, because
-a job started seconds ago is not in the averages yet.
+The `st fleet tend` reap sweep replaces a waiter that is gone. `settle_seconds` in
+`[hostcpu]` or `[hostio]` (default 0, at most 120) makes a drain wait that long after
+the newest launch before it reads again, because a job started seconds ago is not in
+the averages yet. The longer of the two applies.
 
 For incident work, `--despite-host REASON` launches anyway. A job records the reason,
 and a queued ticket keeps it. An unreadable signal admits and prints `SIGNAL LOST`.
-`st agent spawn --pool status` and `st crew --governor` print both readings
+`st agent spawn --pool status` and `st crew --governor` print each configured reading
 (`host_pressure` in the JSON), and each job's record keeps the reading it was admitted
-on as `host_admission`. Rollback: remove the `[hostcpu]` table.
+on as `host_admission`. Rollback: remove the `[hostcpu]` or `[hostio]` table.
 
 `[ephemeral] cpu_weight` (1 to 10000, default `0` = off) sets `CPUWeight` on each job's
 pane scope. The systemd default is 100, so 20 lets crew and desktop sessions win a
