@@ -699,8 +699,10 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 continue
             refusal = ('contains kept warm target' if any(inside(k, tree) for k in keep)
                        else tree_refusal(tree, run, fetch=not dry_run))
-            if not refusal and busy(tree) is not False:
-                refusal = 'worktree in use or process state unknown'
+            # Say which: one joint reason hid that the holder was the
+            # job's own teardown, not a process state read that failed.
+            if not refusal and (use := busy(tree)) is not False:
+                refusal = 'worktree in use' if use else 'worktree process state unknown'
             if refusal:
                 rows.append(dict(path=str(tree), bytes=0, reason=refusal))
                 continue

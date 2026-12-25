@@ -6311,10 +6311,14 @@ def detached_teardown(root, name: str, delay: float = 2.0) -> None:
 
     -P keeps the job's checkout, which is the working directory here, from
     supplying the module. -I would also hide a user-site editable install, and
-    the import error would go to /dev/null with the job never torn down."""
+    the import error would go to /dev/null with the job never torn down.
+
+    It starts outside the checkout: a teardown whose working directory is the
+    tree it removes holds that tree itself, and every normally ended job's own
+    pass kept it as "worktree in use or process state unknown" (2026-12-25)."""
     subprocess.Popen([sys.executable, "-P", "-m", "shantytown.ephemeral", "teardown",
-                      "--root", str(root), "--delay", str(delay), name],
-                     start_new_session=True, stdin=subprocess.DEVNULL,
+                      "--root", str(Path(root).absolute()), "--delay", str(delay), name],
+                     cwd=os.path.abspath(os.sep), start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -6705,6 +6709,12 @@ def latest_teardown(rec: dict) -> str:
     appends its result to worktree_teardowns. The list printed the first and
     went on saying "kept ... process state unknown" for trees long gone."""
     ws = rec.get("workspace")
+    sweep = rec.get("worktree_sweep")
+    # The sweep's latest word, kept or removed, replaces the end-of-job text.
+    if (isinstance(sweep, dict) and ws and isinstance(sweep.get("workspace"), str)
+            and isinstance(sweep.get("result"), str)
+            and Path(sweep["workspace"]).resolve() == Path(ws).resolve()):
+        return sweep["result"] + " (later sweep)"
     later = [entry for entry in rec.get("worktree_teardowns") or []
              if isinstance(entry, dict) and ws and isinstance(entry.get("workspace"), str)
              and Path(entry["workspace"]).resolve() == Path(ws).resolve()
@@ -6763,6 +6773,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--delay", type=float, default=0.0)
     ap.add_argument("name")
     a = ap.parse_args(argv)
+    # A launcher from before the cwd fix still starts this inside the job's
+    # tree; leave it, or the probe finds this very process holding it.
+    a.root = a.root.absolute()
+    os.chdir(os.path.abspath(os.sep))
     if a.delay:
         time.sleep(a.delay)
     from .tmux import Tmux, declared_socket

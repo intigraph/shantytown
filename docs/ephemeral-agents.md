@@ -3841,6 +3841,21 @@ refs/retained/0:refs/recovered/stash-0`, then inspect or apply that commit with
 The reaper verifies that an origin branch containing HEAD still advertises
 the fetched tip. This includes a pushed topic branch after a squash merge.
 Patch equivalence and stale tracking refs alone cannot authorize removal.
+
+A regular pass records its latest word on a job's tree in the job's record
+(`worktree_sweep`): the result of a removal, or the reason it kept the tree,
+rewritten only when the reason changes. `st agent spawn --list` shows that
+result, marked `(later sweep)`, in place of the end-of-job text.
+
+A tree with no job record cannot prove the kit files whose proof is a hash in
+that record, such as the `.claude/settings.local.json` st writes at launch. What
+st writes there depends on the job (its repository, PR and allowlist), so it
+cannot be rebuilt without the record either. Such a tree is never removed on a
+guess. When everything else about it is proven, the reap keeps it with
+`operator decision: no job record proves st wrote <paths>`, and `st agent spawn
+--list` names it on an `orphan` line with its path until an operator removes it
+or it stops qualifying. These names are kept in `cleanup/orphan-decisions.json`,
+written by a regular pass and never by a dry run.
 Unknown checks retain the tree. Reap records successful removals in the job's
 worktree teardown entries. It does not delete branches.
 
