@@ -76,7 +76,7 @@ def test_startup_first_line_per_role_with_and_without_a_pool(role):
     assert OLD not in text and job_first.BY_HAND in text
     # Only a role that may spawn is given the command that spawns.
     assert (SPAWN in text) is (role in MANAGERS)
-    assert ("ask your lead to start it" in text) is (role not in MANAGERS)
+    assert ("ask your lead (`st inbox" in text) is (role not in MANAGERS)
 
 
 def test_lead_and_administrator_lines_fit_the_pool():

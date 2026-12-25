@@ -38,7 +38,7 @@ def start(role: str, item: str = "<item>") -> str:
     if role in JOB_MANAGERS:
         return (f"{command(item)} for a build or a fix, `--job review --pr N` for a "
                 "review, `--job apply` for an install")
-    return f"ask your lead to start it (`st inbox -d <lead> 'start a job for {item}'`)"
+    return f"ask your lead (`st inbox -d <lead> 'start a job for {item}'`)"
 
 
 def hint(root, card, item: str) -> str:
