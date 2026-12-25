@@ -701,6 +701,16 @@ on a [shared offload host](multi-host.md#single-job-offload-peer). This requires
 `max_agents = 1` (or `0` to disable launches). Runtime pool overrides cannot
 raise this limit. Other peers retain normal pool sizing and launch behavior.
 
+### Roles that may queue jobs
+
+`[ephemeral.spawn_roles]` names the crew roles that may start or queue a new job:
+`jobs` for task, review and triage, `apply` for apply jobs. Each is a list of
+`lead`, `worker`, `keeper` or `administrator`; a key left out keeps the default,
+the administrator and leads. A list replaces that default, so name `lead` in it to
+keep leads. A role admitted only by this setting may not pass any `--despite-*`
+override, `--after-report`, `--max-context-k` or the memory caps, and may not queue
+at P0. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
+
 ### Agent names
 
 `[ephemeral] names` is an optional ordered list of unique names matching

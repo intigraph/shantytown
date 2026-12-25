@@ -80,7 +80,8 @@ st agent                      one agent
   spawn --run-apply  # inside the protected apply job only
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
         [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only]
-                              an EPHEMERAL agent for one job, managed by the administrator or a lead:
+                              an EPHEMERAL agent for one job, managed by the administrator or a lead
+                              (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
                               and the governor, reports its verdict to the administrator and the
                               item, then is torn down. Over cap it QUEUES a ticket (--priority N)

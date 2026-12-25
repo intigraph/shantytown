@@ -220,6 +220,10 @@ class Ephemeral:
     # to read, edit, test and open a PR. aegis-za4f.3 adds "max_concurrent":
     # live jobs of that type at once; over it a spawn queues like any over-cap.
     limits: dict = field(default_factory=dict)
+    # [ephemeral.spawn_roles]: which crew roles besides the administrator may
+    # queue a job, {"jobs": (...), "apply": (...)}. "jobs" is task, review and
+    # triage. A key left out keeps leads only (ephemeral.spawn_admit).
+    spawn_roles: dict = field(default_factory=dict, kw_only=True)
     # aegis-js1 cause 4: per-repository overrides of the per-job bounds,
     # {"owner/name": {job: {"lifetime_minutes": n, "max_turns": n}}}. quipu's
     # full `just check` outlasts a 40-turn task bound, so four quipu task jobs
@@ -1870,7 +1874,7 @@ _EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foregr
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
                    "disk_floor_gb", "disk_path", "tool_cache_margin_gb",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
-                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
+                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "spawn_roles"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
 
@@ -2106,6 +2110,18 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
                                   f"integer >= {floor}, got {value!r}")
         parsed_limits[job] = dict(bounds)
     values["limits"] = parsed_limits
+    from .ephemeral import SPAWN_ROLE_KEYS, SPAWNER_ROLES
+    spawn_roles = tbl.get("spawn_roles", {})
+    if not isinstance(spawn_roles, dict):
+        raise ConfigError(f"{path}: [ephemeral.spawn_roles] must be a table")
+    _refuse_unknown(path, "ephemeral.spawn_roles", spawn_roles, set(SPAWN_ROLE_KEYS))
+    known = ("administrator", *SPAWNER_ROLES)
+    for key, roles in spawn_roles.items():
+        # A misspelt role would admit nobody and read as done.
+        if not isinstance(roles, list) or any(role not in known for role in roles):
+            raise ConfigError(f"{path}: ephemeral.spawn_roles.{key} must be a list of crew roles "
+                              f"({', '.join(known)}), got {roles!r}")
+    values["spawn_roles"] = {key: tuple(roles) for key, roles in spawn_roles.items()}
     repo_limits = tbl.get("repo_limits", {})
     if not isinstance(repo_limits, dict):
         raise ConfigError(f"{path}: [ephemeral.repo_limits] must be a table")

@@ -2427,6 +2427,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="override the " + gate + " spawn preflight; record the reason "
                              "without changing downstream authority or delivery checks")
     _add_despite_host(sp)
+    sp.set_defaults(_spawn_parser=sp)    # setting_only_refused reads its options
     sp.add_argument("--despite-red-base", default=None, metavar="REASON",
                     help="launch a task job although CI on the repository's default "
                          "branch head is failing; the reason is recorded on the job")
@@ -6296,6 +6297,39 @@ def _with_launcher_lock(spawn):
     return run
 
 
+#: Besides every --despite-*, the options a role admitted only by
+#: [ephemeral.spawn_roles] may not pass: each raises a budget or skips a check
+#: that before the setting only a lead could.
+_SETTING_ONLY_REFUSED = ("after_report", "max_context_k", "memory_max", "memory_swap_max")
+#: Such a role queues behind P0, which stays the leads' way to jump the queue.
+SETTING_ONLY_PRIORITY_FLOOR = 1
+
+
+def setting_only_refused(parser: argparse.ArgumentParser) -> list[argparse.Action]:
+    """The spawn options refused to a setting-only role, read from the parser so
+    that an override added later is refused without anyone remembering to."""
+    return [act for act in parser._actions if act.option_strings
+            and (act.dest.startswith("despite_") or act.dest in _SETTING_ONLY_REFUSED)]
+
+
+def _spawn_parser_of(a) -> argparse.ArgumentParser:
+    """The parser this spawn was read with; a namespace built some other way
+    gets a fresh one, so the check never runs against an empty list."""
+    if (parser := getattr(a, "_spawn_parser", None)) is not None:
+        return parser
+    sub = next(act for act in build_parser()._actions
+               if isinstance(act, argparse._SubParsersAction))
+    agent = next(act for act in sub.choices["agent"]._actions
+                 if isinstance(act, argparse._SubParsersAction))
+    return agent.choices["spawn"]
+
+
+def _floored(a, priority):
+    """An inherited P0 (the item's) is queued at the requester's floor."""
+    floor = getattr(a, "_priority_floor", None)
+    return floor if floor is not None and priority is not None and priority < floor else priority
+
+
 @_with_launcher_lock
 def _cmd_spawn(a, *, recruitment=None) -> int:
     """`st agent spawn` — ephemeral, administrator-managed agents. Rules and the
@@ -6790,8 +6824,23 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             eph.authority(actor, role_of, require_verified=True, recruiter_scope=recruiter_scope,
                           request=proposed, root=a.root, host=cfg.host_name)
         else:
+            fresh = a.ephemeral and not a.retry and workflow is None
             eph.authority(inside or actor, role_of, require_verified=policy.require_verified_identity,
-                          admit=eph.JOB_MANAGERS)
+                          admit=eph.spawn_admit(policy, a.job) if fresh else eph.JOB_MANAGERS)
+            if fresh and actor is not None and role_of(actor) not in eph.JOB_MANAGERS:
+                # The setting admits a role to queue work, not to waive the limits
+                # that then are the only thing holding its jobs back. A hand list
+                # once missed seven of the overrides, so the parser is the list.
+                waived = [act.option_strings[0] for act in setting_only_refused(_spawn_parser_of(a))
+                          if getattr(a, act.dest, act.default) != act.default]
+                if waived:
+                    raise eph.Refused(f"{', '.join(waived)} needs the administrator or a lead; "
+                                      f"{actor} may queue this job without it")
+                if a.priority is not None and a.priority < SETTING_ONLY_PRIORITY_FLOOR:
+                    raise eph.Refused(f"--priority {a.priority} needs the administrator or a lead; "
+                                      f"{actor} may queue at P{SETTING_ONLY_PRIORITY_FLOOR} "
+                                      "or lower")
+                a._priority_floor = SETTING_ONLY_PRIORITY_FLOOR
         if a.reap:
             return _spawn_reap(a, dry_run=a.dry_run)
         if getattr(a, "release_slot", None):
@@ -7016,7 +7065,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             eph.validate(req)
             if preflight_overrides:
                 raise eph.Refused("apply refuses preflight overrides")
-            job_apply.require_merged(req, preflight_api)
+            job_apply.require_merged(req, preflight_api, queued=ticket is not None)
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
             info = preflight_api(f"repos/{req.repo}/pulls/{req.pr}")
@@ -7255,8 +7304,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Refuse an unsupported retry before ending the original job.
         if not auto or unattended:
             check_window(req)
-        # An apply can neither queue nor take an override, and may be the fix for the
-        # pressure itself, so host pressure never holds one.
+        # An apply cannot take an override and may be the fix for the pressure
+        # itself, so host pressure never holds one, queued or not.
         host_exempt = req.job == "apply" or bool(preflight_overrides.get("host"))
         if a.retry and not host_exempt:
             if busy := _host_verdict(cfg).refusal:
@@ -7354,6 +7403,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused(
                     f"{req.item} already has a review of {req.repo}#{req.pr} at this head: "
                     f"{', '.join(dup)}; nothing was launched or queued")
+            if req.job == "apply" and (dup := eph.apply_holders(a.root, req, ticket=own)):
+                raise eph.Refused(f"this exact apply is already live or queued: {', '.join(dup)}; "
+                                  "nothing was launched or queued")
             from . import pr_events as pe
             automatic = (getattr(a, "_automatic_pr", False) or (ticket or {}).get("automatic_pr")
                          or (ticket or {}).get("requester") == pool_requester
@@ -7399,7 +7451,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if pressure.active:
                 rec["host_admission"] = pressure.wire()
             if rec["harness"] == "codex":
-                priority = (ticket or {}).get("priority", a.priority)
+                # A usage-limit requeue copies this into its ticket.
+                priority = _floored(a, (ticket or {}).get("priority", a.priority))
                 if priority is not None:
                     rec["priority"] = priority
                 for flag in ("automatic_pr", "auto_harness"):
@@ -7407,7 +7460,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         rec[flag] = True
             if group:
                 rec["bound_haul"] = group
-                rec["priority"] = a._bound_first.priority
+                rec["priority"] = _floored(a, a._bound_first.priority)
             if task_brief:
                 rec["task_brief"] = task_brief
             if read_only:
@@ -7511,7 +7564,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     # dies, nobody else can work out what it was asked to do.
                     rec["relaunch"] = _spawn_relaunch_ticket(
                         a, rec, req, actor, ticket,
-                        a.priority if a.priority is not None else getattr(snapshot, "priority", None))
+                        a.priority if a.priority is not None
+                        else getattr(snapshot, "priority", None))
                 if ticket is not None:
                     # A crashed claimer or capacity wait can release this same ticket.
                     eph.carry_deadline(ticket, rec)
@@ -7855,8 +7909,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=False,
                                          source_down=True)
+        # Never for an apply: an unverified prompt may still have started it.
         if (not started and not a._startup_delivered and getattr(a, "_startup_unverified", False)
-                and not (ticket or {}).get("submission_retry")
+                and req.job != "apply" and not (ticket or {}).get("submission_retry")
                 and recruitment is None and recruiter_scope is None and not a.retry):
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=True)
@@ -7979,6 +8034,10 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
                             if k not in ("state", "claimed_by", "claimed_at", "claim_id")})
+    # Floored here, after the claimed ticket is folded in, so that no caller
+    # can forget it: the requeue path re-read the item's P0 without the floor,
+    # and a setting-only role's requeued launch went back to the queue at P0.
+    replacement["priority"] = _floored(a, replacement.get("priority"))
     if getattr(a, "_automatic_pr", False):
         replacement["automatic_pr"] = True
     if rec.get("attempt", 1) > 1:
@@ -8176,8 +8235,6 @@ def _spawn_item_state(a, item) -> str:
 def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
     """Over cap: queue a ticket instead of refusing. Caller holds the ledger lock."""
     from . import ephemeral as eph
-    if req.job == "apply":
-        raise eph.Refused("apply capacity unavailable; scope cannot be queued for later execution")
     if eph.source_job({"job": req.job, "pr": req.pr, "repo": req.repo}) and req.repo:
         import dataclasses
         shared = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
@@ -8196,6 +8253,7 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
             priority = exact(_tracker(a), req.item).priority
         except Exception:  # noqa: BLE001 — no priority sorts it last, by age
             priority = None
+    priority = _floored(a, priority)
     despite = (getattr(a, "despite_live", None) or "").strip() or None
     if (_spawn_item_state(a, req.item) == "closed"
             and not (getattr(a, "despite_blocker", None) or "").strip()):
@@ -10281,8 +10339,9 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         return
     if not eph.claim_queue_notice(a.root, ticket["id"]):
         return
-    if ticket.get("lost"):
-        # No job record exists to carry this failure to the item.
+    if ticket.get("lost") or ticket["job"] == "apply" and not started:
+        # No job record exists to carry this failure to the item. An apply that
+        # waited and was then refused says so there too: the wake can be missed.
         try:
             _spawn_item_comment(a)(ticket["item"], f"Queued {ticket['job']} job {ticket['id']} "
                                    f"failed before it started: {ticket['reason']}. "
@@ -10548,7 +10607,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         argv = ["--root", str(a.root), "agent", "spawn", "--ephemeral",
                 "--job", ticket["job"], "--item", ticket["item"]]
         for flag, key in (("--repo", "repo"), ("--pr", "pr"), ("--checkout", "checkout"),
-                          ("--harness", "harness"), ("--head", "head"), ("--track", "track"),
+                          ("--harness", "harness"),
+                          ("--ref" if ticket["job"] == "apply" else "--head", "head"),
+                          ("--limit", "limit"), ("--tags", "tags"), ("--track", "track"),
                           ("--max-context-k", "max_context_k"),
                           ("--memory-max", "memory_max"), ("--memory-swap-max", "memory_swap_max"),
                           ("--despite-live", "despite_live"),

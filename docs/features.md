@@ -56,7 +56,7 @@
   review a pull request, merge one, triage a failed CI run or do one small task. Every job has a
   deadline, a turn budget and a context budget; a spawn over the host's cap waits in a visible
   queue; and every ending, clean or not, reports a result to the item and to whoever manages the
-  job. The administrator or a lead may spawn one; a worker may not
+  job. The administrator or a lead may spawn one, and a deployment may admit other crew roles
   ([`docs/ephemeral-agents.md`](ephemeral-agents.md)).
 - 🍽️ **Idle agents are fed.** The tend pass sends unassigned ready work, in priority and rank
   order, through the normal `st go` checks to a worker or lead whose queue is empty. An uncertain
