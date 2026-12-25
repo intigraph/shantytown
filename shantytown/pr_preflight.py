@@ -817,12 +817,14 @@ def run(*args, **kwargs):
     except Exception as error:
         if not progress["sent"]:
             error.create_sent = False
+        elif progress.get("hold"):
+            error.needs_hold = True      # the PR may exist, and its label is not proven
         raise
 
 
 def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
          create=False, draft=False, dry_run=False, api=None, patch_api=None, hold=False,
-         progress):
+         hold_paths=False, progress):
     from . import pr_lineage
     if api is None:
         origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
@@ -938,10 +940,16 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     if public:
         # Generated inventory evidence belongs in the private result, not the PR.
         appendix = ""
+    because = ""
+    if hold_paths and not hold:
+        from . import pr_hold
+        because = pr_hold.path_reason(lambda *args: git(checkout, *args),
+                                      final_candidate["base"], final_candidate["files"])
+        hold = bool(because)
     # GitHub lacks an atomic expected-head create API. Reconcile the result; do
     # not turn a lost response or raced head into a blind retry/new duplicate.
     if dry_run:
-        return {**review, "would_create": True, "body": body + appendix,
+        return {**review, "would_create": True, "would_hold": hold, "body": body + appendix,
                 "lineage": [{k: v for k, v in old.items() if k != "body"}
                             for old in lineage]}
     if canonical_identity(api, repo) != repository_id:
@@ -957,11 +965,11 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
     # No forge opens a pull request with a label in one call. A held one opens as
-    # a draft, which nothing can merge, until the label is read back.
-    opens_draft, ready_title = draft or hold, title
+    # a draft, which nothing can merge, and stays one.
+    opens_draft = draft or hold
     if isinstance(api, ForgejoAPI) and opens_draft and not title.startswith("WIP:"):
         title = "WIP: " + title
-    progress["sent"] = True
+    progress.update(sent=True, hold=hold)
     try:
         result = api(f"repos/{repo}/pulls", {"title": title, "body": body + appendix,
                                             "head": first_candidate["head_ref"],
@@ -994,8 +1002,8 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     held_note = ""
     if hold:
         from . import pr_hold
-        review["hold"] = pr_hold.settle_new(api, patch_api, repo, result["number"],
-                                            title=ready_title, forge=forge, draft=draft)
+        review["hold"] = pr_hold.settle_new(api, repo, result["number"], forge=forge,
+                                            because=because)
         held_note = "; " + pr_hold.line(review["hold"])
         if review["hold"]["draft"] is not None:
             review["draft"] = review["hold"]["draft"]
@@ -1104,7 +1112,7 @@ def read_dispositions(path):
 
 
 def _job_hold(args):
-    """Whether the calling job was launched with --hold, from its own record."""
+    """Whether the calling job was to open its PR with hold, from its own record."""
     from . import ephemeral as eph, pr_hold
     name = os.environ.get("SHANTY_AGENT", "")
     # The ledger's own name rule, not the "eph-" prefix: the ledger refuses a name
@@ -1126,12 +1134,18 @@ def _job_hold(args):
 
 def command(args):
     try:
+        from .ephemeral import is_ephemeral_name
         options = {"hold": True} if _job_hold(args) else {}
+        if is_ephemeral_name(os.environ.get("SHANTY_AGENT", "")):
+            options["hold_paths"] = True      # anybody else can label their own PR
         body = args.body_file.read_text() if args.body_file else ""
         decisions = read_dispositions(args.dispositions_file)
         result = run(args.checkout, args.repository, args.base, args.bead, body,
                      args.title or "", decisions, bead_families=args.bead_family,
                      create=args.create, draft=args.draft, dry_run=args.dry_run, **options)
+        if (result.get("hold") or {}).get("set") is False:
+            from . import pr_hold
+            print("BLOCKED: " + pr_hold.line(result["hold"]), file=sys.stderr)
         if result.get("created"):
             note = record_authorship(result, root=getattr(args, "root", None), repo=args.repository)
             result["authorship"] = note
