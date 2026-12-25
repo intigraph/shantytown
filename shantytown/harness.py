@@ -1196,12 +1196,13 @@ class CodexHarness:
             daemon_home = runtime_home(card.name)
             socket = daemon_home / "app-server-control" / "app-server-control.sock"
             # Unix-domain sockets have a small platform path ceiling (108 bytes
-            # on Linux, including the terminator). Codex otherwise spawns a
-            # daemon that can never become ready and reports only SUN_LEN.
-            if len(os.fsencode(socket)) >= 108:
+            # on Linux, 104 on macOS, including the terminator). Codex otherwise
+            # spawns a daemon that can never become ready and reports only SUN_LEN.
+            ceiling = 104 if sys.platform == "darwin" else 108
+            if len(os.fsencode(socket)) >= ceiling:
                 raise Unsupported(
                     f"Codex Remote Control socket path is too long ({len(os.fsencode(socket))} "
-                    f"bytes, maximum 107): {socket}. Set XDG_RUNTIME_DIR to a "
+                    f"bytes, maximum {ceiling - 1}): {socket}. Set XDG_RUNTIME_DIR to a "
                     "short private directory."
                 )
             # DURABILITY: rollouts must not live on tmpfs (aegis-tx4fiy).

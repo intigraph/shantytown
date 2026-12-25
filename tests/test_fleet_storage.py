@@ -11,6 +11,8 @@ import pytest
 
 from shantytown import fleet_storage as fs
 
+LINUX_ONLY = pytest.mark.linux_only('/proc mounts and open-file inspection')
+
 DAY = fs.DAY
 Usage = namedtuple("Usage", "total used free")
 
@@ -81,6 +83,7 @@ def run_reap(mount, root, **kw):
     return fs.reap(mount, root, **kw)
 
 
+@LINUX_ONLY
 def test_unknown_owner_is_kept_and_reported_with_its_inferred_owner(world):
     mount, root = world
     scratch = mount / "grant-old-20261201"
@@ -95,6 +98,7 @@ def test_unknown_owner_is_kept_and_reported_with_its_inferred_owner(world):
     assert row["inferred_owner"] == "grant" and row["build_bytes"] > 0
 
 
+@LINUX_ONLY
 def test_expired_registered_scratch_with_pushed_work_is_deleted_and_counted(world, monkeypatch):
     mount, root = world
     scratch = mount / "harding-x"
@@ -119,6 +123,7 @@ def test_expired_registered_scratch_with_pushed_work_is_deleted_and_counted(worl
     assert 'trigger="job-end"} 0' not in fs.metrics(root)
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize("pushed,dirty", [(False, False), (True, True)])
 def test_unsynced_work_keeps_the_tree_but_loses_its_build_output(world, pushed, dirty):
     mount, root = world
@@ -132,6 +137,7 @@ def test_unsynced_work_keeps_the_tree_but_loses_its_build_output(world, pushed, 
     assert (work / "a").exists() and not target.exists()
 
 
+@LINUX_ONLY
 def test_an_open_file_inside_keeps_everything(world):
     mount, root = world
     scratch = mount / "harding-live"
@@ -144,6 +150,7 @@ def test_an_open_file_inside_keeps_everything(world):
         assert scratch.exists() and target.exists()
 
 
+@LINUX_ONLY
 def test_within_ttl_only_pressure_takes_build_output_and_stops_when_free(world):
     mount, root = world
     trees = []
@@ -179,6 +186,7 @@ def test_pressure_reports_shortfall_without_taking_unknown_or_busy_output(world,
     assert json.loads(lines[-1])["shortfall_bytes"] == 11 * fs.GB
 
 
+@LINUX_ONLY
 def test_rehearsals_keep_the_newest_two_per_scope(world):
     mount, root = world
     base = mount / "rehearsals"
@@ -196,6 +204,7 @@ def test_rehearsals_keep_the_newest_two_per_scope(world):
     assert [d.exists() for d in made] == [False, True, True]
 
 
+@LINUX_ONLY
 def test_preservation_bundles_are_never_reaped(world):
     mount, root = world
     base = mount / "crew-retire-bundles"
@@ -208,6 +217,7 @@ def test_preservation_bundles_are_never_reaped(world):
     assert d.exists()
 
 
+@LINUX_ONLY
 def test_dry_run_deletes_nothing(world):
     mount, root = world
     scratch = mount / "harding-x"
@@ -220,6 +230,7 @@ def test_dry_run_deletes_nothing(world):
     assert out["freed"]["whole"] > 0 and all(a.get("dry_run") for a in out["actions"])
 
 
+@LINUX_ONLY
 def test_never_home_games_or_a_foreign_filesystem(world, monkeypatch):
     mount, root = world
     assert fs.forbidden(Path("/home/someone/work")) == "/home is never managed"
@@ -240,6 +251,7 @@ def test_create_records_owner_and_ttl_with_the_path(world):
     assert rec["owner"] == "harding" and rec["ttl_s"] is None and rec["source"] == "created"
 
 
+@LINUX_ONLY
 def test_events_job_end_reads_records_only_and_pressure_is_rate_limited(world, monkeypatch):
     mount, root = world
     unregistered = mount / "grant-x"
@@ -282,6 +294,7 @@ def test_a_shared_repo_stash_does_not_hold_another_linked_worktree(world):
     assert fs.sync_state(linked) == "stash"
 
 
+@LINUX_ONLY
 def test_pressure_takes_a_fresh_crew_scratch_build_output_but_not_its_evidence(world):
     mount, root = world
     scratch = mount / "malcolm-lab"
@@ -306,6 +319,7 @@ def test_pressure_takes_a_fresh_crew_scratch_build_output_but_not_its_evidence(w
     assert not built.exists()
 
 
+@LINUX_ONLY
 def test_a_removed_linked_worktree_is_pruned_from_its_repository(world):
     mount, root = world
     primary = checkout(mount, "repo")
@@ -323,6 +337,7 @@ def test_a_removed_linked_worktree_is_pruned_from_its_repository(world):
     assert str(linked) not in listing
 
 
+@LINUX_ONLY
 def test_eph_job_trees_are_left_to_the_eph_reaper(world):
     mount, root = world
     tree = mount / "worktrees" / "repo-abc-wt" / "eph-task-000001"
@@ -332,6 +347,7 @@ def test_eph_job_trees_are_left_to_the_eph_reaper(world):
     assert tree.exists() and (tree / "target").exists() and out["actions"] == []
 
 
+@LINUX_ONLY
 def test_an_explicit_hold_keeps_even_build_output_until_registered_without_it(world):
     mount, root = world
     live = mount / "malcolm-4f4-fencefix"
@@ -367,6 +383,7 @@ def test_storage_main_registers_with_a_hold(world, capsys):
     assert rec["hold"] == "until aegis-4f4 closes" and rec["scope"] == "aegis-4f4"
 
 
+@LINUX_ONLY
 def test_reap_holds_the_cleanup_lock_only_around_removal_and_refuses_when_busy(world, monkeypatch):
     # #1211: the cleanup lock is for local file work only, bounded, never across git.
     import fcntl
@@ -405,6 +422,7 @@ def test_reap_holds_the_cleanup_lock_only_around_removal_and_refuses_when_busy(w
     assert seen                                                   # the git sync re-check ran, outside the lock
 
 
+@LINUX_ONLY
 def test_pressure_does_not_size_unreclaimable_trees(world, monkeypatch):
     mount, root = world
     for name in ('unknown', 'held', 'owned'):

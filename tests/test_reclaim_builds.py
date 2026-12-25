@@ -9,6 +9,8 @@ import pytest
 
 from shantytown import cli, config, disk, ephemeral as eph, reclaim_builds as rb
 
+LINUX_ONLY = pytest.mark.linux_only('/proc process and descriptor inspection')
+
 
 REAL_PROCESSES = rb._processes
 
@@ -136,6 +138,7 @@ def test_refuses_without_deletion(case, rule, monkeypatch):
             held.close()
 
 
+@LINUX_ONLY
 def test_mixed_ledger_and_dry_run(case, capsys):
     c = case
     ended = [c.path] + [c.job(i) for i in range(2, 11)]
@@ -160,6 +163,7 @@ def test_mixed_ledger_and_dry_run(case, capsys):
     assert len(c.comments) == 1 and all(str(p) in c.comments[0] for p in ended)
 
 
+@LINUX_ONLY
 def test_new_claim_after_plan(case, monkeypatch):
     original = rb._append
     def append(fd, row):
@@ -171,6 +175,7 @@ def test_new_claim_after_plan(case, monkeypatch):
     assert case.path.exists() and 'skipped' in case.audit.read_text()
 
 
+@LINUX_ONLY
 def test_tracker_outage_after_check(case, monkeypatch, capsys):
     def offline(*args):
         raise OSError('offline')
@@ -194,7 +199,7 @@ def test_build_policy(tmp_path):
             config.load(tmp_path)
 
 
-@pytest.mark.parametrize('claim', ['none', 'primary', 'extra', 'ended', 'unknown'])
+@pytest.mark.parametrize('claim', [pytest.param('none', marks=LINUX_ONLY), 'primary', 'extra', 'ended', 'unknown'])
 def test_workspace_key(case, claim):
     import hashlib
     import subprocess
@@ -226,6 +231,7 @@ def test_other_run_holds_root(case):
     assert case.path.exists() and not case.audit.exists()
 
 
+@LINUX_ONLY
 def test_lock_held_through_unlink(case, monkeypatch):
     original = os.unlink
     checked = []
@@ -242,6 +248,7 @@ def test_lock_held_through_unlink(case, monkeypatch):
     assert checked == ['.cargo-lock']
 
 
+@LINUX_ONLY
 def test_headroom_and_demo(case, monkeypatch):
     c = case
     targets = [c.path, c.job(2), c.job(3)]
@@ -307,6 +314,7 @@ def test_nested_link_preserves_entire_tree(case):
     assert case.lock.exists() and link.is_symlink() and outside.read_text() == 'keep'
 
 
+@LINUX_ONLY
 def test_new_process_after_plan(case, monkeypatch):
     original = rb._append
     held = []
@@ -323,6 +331,7 @@ def test_new_process_after_plan(case, monkeypatch):
             stream.close()
 
 
+@LINUX_ONLY
 def test_process_exits_during_identification(case, monkeypatch, capsys):
     process = case.root / '123'
     process.mkdir()
@@ -343,6 +352,7 @@ def test_process_exits_during_identification(case, monkeypatch, capsys):
     assert 'unreadable' not in capsys.readouterr().out
 
 
+@LINUX_ONLY
 @pytest.mark.parametrize('tool', ['cargo', 'python3.11'])
 def test_private_processes_and_visible_use(case, monkeypatch, capsys, tool):
     proc = case.root / 'proc'
@@ -403,6 +413,7 @@ def linked_output(path):
     age(path)
 
 
+@LINUX_ONLY
 def test_linked_output_removed(case):
     linked_output(case.path)
     assert rb.command(case) == 0
@@ -419,6 +430,7 @@ def read_plan(capsys):
     return json.loads(line.removeprefix('plan '))
 
 
+@LINUX_ONLY
 def test_linked_output_counted_once(case, capsys):
     linked_output(case.path)
     case.apply = False
@@ -426,6 +438,7 @@ def test_linked_output_counted_once(case, capsys):
     assert read_plan(capsys)['bytes'] == allocated(case.path)
 
 
+@LINUX_ONLY
 def test_old_access_time(case, monkeypatch):
     # Simulate a relatime update even on noatime test filesystems.
     original = os.listdir
@@ -443,8 +456,11 @@ def test_old_access_time(case, monkeypatch):
     assert not case.path.exists()
 
 
-@pytest.mark.parametrize('status', ['in_progress', 'blocked', 'deferred', 'in_review',
-                                    'awaiting_acceptance', 'hooked', 'unknown', None, 'tombstone'])
+# The statuses that reach removal need /proc to prove no process holds the tree.
+@pytest.mark.parametrize('status', [
+    *(pytest.param(s, marks=LINUX_ONLY) for s in
+      ('in_progress', 'blocked', 'deferred', 'in_review', 'awaiting_acceptance', 'hooked')),
+    'unknown', None, 'tombstone'])
 def test_item_status(case, status):
     case.status = status
     refused = status in ('unknown', None, 'tombstone')
@@ -452,6 +468,7 @@ def test_item_status(case, status):
     assert case.path.exists() == refused
 
 
+@LINUX_ONLY
 def test_untrusted_ledger_summary(case, capsys):
     for i in range(2, 12):
         path = case.job(i)
@@ -465,6 +482,7 @@ def test_untrusted_ledger_summary(case, capsys):
     assert path.name in out and path.exists() and not case.path.exists()
 
 
+@LINUX_ONLY
 def test_real_process_scan_recovery(case, monkeypatch, capsys):
     monkeypatch.setattr(rb, '_processes', REAL_PROCESSES)
     case.status = 'in_progress'

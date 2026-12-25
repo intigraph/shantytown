@@ -168,7 +168,9 @@ def test_codex_disables_snapshot_capture_for_declared_delivery(tmp_path, remote)
         managed = settings.parent / 'packages/standalone/current/codex'
         managed.parent.mkdir(parents=True)
         managed.write_text('')
-    launch = CODEX.launch(Agent(name='example-worker', role='worker'), str(settings), root=tmp_path)
+    # A short name: the socket path below the runtime directory must fit the
+    # platform ceiling (103 bytes on macOS), and the name is not under test.
+    launch = CODEX.launch(Agent(name='worker', role='worker'), str(settings), root=tmp_path)
     assert 'features.shell_snapshot=false' in launch
     assert 'features.shell_snapshot_v2=false' in launch
     if remote:

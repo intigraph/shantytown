@@ -1106,7 +1106,15 @@ rather than alerting on a number nobody could read. The idle clock only
 advances on complete passes.
 
 A lead's idle clock restarts on an empty ready queue, a live ephemeral job, a
-new ephemeral spawn, or a crew dispatch. A crew dispatch is an `st go` whose
+new ephemeral spawn, a crew dispatch, or a turn running in the lead's own pane.
+A turn that waits for a deploy or another long command is a running turn. A
+command that outlives its turn reports zero for up to one hour and does not
+restart the clock, so a forgotten watcher cannot hide an idle lead. A pane that
+is down or cannot be read is not proof of work, and the clock keeps running.
+Each pass reads the pane once, so a turn that starts and ends between two passes
+is not seen. A lead who works only in such short turns can still be reported idle.
+
+A crew dispatch is an `st go` whose
 receipt in `dispatch-receipts/` reached `assigned`, with that lead as sender and
 somebody else as recipient. It counts from the time the receipt was created, so
 a replay or a late reconciliation does not move it. Messages, dry runs,

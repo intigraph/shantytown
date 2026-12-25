@@ -5197,10 +5197,13 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     if number is None:
         return req, None
     sources = [label for label, text in labelled if number in pr_links(req.repo, text, host)]
-    # What the job is told to do NOW: the description, the notes and the newest
-    # comment (a relaunch brief). An old job-result comment linking the PR is
-    # exactly what bound two watch jobs to a PR they were told to leave alone.
-    current = [("the description", description), ("the notes", notes)]
+    # What the job is told to do NOW: the launcher's own --summary, the
+    # description, the notes and the newest comment (a relaunch brief). An old
+    # job-result comment linking the PR is exactly what bound two watch jobs to
+    # a PR they were told to leave alone, and their main-only instruction was in
+    # the --summary, which this check did not read.
+    current = [("the task brief", getattr(a, "_task_brief", None)),
+               ("the description", description), ("the notes", notes)]
     if len(labelled) > 3:
         current.append(labelled[-1])
     for where, text in current:
@@ -7568,9 +7571,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             authors = [assignee, getattr(lead, "reports_to", None), admin]
         if not item_ctx:
             item_ctx = "UNKNOWN: st could not read the item at spawn (this is not an empty item)."
-        item_ctx += job_context.render_lead_comments(job_context.lead_comments(
-            lambda: _spawn_reader(a), req.item,
-            authors, **shown_row))
+        else:
+            # Added after PR adoption, so a PR named only in the acceptance field never binds.
+            item_ctx += job_context.render_acceptance(
+                shown_row.get("snapshot"), getattr(snapshot, "description", None))
+        item_ctx += job_context.render_comments(
+            job_context.lead_comments(lambda: _spawn_reader(a), req.item, authors, **shown_row),
+            job_context.other_comments(lambda: _spawn_reader(a), req.item, authors,
+                                       snapshot=shown_row.get("snapshot")))
 
         @functools.cache
         def haul_pull(repo, forge, pr):
@@ -7672,7 +7680,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec, expected_servers=kit, before_provision=True,
                     kit_unavailable=unavailable, kit_error=kit_error,
                     kit_source=kit_source):
-                raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
+                # The cause goes before the path: the ledger keeps 240 characters,
+                # and a long temporary root (macOS) pushed the cause past the cut.
+                raise eph.Refused(f"job worktree is not trusted: {why} ({rec['workspace']})")
         if rec.get("worktree_of") and eph.source_job(rec) and not uid_launch:
             from . import job_commit
             rec["publication_public"] = eph.public_source(rec)
@@ -10766,6 +10776,13 @@ def _pressure_reap(a, policy) -> list[str]:
             receipts = eph.reap_ended(a.root, policy)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         receipts = [dict(bytes=0, line=f"reap unknown: {type(error).__name__}")]
+    from . import job_scratch
+    try:
+        with _measure_sweep('job-scratch'):
+            for row in job_scratch.sweep(a.root, policy):
+                print(f"  disk: {row['line']}", file=sys.stderr)
+    except (OSError, ValueError, subprocess.SubprocessError, eph.Refused) as error:
+        print(f"  disk: job scratch unknown: {type(error).__name__}", file=sys.stderr)
     comment = _spawn_item_comment(a)
     for r in receipts:
         print(f"  disk: {r['line']}", file=sys.stderr)
@@ -22791,12 +22808,13 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
         return snapshot["rows"]
 
     def leads():
-        names = [c.name for c in agents if not getattr(c, "retired", False)
+        cards = [c for c in agents if not getattr(c, "retired", False)
                  and "lead" in (c.effective_roles() if callable(getattr(c, "effective_roles", None))
                                 else (c.role,))]
-        return cv.lead_observations(names, snapshot["rows"], records,
+        return cv.lead_observations([c.name for c in cards], snapshot["rows"], records,
                                     {r.get("name") for r in live},
-                                    cv.crew_dispatches(root))
+                                    cv.crew_dispatches(root),
+                                    {c.name: cv.lead_activity(c, panes, root) for c in cards})
 
     full_read = getattr(tracker, "stranded_read", None)
 

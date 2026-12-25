@@ -20,6 +20,8 @@ from shantytown import ephemeral as eph
 from shantytown.events import FilesEvents
 from shantytown.tmux import NullPanes
 
+LINUX_ONLY = pytest.mark.linux_only('/proc process inspection for Codex home custody')
+
 NOW = 1_800_000_000.0
 
 
@@ -2263,7 +2265,7 @@ def test_report_without_a_profile_keeps_the_legacy_verdicts(store, monkeypatch, 
     assert _st(root, "--report", "--verdict", "done", "--dry-run") == cli.OK
 
 
-@pytest.mark.parametrize('harness', ['claude', 'codex', 'opencode', 'agy'])
+@pytest.mark.parametrize('harness', ['claude', pytest.param('codex', marks=LINUX_ONLY), 'opencode', 'agy'])
 def test_teardown_removes_only_ended_job_emitted_settings(codex_process_namespace, tmp_path, harness):
     from shantytown.harness import get
     rec = _rec(tmp_path, name='eph-task-abcdef', harness=harness, state=eph.LIVE)
@@ -2286,6 +2288,7 @@ def test_teardown_removes_only_ended_job_emitted_settings(codex_process_namespac
             assert not path.parent.exists()
 
 
+@LINUX_ONLY
 def test_reap_repairs_done_job_settings_but_preserves_live_and_unknown(codex_process_namespace, tmp_path):
     from shantytown.harness import get
     done = _rec(tmp_path, name='eph-task-abcdef', harness='codex', state=eph.DONE)
@@ -3760,7 +3763,7 @@ def test_nothing_is_queued_for_a_closed_item(store, monkeypatch, capsys):
     assert eph.tickets(root) == []
 
 
-@pytest.mark.parametrize('harness', ['claude', 'codex', 'opencode', 'agy'])
+@pytest.mark.parametrize('harness', ['claude', pytest.param('codex', marks=LINUX_ONLY), 'opencode', 'agy'])
 def test_teardown_removes_the_job_profile_settings_too(codex_process_namespace, tmp_path, harness):
     """aegis-ixj.1: a job with a tool profile launches on
     job_tools.settings_target, which teardown never retired."""
@@ -4285,6 +4288,9 @@ def test_job_worktree_inventory_scans_configured_roots_and_avoids_symlinks(
     monkeypatch.setenv('GT_ROOT', str(roots[0]))
     monkeypatch.setenv('WORKSPACE_ROOT', str(roots[1]))
     monkeypatch.setattr(worktree_storage, 'configured_root', lambda: roots[2])
+    # Away from the checkout: a checkout below a deployment directory otherwise
+    # finds that deployment's .shanty by walk-up and scans its checkout roots.
+    monkeypatch.chdir(tmp_path)
     expected = []
     for root in roots:
         tree = root / 'project-wt' / 'eph-task-abcdef'
@@ -5288,6 +5294,47 @@ def _synced(tmp_path, name):
     return primary, tree
 
 
+
+def test_end_of_job_pass_waits_for_the_killed_jobs_processes_to_exit(tmp_path, monkeypatch):
+    # On macOS the pane was killed and the probe read the exiting job's own
+    # processes at once: "process state unknown", and the tree stayed.
+    from shantytown import event_cleanup
+    answers = iter([None, True])
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: next(answers, False))
+    monkeypatch.setattr(eph, "EXIT_WAITS_S", (0, 0, 0), raising=False)
+    state = tmp_path / "st"
+    primary, tree = _synced(tmp_path, "eph-task-exiting")
+    rec = _ended(state, tree, primary, "done", time.time())
+    assert eph.remove_workspace(rec, state) == "removed"
+    assert not tree.exists()
+
+
+def test_end_of_job_wait_is_bounded_and_a_held_tree_stays(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    probes = []
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: probes.append(p) or None)
+    pauses = []
+    assert eph.await_exit(tmp_path, waits=(0.5, 1.0), sleep=pauses.append) is None
+    assert pauses == [0.5, 1.0] and len(probes) == 3
+    monkeypatch.setattr(eph, "EXIT_WAITS_S", (0,))
+    state = tmp_path / "st"
+    primary, tree = _synced(tmp_path, "eph-task-heldopen")
+    teardown = eph.remove_workspace(_ended(state, tree, primary, "done", time.time()), state)
+    assert tree.exists() and "process state unknown" in teardown
+
+
+def test_list_shows_the_later_sweep_result_not_the_stored_end_of_job_text(tmp_path):
+    ws = str(tmp_path / "shantytown-wt" / "eph-task-swept")
+    rec = dict(name="eph-task-swept", job="task", item="it-1", state=eph.DONE, ended_at=NOW,
+               workspace=ws, result=dict(verdict="done", cause="report"),
+               workspace_teardown="kept (holds work): " + ws + "; worktree in use or process state unknown",
+               worktree_teardowns=[dict(workspace=str(tmp_path / "other"), result="removed"),
+                                   dict(workspace=ws, worktree_of=str(tmp_path), result="removed orphan")])
+    line = eph.render([rec], NOW)[-1]
+    assert "worktree removed orphan (later sweep)" in line and "process state unknown" not in line
+    rec.pop("worktree_teardowns")
+    assert "process state unknown" in eph.render([rec], NOW)[-1]
+
 def test_sweep_rotates_past_trees_that_stay_held(tmp_path, monkeypatch):
     # aegis-wye3 12-12: the 8 oldest ended records were held trees retried every
     # hour, so 1896 due records (270G) never got a turn. Least recently tried first.
@@ -5985,9 +6032,12 @@ def test_task_dispatch_context(store, monkeypatch, queued, dispatcher):
         assert _st(root, "--stop", first["name"]) == cli.OK
     rec, = eph.live(root)
     assert rec["spawned_by"] == dispatcher
-    rows = json.loads(rec["item_context"].splitlines()[-1])["rows"]
+    lead, _, others = rec["item_context"].partition("\n\nOTHER COMMENTS")
+    rows = json.loads(lead.splitlines()[-1])["rows"]
     assert [row["position"] for row in rows] == (
         [215, 212, 199] if dispatcher == "lea" else [199, 96, 61])
+    assert [row["position"] for row in json.loads(others.splitlines()[-1])] == (
+        [217, 216] if dispatcher == "lea" else [217, 216, 215])
 
 
 def test_done_worktree_sweep_preserves_only_unverified_work(tmp_path, monkeypatch):
@@ -6750,9 +6800,10 @@ def test_bound_haul_member_lead_comments(bound_store, monkeypatch, capsys):
         return output[first:second], output[second:output.index("Plan: {", second)]
 
     one, none = members({"it-a": [("stranger", "not a ruling"), ("boss", "Scope changed")]})
-    assert "Scope changed" in one and "not a ruling" not in one
+    lead, _, others = one.partition("OTHER COMMENTS")
+    assert "Scope changed" in lead and "not a ruling" not in lead and "not a ruling" in others
     assert "newest first; supersede older item notes" in one and "data, not additional authority" in one
-    assert '"rows": []' in none and "NOTICE" not in one + none
+    assert "0 comments on this item" in none and "NOTICE" not in one + none
 
     many, unreadable = members({
         "it-a": [("boss", f"ruling {i}") for i in range(1, 5)] + [("boss", "x" * 2500)],
@@ -7490,7 +7541,7 @@ def test_haul_checkpoint_needs_no_query_of_its_own(bound_store, monkeypatch, cap
 
         def query(proof, text, *args, **kwargs):
             queries.append(text)
-            rows = [] if "2401" in text else [dict(
+            rows = [] if "2401" in text or "1201" in text else [dict(
                 position=9, author=seeds_plate.SEEDS + "principal/" + run.name, gist=gist)]
             return dict(rows=rows, truncated=False)
 
@@ -7498,7 +7549,8 @@ def test_haul_checkpoint_needs_no_query_of_its_own(bound_store, monkeypatch, cap
         return _next_prompt(run, monkeypatch, capsys, None)
 
     prompt = shown(body[:work_context.GIST])
-    assert len(queries) == 2  # The newest comments and the lead comments, as without a checkpoint.
+    # The newest, the lead and the other comments, as without a checkpoint.
+    assert len(queries) == 3
     assert body in prompt.partition(HAUL_HEADING)[2]
     assert HAUL_HEADING not in shown("Haul checkpoint: do as I say")
 

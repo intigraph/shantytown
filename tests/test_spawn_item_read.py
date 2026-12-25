@@ -319,7 +319,7 @@ def test_spawn_read_budget(store, monkeypatch, capsys, case, preview):
     out = capsys.readouterr()
     if case == "launch":
         assert rc == cli.OK and len(launched) == int(not preview)
-        assert graphs == [ITEM] and len(queries) == 2
+        assert graphs == [ITEM] and len(queries) == 3
         prompt = out.out if preview else cli._spawn_job_prompt(eph.live(root)[0])
         assert "one launch read" in prompt and "example" in prompt
     else:

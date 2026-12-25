@@ -311,11 +311,11 @@ Plans within the pool default can run without an override entry up to 300k
 on Claude. Larger windows require a configured ceiling. The Claude
 auto-compact checks below also apply to a planned window.
 
-Each member carries its own newest lead comments, selected and bounded as
-for a single task. A `NOTICE` names each member whose lead comments were
-omitted, cut or could not be read. A member that an earlier haul left
+Each member carries its own newest lead and other comments, selected and
+bounded as for a single task. A `NOTICE` names each member whose lead comments
+were omitted, cut or could not be read. A member that an earlier haul left
 unfinished also carries its newest haul checkpoint, described below. If the
-member descriptions, acceptance criteria, lead comments and checkpoints exceed
+member descriptions, acceptance criteria, comments and checkpoints exceed
 the inline allowance, the prompt keeps the notices and points to the text in
 the job's private temporary directory.
 
@@ -522,10 +522,11 @@ decide whether the job may proceed.
 
 On a Seeds board that item read is the launch's only one: a single
 `sd show --all-comments`. Its complete comment list serves implicit PR
-adoption, the newest and lead comments in the prompt, and the grant's seed,
+adoption, the newest, lead and other comments in the prompt, and the grant's seed,
 projected exactly as their separate reads returned them. A folded, capped or
 malformed comment list is never taken as the whole family; those readers then
-make their own read, as before.
+make their own read: one bounded query each for the newest, lead and other
+comments.
 
 For task jobs, the three lead comments reserve space for the dispatching
 lead's newest comment beginning with `Context` and the administrator's newest
@@ -533,6 +534,18 @@ comment. Other recent comments from those authors fill any remaining slots.
 The queue uses the original requester after rechecking their role. An item
 assignment or a name in the comment text cannot establish authorship. Each
 comment carries up to 2400 UTF-8 bytes of text and grants no authority.
+
+A separate `OTHER COMMENTS` block holds the three newest comments by all other
+authors, up to 1200 UTF-8 bytes each, with author and time. It is information
+only: it replaces neither the item text nor a ruling, and text by those authors
+never enters the lead block. One line before both blocks gives the count in
+words: `0 comments on this item`, `3 of 7 comments shown`, or `comments could not
+be read, ask the launcher`.
+
+The prompt also carries the item's acceptance criteria, from its acceptance
+field and from any section of the description labelled `Acceptance criteria` or
+`ACCEPT`. They are complete up to 4000 bytes, and a longer text says that it was
+cut. A pull request linked only in the acceptance field is never adopted.
 
 A later `st anchor` resolves a live job's ledger item with one exact tracker
 read, rather than looking for work owned by the ephemeral name. The permanent
@@ -633,6 +646,15 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
             (a review/merge/triage result stops at ledger + item comment unless it needs a lead's decision)
       ─► teardown: card removed, tmux session killed, worktree removed iff unchanged
 ```
+
+A worktree is also kept while any process of the executor's own user has its
+working directory or an open file inside it. Linux reads this from `/proc`.
+macOS has no `/proc`, so st asks the kernel through libproc for the same facts
+and applies the same rules. If the process list or a process's owner cannot be
+read, the answer is unknown and the tree stays. A crew tool (python, git,
+codex, claude, node, cargo, rustc, sd, st) whose directory or files cannot be
+read also keeps the tree. Before this, every macOS worktree read "process state
+unknown" and none was ever removed.
 
 The job record is the source of truth. It starts at
 `<root>/ephemeral/<name>.json`. During reap, a job marked done can move to
@@ -1744,6 +1766,24 @@ TTL makes a stuck queue visible and never throws work away. If neither report
 leg lands, the ticket stays unmarked and the next sweep tries again, so a
 breach is never silent.
 
+**Scratch folders.** Claude Code gives each session a folder
+`/tmp/claude-<uid>/s/<12 digits>/`, separate from the TMPDIR that st makes for a job.
+`[ephemeral] scratch_reap` (default `"off"`) decides what happens to it once the
+job has ended; `"list"` only reports, `"remove"` deletes. The tend reap pass does it,
+at most 8 folders and about a minute per pass.
+
+- Verdict `done`, `approve` or `request-changes`: the folder goes on the next pass.
+- Any other verdict (`failed`, `blocked`, none): it stays two days as evidence. A job
+  ended for idling has the state done and the verdict failed, so it counts here.
+- Always kept: a live session, a folder in use, one that the job result names, a mount
+  inside, and git work that exists nowhere else (uncommitted or untracked files, a
+  stash, a commit on no remote branch, a worktree outside the folder). A check without
+  an answer keeps the folder and is repeated an hour later.
+
+The job record holds the outcome under `scratch_reap` (`scratch_list` for a listing).
+Not seen: ignored files, and commits that only the reflog names. Start with `"list"`
+and read the lines in the tend output. To roll back, set `"off"`.
+
 **Validation copies.** `st` validates a commit in a clone under
 `<worktree>/.work/validation-*` and removes it afterwards. A job killed midway leaves
 the clone and its build output there. The job-end cleanup and the later reap passes
@@ -1907,6 +1947,7 @@ require_verified_identity = false # opt in after protected UID migration
 unattended_uid_ready = false # unattended gate: OFF until distinct job UID isolation is verified
 recruitment_launch_ready = false # separate signed-controller gate; no runtime wiring
 queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
+scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`
 disk_path = ""              # absolute path to watch; "" = worktree storage root, else the st root
@@ -3201,8 +3242,19 @@ ordinary path and report done rather than blocked for those reproduced failures.
 Include a **Pre-existing failures** section in the result and PR body with the
 printed IDs marked **pre-existing on base**. New failures block publication. Missing
 base tests, skipped tests without a failing setup, collection errors, failed
-startup or a timeout remain UNKNOWN and block publication. The timeout is 900
-seconds per run, configurable with `--timeout`. Unsupported test runners retain
+startup or a timeout block publication. The limit is 2700 seconds per run by
+default: complete suites have measured 1027 s and 1346 s with 8 workers on a
+shared laptop, so the old 900 s cut them at about 93%. A repository can declare
+its own limit as `timeout` (seconds) under `[tool.shantytown.validation]`, and
+`--timeout SECONDS` overrides both for one invocation. A job that runs a complete
+suite passes `-n 8` to pytest and keeps the default, or a `--timeout` at least
+twice its slowest measured run. The check command runs in its own process group;
+when the limit is reached the runner sends that whole group TERM, then KILL after
+five seconds, before the disposable checkout is removed, so no test process keeps
+running in a deleted folder. Any process the group still holds after a normal exit
+is ended the same way. A run that reached its limit prints `validation limit
+reached` with the limit and how to raise it, exits 124, and reports no failure IDs
+from the cut run. Unsupported test runners retain
 their ordinary failure status. CI stays the judge; no CI or publication gate is
 waived. Apply any formatter fixes in the original
 worktree, commit and re-test. The live kit is never modified by this runner.
@@ -3225,7 +3277,7 @@ for one invocation, including when the repository has no declaration yet.
 Preparation runs separately on candidate and base so each uses its own committed
 pins and checkout paths. Nonzero preparation exits, timeouts, malformed declarations
 and an early exit without an environment receipt cannot establish success.
-The `--timeout` limit applies separately to preparation and checks for each checkout.
+The limit applies separately to preparation and checks for each checkout.
 
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
@@ -3291,8 +3343,9 @@ A brief that says `read-only`, `no publication`, `no code changes` or `do not
 publish/push/commit` refuses to launch until the caller passes `--read-only` or
 `--no-read-only`. Use the second when the brief only mentions read-only work.
 
-If adoption would bind a PR, the launcher checks the item's description,
-notes and newest comment for phrases that exclude PR work. It skips the title.
+If adoption would bind a PR, the launcher checks the task brief (`--summary` or
+`--summary-file`) and the item's description, notes and newest comment for
+phrases that exclude PR work. It skips the title.
 A match in the description or notes blocks implicit adoption on every launch
 until you remove the phrase, even if it appears in an example. A match in a
 comment lasts only until the next comment, including an automated job result.

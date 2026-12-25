@@ -133,3 +133,4 @@
 - [PyPI publishing](pypi-publishing.md)
 - [Repository share transport](repository-share.md)
 - [Reviewed knowledge witnesses](knowledge/README.md)
+- [Running the test suite on a Mac](test-suite-macos.md)

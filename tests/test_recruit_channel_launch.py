@@ -17,6 +17,8 @@ from shantytown import recruit_request as rr
 from shantytown.actor_identity import IdentityError
 from test_recruit_launch import native, ctx, private_store  # noqa: F401
 
+LINUX_ONLY = pytest.mark.linux_only('the recruit controller state store (directory FDs) and SO_PEERCRED')
+
 
 # Only a hang guard for event-driven waits; never an I/O budget under test.
 HANG_GUARD = 30
@@ -68,6 +70,7 @@ def exchange(native, monkeypatch, *, envelope=None, timeout=1, real_clock=False)
         assert not worker.is_alive()
 
 
+@LINUX_ONLY
 def test_signed_connected_request_enters_existing_spawn_once(native, monkeypatch):
     result, observed = exchange(native, monkeypatch)
     assert observed == [result]
@@ -80,6 +83,7 @@ def test_signed_connected_request_enters_existing_spawn_once(native, monkeypatch
     assert len(native.launched) == 1
 
 
+@LINUX_ONLY
 def test_success_path_does_not_depend_on_scheduler_delay(native, monkeypatch):
     original = cli._launch
 
@@ -104,6 +108,7 @@ def test_launch_gate_precedes_channel_or_store_access(native, monkeypatch):
     assert not list(native.directory.iterdir()) and not native.launched
 
 
+@LINUX_ONLY
 def test_real_wrong_peer_refuses_before_nonce(native):
     sender, receiver = socket.socketpair()
     with sender, receiver, pytest.raises(IdentityError, match='UID mismatch'):
@@ -111,6 +116,7 @@ def test_real_wrong_peer_refuses_before_nonce(native):
     assert not list(native.directory.iterdir()) and not native.launched
 
 
+@LINUX_ONLY
 def test_binding_change_between_channel_and_launch_refuses_before_store(native, monkeypatch):
     pins = iter([native.pin, native.pin, replace(native.pin, uid=native.pin.uid + 1)])
     monkeypatch.setattr(rr, 'load_controller_binding', lambda: next(pins))
@@ -119,6 +125,7 @@ def test_binding_change_between_channel_and_launch_refuses_before_store(native, 
     assert not list(native.directory.iterdir()) and not native.launched
 
 
+@LINUX_ONLY
 def test_prepared_receipt_is_not_execution_input(native, monkeypatch):
     receipt = handoff.prepare(native.signed(), **native.kwargs)
     sender, receiver = socket.socketpair()
@@ -133,6 +140,7 @@ def test_prepared_receipt_is_not_execution_input(native, monkeypatch):
         assert store.db.execute('SELECT state FROM operations').fetchall() == [('prepared',)]
 
 
+@LINUX_ONLY
 def test_lost_launch_reply_retains_live_attempt_and_replay_refuses(native, monkeypatch):
     monkeypatch.setattr(channel, '_peer_uid', lambda _: native.pin.uid)
     sender, receiver = socket.socketpair()
@@ -148,6 +156,7 @@ def test_lost_launch_reply_retains_live_attempt_and_replay_refuses(native, monke
     assert len(native.launched) == 1
 
 
+@LINUX_ONLY
 def test_late_native_launch_retains_attempt_after_response_budget(native, monkeypatch):
     original = cli._launch
 
