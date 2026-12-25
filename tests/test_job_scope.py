@@ -163,6 +163,19 @@ def test_a_job_whose_end_is_not_proven_is_not_touched(tmp_path, pane, over):
     assert job.alive() == [True, True] and job.process.poll() is None
 
 
+def test_an_attended_apply_that_has_not_finished_is_not_cut_off(tmp_path, pane):
+    job = pane("job")
+    rec = _ended(tmp_path, job)
+    rec["apply_run"] = {"state": "running", "pid": job.children[0]}
+    receipt = job_scope.stop_left_over(rec)
+    assert receipt["result"] == "not touched" and "apply" in receipt["reason"]
+    assert job.alive() == [True, True]
+    job.kill()
+    rec["apply_run"]["state"] = "stopped"
+    assert job_scope.stop_left_over(rec)["result"] == "stopped"
+    assert job.alive() == [False, False]
+
+
 def test_a_teardown_without_a_stored_result_leaves_the_scope_alone(tmp_path, pane):
     job = pane("job")
     rec = _ended(tmp_path, job, result=None)

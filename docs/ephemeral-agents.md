@@ -962,7 +962,7 @@ it stopped and one of these results:
 | `nothing left` | the scope was empty or already gone |
 | `stopped` | the listed processes were stopped and the scope read back empty |
 | `still running` | the pids in `left` survived KILL, or st may not signal them |
-| `not touched` | no stored result, or no usable scope record; `reason` says which |
+| `not touched` | no stored result, an attended apply that has not finished, or no usable scope record; `reason` says which |
 | `unknown` | the scope could not be read; `reason` names the error |
 
 No result holds up the teardown. Jobs on macOS, and jobs launched before

@@ -128,6 +128,10 @@ def stop_left_over(rec: dict) -> dict:
     result = rec.get("result")
     if rec.get("state") != ENDING or not isinstance(result, dict) or not result.get("verdict"):
         return dict(receipt, reason="job end not proven: no stored result")
+    # An attended apply can outlive its pane. Its outcome is unknown until it says
+    # so itself, and stopping it here would leave a deployment half applied.
+    if (rec.get("apply_run") or {}).get("state") == "running":
+        return dict(receipt, reason="an attended apply has not finished")
     entry = rec.get("process_scope")
     if why := _invalid(entry):
         return dict(receipt, reason=why)
