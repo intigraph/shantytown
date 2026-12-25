@@ -6005,13 +6005,21 @@ def test_apply_preview_requires_exact_main_and_bound_uid(store, monkeypatch, cap
             "--limit", "web", "--tags", "frontend", "--dry-run"]
     assert _st(root, *args) == cli.REFUSED
     assert "--ref" in capsys.readouterr().err
-    assert _st(root, *args, "--ref", HEAD) == cli.REFUSED
-    assert "unattended mode is off" in capsys.readouterr().err
+    def no_slot():
+        raise job_launch.IdentityError("no protected slot plan in this fixture")
+    # A refused preview still prints its plan; never read this host's real slots.
+    monkeypatch.setattr(job_launch, "inventory", no_slot)
+    assert _st(root, *args, "--ref", HEAD) == cli.OK
+    preview = capsys.readouterr().out
+    assert "real run: REFUSED (apply requires a distinct protected job UID; unattended mode is off" in preview
+    assert "verify step: UNKNOWN" in preview and "nothing was run" in preview
     path = root / "shantytown.toml"
     policy = "[ephemeral]\nmax_agents=1\nunattended=true\nrequire_verified_identity=true\n"
     path.write_text(policy)
     args.extend(["--ref", HEAD, "--harness", "codex"])
-    assert _st(root, *args) == cli.REFUSED
+    assert _st(root, *args) == cli.OK
+    assert "real run: REFUSED (unattended ephemeral launches are gated" in capsys.readouterr().out
+    assert _st(root, *[x for x in args if x != "--dry-run"]) == cli.REFUSED
     assert "unattended_uid_ready is false" in capsys.readouterr().err
     path.write_text(policy + "unattended_uid_ready=true\n")
 
@@ -6044,6 +6052,7 @@ def test_apply_preview_requires_exact_main_and_bound_uid(store, monkeypatch, cap
     assert "ephemeral.unattended_uid_ready=true" in preview
     assert "native UID check skipped" in preview
     assert "st agent spawn --run-apply" in preview
+    assert "verify step: /opt/version" in preview and "before numbers: /opt/version" in preview
     assert not launched and not eph.records(root)
 
 

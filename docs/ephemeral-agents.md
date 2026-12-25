@@ -134,6 +134,25 @@ comma-separated tags. A fresh request must match a protected UID slot including
 `head`, `limit` and `tags`. Apply has no attended fallback or deferred queue.
 Sites using registry profiles must publish an apply AgentType before use.
 
+### Preview an apply
+
+`--dry-run` on the apply command prints the plan without running anything:
+the merged main commit it proved, this host and its platform, the target
+group and tags, the before probe whose output is recorded as the before
+numbers, the steps in order (guard, before probe, optional stage, rehearsal,
+apply, verify) and the verify step. The probe and steps come from the
+protected slot that matches the request, read without the native UID check
+and without sudo. Where no slot can be read they are printed as UNKNOWN with
+the reason. The last lines name the gate that refuses the real run, if one
+does, and say that nothing ran. A preview never runs a probe or the
+dispatcher.
+
+On macOS a real apply is refused before the protected launcher runs `sudo`:
+that launcher needs sudo and Linux peer credentials, and a Mac job may not use
+sudo. The refusal changes no Mac setting. The preview still prints the plan
+and adds the Mac rule, so an activation on a Mac starts from a named ref,
+probe and verify step.
+
 ### Check the protected apply slot
 
 The refusal “apply requires a distinct protected job UID” means effective

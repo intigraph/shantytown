@@ -7044,11 +7044,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if (recruiter_scope is not None or recruitment is not None) and not unattended:
             raise eph.Refused('scoped recruitment requires a separate protected job UID, never attended identity sharing')
         if req.job == "apply" and not unattended:
-            raise eph.Refused("apply requires a distinct protected job UID; unattended mode is off")
+            why = "apply requires a distinct protected job UID; unattended mode is off"
+            if a.dry_run:
+                return _spawn_apply_plan(a, req, policy, refusal=why)
+            raise eph.Refused(why)
         if unattended and not policy.unattended_uid_ready:
-            raise eph.Refused("unattended ephemeral launches are gated: "
-                              "ephemeral.unattended_uid_ready is false; "
-                              "a distinct protected job UID must be established first")
+            why = ("unattended ephemeral launches are gated: "
+                   "ephemeral.unattended_uid_ready is false; "
+                   "a distinct protected job UID must be established first")
+            if req.job == "apply" and a.dry_run:
+                return _spawn_apply_plan(a, req, policy, refusal=why)
+            raise eph.Refused(why)
         if recruiter_scope is not None and not a.dry_run:
             # The existing protected launcher uses sudo. The recruiter ruling
             # forbids sudo/controller sockets; do not silently reuse that path.
@@ -7195,6 +7201,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     req = routed(req)
             from . import job_launch
             from .actor_identity import IdentityError
+            from .job_apply_plan import MAC_REFUSAL, mac
+            if req.job == "apply" and mac() and not a.dry_run:
+                # select() below runs `sudo -n` for its native UID check.
+                raise eph.Refused(MAC_REFUSAL)
             try:
                 uid_launch = job_launch.select(req, root=a.root,
                     harness=eph.harness_for(req, policy),
@@ -7648,6 +7658,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if req.job == "apply":
                 print(f"  ephemeral.unattended_uid_ready={str(policy.unattended_uid_ready).lower()} "
                       "(operator declaration, matching slot found, native UID check skipped)")
+                _spawn_apply_plan(a, req, policy, refusal=None,
+                                  spec=uid_launch[0] if uid_launch else None)
             # Preview the prompt the job would get: a real launch records
             # the source checkout before the prompt is built (aegis-za4f).
             print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
@@ -8141,6 +8153,31 @@ def _spawn_item_state(a, item) -> str:
         return "unknown"
     from .ephemeral import CLOSED_STATUSES
     return "closed" if (found.status or "").lower() in CLOSED_STATUSES else "open"
+
+
+def _spawn_apply_plan(a, req, policy, *, refusal, spec=None) -> int:
+    """Print what this apply would do here and the gate that refuses it. Reads only."""
+    from . import ephemeral as eph, job_apply_plan, job_launch
+    from .actor_identity import IdentityError
+    from .host_identity import physical_hostname
+    unknown = None
+    if spec is None:
+        try:
+            # native_probe=False: no sudo, no UID proof, no ledger change.
+            spec, _ = job_launch.select(req, root=a.root, harness=eph.harness_for(req, policy),
+                                        used=eph.ledger_names(a.root), native_probe=False)
+        except (IdentityError, OSError, ValueError) as error:
+            unknown = f"no protected apply slot readable on this host: {error}"
+    try:
+        host = physical_hostname()
+    except ValueError:
+        host = "UNKNOWN"
+    if job_apply_plan.mac():
+        refusal = "; ".join(filter(None, (refusal, job_apply_plan.MAC_REFUSAL)))
+    for line in job_apply_plan.lines(req, host=host, policy=(spec or {}).get("apply"),
+                                     policy_unknown=unknown, refusal=refusal):
+        print(line)
+    return OK
 
 
 def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
