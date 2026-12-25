@@ -2925,7 +2925,7 @@ def _root_deny_rules() -> list:
     for osa in ("osascript", "/usr/bin/osascript"):
         rules += [f"Bash({osa} *administrator*)", f"Bash({osa} *privileges*)",
                   f"Bash({osa} *sudo*)"]
-    # Root on another host is one `ssh root@host` away with the crew's key.
+    # Root on another host counts too: a login there is refused with it.
     return list(dict.fromkeys([*rules, *job_ssh.CLAUDE_DENY]))
 
 
@@ -2950,6 +2950,10 @@ ROOT_STOP = ("When a root command is refused, stop that step and report it. Look
 def root_denied(rec: dict) -> bool:
     """Does this job run without root? Yes unless the administrator declared it."""
     return not rec.get("allow_root")
+
+
+def _codex_root_forbid(rec: dict) -> tuple:
+    return CODEX_ROOT_FORBID + job_ssh.codex_peer_forbid(rec) if root_denied(rec) else ()
 
 
 def root_deny(rec: dict) -> list:
@@ -3141,7 +3145,7 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
         # the root forbids: the first version wrote them for four kinds only.
         if not root_denied(rec):
             return None
-        return "\n".join(lines + [_codex_forbid(p) for p in CODEX_ROOT_FORBID]) + "\n"
+        return "\n".join(lines + [_codex_forbid(p) for p in _codex_root_forbid(rec)]) + "\n"
     repo, pr = str(rec.get("repo", "")), str(rec.get("pr", ""))
     reads = ["view", "checks", "diff"] if rec["job"] == "review" else ["view", "checks"]
     if _ITEM.fullmatch(str(rec.get("item") or "")):
@@ -3190,7 +3194,7 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
                      "decision=\"allow\", justification=\"st job: read its own item\")")
     from . import read_only_job
     for pattern in ((_CODEX_TASK_FORBID if source_job(rec) else _CODEX_FORBID)
-                    + (CODEX_ROOT_FORBID if root_denied(rec) else ())
+                    + _codex_root_forbid(rec)
                     + (read_only_job.CODEX_FORBID if read_only_job.enabled(rec) else ())):
         lines.append(_codex_forbid(pattern))
     return "\n".join(lines) + "\n"

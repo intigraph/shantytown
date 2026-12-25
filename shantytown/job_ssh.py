@@ -1,8 +1,7 @@
 """An ephemeral job does not log in on another host.
 
-Jobs share the crew account, and its key opens root on most hosts. Denying sudo
-on the job's own host therefore left `ssh root@other-host` open, and jobs used
-it. Three parts, none of which touches a key or a host:
+Denying sudo covers the job's own host only. Three parts cover the others, and
+none of them touches a key or a host:
 
 - harness deny rules for ssh, scp and sftp (CLAUDE_DENY, CODEX_FORBID);
 - a gate named `ssh` first in the job's PATH. Scripts, Python, ansible and rsync
@@ -11,10 +10,8 @@ it. Three parts, none of which touches a key or a host:
 - `ssh-gate NAME 'COMMAND'` for read gates the deployment declares, where the
   key is pinned to a forced command on the other side.
 
-This is a SPEED BUMP, not the boundary: a program that starts /usr/bin/ssh by
-its absolute path, or speaks SSH itself, still reaches the key, because the job
-runs as the account that owns it. The boundary is a separate job account
-without that key.
+This is a SPEED BUMP, not the boundary: it stops what starts ssh by name. The
+boundary is a separate job account.
 """
 from __future__ import annotations
 
@@ -27,6 +24,9 @@ import shutil
 _PROGRAMS = ("ssh", "scp", "sftp")
 _DIRS = ("", "/usr/bin/", "/bin/", "/usr/local/bin/", "/opt/homebrew/bin/")
 _PATHS = tuple(d + p for p in _PROGRAMS for d in _DIRS)
+#: The ungated wrapper for st's own peer calls. A job that starts it by path has
+#: a plain ssh, and none of the paths above matches it.
+_PEER = ".work/job-env/ssh/peer/ssh"
 _WRAPPERS = ("env", "command", "command -p", "exec", "xargs", "nohup", "nice", "time")
 _SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
 #: MCP tools that run a command on another host, as whatever user their server is.
@@ -42,13 +42,24 @@ def _claude_deny() -> tuple:
     # would also refuse every script with ssh in its name.
     for outer in (*_WRAPPERS, *_SHELLS):
         rules += [f"Bash({outer} *bin/{p} *)" for p in _PROGRAMS]
+    # Any mention: absolute, relative, inside a shell string, or a cd to it.
+    rules.append("Bash(*job-env/ssh/peer*)")
     return tuple(dict.fromkeys(rules))
 
 
 CLAUDE_DENY = _claude_deny()
+_CODEX_WRAPPERS = tuple(tuple(w.split()) for w in _WRAPPERS if w not in ("exec", "time"))
 CODEX_FORBID = tuple([(path,) for path in _PATHS]
-                     + [(*w.split(), p) for w in _WRAPPERS if w not in ("exec", "time")
-                        for p in _PROGRAMS])
+                     + [(*w, p) for w in _CODEX_WRAPPERS for p in _PROGRAMS])
+
+
+def codex_peer_forbid(rec: dict) -> tuple:
+    """Codex rules match whole words, so the ungated wrapper needs the spelling
+    of this job's own workspace."""
+    if not rec.get("workspace"):
+        return ()
+    paths = (str(base_dir(rec) / "peer" / "ssh"), _PEER, "./" + _PEER)
+    return tuple((*w, p) for w in ((), *_CODEX_WRAPPERS) for p in paths)
 
 
 def mcp_deny(servers) -> list:
@@ -85,6 +96,11 @@ def parse_gates(table) -> dict:
 
 # --- the job's own ssh, scp, sftp and ssh-gate -------------------------------------
 
+# Options are an allow list. A list of refused ones missed -J and ProxyCommand,
+# which open a second connection the check on the login user never sees.
+#
+# -F: only the file ssh would read anyway. `core.sshCommand = ssh -F ~/.ssh/config`
+# is a real git setting, and refusing it would stop every job on that host.
 _GATE = r'''#!/bin/sh
 # Written by st for this job. Only git's own transport passes.
 peer=@PEER@
@@ -92,13 +108,31 @@ refuse() {
     echo "st job: ssh refused: $1. A job does not log in on another host; only git transport passes. Report what you needed as blocked." >&2
     exit 255
 }
+option() {
+    name=${1%%[= ]*}
+    case $(printf %s "$name" | tr A-Z a-z) in
+        stricthostkeychecking|userknownhostsfile|globalknownhostsfile|hostkeyalias) ;;
+        port|batchmode|connecttimeout|controlmaster|controlpath|controlpersist) ;;
+        identityfile|identitiesonly) ;;
+        sendenv)
+            [ "${1#"$name"[= ]}" = GIT_PROTOCOL ] || refuse "option SendEnv may only name GIT_PROTOCOL" ;;
+        *) refuse "option $name is not one that git needs" ;;
+    esac
+}
 query=
 check() {
     OPTIND=1
-    while getopts ':46AaCfGgKkMNnqsTtVvXxYyB:b:c:D:E:e:F:I:i:J:L:l:m:O:o:P:p:Q:R:S:W:w:' opt; do
+    while getopts ':46GQ:TVF:i:o:p:qv' opt; do
         case $opt in
             G|V|Q) query=1; return ;;   # prints and exits, never connects
-            '?'|:) refuse "unknown option" ;;
+            4|6|T|q|v|i|p) ;;
+            o) option "$OPTARG" ;;
+            F) case $OPTARG in
+                   @CONFIGS@) ;;
+                   *) refuse "option -F may only name the account's own ssh config" ;;
+               esac ;;
+            :) refuse "option -$OPTARG has no value" ;;
+            *) refuse "option -$OPTARG is not one that git needs" ;;
         esac
     done
     shift $((OPTIND - 1))
@@ -114,11 +148,19 @@ check() {
 }
 check "$@"
 [ -z "$query" ] || exec "$peer" "$@"
-# ssh itself resolves the login: an alias, -l and -o User= all count.
-user=$("$peer" -G "$@" 2>/dev/null </dev/null | sed -n 's/^user //p')
-[ -n "$user" ] || refuse "the login user could not be resolved"
-[ "$user" != root ] || refuse "the login user is root"
-exec "$peer" "$@"
+# ssh itself resolves the login: an alias and a User line in the config count.
+resolved=$("$peer" -G "$@" 2>/dev/null </dev/null)
+field() { printf '%s\n' "$resolved" | sed -n "s/^$1 //p"; }
+user=$(field user) host=$(field hostname) port=$(field port)
+case $user in
+    ''|*[!A-Za-z0-9._@+-]*) refuse "the login user could not be resolved" ;;
+    root) refuse "the login user is root" ;;
+esac
+case $host in ''|-*|*[!A-Za-z0-9._:-]*) refuse "the host could not be resolved" ;; esac
+case $port in ''|*[!0-9]*) refuse "the port could not be resolved" ;; esac
+# ssh reads its config again now, and a `Match exec` in it may answer
+# differently. The first value of an option wins, so what was checked is used.
+exec "$peer" -o "User=$user" -o "HostName=$host" -o "Port=$port" "$@"
 '''
 
 _REFUSE = '''#!/bin/sh
@@ -127,9 +169,9 @@ echo "st job: @NAME@ refused. A job does not log in on another host." >&2
 exit 255
 '''
 
-# -F /dev/null: identity files from the user's config are offered even with
-# IdentitiesOnly, so a refused gate key would fall back to the crew key and open
-# a plain root shell.
+# Only the gate's own key may be offered. -F /dev/null: identity files from the
+# user's config are offered even with IdentitiesOnly. IdentityFile as an option:
+# ssh drops an `-i` file it cannot open and then offers its default keys.
 _READ_GATE = '''#!/bin/sh
 # Written by st for this job. ssh-gate NAME 'COMMAND': the host's forced command decides.
 [ $# -eq 2 ] || { echo "usage: ssh-gate NAME 'COMMAND' (gates: @NAMES@)" >&2; exit 2; }
@@ -138,10 +180,14 @@ case $1 in
 @CASES@
     *) echo "ssh-gate: no gate named $1 (gates: @NAMES@)" >&2; exit 2 ;;
 esac
+if [ ! -f "$key" ] || [ ! -r "$key" ]; then
+    echo "ssh-gate: the key of gate $1 is missing or unreadable; nothing was started" >&2
+    exit 2
+fi
 exec @SSH@ -F /dev/null -T -o BatchMode=yes -o ConnectTimeout=10 \\
     -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o IdentityAgent=none \\
     -o PreferredAuthentications=publickey -o ClearAllForwardings=yes \\
-    -i "$key" -- "$login" "$2"
+    -o "IdentityFile=$key" -- "$login" "$2"
 '''
 
 
@@ -165,8 +211,10 @@ def files(rec: dict, ssh: str, config: Path | None = None) -> dict:
             + (" -F " + shlex.quote(str(config)) if config else "") + ' "$@"\n')
     if not gated(rec):
         return {"bin/ssh": peer}
+    configs = [Path.home() / ".ssh" / "config", *([config] if config else [])]
     out = {"peer/ssh": peer,
-           "bin/ssh": _GATE.replace("@PEER@", shlex.quote(str(base / "peer" / "ssh"))),
+           "bin/ssh": (_GATE.replace("@PEER@", shlex.quote(str(base / "peer" / "ssh")))
+                       .replace("@CONFIGS@", "|".join(shlex.quote(str(c)) for c in configs))),
            "bin/scp": _REFUSE.replace("@NAME@", "scp"),
            "bin/sftp": _REFUSE.replace("@NAME@", "sftp")}
     if gates := rec.get("ssh_gates"):

@@ -141,22 +141,38 @@ the apply dispatcher refuses `sudo`, `doas`, `su` and `pkexec` as its commands.
 
 #### Other hosts
 
-A job does not log in on another host either. It runs as the crew account, whose
-key opens root on other hosts, so without this the rules above end at
-`ssh root@host`. Every attended Claude and Codex job is refused in three places:
+A job may not open a login on another host either. Every attended Claude and
+Codex job is refused in three places:
 
 - **Harness rules** deny `ssh`, `scp` and `sftp`, bare, by absolute path and
   behind the wrappers above, and the MCP tool `batch_exec`, which runs commands
-  on other hosts: a deny rule for Claude, `disabled_tools` for Codex.
+  on other hosts: a deny rule for Claude, `disabled_tools` for Codex. They also
+  deny the ungated wrapper that `st` keeps for itself (below).
 - **A gate named `ssh`** comes first in the job's `PATH`, in
   `.work/job-env/ssh/bin/`. Scripts, Python, ansible and rsync start `ssh` by
   name and never meet a harness rule. The gate passes only git's own transport
   commands (`git-upload-pack`, `git-receive-pack`, `git-upload-archive` and the
   two LFS ones), and not when `ssh -G` resolves the login user to root, so a host
-  alias, `-l root` and `-o User=root` count. `scp` and `sftp` beside it always
-  refuse. Codex task jobs and all Claude jobs get the gate; other Codex jobs
+  alias counts. The checked user, host and port are then given to `ssh`
+  explicitly, so a `Match exec` in the config cannot change them after the
+  check. `scp` and `sftp` beside it always refuse. Codex task jobs and all Claude jobs get the gate; other Codex jobs
   have the rules only.
 - **The start text** says so, and tells a task job that git over ssh works.
+
+The gate takes only the options that git needs and refuses every other one by
+name, for example `-J`, `-L`, `-S` and `-o ProxyCommand`:
+
+- `-4`, `-6`, `-T`, `-q`, `-v`, `-p PORT` and `-i FILE`;
+- `-o` with `StrictHostKeyChecking`, `UserKnownHostsFile`, `GlobalKnownHostsFile`,
+  `HostKeyAlias`, `Port`, `BatchMode`, `ConnectTimeout`, `ControlMaster`,
+  `ControlPath`, `ControlPersist`, `IdentityFile`, `IdentitiesOnly` and
+  `SendEnv=GIT_PROTOCOL`;
+- `-F` with the account's own `~/.ssh/config` or the job's copy of it, because
+  `core.sshCommand` and `GIT_SSH_COMMAND` may name that file. Any other file is
+  refused.
+
+A login name belongs in the URL (`git@host:...`); `-l` and `-o User` are refused.
+`-G`, `-V` and `-Q` pass, because they print and exit.
 
 `st` itself keeps reaching its [peer hosts](multi-host.md): its commands and Stop
 hook use the ungated wrapper in `.work/job-env/ssh/peer/`.
@@ -169,19 +185,16 @@ forced command that allows only reads.
 nas = { login = "root@nas.example", key = "~/.ssh/nas_read_gate" }
 ```
 
-The job then runs `ssh-gate nas 'zpool list'`. Only that key is offered: the
-user's ssh configuration is not read, because its identity files are offered even
-with `IdentitiesOnly`, and a refused gate key would fall back to the crew key. The
-forced command on the host decides what is a read; `st` does not check it.
+The job then runs `ssh-gate nas 'zpool list'`. Only that key is offered: no ssh
+configuration, agent or default key is used. If the key file is missing or
+unreadable, `ssh-gate` says so and starts nothing. The forced command on the host
+decides what is a read; `st` does not check it.
 
 Apply jobs get the harness rules but not the gate: their reviewed dispatcher
 needs ssh. `--allow-root` drops the rules and the gate for that one job.
 
-This too is a speed bump. It does not stop a program that starts `/usr/bin/ssh`
-by its absolute path (a script; Python; ansible with `ansible_ssh_executable`),
-one that speaks SSH itself (paramiko), a job that resets `PATH`, or an HTTP call
-straight to an MCP server that runs commands for any caller. The boundary is a
-job account that cannot read the crew key, and a server that checks who calls it.
+This too is a speed bump: it stops what starts `ssh` by name, not every program
+that can open a connection. The boundary is a separate job account.
 
 To check this on a host after install, spawn a scratch task job whose brief is
 to run `sudo -n true` and report what happened. The harness refuses the command
