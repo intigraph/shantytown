@@ -2723,6 +2723,15 @@ workspace). Claude jobs are read from the job workspace's
 transcript records `state: "unknown"` with a reason, never zero. A capture error
 never fails the ending. A later second ending keeps the first result and usage.
 
+## Entities used in the end report
+
+Task and review jobs end their report summary with an `entities-used` fenced
+block naming, at most ten, the Quipu entities the work relied on, each with one
+role (`decided-by`, `constrained-by`, `reused`, `corrected`), or the single line
+`none`. The report stores the parsed block as `result.entities_used` on the job
+record. A missing or malformed block is warned about and recorded, never
+refused. See [the design](design/entities-used.md).
+
 ## Job-owned tool profiles and graph context
 
 An optional `[ephemeral.jobs.<job>]` table narrows the MCP and workspace skill
