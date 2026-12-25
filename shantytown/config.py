@@ -1751,6 +1751,9 @@ def _crew(path: Path, tbl: dict, declared: set[str] | None = None) -> dict:
         if not isinstance(spec, dict):
             raise ConfigError(f"{path}: [crew.{name}] must be a table, got "
                               f"{type(spec).__name__}")
+        if job_names.is_plain(name):
+            raise ConfigError(f"{path}: [crew.{name}] has the shape of a job name "
+                              "(<word>-<6 hex>); give the crew member another name")
         _refuse_unknown(path, f"crew.{name}", spec, _CREW_KEYS)
         role = spec.get("role", "worker")
         if role not in allowed:

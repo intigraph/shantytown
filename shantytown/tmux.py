@@ -1471,8 +1471,26 @@ class Tmux:
                 subprocess.run(self._cmd("kill-session", "-t", name),
                                capture_output=True, text=True)
                 raise
+        self._title_job(name)
         self._bound_memory(name)
         return name
+
+    def _title_job(self, name: str) -> None:
+        """Show the kind of a plain-named job in its window's name.
+
+        Display only. Every command addresses the session, whose name stays
+        `st-<name>`; the title does not start with it, so tmux cannot take the
+        window for the target. The harness owns the pane's own title and
+        overwrites it, hence the window. A title that fails never stops a launch.
+        """
+        from .job_names import is_plain
+        if not name.startswith("st-") or not is_plain(name[3:]):
+            return
+        from .ephemeral import display_title
+        title = display_title(self.delivery_root, name[3:])
+        for argv in (("rename-window", "-t", f"={name}:", title),
+                     ("set-option", "-w", "-t", f"={name}:", "allow-rename", "off")):
+            subprocess.run(self._cmd(*argv), capture_output=True, text=True)
 
     def _bound_memory(self, name: str) -> None:
         """Put a MemoryMax around the new pane (aegis-0j0n1n). Never fatal.

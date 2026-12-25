@@ -4,8 +4,11 @@ The kind is in the record and never in the name. Every reader knows the plain
 shape and the older ones, whether or not this host allocates plain names.
 """
 import json
+import os
 import re
+import shutil
 import subprocess
+import time
 import types
 
 import pytest
@@ -14,8 +17,9 @@ from shantytown import (attribution, cli, codex_submission_trace, config, epheme
                         ephemeral_archive as archive, fleet_storage, gate_verdict, incident_review,
                         incident_task, job_economics, job_launch, job_names, launch_failures,
                         live_jobs, publication_binding, reclaim_builds, scaffold,
-                        submission_trace_retention, terminal_reconciliation, tmux)
+                        submission_trace_retention, tend, terminal_reconciliation, tmux)
 from shantytown.codex_daemon import runtime_home
+from shantytown.files import FilesRegistry
 
 NOW = 1_800_000_000.0
 PLAIN = "raptor-3f9a1c"
@@ -77,17 +81,62 @@ def test_a_crew_member_cannot_look_like_a_job(tmp_path, capsys, monkeypatch):
         with pytest.raises(scaffold.ScaffoldError, match="shape of a job name"):
             scaffold.validate_name(name)
     assert scaffold.validate_name("team-facade") == "team-facade"
-    card = types.SimpleNamespace(name=PLAIN)
-    monkeypatch.setattr(cli, "_window_launch_gate", lambda a: None)
-    monkeypatch.setattr(cli, "_panes", lambda a: None)
-    monkeypatch.setattr(cli, "_runtime", lambda a, panes: None)
-    monkeypatch.setattr(cli, "_registry", lambda a: types.SimpleNamespace(get=lambda n: card))
-    monkeypatch.setattr(cli, "_launch", lambda *args, **kw: 0)
+
+
+@pytest.mark.parametrize("plain", [True, False])
+def test_config_refuses_a_crew_member_with_a_job_name(tmp_path, plain):
+    text = f'[ephemeral]\nplain_names = {str(plain).lower()}\n[crew."%s"]\nrole = "worker"\n'
+    (tmp_path / "shantytown.toml").write_text(text % PLAIN)
+    with pytest.raises(config.ConfigError, match="shape of a job name"):
+        config.load(tmp_path)
+    (tmp_path / "shantytown.toml").write_text(text % "team-facade")
+    assert set(config.load(tmp_path).crew) == {"team-facade"}
+
+
+def archived(root, **fields):
+    month = archive.archive_dir(root) / "2026-01"
+    month.mkdir(parents=True)
+    (month / f"{PLAIN}.json").write_text(json.dumps(dict(name=PLAIN, job="task", **fields)))
+
+
+# What the ledger says about the name -> may a card with this name be launched?
+RECORDS = [
+    ("absent", lambda root: None, False),
+    ("archived", lambda root: archived(root, state=eph.DONE), False),
+    ("ended", lambda root: job(root, name=PLAIN, state=eph.DONE), False),
+    ("unreadable", lambda root: leftover(root, None, "unreadable record", PLAIN), False),
+    ("launching", lambda root: job(root, name=PLAIN), True),
+    ("live", lambda root: job(root, name=PLAIN, state=eph.LIVE), True)]
+
+
+@pytest.mark.parametrize("prepare,allowed", [r[1:] for r in RECORDS], ids=[r[0] for r in RECORDS])
+def test_only_a_running_job_may_use_a_card_with_a_job_name(tmp_path, monkeypatch, prepare, allowed):
+    prepare(tmp_path)
+    crew = tmp_path / "crew"
+    crew.mkdir()
+    (crew / f"{PLAIN}.json").write_text(json.dumps(dict(role="worker", pane=f"st-{PLAIN}")))
+    card = FilesRegistry(crew).get(PLAIN)
+
+    # Every launch from the command line goes through _launch.
+    monkeypatch.setattr(cli, "_launch_locked", lambda *args, **kw: 0)
     a = types.SimpleNamespace(root=tmp_path, agent=PLAIN, dry_run=False)
-    assert cli._cmd_new(a) == cli.REFUSED
-    assert "shape of a job name" in capsys.readouterr().err
-    job(tmp_path, name=PLAIN)
-    assert cli._cmd_new(a) == 0
+    assert (cli._launch(a, card, None, None) == 0) is allowed
+    assert (cli._launch(a, card, None, None, dry_run=True) == 0) is allowed
+
+    # Supervision creates its own sessions.
+    panes = tmux.NullPanes()
+    panes._live = set()
+    tender = tend.Tender(panes, types.SimpleNamespace(_root=tmp_path), None,
+                         spawn=lambda card, session: None)
+    finding = tender._respawn(card, False)
+    assert (finding.verdict != tend.REFUSED) is allowed, finding
+    assert panes.exists(card.pane) is allowed
+
+    if allowed:
+        FilesRegistry(crew).set(card)
+    else:
+        with pytest.raises(ValueError, match="shape of a job name"):
+            FilesRegistry(crew).set(card)
 
 
 # --- the setting --------------------------------------------------------------
@@ -299,3 +348,58 @@ def test_a_plain_sender_shows_its_kind_and_keeps_the_sender_marker(monkeypatch):
     assert attribution.attribute("done", PLAIN) == f"[from {PLAIN}] done"
     monkeypatch.setenv("SHANTY_AGENT", OLD[0])
     assert attribution.attribute("done", OLD[0]) == f"[from {OLD[0]}] done"
+
+
+def test_result_lines_show_the_kind_as_its_own_word(tmp_path):
+    result = dict(verdict="approve", cause="report", summary="looks right")
+    rec = job(tmp_path, kind="review", name=PLAIN, state=eph.DONE, ended_at=NOW, result=result)
+    line, = eph.render([rec], NOW)
+    assert re.sub(" +", " ", line).startswith(f"{PLAIN} review it-1 · ended approve (report)")
+
+
+@pytest.fixture
+def server(tmp_path):
+    if not shutil.which("tmux"):
+        pytest.skip("tmux is not installed")
+    socket = f"st-test-names-{os.getpid()}"
+    yield socket
+    subprocess.run(["tmux", "-L", socket, "kill-server"], capture_output=True)
+
+
+@pytest.mark.parametrize("kind", ["review", "task", None])
+def test_the_window_shows_the_kind_and_routing_stays_the_same(tmp_path, server, kind):
+    root = tmp_path / "root"
+    if kind:
+        job(root, kind=kind, name=PLAIN)
+    panes = tmux.Tmux(socket=server, root=root)
+    panes._bound_memory = lambda name: None
+    session = f"st-{PLAIN}"
+
+    def show(target, what):
+        return subprocess.run(["tmux", "-L", server, "display-message", "-p", "-t", target, what],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    assert panes.new_session(session) == session
+    # Another job and a crew member whose names begin alike.
+    for other in ("st-raptor-3f9a1d", "st-raptor"):
+        panes.new_session(other)
+    title = f"{PLAIN} {kind or 'UNKNOWN'} job"
+    assert show(session, "#{session_name}|#{window_name}") == f"{session}|{title}"
+    # The program in the pane cannot rename it.
+    subprocess.run(["tmux", "-L", server, "send-keys", "-t", session,
+                    "printf '\\033kother\\033\\\\'; echo rea''dy", "Enter"], check=True)
+    for _ in range(100):
+        if "ready" in panes.capture(session):
+            break
+        time.sleep(0.05)
+    assert "ready" in panes.capture(session)
+    assert show(session, "#{window_name}") == title
+    # The session name still finds this session, and only this one.
+    assert panes.exists(session) and panes.owns(session)
+    assert panes.session_name(session) == session
+    assert set(panes.sessions()) == {session, "st-raptor-3f9a1d", "st-raptor"}
+    assert show("st-raptor", "#{window_name}") != title
+    panes.respawn(session)
+    assert show(session, "#{window_name}") == title
+    panes.kill_session(session)
+    assert not panes.exists(session) and panes.exists("st-raptor-3f9a1d") and panes.exists("st-raptor")

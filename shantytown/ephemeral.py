@@ -556,6 +556,36 @@ def read(root, name: str) -> dict | None:
         return None
 
 
+def reserved_name_refusal(root, name) -> str:
+    """Why no crew member may have this name; "" for every other name and for a
+    job that is running now.
+
+    The hot record decides, never the card: a card can be written by hand, and an
+    ended or archived job leaves its record behind.
+    """
+    if not job_names.is_plain(name):
+        return ""
+    why = f"{name} has the shape of a job name and no running job has it; use another name"
+    try:
+        rec = _read_record(root, _path(root, name))
+    except FileNotFoundError:
+        return why
+    except (OSError, ValueError, Refused):
+        return f"{name} has the shape of a job name and its job record cannot be read"
+    running = isinstance(rec, dict) and rec.get("state") in (LAUNCHING, LIVE, ENDING)
+    return "" if running else why
+
+
+def display_title(root, name: str) -> str:
+    """What a person sees on a plain-named job's window: the name and the kind.
+    UNKNOWN when no record says it; the title decides nothing."""
+    try:
+        kind = (read(root, name) or {}).get("job") if root else None
+    except (OSError, ValueError, Refused):
+        kind = None
+    return f"{name} {kind if kind in JOBS else 'UNKNOWN'} job"
+
+
 def record_path(root, name: str) -> Path:
     """The record's file: hot, else archived, else where a hot one would be."""
     p = _path(root, name)

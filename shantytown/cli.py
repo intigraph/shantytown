@@ -4449,12 +4449,6 @@ def _cmd_new(a) -> int:
     except LookupError as e:
         print(f"  refused: {e}", file=sys.stderr)
         return REFUSED
-    from . import ephemeral, job_names
-    if job_names.is_plain(card.name) and ephemeral.read(a.root, card.name) is None:
-        # Everything that sees only the name would take this crew member for a job.
-        print(f"  refused: {card.name} has the shape of a job name, and no job record says it "
-              "is one; give the crew member another name", file=sys.stderr)
-        return REFUSED
     runtime = _runtime(a, panes)
     return _launch(a, card, panes, runtime, dry_run=a.dry_run)
 
@@ -11430,6 +11424,9 @@ def _launch(a, card, panes, runtime, *, dry_run: bool = False,
         return _refuse_gaming(a, gaming)
     if card is None:
         return _launch_refused(a, "launch card unavailable")
+    from .ephemeral import reserved_name_refusal
+    if why := reserved_name_refusal(a.root, card.name):
+        return _launch_refused(a, why)
     if dry_run:
         return _launch_locked(a, card, panes, runtime, dry_run=True,
             window_restore=window_restore, reuse_session=reuse_session)

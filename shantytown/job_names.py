@@ -22,7 +22,7 @@ WORDS = ("rex", "raptor", "trike", "brachio", "dilo", "galli", "compy",
 
 PREFIX = "eph-"
 PLAIN = rf"(?:{'|'.join(WORDS)})-[0-9a-f]{{6}}"
-PREFIXED = r"eph-[a-z]+-(?:[0-9a-f]{6}|[a-z][a-z0-9]{1,15}(?:-[0-9]+)?)"
+PREFIXED = PREFIX + r"[a-z]+-(?:[0-9a-f]{6}|[a-z][a-z0-9]{1,15}(?:-[0-9]+)?)"
 #: Every shape. For re.fullmatch, or inside a longer pattern: no capturing group.
 ANY = rf"(?:{PLAIN}|{PREFIXED})"
 
