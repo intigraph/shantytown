@@ -6365,6 +6365,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 print(json.dumps(recs + rows, indent=2, sort_keys=True))
             else:
                 lines = eph.render(recs, time.time())
+                from .ephemeral_worktrees import render_operator_decisions
+                lines += render_operator_decisions(a.root)
                 lines += eph.render_tickets(queued, time.time())
                 lines += eph.unreadable_tickets(a.root)
                 lines += eph.render_dropped(eph.dropped(a.root, time.time()), time.time())
@@ -11961,6 +11963,9 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                       f"`st inbox {card.name}`."]
     lines += ["", marker]
     prompt = "\n".join(lines)
+    if job is not None:
+        from .launch_prompt import record as record_launch_prompt
+        record_launch_prompt(a.root, card.name, attribute(prompt, "st startup"))
 
     if job is not None and harness_mod.name_for(card, root=a.root) != "codex":
         # AN EPHEMERAL JOB IS NOT DELIVERED UNTIL ITS TURN STARTS (aegis-g9w).
@@ -13222,6 +13227,7 @@ def _cmd_doctor(a) -> int:
             g_rows = guard_mod.survey()
             print("\n" + guard_mod.render(g_rows))
             code = _fold_generic(code, guard_mod.worst_exit(g_rows))
+            code = _doctor_local_checks(a.root, code)
         return code
 
     plans = [doc.plan_install(h) for h in healths]
@@ -13249,6 +13255,35 @@ def _cmd_doctor(a) -> int:
     if self_after is not None:
         print(selfcheck.render(self_after))
     return _doctor_exit(doc, observed, self_after)
+
+
+def _doctor_local_checks(root, code: int) -> int:
+    """[[doctor.local_checks]]: the host's own status commands. No table, no
+    section, so a host that never declared one sees the doctor it always had."""
+    from . import local_checks
+    try:
+        checks = config.load(root).local_checks
+    except config.ConfigError as exc:
+        print(f"\n  LOCAL CHECKS\n  ? config refused: {local_checks.clean(str(exc), 300)}")
+        return _fold_generic(code, CANNOT_TELL)
+    if not checks:
+        return code
+    results = local_checks.run_all(checks)
+    print("\n" + local_checks.render_doctor(results))
+    return _fold_generic(code, local_checks.doctor_exit(results))
+
+
+def _anchor_local_checks(root) -> list[str]:
+    """Failing [[doctor.local_checks]] for the anchor, within a short total
+    budget. Nothing is cached between doctor runs, so the anchor runs them
+    itself; a check the budget cut short reads UNKNOWN, never passing."""
+    from . import local_checks
+    try:
+        checks = config.load(root).local_checks
+    except config.ConfigError:
+        return ["LOCAL CHECKS UNKNOWN: config refused"]
+    return local_checks.anchor_lines(
+        local_checks.run_all(checks, budget=local_checks.ANCHOR_BUDGET_S))
 
 
 def _socket_check(a):
@@ -15168,6 +15203,8 @@ def _cmd_anchor(a) -> int:
     from . import context_hint
     if context_label := context_hint.crew_label(a.root, p.me):
         print(f"  {me}: {context_label}")
+    for line in _anchor_local_checks(a.root):
+        print(f"  {line}")
     print()
     return OK
 

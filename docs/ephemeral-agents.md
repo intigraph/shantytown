@@ -2857,6 +2857,28 @@ JobSpec (`server_defs`), so it is covered by the binding hash. It may not
 shadow a crew server name. Crew cards never render it, and the crew guard is
 unchanged.
 
+st adds one header to these servers for each job: `X-Quipu-Task` with the job's
+item ID, so the server's read log can be joined to the job. It carries only the
+ID and goes only to the servers in `server_defs`. A job without a valid item ID
+sends no such header. The header is added after the binding hash is checked, so
+the hash does not change. Declaring it in `job_servers` refuses configuration.
+
+The job record keeps `launch_prompt`, measured on the first message st sends:
+
+| Field | Meaning |
+|---|---|
+| `bytes` | size of that message in UTF-8 |
+| `st` | st version and commit that wrote it |
+| `template_sha256` | hash of st's own fixed prompt wording |
+
+The text itself is never stored there. Two jobs with the same `template_sha256`
+got the same fixed wording; their items, briefs and context can differ. A
+different hash means other wording or, rarely, another Python version or an
+edited docstring in a prompt function. `launch_prompt.py` lists the
+texts it covers, and a test fails when the prompt uses one that is not listed. The
+field says what st sent, not that it arrived: `delivery` says that. A record
+without `launch_prompt` was not measured.
+
 At spawn, generic stored queries `references_to` and `entity_facts` collect one
 bounded, one-hop snapshot: at most four exact IRIs, twelve facts each, a 64 KiB
 response bound and a five-second request budget. The item IRI is derived from
@@ -3830,6 +3852,21 @@ refs/retained/0:refs/recovered/stash-0`, then inspect or apply that commit with
 The reaper verifies that an origin branch containing HEAD still advertises
 the fetched tip. This includes a pushed topic branch after a squash merge.
 Patch equivalence and stale tracking refs alone cannot authorize removal.
+
+A regular pass records its latest word on a job's tree in the job's record
+(`worktree_sweep`): the result of a removal, or the reason it kept the tree,
+rewritten only when the reason changes. `st agent spawn --list` shows that
+result, marked `(later sweep)`, in place of the end-of-job text.
+
+A tree with no job record cannot prove the kit files whose proof is a hash in
+that record, such as the `.claude/settings.local.json` st writes at launch. What
+st writes there depends on the job (its repository, PR and allowlist), so it
+cannot be rebuilt without the record either. Such a tree is never removed on a
+guess. When everything else about it is proven, the reap keeps it with
+`operator decision: no job record proves st wrote <paths>`, and `st agent spawn
+--list` names it on an `orphan` line with its path until an operator removes it
+or it stops qualifying. These names are kept in `cleanup/orphan-decisions.json`,
+written by a regular pass and never by a dry run.
 Unknown checks retain the tree. Reap records successful removals in the job's
 worktree teardown entries. It does not delete branches.
 

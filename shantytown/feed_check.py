@@ -46,7 +46,8 @@ import sys
 from pathlib import Path
 
 from .answer import Answer
-from .inbox import OperationClaimRefused, is_deploy_operation, is_anchor, is_decision, is_board_message, is_unfeedable
+from .inbox import (OperationClaimRefused, is_deploy_operation, is_anchor, is_decision, is_board_message,
+                    is_ops_record, is_unfeedable)
 from .ask_visibility import is_ask
 from . import handoff_text
 
@@ -445,7 +446,10 @@ def dispatchable(free: set, ready_beads) -> list[tuple[str, str]]:
                        for label in (b.get("labels") or []))
                 or is_board_message(b.get("title", ""))
                 or is_ask(b) or is_decision(b.get("labels"))
-                or is_unfeedable(b.get("title", ""), b.get("labels"))):
+                or is_unfeedable(b.get("title", ""), b.get("labels"))
+                # is_unfeedable reads labels only, so a row typed ops with no
+                # producer label was offered as dispatchable work.
+                or is_ops_record(b)):
             continue
         out.append((b.get("id", "?"), b.get("title", "")))
     return out
@@ -577,7 +581,10 @@ def hauls(ready_beads, in_progress_beads=(), *, root=None, log=None) -> dict[str
         # as self-feeding (aegis-2og7d) — the same reasoning as messages above.
         if (is_deploy_operation(b) or not assignee or is_board_message(b.get("title", ""))
                 or is_ask(b) or is_decision(b.get("labels")) or is_anchor(b.get("labels"))
-                or is_unfeedable(b.get("title", ""), b.get("labels"))):
+                or is_unfeedable(b.get("title", ""), b.get("labels"))
+                # is_unfeedable reads labels only, so a row typed ops with no
+                # producer label was offered as dispatchable work.
+                or is_ops_record(b)):
             continue
         name = assignee.split("/")[-1]
         if not name:

@@ -218,6 +218,12 @@ these records in both ready and in-progress queues, then feeds executable work.
 dispatching to itself, before changing the item or sending input. Ownership,
 status and visibility stay intact.
 
+Operations records (type `ops`, or a producer label such as `recurring-alarm`
+or `repo-health`) get the same treatment: the haul, the coordinator's
+dispatchable feed and every plate backend skip them, and `st go` refuses one
+before changing it. The type alone is enough; a record need not also carry a
+producer label. Its producer closes it.
+
 When only ASKs remain, the worker is allowed to stop. The existing durable stop
 stream reports `plate blocked on human` to its lead (or normal escalation route),
 once for that unchanged set of items, rather than repeatedly resuming the ASK.
