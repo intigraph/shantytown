@@ -136,7 +136,7 @@ def skip_reason(row, state: State) -> str | None:
         # A job name is known before the report. A pre-existing label
         # must not authorize a retry when a later typo fix advances updated_at.
         ended, name = state.blocked_reports[item]
-        if not eph.is_job_name(name, "task") or f"retry-after:{name}:{ended}" not in labels:
+        if not eph.name_fits(name, "task") or f"retry-after:{name}:{ended}" not in labels:
             return "blocked-reported"
         try:
             updated = datetime.fromisoformat(row.get("updated_at"))

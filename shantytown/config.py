@@ -67,6 +67,7 @@ from .hygiene import Policy as HygienePolicy, configuration as hygiene_configura
 from . import governor as governor_mod
 from . import hostcpu as hostcpu_mod
 from . import hostmem as hostmem_mod
+from . import job_names
 from . import quiet_detectors
 from . import halt as halt_mod
 from . import session_budget as session_budget_mod
@@ -165,6 +166,9 @@ class Ephemeral:
     declared: bool = field(default=False, kw_only=True)
     foreground_signal: str | None = field(default=None, kw_only=True)
     names: tuple = ()
+    # `<word>-<6 hex>` for every kind of job. Off until every reader of job names,
+    # also outside st, knows that shape. Off again is the way back.
+    plain_names: bool = field(default=False, kw_only=True)
     # An explicitly configured class-default value must still beat a pack default.
     declared_bounds: tuple = field(default=(), kw_only=True)
     lifetime_minutes: int = 60
@@ -1767,6 +1771,9 @@ def _crew(path: Path, tbl: dict, declared: set[str] | None = None) -> dict:
         if not isinstance(spec, dict):
             raise ConfigError(f"{path}: [crew.{name}] must be a table, got "
                               f"{type(spec).__name__}")
+        if job_names.is_plain(name):
+            raise ConfigError(f"{path}: [crew.{name}] has the shape of a job name "
+                              "(<word>-<6 hex>); give the crew member another name")
         _refuse_unknown(path, f"crew.{name}", spec, _CREW_KEYS)
         role = spec.get("role", "worker")
         if role not in allowed:
@@ -1874,7 +1881,7 @@ _EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foregr
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
                    "disk_floor_gb", "disk_path", "tool_cache_margin_gb",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
-                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "spawn_roles"}
+                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "spawn_roles"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
 
@@ -1983,6 +1990,16 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f"{path}: ephemeral.names must be a list of unique names "
                           "matching [a-z][a-z0-9]{1,15}")
     values["names"] = tuple(names)
+    plain = tbl.get("plain_names", False)
+    if not isinstance(plain, bool):
+        raise ConfigError(f"{path}: ephemeral.plain_names must be true or false")
+    if plain and (unknown := [n for n in names if n not in job_names.WORDS]):
+        raise ConfigError(f"{path}: ephemeral.plain_names needs names from the built-in list, "
+                          f"because a job is recognised by them: {', '.join(unknown)} is not in it")
+    if plain and "names" in tbl and not names:
+        raise ConfigError(f"{path}: ephemeral.plain_names needs a word, but names is empty; "
+                          "remove names to use the whole built-in list")
+    values["plain_names"] = plain
     bots = tbl.get("release_bots", list(Ephemeral.release_bots))
     if (not isinstance(bots, list) or len(bots) > 16
             or any(not isinstance(b, str) or not re.fullmatch(r"[\w-]+\[bot\]", b) for b in bots)):
