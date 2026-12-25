@@ -78,6 +78,13 @@ def _db(root: Path) -> sqlite3.Connection:
             conn.execute(f"ALTER TABLE events ADD COLUMN {col}")
         except sqlite3.OperationalError:
             pass
+    # A row without it was counted by the line sum, which counted a Claude
+    # message once per content block; a finished session's row is never
+    # recounted, so NULL keeps those rows distinguishable from version 2.
+    try:
+        conn.execute("ALTER TABLE tokens ADD COLUMN counting_version INTEGER")
+    except sqlite3.OperationalError:
+        pass
     return conn
 
 
@@ -615,12 +622,15 @@ def capture(root: Path, payload: dict) -> None:
             if tp and os.path.isfile(tp):
                 _safe_scrub_transcript(tp, full=True)
                 inp, out = _transcript_tokens(tp)
+                from .harness import USAGE_COUNTING_VERSION
                 conn.execute(
                     "INSERT INTO tokens(session, agent, input_toks, output_toks,"
-                    " updated) VALUES (?,?,?,?,?) ON CONFLICT(session) DO UPDATE"
+                    " updated, counting_version) VALUES (?,?,?,?,?,?)"
+                    " ON CONFLICT(session) DO UPDATE"
                     " SET input_toks=excluded.input_toks,"
-                    " output_toks=excluded.output_toks, updated=excluded.updated",
-                    (session, agent, inp, out, now),
+                    " output_toks=excluded.output_toks, updated=excluded.updated,"
+                    " counting_version=excluded.counting_version",
+                    (session, agent, inp, out, now, USAGE_COUNTING_VERSION),
                 )
         conn.commit()
         _publish_task_order(root, conn, payload, agent, capture_ok)

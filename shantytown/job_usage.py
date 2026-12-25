@@ -163,17 +163,31 @@ def _claude_sessions(paths):
     conversation's messages, ids and usage included, so the same message can
     appear in two files of one job. It belongs to the oldest file holding it."""
     from .harness import Usage, claude_message_usages, usage_from_messages
-    owned, per_path = set(), {}
-    for path in sorted(paths, key=_mtime_order):
+    ordered = sorted(paths, key=_mtime_order)
+    # Read every file before deciding ownership: a request id seen alone in an
+    # older file may be tied to its message id only by a newer one.
+    aliases, read = {}, {}
+    for path in ordered:
         try:
-            messages = claude_message_usages(path)
+            read[path] = claude_message_usages(path, aliases)
         except OSError:
+            read[path] = None
+    owned, per_path = set(), {}
+    for path in ordered:
+        messages = read[path]
+        if messages is None:
             per_path[path] = None
             continue
-        # Line-position keys (no id) are per file and never shared.
-        per_path[path] = (bool(messages), [usage for key, usage in messages.items()
+        # Line-position keys (no id) are per file and never shared. Keys that
+        # a later file tied together collapse here, the last record winning.
+        canonical = {}
+        for key, usage in messages.items():
+            key = aliases.get(key, key) if isinstance(key, str) else key
+            canonical.pop(key, None)
+            canonical[key] = usage
+        per_path[path] = (bool(messages), [usage for key, usage in canonical.items()
                                            if key not in owned])
-        owned.update(key for key in messages if not isinstance(key, tuple))
+        owned.update(key for key in canonical if not isinstance(key, tuple))
     for path in paths:
         read = per_path.get(path)
         if read is None:
@@ -191,6 +205,32 @@ def _mtime_order(path):
         return (path.stat().st_mtime_ns, path.name)
     except OSError:
         return (0, path.name)
+
+
+def counting_version(rec: dict) -> int | None:
+    """The counting a ledger record's usage totals were made with, for readers.
+
+    A record without ``usage.counting_version`` predates the field: for a Claude
+    job that is version 1, the line sum that counted each message once per
+    content block (1.4x to 2.9x high per job on the Mac's records, so no single
+    factor corrects it). Codex totals were never line sums, so an unversioned
+    Codex record counts as the current version. None when the record has no
+    usage dict at all."""
+    usage = rec.get("usage") if isinstance(rec, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    version = usage.get("counting_version")
+    if isinstance(version, int) and not isinstance(version, bool) and version >= 1:
+        return version
+    from .harness import USAGE_COUNTING_VERSION
+    harness = rec.get("harness") or usage.get("harness")
+    return 1 if harness == "claude" else USAGE_COUNTING_VERSION
+
+
+def comparable_totals(rec: dict) -> bool:
+    """True when the record's totals may be summed with what ``collect`` writes now."""
+    from .harness import USAGE_COUNTING_VERSION
+    return counting_version(rec) == USAGE_COUNTING_VERSION
 
 
 def collect(rec: dict, *, home: Path | None = None, state_base: Path | None = None,
