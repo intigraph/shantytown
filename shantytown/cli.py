@@ -13700,10 +13700,46 @@ def _cmd_graph_adoption(a) -> int:
     return OK
 
 
+def _ended_job(root, card) -> str:
+    """Why this job card is left out of a host-wide registration, or "".
+
+    The cards are listed once and walked at about three seconds a card, so a job
+    torn down meanwhile lost its folder before its turn and refused the whole run:
+    memory apply then failed by chance on a host where jobs end all the time. The
+    job's own record decides, never its name: only ENDING or DONE for this very
+    folder. A live or launching job, and every crew card, still refuse.
+    """
+    from . import ephemeral as eph, job_names
+    if not job_names.looks_like_job(card.name) or not card.workspace:
+        return ""
+    try:
+        rec = eph.read(root, card.name)
+    except (OSError, ValueError, eph.Refused):
+        return ""
+    if not eph.record_is_job(rec, *eph.JOBS) or rec.get("state") not in (eph.ENDING, eph.DONE):
+        return ""
+    ws = Path(card.workspace).expanduser().resolve()
+    owned = [rec.get("workspace")] + [e.get("workspace") for e in rec.get("worktrees") or []
+                                      if isinstance(e, dict)]
+    if not any(isinstance(p, str) and Path(p).expanduser().resolve() == ws for p in owned):
+        return ""
+    if ws.is_dir():
+        # Teardown marks ENDING before it removes the folder; a kit written now
+        # lands in a folder being removed, and the job consent check refuses it.
+        return f"job ended (state {rec['state']}): its workspace is being torn down; not written"
+    return f"job ended (state {rec['state']}): its workspace is gone"
+
+
 def _cmd_provision(a) -> int:
     """Registration is a write of its own, never a side effect of crew inspection."""
     from .deployment import local_host
     current = None
+    skipped = []
+
+    def skip(card, reason):
+        # Never silent: every skip is named on stderr and in the receipt.
+        skipped.append({"name": card.name, "reason": reason})
+        print(f"registration skipped for {card.name}: {reason}", file=sys.stderr)
     try:
         if a.registry == "files" and not (a.root / "crew").exists():
             raise ValueError("no crew on this rig yet - run st fleet init / st agent new first")
@@ -13725,9 +13761,17 @@ def _cmd_provision(a) -> int:
             raise ValueError("--mini-head is required only for promote or discard")
         # Refuse the whole selection before changing any workspace when the
         # roster lacks a target. Never quietly report an empty registration.
+        present = []
         for card in cards:
             if not card.workspace or not Path(card.workspace).expanduser().is_dir():
+                if reason := _ended_job(a.root, card):
+                    skip(card, reason)
+                    continue
                 raise ValueError(f"crew workspace missing for {card.name}; configure it first")
+            present.append(card)
+        cards = present
+        if not cards:
+            raise ValueError("every selected card was skipped; nothing to register")
         results = []
         if getattr(a, "instruction_report", False):
             from . import config as config_mod, instructions, tooling
@@ -13750,16 +13794,31 @@ def _cmd_provision(a) -> int:
                               "warning": cfg.source_warning, "agents": results}))
             return OK
         for card in sorted(cards, key=lambda card: card.name):
+            if reason := _ended_job(a.root, card):
+                skip(card, reason)
+                continue
             current = card.name
             extra = {}
             if action:
                 from . import lead_mini
                 extra["mini"] = lead_mini.manage(a.root, card, action, head)
-            servers = provision_ws(card, a.root, settings_path=settings(card),
-                                   require_manifest=True)
+            try:
+                servers = provision_ws(card, a.root, settings_path=settings(card),
+                                       require_manifest=True)
+            except (ValueError, OSError, LookupError, ProvisionError):
+                # Only a folder gone with its job ended is left out; any other
+                # failure, or a running job's, still refuses the run.
+                reason = _ended_job(a.root, card)
+                if not reason or Path(card.workspace).expanduser().is_dir():
+                    raise
+                skip(card, reason)
+                current = None
+                continue
             results.append({"name": card.name, "harness": card.harness,
                             "servers": servers, **extra})
             current = None
+        if not results:
+            raise ValueError("every selected card was skipped; nothing was registered")
     except (ValueError, OSError, LookupError, ProvisionError, CouldNotLook,
             PartialAnswer, QuipuQueryRejected) as e:
         # One card's refusal stops the run; name it, or the reason is
@@ -13768,7 +13827,8 @@ def _cmd_provision(a) -> int:
         print(f"registration refused{where}: {e}", file=sys.stderr)
         return REFUSED
     if a.json:
-        print(json.dumps({"version": 1, "owner": "shantytown", "agents": results}))
+        print(json.dumps({"version": 1, "owner": "shantytown", "agents": results,
+                          "skipped": skipped}))
     else:
         for result in results:
             print(f"  {result['name']}: registered " + ", ".join(result["servers"]))

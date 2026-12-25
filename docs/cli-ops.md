@@ -135,6 +135,15 @@ accepted. The version-1 JSON receipt lists only agent names, harnesses and serve
 names, never endpoints or credentials. A failure after an earlier card was
 provisioned can leave that earlier card updated; rerunning converges.
 
+Jobs start and end while the walk runs. A job card whose own record says the
+job has ended (state `ending` or `done`) for that same folder is left out and
+nothing is written into it. This also applies when its folder vanishes during
+the job's turn. Each such card is named on stderr (`registration skipped for
+<card>: <reason>`) and in the receipt's `skipped` list (`name`, `reason`); the
+`agents` rows are unchanged. A crew card without its folder, a launching or
+live job without its folder, and any other failure still refuse the whole run.
+A run that skips every selected card registers nothing and refuses.
+
 ## Session credential refusal
 
 Quipu registry writes require a nonempty credential selected in this order:
