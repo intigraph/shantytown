@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 
 import pytest
 
@@ -85,6 +86,28 @@ def test_a_timeout_fails():
         "slow", tuple(_py("import time; time.sleep(30)")), timeout=0.5))
     assert r.state == local_checks.FAIL
     assert r.status == "timed out after 0.5s"
+
+
+def test_a_grandchild_holding_output_does_not_outlast_the_timeout():
+    # The check exits at once but leaves a grandchild with its stdout open: a
+    # pipe would block the read until the grandchild ends, holding the anchor.
+    spawn = ("import subprocess, sys; "
+             "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+             "print('left a sleeper'); sys.exit(1)")
+    started = time.monotonic()
+    r = local_checks.run_one(local_checks.LocalCheck("orphan", tuple(_py(spawn)), timeout=5))
+    assert time.monotonic() - started < 4
+    assert (r.state, r.status, r.line) == (local_checks.FAIL, "exit 1", "left a sleeper")
+
+
+def test_a_hung_group_is_killed_whole_at_the_timeout():
+    spawn = ("import subprocess, sys, time; "
+             "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+             "time.sleep(30)")
+    started = time.monotonic()
+    r = local_checks.run_one(local_checks.LocalCheck("hung", tuple(_py(spawn)), timeout=0.5))
+    assert time.monotonic() - started < 4
+    assert r.state == local_checks.FAIL
 
 
 def test_a_missing_command_fails(tmp_path):
