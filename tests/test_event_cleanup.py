@@ -157,6 +157,18 @@ def test_in_use_and_unknown_are_retained(repo):
         assert output.is_dir() and tree.is_dir()
 
 
+@pytest.mark.parametrize('answer,reason', [(True, 'worktree in use'),
+                                             (None, 'worktree process state unknown')])
+def test_a_kept_tree_says_whether_it_was_held_or_unreadable(repo, answer, reason):
+    # One joint reason hid which: the ended job's own teardown holding its
+    # tree read the same as a process table that could not be read.
+    root, primary, tree = repo
+    rows = c.cleanup(root, 'worker', [tree], primary=[primary], trigger='ephemeral', dry_run=False,
+                     busy=lambda p: answer if p == tree else False, log=lambda s: None)
+    assert tree.is_dir()
+    assert [row['reason'] for row in rows if row['path'] == str(tree)] == [reason]
+
+
 def test_link_escape_never_removed(repo):
     _, _, tree = repo
     outside = tree.parent / 'precious'

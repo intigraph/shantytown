@@ -191,7 +191,7 @@ stop with no shared answer; the full argument is in
 |---|---|---|
 | 0 | route + persist my own stop event upward | *side effect, never blocks* |
 | 1 | a pending event is **urgent** — an untracked-work alert, or one that rose past an unreachable lead | **BLOCK**: deliver |
-| 2 | **Rule Zero**: free feedable workers **and** dispatchable work both exist | **BLOCK**: dispatch |
+| 2 | **Rule Zero**: free feedable workers **and** dispatchable work both exist | **BLOCK** once per unchanged first five items and free workers: dispatch |
 | 3 | **hibernate** declines | **ALLOW**, loudly |
 | 4 | a **deliverable** pending event (sender not mid-flight) | **BLOCK**: deliver |
 | 5 | idle because a **governor tier** holds the whole queue | **ALLOW**, loudly |
@@ -217,6 +217,12 @@ these records in both ready and in-progress queues, then feeds executable work.
 `st go` also refuses an ASK for every crew role, including an administrator
 dispatching to itself, before changing the item or sending input. Ownership,
 status and visibility stay intact.
+
+Operations records (type `ops`, or a producer label such as `recurring-alarm`
+or `repo-health`) get the same treatment: the haul, the coordinator's
+dispatchable feed and every plate backend skip them, and `st go` refuses one
+before changing it. The type alone is enough; a record need not also carry a
+producer label. Its producer closes it.
 
 When only ASKs remain, the worker is allowed to stop. The existing durable stop
 stream reports `plate blocked on human` to its lead (or normal escalation route),

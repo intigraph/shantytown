@@ -154,6 +154,75 @@ def _count(value: object) -> int:
     return value if isinstance(value, int) and value >= 0 else 0
 
 
+# The ledger's ``usage.counting_version``. Records without the field were
+# written by version 1, which summed the usage of every transcript line and so
+# counted one API message once per content block (about 3x on one Mac session).
+# Old records are not rewritten; a reader compares versions instead.
+USAGE_COUNTING_VERSION = 2
+
+
+def claude_message_usages(session_path: str | Path, aliases: dict | None = None) -> dict:
+    """One usage dict per API message in a Claude transcript, keyed on message id.
+
+    Claude Code writes each content block of a response (thinking, text, every
+    tool_use) as its own ``assistant`` line, and every one repeats the message's
+    full usage; streaming rewrites of one message repeat it again. Summing lines
+    counted one message once per block, so the key is the message id (else the
+    request id), and the LAST usage seen wins because a streamed message's final
+    record carries its final output count. Only ``assistant`` lines count:
+    ``api-request-blob`` lines replay earlier conversation and must add nothing.
+    A line with neither id cannot be matched, so it counts alone, as before.
+
+    One message's lines need not all carry both ids: keyed by message id on one
+    line and only by request id on another, it counted twice. A line carrying
+    both records the request id as an alias of the message id, and a request-id
+    key already stored moves to the message id. ``aliases`` (request id to
+    message id) may be shared across the files of one job; it is filled here.
+    Raises OSError for an unreadable file."""
+    found: dict = {}
+    aliases = {} if aliases is None else aliases
+    with Path(session_path).open(encoding="utf-8", errors="replace") as fh:
+        for number, line in enumerate(fh):
+            try:
+                record = json.loads(line)
+                message = record.get("message") or {}
+                usage = message.get("usage") or {}
+            except (ValueError, AttributeError):
+                continue
+            if not isinstance(usage, dict) or not usage:
+                continue
+            kind = record.get("type")
+            if kind is not None and kind != "assistant":
+                continue
+            mid, rid = message.get("id"), record.get("requestId")
+            mid = mid if isinstance(mid, str) and mid else None
+            rid = rid if isinstance(rid, str) and rid else None
+            if mid and rid:
+                aliases[rid] = mid
+                found.pop(rid, None)    # an earlier request-id-only line of it
+            key = mid or (aliases.get(rid, rid) if rid else ("line", number))
+            found.pop(key, None)        # re-insert: order follows the last record
+            found[key] = usage
+    return found
+
+
+def usage_from_messages(usages) -> "Usage | None":
+    """Totals over per-message usage dicts; None when there were none."""
+    inp = cached = written = out = reasoning = 0
+    seen = False
+    for usage in usages:
+        seen = True
+        inp += _count(usage.get("input_tokens"))
+        cached += _count(usage.get("cache_read_input_tokens"))
+        written += _count(usage.get("cache_creation_input_tokens"))
+        out += _count(usage.get("output_tokens"))
+        reasoning += _count(usage.get("reasoning_output_tokens"))
+    if not seen:
+        return None
+    return Usage(inp, cached, written, out, reasoning,
+                 inp + cached + written + out + reasoning)
+
+
 @runtime_checkable
 class Harness(Protocol):
     """One agent program, and everything that is specific to it."""
@@ -652,30 +721,13 @@ class ClaudeHarness:
         return found
 
     def read_usage(self, session_path: str | Path) -> Usage | None:
-        """Claude stores a usage delta on each assistant message; sum deltas."""
-        inp = cached = written = out = reasoning = 0
-        seen = False
+        """Sum one usage per API message: see ``claude_message_usages``."""
         try:
-            with Path(session_path).open(encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    try:
-                        usage = (json.loads(line).get("message") or {}).get("usage") or {}
-                    except (ValueError, AttributeError):
-                        continue
-                    if not isinstance(usage, dict) or not usage:
-                        continue
-                    seen = True
-                    inp += _count(usage.get("input_tokens"))
-                    cached += _count(usage.get("cache_read_input_tokens"))
-                    written += _count(usage.get("cache_creation_input_tokens"))
-                    out += _count(usage.get("output_tokens"))
-                    reasoning += _count(usage.get("reasoning_output_tokens"))
+            messages = claude_message_usages(session_path)
         except OSError:
             return None
-        if not seen:
-            return None
-        return Usage(inp, cached, written, out, reasoning,
-                     inp + cached + written + out + reasoning)
+        return usage_from_messages(messages.values())
+
     def read_bash_guard(self, text: str) -> "str | None":
         from .runtime import BASH_MATCHER
         try:

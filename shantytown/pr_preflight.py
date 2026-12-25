@@ -10,15 +10,19 @@ from __future__ import annotations
 
 from .deployment_values import forge_value
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import os
+import random
 from pathlib import Path
 import re
 import shlex
 import stat
 import subprocess
 import sys
+import time
 from urllib.parse import quote, urlsplit, parse_qsl, urlencode
 import urllib.request
 import urllib.error
@@ -39,6 +43,24 @@ class MissingBranch(Refused):
 
 class Indeterminate(Refused):
     """A create may have committed; never suggest a blind retry."""
+
+
+class CandidateChanged(Refused):
+    """The source changed between the two candidate reads. Both reads ride on
+    the refusal: an ending recorded only the message, so nobody could tell a
+    moved head from main advancing under an unchanged, pushed head."""
+
+    def __init__(self, first, final):
+        self.candidates = {"first": first, "final": final}
+        super().__init__("candidate changed; rerun preflight on the intended source")
+
+
+def base_moved_only(first, final):
+    """Only the live base SHA (and the base...head file list it yields) moved.
+    A PR landing on the base mid-preflight is not a change to the candidate."""
+    same = ("head", "head_ref", "base_ref")
+    return (first["base"] != final["base"]
+            and all(first[key] == final[key] for key in same))
 
 
 class GitHubError(Refused):
@@ -106,6 +128,47 @@ class _NoForgeRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# A rate-limiting proxy in front of the forge answers 429 when the shared
+# per-IP budget is spent; one such answer on an idempotent read used to fail a
+# whole end-of-job publication. Retry only reads, within a small fixed budget,
+# so a write is never replayed and a persistent limit still fails promptly.
+_RETRY_STATUSES = {429: "rate limited", 503: "unavailable"}
+_RETRY_METHODS = frozenset({"GET", "HEAD"})
+_RETRY_ATTEMPTS = 4
+_RETRY_AFTER_CAP = 10.0
+_RETRY_TOTAL_CAP = 30.0
+_RETRY_BASE = 0.5
+_sleep = time.sleep
+_clock = time.monotonic
+_jitter = random.random
+
+
+def _retry_after(headers, *, now=None):
+    """Seconds named by Retry-After (delta-seconds or HTTP-date), else None."""
+    value = (headers.get("Retry-After") if headers is not None else None) or ""
+    value = value.strip()
+    if re.fullmatch(r"[0-9]{1,9}", value):
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - (now or datetime.now(timezone.utc))).total_seconds())
+
+
+def _retry_wait(error, attempt):
+    named = _retry_after(getattr(error, "headers", None))
+    if named is not None:
+        return min(named, _RETRY_AFTER_CAP)
+    # Full jitter: crew jobs share one source IP, so lock-step retries would
+    # spend the proxy's budget together again.
+    return min(_RETRY_BASE * (2 ** (attempt - 1)) * (0.5 + _jitter()), _RETRY_AFTER_CAP)
+
+
 class ForgejoAPI:
     """Bind requests to the checkout's forge, retaining exact-head create checks."""
     def __init__(self, host, *, environ=None):
@@ -144,6 +207,32 @@ class ForgejoAPI:
         request = urllib.request.Request(url, headers=headers,
                     data=json.dumps(body).encode() if body is not None else None,
                     method=method or ("POST" if body is not None else "GET"))
+        retryable = request.method in _RETRY_METHODS
+        started = _clock()
+        attempt = 1
+        while True:
+            try:
+                return self._open(request, raw=raw, timeout=timeout, counted=counted)
+            except urllib.error.HTTPError as error:
+                reason = _RETRY_STATUSES.get(error.code)
+                if reason is None or not retryable:
+                    raise ForgejoError(request.method, path, 1, error.code,
+                                       "forge request rejected") from None
+                wait = _retry_wait(error, attempt)
+                error.close()
+                if (attempt >= _RETRY_ATTEMPTS
+                        or _clock() - started + wait > _RETRY_TOTAL_CAP):
+                    raise ForgejoError(request.method, path, 1, error.code,
+                                       f"{reason} ({error.code}) after {attempt} attempts"
+                                       ) from None
+                # The path carries no credential; the token is only a header.
+                print(f"forge {request.method} {parsed.path}: HTTP {error.code}; "
+                      f"retry {attempt + 1}/{_RETRY_ATTEMPTS} in {wait:.1f}s",
+                      file=sys.stderr)
+                _sleep(wait)
+                attempt += 1
+
+    def _open(self, request, *, raw, timeout, counted):
         try:
             with urllib.request.build_opener(_NoForgeRedirect).open(request, timeout=timeout) as response:
                 if raw:
@@ -156,8 +245,8 @@ class ForgejoAPI:
                     return value
                 total = response.headers.get("X-Total-Count") or ""
                 return value, int(total) if re.fullmatch(r"[0-9]{1,9}", total) else None
-        except urllib.error.HTTPError as error:
-            raise ForgejoError(request.method, path, 1, error.code, "forge request rejected") from None
+        except urllib.error.HTTPError:
+            raise
         except (ValueError, OSError) as error:
             raise Refused("forge response unverified: " + type(error).__name__) from None
 
@@ -717,8 +806,22 @@ def item_trailer(body, bead, public):
     return "" if public or primary else "\n\nBead: " + bead
 
 
-def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
-        create=False, draft=False, dry_run=False, api=None, patch_api=None):
+def run(*args, **kwargs):
+    """`_run`, with every exception raised before the create request marked
+    `create_sent = False`. A refusal there sent nothing, yet the ending recorded
+    the PR as UNKNOWN, so the next job had to reconcile a PR that never existed."""
+    progress = {"sent": False}
+    try:
+        return _run(*args, progress=progress, **kwargs)
+    except Exception as error:
+        if not progress["sent"]:
+            error.create_sent = False
+        raise
+
+
+def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
+         create=False, draft=False, dry_run=False, api=None, patch_api=None, hold=False,
+         progress):
     from . import pr_lineage
     if api is None:
         origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
@@ -791,13 +894,19 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                 "excluded_candidate_prs": existing, "warnings": warnings}
     if not title.strip() or not body.strip():
         raise Refused("creation needs title and body")
-    try:
-        lineage = pr_lineage.prepare(api, repo, body, bead, first_candidate)
-    except pr_lineage.LineageError as error:
-        raise Refused(str(error)) from error
-    final_candidate = candidate(checkout, repo, base, api)
-    if first_candidate != final_candidate:
-        raise Refused("candidate changed; rerun preflight on the intended source")
+    for rerun in (False, True):
+        try:
+            lineage = pr_lineage.prepare(api, repo, body, bead, first_candidate)
+        except pr_lineage.LineageError as error:
+            raise Refused(str(error)) from error
+        final_candidate = candidate(checkout, repo, base, api)
+        if first_candidate == final_candidate:
+            break
+        if rerun or not base_moved_only(first_candidate, final_candidate):
+            raise CandidateChanged(first_candidate, final_candidate)
+        # The base advanced under an unchanged head (a merge landed): run the
+        # checks once more against the new base, and refuse if it moves again.
+        first_candidate = final_candidate
     if candidate_prs(api, repo, final_candidate["head_ref"]):
         raise Refused("candidate branch already has an open PR; update it rather than create another")
     review = overlap_review(final_candidate)
@@ -846,12 +955,16 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                                  item_exists=item_exists, public=public)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
-    if isinstance(api, ForgejoAPI) and draft and not title.startswith("WIP:"):
+    # No forge opens a pull request with a label in one call. A held one opens as
+    # a draft, which nothing can merge, until the label is read back.
+    opens_draft, ready_title = draft or hold, title
+    if isinstance(api, ForgejoAPI) and opens_draft and not title.startswith("WIP:"):
         title = "WIP: " + title
+    progress["sent"] = True
     try:
         result = api(f"repos/{repo}/pulls", {"title": title, "body": body + appendix,
                                             "head": first_candidate["head_ref"],
-                                            "base": base, "draft": draft})
+                                            "base": base, "draft": opens_draft})
     except (Refused, OSError, subprocess.SubprocessError) as error:
         if not isinstance(api, ForgejoAPI) and isinstance(error, GitHubError) and error.status is not None \
                 and 400 <= error.status < 500 and error.status not in (408, 429):
@@ -875,13 +988,22 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     # head/base or missing number must not escape as AttributeError/KeyError and
     # lose the fact that the write may have committed (Wu's post-write control).
     if not _created_matches(result, repo, first_candidate, api):
-        raise Indeterminate("create outcome/head/base unverified; inspect remote PR before retrying")
+        raise Indeterminate("create outcome/head/base unverified; inspect remote PR before retrying"
+                            + ("; the hold label is not set" if hold else ""))
+    held_note = ""
+    if hold:
+        from . import pr_hold
+        review["hold"] = pr_hold.settle_new(api, patch_api, repo, result["number"],
+                                            title=ready_title, forge=forge, draft=draft)
+        held_note = "; " + pr_hold.line(review["hold"])
+        if review["hold"]["draft"] is not None:
+            review["draft"] = review["hold"]["draft"]
     try:
         lineage_receipts = pr_lineage.retire(api, patch_api, repo, lineage, result,
                                             bead, first_candidate)
     except (pr_lineage.LineageError, Refused, OSError, subprocess.SubprocessError) as error:
         raise Indeterminate(f"successor #{result['number']} exists; predecessor retirement "
-                            "unverified; inspect lineage before retrying") from error
+                            "unverified; inspect lineage before retrying" + held_note) from error
     review["warnings"].extend(record_overlap(api, repo, result["number"], review,
                                              item_exists=item_exists))
     return {**review, "created": result["html_url"], "number": result["number"],
@@ -980,13 +1102,35 @@ def read_dispositions(path):
         return None  # dispositions() reports an advisory without leaking content.
 
 
+def _job_hold(args):
+    """Whether the calling job was launched with --hold, from its own record."""
+    from . import ephemeral as eph, pr_hold
+    name = os.environ.get("SHANTY_AGENT", "")
+    # The ledger's own name rule, not the "eph-" prefix: the ledger refuses a name
+    # no job can have, and that refusal once read as an unreadable job record.
+    if not args.create or not eph.is_ephemeral_name(name) or getattr(args, "root", None) is None:
+        return False
+    try:
+        rec = eph.read(args.root, name)
+        if rec is None:
+            print(f"no ledger record for job {name}: cannot tell whether it was launched with "
+                  "--hold, so st does not set the hold label on this pull request",
+                  file=sys.stderr)
+        return pr_hold.wanted(rec)
+    except (eph.Refused, OSError, ValueError) as error:
+        # A PR opened without its hold is what this option prevents.
+        raise Refused(f"job record unreadable ({type(error).__name__}); cannot tell whether "
+                      "this pull request must be held") from error
+
+
 def command(args):
     try:
+        options = {"hold": True} if _job_hold(args) else {}
         body = args.body_file.read_text() if args.body_file else ""
         decisions = read_dispositions(args.dispositions_file)
         result = run(args.checkout, args.repository, args.base, args.bead, body,
                      args.title or "", decisions, bead_families=args.bead_family,
-                     create=args.create, draft=args.draft, dry_run=args.dry_run)
+                     create=args.create, draft=args.draft, dry_run=args.dry_run, **options)
         if result.get("created"):
             note = record_authorship(result, root=getattr(args, "root", None), repo=args.repository)
             result["authorship"] = note

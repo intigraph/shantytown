@@ -295,13 +295,32 @@ def _injected(rec):
 
 
 def _usage(rec):
+    """A job's token total and the counting that made it.
+
+    Claude totals of counting 1 counted each message once per content block
+    (1.4x-2.9x high per job), so a total is never read without its version."""
+    from .job_usage import counting_version
     usage = rec.get("usage") if isinstance(rec.get("usage"), dict) else {}
     totals = usage.get("totals") if isinstance(usage.get("totals"), dict) else {}
     tokens = totals.get("total_tokens")
     known = (usage.get("state") == "known" and not usage.get("truncated")
              and isinstance(tokens, (int, float)) and not isinstance(tokens, bool))
     return {"state": "known" if known else str(usage.get("state") or "UNKNOWN"),
-            "total_tokens": tokens if known else None}
+            "total_tokens": tokens if known else None,
+            "counting_version": counting_version(rec) if known else None}
+
+
+def _usage_by_counting(rows):
+    """Known job totals summed within each counting version, never across."""
+    out = {}
+    for row in rows:
+        usage = row["usage"]
+        if usage["state"] != "known":
+            continue
+        bucket = out.setdefault(str(usage["counting_version"]), {"jobs": 0, "total_tokens": 0})
+        bucket["jobs"] += 1
+        bucket["total_tokens"] += usage["total_tokens"]
+    return dict(sorted(out.items()))
 
 
 def _group():
@@ -460,6 +479,7 @@ def report(root, *, week: str | None = None, now: float, ledger=None) -> dict:
         "store": store,
         "calls": {"total": total, **totals},
         "families": {f: _close(b) for f, b in fam.items()},
+        "usage_by_counting": _usage_by_counting(job_rows),
         "injected_context": {"note": "spawn-time context st delivered; not counted as calls",
                              **{f: dict(c) for f, c in injected.items()}},
         "denominators": {k: den[k] for k in (

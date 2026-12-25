@@ -47,7 +47,7 @@ other tools or contacting services.
 | `st work defer <id> <kind>` | Record an external gate and a concrete resume condition. |
 | `st inbox [-d] <agent>` | Read messages or send an authorized durable handoff. |
 | `st go <item> <agent>` | Dispatch ready work through normal admission checks. |
-| `st agent spawn --ephemeral` | Administrators launch one supervised, bounded job. |
+| `st agent spawn --ephemeral` | Administrators and leads start one supervised, bounded job. |
 | `st repo worktree <repo>` | Obtain an isolated checkout before editing. |
 | `st ops doctor` | Diagnose the installation before changing it. |
 
