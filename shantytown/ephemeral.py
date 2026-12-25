@@ -4269,6 +4269,9 @@ The controller posts the verdict. Landing uses the native forge helper, which in
 PASTE_TOKEN = re.compile(r"\[Pasted text #\d+(?: \+\d+ lines?)?\]")
 #: A paste token cut by the composer's row wrap: the row ends inside `[Pasted ...`.
 _PASTE_OPEN = re.compile(r"\[Pasted[^\]]*$")
+#: The tail of `[Pasted text #<n> +<m> lines]` opening a row whose head is not on
+#: the row above. Only the exact label, only where a wrap starts a row.
+_PASTE_TAIL = re.compile(r"^(?:text )?#\d+ \+\d+ lines?\]")
 SUBMIT_ATTEMPTS = 3
 LOOK_S = 0.4
 SHOW_LOOKS = 20      # ~8s for the box to show the typed job
@@ -4455,6 +4458,20 @@ def _join_wrapped_paste_tokens(pieces: list[str]) -> list[str]:
     return out
 
 
+def _drop_orphan_tail(piece: str) -> tuple[str, bool]:
+    """(the row without a leading paste-label tail, whether it had one).
+
+    Claude Code folded st's own typing into `[Pasted text #2 +12 lines]`, the label
+    wrapped, and the frame st judged showed the row `text #2 +12 lines]request-...`
+    with no `[Pasted` at the end of the row above, so the join had nothing to
+    join: Enter was withheld on a box that held only the job, twice on two jobs.
+    The tail is Claude Code's label, not text anyone typed, so it is dropped; the
+    rest of the row is still judged against the job, and a tail anywhere but the
+    start of a row, or in any other shape, is still foreign."""
+    m = _PASTE_TAIL.match(piece)
+    return (piece[m.end():], True) if m else (piece, False)
+
+
 def foreign_fragment(screen: str, text: str) -> str | None:
     """The first composer fragment st did not type, for a refusal reason.
 
@@ -4469,6 +4486,7 @@ def foreign_fragment(screen: str, text: str) -> str | None:
     first = body[0].split(_PROMPT, 1)[1] if body else ""
     rows = [first.strip("\xa0 \t")] + [row.strip("\xa0 \t") for row in body[1:]]
     for piece in _join_wrapped_paste_tokens(rows):
+        piece, _tail = _drop_orphan_tail(piece)
         for rest in PASTE_TOKEN.split(piece):
             rest = rest.strip("\xa0 \t")
             if rest and rest not in text:
@@ -4501,6 +4519,8 @@ def box_state(screen: str, text: str) -> str:
     pieces = _join_wrapped_paste_tokens(pieces)
     pasted = False
     for piece in pieces:
+        piece, tail = _drop_orphan_tail(piece)
+        pasted = pasted or tail
         # A paste token can land MID-ROW: Claude Code folds part of a long
         # typed job into "[Pasted text #1 +9 lines]" between two halves of a
         # line (aegis-e579 finding 4). Each side is a separate run of our text;
