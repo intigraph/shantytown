@@ -247,3 +247,146 @@ def test_retired_projection_under_canonical_source_is_retracted(job):
     P.provision(card, root)
     assert not any((ws / rt / 'old').is_symlink() for rt in RUNTIMES)
     assert (retired_target / 'SKILL.md').read_text() == '# Old\n'
+
+
+def retired_skill(source, name='old'):
+    target = source.parent / name
+    target.mkdir()
+    (target / 'SKILL.md').write_text(f'# {name}\n')
+    return target
+
+
+def test_retired_checks_refuse_redirected_dir_through_parent_check(job, tmp_path):
+    # Skills are projected, so the roots are not empty and the receipt target
+    # lies under a real root: the link resolves exactly to its projection and
+    # only the check of its parent's real location can refuse it.
+    root, ws, source, card = job
+    old = retired_skill(source)
+    P.provision(card, root)
+    roots = {source.resolve().parent}
+    link = ws / '.claude/skills/old'
+    link.symlink_to(old)
+    assert P._retired_checks(card, [link], {'old': str(old)}, roots) == [
+        (link, False, link.parent.resolve())]
+    link.unlink()
+    outside = redirect_skills_dir(ws, tmp_path, {'search': source, 'old': old})
+    with pytest.raises(P.ProvisionError, match='retired skill link leaves workspace: old'):
+        P._retired_checks(card, [link], {'old': str(old)}, roots)
+    assert (outside / 'old').readlink() == old
+
+
+def snapshot(ws):
+    state = {}
+    for path in sorted(ws.rglob('*')):
+        if '.git' in path.relative_to(ws).parts:
+            continue
+        if path.is_symlink():
+            state[path] = ('link', path.readlink())
+        elif path.is_file():
+            state[path] = ('file', path.read_bytes())
+        else:
+            state[path] = ('dir',)
+    return state
+
+
+def test_second_retired_link_refusing_unlinks_none_and_writes_nothing(job, tmp_path):
+    root, ws, source, card = job
+    old = retired_skill(source)
+    P.provision(card, root)
+    for runtime in RUNTIMES:
+        (ws / runtime / 'old').symlink_to(old)
+    forged = tmp_path / 'forged/zz'
+    forged.mkdir(parents=True)
+    (forged / 'SKILL.md').write_text('# Forged\n')
+    (ws / '.claude/skills/zz').symlink_to(forged)
+    (ws / '.shantytown-tooling.json').write_text(json.dumps({'skills': {
+        'search': str(source), 'old': str(old), 'zz': str(forged)}}) + '\n')
+    before = snapshot(ws)
+    with pytest.raises(P.ProvisionError, match='retired skill link leaves workspace: zz'):
+        P.provision(card, root)
+    assert snapshot(ws) == before
+    assert all((ws / rt / 'old').readlink() == old for rt in RUNTIMES)
+
+
+def test_retired_unlink_refuses_when_parent_moved_after_check(job, tmp_path, monkeypatch):
+    root, ws, source, card = job
+    old = retired_skill(source)
+    P.provision(card, root)
+    (ws / '.claude/skills/old').symlink_to(old)
+    (ws / '.shantytown-tooling.json').write_text(json.dumps({'skills': {
+        'search': str(source), 'old': str(old)}}) + '\n')
+    real_symlink_to = P.Path.symlink_to
+    last = ws / RUNTIMES[-1] / 'search'
+    last.unlink()  # so provisioning writes it again, and the hook below runs
+    state = {}
+
+    def symlink_to(self, target, *args, **kwargs):
+        real_symlink_to(self, target, *args, **kwargs)
+        if self == last and not state:
+            # After the last skill link and before the retired unlink: the
+            # checked skills directory becomes a link outside the worktree.
+            state['outside'] = redirect_skills_dir(ws, tmp_path, {'search': source, 'old': old})
+
+    monkeypatch.setattr(P.Path, 'symlink_to', symlink_to)
+    with pytest.raises(P.ProvisionError,
+                       match='retired skill link parent changed before write: old'):
+        P.provision(card, root)
+    assert (state['outside'] / 'old').readlink() == old
+
+
+def test_skill_link_replace_refuses_when_parent_moved_after_check(job, tmp_path, monkeypatch):
+    root, ws, source, card = job
+    P.provision(card, root)
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    checked = ws / '.claude/skills/search'
+    real_protected = P.protected
+    state = {}
+
+    def protected(card, path, projection=None):
+        owned = real_protected(card, path, projection)
+        if path == checked and not state:
+            state['outside'] = redirect_skills_dir(ws, tmp_path, {'search': elsewhere})
+        return owned
+
+    monkeypatch.setattr(P, 'protected', protected)
+    with pytest.raises(P.ProvisionError, match='skill link parent changed before write: search'):
+        P.provision(card, root)
+    assert (state['outside'] / 'search').readlink() == elsewhere
+    assert sorted(p.name for p in state['outside'].iterdir()) == ['search']
+
+
+def fail_ls_files(monkeypatch, fragment):
+    import types
+    from shantytown import workspace_kit
+    real_run = subprocess.run
+
+    def run(cmd, **kwargs):
+        if 'ls-files' in cmd and any(fragment in str(arg) for arg in cmd):
+            return subprocess.CompletedProcess(cmd, 128, b'', b'fatal: index unreadable')
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(workspace_kit, 'subprocess', types.SimpleNamespace(run=run))
+
+
+def test_git_failure_on_skill_link_is_not_reported_as_leaving_workspace(job, monkeypatch):
+    root, ws, _source, card = job
+    P.provision(card, root)
+    fail_ls_files(monkeypatch, 'skills/search')
+    with pytest.raises(P.ProvisionError,
+                       match='^cannot determine repository-owned kit paths: search$'):
+        P.provision(card, root)
+
+
+def test_git_failure_on_retired_link_is_not_reported_as_leaving_workspace(job, monkeypatch):
+    root, ws, source, card = job
+    old = retired_skill(source)
+    P.provision(card, root)
+    (ws / '.claude/skills/old').symlink_to(old)
+    (ws / '.shantytown-tooling.json').write_text(json.dumps({'skills': {
+        'search': str(source), 'old': str(old)}}) + '\n')
+    fail_ls_files(monkeypatch, 'skills/old')
+    with pytest.raises(P.ProvisionError,
+                       match='^cannot determine repository-owned kit paths: old$'):
+        P.provision(card, root)
+    assert (ws / '.claude/skills/old').readlink() == old

@@ -49,7 +49,7 @@ from pathlib import Path
 from .protocols import Agent
 from .files import write_text_atomic
 from . import tooling
-from .workspace_kit import mcp_path, protected
+from .workspace_kit import LeavesWorkspace, mcp_path, protected
 from .kit_projection import record as record_projection
 
 
@@ -1346,6 +1346,48 @@ def _refresh_opencode_bridge(card, root, settings_path):
         raise ProvisionError(f"cannot refresh OpenCode bridge: {exc}") from None
 
 
+def _retired_checks(card: Agent, retired, previous, roots):
+    """Check every retired skill link before any write: (link, owned, parent).
+
+    The receipt naming each retired link's target lives in the worktree, where
+    the job can write it. A target counts as st's own projection only under a
+    directory st projects skills from today (``roots``); any other target
+    keeps the resolved check and refuses. A refusal on any link leaves every
+    link, the first ones included, where it was.
+    """
+    keep = []
+    for link in retired:
+        target = previous.get(link.name)
+        projection = None
+        if isinstance(target, str) and Path(target).is_absolute():
+            resolved = Path(target).resolve()
+            if any(resolved != r and resolved.is_relative_to(r) for r in roots):
+                projection = resolved
+        try:
+            owned = protected(card, link, projection=projection)
+        except LeavesWorkspace:
+            raise ProvisionError(
+                f"retired skill link leaves workspace: {link.name}") from None
+        except ValueError as exc:
+            raise ProvisionError(f"{exc}: {link.name}") from None
+        keep.append((link, owned, link.parent.resolve()))
+    return keep
+
+
+def _parent_unchanged(ws: Path, link: Path, first: Path, what: str) -> None:
+    """Refuse a link write whose parent no longer resolves where it was checked.
+
+    The ownership check runs before any write, and instruction updates and
+    earlier links are written between it and this link: a skills directory
+    swapped for a link outside in that interval put the unlink outside the
+    worktree. What remains is the interval between this resolve and the
+    unlink or symlink call itself, which walk the path by name again.
+    """
+    now = link.parent.resolve()
+    if now != first or not now.is_relative_to(ws.resolve()):
+        raise ProvisionError(f"{what} parent changed before write: {link.name}")
+
+
 @record_projection
 def provision(card: Agent, root, *, secrets=None, settings_path=None,
               require_manifest=False) -> list[str]:
@@ -1457,6 +1499,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                 tomllib.loads(config.read_text())
             except (OSError, ValueError):
                 raise ProvisionError("cannot project tooling: Codex config is unreadable") from None
+        parents = {}
         for name, src in manifest.sources(ws):
             if not (src / "SKILL.md").is_file():
                 raise ProvisionError(f"canonical skill source unavailable: {name}")
@@ -1464,34 +1507,21 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                 link = ws.joinpath(*runtime, name)
                 try:
                     owned = protected(card, link, projection=src)
-                except ValueError:
+                except LeavesWorkspace:
                     # Not st's own projection: a link to some other place
                     # outside the worktree is never written through.
                     raise ProvisionError(f"skill destination leaves workspace: {name}") from None
+                except ValueError as exc:
+                    raise ProvisionError(f"{exc}: {name}") from None
+                parents[link] = link.parent.resolve()
                 if owned:
                     raise ProvisionError(f"repository-owned skill destination: {name}")
                 if link.exists() and not link.is_symlink():
                     raise ProvisionError(f"refusing to replace personal skill: {name}")
-        # The receipt naming each retired link's target lives in the worktree,
-        # where the job can write it. A target counts as st's own projection
-        # only under a directory st projects skills from today; any other
-        # target keeps the resolved check and refuses. Checked before any write.
         previous = (json.loads((ws / tooling.RECEIPT).read_text())["skills"]
                     if retired else {})
         roots = {src.resolve().parent for _, src in manifest.sources(ws)}
-        keep = []
-        for link in retired:
-            target = previous.get(link.name)
-            projection = None
-            if isinstance(target, str) and Path(target).is_absolute():
-                resolved = Path(target).resolve()
-                if any(resolved != r and resolved.is_relative_to(r) for r in roots):
-                    projection = resolved
-            try:
-                keep.append(protected(card, link, projection=projection))
-            except ValueError:
-                raise ProvisionError(
-                    f"retired skill link leaves workspace: {link.name}") from None
+        keep = _retired_checks(card, retired, previous, roots)
         for path, text in updates.items():
             if protected(card, path):
                 continue
@@ -1501,13 +1531,15 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             for runtime in (SKILLS_RUNTIME, CODEX_SKILLS_RUNTIME):
                 link = ws.joinpath(*runtime, name)
                 link.parent.mkdir(parents=True, exist_ok=True)
+                _parent_unchanged(ws, link, parents[link], "skill link")
                 if link.is_symlink():
                     if link.resolve() == src.resolve():
                         continue
                     link.unlink()
                 link.symlink_to(src)
-        for link, owned in zip(retired, keep):
+        for link, owned, parent in keep:
             if not owned:
+                _parent_unchanged(ws, link, parent, "retired skill link")
                 link.unlink()
         (ws / tooling.RECEIPT).write_text(json.dumps({"skills": {
             name: str(src) for name, src in manifest.sources(ws)}}) + "\n")
