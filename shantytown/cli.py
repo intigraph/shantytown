@@ -23131,7 +23131,8 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
             budget.timeout()
 
     def ready_rows():
-        snapshot["rows"] = list(tracker_call(_priority_snapshot, a, tracker=tracker)[0])
+        snapshot["rows"] = list(cv.read_past_refusal(
+            lambda: tracker_call(_priority_snapshot, a, tracker=tracker), budget.timeout)[0])
         return snapshot["rows"]
 
     def leads():
