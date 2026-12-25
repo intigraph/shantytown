@@ -779,7 +779,11 @@ as `forge_token_ref`. A sent request that is not acknowledged is recorded as
 `acknowledgement UNKNOWN` and is never sent again. A credential that cannot be
 read sends nothing and leaves the comment queued. A post that a stopped pass
 left half done is reported `acknowledgement UNKNOWN` on the item after 15
-minutes and is never sent again. A finished record whose comment is still
+minutes and is never sent again; that note reaches the item even when the
+credential cannot be read. The controller posts a queued entry only for a review
+job on Forgejo with an `approve` or `request-changes` verdict, because the job's
+user can write its own record; any other entry is marked `refused`, reported
+once and never posted. A finished record whose comment is still
 queued stays out of the ledger archive, and each archive pass names it. On a host where jobs run as
 the controller's own user, the job can still read the credential's file or
 secret command: there this stops mistakes, not a job that looks for it.

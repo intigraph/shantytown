@@ -375,3 +375,56 @@ def test_an_unposted_verdict_is_reported_and_kept_hot_not_archived(tmp_path, mon
     eph.write(tmp_path, {**eph.read(tmp_path, rec["name"]),
                          "review_comment": {"state": "posted", "verdict": "approve", "head": HEAD}})
     assert archive.keep_reason(tmp_path, eph.read(tmp_path, rec["name"]), now) is None
+
+
+def test_a_missing_credential_still_puts_the_interrupted_note_on_the_item(tmp_path, quiet_items):
+    """The stale entry is now UNKNOWN, so no later pass reports it: the note
+    must reach the item even when the queued sends are skipped."""
+    stale = _posting(tmp_path, at=1000.0)
+    waiting = _job(tmp_path, name="eph-review-def456", item="it-2")
+    cli._spawn_queue_review_comment(tmp_path, waiting["name"], "approve", HEAD, "1. sound")
+    now = 1000.0 + cli.REVIEW_COMMENT_STALE_S + 1
+    problems = cli._spawn_post_queued_review_comments(
+        SimpleNamespace(root=tmp_path), _cfg(ref=f"file:{tmp_path / 'missing'}"), now=now)
+    assert any("a pass stopped while posting" in p for p in problems)
+    assert any("controller credential unavailable" in p for p in problems)
+    assert [(actor, item) for actor, item, _ in quiet_items] == [(stale["name"], "it-1")]
+    assert "UNKNOWN" in quiet_items[0][2]
+    assert eph.read(tmp_path, waiting["name"])["review_comment"]["state"] == "queued"
+
+
+@pytest.mark.parametrize("field, value, reason", [
+    ("job", "task", "not a review job"),
+    ("forge", "github", "not a Forgejo job"),
+    ("verdict", "merged", "unknown verdict"),
+])
+def test_the_drain_posts_only_a_review_verdict_on_forgejo(tmp_path, quiet_items, field, value, reason):
+    rec = _job(tmp_path, **({field: value} if field != "verdict" else {}))
+    cli._spawn_queue_review_comment(tmp_path, rec["name"],
+                                    value if field == "verdict" else "approve", HEAD, "1. sound")
+    forge = Forge()
+    problems = cli._spawn_post_queued_review_comments(
+        SimpleNamespace(root=tmp_path), _cfg(), request=forge)
+    assert forge.calls == []
+    assert len(problems) == 1 and reason in problems[0]
+    stored = eph.read(tmp_path, rec["name"])["review_comment"]
+    assert stored["state"] == "refused" and "summary" not in stored
+    # Reported once, never posted later.
+    assert cli._spawn_post_queued_review_comments(
+        SimpleNamespace(root=tmp_path), _cfg(), request=forge) == []
+    assert forge.calls == []
+
+
+def test_an_already_posted_entry_reports_posted_not_handed(tmp_path, quiet_items, monkeypatch):
+    rec = _job(tmp_path)
+    url = "https://forge.example/example/project/pulls/7#issuecomment-41"
+    eph.write(tmp_path, {**rec, "review_comment": {"state": "posted", "verdict": "approve",
+                                                   "head": HEAD, "id": 41, "url": url}})
+    monkeypatch.setattr(cli, "_spawn_review_comment_sender",
+                        lambda *a, **k: pytest.fail("nothing to send"))
+    a = SimpleNamespace(root=tmp_path)
+    assert cli._spawn_controller_review_comment(a, _cfg(), rec["name"], "approve", HEAD, "1.") == \
+        ("posted", f"forge verdict comment already posted {url}")
+    # A posted verdict for another head or verdict is not this one.
+    state, note = cli._spawn_controller_review_comment(a, _cfg(), rec["name"], "approve", "e" * 40, "1.")
+    assert state == "handed" and "already handed" in note and "posted" in note

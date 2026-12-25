@@ -5021,9 +5021,24 @@ def _spawn_review_comment_sender(a, cfg, *, environ=None):
     return (lambda rec: forge_lifecycle.api(rec, _gh_json, environ=env)), ""
 
 
+def _spawn_review_entry_refusal(rec, entry):
+    """Why a queued verdict comment is not one the controller may post, or "".
+
+    A same-user job can write its own record, so without this the controller
+    credential would post whatever body and target an entry names."""
+    if rec.get("job") != "review":
+        return f"not a review job ({rec.get('job')!r})"
+    if rec.get("forge") != "forgejo":
+        return f"not a Forgejo job ({rec.get('forge')!r})"
+    if entry.get("verdict") not in ("approve", "request-changes"):
+        return f"unknown verdict ({str(entry.get('verdict'))[:40]!r})"
+    return ""
+
+
 def _spawn_post_review_entry(a, name, sender):
     """Post one queued verdict comment. Returns (state, note); state is
-    posted, unknown, or None when the entry was no longer queued.
+    posted, unknown, refused (not a review verdict the controller may post),
+    or None when the entry was no longer queued.
 
     The body is built here by _public_review_body from the job's queued report,
     so it is the same text the job would have posted. A request that was sent
@@ -5035,6 +5050,14 @@ def _spawn_post_review_entry(a, name, sender):
         entry = (rec or {}).get("review_comment") or {}
         if entry.get("state") != "queued":
             return None, ""
+        refusal = _spawn_review_entry_refusal(rec, entry)
+        if refusal:
+            # The record is writable by the job's own user, so the controller
+            # credential posts only what a review job could have reported.
+            rec["review_comment"] = {"verdict": entry.get("verdict"), "head": entry.get("head"),
+                                     "state": "refused", "error": refusal, "at": time.time()}
+            eph.write(a.root, rec)
+            return "refused", "forge verdict comment refused: " + refusal
         rec["review_comment"] = {**entry, "state": "posting", "at": time.time()}
         eph.write(a.root, rec)
     body = _public_review_body(rec, entry["verdict"], entry["head"], entry["summary"])
@@ -5067,7 +5090,12 @@ def _spawn_controller_review_comment(a, cfg, name, verdict, head, summary, *, en
     runs no landing step on it."""
     _url, queued = _spawn_queue_review_comment(a.root, name, verdict, head, summary)
     if queued != REVIEW_COMMENT_QUEUED:
-        return "handed", queued
+        from . import ephemeral as eph
+        entry = (eph.read(a.root, name) or {}).get("review_comment") or {}
+        if (entry.get("state") == "posted" and entry.get("verdict") == verdict
+                and entry.get("head") == head):
+            return "posted", f"forge verdict comment already posted {entry.get('url') or ''}".rstrip()
+        return "handed", queued + f" (state {entry.get('state')})"
     sender, problem = _spawn_review_comment_sender(a, cfg, environ=environ)
     if sender is None:
         return "queued", queued + "; " + problem
@@ -5112,7 +5140,10 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
         else:
             sender, problem = _spawn_review_comment_sender(a, cfg, environ=environ)
             if sender is None:
-                return problems + [problem]
+                # Skip only the sends: an UNKNOWN note from above must still
+                # reach the item, since no later pass reports it again.
+                problems.append(problem)
+                pending = []
         for name in pending:
             state, note = _spawn_post_review_entry(a, name, sender)
             if state is None:
