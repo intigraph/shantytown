@@ -85,3 +85,57 @@ def admission(fleet, item, *, members=(), recruit=False):
             return (f"{item}: {what}; a recruit pick is refused while a peer may hold it"), ''
         return '', f"{what}; launching {item} on an explicit request without that check"
     return '', ''
+
+
+# How old a remembered peer census may be before its job list proves nothing.
+# Jobs start and end within minutes, so this is far tighter than the 6 h a
+# census may count toward account occupancy. The tend pass refreshes the cache.
+JOBS_MAX_AGE = 15 * 60
+
+
+def _age_text(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 120:
+        return f'{seconds}s'
+    if seconds < 7200:
+        return f'{seconds // 60} min'
+    return f'{seconds // 3600} h'
+
+
+def cached_jobs(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
+    """(rows, unknown) from the peer censuses this host last saved. No ssh.
+
+    A Stop hook fires every turn, so it reads the census cache that admission
+    and the tend pass already keep (`fleet_governor._peer_cache`) instead of
+    asking the peer. `rows` lists every readable peer job as (host, row).
+    `unknown` names each declared peer whose jobs the cache cannot show, with
+    the cache's age when it has one: missing, unreadable, last read invalid,
+    older than `max_age`, or a census that carries no job list."""
+    import json
+    import time
+    from . import fleet_governor as fg
+    clock = time.time() if now is None else now
+    rows, unknown = [], []
+    for peer in sorted(peers.values(), key=lambda p: p.name):
+        try:
+            record = json.loads(fg._peer_cache(root, peer).read_text())
+            if not isinstance(record, dict) or record.get('error'):
+                raise ValueError('last census read was invalid')
+            census = record['snapshot']
+            fg.validate(census, peer.name, now=census['observed_at'])
+        except FileNotFoundError:
+            unknown.append(f'{peer.name} (no census recorded)')
+            continue
+        except Exception:  # noqa: BLE001 - any unreadable record is UNKNOWN
+            unknown.append(f'{peer.name} (census record unreadable)')
+            continue
+        age = clock - census['observed_at']
+        if age > max_age or age < -fg.CLOCK_SKEW_SECONDS:
+            unknown.append(f'{peer.name} (census {_age_text(age)} old)')
+            continue
+        jobs = census.get(KEY)
+        if not isinstance(jobs, list) or not all(_valid(r) for r in jobs):
+            unknown.append(f'{peer.name} (census carries no readable job list)')
+            continue
+        rows += [(peer.name, r) for r in jobs]
+    return rows, unknown

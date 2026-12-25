@@ -180,6 +180,18 @@ the plate is unchanged, and cleared when nothing is startable — a plate that
 empties and refills is a new state. A missing or unreadable ledger reads as
 "never judged": the worst case is one extra block, never a silent one.
 
+**A job is work.** An item is not "nobody is working on" while a task job for
+it is live, launching or ending, or a task ticket for it is queued or claimed,
+on this host or on a declared peer host. The peer's jobs come from the census
+cache that launch admission and the tend pass already save
+(`<root>/governor/peers/`), never over ssh from the hook. When that census is
+missing, unreadable, older than 15 minutes, or carries no job list (or this
+host's own job ledger cannot be read), the unassigned items it could have held
+are **UNKNOWN**: left out of the count and named on the verdict with the reason
+and the census age (`p0-jobs-unknown` when nothing else decided). The
+administrator's own items stay countable. With no declared peers the census is
+not read.
+
 **Fail-open.** A failed board read leaves the plate empty and says
 `P0-plate read FAILED` on stderr; a failed ephemeral read counts 0 slots. When
 no capacity is possible (no free crew, no ephemeral slots, `admin_self_slots =

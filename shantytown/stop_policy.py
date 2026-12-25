@@ -102,6 +102,7 @@ BY_URGENT = "urgent"
 BY_RULE_ZERO = "rule-zero"
 BY_P0_PLATE = "p0-plate"
 BY_P0_UNCHANGED = "p0-plate-unchanged"
+BY_P0_UNKNOWN = "p0-jobs-unknown"
 BY_DIRECTIVE = "directive-not-followed"
 BY_DIRECTIVE_UNCHANGED = "directive-unchanged"
 BY_HIBERNATE = "hibernating"
@@ -215,6 +216,12 @@ class Inputs:
     p0_held: int = 0
     throttled_ids: set[str] = field(default_factory=set)
     p0_held_ids: set[str] = field(default_factory=set)
+    # P0 plate items whose job holdings could not be read (this host's ledger,
+    # or another host's census missing or old), and why. They are left out of
+    # `p0_plate`: claiming "nobody is working on" an item a job on another
+    # host may hold blocked the administrator over work already running.
+    p0_unknown: list = field(default_factory=list)
+    p0_unknown_why: str = ""
     # RANK 2b: the last tend evaluation of every directive, and the state this
     # rank last blocked on (from its ledger).
     directives: list = field(default_factory=list)
@@ -245,6 +252,13 @@ class Inputs:
         if self.role != "administrator":
             return []
         return [i for i in self.p0_plate if self.capacity.can_start(i)]
+
+    @property
+    def p0_unknown_startable(self) -> list:
+        """Plate items capacity could start but whose jobs are UNKNOWN."""
+        if self.role != "administrator":
+            return []
+        return [i for i in self.p0_unknown if self.capacity.can_start(i)]
 
     @property
     def directive_bad(self) -> list:
@@ -346,7 +360,8 @@ def decide(inp: Inputs) -> Verdict:
                        f"and capacity to start them ({inp.capacity.describe()}). "
                        f"Top by priority+rank: {top}{more}. Start them — hand "
                        f"out, spawn, or take your own — or re-rank/defer and "
-                       f"say why. Blocks once per unchanged plate.{note}",
+                       f"say why. Blocks once per unchanged plate.{note}"
+                       f"{_unknown_note(inp, lead=' ')}",
                        BY_P0_PLATE)
 
     bad = inp.directive_bad
@@ -406,6 +421,9 @@ def decide(inp: Inputs) -> Verdict:
                      f"blocking twice for the same state; a change to the "
                      f"plate or capacity re-arms it.")
 
+    if unknown := _unknown_note(inp):
+        unchanged = f"{unchanged} {unknown}".strip()
+
     if bad:
         keys = ", ".join(r.key for r in bad)
         unchanged = (f"{unchanged} Directive(s) still not followed, evidence "
@@ -427,8 +445,9 @@ def decide(inp: Inputs) -> Verdict:
                        f"{inp.throttled_why} {unchanged}".strip(),
                        BY_THROTTLED)
     if unchanged:
-        return Verdict(False, unchanged,
-                       BY_P0_UNCHANGED if startable else BY_DIRECTIVE_UNCHANGED)
+        by = (BY_P0_UNCHANGED if startable else
+              BY_DIRECTIVE_UNCHANGED if bad else BY_P0_UNKNOWN)
+        return Verdict(False, unchanged, by)
     return Verdict(False, "", BY_NOTHING)
 
 
@@ -454,6 +473,48 @@ def directive_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
     if inp.directive_bad:
         return inp.directive_last if _directive_unchanged(inp) else None
     return ""
+
+
+def _unknown_note(inp: Inputs, lead: str = "") -> str:
+    """The UNKNOWN line for P0s whose jobs could not be checked, or ''."""
+    items = inp.p0_unknown_startable
+    if not items:
+        return ""
+    top, more = _top(items)
+    return (f"{lead}{len(items)} ready P0 item(s) with job holdings UNKNOWN, "
+            f"not counted as unworked: {top}{more}. {inp.p0_unknown_why}.")
+
+
+def p0_job_holdings(root, plate, *, peers=None, now=None, max_age=None):
+    """(plate without held items, UNKNOWN items, why) for rank 2a.
+
+    An item is held when a task job for it is live, launching or ending, or a
+    task ticket for it is queued or claimed, on this host or in the last
+    census another host served. The gate counted unowned P0s as unworked while
+    a job on the other host ran them. A Stop hook fires every turn, so the
+    other hosts are read from the census cache, never over ssh: a missing or
+    old census makes every unheld unassigned item UNKNOWN, never "nobody is
+    working"."""
+    from . import peer_items
+    local = peer_items.census_rows(root)
+    rows = list(local or ())
+    why = "this host's job ledger is unreadable" if local is None else ""
+    if peers:
+        remote, unknown = peer_items.cached_jobs(
+            root, peers, now=now,
+            max_age=peer_items.JOBS_MAX_AGE if max_age is None else max_age)
+        rows += [r for _host, r in remote]
+        if unknown:
+            why = "; ".join(filter(None, (
+                why, f"jobs on other host(s) UNKNOWN: {', '.join(unknown)}")))
+    held = {r["item"] for r in rows} | {
+        m for r in rows for m in r.get("members") or ()}
+    free = [i for i in plate if i.id not in held]
+    if not why:
+        return free, [], ""
+    # The administrator's own items stay countable: it holds them, so another
+    # host's unread census cannot turn them into somebody else's work.
+    return ([i for i in free if i.owner], [i for i in free if not i.owner], why)
 
 
 def _top(items) -> tuple[str, str]:
@@ -637,7 +698,8 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
                 root, reg, me,
                 p0_reader=p0_reader or (lambda: queue_reader(owners=[me])),
                 held_ids=inp.p0_held_ids)
-            inp.p0_plate = plate
+            inp.p0_plate, inp.p0_unknown, inp.p0_unknown_why = p0_job_holdings(
+                root, plate, peers=cfg.host_peers, now=now)
             inp.capacity = Capacity(
                 free_crew=tuple(inp.free_feedable), ephemeral_slots=slots,
                 self_slots=max(0, cfg.fleet.admin_self_slots - in_flight),
