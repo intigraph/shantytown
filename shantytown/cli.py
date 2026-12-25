@@ -11671,6 +11671,24 @@ def _eph_refused():
     return Refused
 
 
+def _record_job_scope(a, card, panes, session) -> None:
+    """Name the job's own scope in its ledger while only the pane is in it.
+
+    Teardown stops what the job left running there. A miss never refuses a
+    launch: that job's leftovers are then not touched, and its record says why."""
+    from . import ephemeral as eph, job_scope
+    if not eph.is_ephemeral_name(card.name) or sys.platform == "darwin":
+        return
+    try:
+        entry = job_scope.observe(panes.pane_pid(session))
+    except (AttributeError, OSError, RuntimeError, ValueError) as error:
+        entry = {"scope": None, "reason": type(error).__name__}
+    with eph.lock(a.root):
+        if job := eph.read(a.root, card.name):
+            job["process_scope"] = entry
+            eph.write(a.root, job)
+
+
 def _weigh_job(a, card, panes, session) -> None:
     """[ephemeral] cpu_weight on a job's scope. A miss is reported, never fatal."""
     from . import ephemeral as eph, panemem
@@ -12031,6 +12049,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             return _launch_refused(a, f"offload preparation failed: {exc}")
     if (refused := _verify_job_memory(a, card, panes, session)) != OK:
         return refused
+    _record_job_scope(a, card, panes, session)
     _weigh_job(a, card, panes, session)
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)

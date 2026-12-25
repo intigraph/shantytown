@@ -6282,6 +6282,20 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     return out
 
 
+def _stop_left_over(root, name: str, snapshot: dict) -> None:
+    """Stop what the ended job left in its scope, and say so in its record.
+
+    Written at once and appended, not merged at the commit: a teardown that dies
+    in between is run again, and by then there is nothing left to report."""
+    from . import job_scope
+    receipt = job_scope.stop_left_over(snapshot)
+    with lock(root):
+        current = read(root, name)
+        if current is not None:
+            current.setdefault("scope_stops", []).append(receipt)
+            write(root, current)
+
+
 def _usage_ticket(rec):
     from .investigate_alert import alert_ticket
 
@@ -6392,6 +6406,11 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if snapshot.get("state") in (LAUNCHING, LIVE):
                 snapshot["state"] = ENDING
                 write(root, snapshot)
+        # Before disposal: a process left in the worktree also keeps the worktree.
+        # Never for a job that is already DONE. The pass that finished it goes on
+        # to drain the queue from inside this same scope, and that is no leftover.
+        if snapshot["state"] == ENDING and requeue is None:
+            _stop_left_over(root, name, snapshot)
         if "terminal_scope" in snapshot:
             from .terminal_verification import finalize, verify
             if snapshot["state"] == DONE:
