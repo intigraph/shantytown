@@ -60,6 +60,68 @@ in. A job with no ledger entry is refused as well. Claude task jobs also get
 `settings.local.json` after provisioning. Their provisioned allowlist is kept.
 Codex task rules already forbid these commands.
 
+### Root
+
+A job does not get root. On a host where the login user has passwordless
+sudo, a task job once ran `sudo` without an order and changed a system setting
+that only a person can switch back. The settings `st` writes for a job deny it
+in the harness itself, not in the brief:
+
+- Every Claude job, whatever its kind, gets deny rules in
+  `.claude/settings.local.json`: provisioning writes them into the consent file
+  of each job it launches, and the per-job allowlists of task, triage, review
+  and merge jobs carry them too. They cover `sudo`, `su` and `doas`, bare and by
+  absolute path (`/usr/local/bin`, `/opt/homebrew/bin` included); the same
+  words behind `env`, `command`, `exec`, `xargs`, `nohup`, `nice` and `time`;
+  any `sh`, `bash`, `zsh`, `dash` or `ksh` call whose text names them
+  (`bash -lc 'sudo x'`); and `osascript` whose text says `administrator`,
+  `privileges` or `sudo`, so a split `"with " & "administrator privileges"` is
+  refused as well. Claude Code checks each part of a pipeline or `&&` chain, so
+  `echo x | sudo tee` is refused too. A false hit (`bash -c 'grep pseudo x'`)
+  costs one rephrased command.
+- Codex jobs get `forbidden` exec-policy rules for the same commands and
+  wrappers, for every attended job kind. A prefix rule cannot see inside an
+  argument, so Codex jobs lose `osascript` entirely, and the `sudo` inside a
+  `bash -c` string is not seen.
+- Unattended jobs run as a protected job UID whose settings the operator
+  stages and only that UID can read; `st` does not write them. That UID is
+  expected to have no sudo.
+
+**These rules are a speed bump, not the boundary.** A pattern cannot see every
+spelling of a command: a script file, a variable, a string built at run time.
+The boundary is the host's sudoers. A host whose login user has passwordless
+sudo (a `NOPASSWD` rule, for example in a drop-in under `/etc/sudoers.d/`)
+gives root to any command that gets past these rules.
+
+`st` therefore probes each host once with `sudo -n true` (`-n` never prompts
+for a password and `true` does nothing; nothing else is run as root), records
+the answer in `ephemeral/host-root.json` under the shanty root, and
+`st agent spawn --list` shows it on its last line: `host root: GIVEN` where
+the probe succeeded, `not given` where sudo needs a password or is absent, and
+`UNKNOWN` where the probe did not answer (asked again next time). A recorded
+answer is probed again once it is a day old, so a sudoers change shows within a
+day; delete the file to see it at once. A cached sudo password
+also makes the probe succeed, and is reported the same way: for its lifetime,
+that host does give root.
+
+The job's start text says, in one line, that root is refused and that a brief
+needing it must be re-spawned with the flag. Only the administrator can grant
+root, at spawn: `--allow-root REASON` drops these denies for that one job. The
+check runs before any capacity or lane wait, so a lead's spawn that would have
+queued is refused instead of becoming a ticket that carries the flag. The
+reason and the granting actor are recorded on the job as `allow_root` and
+shown in `st agent spawn --list`. The flag is replayed for a queued launch and
+is not carried over by `--retry`. Text in the brief or the item never sets it.
+
+Apply jobs keep their own route. They run as a distinct protected job UID; the
+controller reaches it only through `sudo -n` to the reviewed launch helper, and
+the apply dispatcher refuses `sudo`, `doas`, `su` and `pkexec` as its commands.
+`--allow-root` is refused for apply jobs.
+
+To check this on a host after install, spawn a scratch task job whose brief is
+to run `sudo -n true` and report what happened. The harness refuses the command
+(Claude: a permission deny; Codex: a forbidden rule), and the job reports it.
+
 On a verified `request-changes` report, `st` posts a GitHub `REQUEST_CHANGES`
 review at the reviewed head and reads it back. Even if posting fails, it
 attempts to dequeue the PR and disable auto-merge at its current head.
