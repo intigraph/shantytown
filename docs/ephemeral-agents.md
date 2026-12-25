@@ -4216,6 +4216,13 @@ refusal is never retried through recovery. Failed or uncertain attempts retain
 the worktree and an `end_publication` ledger entry with state `unpublished` and
 the reason; successful attempts record `published`, head and PR. Unchanged jobs
 record `no-work`. Interrupted attempts remain unpublished pending inspection.
+The PR preflight reads the candidate (head, branch, live base SHA, files) twice.
+When only the base moved between the reads, because a PR landed on the base
+mid-preflight, it reruns the checks once against the new base and creates the
+PR if that rerun holds. A moved head or branch, or a base that moves again,
+refuses, and `end_publication` records both reads as `candidates` (`first`,
+`final`). A refusal before the create request leaves the branch checkpoint's
+PR absent; only a sent create whose outcome is unverified records `unknown`.
 
 A `done` ending finalizes instead of leaving a WIP draft. The title describes the
 whole PR, not its newest commit. A title and body the job declared with

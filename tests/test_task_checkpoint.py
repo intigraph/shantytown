@@ -1166,6 +1166,35 @@ def test_failed_pr_write_after_the_done_push_names_the_new_head(source, monkeypa
     assert new['resume_branch'] == {'branch': f"wt/{rec['name']}", 'head': b, 'pr': 'unknown'}
 
 
+def test_candidate_refusal_before_any_create_keeps_both_reads_and_no_pr(source, monkeypatch):
+    """The preflight refused before sending a create: the ending records both
+    candidate reads and leaves the PR absent, not UNKNOWN."""
+    root, ws, rec = source
+    _github_origin(ws, rec['repo'], monkeypatch)
+    from shantytown import publication_text
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    (ws / 'module.py').write_text('final\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    first = {'head': 'a' * 40, 'head_ref': f"wt/{rec['name']}", 'base': 'b' * 40,
+             'base_ref': 'main', 'files': ['module.py']}
+    final = {**first, 'head': 'c' * 40}
+
+    def refuse(*a, **k):
+        raise checkpoint.preflight.CandidateChanged(first, final)
+    # The real run() wrapper marks the refusal as sent before any create.
+    monkeypatch.setattr(checkpoint.preflight, '_run', refuse)
+    note = checkpoint.preserve(root, eph.read(root, rec['name']), api=lambda *a, **k: {},
+                               verdict='done', summary='Finished the module change.')
+    ended = eph.read(root, rec['name'])
+    assert note.startswith('end publication: unpublished') and 'PR state UNKNOWN' not in note
+    assert ended['end_publication']['candidates'] == {'first': first, 'final': final}
+    assert ended['branch_checkpoint'].get('pr') is None
+
+
 @pytest.mark.parametrize('bound,url', [
     ('github', 'https://forge.example/owner/repo.git'),
     ('forgejo', 'https://github.com/owner/repo.git'),

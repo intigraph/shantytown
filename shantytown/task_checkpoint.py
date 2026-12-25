@@ -640,10 +640,11 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     try:
         result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
                                create=True, draft=as_draft, api=api)
-    except Exception:
+    except Exception as error:
         # The forge may have created the PR and lost only the reply: its
         # existence is UNKNOWN, never absent, until a forge read settles it.
-        if rec.get('branch_checkpoint'):
+        # A refusal before the create request sent nothing, so no PR exists.
+        if rec.get('branch_checkpoint') and getattr(error, 'create_sent', None) is not False:
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': 'unknown'}
         raise
     number = result['number']
@@ -781,6 +782,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             outcome['authorship'] = receipt['authorship']
     except Exception as error:  # Ending and retention must survive failed publication.
         outcome['reason'] = f'{type(error).__name__}: {error}'[:300]
+        if isinstance(getattr(error, 'candidates', None), dict):
+            outcome['candidates'] = error.candidates
         if head and head != rec.get('worktree_base_sha'):
             # Not `head`: readers of the ledger take that key as a pushed commit.
             outcome['local_head'] = head
