@@ -2474,6 +2474,10 @@ def kick_drain(root, *, source=None) -> bool:
     # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
     # next queued job fails containment before its runtime starts (za4f.12).
+    from . import job_caller
+    if why := job_caller.refusal(root, "drain the job queue"):
+        print(f"queue drain: {why}", file=sys.stderr)
+        return False
     env = _drain_environment(root, source)
     if env is None:
         print("queue drain: controller runtime environment unavailable; tickets remain queued",
@@ -6445,6 +6449,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
              requeue: dict | None = None, session_exists=None) -> dict:
     """Card first, then pane, then worktree. In that order so a tend pass that
     lands mid-teardown finds no card for the dead pane and cannot respawn it."""
+    from . import job_caller
+    job_caller.require(root, f"tear down {name}")
     rec = read(root, name)
     if rec is None:
         raise Refused(f"no ledger entry for {name}")
@@ -6857,7 +6863,8 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     PRESSURE_HEADROOM_GB every ended tree is a candidate, trees on the pressured
     filesystem first, until space is back or PRESSURE_BUDGET_S has passed.
     Returns one receipt per reaped job."""
-    from . import disk
+    from . import disk, job_caller
+    job_caller.require(root, "clean up ended jobs' trees")
     now = time.time() if now is None else now
     deadline = time.monotonic() + PRESSURE_BUDGET_S
     ended = sorted((r for r in records(root, ended=True)
@@ -6984,6 +6991,9 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     `prompting(pane)` says whether the pane waits on an approval prompt (True),
     does not (False) or cannot tell (None). A prompt seen on two ticks at least
     `prompt_wait_s` apart ends the job as blocked instead of idling to TTL."""
+    if not dry_run:
+        from . import job_caller
+        job_caller.require(root, "clean up jobs")
     from .ephemeral_worktrees import reap_worktrees
     from .sweep_rotation import measure
     with measure("orphan-trees", enabled=not dry_run):

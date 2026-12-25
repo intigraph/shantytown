@@ -6165,7 +6165,7 @@ def test_done_worktree_sweep_preserves_only_unverified_work(tmp_path, monkeypatc
 
     monkeypatch.setattr(ew, 'inventory', lambda: iter(trees.values()))
     monkeypatch.setattr(event_cleanup, 'in_use', lambda _: False)
-    monkeypatch.setattr('shantytown.workspace_preservation.rescue', lambda *a: 'offline')
+    monkeypatch.setattr('shantytown.workspace_preservation.rescue', lambda *a, **_: 'offline')
     assert sum(tree.exists() for tree in trees.values()) == 8
     rows = ew.reap_worktrees(tmp_path, pane_alive=lambda _: False, budget_s=60)
     kept = {case for case, tree in trees.items() if tree.exists()}

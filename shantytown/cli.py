@@ -3551,6 +3551,12 @@ def _main(a, argv: list[str] | None = None) -> int:
     # and none of them re-derives one. `how` rides along so a surface that needs
     # to explain an empty or surprising store can say which leg answered.
     a.root, a.root_how = resolve_root(a.root, discover=(a.cmd != "init"))
+    # Before _launch_apart: the process it starts has other parents, so the job
+    # it came from could no longer be seen there.
+    from .job_caller import command_refusal as job_refusal
+    if why := job_refusal(a):
+        print(f"  refused: {why}", file=sys.stderr)
+        return REFUSED
     if (rc := _launch_apart(a, argv)) is not None:
         return rc
     _warn_if_no_store(a)
@@ -6187,6 +6193,9 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
     from . import drain_log, ephemeral as eph
     from .events import FilesEvents
     from .job_evidence import NEVER_RAN
+    from . import job_caller
+    if name != job_caller.current():     # a job reports its own end through here
+        job_caller.require(a.root, f"end {name}")
     events = FilesEvents(Path(a.root) / "events")
     panes = _panes(a)
 
@@ -10771,6 +10780,8 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     cleared, so free slots stayed empty until the next tend tick."""
     if a.dry_run:
         return _spawn_drain_pass(a, policy, alert_readers=alert_readers)
+    from . import job_caller
+    job_caller.require(a.root, "drain the job queue")
     from . import drain_log, queue_wake
     from . import ephemeral as eph
     with drain_log.keep(a.root), eph.storage_once(a.root):
@@ -11167,7 +11178,8 @@ def _pressure_reap(a, policy) -> list[str]:
     that could have launched on reclaimable space waited on a human before."""
     import subprocess
     from . import ephemeral as eph
-    from . import fleet_storage
+    from . import fleet_storage, job_caller
+    job_caller.require(a.root, "clean up the fleet's storage")
     # Pressure on the whole mount, not only job trees (aegis-wye3): below
     # floor + headroom st reaps expired and rebuildable storage it owns.
     with _measure_sweep('fleet-storage'):

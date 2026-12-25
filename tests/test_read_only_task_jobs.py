@@ -353,7 +353,7 @@ def test_cleanup_never_rescue_pushes_a_read_only_tree(tmp_path, repair, monkeypa
     root = tmp_path / "state"
     eph.write(root, rec)
     pushed = []
-    monkeypatch.setattr(workspace_preservation, "rescue", lambda tree, owner, run: pushed.append(owner) or "refused")
+    monkeypatch.setattr(workspace_preservation, "rescue", lambda tree, owner, run, **_: pushed.append(owner) or "refused")
     why = workspace_preservation.guard(root, rec["name"], rec["workspace"], release=True,
                                        run=lambda *args: git(*args), rec=rec if with_record else None)
     assert "unpushed" in why        # kept locally in both cases

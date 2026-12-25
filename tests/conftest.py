@@ -80,6 +80,151 @@ def pytest_runtest_setup(item):
         pytest.skip(reason)
 
 
+class FleetGuard:
+    """Says when a test reaches the fleet of the host that runs the suite.
+
+    A scratch test once called the real reaper: its state root was temporary, but
+    the worktree folders were the host's own, and a branch was pushed. Fixtures
+    point both at temporary folders. This is the check that they still do.
+    """
+
+    #: The audit events that read a folder or change a file, and which of their
+    #: arguments are paths. The target of a symlink is only text.
+    PATHS = {"open": (0,), "os.listdir": (0,), "os.scandir": (0,), "os.mkdir": (0,),
+             "os.remove": (0,), "os.rmdir": (0,), "os.rename": (0, 1), "os.link": (0, 1),
+             "os.symlink": (1,), "os.truncate": (0,), "os.chmod": (0,), "shutil.rmtree": (0,),
+             "shutil.move": (0, 1)}
+    #: Their last argument is the folder a relative path starts from, or -1.
+    #: shutil.rmtree walks that way, so ".shanty" may name one in a temporary tree.
+    AT = {"os.mkdir", "os.remove", "os.rmdir", "os.rename", "os.link", "os.symlink", "os.chmod",
+          "shutil.rmtree"}
+
+    def __init__(self, states, storage, parents, allowed):
+        self.states = {str(p) for p in states}      # state roots
+        self.storage = {str(p) for p in storage}    # folders that hold only worktrees
+        self.parents = {str(p) for p in parents}    # folders that hold <repo>-wt containers
+        self.allowed = {str(p) for p in allowed}    # the checkout under test
+        self.armed = False
+        self.touched = []
+
+    @staticmethod
+    def _under(path, roots):
+        return any(path == root or path.startswith(root + "/") for root in roots)
+
+    def real(self, path) -> bool:
+        import os
+        try:
+            path = os.path.abspath(os.fsdecode(path))
+        except (TypeError, ValueError):
+            return False                            # a descriptor, or no path at all
+        if self._under(path, self.states):
+            return True
+        if self._under(path, self.allowed):
+            return False
+        return self._under(path, self.storage) or any(
+            path.startswith(root + "/") and path[len(root) + 1:].split("/")[0].endswith("-wt")
+            for root in self.parents)
+
+    def problem(self, event, args) -> str:
+        import os
+        if event in self.PATHS:
+            paths = [args[i] for i in self.PATHS[event]]
+            # os.open has no mode, and does not say which folder it starts from.
+            if event in self.AT and args[-1] not in (None, -1) or event == "open" and args[1] is None:
+                paths = [p for p in paths if isinstance(p, (str, bytes, os.PathLike)) and os.path.isabs(p)]
+            hit = next((p for p in paths if self.real(p)), None)
+            return f"{event} {os.fsdecode(hit)}" if hit is not None else ""
+        if event != "subprocess.Popen":
+            return ""
+        _executable, argv, cwd, env = args
+        argv = [argv] if isinstance(argv, (str, bytes)) else list(argv)
+        words = [os.fsdecode(w) for w in argv if isinstance(w, (str, bytes, os.PathLike))]
+        cwd = os.getcwd() if cwd is None else os.fsdecode(cwd)
+        env = os.environ if env is None else env
+        hit = next((w for w in (cwd, *words) if w.startswith("/") and self.real(w)), None)
+        if hit is not None:
+            return f"a command that names {hit}"
+        if (words and os.path.basename(words[0]) == "git" and "push" in words
+                and env.get("GIT_ALLOW_PROTOCOL") != "file"):
+            return "git push without GIT_ALLOW_PROTOCOL=file, so it could reach a real remote"
+        # A child st walks up from its working directory to find a state root.
+        if (any("shantytown" in w or os.path.basename(w) == "st" for w in words[:3])
+                and "--root" not in words and not env.get("SHANTY_ROOT")
+                and any(self.real(d + "/.shanty") and os.path.isdir(d + "/.shanty")
+                        for d in (cwd, *map(str, Path(cwd).parents)))):
+            return "an st command that would find the host's own state root"
+        return ""
+
+    def __call__(self, event, args):
+        if self.armed and (event in self.PATHS or event == "subprocess.Popen"):
+            self.armed = False                      # looking must not report itself
+            try:
+                why = self.problem(event, args)
+            finally:
+                self.armed = True
+            if why:
+                # Recorded as well as raised: product code catches broad errors.
+                self.touched.append(why)
+                raise AssertionError("this test reached the host's real fleet: " + why)
+
+
+def _host_fleet() -> FleetGuard:
+    """Read where this host keeps its fleet, before any fixture hides it."""
+    import os
+    from shantytown import deployment, workspace, worktree_storage
+    repo = Path(__file__).resolve().parent.parent
+
+    def read(call, default):
+        try:
+            return call()
+        except Exception:  # noqa: BLE001 - a broken deployment is still not ours to touch
+            return default
+    states = {p for p in (os.environ.get("SHANTY_ROOT"), read(deployment.read_pointer, None)) if p}
+    states |= {d / ".shanty" for d in (repo, *repo.parents) if (d / ".shanty").is_dir()}
+    states |= {Path(p).resolve() for p in states}
+    storage = {p for p in (read(worktree_storage.configured_root, None),
+                           os.environ.get("SHANTY_WORKTREE_ROOT")) if p}
+    parents = {Path(os.environ.get("GT_ROOT", Path.home() / "gt")),
+               Path(os.environ.get("WORKSPACE_ROOT", Path.home() / "workspace")),
+               *read(workspace.checkout_roots, ())}
+    return FleetGuard(states, storage, parents, {repo})
+
+
+_FLEET = _host_fleet()
+
+
+def pytest_sessionstart(session):
+    import sys
+    sys.addaudithook(_FLEET)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_fleet(_guard_directories, _no_ambient_operator_env, monkeypatch):
+    """The worktree folders are temporary, git reaches no network, and a test
+    that still gets to the host's fleet fails, even when the code under test
+    swallowed the error. `git` children inherit the protocol limit."""
+    monkeypatch.setenv("GT_ROOT", str(_guard_directories["gt"]))
+    monkeypatch.setenv("WORKSPACE_ROOT", str(_guard_directories["workspace"]))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    _FLEET.touched.clear()
+    _FLEET.armed = True
+    yield _FLEET
+    _FLEET.armed = False
+    touched, _FLEET.touched = _FLEET.touched, []
+    if touched:
+        pytest.fail("this test reached the host's real fleet: " + "; ".join(touched))
+
+
+@pytest.fixture(autouse=True)
+def _not_inside_a_job(monkeypatch):
+    """Jobs run this suite too, and there every cleanup test would be refused.
+    The suite is contained by `_no_real_fleet` instead. Returns the real check."""
+    from shantytown import job_caller
+    real = job_caller.current
+    monkeypatch.setattr(job_caller, "current", lambda **_kw: None)
+    return real
+
+
 @pytest.fixture(autouse=True)
 def _no_detached_self_cycle_waiter(monkeypatch):
     """`st agent cycle --self` starts a detached waiter (aegis-oj2z7m). A test
@@ -175,7 +320,7 @@ def _guard_directories(tmp_path_factory):
     import tempfile
     root = Path(tempfile.mkdtemp(prefix="guards-", dir=tmp_path_factory.getbasetemp()))
     paths = {}
-    for name in ("no-camayoc", "xdg-isolated", "plate-outcomes", "steam-isolated"):
+    for name in ("no-camayoc", "xdg-isolated", "plate-outcomes", "steam-isolated", "gt", "workspace"):
         paths[name] = root / name
         paths[name].mkdir(mode=0o700)
     return paths

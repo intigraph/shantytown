@@ -207,6 +207,39 @@ of the GitHub → quipu → chaski → st pipeline (aegis-c01c). chaski's routin
 rules call this command; the administrator or a lead can also run it by hand,
 and so can any crew role that [`[ephemeral.spawn_roles]`](#who-may-queue-a-job) names.
 
+### Fleet writes
+
+A job may not clean up, stop, retry or drain other work. A read-only job once ran
+a scratch test that called the real reaper. The test used an empty temporary state
+root, so every ended job's worktree on the host looked like one with no record, and
+the reaper pushed one tree's commits to a public repository.
+
+`st` now refuses these inside a job, before the first effect and with one line,
+`<job> is a running job and may not ...; nothing was changed`:
+
+- the commands `st agent spawn` with `--ephemeral`, `--retry`, `--stop`, `--drain`,
+  `--drain-events`, `--recruit`, `--reap`, `--release-slot`, `--clear-apply` or a
+  `--pool` change; `st agent stop` and `st agent cycle` for another agent; a
+  `st fleet tend` pass; and `st fleet halt --set` or `--clear`;
+- the functions behind them, for code that imports `shantytown`: teardown, both
+  reapers, worktree and storage cleanup, the rescue push and the drain kick.
+
+Reads and `--dry-run` still work. So does a job's own ending: once its result is in
+the ledger, its teardown and the drain that follows run as before. The timer and the
+crew are not affected.
+
+The caller is a job when `SHANTY_AGENT` names one in this process or in any parent
+process up to the tmux server, so `env -u SHANTY_AGENT` does not hide it
+(`shantytown/job_caller.py`).
+
+**This stops an accident, not a determined job.** It does not stop a job that runs
+`git push`, `tmux` or `rm` itself: a job runs as the operator's Unix user, with that
+user's SSH key and forge login. The deny rules of a read-only job catch the plain
+spelling of `git push` only. The limit for that is a separate Unix user for jobs, with
+its own credentials. Two cases are also not recognised: a process whose parents have
+exited and that has no `SHANTY_AGENT` itself, and, on a host without `/proc` (macOS),
+a process that removed the variable.
+
 ## Who may queue a job
 
 By default only the administrator and leads may start or queue a job, so a

@@ -610,6 +610,9 @@ def reap(mount, st_root, *, crew, trigger: str, floor_gb: int, now=None, dry_run
     pressure it stops once free space is back above floor + headroom. Every
     deletion re-observes liveness and sync immediately before it acts."""
     import shutil
+    if not dry_run:
+        from . import job_caller
+        job_caller.require(st_root, "reclaim fleet storage")
     mount = Path(mount)
     usage = usage or shutil.disk_usage
     target = (floor_gb + PRESSURE_HEADROOM_GB) * GB
@@ -772,6 +775,10 @@ def managed_mount(policy, st_root) -> Path | None:
 
 def event(st_root, policy, *, job_end: bool, log=None) -> dict | None:
     """Best-effort hook for st's own events; a failure never blocks a spawn or a teardown."""
+    from . import job_caller
+    if why := job_caller.refusal(st_root, "reclaim fleet storage"):
+        print(f"  storage: refused: {why}", file=sys.stderr)
+        return None
     try:
         floor = int(getattr(policy, "disk_floor_gb", 0) or 0)
         mount = managed_mount(policy, st_root)
