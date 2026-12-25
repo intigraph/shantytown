@@ -1192,9 +1192,12 @@ One per PR: a merge spawn refuses, naming the holder, when the same repo#PR
 already has a live merge job or a queued or claimed merge ticket. A review
 spawn refuses the same way for the same (item, repo#PR, head); a new head is a
 new review. A review requested without `--head` reviews whatever head the PR has
-at launch, so it matches a review of the same PR at any head: a queued headless
-ticket and a live review whose launch pinned the current head are the same
-review.
+at launch, so the spawn reads the PR's current head and matches a headless review
+or one pinned to that head: a queued headless ticket and a live review whose
+launch pinned the current head are the same review. A review pinned to an older
+head does not block it. A request with `--head` matches a queued headless ticket,
+which reviews the PR's head when it launches, but not a live review whose launch
+could not pin a head.
 
 ## The spawn queue
 
