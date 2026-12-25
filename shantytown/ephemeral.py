@@ -1065,6 +1065,48 @@ def reported_pr_head(rec: dict) -> tuple[str | None, int | None, str | None]:
     return repo, (pr if type(pr) is int else None), head
 
 
+def unmerged_branch(rec: dict) -> tuple[str, str] | None:
+    """(branch, full head) when all that a task job published is a pushed branch, or None.
+
+    Read from what was published, never from --no-pr. An ending that is absent or
+    found no new commit does not undo an earlier verified push: that branch still
+    holds work. An ending whose own push failed is not a published branch."""
+    ending = rec.get("end_publication") if isinstance(rec.get("end_publication"), dict) else {}
+    state = ending.get("state")
+    if reported_pr_head(rec)[1] or state not in (None, "no-work", "pushed"):
+        return None
+    receipt = rec.get("publication") if isinstance(rec.get("publication"), dict) else {}
+    for row in ((ending,) if state == "pushed" else
+                (rec.get("branch_checkpoint"), receipt if receipt.get("verified") is True else None)):
+        if isinstance(row, dict) and row.get("branch") and _SHA.fullmatch(str(row.get("head") or "")):
+            return row["branch"], row["head"]
+    return None
+
+
+def unmerged_result(root, item: str) -> dict | None:
+    """The item's newest reported task job, when it was done and left only a pushed branch."""
+    rec = latest_task_report(root, item)
+    if rec is None or rec["result"].get("verdict") not in ("done", "merged") or not unmerged_branch(rec):
+        return None
+    return rec
+
+
+def unmerged_refusal(item: str, prior: dict | None, comments: dict | None, now: float) -> str | None:
+    """Why a fresh task spawn on `item` would build a waiting branch again, or None.
+
+    The item of such a job stays open until the merge, so the ready list offers it
+    again. `prior` is unmerged_result(); a later crew comment lifts the hold."""
+    if prior is None or _crew_comment_after(comments, prior["ended_at"]):
+        return None
+    branch, head = unmerged_branch(prior)
+    hours = max(0.0, (now - prior["ended_at"]) / 3600)
+    return (f"{item}: {prior['name']} reported done {hours:.1f} h ago and pushed only branch {branch}, "
+            f"head {head}, without a pull request, and nobody has commented on the item since. "
+            f"Another job would build the same work again; nothing was launched or queued. Open a "
+            f"pull request from that branch, pass --pr N to work on an open one, comment with what "
+            f"is left, or re-run with: --despite-landed REASON")
+
+
 def done_head_refusal(item: str, prior: dict | None, *, repo: str, pr: int, head: str,
                       failing, changes_requested: bool, despite: str | None) -> str | None:
     """Why a task job must not launch on a PR its item's last report called done, or None.

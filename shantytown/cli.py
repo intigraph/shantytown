@@ -2479,8 +2479,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="launch a task job although CI on the repository's default "
                          "branch head is failing; the reason is recorded on the job")
     sp.add_argument("--despite-landed", default=None, metavar="REASON",
-                    help="record a reason to work past a no-change report, merged PR "
-                         "or approval of the current PR head")
+                    help="record a reason to work past a no-change report, a report that left "
+                         "only a pushed branch, merged PR or approval of the current PR head")
     sp.add_argument("--despite-done", default=None, metavar="REASON",
                     help="launch a task job although the item's last task report was "
                          "done on its still-open PR at the same head; the reason is "
@@ -7799,6 +7799,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 why = eph.landed_refusal(req.item, landed, comments,
                                          None, time.time(), ancestors=ancestors)
                 if why:
+                    raise eph.Refused(why)
+            # An explicit --pr repairs that pull request (a fix round on the
+            # branch once somebody opened it), so it is no second build. A PR
+            # that spawn only found in the item's text proves no such intent.
+            waiting = (None if preflight_overrides.get("landed") or (req.pr and adopted_pr is None)
+                       else eph.unmerged_result(a.root, req.item))
+            if waiting is not None:
+                if comments is None:
+                    comments = read_comments()
+                if why := eph.unmerged_refusal(req.item, waiting, comments, time.time()):
                     raise eph.Refused(why)
         # Only a recent report needs comment evidence before admission. Keep
         # fallback queries outside the ledger lock. A report racing this read

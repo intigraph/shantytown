@@ -4842,10 +4842,11 @@ def test_an_old_blocked_report_or_a_finished_job_never_refuses(store, monkeypatc
     assert _task(root, "it-1") == cli.OK
     (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
     _blocked(root, second["name"], verdict="done")
-    # A done job that published a change does not hold the item; one that
-    # published nothing does (test_a_done_job_that_published_nothing_...).
+    # A done job with a pull request does not hold the item; one that published
+    # nothing or only a branch does (test_a_done_job_that_published_nothing_...,
+    # test_a_done_job_with_only_a_pushed_branch_...).
     rec = eph.read(root, second["name"])
-    rec["publication"] = {"branch": "wt/x", "head": "d" * 40, "verified": True}
+    rec["end_publication"] = {"state": "published", "pr": 8, "head": "d" * 40}
     eph.write(root, rec)
     assert _task(root, "it-1") == cli.OK and len(launched) == 3
 
@@ -4943,6 +4944,73 @@ def test_a_crew_comment_after_the_landed_report_lifts_the_hold(store, monkeypatc
     from shantytown import job_context
     monkeypatch.setattr(job_context, "current_comments", lambda tracker, item, timeout=2: {
         "state": "PARTIAL", "rows": [{"author": "sattler", "when": when}]})
+    assert _task(root, "it-1") == cli.OK and len(launched) == 2
+
+
+# --- a task job on an item whose finished work waits on a branch ----------------
+
+def _branch_only(root, name, **kw):
+    rec = _blocked(root, name, verdict=kw.pop("verdict", "done"), summary="Finished on the branch.", **kw)
+    rec["end_publication"] = {"state": "pushed", "branch": f"wt/{name}", "head": "d" * 40, "branch_only": True}
+    eph.write(root, rec)
+    return rec
+
+
+def test_unmerged_result_takes_only_the_newest_report(store, monkeypatch):
+    root, _panes, _launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    prior = _branch_only(root, first["name"], ago=600)
+    assert eph.unmerged_result(root, "it-1")["name"] == first["name"]
+    assert eph.unmerged_result(root, "it-2") is None
+    for verdict in ("blocked", "failed"):
+        _branch_only(root, first["name"], verdict=verdict)
+        assert eph.unmerged_result(root, "it-1") is None
+    eph.write(root, prior)
+    # A pull request, or a push that failed: the branch is not what was published.
+    for change in ({"pr": 7}, {"end_publication": {"state": "published", "pr": 7, "head": "d" * 40}},
+                   {"end_publication": {"state": "unpublished"}}, {"end_publication": {"state": "no-work"}}):
+        eph.write(root, {**prior, **change})
+        assert eph.unmerged_result(root, "it-1") is None, change
+    eph.write(root, prior)
+    later = {**prior, "name": "eph-task-ffffff", "ended_at": prior["ended_at"] + 60}
+    # A refused launch ends failed without a report and must not lift the hold.
+    eph.write(root, {**later, "end_publication": None,
+                     "result": {"verdict": "failed", "cause": "launch refused", "summary": ""}})
+    assert eph.unmerged_result(root, "it-1")["name"] == first["name"]
+    eph.write(root, {**later, "end_publication": {"state": "published", "pr": 8, "head": "e" * 40}})
+    assert eph.unmerged_result(root, "it-1") is None
+
+
+def test_a_done_job_with_only_a_pushed_branch_holds_the_item_until_overridden(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1", "--no-pr") == cli.OK
+    (first,) = eph.live(root)
+    _branch_only(root, first["name"])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    err = capsys.readouterr().err
+    assert f"branch wt/{first['name']}, head {'d' * 40}" in err and "--despite-landed REASON" in err
+    assert len(launched) == 1 and eph.tickets(root) == []
+    assert _task(root, "it-1", "--despite-landed", "second slice") == cli.OK
+    assert len(launched) == 2
+
+
+def test_a_crew_comment_after_a_branch_only_report_lifts_the_hold(store, monkeypatch):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    _branch_only(root, first["name"], ago=120)
+    from datetime import datetime, timezone
+    from shantytown import job_context
+    rows = [{"author": first["name"], "when": datetime.now(timezone.utc).isoformat()}]
+    monkeypatch.setattr(job_context, "current_comments", lambda tracker, item, timeout=2: {
+        "state": "PARTIAL", "rows": rows})
+    assert _task(root, "it-1") == cli.REFUSED         # the job's own comment is no instruction
+    rows[0]["author"] = "lea"
     assert _task(root, "it-1") == cli.OK and len(launched) == 2
 
 

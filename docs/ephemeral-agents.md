@@ -813,7 +813,8 @@ A task job moves its own item, so the board shows the work as it is.
 | When | The item |
 |---|---|
 | The job goes live | `in_progress`, assignee is the job. An item in review keeps its status and only gets the assignee |
-| It reports `--item-outcome completes` | closed, with the evidence in the closing comment |
+| It reports `--item-outcome completes` and published nothing | closed, with the evidence in the closing comment |
+| It reports `completes` or `waits-for-merge`, and all it published is a pushed branch without a pull request | the status it had before the job, normally `open`. The first line of the comment is `Not merged: branch BRANCH, head FULL_SHA, needs a pull request.` |
 | It reports `--item-outcome waits-for-merge` | `in_review`, with the pull request as external reference. The merge consumer closes it when the pull request lands |
 | It reports `--item-outcome part --missing TEXT` | the status it had before the job, normally `open`. The first line of the comment is `Not finished: TEXT` |
 | It makes no statement, reports `blocked` or `failed`, is stopped, or expires | the status it had before the job. The first line of the comment says so |
@@ -836,9 +837,19 @@ that merge no longer completes it.
 
 st checks the statement against its own ledger. `completes` with a known pull
 request becomes `waits-for-merge`, unless the verdict is `merged`.
-`waits-for-merge` without a recorded pull request, or with commits that never
-reached one, is unfinished work. `part` without `--missing` is refused before
+`waits-for-merge` without a recorded pull request is unfinished work. If the last
+push failed, or what the job published could not be verified, the item stays open
+and the comment gives the reason. `part` without `--missing` is refused before
 anything is written, so the job can report again.
+
+**A pushed branch is not merged work.** st decides by what the job published, not
+by `--no-pr` and not by the statement, so such an item stays open. Whoever opens
+the pull request puts its address on the item with
+`sd update ITEM --status in_review --external-ref URL`. The merge consumer then
+closes the item when that pull request lands, or a person closes it. st does not
+look for the head in the default branch, because a squash merge never contains it.
+Until then a second task job on the item is refused: see
+[Already-landed items](#already-landed-items).
 
 st never closes an epic, an item with open children, an item on hold or blocked,
 or an open request for a decision or a signature. It does not put them in review
@@ -3816,6 +3827,9 @@ carries the title. The ledger's `end_publication` records `branch_only: true`,
 and the ending reads `end publication: pushed branch only: wt/<job> at <head>;
 no PR (--no-pr)`; the item comment says `Branch only: wt/<job>.` with the SHA.
 The branch is still pushed: to publish nothing at all, use `--read-only`.
+Such an ending never closes the work item: it stays open until a pull request
+from that branch lands. See
+[What a job does to its work item](#what-a-job-does-to-its-work-item).
 
 #### A pull request that must wait: `--hold`
 
@@ -4493,6 +4507,14 @@ nothing. `--despite-landed REASON` overrides; the reason is recorded in the job'
 `preflight_overrides`, and queued tickets keep it. The refusal quotes the report's
 first line and says whether the commits it cites are ancestors of
 `origin/HEAD` in the shared checkout, or that this is UNKNOWN.
+
+The same launches refuse while the item's newest task report is `done` and that
+job pushed only a branch, without a pull request. The item is still open then, so
+the ready list offers it again, and a second job would build the same work twice.
+The refusal names the branch and its full head. A later crew comment or
+`--despite-landed REASON` lifts it here too. So does an explicit `--pr N`: that
+job works on the pull request that somebody opened. A PR that spawn only found in
+the item's text does not lift it.
 
 A task also refuses a merged PR found through item links or a resumed
 publication, and an open PR with approval on its current head. The latter

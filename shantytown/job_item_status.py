@@ -33,6 +33,8 @@ from .item_status import REVIEW_WAITS
 
 COMPLETES, WAITS, PART = "completes", "waits-for-merge", "part"
 OUTCOMES = (COMPLETES, WAITS, PART)
+#: Not a word a job can say: its work is on a pushed branch that no pull request holds.
+UNMERGED = "unmerged"
 MISSING_MAX = 300
 #: A claim replaces only these. Blocked and deferred items are held on purpose:
 #: `in_progress` would erase the hold, and the ending could not put it back.
@@ -95,7 +97,8 @@ def instructions(rec) -> str:
     if not applies(rec):
         return ""
     return (f"Add ONE of these to that same report command. It decides the status of {rec['item']}:\n"
-            "  --item-outcome completes          every done-line is met and no pull request is open; st closes the item\n"
+            "  --item-outcome completes          every done-line is met and no pull request is open, also when you only "
+            "pushed a branch; st closes the item, or keeps it open itself until that branch is merged\n"
             "  --item-outcome waits-for-merge    the work is in your pull request (also one that opens when you report done)\n"
             "  --item-outcome part --missing '<what is not done yet>'    anything else; the item goes back to the status it had\n"
             "Without a statement the item goes back as unfinished. Never state completes by guess.\n")
@@ -168,7 +171,9 @@ def pull_request(rec) -> str:
 
 
 def stated(rec):
-    """(outcome, what is missing or '') that the job's words AND its ledger support."""
+    """(outcome, text) that the job's words AND its ledger support.
+
+    The text says what is missing for `part`, and is the whole comment for `unmerged`."""
     result, said = rec["result"], rec.get("item_statement") or {}
     if result["cause"] != "report":
         return PART, f"the job ended {result['verdict']} ({result['cause']}) before it reported a result"
@@ -178,12 +183,21 @@ def stated(rec):
         return PART, f"the job reported {result['verdict']}: {_one_line(result['summary'], 200)}"
     if not said:
         return PART, "the job did not state whether the item is complete"
+    # Two items were closed while their work was only on a branch. Closing stays with
+    # the merge of a pull request, found by its number: a squash merge never contains
+    # the head, so no test by ancestry could ever see that this branch landed.
+    if branch := eph.unmerged_branch(rec):
+        return UNMERGED, (f"Not merged: branch {branch[0]}, head {branch[1]}, needs a pull request.\n"
+                          "Whoever opens the pull request puts its address on the item (sd update "
+                          f"{rec['item']} --status in_review --external-ref URL); its merge closes the item.")
     ending, pr = rec.get("end_publication") or {}, pull_request(rec)
     # Commits that no pull request holds are neither complete nor waiting for one.
-    if ending.get("state") in ("local", "unpublished"):
-        return PART, "the job's last commits were not published to a pull request"
-    if ending.get("state") == "pushed" and not ending.get("branch_only"):
-        return PART, f"the work is on branch {ending.get('branch')} without a pull request"
+    if ending.get("state") not in (None, "no-work", "published"):
+        why = _one_line(ending.get("reason"), 200)
+        return PART, "the job's last commits were not published" + (f": {why}" if why else " to a pull request")
+    if rec.get("publication_receipt_error") and not pr:
+        return PART, ("what the job published is UNKNOWN, its receipt could not be verified: "
+                      + _one_line(rec["publication_receipt_error"], 200))
     if said["outcome"] == WAITS:
         return (WAITS, "") if pr else (PART, "the job waits for a merge, but no pull request is recorded for it")
     # `completes` means no pull request is open. The ledger knows of one, and
@@ -241,6 +255,8 @@ def decide(rec, row, *, heir="", busy=False):
     outcome, missing = stated(rec)
     children, ref = (), pull_request(rec)
     first = f"Not finished: {missing}"
+    if outcome == UNMERGED:
+        outcome, first = PART, missing
     if not mine:
         # Before every outcome. No status and no external reference either: those
         # are what a later merge would close the item by.
