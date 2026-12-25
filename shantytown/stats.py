@@ -428,20 +428,20 @@ def _risk_class(tool: str, tool_input: dict) -> str | None:
 
 
 def _transcript_tokens(path: str) -> tuple[int, int]:
-    """Sum assistant-message usage over a transcript jsonl. ABSOLUTE totals for
-    the session — the tokens table upserts, so re-summing on every stop is
-    idempotent, not double-counting. Corrupt lines are skipped (the ev-172
-    lesson: one bad record must not dam the readable ones)."""
+    """Assistant usage over a transcript jsonl, each API message once (see
+    harness.claude_message_usages: a message's usage repeats on every content
+    block). ABSOLUTE totals for the session — the tokens table upserts, so
+    re-reading on every stop is idempotent, not double-counting. Corrupt lines
+    are skipped (the ev-172 lesson: one bad record must not dam the readable
+    ones)."""
+    from .harness import claude_message_usages
     inp = out = 0
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            u = (d.get("message") or {}).get("usage") or {}
+    for u in claude_message_usages(path).values():
+        try:
             inp += int(u.get("input_tokens") or 0)
             out += int(u.get("output_tokens") or 0)
+        except (TypeError, ValueError):
+            continue
     return inp, out
 
 
