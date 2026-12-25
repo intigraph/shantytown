@@ -37,7 +37,7 @@ def case(custody, monkeypatch):
     write(binding, '.binding.json'); write(record, '.record.json')
     monkeypatch.setattr(adapter.config, 'load_or_default', lambda _: (
         SimpleNamespace(ephemeral=config.Ephemeral(review_enqueue_enabled=True)), None))
-    monkeypatch.setattr(adapter, 'controller_ready', lambda: None)
+    monkeypatch.setattr(adapter, 'controller_ready', lambda root=None: None)
     monkeypatch.setattr(adapter, '_operator_file', lambda _: os.open('/dev/null', os.O_RDONLY))
     monkeypatch.setattr(adapter.native_source_pin, 'policy', lambda *a: {})
     @contextmanager
@@ -105,7 +105,7 @@ def test_unproved_identity_or_approval_never_reaches_native_queue(case, monkeypa
         monkeypatch.setattr(adapter.config, 'load_or_default', lambda _: (SimpleNamespace(
             ephemeral=config.Ephemeral()), None))
     elif fault == 'controller':
-        monkeypatch.setattr(adapter, 'controller_ready', lambda: (_ for _ in ()).throw(IdentityError('absent')))
+        monkeypatch.setattr(adapter, 'controller_ready', lambda root=None: (_ for _ in ()).throw(IdentityError('absent')))
     elif fault == 'revoked': monkeypatch.setattr(adapter.gate_verdict, 'trusted_signers', lambda: {})
     elif fault == 'changes': case.verdict['approved'] = False
     elif fault == 'author': case.verdict['author_agent'] = 'other'
@@ -203,3 +203,15 @@ def test_process_entrypoint_refuses_bad_input_without_binding_or_native_effect(t
     assert result.stderr.startswith('native Action unproved: ')
     assert str(tmp_path) not in result.stderr
     assert not list(tmp_path.iterdir())
+
+
+def test_controller_policy_path_is_neutral_until_the_deployment_names_one(tmp_path, monkeypatch):
+    assert adapter.controller_policy(tmp_path) == Path('/etc/shantytown/service-admission-controller.json')
+    tmp_path.joinpath('shantytown.toml').write_text(
+        '[env]\nSHANTY_CONTROLLER_POLICY = "/etc/example/service-admission-controller.json"\n')
+    assert adapter.controller_policy(tmp_path) == Path('/etc/example/service-admission-controller.json')
+    opened = []
+    monkeypatch.setattr(adapter, '_operator_file', lambda path: opened.append(path) or (_ for _ in ()).throw(IdentityError('absent')))
+    with pytest.raises(IdentityError):
+        adapter.controller_ready(tmp_path)
+    assert opened == [Path('/etc/example/service-admission-controller.json')]

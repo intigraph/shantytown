@@ -24366,7 +24366,8 @@ def _tend_status(a) -> int:
     # fight a unit that can never run again.
     other = sup_mod.foreign_supervisor(_systemctl_user_active,
                                        _systemctl_user_enabled,
-                                       _systemctl_user_masked)
+                                       _systemctl_user_masked,
+                                       sup_mod.foreign_units(Path(a.root)))
     if other:
         print(f"  ⚠ conflict  {other[0]} is ALSO supervising this crew "
               f"({other[1]})")
