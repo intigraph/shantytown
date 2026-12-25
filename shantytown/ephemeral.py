@@ -4816,6 +4816,10 @@ def _label_tail() -> str:
 _PASTE_OPEN = re.compile(_label_head() + "$")
 #: The end of a cut label OPENING a row whose head is not on the row above.
 _PASTE_TAIL = re.compile(r"^" + _label_tail())
+#: A shorter end of the label, cut before its count: `lines]`, `ines]`, ... `]`.
+#: Seen live: the row 'lines]validation on later commits without --focused; ...'
+#: with no head above it, and Enter withheld on a box that held only the job.
+_PASTE_SHORT_TAIL = re.compile(r"^(?:(?:\d+ )?lines?|ines?|nes?|es?|s)?\]")
 SUBMIT_ATTEMPTS = 3
 LOOK_S = 0.4
 SHOW_LOOKS = 20      # ~8s for the box to show the typed job
@@ -5002,7 +5006,7 @@ def _join_wrapped_paste_tokens(pieces: list[str]) -> list[str]:
     return out
 
 
-def _drop_orphan_tail(piece: str) -> tuple[str, bool]:
+def _drop_orphan_tail(piece: str, text: str) -> tuple[str, bool]:
     """(the row without a leading paste-label tail, whether it had one).
 
     Claude Code folds st's own typing into `[Pasted text #2 +12 lines]`, the label
@@ -5012,9 +5016,24 @@ def _drop_orphan_tail(piece: str) -> tuple[str, bool]:
     opens a row is Claude Code's label, not text anyone typed, so it is dropped;
     the rest of the row is still judged against the job. A HEAD with no tail
     below is not dropped: that is the half-drawn frame of a starved redraw
-    (`_cut_label` in the tests), and Enter waits for it to finish."""
+    (`_cut_label` in the tests), and Enter waits for it to finish.
+
+    A tail cut before its count (`lines]validation on later commits ...`, live
+    after the fix above shipped) carries too little of the label to stand alone:
+    a bare `lines]` row is a torn redraw and still refuses. It counts as the
+    label only when the row is not already the job's own text and the job's text
+    follows it on the same row, so a job that itself wraps at `s]` is unchanged."""
     m = _PASTE_TAIL.match(piece)
-    return (piece[m.end():], True) if m else (piece, False)
+    if m:
+        return piece[m.end():], True
+    if piece in text:
+        return piece, False
+    m = _PASTE_SHORT_TAIL.match(piece)
+    rest = piece[m.end():] if m else ""
+    runs = [run.strip("\xa0 \t") for run in PASTE_TOKEN.split(rest)]
+    if any(runs) and all(run in text for run in runs):
+        return rest, True
+    return piece, False
 
 
 def foreign_fragment(screen: str, text: str) -> str | None:
@@ -5031,7 +5050,7 @@ def foreign_fragment(screen: str, text: str) -> str | None:
     first = body[0].split(_PROMPT, 1)[1] if body else ""
     rows = [first.strip("\xa0 \t")] + [row.strip("\xa0 \t") for row in body[1:]]
     for piece in _join_wrapped_paste_tokens(rows):
-        piece, _tail = _drop_orphan_tail(piece)
+        piece, _tail = _drop_orphan_tail(piece, text)
         for rest in PASTE_TOKEN.split(piece):
             rest = rest.strip("\xa0 \t")
             if rest and rest not in text:
@@ -5064,7 +5083,7 @@ def box_state(screen: str, text: str) -> str:
     pieces = _join_wrapped_paste_tokens(pieces)
     pasted = False
     for piece in pieces:
-        piece, tail = _drop_orphan_tail(piece)
+        piece, tail = _drop_orphan_tail(piece, text)
         pasted = pasted or tail
         # A paste token can land MID-ROW: Claude Code folds part of a long
         # typed job into "[Pasted text #1 +9 lines]" between two halves of a
