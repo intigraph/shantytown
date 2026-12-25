@@ -4267,8 +4267,33 @@ The controller posts the verdict. Landing uses the native forge helper, which in
 
 #: Claude Code writes "+1 line" when the folded piece holds one newline, "+N lines" otherwise.
 PASTE_TOKEN = re.compile(r"\[Pasted text #\d+(?: \+\d+ lines?)?\]")
-#: A paste token cut by the composer's row wrap: the row ends inside `[Pasted ...`.
-_PASTE_OPEN = re.compile(r"\[Pasted[^\]]*$")
+# The label's pieces in order, for matching a label the row wrap cut anywhere.
+_LABEL_PARTS = (r"\[", "P", "a", "s", "t", "e", "d", " ", "t", "e", "x", "t", " ", "#",
+                r"\d+", " ", r"\+", r"\d+", " ", "l", "i", "n", "e", "s?", r"\]")
+
+
+def _label_head() -> str:
+    """Any proper start of the label from `[P` on: `[P`, `[Pasted text #2 +1`, ..."""
+    pattern = ""
+    for part in reversed(_LABEL_PARTS[2:-1]):
+        pattern = f"(?:{part}{pattern})?"
+    return r"\[P" + pattern
+
+
+def _label_tail() -> str:
+    """Any end of the label that still carries its count: `+12 lines]`,
+    `text #2 +12 lines]`, `sted text #2 +12 lines]`, ..."""
+    pattern = ""
+    for part in _LABEL_PARTS[:16]:
+        pattern = f"(?:{pattern}{part})?" if pattern else f"(?:{part})?"
+    return pattern + r"\+\d+ lines?\]"
+
+
+#: A paste token cut by the composer's row wrap: the row ends inside the label,
+#: as early as `[P` (seen live: "... <approve|request-changes|merg[Pasted").
+_PASTE_OPEN = re.compile(_label_head() + "$")
+#: The end of a cut label OPENING a row whose head is not on the row above.
+_PASTE_TAIL = re.compile(r"^" + _label_tail())
 SUBMIT_ATTEMPTS = 3
 LOOK_S = 0.4
 SHOW_LOOKS = 20      # ~8s for the box to show the typed job
@@ -4455,6 +4480,21 @@ def _join_wrapped_paste_tokens(pieces: list[str]) -> list[str]:
     return out
 
 
+def _drop_orphan_tail(piece: str) -> tuple[str, bool]:
+    """(the row without a leading paste-label tail, whether it had one).
+
+    Claude Code folds st's own typing into `[Pasted text #2 +12 lines]`, the label
+    wraps, and frames st judged showed the row `text #2 +12 lines]request-...` with
+    no head at the end of the row above, so the join had nothing to join: Enter
+    was withheld on a box that held only the job, twice on two jobs. A tail that
+    opens a row is Claude Code's label, not text anyone typed, so it is dropped;
+    the rest of the row is still judged against the job. A HEAD with no tail
+    below is not dropped: that is the half-drawn frame of a starved redraw
+    (`_cut_label` in the tests), and Enter waits for it to finish."""
+    m = _PASTE_TAIL.match(piece)
+    return (piece[m.end():], True) if m else (piece, False)
+
+
 def foreign_fragment(screen: str, text: str) -> str | None:
     """The first composer fragment st did not type, for a refusal reason.
 
@@ -4469,6 +4509,7 @@ def foreign_fragment(screen: str, text: str) -> str | None:
     first = body[0].split(_PROMPT, 1)[1] if body else ""
     rows = [first.strip("\xa0 \t")] + [row.strip("\xa0 \t") for row in body[1:]]
     for piece in _join_wrapped_paste_tokens(rows):
+        piece, _tail = _drop_orphan_tail(piece)
         for rest in PASTE_TOKEN.split(piece):
             rest = rest.strip("\xa0 \t")
             if rest and rest not in text:
@@ -4501,6 +4542,8 @@ def box_state(screen: str, text: str) -> str:
     pieces = _join_wrapped_paste_tokens(pieces)
     pasted = False
     for piece in pieces:
+        piece, tail = _drop_orphan_tail(piece)
+        pasted = pasted or tail
         # A paste token can land MID-ROW: Claude Code folds part of a long
         # typed job into "[Pasted text #1 +9 lines]" between two halves of a
         # line (aegis-e579 finding 4). Each side is a separate run of our text;
