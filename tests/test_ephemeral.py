@@ -3999,12 +3999,18 @@ def test_account_capacity_queues_and_release_starts_priority_once(store, monkeyp
     notices = []
     monkeypatch.setattr(cli, '_spawn_result_route',
                         lambda *a: (None, None, lambda to, text: notices.append((to, text))))
+    # The third spawn queues behind two tickets and kicks a drain. A real one is
+    # another process, without the stubs above: it raced this test and dropped
+    # every ticket as missing before the slot was released.
+    kicks = []
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: kicks.append(Path(r)))
     for item, priority in [('it-a', '1'), ('it-b', '0'), ('it-c', '1')]:
         assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
                    '--item', item, '--priority', priority) == cli.OK
     assert 'queued #1' in capsys.readouterr().out
     assert not launched
     assert [t['item'] for t in eph.tickets(root)] == ['it-b', 'it-a', 'it-c']
+    assert kicks == [root]
     # A capacity wait during a drain preserves the ticket and terminates the pass.
     assert _st(root, '--drain') == cli.OK
     assert len(eph.tickets(root)) == 3 and not eph.dropped(root, NOW)
@@ -4016,6 +4022,17 @@ def test_account_capacity_queues_and_release_starts_priority_once(store, monkeyp
     assert len(notices) == 1 and 'started ' in notices[0][1]
     assert _st(root, '--drain') == cli.OK
     assert len(notices) == 1 and len(launched) == 1
+
+
+def test_the_suite_starts_no_real_queue_drain(store, monkeypatch):
+    """Without the guard in conftest the first kick answers True, and a process
+    that no test controls works on this root."""
+    root, _panes, _launched = store
+    _ticket(root, 'it-1', 0, NOW, '000000000001')
+    assert eph.kick_drain(root) is False
+    started = []
+    monkeypatch.setattr(eph.subprocess, 'Popen', lambda argv, **k: started.append(argv))
+    assert eph.kick_drain(root) is True and started[0][-1] == '--drain'
 
 
 def test_queue_expiry_drops_even_without_pool_capacity(tmp_path):
