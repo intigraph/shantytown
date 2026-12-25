@@ -1889,6 +1889,19 @@ descriptor and reports the repair. It names and skips unsafe records without
 using a batch slot or touching their trees. Spawn admission still uses the
 disk reading after cleanup.
 
+A repaired mode does not prove the content. A repaired record serves for
+reports and cleanup lists only. The checks on the folder itself decide whether
+it goes: it must carry the job's name, be clean, be backed by a remote and be
+idle. The receipt names a listed folder that is not the job's own, and the
+folder stays.
+
+The record of a job that has not ended is never repaired. Stop and teardown
+check its owner, mode, link count and file type first. If a check fails they
+stop no pane, remove nothing, leave the record unchanged and print the recovery
+step. An administrator compares the content with the job's item, pane and
+worktree, restores a regular file with one link, controller ownership and mode
+0600, and repeats the stop.
+
 Both the storage inventory and ended-job cleanup aim to restore 50 GiB
 above the admission floor plus 30 GiB for a measured 29.7 GiB build burst.
 For a 50 GiB floor, cleanup starts below 130 GiB and stops at 130 GiB.

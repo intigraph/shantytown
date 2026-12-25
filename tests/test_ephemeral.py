@@ -8174,3 +8174,120 @@ def test_a_queued_no_pr_ticket_ends_with_the_branch_only(store, monkeypatch):
     (drained,) = [r for r in eph.live(root) if r.get("no_pr")]
     ending = _no_pr_done_ending(root, drained, monkeypatch)
     assert ending["state"] == "pushed" and ending["branch_only"] is True
+
+
+def _active_job(root, state=eph.LIVE):
+    rec = _rec(root, state=state)
+    card = root / "crew" / f"{rec['name']}.json"
+    plate = root / "crew" / rec["name"] / "plate.json"
+    plate.parent.mkdir(parents=True)
+    card.write_text("{}")
+    plate.write_text("{}")
+    return rec["name"], eph.record_path(root, rec["name"]), [card, plate]
+
+
+@pytest.mark.parametrize("state", [eph.LAUNCHING, eph.LIVE, eph.ENDING])
+@pytest.mark.parametrize("unsafe", ["mode", "hardlink", "symlink"])
+def test_teardown_checks_the_record_before_it_stops_anything(tmp_path, state, unsafe):
+    """A 0664 record lost its card and pane first and was refused only then."""
+    name, path, kept = _active_job(tmp_path, state)
+    alias = tmp_path / "alias"
+    if unsafe == "mode":
+        path.chmod(0o664)
+    elif unsafe == "hardlink":
+        os.link(path, alias)
+    else:
+        path.symlink_to(path.rename(alias))
+    before, mode, killed = path.read_bytes(), path.stat().st_mode, []
+    with pytest.raises(eph.UntrustedRecord, match="nothing was stopped or removed. Recovery: an administrator"):
+        eph.teardown(tmp_path, name, kill_session=killed.append)
+    assert killed == [] and all(p.exists() for p in kept)
+    assert path.read_bytes() == before and path.stat().st_mode == mode
+
+    if unsafe == "mode":
+        path.chmod(0o600)
+    elif unsafe == "hardlink":
+        alias.unlink()
+    else:
+        path.unlink()
+        alias.rename(path)
+    done = eph.teardown(tmp_path, name, kill_session=killed.append)
+    assert done["state"] == eph.DONE and killed == [f"st-{name}"]
+    assert not any(p.exists() for p in kept)
+
+
+@pytest.mark.parametrize("command", ["stop", "spawn"])
+def test_stop_of_an_untrusted_live_record_changes_nothing(store, capsys, monkeypatch, command):
+    root, panes, _ = store
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    (rec,) = eph.records(root)
+    name = rec["name"]
+    path, card = eph.record_path(root, name), root / "crew" / f"{name}.json"
+    path.chmod(0o664)
+    before, card_before = path.read_bytes(), card.read_bytes()
+    steps = []
+    for step in ("run_begin", "finish"):
+        real = getattr(eph, step)
+        monkeypatch.setattr(eph, step, lambda *a, _s=step, _r=real, **k: (steps.append(_s), _r(*a, **k))[1])
+
+    def stop(*extra):
+        if command == "spawn":
+            return _st(root, "--stop", name, *extra)
+        return cli.main(["--root", str(root), "agent", "stop", name, *extra])
+
+    capsys.readouterr()
+    for extra in (["--dry-run"], []):
+        assert stop(*extra) == cli.REFUSED
+        captured = capsys.readouterr()
+        assert "would stop" not in captured.out
+        assert "Recovery: an administrator" in captured.err and str(path) in captured.err
+    assert steps == [] and panes.exists(f"st-{name}")
+    assert path.read_bytes() == before and card.read_bytes() == card_before
+    assert path.stat().st_mode & 0o777 == 0o664
+    assert not FilesEvents(root / "events").pending("boss")
+
+    path.chmod(0o600)
+    assert stop() == cli.OK
+    assert "finish" in steps
+    assert eph.read(root, name)["state"] == eph.DONE
+    assert not card.exists() and not panes.exists(f"st-{name}")
+
+
+def test_reaper_keeps_an_untrusted_ending_job_and_names_the_recovery(store, capsys):
+    root, panes, _ = store
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    (rec,) = eph.records(root)
+    eph.write(root, dict(rec, state=eph.ENDING))
+    name, path = rec["name"], eph.record_path(root, rec["name"])
+    path.chmod(0o664)
+    before = path.read_bytes()
+    capsys.readouterr()
+    args = cli._parse_args(["--root", str(root), "agent", "spawn", "--reap"])
+    assert cli._spawn_reap(args) == cli.CANNOT_TELL
+    captured = capsys.readouterr()
+    assert "Recovery: an administrator" in captured.out + captured.err
+    assert panes.exists(f"st-{name}") and (root / "crew" / f"{name}.json").exists()
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o664])
+@pytest.mark.parametrize("tree", ["own", "own-dirty", "foreign"])
+def test_an_ended_record_alone_never_authorizes_removing_a_folder(tmp_path, monkeypatch, mode, tree):
+    """The mode repair restores no content. The folder's own checks decide, and a
+    clean pushed tree of another agent passed all of them but the name."""
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    state = tmp_path / "st"
+    make = _held_worktree if tree == "own-dirty" else _synced
+    primary, folder = make(tmp_path, "someone-else" if tree == "foreign" else "eph-task-ended")
+    now = time.time()
+    _rec(state, name="eph-task-ended", state=eph.DONE, workspace=str(folder), worktree_of=str(primary),
+         torn_down_at=now - 2 * eph.DIAGNOSIS_RETENTION_S)
+    path = eph.record_path(state, "eph-task-ended")
+    path.chmod(mode)
+    policy, usage = _ample(tmp_path)
+    (receipt,) = eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now)
+    assert folder.exists() == (tree != "own")
+    assert (folder / "target").exists() == (tree == "foreign")
+    assert (f"kept {folder} (not this job's worktree)" in receipt["line"]) == (tree == "foreign")
+    assert not path.stat().st_mode & 0o022
