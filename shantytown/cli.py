@@ -7825,6 +7825,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # still holds the item below unless the caller names it explicitly.
         if fresh_task and comments is None and eph.recent_blocked_end(a.root, req.item, time.time()):
             comments = read_comments()
+        # A headless review is compared with pinned reviews at the PR's head
+        # now, so a review of an older head cannot block the new head's review.
+        # Read outside the ledger lock, and only when some review is pinned.
+        review_head_now = None
+        if (req.job == "review" and req.pr and not req.head
+                and eph.pinned_review_heads(a.root, req.item, req.repo, req.pr)):
+            review_head_now = _spawn_pin_review_head(vars(req))[0]
         _spawn_floor_reap(a, policy)
         with eph.lock(a.root):
             if ticket is not None and not eph.owns_claim(a.root, ticket):
@@ -7859,7 +7866,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     "nothing was launched or queued")
             if req.job == "review" and (dup := eph.review_holders(
                     a.root, req.item, req.repo, req.pr, req.head, ticket=own,
-                    superseded=retry_of)):
+                    superseded=retry_of, current_head=review_head_now)):
                 raise eph.Refused(
                     f"{req.item} already has a review of {req.repo}#{req.pr} at this head: "
                     f"{', '.join(dup)}; nothing was launched or queued")
@@ -8367,7 +8374,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 return rc
         a._job_memory = req.memory_fields()
         a._bound_launch = rec if group else None
-        a._admission_requeues = "terminal_scope" not in rec
+        # Only a direct spawn reports its busy requeue as the one "queued"
+        # outcome; a ticket the drain launched keeps its "refused:" line.
+        a._admission_requeues = ticket is None and "terminal_scope" not in rec
         try:
             rc = _launch(a, card, panes, _runtime(a, panes))
         finally:

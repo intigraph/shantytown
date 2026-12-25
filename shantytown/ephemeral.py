@@ -1224,25 +1224,44 @@ def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
     return held
 
 
+def _same_review(r, item, repo, pr) -> bool:
+    return (r.get("job") == "review" and r.get("item") == item and r.get("repo") == repo
+            and str(r.get("pr")) == str(pr))
+
+
+def pinned_review_heads(root, item: str, repo, pr) -> set[str]:
+    """Heads that live reviews and queued review tickets of this PR are pinned to.
+
+    Read without lock(): it only decides whether a headless request needs the
+    PR's current head before review_holders runs under the lock."""
+    return {r["head"] for r in [*live(root), *tickets(root)]
+            if _same_review(r, item, repo, pr) and r.get("head")}
+
+
 def review_holders(root, item: str, repo, pr, head, *, ticket: str | None = None,
-                   superseded: str | None = None) -> list[str]:
+                   superseded: str | None = None, current_head: str | None = None) -> list[str]:
     """Live review jobs and queued or claimed review tickets for the same
     (item, repo#pr, head) (aegis-1jtb, sattler 2026-11-28: five duplicate review
     tickets queued for one item within two minutes). A new head is a new review
     and does not coalesce. Caller holds lock().
 
     A request without a head reviews whatever head the PR has at launch, and
-    the launch pins that head onto its record. So a headless request or ticket
-    matches a review of the same PR at any head: compared exactly, a queued
-    headless ticket and a live review pinned to the current head both launched
-    (two reviews of one PR head, measured 2026-12-25)."""
+    the launch pins that head onto its record. So a headless request matches a
+    review pinned to `current_head`, the PR's head now: compared exactly, a
+    queued headless ticket and a live review pinned to the current head both
+    launched (two reviews of one PR head, measured 2026-12-25). It does not
+    match a review pinned to an older head, because after the PR moves that
+    review is not this one and the new head still needs its review. With the
+    current head unread, a headless request matches only headless reviews."""
     head = head or None
 
     def same(r):
         theirs = r.get("head") or None
-        return (r.get("job") == "review" and r.get("item") == item and r.get("repo") == repo
-                and str(r.get("pr")) == str(pr)
-                and (head is None or theirs is None or theirs == head))
+        if head is None:
+            matches = theirs is None or (current_head is not None and theirs == current_head)
+        else:
+            matches = theirs is None or theirs == head
+        return _same_review(r, item, repo, pr) and matches
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
             if same(r) and r.get("name") != superseded]
     held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
