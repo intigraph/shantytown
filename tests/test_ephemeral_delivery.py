@@ -928,6 +928,16 @@ def test_a_job_row_that_itself_opens_with_a_bracket_is_not_read_as_a_label():
     assert eph.box_state(screen, job) == eph.PARTIAL
 
 
+def test_a_job_row_opening_with_a_bracket_and_more_job_text_is_not_a_paste_sign():
+    """The `s]` row above refuses on its own merits (nothing follows the bracket),
+    so it cannot show the piece-in-text guard working. Here job text follows: read
+    as a label tail, `s]` would be a paste sign and the box OURS, so Enter would go
+    before the job's last line arrived."""
+    job = "run the list [items] then the rest\nLAST"
+    screen = _wrapped_screen(["run the list [item", "s] then the rest"])
+    assert eph.box_state(screen, job) == eph.PARTIAL
+
+
 def test_delivery_submits_a_job_shown_with_a_label_tail_cut_before_its_count():
     pane = _tail_pane(["PUBLISH FIRST: commit your first focused change, then run focused checks.",
                        "lines]validation on later commits without --focused; each --publish pushes",
