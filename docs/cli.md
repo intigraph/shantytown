@@ -368,13 +368,25 @@ the fleet owner observes idle work before publishing the duty census, without
 claiming work, waking agents, dismissing panels or paging. Unreadable inputs
 leave the last complete count and its original timestamp unchanged. Both remain
 visible after a failed read. Always check the timestamp before using the count.
-A missing observation or one older than 900 seconds means current idle work is
-unknown, even when the last count was zero. The two rolling gauges expire after
-900 seconds. A longer gap also restarts consecutive observations.
+A missing observation or one older than the freshness window means current idle
+work is unknown, even when the last count was zero. The window is two 12 minute
+tend intervals plus a 10 second run allowance, 1450 seconds, so one late or
+incomplete run is not a gap; the exporter publishes it as
+`shantytown_crew_idle_ready_freshness_seconds`. The two rolling gauges expire
+after that window. A longer gap also restarts consecutive observations.
+
+A failed read publishes
+`shantytown_crew_idle_ready_census_failure_timestamp_seconds{stage,reason}`
+with the failure time, until the next complete observation removes it. The
+stage is one of `setup`, `workers`, `anchors`, `continuations`, `leads`, `ready`,
+`admission` or `publish`. The reason is one of `timeout`, `partial`,
+`pane_unknown`, `unreadable`, `malformed`, `invalid` or `error`. The tend log
+line names the same pair, never exception text. The note lives in
+`notify/idle-work-failure.json`, apart from the retained census.
 
 Two gauges cover the 24 hours ending at the idle observation timestamp.
 `shantytown_crew_idle_ready_crew_seconds_24h` sums the earlier idle-ready
-headcount times elapsed seconds between adjacent observations at most 900
+headcount times elapsed seconds between adjacent observations at most 1450
 seconds apart, clipping at the window boundary. This includes rotating agents
 and short episodes. Divide by 60 for observed crew-minutes.
 `shantytown_crew_idle_ready_coverage_seconds_24h` sums those same elapsed

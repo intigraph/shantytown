@@ -22930,8 +22930,15 @@ def _admission_denied_census(a, cfg, reg, panes, runtime, verdict_for):
             IdleFleetAlerter(Path(a.root), reg, panes, runtime,
                              verdict_for=verdict_for).sweep([], census_only=True)
         except Exception as exc:
-            print(f'  admission held, idle census UNKNOWN ({type(exc).__name__})',
-                  file=sys.stderr)
+            # A bounded stage and reason, never exception text: the type name
+            # alone could not tell an unknown pane from a timed-out read.
+            from . import idle_work
+            failure = idle_work.incomplete('setup', exc)
+            print(f'  admission held, idle census UNKNOWN ({failure})', file=sys.stderr)
+            try:
+                idle_work.record_failure(a.root, failure.stage, failure.reason)
+            except OSError:
+                print('  admission held, idle census failure note UNKNOWN', file=sys.stderr)
         with _measure_sweep('stranded-owner-census', enabled=True):
             sweep(a.root, reg, _tracker(a), panes, None, census_only=True)
     except Exception as exc:

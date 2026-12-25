@@ -133,6 +133,10 @@ def haul_hold_reason(root, agent: str) -> str:
     return gaming.read(Path(root)).refusal
 
 
+class PaneUnknown(ValueError):
+    """A strict census could not tell a pane's state; never read as not idle."""
+
+
 def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, strict=False) -> list[str]:
     """IDLE workers st can actually dispatch to — the same idle verdict `st crew`
     shows, gated on the `send` wiring so a dark worker is never counted as free.
@@ -213,7 +217,7 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
             auth_dead=auth_expired(runtime, plain),
             limited=limit_reached(runtime, plain))
         if strict and state == triage_mod.UNSURE:
-            raise ValueError("pane state UNKNOWN")
+            raise PaneUnknown("pane state UNKNOWN")
         if state != triage_mod.IDLE:
             continue
         # AT ITS SESSION CEILING IS NOT FREE (aegis-qviejh). `st crew` already
@@ -228,7 +232,7 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
             continue
         wiring = live_wiring(ag.pane, panes.cmdline)
         if strict and wiring is None:
-            raise ValueError("pane wiring UNKNOWN")
+            raise PaneUnknown("pane wiring UNKNOWN")
         if wiring is None or "send" not in wiring.directions:
             continue                     # dark or unreadable -> not feedable
         out.append(ag.name)
@@ -339,7 +343,7 @@ def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict
             continue
         if strict and (state == triage_mod.UNSURE or
                        (state == triage_mod.IDLE and wiring is None)):
-            raise ValueError("continuation pane UNKNOWN")
+            raise PaneUnknown("continuation pane UNKNOWN")
         if (state == triage_mod.IDLE and wiring is not None
                 and "haul" in wiring.directions):
             out.append(name)
