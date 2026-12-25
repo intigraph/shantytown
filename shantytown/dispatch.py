@@ -314,6 +314,16 @@ class HumanDecision(Blocked):
             "Keep the ASK owned and visible; dispatch executable work instead.")
 
 
+class OperationsRecord(Blocked):
+    """An operations record belongs to its producer, not to crew dispatch."""
+
+    def __init__(self, item_id: str, requested: str):
+        self.item_id, self.requested = item_id, requested
+        Exception.__init__(self,
+            f"{item_id} is an operations record; refusing to serve it to {requested}. "
+            "Its producer closes it; dispatch backlog work instead.")
+
+
 class Closed(Exception):
     """The item is CLOSED, and closed is terminal for the serve path (aegis-vuh33).
 
@@ -650,6 +660,11 @@ class Dispatcher:
         from .ask_visibility import is_ask
         if is_ask(item):
             raise HumanDecision(item_id, agent_name)
+        # An operations record is closed by its producer; serving it would put
+        # a machine record on a plate as if it were backlog work.
+        from .inbox import is_ops_record
+        if is_ops_record(item):
+            raise OperationsRecord(item_id, agent_name)
         # ...AND AN UNMET BLOCKER IS THE SAME REFUSAL (internal-ref). Third
         # variant of the one hole: an item whose `blocks` dependency is open
         # cannot be advanced, and the dispatch path never asked. Only a POSITIVE

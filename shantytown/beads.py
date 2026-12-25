@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import stores
 from .ask_visibility import is_ask
-from .inbox import is_board_message, is_unworkable
+from .inbox import is_board_message, is_ops_record, is_unworkable
 from .protocols import (BLOCKER_KIND_LABELS, WorkItem, blocker_kind,
                         _PLATE_RANK, is_blocked, plate_key)
 
@@ -555,6 +555,8 @@ def plate(tracker: "BeadsTracker", agent: str) -> "WorkItem | None":
         # assigned on the live aegis store today, i.e. sitting on real plates.
         and not is_board_message(x.get("title", ""))
         and not is_ask(x)
+        # Same exclusion as files.plate: an operations record is not work.
+        and not is_ops_record(x)
         # BLOCKED and DEFERRED are not workable, so serving either cycles the
         # agent: it burns a turn discovering that, stops, and the next stop hands
         # it back. Measured 2026-08-02: 16 blocked beads, all 16 assigned, all
