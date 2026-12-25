@@ -553,11 +553,21 @@ unreadable coverage refuses rather than returning a misleading empty match.
 
 The history Stop hook launches a detached, single-agent archive worker and returns
 without waiting for capture or scrub. Both inherited output pipes are disconnected
-from the harness. One nonblocking lock per agent prevents overlapping workers;
-an overlapping stop leaves a mark, and the active worker then runs once more, for all
-stops that came in between. Workers of different agents capture at the same time but
-scrub one after another: each waits for `.scrub.lock` in the raw archive, which the
-kernel releases when its holder ends or is killed. The stop itself never waits for it.
+from the harness. Nonblocking locks prevent overlapping captures and overlapping
+scrubs of one agent. An overlapping stop leaves a mark, and the active worker then
+runs once more, for all stops that came in between. Workers of different agents
+capture at the same time but scrub one after another: each waits for `.scrub.lock` in
+the raw archive, which the kernel releases when its holder ends or is killed. Neither
+the stop nor any capture waits for it, so a stuck scrub does not stop the raw archive.
+
+The wait ends after 1800 seconds, or `ST_HISTORY_SCRUB_WAIT` seconds. The worker then
+writes one line to `hook.log` with the agent, `rc=1` and the time it waited, and the next
+stop tries again. Such lines for several agents mean that one scrub is stuck or that
+many full scrubs are queued, for example after a policy change. No shipped check reads
+these results: `st-history-timer-gate.py` reads only which agents have a line. A scrub
+started by hand does not take `.scrub.lock`; if it stops while it holds the lock of an
+agent's directory, that agent's next scrub waits for it and holds `.scrub.lock` meanwhile.
+
 Completion and failure remain in `hook.log`;
 worker diagnostics go to the private raw archive's `worker.log`. A successful
 launch is not archival acceptance. The worker retains the scrub residual check
