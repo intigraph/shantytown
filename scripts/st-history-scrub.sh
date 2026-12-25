@@ -170,7 +170,8 @@ def strip_results(data):
 # Share the publication guard with raw capture: a full/policy re-scrub must
 # update the relocated derivative rather than replacing its citation symlink.
 sys.path.insert(0, str(pathlib.Path(sys.argv[5]).resolve().parent))
-from history_archive import atomic_write as publish_derivative, destination, make_private
+from history_archive import (atomic_write as publish_derivative, destination, extend,
+                             make_private, read_prefix)
 
 
 def outside_raw(path):
@@ -218,16 +219,12 @@ def residual(data):
     return results + invalid + private_keys + sum(len(p.findall(data)) for _, p in PATS)
 
 
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
 def identity(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
 STATE = {"source": list, "raw_bytes": int, "raw_sha256": str,
-         "clean_bytes": int, "clean_sha256": str, "derivative_sha256": str}
+         "clean_bytes": int, "clean_sha256": str, "derivative": list}
 
 
 def marker_of(dst):
@@ -244,6 +241,14 @@ def read_state(dst):
             or any(type(state.get(k)) is not t for k, t in STATE.items())):
         return None
     return state
+
+
+def proven(dst, state):
+    """True when dst is still the very file that passed the check of `state`."""
+    try:
+        return bool(state) and identity(dst.stat()) == state["derivative"]
+    except OSError:
+        return False
 
 
 @contextmanager
@@ -267,50 +272,108 @@ def scrub(f, dst, full):
     lines only INSIDE one record's string, so it is never cut at a boundary.
     """
     state = None if full else read_state(dst)
+    try:
+        # Only the source decides. A derivative that something else changed is
+        # left for the residual check: repairing it here would hide the finding.
+        if state and state["source"] == identity(f.stat()) and dst.stat().st_size > 0:
+            return None
+    except OSError:
+        state = None
+    # Refuse BEFORE the work. A relocation with public modes was cleaned in full
+    # and refused only at the write, again at every stop, for every relocated
+    # session: that was most of a minute of CPU time per turn.
+    for leaf in (dst, marker_of(dst)):
+        destination(leaf)
+        outside_raw(leaf)
     with f.open("rb") as stream:
         source = identity(os.fstat(stream.fileno()))
-        try:
-            if state and state["source"] == source and dst.stat().st_size > 0:
-                return None
-        except OSError:
-            state = None
+        digest, done = hashlib.sha256(), 0
+        if state:
+            # Capture publishes a grown transcript as a new file, so size and time
+            # cannot tell an append from a rewrite. Hashing costs little beside
+            # parsing, and only a transcript that changed gets here.
+            done = state["raw_bytes"]
+            if not read_prefix(stream, done, digest) or digest.hexdigest() != state["raw_sha256"]:
+                return scrub(f, dst, True)
         data = stream.read()
-    kept, done = b"", 0
-    digest = hashlib.sha256()
-    if state:
-        # Reuse needs proof that both prefixes are unchanged. Size and time cannot
-        # tell an append from a rewrite, and hashing costs little beside parsing.
-        done = state["raw_bytes"]
-        digest.update(memoryview(data)[:done])
-        kept = dst.read_bytes()[:state["clean_bytes"]]
-        if (len(data) < done or digest.hexdigest() != state["raw_sha256"]
-                or sha(kept) != state["clean_sha256"]):
-            kept, done = b"", 0
-            digest = hashlib.sha256()
     # The writer may be in the middle of the last line. It is rendered as a full
     # scrub renders it (a placeholder if it does not parse), but never recorded as
     # done, so the next run cleans it again from its first byte.
-    end = max(data.rfind(b"\n") + 1, done)
+    end = data.rfind(b"\n") + 1
     parts, counts = [], [0, 0, 0, 0]
-    for part in (data[done:end], data[end:]):
+    for part in (data[:end], data[end:]):
         clean, dropped, invalid, keys = strip_results(part)
         clean, n = redact(clean)
         parts.append(clean)
         counts = [a + b for a, b in zip(
             counts, (n + keys, dropped, invalid, clean.count(b"\n")))]
-    digest.update(memoryview(data)[done:end])
-    complete = kept + parts[0]
-    derivative = complete + parts[1]
-    atomic_write(dst, derivative)
+    digest.update(memoryview(data)[:end])
+    added, kept = b"".join(parts), 0
+    if state:
+        kept = state["clean_bytes"]
+        try:
+            clean_digest = extend(dst, kept, state["clean_sha256"], added)
+        except FileNotFoundError:
+            clean_digest = None
+        if clean_digest is None:
+            return scrub(f, dst, True)
+    else:
+        clean_digest = hashlib.sha256()
+        atomic_write(dst, added)
+    clean_digest.update(parts[0])
     # Only bytes that passed the residual check may be vouched for below.
-    dirty = residual(b"".join(parts))
-    record = {"policy": policy} if dirty else {
+    record = {"policy": policy} if residual(added) else {
         "policy": policy, "source": source,
-        "raw_bytes": end, "raw_sha256": digest.hexdigest(),
-        "clean_bytes": len(complete), "clean_sha256": sha(complete),
-        "derivative_sha256": sha(derivative)}
+        "raw_bytes": done + end, "raw_sha256": digest.hexdigest(),
+        "clean_bytes": kept + len(parts[0]), "clean_sha256": clean_digest.hexdigest(),
+        "derivative": identity(dst.stat())}
     atomic_write(marker_of(dst), json.dumps(record).encode())
     return counts
+
+
+VERDICTS = ".scrub-residual.json"
+
+
+def read_verdicts(directory):
+    """Residual counts of files without a usable record, by name and identity."""
+    try:
+        saved = json.loads((directory / VERDICTS).read_bytes())
+        if saved["policy"] == policy and isinstance(saved["files"], dict):
+            return saved["files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {}
+
+
+def check_residual(directory, names):
+    """Count what survived in these derivatives; return (hits, unreadable files).
+
+    A file that its record proves unchanged passed this check when it was written.
+    Any other file, such as a refused relocation, is parsed once and its count
+    kept: parsing them all at every stop cost as much as cleaning them.
+    """
+    known, seen, hits, unread = read_verdicts(directory), {}, 0, 0
+    for name in names:
+        path = directory / name
+        if proven(path, read_state(path)):
+            continue
+        try:
+            entry = known.get(name)
+            if not (isinstance(entry, list) and len(entry) == 2
+                    and entry[0] == identity(path.stat()) and type(entry[1]) is int):
+                with path.open("rb") as stream:
+                    now = identity(os.fstat(stream.fileno()))
+                    entry = [now, residual(stream.read())]
+        except (OSError, RecursionError) as error:
+            unread += 1  # unread is unknown, not clean
+            print(f"FAILED residual check: {error}", file=sys.stderr)
+            continue
+        seen[name] = entry
+        hits += entry[1]
+    if seen != known:
+        atomic_write(directory / VERDICTS,
+                     json.dumps({"policy": policy, "files": seen}).encode())
+    return hits, unread
 
 
 files = redacted = skipped = omitted = malformed = records = failed = repaired = 0
@@ -354,25 +417,27 @@ print(f"scrubbed {files} file(s){scope}, {redacted} credential-shaped "
 #
 # It covers EXACTLY what this run is answerable for. Unscoped, that is the whole
 # derivative — unchanged from before. Scoped, it is that agent's subtree, and it
-# re-reads the SKIPPED files too, so an incremental run still proves the state it
-# leaves behind rather than only the bytes it happened to write. Bytes whose sha256
-# matches the record of an earlier passed check are not parsed again: parsing every
-# session at every stop cost as much as the scrub. Any other byte is. The printed
+# judges the SKIPPED files too, so an incremental run still proves the state it
+# leaves behind rather than only the bytes it happened to write. The printed
 # verdict names its scope: a scoped CLEAN says nothing about anyone else's
 # sessions, and a check that let itself be read as fleet-wide would be worse than
 # no check at all.
 checked = out / only_agent if only_agent else out
 left = 0
+names = {}
 for f in checked.rglob("*.jsonl"):
+    names.setdefault(f.parent, []).append(f.name)
+for directory in sorted(names):
     try:
-        d = f.read_bytes()
-    except OSError as error:
-        failed += 1  # unread is unknown, not clean
+        # The same lock as the writer: an append in progress is not a finding.
+        with exclusive(directory):
+            hits, unread = check_residual(directory, names[directory])
+    except (OSError, ValueError) as error:
+        failed += 1
         print(f"FAILED residual check: {error}", file=sys.stderr)
         continue
-    state = read_state(f)
-    if not state or state["derivative_sha256"] != sha(d):
-        left += residual(d)
+    left += hits
+    failed += unread
 print(f"residual credential-shaped hits or tool/unparseable records in {checked}: {left}")
 sys.exit(2 if left else 1 if failed else 0)
 PY

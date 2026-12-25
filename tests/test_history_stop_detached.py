@@ -1,4 +1,5 @@
 """Stop returns while a scoped archive worker is still active."""
+import fcntl
 import os
 from pathlib import Path
 import shutil
@@ -44,14 +45,24 @@ exit 2
         wait_for(raw / 'started')
         assert not (raw / 'hook.log').exists()  # positive slow-worker control
         # Worker lock remains live after the parent exits; overlapping stops
-        # don't enqueue another expensive rescan.
-        subprocess.run([str(hook), '--worker'], env=env, capture_output=True,
-                       check=True, timeout=1)
+        # don't enqueue an expensive rescan each.
+        for _ in range(3):
+            subprocess.run([str(hook), '--worker'], env=env, capture_output=True,
+                           check=True, timeout=1)
         assert (raw / 'started').read_text().splitlines() == ['--agent tester']
     finally:
         raw.mkdir(exist_ok=True)
         (raw / 'release').touch()
     wait_for(raw / 'hook.log')
+    # Three stops during the run become ONE further run, which sees their records.
+    deadline = time.monotonic() + 4
+    while len((raw / 'hook.log').read_text().splitlines()) < 2:
+        assert time.monotonic() < deadline, 'overlapping stops were dropped'
+        time.sleep(.02)
+    with open(raw / '.stop-worker-tester.lock') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    assert (raw / 'started').read_text().splitlines() == ['--agent tester'] * 2
+    assert not (raw / '.stop-worker-tester.pending').exists()
     assert (raw / 'scrubbed').read_text().strip() == '--agent tester'
     assert 'rc=1' in (raw / 'hook.log').read_text()  # scrub failure remains visible
     assert 'diagnostic' in (raw / 'worker.log').read_text()
