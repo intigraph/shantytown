@@ -6762,8 +6762,19 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             eph.authority(actor, role_of, require_verified=True, recruiter_scope=recruiter_scope,
                           request=proposed, root=a.root, host=cfg.host_name)
         else:
+            fresh = a.ephemeral and not a.retry and workflow is None
             eph.authority(inside or actor, role_of, require_verified=policy.require_verified_identity,
-                          admit=eph.JOB_MANAGERS)
+                          admit=eph.spawn_admit(policy, a.job) if fresh else eph.JOB_MANAGERS)
+            if fresh and actor is not None and role_of(actor) not in eph.JOB_MANAGERS:
+                # The setting admits a role to queue work, not to waive the limits
+                # that then are the only thing holding its jobs back.
+                waived = [flag for flag, value in (
+                    ("--despite-governor", getattr(a, "despite_governor", None)),
+                    ("--despite-host", getattr(a, "despite_host", None)),
+                    ("--memory-max", maximum), ("--memory-swap-max", swap)) if value is not None]
+                if waived:
+                    raise eph.Refused(f"{', '.join(waived)} needs the administrator or a lead; "
+                                      f"{actor} may queue this job without it")
         if a.reap:
             return _spawn_reap(a, dry_run=a.dry_run)
         if getattr(a, "release_slot", None):
@@ -6988,7 +6999,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             eph.validate(req)
             if preflight_overrides:
                 raise eph.Refused("apply refuses preflight overrides")
-            job_apply.require_merged(req, preflight_api)
+            job_apply.require_merged(req, preflight_api, queued=ticket is not None)
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
             info = preflight_api(f"repos/{req.repo}/pulls/{req.pr}")
@@ -7227,8 +7238,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Refuse an unsupported retry before ending the original job.
         if not auto or unattended:
             check_window(req)
-        # An apply can neither queue nor take an override, and may be the fix for the
-        # pressure itself, so host pressure never holds one.
+        # An apply cannot take an override and may be the fix for the pressure
+        # itself, so host pressure never holds one, queued or not.
         host_exempt = req.job == "apply" or bool(preflight_overrides.get("host"))
         if a.retry and not host_exempt:
             if busy := _host_verdict(cfg).refusal:
@@ -7326,6 +7337,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused(
                     f"{req.item} already has a review of {req.repo}#{req.pr} at this head: "
                     f"{', '.join(dup)}; nothing was launched or queued")
+            if req.job == "apply" and (dup := eph.apply_holders(a.root, req, ticket=own)):
+                raise eph.Refused(f"this exact apply is already live or queued: {', '.join(dup)}; "
+                                  "nothing was launched or queued")
             from . import pr_events as pe
             automatic = (getattr(a, "_automatic_pr", False) or (ticket or {}).get("automatic_pr")
                          or (ticket or {}).get("requester") == pool_requester
@@ -7825,8 +7839,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=False,
                                          source_down=True)
+        # Never for an apply: an unverified prompt may still have started it.
         if (not started and not a._startup_delivered and getattr(a, "_startup_unverified", False)
-                and not (ticket or {}).get("submission_retry")
+                and req.job != "apply" and not (ticket or {}).get("submission_retry")
                 and recruitment is None and recruiter_scope is None and not a.retry):
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=True)
@@ -8146,8 +8161,6 @@ def _spawn_item_state(a, item) -> str:
 def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
     """Over cap: queue a ticket instead of refusing. Caller holds the ledger lock."""
     from . import ephemeral as eph
-    if req.job == "apply":
-        raise eph.Refused("apply capacity unavailable; scope cannot be queued for later execution")
     if eph.source_job({"job": req.job, "pr": req.pr, "repo": req.repo}) and req.repo:
         import dataclasses
         shared = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
@@ -10251,8 +10264,9 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         return
     if not eph.claim_queue_notice(a.root, ticket["id"]):
         return
-    if ticket.get("lost"):
-        # No job record exists to carry this failure to the item.
+    if ticket.get("lost") or ticket["job"] == "apply" and not started:
+        # No job record exists to carry this failure to the item. An apply that
+        # waited and was then refused says so there too: the wake can be missed.
         try:
             _spawn_item_comment(a)(ticket["item"], f"Queued {ticket['job']} job {ticket['id']} "
                                    f"failed before it started: {ticket['reason']}. "
@@ -10518,7 +10532,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         argv = ["--root", str(a.root), "agent", "spawn", "--ephemeral",
                 "--job", ticket["job"], "--item", ticket["item"]]
         for flag, key in (("--repo", "repo"), ("--pr", "pr"), ("--checkout", "checkout"),
-                          ("--harness", "harness"), ("--head", "head"), ("--track", "track"),
+                          ("--harness", "harness"),
+                          ("--ref" if ticket["job"] == "apply" else "--head", "head"),
+                          ("--limit", "limit"), ("--tags", "tags"), ("--track", "track"),
                           ("--max-context-k", "max_context_k"),
                           ("--memory-max", "memory_max"), ("--memory-swap-max", "memory_swap_max"),
                           ("--despite-live", "despite_live"),

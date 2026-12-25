@@ -217,6 +217,10 @@ class Ephemeral:
     # to read, edit, test and open a PR. aegis-za4f.3 adds "max_concurrent":
     # live jobs of that type at once; over it a spawn queues like any over-cap.
     limits: dict = field(default_factory=dict)
+    # [ephemeral.spawn_roles]: which crew roles besides the administrator may
+    # queue a job, {"jobs": (...), "apply": (...)}. "jobs" is task, review and
+    # triage. A key left out keeps leads only (ephemeral.spawn_admit).
+    spawn_roles: dict = field(default_factory=dict, kw_only=True)
     # aegis-js1 cause 4: per-repository overrides of the per-job bounds,
     # {"owner/name": {job: {"lifetime_minutes": n, "max_turns": n}}}. quipu's
     # full `just check` outlasts a 40-turn task bound, so four quipu task jobs
@@ -1849,7 +1853,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"spawn_roles", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
@@ -2074,6 +2078,18 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
                                   f"integer >= {floor}, got {value!r}")
         parsed_limits[job] = dict(bounds)
     values["limits"] = parsed_limits
+    from .ephemeral import SPAWN_ROLE_KEYS, SPAWNER_ROLES
+    spawn_roles = tbl.get("spawn_roles", {})
+    if not isinstance(spawn_roles, dict):
+        raise ConfigError(f"{path}: [ephemeral.spawn_roles] must be a table")
+    _refuse_unknown(path, "ephemeral.spawn_roles", spawn_roles, set(SPAWN_ROLE_KEYS))
+    known = ("administrator", *SPAWNER_ROLES)
+    for key, roles in spawn_roles.items():
+        # A misspelt role would admit nobody and read as done.
+        if not isinstance(roles, list) or any(role not in known for role in roles):
+            raise ConfigError(f"{path}: ephemeral.spawn_roles.{key} must be a list of crew roles "
+                              f"({', '.join(known)}), got {roles!r}")
+    values["spawn_roles"] = {key: tuple(roles) for key, roles in spawn_roles.items()}
     repo_limits = tbl.get("repo_limits", {})
     if not isinstance(repo_limits, dict):
         raise ConfigError(f"{path}: [ephemeral.repo_limits] must be a table")
