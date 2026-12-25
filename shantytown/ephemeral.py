@@ -3805,6 +3805,28 @@ identity checks remain gates; this guidance grants no additional permissions.
 """
 
 
+def _directive_read() -> str:
+    """The one safe query for a directive whose name the job already has.
+
+    Jobs that never read the crew process rules put several names in VALUES
+    beside `GRAPH ?g`; the server then read the whole store until its time limit.
+    """
+    from .deployment import deployment_default
+    root = os.environ.get("SHANTY_ROOT")
+    plane = deployment_default(root, "CAMAYOC_PLANE_NS") or "https://camayoc.local/plane/"
+    onto = deployment_default(root, "SHANTY_ONTO_NS")
+    if not re.fullmatch(r"https?://[A-Za-z0-9_./:~-]+", plane):
+        return ""
+    spellings = (f" (<{plane.removesuffix('/plane/')}/mem/mem/directive/...> or <{onto}mem/directive/...>)"
+                 if onto and plane.endswith("/plane/") else "")
+    return ("To read one directive, copy its exact name and send one name per query, "
+            f"with graph set to {plane}crew/declared:\n"
+            "SELECT ?p ?o WHERE { <EXACT-NAME> ?p ?o } LIMIT 60\n"
+            f"0 rows: ask for the other spelling of the name{spellings} in a second query.\n"
+            "Never put a list of names (VALUES) together with GRAPH ?g. "
+            "A 408 is UNKNOWN; do not repeat the same query.\n")
+
+
 _STACK_BOUNDARY_REVIEW = """For Quipu stack repositories, read the target repository's boundary map row in Quipu.
 Compare added artifacts with stackBoundaryOwns and dependencies with stackMayDependOn.
 Read dependency edges as optional so a repository with no allowed dependencies still returns its ownership row.
@@ -4169,7 +4191,7 @@ def prompt(rec: dict) -> str:
         fields = dict(rec, target=target, verdicts="|".join(job_verdicts(rec)),
                       bounds=_bounds_prompt(rec), item_outcome="")
         return (first + _COMMON.format(**fields) + "\n" + read_only_job.job_text(rec)
-                + _item_block(rec) + render_context(rec.get("quipu_context"))
+                + "\n\n" + _directive_read() + _item_block(rec) + render_context(rec.get("quipu_context"))
                 + ("\n\n" + briefing(rec["grant"]) if rec.get("grant") else ""))
     source = (f"Your worktree is a checkout of {rec['repo'] or rec.get('worktree_of')}; edit source there."
               if rec.get("worktree_of") else
@@ -4274,14 +4296,15 @@ The controller posts the verdict. Landing uses the native forge helper, which in
         return (first + metadata + "\n\n" + _SLIM_TASK.format(**fields).strip()
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
                 + read_only_job.brief_block(rec)
-                + "\n\n" + WORKER_READ_GUIDANCE + _SLIM_REPORT.format(**fields) + findings + grant_line)
+                + "\n\n" + WORKER_READ_GUIDANCE + _directive_read() + _SLIM_REPORT.format(**fields) + findings + grant_line)
     from .job_context import render as render_context
     if rec["job"] == "apply":
         return first + _COMMON.format(**fields) + job_prompt.format(**fields) + grant_line
     return (first + (metadata + "\n\n" + common.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + members
             + read_only_job.brief_block(rec)
-            + "\n\n" + WORKER_READ_GUIDANCE + _item_block(rec) + render_context(rec.get("quipu_context"))
+            + "\n\n" + WORKER_READ_GUIDANCE + _directive_read() + _item_block(rec)
+            + render_context(rec.get("quipu_context"))
             + findings + grant_line)
 
 
