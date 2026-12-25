@@ -93,6 +93,7 @@ from dataclasses import dataclass, field
 
 from . import config
 from . import feed_check as feed_mod
+from . import job_first
 from . import stop_event
 from . import triage
 from .events import FilesEvents
@@ -198,6 +199,7 @@ class Inputs:
     pending: list = field(default_factory=list)      # NOT consumed — a read
     free_feedable: list = field(default_factory=list)
     dispatchable: int = 0
+    job_pool: bool = False      # the deployment declares an ephemeral pool
     # Ready, unassigned, claimable — and REFUSED BY THE GOVERNOR's priority floor
     # (aegis-diasw). Not folded into `dispatchable`: the whole defect was that
     # "throttle holding" and "feeder broken" were the same observation, and one
@@ -339,8 +341,11 @@ def decide(inp: Inputs) -> Verdict:
         return Verdict(True,
                        f"{len(inp.free_feedable)} free feedable worker(s) "
                        f"({', '.join(sorted(inp.free_feedable))}) and "
-                       f"{inp.dispatchable} dispatchable item(s). Dispatch, or "
-                       f"say why not.{note}", BY_RULE_ZERO)
+                       f"{inp.dispatchable} dispatchable item(s). "
+                       + (f"Start ephemeral jobs, independent items at the same time "
+                          f"({job_first.command()}); give a worker only lane work or what "
+                          f"no job can do. Or" if inp.job_pool else "Dispatch, or")
+                       + f" say why not.{note}", BY_RULE_ZERO)
 
     startable = inp.p0_startable
     unknown_p0 = inp.p0_unknown_startable
@@ -373,8 +378,11 @@ def decide(inp: Inputs) -> Verdict:
         return Verdict(True,
                        f"{len(startable)} ready P0 item(s) nobody is working on "
                        f"and capacity to start them ({inp.capacity.describe()}). "
-                       f"Top by priority+rank: {top}{more}. Start them — hand "
-                       f"out, spawn, or take your own — or re-rank/defer and "
+                       f"Top by priority+rank: {top}{more}. Start them — "
+                       + (f"a job for each, at the same time ({job_first.command()}); by "
+                          f"hand only what no job can do" if inp.job_pool else
+                          "hand out, spawn, or take your own")
+                       + f" — or re-rank/defer and "
                        f"say why. Blocks once per unchanged plate.{note}"
                        f"{_unknown_note(inp, lead=' ')}",
                        BY_P0_PLATE)
@@ -698,6 +706,7 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
         # the tier while the delegating half kept running.
         return inp
 
+    inp.job_pool = job_first.pool(root)
     # Rule Zero and rank 2a must judge the same board snapshot. Include my
     # plate in Rule Zero's scoped read so rank 2a never needs a second query.
     queue = None

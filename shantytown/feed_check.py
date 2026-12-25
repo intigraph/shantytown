@@ -50,6 +50,7 @@ from .inbox import (OperationClaimRefused, is_deploy_operation, is_anchor, is_de
                     is_ops_record, is_unfeedable)
 from .ask_visibility import is_ask
 from . import handoff_text
+from . import job_first
 
 
 def _root(argv: list[str]) -> Path:
@@ -133,6 +134,10 @@ def haul_hold_reason(root, agent: str) -> str:
     return gaming.read(Path(root)).refusal
 
 
+class PaneUnknown(ValueError):
+    """A strict census could not tell a pane's state; never read as not idle."""
+
+
 def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, strict=False) -> list[str]:
     """IDLE workers st can actually dispatch to — the same idle verdict `st crew`
     shows, gated on the `send` wiring so a dark worker is never counted as free.
@@ -213,7 +218,7 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
             auth_dead=auth_expired(runtime, plain),
             limited=limit_reached(runtime, plain))
         if strict and state == triage_mod.UNSURE:
-            raise ValueError("pane state UNKNOWN")
+            raise PaneUnknown("pane state UNKNOWN")
         if state != triage_mod.IDLE:
             continue
         # AT ITS SESSION CEILING IS NOT FREE (aegis-qviejh). `st crew` already
@@ -228,7 +233,7 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",), *, 
             continue
         wiring = live_wiring(ag.pane, panes.cmdline)
         if strict and wiring is None:
-            raise ValueError("pane wiring UNKNOWN")
+            raise PaneUnknown("pane wiring UNKNOWN")
         if wiring is None or "send" not in wiring.directions:
             continue                     # dark or unreadable -> not feedable
         out.append(ag.name)
@@ -339,7 +344,7 @@ def idle_resumable_codex(reg, panes, runtime, active_beads, root=None, *, strict
             continue
         if strict and (state == triage_mod.UNSURE or
                        (state == triage_mod.IDLE and wiring is None)):
-            raise ValueError("continuation pane UNKNOWN")
+            raise PaneUnknown("continuation pane UNKNOWN")
         if (state == triage_mod.IDLE and wiring is not None
                 and "haul" in wiring.directions):
             out.append(name)
@@ -676,8 +681,15 @@ def held_reason(free: list[str], held: list[tuple[str, str, str]]) -> str:
             f"work is untouched. Nothing here needs doing. Governor says: {why}")
 
 
-def _reason(free: list[str], ready: list[tuple[str, str]]) -> str:
+def _reason(free: list[str], ready: list[tuple[str, str]], *, pool: bool = False) -> str:
     top = "; ".join(f"{bid} {title}"[:70] for bid, title in ready[:3])
+    if pool:
+        return (
+            f"RULE ZERO — do not stop with ready work unstarted. {len(ready)} dispatchable "
+            f"item(s) ready and {len(free)} feedable worker(s) IDLE ({', '.join(free)}). "
+            f"Start ephemeral jobs before you stop, independent items at the same time "
+            f"({job_first.command()}). Give a worker (`st go <item> <worker>`) only what "
+            f"improves its lane or what no job can do. Top ready: {top}.")
     return (
         f"RULE ZERO — do not stop with the fleet idle. {len(free)} feedable "
         f"worker(s) IDLE ({', '.join(free)}) and {len(ready)} dispatchable item(s) "
@@ -1191,7 +1203,8 @@ def main(argv: list[str] | None = None) -> int:
 
         # Both conditions hold, and we are certain: BLOCK, with an actionable
         # reason. This is the only path that prints anything.
-        print(json.dumps({"decision": "block", "reason": _reason(free, ready)}))
+        print(json.dumps({"decision": "block",
+                          "reason": _reason(free, ready, pool=job_first.pool(root))}))
         return 0
     except Exception as exc:
         # FAIL OPEN. Any error — registry, tmux, bd, parse — allows the stop.
@@ -1216,7 +1229,8 @@ if __name__ == "__main__":
 # claim, same handoff line — built here so the two can never drift.
 
 def haul_feed_message(nid: str, title: str, rest: int, headroom: str = "",
-                      repeats: int = 0, advisory: str = "", *, examples=None) -> str:
+                      repeats: int = 0, advisory: str = "", *, examples=None,
+                      jobs: str = "") -> str:
     """The advance instruction: the specific next bead, claimed and named.
 
     The last line is the RELEASE affordance (aegis-tgvtg). The haul re-serves any
@@ -1239,6 +1253,10 @@ def haul_feed_message(nid: str, title: str, rest: int, headroom: str = "",
     And a REPEAT is now visibly a repeat. Being handed the same bead back reads
     as an instruction to continue; it is actually just the re-serve rule, which
     means nothing at all. Saying so where it happens is the whole fix.
+
+    `jobs` is job_first.hint for the agent being fed: "" keeps "execute", and
+    otherwise the item goes to an ephemeral job, with the by-hand task boundary
+    named only as the fallback.
     """
     from .task_order import instruction
     from .tracker_examples import TrackerExamples
@@ -1253,15 +1271,17 @@ def haul_feed_message(nid: str, title: str, rest: int, headroom: str = "",
     # No budget declared -> say nothing about headroom. A caveat with no number
     # behind it is noise to learn to skip.
     authority = f"Yours to work — {headroom}. " if headroom else "Yours to work. "
+    do = "hand it to a job, close" if jobs else "execute, close"
+    begin = _by_hand(jobs, instruction(nid))
     if not examples.argv:
         return ((f"{advisory}\n" if advisory else "")
-                + f"HAUL: {nid} ({t}), execute, close to advance ({rest} more). "
+                + f"HAUL: {nid} ({t}), {do} to advance ({rest} more). "
                 + again + authority + examples.diagnostic + " "
-                + instruction(nid) + handoff_text.deep_context_hint())
+                + begin + handoff_text.deep_context_hint())
     return (
         (f"{advisory}\n" if advisory else "")
-        + f"HAUL: {nid} ({t}) — `{examples.show(nid)}`, execute, close to advance "
-        f"({rest} more). {again}{authority}{instruction(nid)}"
+        + f"HAUL: {nid} ({t}) — `{examples.show(nid)}`, {do} to advance "
+        f"({rest} more). {again}{authority}{begin}"
         f"{handoff_text.deep_context_hint()}\n"
         f"CI/review wait: stay in_progress; record the exact wake on the item. "
         f"External non-CI gate: record a real dependency edge or blocked:external "
@@ -1273,7 +1293,15 @@ def haul_feed_message(nid: str, title: str, rest: int, headroom: str = "",
         f"assignee only re-pools it.) Options: `st ops help haul`.")
 
 
-def haul_resume_message(nid: str, title: str, *, examples=None) -> str:
+def _by_hand(jobs: str, boundary: str) -> str:
+    """The job advice, then the task boundary for the case that stays by hand.
+
+    "Before task work, run ..." straight after a served item reads as the order to
+    begin, so with a pool it is stated as what it is: the by-hand case."""
+    return f"{jobs} If you do it by hand: {boundary}" if jobs else boundary
+
+
+def haul_resume_message(nid: str, title: str, *, examples=None, jobs: str = "") -> str:
     """Keep a Codex worker's active anchor moving across turn boundaries.
 
     Codex allows the stop after every completed model turn.  Without a new block
@@ -1286,18 +1314,24 @@ def haul_resume_message(nid: str, title: str, *, examples=None) -> str:
     from .tracker_examples import TrackerExamples
     examples = examples or TrackerExamples()
     t = (title or "")[:80]
+    begin = _by_hand(jobs, instruction(nid))
     if not examples.argv:
+        go = "Move it on now." if jobs else "Continue it now."
         return (f"HAUL RESUME: {nid} ({t}) is still your active anchor. "
-                f"Continue it now. {examples.diagnostic} {instruction(nid)}")
+                f"{go} {examples.diagnostic} {begin}")
+    go = (f"Move it on now (`{examples.show(nid)}`): give the remaining work to a job, "
+          f"verify the result, and close it" if jobs else
+          f"Continue it now (`{examples.show(nid)}`), execute the remaining work, "
+          f"verify it, and close it")
     return (
-        f"HAUL RESUME: {nid} ({t}) is still your active anchor. Continue it now "
-        f"(`{examples.show(nid)}`), execute the remaining work, verify it, and close it "
+        f"HAUL RESUME: {nid} ({t}) is still your active anchor. {go} "
         f"when done so the haul can advance. CI/review wait: stay in_progress; "
         f"record the exact wake on the item. External non-CI gate: record a real "
         f"dependency edge or blocked:external with the named event. Capacity hold: "
         f"record the existing hold and ask the lead for ready work; do not invent "
         f"a date defer or re-pool it. If it is not yours, clear the assignee. "
-        f"Do not stop merely because the previous model turn ended. {instruction(nid)}")
+        + ("If a job is still working on it, say so on the item and stop. " if jobs else
+           "Do not stop merely because the previous model turn ended. ") + begin)
 
 
 def haul_handoff_message(context_k: float, line_k: float) -> str:

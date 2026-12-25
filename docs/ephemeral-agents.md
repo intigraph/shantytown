@@ -1957,6 +1957,7 @@ disk_path = ""              # absolute path to watch; "" = worktree storage root
 verdict_graph = ""          # registered Quipu graph IRI the records go into
 verdict_signer = ""         # verifier key id; default st-review.<host>
 verdict_key = ""            # default $XDG_STATE_HOME/shantytown/verdict-signer.pk8
+review_only = false         # true: this host reviews but never lands (see "Review-only hosts")
 lane_release = []           # e.g. ["chaski-github-work", "--config", "/etc/chaski/github-routing.yaml"]
 
 [ephemeral.harness_by_job]     # all four break ties in favor of Codex by default
@@ -2216,6 +2217,30 @@ A failed write or unproved read-back returns exit 2. Registration does not
 establish trust: trust-root endorsement remains a separate human-only action,
 and st never writes `trustTier` or a registry amendment. Set `lane_release`
 when chaski's receiver runs.
+
+### Review-only hosts
+
+Some hosts review pull requests but have no verdict graph and no writer token.
+A review job on such a host still counts as the one independent review, and
+another host lands the pull request. Declare this with
+`[ephemeral] review_only = true` and leave `verdict_graph` empty. The two
+settings exclude each other, and the config refuses both at once.
+
+On a review-only host, an APPROVE report:
+
+- ends with the verdict APPROVE and adds the line *Landing is done on the
+  landing host; no auto-merge from here.* to the result and to the PR's
+  verdict comment;
+- writes no signed verdict record and never arms auto-merge or lands, on
+  GitHub or Forgejo. The private summary says that no signed record was
+  written because the host is review-only;
+- records the landing state as `elsewhere` in the job record and sends the
+  result to a lead, who passes it to the landing host.
+
+Without the declaration, an empty `verdict_graph` still counts as a possible
+misconfiguration. The report still says `verdict record not written:
+[ephemeral] verdict_graph is unset` and, when the arm refuses, `auto-merge
+unproved (...)`, so a value that is missing by accident never goes unnoticed.
 
 ## One Shuttle run per job (aegis-za4f.19.1)
 
@@ -2731,8 +2756,58 @@ lines add nothing, and a message carried into a resumed session's transcript
 counts once, in the oldest file that holds it. `usage.counting_version` names
 the counting: `2` is once per message. A record without the field was written by
 the earlier line sum, which counted one message once per block (about 1.4x to
-2.9x on the Mac's job records, median 1.9x). Old records are not rewritten, so a
-reader that compares or sums Claude totals must check the field.
+2.9x on the Mac's job records, median 1.9x). Capture never rewrites an old
+record, so a reader that compares or sums Claude totals must check the field.
+A line naming only the request id counts with the message whose line names
+both ids, in the same file or another file of the job.
+
+The job economics snapshot and `st agent stats --tool-outcomes` read the field
+through `job_usage.counting_version`: an unversioned Claude record is version 1,
+an unversioned Codex record is current (Codex totals were never line sums).
+Version 1 Claude totals are shown apart (`tokens_by_counting`,
+`tokens_earlier_counting`, `usage_by_counting`) and never averaged or summed
+with current ones; one factor cannot convert them.
+The stats `tokens` table records `counting_version` on each row it writes; a
+row written before the column has NULL, the line sum. `st agent stats` sums only
+rows of the current counting: an agent's earlier-counting rows are counted
+beside its totals (`+N earlier-counting rows not summed`) and one note line
+gives their number.
+
+### Recounting earlier records
+
+```bash
+python -m shantytown.job_usage recount --root <shanty root>          # dry run
+python -m shantytown.job_usage recount --root <shanty root> --apply
+```
+
+The command recounts, from their transcripts and with the installed counting,
+every ledger record (hot and archived) of an earlier counting and every stats
+`tokens` row still NULL. Without `--apply` it writes nothing: it prints each
+record's old and new total and the counts per outcome (`--json` for the data).
+With `--apply` a ledger record keeps its first totals under
+`usage.earlier_counting` (with their version and capture time), takes the
+current `counting_version` and the new totals, and gains `recounted_at`; a
+`tokens` row keeps its first totals in `earlier_input_toks` and
+`earlier_output_toks` and keeps its `updated` time. A record or row whose
+transcript is gone is skipped and counted (`no_transcript`), as is a job that no
+longer has every session file its first capture saw (`transcripts_changed`): a
+deleted file would recount low. A recounted record is of the current counting,
+so a second `--apply` changes nothing. Claude Code deletes its transcripts after
+`cleanupPeriodDays` (30 days by default), so a recount must run before then.
+
+Without `--apply` the stats store is opened read-only (SQLite `mode=ro`): no
+journal-mode change, no table created, no column added. A store written before
+the counting columns existed is still counted, and the output names the columns
+`--apply` would add (`columns missing: would add ...`); `--apply` adds them.
+
+Claude transcripts are read from `~/.claude/projects` by default. A host that
+keeps hard links of older transcripts in another folder of the same shape lists
+every folder to read, in order, with `--transcript-root` (repeatable) or
+`SHANTY_CLAUDE_TRANSCRIPT_ROOTS` (`os.pathsep`-separated); either replaces the
+default, so name the projects folder too. Each session is counted once: a
+session file in two folders, by the same inode or the same session id, is read
+from the first. A session found only in a later folder is recounted, not
+`no_transcript`.
 
 ## Job-owned tool profiles and graph context
 
@@ -3174,6 +3249,18 @@ body's SHA256, plus at most the last 16 KiB of the captured pane. Capture errors
 are recorded by exception type; storage errors warn without changing delivery.
 Files are created exclusively with mode 0600; appends reject replaced, linked
 or permissive files. No trace is collected for ordinary crew sends or unsubmitted typing.
+
+**A signed-out Codex.** When a Codex login is dead (for example, a revoked refresh
+token), Codex replaces its composer with its sign-in menu ("1. Sign in with
+ChatGPT … 3. Provide your own API key"). `codex login status` can still say
+"Logged in", because it reads only the saved file. st recognises the menu before it
+types and also during the wait after typing. It never presses Enter on the menu,
+because every option there needs a person. It names the launch failure "Codex is
+signed out on this host" and writes `ephemeral/codex-signed-out.json`. While that
+file stands, admission queues Codex jobs on this host (Claude jobs are not
+affected), instead of typing ~30 s into the menu for every ticket. The hold clears
+by itself once the job's `auth.json` changes, which a new `codex login` does. When
+no auth file was recorded, it clears after 30 minutes.
 
 Aggregate trace retention runs under the existing job-ledger lock in the
 regular ephemeral reaper. `st agent spawn --reap --dry-run` inventories counts
@@ -4216,6 +4303,13 @@ refusal is never retried through recovery. Failed or uncertain attempts retain
 the worktree and an `end_publication` ledger entry with state `unpublished` and
 the reason; successful attempts record `published`, head and PR. Unchanged jobs
 record `no-work`. Interrupted attempts remain unpublished pending inspection.
+The PR preflight reads the candidate (head, branch, live base SHA, files) twice.
+When only the base moved between the reads, because a PR landed on the base
+mid-preflight, it reruns the checks once against the new base and creates the
+PR if that rerun holds. A moved head or branch, or a base that moves again,
+refuses, and `end_publication` records both reads as `candidates` (`first`,
+`final`). A refusal before the create request leaves the branch checkpoint's
+PR absent; only a sent create whose outcome is unverified records `unknown`.
 
 A `done` ending finalizes instead of leaving a WIP draft. The title describes the
 whole PR, not its newest commit. A title and body the job declared with
@@ -4237,7 +4331,16 @@ classes, credentials, digests) to `[redacted]`, re-scans the result, and records
 redacted classes as `redacted` on `end_publication`. A job's own `--publish`
 title and body updates are sanitized the same way. A new PR is created ready
 for review, after the ending pushes the branch at the final head; an existing job PR (including one already published at this head) has
-its body replaced and is marked ready for review, then read back. Its title is
+its body replaced and is marked ready for review, then read back. A body the job
+set on that PR during its run with `--publish --pr-body-file` is kept instead:
+that `--publish` marks the PR in `.work/pr-metadata.json`, and the ending keeps
+the PR's current body and adds the summary under `## Result summary`, preceded
+by the marker line `<!-- st:result-summary -->`. A later ending replaces only the
+section that marker starts, never one inside a fenced code block, so a body that
+quotes the heading or has a report section of its own keeps it. The ending once replaced install notes
+and deployment values a job had written there. A body the job never set is
+replaced as before, and a new PR still opens with the declared body, else the
+summary. Its title is
 replaced only when it is the WIP placeholder or not conventional: a follow-on job
 keeps the title the PR already carries. A job's own `--publish --pr-title` on an
 existing PR obeys the same rule, and replaces a real title only with

@@ -924,6 +924,143 @@ def test_metadata_update_refuses_when_the_head_moved(source, monkeypatch):
     assert writes == []
 
 
+# --- a DONE ending keeps a PR body the job set during its run ---
+
+NOTES = 'Deployment values to set BEFORE install\n\n- set the example value first'
+
+
+def _job_set_body(source, monkeypatch, forge='github', body=NOTES, visibility='public'):
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge, draft=False, title=FEAT,
+                                                   visibility=visibility)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    checkpoint.update_metadata(rec, receipt, None, body, api=api)
+    rec['publication'] = receipt
+    eph.write(root, rec)
+    writes.clear()
+    return root, rec, head, api, writes
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_done_ending_keeps_a_body_the_job_set_and_adds_the_summary(source, monkeypatch, forge):
+    """A job wrote deployment values into its existing PR's body; the DONE
+    ending replaced the whole body with the report summary and they were lost."""
+    root, rec, head, api, writes = _job_set_body(source, monkeypatch, forge)
+    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
+    assert note == 'end publication: published', note
+    want = f'{NOTES}\n\n{checkpoint.SUMMARY_SECTION}\n\n{SUMMARY}'
+    assert writes == [('patch', {'body': want})]
+    assert api(f"repos/{rec['repo']}/pulls/7")['body'] == want
+    assert 'body_kept' in eph.read(root, rec['name'])['publication']
+
+
+def test_kept_body_replaces_an_earlier_summary_section_and_the_item_link():
+    first = checkpoint.kept_body(NOTES + '\n\nBead: project-sample', 'first summary')
+    assert first == f'{NOTES}\n\n{checkpoint.SUMMARY_SECTION}\n\nfirst summary'
+    # A second ending on the same PR replaces its section instead of stacking.
+    assert checkpoint.kept_body(first + '\n\nBead: project-sample', 'second') == (
+        f'{NOTES}\n\n{checkpoint.SUMMARY_SECTION}\n\nsecond')
+    assert checkpoint.kept_body('Bead: project-sample', 'summary') is None
+    assert checkpoint.kept_body('', 'summary') is None
+
+
+QUOTED = (
+    'Install notes.\n\n'
+    'The ending adds a section headed:\n\n'
+    '## Result summary\n\n'
+    'Deployment values to set BEFORE install: A=1.\n\n'
+    '```markdown\n'
+    f'{checkpoint.SUMMARY_MARKER}\n'
+    '## Result summary\n'
+    '```\n\n'
+    '~~~~\n'
+    f'{checkpoint.SUMMARY_MARKER}\n'
+    '~~~\n'
+    '~~~~\n\n'
+    '## Result summary\n\n'
+    'A second report section of the job itself.'
+)
+
+
+def test_kept_body_keeps_the_heading_in_prose_and_a_marker_in_code_blocks():
+    """Cutting at the first '## Result summary' lost the deployment values the
+    job wrote after quoting the heading; only st's own marker line, outside a
+    fenced block, starts the section an ending replaces."""
+    first = checkpoint.kept_body(QUOTED, 'first')
+    assert first == f'{QUOTED}\n\n{checkpoint.SUMMARY_SECTION}\n\nfirst'
+    second = checkpoint.kept_body(first + '\n\nBead: project-sample', 'second')
+    assert second == f'{QUOTED}\n\n{checkpoint.SUMMARY_SECTION}\n\nsecond'
+    # st's section appears once beyond the job's own quoted copy.
+    sec = checkpoint.SUMMARY_SECTION
+    assert second.count(sec) == QUOTED.count(sec) + 1
+
+
+def test_kept_body_without_a_marker_leaves_the_job_body_whole():
+    body = 'Notes.\n\n## Result summary\n\nThe job wrote this one.'
+    assert checkpoint.kept_body(body, 'summary') == (
+        f'{body}\n\n{checkpoint.SUMMARY_SECTION}\n\nsummary')
+
+
+def test_kept_body_cuts_at_the_marker_when_no_fence_hides_it():
+    """The red case: a body whose only marker is st's loses that section."""
+    body = f'Notes.\n\n{checkpoint.SUMMARY_SECTION}\n\nold summary'
+    assert checkpoint.kept_body(body, 'new') == f'Notes.\n\n{checkpoint.SUMMARY_SECTION}\n\nnew'
+    # An unclosed fence hides everything after it, so nothing is cut.
+    open_fence = f'Notes.\n\n```\n{checkpoint.SUMMARY_MARKER}\nold'
+    assert checkpoint.kept_body(open_fence, 'new').startswith(open_fence + '\n\n')
+
+
+def test_kept_body_on_a_private_target_carries_one_item_link(source, monkeypatch):
+    root, rec, head, api, writes = _job_set_body(source, monkeypatch, visibility='private')
+    # The job's own body write on a private target appended the item link.
+    assert api(f"repos/{rec['repo']}/pulls/7")['body'] == NOTES + '\n\nBead: ' + rec['item']
+    receipt = checkpoint.finalize(rec, rec['publication'], FEAT, SUMMARY, api=api)
+    body = api(f"repos/{rec['repo']}/pulls/7")['body']
+    assert receipt['final'] is True and body.startswith(NOTES)
+    assert body.count('Bead: ') == 1 and body.endswith(SUMMARY + '\n\nBead: ' + rec['item'])
+
+
+def test_unchanged_body_on_an_existing_pr_is_still_replaced_by_the_summary(source, monkeypatch):
+    """Without the job's own body write there is nothing of its to keep."""
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    eph.write(root, rec)
+    assert checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY) == (
+        'end publication: published')
+    assert writes == [('patch', {'body': SUMMARY})]
+
+
+def test_a_body_marker_for_another_pr_does_not_keep_this_body(source, monkeypatch):
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
+    checkpoint.record_body_set(rec, 8)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    checkpoint.finalize(rec, receipt, FEAT, SUMMARY, api=api)
+    assert writes == [('patch', {'body': SUMMARY})]
+
+
+def test_a_new_pr_still_opens_with_the_summary_despite_a_body_marker(source):
+    """The marker keeps an existing body; it never stands in for the body a new PR opens with."""
+    _, ws, rec = source
+    (ws / 'module.py').write_text('finished\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    head = git(ws, 'rev-parse', 'HEAD')
+    checkpoint.record_body_set(rec, 7)
+    assert checkpoint.final_metadata(rec, head, SUMMARY) == ('fix(module): finish the change', SUMMARY)
+    # A later declaration keeps the marker, and the marker keeps the declaration.
+    checkpoint.declare_metadata(rec, None, 'Declared body.')
+    assert checkpoint.body_set_on(rec) == 7
+    assert checkpoint.final_metadata(rec, head, SUMMARY)[1] == 'Declared body.'
+
+
+def test_the_body_marker_is_refused_through_a_symlinked_directory(source, tmp_path):
+    _, ws, rec = source
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    (ws / '.work').symlink_to(elsewhere)
+    with pytest.raises(eph.Refused, match='symlink'):
+        checkpoint.record_body_set(rec, 7)
+    assert checkpoint.body_set_on(rec) is None
+
+
 # --- the second publish continues on the job's own draft (aegis-n27d.8.2 P3) ---
 
 def _pending(ws, rec, *, pr=7, branch=None, head, job=None):
@@ -1164,6 +1301,35 @@ def test_failed_pr_write_after_the_done_push_names_the_new_head(source, monkeypa
            'branch_checkpoint': None, 'end_publication': None}
     checkpoint.resume(root, new)
     assert new['resume_branch'] == {'branch': f"wt/{rec['name']}", 'head': b, 'pr': 'unknown'}
+
+
+def test_candidate_refusal_before_any_create_keeps_both_reads_and_no_pr(source, monkeypatch):
+    """The preflight refused before sending a create: the ending records both
+    candidate reads and leaves the PR absent, not UNKNOWN."""
+    root, ws, rec = source
+    _github_origin(ws, rec['repo'], monkeypatch)
+    from shantytown import publication_text
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    (ws / 'module.py').write_text('final\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    first = {'head': 'a' * 40, 'head_ref': f"wt/{rec['name']}", 'base': 'b' * 40,
+             'base_ref': 'main', 'files': ['module.py']}
+    final = {**first, 'head': 'c' * 40}
+
+    def refuse(*a, **k):
+        raise checkpoint.preflight.CandidateChanged(first, final)
+    # The real run() wrapper marks the refusal as sent before any create.
+    monkeypatch.setattr(checkpoint.preflight, '_run', refuse)
+    note = checkpoint.preserve(root, eph.read(root, rec['name']), api=lambda *a, **k: {},
+                               verdict='done', summary='Finished the module change.')
+    ended = eph.read(root, rec['name'])
+    assert note.startswith('end publication: unpublished') and 'PR state UNKNOWN' not in note
+    assert ended['end_publication']['candidates'] == {'first': first, 'final': final}
+    assert ended['branch_checkpoint'].get('pr') is None
 
 
 @pytest.mark.parametrize('bound,url', [

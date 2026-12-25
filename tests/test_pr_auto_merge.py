@@ -610,6 +610,74 @@ def test_report_attempts_auto_merge_even_when_signed_record_is_unproved(store, m
     assert "armed" in summary and problem in summary
 
 
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_review_only_host_approves_and_says_landing_is_elsewhere(store, monkeypatch, capsys, forge):
+    """A declared review-only host: the APPROVE stands, nothing is armed or
+    written, and both the result and the PR comment say where landing is."""
+    from shantytown import config, gate_verdict as gv
+    from test_ephemeral import _attended_review, _st
+    root, job = _attended_review(store, monkeypatch)
+    if forge == "forgejo":
+        eph.write(root, dict(eph.read(root, job["name"]), forge="forgejo"))
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
+        config.Ephemeral(review_only=True), None))
+    bodies = []
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda rec, verdict, head, summary:
+                        bodies.append(cli._public_review_body(rec, verdict, head, summary))
+                        or ("https://example.test/review", "posted"))
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k: pytest.fail("armed"))
+    monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a, **k: pytest.fail("landed"))
+    monkeypatch.setattr(gv, "write", lambda *a, **k: pytest.fail("verdict written"))
+    capsys.readouterr()
+    # The fixture's item/evidence stubs end CANNOT_TELL on their own; what
+    # matters is that no landing or verdict problem is added to them.
+    assert _st(root, "--report", "--verdict", "approve", "--head", HEAD,
+               "--summary", "reviewed") in (cli.OK, cli.CANNOT_TELL)
+    err = capsys.readouterr().err
+    assert "auto-merge" not in err and "verdict" not in err
+    rec = eph.read(root, job["name"])
+    summary = rec["result"]["summary"]
+    assert rec["result"]["verdict"] == "approve"
+    assert cli.REVIEW_ONLY_LANDING in summary and cli.REVIEW_ONLY_LANDING in bodies[0]
+    assert "unproved" not in summary and "verdict_graph is unset" not in summary
+    assert rec["landing"]["state"] == "elsewhere"
+    # Somebody must still land it: the result reaches a lead.
+    assert eph.lifecycle_route(rec) == eph.TO_LEAD
+
+
+def test_unset_verdict_graph_without_the_declaration_still_reports_as_today(store, monkeypatch, capsys):
+    """The control: the same host without review_only keeps today's warnings."""
+    from shantytown import config
+    from test_ephemeral import _attended_review, _st
+    root, job = _attended_review(store, monkeypatch)
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (config.Ephemeral(), None))
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a: ("https://example.test/review", "posted"))
+    def refused(*a, **k):
+        raise eph.Refused("UNKNOWN signed veto state; auto-merge not armed")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", refused)
+    assert _st(root, "--report", "--verdict", "approve", "--head", HEAD,
+               "--summary", "reviewed") == cli.CANNOT_TELL
+    assert "auto-merge unproved (Refused)" in capsys.readouterr().err
+    rec = eph.read(root, job["name"])
+    summary = rec["result"]["summary"]
+    assert rec["result"]["verdict"] == "approve"
+    assert "verdict record not written: [ephemeral] verdict_graph is unset" in summary
+    assert "auto-merge unproved (Refused)" in summary
+    assert cli.REVIEW_ONLY_LANDING not in summary and rec["landing"]["state"] == "unproved"
+
+
+def test_review_only_config_parses_and_excludes_a_verdict_graph(tmp_path):
+    from shantytown import config
+    path = tmp_path / "shantytown.toml"
+    ok = config._ephemeral(path, {"review_only": True})
+    assert ok.review_only and not ok.verdict_graph
+    assert not config._ephemeral(path, {}).review_only
+    with pytest.raises(config.ConfigError, match="excludes"):
+        config._ephemeral(path, {"review_only": True, "verdict_graph": "urn:g"})
+    with pytest.raises(config.ConfigError, match="true or false"):
+        config._ephemeral(path, {"review_only": "yes"})
+
+
 @pytest.mark.parametrize("trust", ["unsigned", "unpinned", "unregistered"])
 @pytest.mark.parametrize("scope", ["current-peer", "old-head", "author"])
 def test_attended_approval_respects_untrusted_current_head_veto(monkeypatch, tmp_path, trust, scope):

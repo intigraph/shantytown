@@ -161,7 +161,7 @@ def _count(value: object) -> int:
 USAGE_COUNTING_VERSION = 2
 
 
-def claude_message_usages(session_path: str | Path) -> dict:
+def claude_message_usages(session_path: str | Path, aliases: dict | None = None) -> dict:
     """One usage dict per API message in a Claude transcript, keyed on message id.
 
     Claude Code writes each content block of a response (thinking, text, every
@@ -172,8 +172,15 @@ def claude_message_usages(session_path: str | Path) -> dict:
     record carries its final output count. Only ``assistant`` lines count:
     ``api-request-blob`` lines replay earlier conversation and must add nothing.
     A line with neither id cannot be matched, so it counts alone, as before.
+
+    One message's lines need not all carry both ids: keyed by message id on one
+    line and only by request id on another, it counted twice. A line carrying
+    both records the request id as an alias of the message id, and a request-id
+    key already stored moves to the message id. ``aliases`` (request id to
+    message id) may be shared across the files of one job; it is filled here.
     Raises OSError for an unreadable file."""
     found: dict = {}
+    aliases = {} if aliases is None else aliases
     with Path(session_path).open(encoding="utf-8", errors="replace") as fh:
         for number, line in enumerate(fh):
             try:
@@ -187,8 +194,13 @@ def claude_message_usages(session_path: str | Path) -> dict:
             kind = record.get("type")
             if kind is not None and kind != "assistant":
                 continue
-            key = message.get("id") or record.get("requestId")
-            key = key if isinstance(key, str) and key else ("line", number)
+            mid, rid = message.get("id"), record.get("requestId")
+            mid = mid if isinstance(mid, str) and mid else None
+            rid = rid if isinstance(rid, str) and rid else None
+            if mid and rid:
+                aliases[rid] = mid
+                found.pop(rid, None)    # an earlier request-id-only line of it
+            key = mid or (aliases.get(rid, rid) if rid else ("line", number))
             found.pop(key, None)        # re-insert: order follows the last record
             found[key] = usage
     return found

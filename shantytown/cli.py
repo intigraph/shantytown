@@ -211,7 +211,7 @@ from . import scaffold
 from . import traits as traits_mod
 from . import triage as triage_mod
 from .deployment import deployment_default, resolve_root, root_note
-from .tmux import PaneNotAgent, PaneSubmissionUnverified
+from .tmux import PaneCodexSignedOut, PaneNotAgent, PaneSubmissionUnverified
 from .dispatch import (Dispatcher, TriageRefused, SendUnverified,
                        DispatchedButUntracked, AlreadyAssigned, Blocked, Closed,
                        HasOpenBlocker,
@@ -4832,6 +4832,8 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
         return "", ""
     policy, cfg = _spawn_verdict_policy(a)
     if not policy.verdict_graph:
+        if getattr(policy, "review_only", False):
+            return "no signed verdict record: this host is review-only ([ephemeral] review_only)", ""
         return "", "verdict record not written: [ephemeral] verdict_graph is unset"
     try:
         gh = gh or _lifecycle_api(rec)
@@ -4895,6 +4897,22 @@ def _public_review_body(rec, verdict, head, summary):
         findings = findings[:20000]
     heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
     return f"{heading} at head {head}\n\n{findings}\n\nIndependent review by st.\n"
+
+
+#: An approve on a review-only host: the review counts, the landing is elsewhere.
+REVIEW_ONLY_LANDING = "Landing is done on the landing host; no auto-merge from here."
+
+
+def _spawn_review_only(a, job):
+    """True when this host declared itself review-only and has no verdict graph.
+
+    An unset verdict_graph alone stays a misconfiguration: a review reported
+    "auto-merge unproved (Refused)" on a host that was meant never to land,
+    which read as a failure, so only the explicit declaration changes that."""
+    if job.get("job") != "review":
+        return False
+    policy, _cfg = _spawn_verdict_policy(a)
+    return bool(getattr(policy, "review_only", False)) and not policy.verdict_graph
 
 
 def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
@@ -6521,6 +6539,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             evidence = a.evidence
             if evidence and job.get("job") == "review" and a.verdict in ("approve", "request-changes"):
                 summary = summary.rstrip() + f"\n\nverdict comment {evidence}"
+            review_only = _spawn_review_only(a, job)
+            if review_only and a.verdict == "approve":
+                # Before the comment is posted, so the PR says it as well.
+                summary = summary.rstrip() + "\n\n" + REVIEW_ONLY_LANDING
             if attended and a.verdict in ("approve", "request-changes") and not evidence:
                 try:
                     evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
@@ -6557,6 +6579,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 cleared, uncleared = _spawn_clear_own_changes(job, a.head)
                 if cleared or uncleared:
                     summary += "\n\n" + "\n".join(cleared + ([uncleared] if uncleared else []))
+            if job.get("job") == "review" and a.verdict == "approve" and review_only:
+                _spawn_record_landing(a.root, me, {"state": "elsewhere", "head": a.head,
+                                                   "receipt": REVIEW_ONLY_LANDING})
+            elif job.get("job") == "review" and a.verdict == "approve":
                 try:
                     if job.get("forge") == "forgejo":
                         from .forge_lifecycle import land
@@ -11898,6 +11924,13 @@ def _agent_foreground(panes, session: str) -> bool | None:
     return fg not in SHELL_COMMANDS
 
 
+def _mark_codex_signed_out(a, job, session: str) -> None:
+    """Hold Codex launches on this host until its auth file changes."""
+    from . import codex_auth
+    codex_auth.mark(a.root, session,
+                    codex_auth.auth_file((job or {}).get("codex_trust_config")))
+
+
 def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
     """Inject unread durable mail into a verified new session, then acknowledge it.
 
@@ -12014,6 +12047,14 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 before = panes.capture(session, history=200, attrs=True,
                                        timeout=min(2, remaining))
                 state = input_state(before)
+                from .codex_auth import signed_out
+                if signed_out(before):
+                    # Without this the wait sees no composer for 60 s, and the
+                    # next ticket meets the same menu. Name it, hold Codex.
+                    _mark_codex_signed_out(a, job, session)
+                    a._startup_failure = ("Codex is signed out on this host (sign-in "
+                                          "screen, no composer); nothing typed")
+                    return False
                 if state not in (INPUT_EMPTY, INPUT_PLACEHOLDER, INPUT_ABSENT):
                     a._startup_failure = "startup composer is not confirmed empty; nothing typed"
                     return False
@@ -12029,6 +12070,10 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
             # aegis-js1 cause 7: observe longer for this launch's end marker;
             # recovery never sends input (codex_start_retry).
             if job is None or harness_mod.name_for(card, root=a.root) != "codex":
+                raise
+            if isinstance(unobserved, PaneCodexSignedOut):
+                # No turn can start behind a sign-in menu; waiting longer
+                # only delays the named failure.
                 raise
             from .codex_start_retry import recover_unobserved_start
             submitted = recover_unobserved_start(
@@ -12057,6 +12102,8 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 if marker in screen:
                     break
     except Exception as e:  # noqa: BLE001 -- keep the pointers as the recovery
+        if job is not None and isinstance(e, PaneCodexSignedOut):
+            _mark_codex_signed_out(a, job, session)
         if job is not None and isinstance(e, PaneSubmissionUnverified):
             from .codex_submission_trace import record_unverified
             record_unverified(a.root, card.name, panes, session,
@@ -22938,8 +22985,15 @@ def _admission_denied_census(a, cfg, reg, panes, runtime, verdict_for):
             IdleFleetAlerter(Path(a.root), reg, panes, runtime,
                              verdict_for=verdict_for).sweep([], census_only=True)
         except Exception as exc:
-            print(f'  admission held, idle census UNKNOWN ({type(exc).__name__})',
-                  file=sys.stderr)
+            # A bounded stage and reason, never exception text: the type name
+            # alone could not tell an unknown pane from a timed-out read.
+            from . import idle_work
+            failure = idle_work.incomplete('setup', exc)
+            print(f'  admission held, idle census UNKNOWN ({failure})', file=sys.stderr)
+            try:
+                idle_work.record_failure(a.root, failure.stage, failure.reason)
+            except OSError:
+                print('  admission held, idle census failure note UNKNOWN', file=sys.stderr)
         with _measure_sweep('stranded-owner-census', enabled=True):
             sweep(a.root, reg, _tracker(a), panes, None, census_only=True)
     except Exception as exc:
