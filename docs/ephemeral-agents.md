@@ -587,14 +587,27 @@ A task job moves its own item, so the board shows the work as it is.
 
 | When | The item |
 |---|---|
-| The job goes live | `in_progress`, assignee is the job |
+| The job goes live | `in_progress`, assignee is the job. An item in review keeps its status and only gets the assignee |
 | It reports `--item-outcome completes` | closed, with the evidence in the closing comment |
 | It reports `--item-outcome waits-for-merge` | `in_review`, with the pull request as external reference. The merge consumer closes it when the pull request lands |
-| It reports `--item-outcome part --missing TEXT` | `open`. The first line of the comment is `Not finished: TEXT` |
-| It makes no statement, reports `blocked` or `failed`, is stopped, or expires | `open`. The first line of the comment says so |
+| It reports `--item-outcome part --missing TEXT` | the status it had before the job, normally `open`. The first line of the comment is `Not finished: TEXT` |
+| It makes no statement, reports `blocked` or `failed`, is stopped, or expires | the status it had before the job. The first line of the comment says so |
 
 Every ending releases the claim and gives the item back to the owner it had
-before the job. A stale claim of an earlier job is not given back.
+before the job. A stale claim of an earlier job is not given back: that item
+returns to `open` without an owner.
+
+**A job changes the item only while the item carries the job's own claim.** st
+reads the assignee from the item at the end, before it looks at the statement. If
+a person or another job has the item, or the claim never landed, the job writes
+its result as a comment. Status, owner and external reference stay as they are,
+so a later merge does not close the item for this job either. An item that is
+already `in_progress` under a person is not claimed at all. If the item cannot be
+read, nothing changes, and `--list` shows it as `UNKNOWN` until a retry can read it.
+
+An item that was in review before the job is still in review after unfinished work,
+and the merge of its earlier pull request can still close it. Move it by hand if
+that merge no longer completes it.
 
 st checks the statement against its own ledger. `completes` with a known pull
 request becomes `waits-for-merge`, unless the verdict is `merged`.
@@ -604,11 +617,17 @@ anything is written, so the job can report again.
 
 st never closes an epic, an item with open children, an item on hold or blocked,
 or an open request for a decision or a signature. It does not put them in review
-either, because the merge would then close them. They return to `open`, and the
-comment names the reason. An item that is `blocked` or `deferred` keeps that
-status: a job neither claims it nor reopens it. If another person takes the item
-over during the job, an unfinished job leaves it with them. While a second task
-job is live on the same item, the first one only releases its own claim.
+either, because the merge would then close them. They return to the status they
+had, and the comment names the reason. An item that is `blocked` or `deferred`
+keeps that status: a job neither claims it nor reopens it. While a second task job
+is live on the same item, the first one closes nothing and hands its claim to the
+second, which settles the item when it ends.
+
+st sees other jobs only in the ledger of its own host. It cannot see that a job on
+a second host works on the same item, and can take that job's claim for a stale
+one. What protects the item there is the revision guard: every write names the
+revision it was decided on, so of two concurrent writes the later one is refused
+and reads the item again. The job that lost its claim then only writes a comment.
 
 These jobs never change the item: review, triage, merge and apply jobs, read-only
 jobs, alert investigations, dream cycles, and bound hauls, which have their own
@@ -692,7 +711,7 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
             (or deadline / budget / dead pane / --stop)
       ─► result: ledger + item comment + stop event (and live wake) to the spawner, else the item assignee, else the administrator
             (a review/merge/triage result stops at ledger + item comment unless it needs a lead's decision)
-      ─► item status: closed, in review or open again, claim released (task jobs)
+      ─► item status: closed, in review or given back, claim released (task jobs)
       ─► teardown: card removed, tmux session killed, worktree removed iff unchanged
 ```
 

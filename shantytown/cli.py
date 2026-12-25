@@ -2466,7 +2466,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--verdict", default=None, metavar="VERDICT")
     sp.add_argument("--item-outcome", choices=("completes", "waits-for-merge", "part"), default=None,
                     help="with --report on a task job: completes closes the item, waits-for-merge puts it "
-                         "in review with the job's pull request, part opens it again (the default)")
+                         "in review with the job's pull request, part gives it back as it was (the default)")
     sp.add_argument("--missing", default=None, metavar="TEXT",
                     help="with --item-outcome part: one line that says what is not done yet")
     sp_sum = sp.add_mutually_exclusive_group()
@@ -5977,9 +5977,10 @@ def _spawn_result_evidence(a):
 def _spawn_item_status(a, name, *, timeout=None, snapshot=None) -> str:
     """Try the job's open item status request once; the tick retries it."""
     from . import job_item_status
-    row = None
-    if type(getattr(snapshot, "revision", None)) is int:
-        row = {key: getattr(snapshot, key, None) for key in ("id", "status", "assignee", "revision")}
+    row, keys = None, ("id", "status", "assignee", "revision")
+    # A row without its owner would claim an item that a person is working on.
+    if type(getattr(snapshot, "revision", None)) is int and all(hasattr(snapshot, k) for k in keys):
+        row = {key: getattr(snapshot, key) for key in keys}
     return job_item_status.attempt(a.root, name, lambda: _tracker(a), acting=_declared_actor,
                                    timeout=timeout, row=row)
 

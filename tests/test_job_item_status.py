@@ -94,8 +94,24 @@ def test_every_ending_releases_the_claim_to_the_previous_owner(tmp_path, board, 
 
 
 def test_a_dead_jobs_stale_claim_is_not_given_back(tmp_path, board):
-    put(board, assignee="eph-task-0000bb")
-    assert run(tmp_path, board)["assignee"] == ""
+    put(board, status="in_progress", assignee="eph-task-0000bb")
+    after = run(tmp_path, board)
+    assert (after["status"], after["assignee"]) == ("open", "")
+
+
+def test_a_claim_over_an_unsettled_ending_still_knows_the_owner(tmp_path, board):
+    put(board, assignee="lea")
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    end(tmp_path, said={"outcome": "completes"})            # its final write is still open
+    other = "eph-task-0000bb"
+    launch(tmp_path, name=other)
+    attempt(tmp_path, board, other)
+    assert attempt(tmp_path, board) == ""                   # late: the item is not its own now
+    assert (row(board)["status"], row(board)["assignee"]) == ("in_progress", other)
+    end(tmp_path, "blocked", name=other)
+    attempt(tmp_path, board, other)
+    assert (row(board)["status"], row(board)["assignee"]) == ("open", "lea")
 
 
 @pytest.mark.parametrize("status", ["blocked", "deferred", "closed"])
@@ -116,18 +132,125 @@ def test_a_hold_set_during_the_job_survives_its_ending(tmp_path, board):
     assert (row(board)["status"], row(board)["assignee"]) == ("blocked", "")
 
 
-def test_a_new_owner_keeps_an_unfinished_item(tmp_path, board):
-    put(board)
+def unchanged(root, board, *args, **kw):
+    """End and settle a job that does not have the item: a comment, and nothing else."""
+    was = row(board)
+    end(root, *args, **kw)
+    assert attempt(root, board) == ""
+    now = row(board)
+    assert len(now["comments"]) == len(was.get("comments", [])) + 1
+    assert last(board).endswith(jis.marker(eph.read(root, NAME)))
+    for key in ("comments", "revision"):
+        was.pop(key, None), now.pop(key)
+    assert now == was                  # status, owner and external reference
+    return last(board)
+
+
+OUTCOMES = pytest.mark.parametrize("verdict, said, fields, first", [
+    ("done", {"outcome": "completes"}, {}, "The job states that every done-line is met."),
+    ("done", {"outcome": "waits-for-merge"}, {"pr": 7}, "The work of the job waits in " + PR),
+    ("done", {"outcome": "part", "missing": "docs"}, {}, "Not finished: docs"),
+    ("done", None, {}, "Not finished: the job did not state"),
+    ("blocked", None, {}, "Not finished: the job reported blocked"),
+])
+
+
+@OUTCOMES
+@pytest.mark.parametrize("owner", ["lea", "eph-task-0000cc", ""])
+def test_an_item_taken_over_during_the_job_gets_only_a_comment(tmp_path, board, owner,
+                                                               verdict, said, fields, first):
+    put(board, assignee="max")
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    board.update("it-1", assignee=owner)
+    text = unchanged(tmp_path, board, verdict, said=said, **fields)
+    assert text.startswith(first)
+    assert f"Item not changed: {owner or 'it does not carry the claim'}" in text
+
+
+def test_the_previous_owner_who_takes_the_item_back_keeps_it(tmp_path, board):
+    put(board, assignee="lea")
     launch(tmp_path)
     attempt(tmp_path, board)
     board.update("it-1", assignee="lea")
-    end(tmp_path)
-    attempt(tmp_path, board)
+    unchanged(tmp_path, board, said={"outcome": "completes"})
     assert (row(board)["status"], row(board)["assignee"]) == ("in_progress", "lea")
 
 
-def test_the_first_of_two_jobs_leaves_the_item_in_progress(tmp_path, board):
+@OUTCOMES
+@pytest.mark.parametrize("now", [{}, {"status": "in_progress", "assignee": "lea"}])
+def test_a_claim_that_never_landed_is_not_the_jobs_claim(tmp_path, board, monkeypatch, now,
+                                                         verdict, said, fields, first):
     put(board)
+    launch(tmp_path)
+    with monkeypatch.context() as down:
+        down.setattr(FilesTracker, "update", lambda *a, **k: 1 / 0)
+        assert "NOT written (claim)" in attempt(tmp_path, board)
+    if now:
+        board.update("it-1", **now)
+    assert unchanged(tmp_path, board, verdict, said=said, **fields).startswith(first)
+
+
+def test_a_claim_that_landed_without_an_answer_is_the_jobs_claim(tmp_path, board, monkeypatch):
+    put(board, assignee="lea")
+    launch(tmp_path)
+    real = FilesTracker.update
+
+    def update(self, item_id, **fields):
+        real(self, item_id, **fields)
+        raise RuntimeError("no answer")
+
+    with monkeypatch.context() as lost:
+        lost.setattr(FilesTracker, "update", update)
+        assert "no answer" in attempt(tmp_path, board)
+    end(tmp_path, said={"outcome": "completes"})
+    assert attempt(tmp_path, board) == ""
+    assert (row(board)["status"], row(board)["assignee"]) == ("closed", "lea")
+
+
+def test_an_unreadable_item_is_unknown_and_not_changed(tmp_path, board, monkeypatch):
+    put(board)
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    before = row(board)
+    end(tmp_path, said={"outcome": "completes"})
+    with monkeypatch.context() as down:
+        down.setattr(jis, "read_row", lambda *a: 1 / 0)
+        assert "item UNKNOWN, nothing changed (ZeroDivisionError" in attempt(tmp_path, board)
+    assert row(board) == before
+    assert attempt(tmp_path, board) == "" and row(board)["status"] == "closed"
+
+
+@pytest.mark.parametrize("said, fields", [(None, {}), ({"outcome": "completes"}, {}),
+                                          ({"outcome": "waits-for-merge"}, {"pr": 7})])
+def test_an_item_a_person_works_on_is_not_claimed(tmp_path, board, said, fields):
+    put(board, status="in_progress", assignee="lea")
+    before = row(board)
+    launch(tmp_path)
+    assert attempt(tmp_path, board) == "" and row(board) == before
+    assert "lea has it" in unchanged(tmp_path, board, said=said, **fields)
+
+
+@pytest.mark.parametrize("status", ["in_review", "awaiting_acceptance"])
+def test_an_item_in_review_keeps_its_status(tmp_path, board, status):
+    put(board, status=status, assignee="lea", external_ref=PR)
+    launch(tmp_path)
+    assert attempt(tmp_path, board) == ""
+    assert (row(board)["status"], row(board)["assignee"]) == (status, NAME)
+    end(tmp_path, "blocked")
+    assert attempt(tmp_path, board) == ""
+    assert (row(board)["status"], row(board)["assignee"]) == (status, "lea")
+
+
+@pytest.mark.parametrize("before", [("open", "lea"), ("hooked", "lea"), ("in_progress", "")])
+def test_a_claim_is_given_back_with_owner_and_status(tmp_path, board, before):
+    put(board, status=before[0], assignee=before[1])
+    after = run(tmp_path, board, "failed", "died")
+    assert (after["status"], after["assignee"]) == before
+
+
+def test_the_first_of_two_jobs_hands_its_claim_to_the_second(tmp_path, board):
+    put(board, assignee="lea")
     launch(tmp_path)
     attempt(tmp_path, board)
     other = "eph-task-0000bb"
@@ -136,11 +259,37 @@ def test_the_first_of_two_jobs_leaves_the_item_in_progress(tmp_path, board):
     assert row(board)["assignee"] == NAME
     end(tmp_path, said=COMPLETES)
     attempt(tmp_path, board)
-    assert (row(board)["status"], row(board)["assignee"]) == ("in_progress", "")
+    assert (row(board)["status"], row(board)["assignee"]) == ("in_progress", other)
     assert last(board).startswith("Not closed: another task job")
     end(tmp_path, name=other, said=COMPLETES)
     attempt(tmp_path, board, other)
-    assert row(board)["status"] == "closed"
+    assert (row(board)["status"], row(board)["assignee"]) == ("closed", "lea")
+
+
+def test_a_second_job_without_a_landed_claim_claims_after_the_first(tmp_path, board):
+    put(board, assignee="lea")
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    other = "eph-task-0000bb"
+    launch(tmp_path, name=other)                  # its claim is still pending
+    end(tmp_path, said=COMPLETES)
+    attempt(tmp_path, board)
+    assert (row(board)["status"], row(board)["assignee"]) == ("open", "lea")
+    assert jis.retry(tmp_path, lambda: board, now=NOW + 70) == []
+    assert (row(board)["status"], row(board)["assignee"]) == ("in_progress", other)
+    end(tmp_path, "blocked", name=other)
+    attempt(tmp_path, board, other)
+    assert (row(board)["status"], row(board)["assignee"]) == ("open", "lea")
+
+
+def test_a_second_job_that_ends_first_changes_nothing(tmp_path, board):
+    put(board)
+    other = "eph-task-0000bb"
+    launch(tmp_path, name=other)
+    attempt(tmp_path, board, other)
+    launch(tmp_path)
+    attempt(tmp_path, board)
+    assert f"{other} has it" in unchanged(tmp_path, board, said=COMPLETES)
 
 
 # --- (b) the statement --------------------------------------------------------
@@ -235,6 +384,7 @@ def test_an_open_child_keeps_the_parent_open_and_a_closed_one_does_not(tmp_path,
     assert "1 open child item" in last(board)
     board.update("it-2", status="closed")
     launch(tmp_path, name="eph-task-0000bb")
+    attempt(tmp_path, board, "eph-task-0000bb")
     end(tmp_path, name="eph-task-0000bb", said=COMPLETES)
     attempt(tmp_path, board, "eph-task-0000bb")
     assert row(board)["status"] == "closed"
@@ -284,9 +434,12 @@ def test_a_failed_tracker_write_is_listed_and_the_tick_repairs_it(tmp_path, boar
     monkeypatch.setattr(cli, "_panes", lambda a: NullPanes())
     launch(tmp_path)
     assert "NOT written (claim)" in attempt(tmp_path, board)
+    down[0] = False
+    assert attempt(tmp_path, board) == ""         # the tick lands the claim
+    down[0] = True
     end(tmp_path, said=COMPLETES)
     assert "tracker unavailable" in attempt(tmp_path, board)
-    assert row(board)["status"] == "open"
+    assert (row(board)["status"], row(board)["assignee"]) == ("in_progress", NAME)
     rec = eph.read(tmp_path, NAME)
     # No other outbox, so only the open status write can keep the record hot.
     eph.write(tmp_path, dict(rec, state=eph.DONE, torn_down_at=NOW, terminal_reconciliation=None))
@@ -309,8 +462,9 @@ def test_a_failed_tracker_write_is_listed_and_the_tick_repairs_it(tmp_path, boar
 def test_the_tick_leaves_a_new_ending_to_its_own_process(tmp_path, board):
     put(board)
     launch(tmp_path)
+    attempt(tmp_path, board)
     end(tmp_path, said=COMPLETES)                 # ended at NOW + 60, never tried inline
-    assert jis.retry(tmp_path, lambda: board, now=NOW + 70) == [] and row(board)["status"] == "open"
+    assert jis.retry(tmp_path, lambda: board, now=NOW + 70) == [] and row(board)["status"] == "in_progress"
     # Its process died before the inline attempt: the tick settles it after the grace.
     assert jis.retry(tmp_path, lambda: board, now=NOW + 1000) == [] and row(board)["status"] == "closed"
 
@@ -393,10 +547,21 @@ def test_the_result_is_routed_to_the_owner_behind_the_claim(tmp_path, board, mon
 
 def test_an_incomplete_launch_read_never_stops_the_launch(tmp_path, board, monkeypatch):
     put(board)
+    put(board, "it-2", assignee="lea", status="in_progress")
     monkeypatch.setattr(cli, "_tracker", lambda a: board)
+    for name, item, holder in ((NAME, "it-1", NAME), ("eph-task-0000bb", "it-2", "lea")):
+        launch(tmp_path, name=name, item=item)
+        partial = types.SimpleNamespace(id=item, status="open", revision=1)      # no assignee
+        assert cli._spawn_item_status(_args(tmp_path), name, snapshot=partial) == ""
+        # The missing owner is read again, never taken for "nobody".
+        assert row(board, item)["assignee"] == holder
+
+
+def test_a_launch_read_that_shows_a_person_is_read_again(tmp_path, board):
+    put(board)                                    # lea gave it back after the launch read
     launch(tmp_path)
-    partial = types.SimpleNamespace(id="it-1", status="open", revision=1)      # no assignee
-    assert cli._spawn_item_status(_args(tmp_path), NAME, snapshot=partial) == ""
+    seen = {"id": "it-1", "status": "in_progress", "assignee": "lea", "revision": 1}
+    assert jis.attempt(tmp_path, NAME, lambda: board, row=seen) == ""
     assert row(board)["assignee"] == NAME
 
 

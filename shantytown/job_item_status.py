@@ -12,7 +12,12 @@ costs a delay, never the transition: st tries once inline and the normal tick
 retries what is left. `st agent spawn --list` shows every request still open.
 
 The job says how it ended (`item_statement`). st never infers completion: without
-a statement the item goes back to `open` and the comment says why.
+a statement the item goes back to what it was and the comment says why.
+
+The item changes only while it carries this job's own claim, read from the item and
+not from the ledger. A job once closed an item that a person had taken over during
+the run, and a claim that never landed looked like nobody had taken it. Whoever
+else has the item, the job writes its result as a comment and changes nothing.
 """
 from __future__ import annotations
 
@@ -24,14 +29,16 @@ import time
 from types import SimpleNamespace
 
 from . import ephemeral as eph
+from .item_status import REVIEW_WAITS
 
 COMPLETES, WAITS, PART = "completes", "waits-for-merge", "part"
 OUTCOMES = (COMPLETES, WAITS, PART)
 MISSING_MAX = 300
 #: A claim replaces only these. Blocked and deferred items are held on purpose:
 #: `in_progress` would erase the hold, and the ending could not put it back.
-CLAIMABLE = ("open", "hooked", "in_progress", "in_review", "awaiting_acceptance")
-HELD = ("blocked", "deferred")
+CLAIMABLE = ("open", "hooked", "in_progress", *REVIEW_WAITS)
+#: What a claim gives back when no person had the item before it.
+UNOWNED = {"status": "open", "assignee": ""}
 #: Inline attempts run inside the job's report command, which its harness may cut
 #: off at 120 s. An expired write is not lost: the tick reads back before it writes.
 INLINE_TIMEOUT_S = 15
@@ -45,6 +52,10 @@ SUCCEEDED = ("done", "merged")
 _PR_REF = re.compile(r"https?://\S+/pulls?/\d+/?|[\w.-]+/[\w.-]+#\d+")
 _HOLD_LABELS = {"hold", "do-not-merge"}
 _DECISION = re.compile(r"(^|[^a-z])(decision|signature)([^a-z]|$)")
+
+
+class Unreadable(RuntimeError):
+    """The item could not be read, so nothing about it may change."""
 
 
 def applies(rec) -> bool:
@@ -86,8 +97,8 @@ def instructions(rec) -> str:
     return (f"Add ONE of these to that same report command. It decides the status of {rec['item']}:\n"
             "  --item-outcome completes          every done-line is met and no pull request is open; st closes the item\n"
             "  --item-outcome waits-for-merge    the work is in your pull request (also one that opens when you report done)\n"
-            "  --item-outcome part --missing '<what is not done yet>'    anything else; the item goes back to open\n"
-            "Without a statement the item goes back to open as unfinished. Never state completes by guess.\n")
+            "  --item-outcome part --missing '<what is not done yet>'    anything else; the item goes back to the status it had\n"
+            "Without a statement the item goes back as unfinished. Never state completes by guess.\n")
 
 
 def request_claim(rec) -> None:
@@ -118,11 +129,13 @@ def owns(rec) -> bool:
     return bool(step) and step.get("state") != "unsupported"
 
 
+def before(rec) -> dict:
+    """The status and owner that this job's claim replaced."""
+    return ((rec.get("item_status") or {}).get("claim") or {}).get("before") or UNOWNED
+
+
 def previous_owner(rec) -> str:
-    """Who held the item before this job; another job's stale claim is nobody."""
-    before = ((rec.get("item_status") or {}).get("claim") or {}).get("before") or {}
-    owner = before.get("assignee") or ""
-    return "" if eph.is_ephemeral_name(owner) else owner
+    return before(rec)["assignee"]
 
 
 def line(rec) -> str:
@@ -213,24 +226,33 @@ def never_close(row):
 
 def marker(rec) -> str:
     """Last comment line. It names the job, so a retry can find a write that landed."""
-    return f"Item status set by st when task job {rec['name']} ended ({rec['result']['verdict']})."
+    return f"Written by st when task job {rec['name']} ended ({rec['result']['verdict']})."
 
 
-def decide(rec, row, *, live=(), launching=()):
-    """The one write that settles this item, or None when there is nothing to write."""
-    name, status, assignee = rec["name"], row["status"], row.get("assignee") or ""
-    mine = assignee == name
-    claim = (rec.get("item_status") or {}).get("claim") or {}
-    taken = claim.get("state") == "done" and not mine and assignee not in ("", previous_owner(rec))
-    fields = {"assignee": previous_owner(rec)} if mine else {}
+def decide(rec, row, *, heir="", busy=False):
+    """The one write that settles this item, or None when there is nothing to write.
+
+    `busy`: another task job works on it. `heir`: the one that takes the claim over."""
+    status, assignee = row["status"], row.get("assignee") or ""
+    mine = assignee == rec["name"]
+    fields = {"assignee": heir or previous_owner(rec)} if mine else {}
     if status in eph.CLOSED_STATUSES:
-        return dict(fields, comment=None) if mine else None
+        return dict(assignee=previous_owner(rec), comment=None) if mine else None
     outcome, missing = stated(rec)
     children, ref = (), pull_request(rec)
     first = f"Not finished: {missing}"
+    if not mine:
+        # Before every outcome. No status and no external reference either: those
+        # are what a later merge would close the item by.
+        if outcome == COMPLETES:
+            first = "The job states that every done-line is met."
+        elif outcome == WAITS:
+            first = f"The work of the job waits in {ref}."
+        first += f"\nItem not changed: {f'{assignee} has it' if assignee else 'it does not carry the claim of this job'}."
+        return dict(comment=_comment(rec, first, ref), children=())
     if outcome != PART:
         why, children = never_close(row)
-        if not why and (live or launching):
+        if not why and busy:
             why = "another task job is still working on it"
         if why:
             # In review would close it on merge, so a merge cannot be promised either.
@@ -243,21 +265,22 @@ def decide(rec, row, *, live=(), launching=()):
         # Another producer's key (a scheduled item's run) is not ours to replace.
         if not row.get("external_ref") or _PR_REF.fullmatch(str(row["external_ref"])):
             fields["external_ref"] = ref
-    elif taken or status in HELD or live:
-        # Someone else owns the item now, or holds it: release only our claim.
-        if not mine:
-            return None
-    else:
-        fields["status"] = "open"
+    elif status == "in_progress" and not heir:
+        # Only what the claim itself wrote. A hold or a review set since then stays.
+        fields["status"] = before(rec)["status"]
     if fields.get("status") == status:
         fields.pop("status")
+    return dict(fields, comment=_comment(rec, first, ref), children=children)
+
+
+def _comment(rec, first, ref):
     body = [first]
     if ref and ref not in first:
         body.append(f"Pull request: {ref}")
     evidence = (rec.get("report_evidence") or {}).get("item")
     if evidence:
         body.append(f"Evidence: {evidence}")
-    return dict(fields, comment="\n".join([*body, marker(rec)]), children=children)
+    return "\n".join([*body, marker(rec)])
 
 
 # --- the writes ---------------------------------------------------------------
@@ -281,12 +304,31 @@ def read_row(tracker, item):
             "revision": row.get("revision", 1), "dependents": children}
 
 
+def _read(tracker, item):
+    try:
+        return read_row(tracker, item)
+    except Exception as error:
+        raise Unreadable(_cause(error)) from error
+
+
 def _others(root, rec):
-    """(live, launching) task jobs that also work this item."""
-    rows = [r for r in eph.live(root) if r["name"] != rec["name"] and r.get("item") == rec["item"]
-            and applies(r) and not r.get("result")]
-    return ([r["name"] for r in rows if r["state"] == eph.LIVE],
-            [r["name"] for r in rows if r["state"] == eph.LAUNCHING])
+    """Records of the live and launching task jobs that also work this item.
+
+    This host's ledger only. A job on a second host is not seen here: there the
+    revision guard refuses the later of two writes, and the re-read shows its claim."""
+    return [r for r in eph.live(root) if r["name"] != rec["name"] and r.get("item") == rec["item"]
+            and applies(r) and not r.get("result") and r["state"] in (eph.LIVE, eph.LAUNCHING)]
+
+
+def _heir(others) -> str:
+    """The live job that found the item claimed, and knows what to give back.
+
+    A job whose own claim is still pending is not one: the tick claims for it."""
+    for r in others:
+        claim = (r.get("item_status") or {}).get("claim") or {}
+        if r["state"] == eph.LIVE and claim.get("state") == "left" and claim.get("before"):
+            return r["name"]
+    return ""
 
 
 def _save(root, name, step, values):
@@ -311,27 +353,53 @@ def _write(tracker, item, revision, fields, comment=None, children=()):
     tracker.update(item, **fields, if_revision=revision)
 
 
+def _not_claimable(root, rec, row, step):
+    """Why this job leaves the item to whoever has it, or ''."""
+    held = row.get("assignee") or ""
+    if held != rec["name"]:
+        step.pop("before", None)      # an earlier attempt that never landed
+    if row["status"] not in CLAIMABLE:
+        return f"status {row['status']} kept"
+    holder = next((r for r in _others(root, rec) if r["name"] == held and r["state"] == eph.LIVE), None)
+    if holder:
+        # That job hands its claim over when it ends, and this one gives it back.
+        step["before"] = dict(before(holder))
+        return "another live task job holds it"
+    if row["status"] == "in_progress" and held and not eph.is_ephemeral_name(held):
+        return f"{held} is working on it"
+    return ""
+
+
 def _claim(root, rec, tracker, step, row=None):
     """Claim against `row`, the launch's own read, or a fresh one.
 
     A launch reads its item once. The revision guard makes that row safe to write
-    from, however long provisioning took; only a refused guard costs a new read."""
+    from, however long provisioning took; a refused guard costs a new read, and so
+    does leaving the item, which writes nothing that could be refused."""
     from .br import UpdateConflict
     name = rec["name"]
     while True:
-        known, row = row is not None, row or read_row(tracker, rec["item"])
+        known, row = row is not None, row or _read(tracker, rec["item"])
         held = row.get("assignee") or ""
-        if row["status"] == "in_progress" and held == name:
+        reason = _not_claimable(root, rec, row, step)
+        if reason and not known:
+            return "left", reason
+        if reason:
+            row = None
+            continue
+        # A review keeps its status: `in_progress` would hide it from its merge.
+        fields = {"assignee": name, **({} if row["status"] in REVIEW_WAITS else {"status": "in_progress"})}
+        if held != name:
+            # Written ahead, so a crash after the write still knows what to give back.
+            # An ended job is nobody to give back to, but its ledger may know the owner.
+            step["before"] = (dict(before(eph.read(root, held) or {})) if eph.is_ephemeral_name(held)
+                              else {"status": row["status"], "assignee": held})
+            _save(root, name, "claim", step)
+        elif all(row.get(key) == value for key, value in fields.items()):
+            step.setdefault("before", dict(UNOWNED))
             return "done", "claimed"
-        if row["status"] not in CLAIMABLE:
-            return "left", f"status {row['status']} kept"
-        if held in _others(root, rec)[0]:
-            return "left", "another live task job holds it"
-        # Written ahead, so a crash after the write still knows whom to give it back to.
-        step["before"] = {"status": row["status"], "assignee": held}
-        _save(root, name, "claim", step)
         try:
-            _write(tracker, rec["item"], row["revision"], {"status": "in_progress", "assignee": name})
+            _write(tracker, rec["item"], row["revision"], fields)
             return "done", "claimed"
         except UpdateConflict:
             if not known:
@@ -346,12 +414,12 @@ def _landed(rec, row):
 
 
 def _settle(root, rec, tracker):
-    row = read_row(tracker, rec["item"])
+    row = _read(tracker, rec["item"])
     if _landed(rec, row):
         # The comment commits with the change, so it proves an unanswered write.
         return "done", f"status {row['status']}"
-    live, launching = _others(root, rec)
-    change = decide(rec, row, live=live, launching=launching)
+    others = _others(root, rec)
+    change = decide(rec, row, heir=_heir(others), busy=bool(others))
     if change is None:
         return "left", f"status {row['status']} kept"
     children, comment = change.pop("children", ()), change.pop("comment")
@@ -365,6 +433,8 @@ def _settle(root, rec, tracker):
 def _cause(error):
     from .br import redact_cause
     from .job_evidence import failure_class
+    if isinstance(error, Unreadable):
+        return f"item UNKNOWN, nothing changed ({error})"
     if isinstance(error, subprocess.TimeoutExpired):
         return failure_class(error)          # its text embeds the whole command
     return f"{type(error).__name__}: {redact_cause(_one_line(error, 2000))[:160]}"
