@@ -1096,10 +1096,20 @@ def review_holders(root, item: str, repo, pr, head, *, ticket: str | None = None
     """Live review jobs and queued or claimed review tickets for the same
     (item, repo#pr, head) (aegis-1jtb, sattler 2026-11-28: five duplicate review
     tickets queued for one item within two minutes). A new head is a new review
-    and does not coalesce. Caller holds lock()."""
+    and does not coalesce. Caller holds lock().
+
+    A request without a head reviews whatever head the PR has at launch, and
+    the launch pins that head onto its record. So a headless request or ticket
+    matches a review of the same PR at any head: compared exactly, a queued
+    headless ticket and a live review pinned to the current head both launched
+    (two reviews of one PR head, measured 2026-12-25)."""
+    head = head or None
+
     def same(r):
+        theirs = r.get("head") or None
         return (r.get("job") == "review" and r.get("item") == item and r.get("repo") == repo
-                and str(r.get("pr")) == str(pr) and (r.get("head") or None) == (head or None))
+                and str(r.get("pr")) == str(pr)
+                and (head is None or theirs is None or theirs == head))
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
             if same(r) and r.get("name") != superseded]
     held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)

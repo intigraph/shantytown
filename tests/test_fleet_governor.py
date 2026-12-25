@@ -336,6 +336,35 @@ def test_busy_reachable_authority_still_refuses(tmp_path, monkeypatch):
     assert not (tmp_path / 'governor' / 'admission.lock').exists()
 
 
+def test_busy_authority_names_which_launch_holds_it(tmp_path, monkeypatch):
+    # 41 of 62 measured busy refusals could not be attributed: the line named
+    # the authority, never the launch holding its lock.
+    import subprocess
+    original = subprocess.Popen
+    monkeypatch.setattr(fg, '_REMOTE_LOCK', fg._REMOTE_LOCK.replace(
+        'time.monotonic() + 10', 'time.monotonic() + 0.2'))
+    monkeypatch.setattr(fg.subprocess, 'Popen',
+                        lambda argv, **kw: original(['/bin/sh', '-c', argv[-1]], **kw))
+    remote, local = tmp_path / 'remote', tmp_path / 'local'
+    peer = HostPeer('desktop', 'user@example.test', str(remote))
+    with fg._local_lock(remote, 'desktop launch eph-review-abc (pid 7)'):
+        with pytest.raises(fg.AdmissionUnavailable) as refused:
+            with fg.admission_lock(local, 'laptop', {'desktop': peer}, owner='desktop',
+                                   holder='laptop launch eph-task-def'):
+                pytest.fail('admitted while the authority was busy')
+    assert str(refused.value).startswith(
+        'account admission authority desktop busy (held by desktop launch eph-review-abc '
+        '(pid 7) for ')
+    # The holder takes its record with it: the next refusal cannot name a stale one.
+    assert (remote / 'governor' / 'admission.lock').read_text() == ''
+
+
+def test_a_lock_file_without_a_holder_says_unknown_not_nothing():
+    assert fg.held_by('') == 'holder UNKNOWN'
+    assert fg.held_by('{"started": 1, "bound": 120}') == 'holder UNKNOWN'
+    assert fg.held_by('{"started": 100, "holder": "h launch x"}', now=130) == 'held by h launch x for 30s'
+
+
 def _owner_helper(monkeypatch, script, root='/remote'):
     import subprocess
     original = subprocess.Popen

@@ -908,15 +908,23 @@ def _say_degraded_admission(a, fleet):
         fleet._admission_said = True
 
 
+def _admission_holder(cfg, what) -> str:
+    """The holder an admission lock records, so a busy refusal elsewhere names
+    which host and which launch holds it, not only the authority's name."""
+    return f"{cfg.host_name or 'local'} {what} (pid {os.getpid()})"
+
+
 def _launch_admission_lock(a, card, cfg):
     from . import fleet_governor as fg
+    holder = _admission_holder(cfg, f"launch {card.name}")
     if _administrator_launch(a, card):
         # Availability must not depend on an unreachable worker-cap authority.
         # A local lock still covers the duplicate-session check and mutation.
-        return fg.admission_lock(a.root, None, {}, local_required=True)
+        return fg.admission_lock(a.root, None, {}, local_required=True, holder=holder)
     return fg.admission_lock(a.root, cfg.host_name, cfg.host_peers,
                              owner=cfg.host_admission_owner,
                              hold_seconds=cfg.host_admission_hold_seconds,
+                             holder=holder,
                              **({'local_required': True} if cfg.accounts else {}))
 
 
@@ -3425,7 +3433,7 @@ def _bounded_cause(exc: BaseException | str, limit: int = 400) -> str:
 _LAUNCH_REFUSAL_LEDGER_MAX = 240
 
 
-def _launch_refused(a, why) -> int:
+def _launch_refused(a, why, *, quiet=False) -> int:
     """Refuse a launch AND record why, so the ledger can name the cause.
 
     Every `return REFUSED` inside _launch_admitted goes through here. Printing to
@@ -3434,9 +3442,11 @@ def _launch_refused(a, why) -> int:
     said "see the spawner's stderr" — gone by the time anyone read the ledger
     (aegis-8et: 13 of 24 delivery failures since #747 carried only that generic
     text, so the trust-surface subcause could not be counted). The stderr line is
-    unchanged; the recorded copy is one line, redacted and bounded.
+    unchanged; the recorded copy is one line, redacted and bounded. `quiet`
+    leaves the line to a caller that reports its own single outcome.
     """
-    print(f"  refused: {why}", file=sys.stderr)
+    if not quiet:
+        print(f"  refused: {why}", file=sys.stderr)
     from .fleet_governor import CapacityWait
     from .provision import SourceUnavailable
     a._capacity_wait = why if isinstance(why, CapacityWait) else None
@@ -7798,11 +7808,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 return rc
         a._job_memory = req.memory_fields()
         a._bound_launch = rec if group else None
+        a._admission_requeues = "terminal_scope" not in rec
         try:
             rc = _launch(a, card, panes, _runtime(a, panes))
         finally:
             a._bound_launch = None
             a._job_memory = None
+            a._admission_requeues = False
         started = rec.get("bound_haul", {}).get("started")
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
         if not started and rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
@@ -7837,7 +7849,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # started and held the item out of recruitment for the 6h backoff.
             why = getattr(a, "_startup_failure", "") or "account admission busy"
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
-                                         why, unverified=False)
+                                         why, unverified=False, admission_busy=True)
         if rc == REFUSED:
             # Name the cause when the launcher recorded one: stderr is gone by
             # the time anyone reads the ledger (aegis-8et).
@@ -7987,7 +7999,7 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
 
 
 def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified,
-                          scope_unsettled=False, source_down=False):
+                          scope_unsettled=False, source_down=False, admission_busy=False):
     from . import ephemeral as eph
     panes = _panes(a)
     name = rec["name"]
@@ -8015,7 +8027,14 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
     eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session),
                  requeue=replacement, session_exists=panes.exists)
     a._ticket_requeued = True
-    print(f"  requeued {replacement['id']}: {req.job} on {req.item} ({why})")
+    if admission_busy and ticket is None:
+        # The one outcome of this spawn: queued, not refused. Its "retry"
+        # advice belongs to the queue now, not to the caller.
+        cause = str(why).split("; retry after the current launch")[0]
+        print(f"  queued {replacement['id']}: {req.job} on {req.item}, not launched yet ({cause}); "
+              "the queue launches it when admission frees. Do not spawn it again.")
+    else:
+        print(f"  requeued {replacement['id']}: {req.job} on {req.item} ({why})")
     if carried := _spawn_carried_overrides(replacement):
         print(f"  requeued {replacement['id']} keeps {carried}")
     eph.account_slot_released(a.root)
@@ -11502,7 +11521,10 @@ def _launch_locked(a, card, panes, runtime, *, dry_run: bool = False,
         # Without a recorded cause the job
         # ended "launch refused (see the spawner's stderr)" and recruit re-picked it.
         a._admission_busy = True        # the queue drain stops here (see _spawn_drain)
-        return _launch_refused(a, str(exc))
+        # A job spawn requeues this launch and says so once. Printing "refused
+        # ... retry" as well read as two outcomes, and a lead's retry of a
+        # launch that was already queued ran the same review twice.
+        return _launch_refused(a, str(exc), quiet=getattr(a, '_admission_requeues', False))
 
 
 def _deliver_job_startup(a, card, panes, session) -> bool:
@@ -19445,7 +19467,8 @@ def _runtime_roll_sweep(a, agents, panes, runtime, log):
         owner = min([cfg.host_name, *peers]) if cfg.host_name else None
     try:
         with fg.admission_lock(a.root, cfg.host_name, peers, owner=owner,
-                               local_required=True) as admission:
+                               local_required=True,
+                               holder=_admission_holder(cfg, "runtime roll")) as admission:
             if admission.unreachable:
                 log("runtime-roll: shared admission owner unreachable; deferred")
                 return []
@@ -23374,7 +23397,8 @@ def _tend_once(a, quiet: bool = False) -> int:
     admin_report = None
     if administrators:
         try:
-            with fg.admission_lock(a.root, None, {}, local_required=True):
+            with fg.admission_lock(a.root, None, {}, local_required=True,
+                                   holder=_admission_holder(cfg, "tend administrators")):
                 admin_report = tender.pass_over(administrators, dry_run=a.dry_run,
                                                 budget_agents=agents)
         except fg.AdmissionUnavailable as exc:
@@ -23392,6 +23416,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         with _held_admission(a, fg.admission_lock(
                 a.root, cfg.host_name, cfg.host_peers, owner=cfg.host_admission_owner,
                 hold_seconds=cfg.host_admission_hold_seconds,
+                holder=_admission_holder(cfg, "tend pass"),
                 **({"local_required": True} if cfg.accounts else {}))) as tend_admission:
             if cfg.host_peers:
                 if hasattr(a, '_account_governor'):

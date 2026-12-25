@@ -860,12 +860,17 @@ Unreadable proceeds, since the guarded merge reads again before it acts.
 One per PR: a merge spawn refuses, naming the holder, when the same repo#PR
 already has a live merge job or a queued or claimed merge ticket. A review
 spawn refuses the same way for the same (item, repo#PR, head); a new head is a
-new review.
+new review. A review requested without `--head` reviews whatever head the PR has
+at launch, so it matches a review of the same PR at any head: a queued headless
+ticket and a live review whose launch pinned the current head are the same
+review.
 
 ## The spawn queue
 
 When another launch holds the account admission lock, the queue keeps the
-item claimed. Each requeue increments `attempts` and updates `last_reason`
+item claimed. A direct spawn refused that way reports one outcome, `queued
+<ticket>: ... not launched yet (...)`, and no `refused` line: the queue launches
+it, and spawning it again would launch the same work twice. Each requeue increments `attempts` and updates `last_reason`
 on the same ticket. It leaves no job record, evidence or result notification
 and starts no six-hour recruitment backoff.
 

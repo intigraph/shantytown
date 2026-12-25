@@ -4027,6 +4027,51 @@ def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeyp
     assert 'account admission busy' in ticket['last_reason']
 
 
+def test_busy_direct_spawn_reports_one_outcome_queued_not_refused(store, monkeypatch, capsys):
+    # A direct spawn refused for busy admission was queued AND printed
+    # "refused ... retry after the current launch". The lead retried, and the
+    # queued ticket launched the same review a second time.
+    from shantytown import fleet_governor
+    root, _, _ = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+
+    def busy(a, lock):
+        raise fleet_governor.AdmissionUnavailable(
+            'account admission authority desktop busy (held by desktop launch eph-task-x '
+            'for 4s); retry after the current launch')
+
+    monkeypatch.setattr(cli, '_launch', cli._launch_locked)
+    monkeypatch.setattr(cli, '_launch_admission_lock', lambda *args: None)
+    monkeypatch.setattr(cli, '_held_admission', busy)
+    capsys.readouterr()
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1') == cli.OK
+    out, err = capsys.readouterr()
+    ticket, = eph.tickets(root)
+    outcomes = [line for line in (out + err).splitlines()
+                if 'refused' in line or 'queued' in line]
+    assert outcomes == [f"  queued {ticket['id']}: task on it-1, not launched yet (account "
+                        "admission authority desktop busy (held by desktop launch eph-task-x "
+                        "for 4s)); the queue launches it when admission frees. "
+                        "Do not spawn it again."]
+    assert 'retry' not in out + err
+
+
+def test_a_headless_review_matches_the_review_its_launch_pinned(tmp_path):
+    # Measured 2026-12-25: a headless review was requeued for busy admission
+    # while a retried headless review launched and pinned head h1. Compared
+    # exactly, None != h1, so the queued ticket launched a second review of h1.
+    live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head="h1",
+                head_pin="pinned from the open PR at launch", state=eph.LIVE)
+    _merge_ticket(tmp_path, "q-00000000000b", job="review", item="it-9", pr=9, head=None)
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, ticket="q-00000000000b") == [
+        f"{live['name']} (live)"]
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == [
+        f"{live['name']} (live)", "q-00000000000b (queued ticket)"]
+    # An explicit new head is still a new review of a pinned one.
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h2") == ["q-00000000000b (queued ticket)"]
+
+
 def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
     from shantytown import job_evidence
     root, panes, launched = store

@@ -80,12 +80,39 @@ class Admission:
 
 
 
+_HOLDER_MAX = 160
+
+
+def _holder_text(holder, host):
+    """Who takes the lock, as one bounded printable line. A refusal that could
+    not say who held the lock left 41 of 62 measured refusals unattributable."""
+    text = holder if isinstance(holder, str) and holder.strip() else f'{host or "local"} pid {os.getpid()}'
+    text = ''.join(c if c.isprintable() else ' ' for c in text).strip()
+    return text[:_HOLDER_MAX]
+
+
+def held_by(raw, now=None):
+    """'held by X for Ns' from a lock file's JSON, or 'holder UNKNOWN'."""
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get('holder'), str):
+        return 'holder UNKNOWN'
+    who = _holder_text(data['holder'], None)
+    started = data.get('started')
+    if isinstance(started, (int, float)) and not isinstance(started, bool) and math.isfinite(started):
+        age = max(0, int((time.time() if now is None else now) - started))
+        return f'held by {who} for {age}s'
+    return f'held by {who}'
+
+
 @contextmanager
-def _local_lock(root):
+def _local_lock(root, holder=None):
     import fcntl
     path = Path(root) / 'governor' / 'admission.lock'
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('a') as handle:
+    with path.open('a+') as handle:
         deadline = time.monotonic() + 10
         while True:
             try:
@@ -93,11 +120,21 @@ def _local_lock(root):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise AdmissionUnavailable('account admission busy; retry after the current launch')
+                    handle.seek(0)
+                    raise AdmissionUnavailable(
+                        f'account admission busy ({held_by(handle.read(_LOCK_LINE_MAX))}); '
+                        'retry after the current launch')
                 time.sleep(.05)
         try:
+            handle.seek(0)
+            handle.truncate()
+            json.dump(dict(started=time.time(), holder=_holder_text(holder, None)), handle)
+            handle.flush()
             yield
         finally:
+            handle.seek(0)
+            handle.truncate()
+            handle.flush()
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
@@ -112,13 +149,16 @@ with p.open('a+') as f:
             break
         except BlockingIOError:
             if time.monotonic() >= deadline:
+                f.seek(0)
+                print('holder ' + f.read(65536).replace('\\n', ' '), flush=True)
                 sys.exit(2)
             time.sleep(.05)
     hold = float(sys.argv[2])
     deadline = time.monotonic() + hold
     f.seek(0)
     f.truncate()
-    json.dump(dict(started=time.time(), bound=hold), f)
+    json.dump(dict(started=time.time(), bound=hold,
+                   holder=sys.argv[3] if len(sys.argv) > 3 else None), f)
     f.flush()
     print('locked', flush=True)
     ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - time.monotonic()))
@@ -140,9 +180,10 @@ REMOTE_LOCK_BUSY_GRACE_S = 12
 _LOCK_LINE_MAX = 64 * 1024
 
 
-def _await_locked(process, timeout):
+def _await_locked(process, timeout, seen=None):
     """True once the helper prints a `locked` line, tolerating shell noise
-    (login banners, rc output) before it. False on EOF, timeout or a flood."""
+    (login banners, rc output) before it. False on EOF, timeout or a flood.
+    Other complete lines go to `seen`, where a BUSY helper names the holder."""
     fd = process.stdout.fileno()
     deadline = time.monotonic() + timeout
     pending = b''
@@ -158,6 +199,8 @@ def _await_locked(process, timeout):
             return False
         lines = (pending + chunk).split(b'\n')
         pending = lines.pop()
+        if seen is not None:
+            seen.extend(lines)
         if any(line.rstrip(b'\r') == b'locked' for line in lines):
             return process.poll() is None
         if len(pending) > _LOCK_LINE_MAX:
@@ -165,7 +208,8 @@ def _await_locked(process, timeout):
 
 
 @contextmanager
-def admission_lock(root, host, peers, *, owner=None, local_required=False, hold_seconds=REMOTE_LOCK_HOLD_S):
+def admission_lock(root, host, peers, *, owner=None, local_required=False, hold_seconds=REMOTE_LOCK_HOLD_S,
+                   holder=None):
     """Serialize census-to-launch, preferring the configured owner's lock.
 
     With a reachable `[host] admission_owner`, every host serializes on that
@@ -177,7 +221,8 @@ def admission_lock(root, host, peers, *, owner=None, local_required=False, hold_
     without depending on another host running `st`.
 
     A BUSY owner (reachable, lock held by another launch) still refuses: that
-    is real contention, not an outage. Yields an `Admission`.
+    is real contention, not an outage. The refusal names the holder the lock
+    file records (`holder`: which host and launch takes it). Yields an `Admission`.
     This is coordination for a trusted fleet, not a consensus service.
     """
     if not peers:
@@ -186,7 +231,7 @@ def admission_lock(root, host, peers, *, owner=None, local_required=False, hold_
         if not local_required:
             yield Admission(owner=owner)
             return
-        with _local_lock(root):
+        with _local_lock(root, _holder_text(holder, host)):
             yield Admission(lock_host=host or 'local', owner=host or 'local')
         return
     if not host or host in peers:
@@ -194,14 +239,15 @@ def admission_lock(root, host, peers, *, owner=None, local_required=False, hold_
     if owner is not None and owner not in {host, *peers}:
         raise AdmissionUnavailable('account admission authority is not a declared host')
     if owner is None or owner == host:
-        with _local_lock(root):
+        with _local_lock(root, _holder_text(holder, host)):
             yield Admission(lock_host=host, owner=owner)
         return
     if (isinstance(hold_seconds, bool) or not isinstance(hold_seconds, (int, float))
             or not math.isfinite(hold_seconds) or hold_seconds <= 0):
         raise AdmissionUnavailable('admission hold must be a positive finite number of seconds')
     peer = peers[owner]
-    command = 'python3 -u -c ' + shlex.quote(_REMOTE_LOCK) + ' ' + shlex.quote(peer.root) + ' ' + shlex.quote(str(hold_seconds))
+    command = ('python3 -u -c ' + shlex.quote(_REMOTE_LOCK) + ' ' + shlex.quote(peer.root) + ' '
+               + shlex.quote(str(hold_seconds)) + ' ' + shlex.quote(_holder_text(holder, host)))
     deadline = time.monotonic() + hold_seconds
     process = None
     try:
@@ -212,7 +258,8 @@ def admission_lock(root, host, peers, *, owner=None, local_required=False, hold_
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         process = None
-    locked = process is not None and _await_locked(process, REMOTE_LOCK_READY_S)
+    seen = []
+    locked = process is not None and _await_locked(process, REMOTE_LOCK_READY_S, seen)
     if locked:
         try:
             admission = Admission(lock_host=owner, owner=owner, process=process, deadline=deadline)
@@ -225,20 +272,23 @@ def admission_lock(root, host, peers, *, owner=None, local_required=False, hold_
     if process is not None:
         # Let a helper that is still waiting on the owner's lock reach its own
         # deadline: exit BUSY means the owner is up and another launch holds it.
-        _release(process, grace=REMOTE_LOCK_BUSY_GRACE_S)
+        seen.extend(_release(process, grace=REMOTE_LOCK_BUSY_GRACE_S).split(b'\n'))
         if process.returncode == REMOTE_LOCK_EXPIRED:
             raise AdmissionUnavailable('admission lost: refuse this launch')
         busy = process.returncode == REMOTE_LOCK_BUSY
     if busy:
-        raise AdmissionUnavailable(f'account admission authority {owner} busy; '
+        raw = next((line[len(b'holder '):].decode('utf-8', 'replace') for line in seen
+                    if line.startswith(b'holder ')), None)
+        raise AdmissionUnavailable(f'account admission authority {owner} busy ({held_by(raw)}); '
                                    'retry after the current launch')
     # Transport failure, a hung connection, or no working lock helper on the
     # owner: the owner is out of reach. Degrade to this host's own lock.
-    with _local_lock(root):
+    with _local_lock(root, _holder_text(holder, host)):
         yield Admission(lock_host=host, owner=owner, unreachable=owner)
 
 
 def _release(process, grace=3):
+    """End the helper; returns what it printed after the caller stopped reading."""
     try:
         process.stdin.close()
     except OSError:
@@ -248,7 +298,12 @@ def _release(process, grace=3):
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
+    try:
+        rest = process.stdout.read(_LOCK_LINE_MAX) or b''
+    except (OSError, ValueError):
+        rest = b''
     process.stdout.close()
+    return rest
 
 
 def _age_text(seconds):
