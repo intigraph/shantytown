@@ -22799,8 +22799,13 @@ def _cmd_tend(a) -> int:
         time.sleep(loop)
 
 
-def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
-    """One census, with any forge credential held only while it is read."""
+def _crew_velocity(a, cfg, agents, panes, governors, verdicts, *, read_only=False,
+                   budget=None, on_failure=None) -> str:
+    """One census, with any forge credential held only while it is read.
+
+    `read_only` withholds the stale-ready close whatever `[velocity]
+    close_stale` says, so the census writes nothing to the tracker.
+    """
     from contextlib import ExitStack
     from tempfile import TemporaryDirectory
     from . import forge_lifecycle, velocity_forge as vf
@@ -22814,9 +22819,10 @@ def _crew_velocity(a, cfg, agents, panes, governors, verdicts) -> str:
                 home = held.enter_context(TemporaryDirectory(prefix='shantytown-credentials-'))
                 env = _spawn_forge_env(cfg, rows, home)
             return forge_lifecycle.api({"forge": "forgejo"}, None, environ=env)
-        budget = vf.Budget()
+        budget = budget or vf.Budget()
         return _crew_velocity_census(a, cfg, agents, panes, governors, verdicts,
-                                     vf.forges(forgejo_api, budget), budget)
+                                     vf.forges(forgejo_api, budget), budget,
+                                     read_only=read_only, on_failure=on_failure)
 
 
 def _velocity_links(records, forge_by_repo) -> dict:
@@ -22849,7 +22855,8 @@ def _velocity_links(records, forge_by_repo) -> dict:
     return links
 
 
-def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, budget) -> str:
+def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, budget, *,
+                          read_only=False, on_failure=None) -> str:
     """Bind the velocity census sources to this pass's own readings.
 
     Stale-ready closure is off unless `[velocity] close_stale` is set, and even
@@ -22947,7 +22954,8 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
             "children": list(item.closed_children),
         }
 
-    closer = getattr(tracker, "fenced_close", None) if cfg.velocity_close_stale else None
+    closer = (getattr(tracker, "fenced_close", None)
+              if cfg.velocity_close_stale and not read_only else None)
 
     def stale(rows):
         candidates = [r["id"] for r in rows if r.get("id") in links]
@@ -22987,7 +22995,8 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
                          repos=lambda: forges.inventory(cfg.velocity_repos), stale=stale,
                          check_budget=budget.timeout)
     return "crew velocity: " + cv.tend_callback(root, Path(cfg.velocity_census), sources,
-                                                writer=cfg.velocity_writer or None)
+                                                writer=cfg.velocity_writer or None,
+                                                on_failure=on_failure)
 
 
 def _code_fingerprint(pkg=None) -> str | None:
@@ -23010,8 +23019,42 @@ from .tend_read_reuse import scoped_pass as _tend_read_scope
 from .sweep_rotation import measure as _measure_sweep
 
 
-def _admission_denied_census(a, cfg, reg, panes, runtime, verdict_for):
-    """A busy launch lock must not also block the fleet owner's observations."""
+# The held pass has already been refused its launch, so these reads delay no
+# launch; the budget bounds how long they keep the unit running. It is the
+# normal pass's census budget: a smaller one would make every held census
+# partial on a fleet whose complete reads take a minute.
+HELD_VELOCITY_BUDGET_S = 90
+
+
+def _admission_denied_census(a, cfg, reg, panes, runtime, verdict_for, velocity=None):
+    """A busy launch lock must not also block the fleet owner's observations.
+
+    `velocity` runs one read-only crew velocity census AFTER the duty census
+    has decided this pass's result. Its failure is reported, never returned.
+    """
+    rc = _admission_denied_duties(a, cfg, reg, panes, runtime, verdict_for)
+    if velocity is not None and cfg.velocity_census and not a.dry_run and runs_fleet_sweeps(cfg):
+        _admission_held_velocity(velocity)
+    return rc
+
+
+def _admission_held_velocity(velocity):
+    """A held pass otherwise publishes no velocity, and the consumer expires it."""
+    from . import crew_velocity as cv, velocity_forge as vf
+    failed = []
+    try:
+        with _measure_sweep('crew-velocity-census', enabled=True):
+            velocity(read_only=True, budget=vf.Budget(HELD_VELOCITY_BUDGET_S),
+                     on_failure=failed.append)
+    except Exception as exc:  # noqa: BLE001 — the launch decision is already made
+        failed.append(cv.failure('setup', exc))
+    if failed:
+        print(f'  admission held, velocity census PARTIAL ({failed[-1]})', file=sys.stderr)
+    else:
+        print('  admission held, read-only velocity census published', file=sys.stderr)
+
+
+def _admission_denied_duties(a, cfg, reg, panes, runtime, verdict_for):
     if a.dry_run or not runs_fleet_sweeps(cfg):
         return CANNOT_TELL
     from .stranded_adapter import mode, sweep
@@ -23413,7 +23456,8 @@ def _tend_once(a, quiet: bool = False) -> int:
                                                 budget_agents=agents)
         except fg.AdmissionUnavailable as exc:
             print('  held: administrator launch serialization: ' + str(exc), file=sys.stderr)
-            return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict)
+            return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict,
+                                            lambda **k: _crew_velocity(a, cfg, agents, panes, governors, verdicts, **k))
     # EPHEMERAL CARDS ARE NEVER RESPAWNED (aegis-c01c.2). A dead or expired
     # ephemeral agent is REAPED instead: its result is reported to the
     # administrator and it is torn down. Respawning one is exactly how a spawned
@@ -23442,7 +23486,8 @@ def _tend_once(a, quiet: bool = False) -> int:
         print('  held: ' + str(exc), file=sys.stderr)
         if admin_report is not None:
             print(admin_report.render())
-        return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict)
+        return _admission_denied_census(a, cfg, reg, panes, runtime, _card_verdict,
+                                        lambda **k: _crew_velocity(a, cfg, agents, panes, governors, verdicts, **k))
     if admin_report is not None:
         rep.findings = admin_report.findings + rep.findings
     if a.dry_run:
