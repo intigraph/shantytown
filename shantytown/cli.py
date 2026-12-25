@@ -211,7 +211,7 @@ from . import scaffold
 from . import traits as traits_mod
 from . import triage as triage_mod
 from .deployment import deployment_default, resolve_root, root_note
-from .tmux import PaneNotAgent, PaneSubmissionUnverified
+from .tmux import PaneCodexSignedOut, PaneNotAgent, PaneSubmissionUnverified
 from .dispatch import (Dispatcher, TriageRefused, SendUnverified,
                        DispatchedButUntracked, AlreadyAssigned, Blocked, Closed,
                        HasOpenBlocker,
@@ -11924,6 +11924,13 @@ def _agent_foreground(panes, session: str) -> bool | None:
     return fg not in SHELL_COMMANDS
 
 
+def _mark_codex_signed_out(a, job, session: str) -> None:
+    """Hold Codex launches on this host until its auth file changes."""
+    from . import codex_auth
+    codex_auth.mark(a.root, session,
+                    codex_auth.auth_file((job or {}).get("codex_trust_config")))
+
+
 def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
     """Inject unread durable mail into a verified new session, then acknowledge it.
 
@@ -12040,6 +12047,14 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 before = panes.capture(session, history=200, attrs=True,
                                        timeout=min(2, remaining))
                 state = input_state(before)
+                from .codex_auth import signed_out
+                if signed_out(before):
+                    # Without this the wait sees no composer for 60 s, and the
+                    # next ticket meets the same menu. Name it, hold Codex.
+                    _mark_codex_signed_out(a, job, session)
+                    a._startup_failure = ("Codex is signed out on this host (sign-in "
+                                          "screen, no composer); nothing typed")
+                    return False
                 if state not in (INPUT_EMPTY, INPUT_PLACEHOLDER, INPUT_ABSENT):
                     a._startup_failure = "startup composer is not confirmed empty; nothing typed"
                     return False
@@ -12055,6 +12070,10 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
             # aegis-js1 cause 7: observe longer for this launch's end marker;
             # recovery never sends input (codex_start_retry).
             if job is None or harness_mod.name_for(card, root=a.root) != "codex":
+                raise
+            if isinstance(unobserved, PaneCodexSignedOut):
+                # No turn can start behind a sign-in menu; waiting longer
+                # only delays the named failure.
                 raise
             from .codex_start_retry import recover_unobserved_start
             submitted = recover_unobserved_start(
@@ -12083,6 +12102,8 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 if marker in screen:
                     break
     except Exception as e:  # noqa: BLE001 -- keep the pointers as the recovery
+        if job is not None and isinstance(e, PaneCodexSignedOut):
+            _mark_codex_signed_out(a, job, session)
         if job is not None and isinstance(e, PaneSubmissionUnverified):
             from .codex_submission_trace import record_unverified
             record_unverified(a.root, card.name, panes, session,
