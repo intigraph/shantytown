@@ -3775,7 +3775,7 @@ When you are done, report EXACTLY ONCE (this posts your result on {item}, tells 
   st agent spawn --report --verdict <{verdicts}> --summary '<nonempty summary, under 1500 chars>'
 Run this command directly with the summary as ONE quoted argument. Do not wrap it in a heredoc,
 pipe, shell script or bash -c: the attended Codex report permission matches the direct command only.
-If you cannot do the job, report --verdict blocked with what is missing. Do not keep trying past your bounds.
+{item_outcome}If you cannot do the job, report --verdict blocked with what is missing. Do not keep trying past your bounds.
 """
 
 WORKER_READ_GUIDANCE = """Worker reads and verdict guidance:
@@ -4028,7 +4028,7 @@ New failures or UNKNOWN/missing/timed-out base evidence block publication. CI st
 _SLIM_REPORT = """
 When the task is done, run this ONE command, with the summary as ONE quoted argument, and then stop:
   st agent spawn --report --verdict <{verdicts}> --summary '<what you did and what you found>'
-If you cannot do the task, run the same command with --verdict blocked and say what is missing."""
+{item_outcome}If you cannot do the task, run the same command with --verdict blocked and say what is missing."""
 
 
 def slim_task(rec: dict) -> bool:
@@ -4167,7 +4167,7 @@ def prompt(rec: dict) -> str:
         from .grants import briefing
         from .job_context import render as render_context
         fields = dict(rec, target=target, verdicts="|".join(job_verdicts(rec)),
-                      bounds=_bounds_prompt(rec))
+                      bounds=_bounds_prompt(rec), item_outcome="")
         return (first + _COMMON.format(**fields) + "\n" + read_only_job.job_text(rec)
                 + _item_block(rec) + render_context(rec.get("quipu_context"))
                 + ("\n\n" + briefing(rec["grant"]) if rec.get("grant") else ""))
@@ -4216,11 +4216,12 @@ def prompt(rec: dict) -> str:
                      "Fetch that bundle into this worktree, verify its head and ancestry against "
                      "the leased PR head, merge the saved commit, rerun focused tests, then "
                      "publish through --publish. Reuse this repair instead of redoing it.")
+    from .job_item_status import instructions as item_statement
     fields = dict(rec, pr_metadata=metadata if rec["job"] == "task" and not slim_task(rec) else "",
                   target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
-                  bounds=_bounds_prompt(rec))
+                  bounds=_bounds_prompt(rec), item_outcome=item_statement(rec))
     # Protected jobs must never inherit the attended triage prompt's permission
     # to fix and publish. UID binding is controller ledger data, not an agent
     # environment declaration. Endpoint permissions still need native proof.
@@ -5066,6 +5067,8 @@ def mark_live(root, name: str) -> None:
         # Only a launch in progress needs them.
         rec.pop("relaunch", None)
         rec.pop("launcher", None)
+        from .job_item_status import request_claim
+        request_claim(rec)
         write(root, rec)
     run_step(root, name, "claim")
 
@@ -5357,6 +5360,8 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
             outbox = request(rec)
             if outbox is not None:
                 rec['terminal_reconciliation'] = outbox
+            from .job_item_status import request_settle
+            request_settle(rec)
             write(root, rec)
     return rec
 
@@ -6850,6 +6855,9 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
         res = r.get("result") or {}
         lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']} · ended {res.get('verdict', '?')}"
                      f" ({res.get('cause', '?')}) · worktree {latest_teardown(r)}")
+    # Not cut to `recent`: a write that keeps failing outlives the newest jobs.
+    from .job_item_status import line as status_line
+    lines += [text for r in recs if (text := status_line(r))]
     return lines
 
 
