@@ -145,8 +145,23 @@ unknown name is a configuration error, and an agent whose role st cannot read is
 refused.
 
 - **No limit moves.** The governor, the pool size and the CPU and memory limits
-  hold these jobs like any other. A role that only this setting admits cannot pass
-  `--despite-governor`, `--despite-host`, `--memory-max` or `--memory-swap-max`.
+  hold these jobs like any other.
+- **What a setting-only role may pass.** A role that only this setting admits, not
+  the administrator or a lead, may pass with `--ephemeral` only what describes the
+  job: `--job`, `--item`, `--repo`, `--pr`, `--head`, `--checkout`, `--harness`,
+  `--track`, `--summary` or `--summary-file`, `--no-pr`, `--read-only` or
+  `--no-read-only`, `--quipu-node`, the apply scope (`--ref`, `--limit`, `--tags`),
+  `--dry-run`, and `--priority` 1 to 4. It may not pass:
+  - any `--despite-*` override (`--despite-governor`, `--despite-host`,
+    `--despite-credential`, `--despite-publication`, `--despite-blocker`,
+    `--despite-red-base`, `--despite-live`, `--despite-landed`, `--despite-done`),
+    nor one added later: the list is read from the parser, so a new override is
+    refused to these roles until someone decides otherwise;
+  - `--after-report`, `--max-context-k`, `--memory-max` or `--memory-swap-max`;
+  - `--priority 0`. Its floor is P1, so P0 stays the leads' way to put a job at
+    the front. A job whose item is P0 is queued at P1 when such a role asks for it.
+
+  The refusal names the flag and changes nothing: no job, no ticket.
 - **The result goes to the agent that queued the job**, with a live wake. That
   includes review and triage results, which a lead does not receive when the PR
   lifecycle already acts on them.
@@ -161,16 +176,7 @@ refused.
 `st agent spawn --ephemeral --job apply --item ID --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS`
 requires the current Forgejo main commit, one inventory group and explicit
 comma-separated tags. A fresh request must match a protected UID slot including
-`head`, `limit` and `tags`. Apply has no attended fallback.
-
-When the pool is full an apply waits in [the spawn queue](#the-spawn-queue) with
-its exact commit, group and tags. Nothing is carried over from the time it was
-queued: at the start the whole admission runs again, including the read of merged
-main and the protected slot. If main moved on in the meantime, or cannot be read,
-the ticket is dropped and nothing is applied. The requester gets that reason as a
-wake, and it is written on the item. A second request for the same commit, group
-and tags is refused while the first is live or queued.
-
+`head`, `limit` and `tags`. Apply has no attended fallback or deferred queue.
 Sites using registry profiles must publish an apply AgentType before use.
 
 ### Check the protected apply slot
@@ -199,6 +205,16 @@ jobs on this controller. Use a dedicated controller configuration and keep
    limit to an unreserved group and expect refusal. Preview skips the
    privileged native check and cannot establish account or key access.
    Keep readiness false if those checks are incomplete.
+
+### An apply when the pool is full
+
+When the pool is full an apply waits in [the spawn queue](#the-spawn-queue) with
+its exact commit, group and tags; it is not refused. Nothing is carried over from
+the time it was queued: at the start the whole admission runs again, including the
+read of merged main and the protected slot. If main moved on in the meantime, or
+cannot be read, the ticket is dropped and nothing is applied. The requester gets
+that reason as a wake, and it is written on the item. A second request for the same
+commit, group and tags is refused while the first is live or queued.
 
 ### Dispatcher policy
 

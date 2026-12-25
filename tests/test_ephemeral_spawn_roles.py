@@ -87,12 +87,88 @@ def test_an_unknown_role_is_refused(worker, capsys, name, shown):
     assert shown in capsys.readouterr().err and not worker.launched
 
 
-@pytest.mark.parametrize("flags", [("--despite-governor", "x"), ("--despite-host", "x"),
-                                   ("--memory-max", "8G")])
-def test_an_admitted_worker_cannot_waive_a_limit(worker, capsys, flags):
+#: Every override of the spawn parser, read from the parser itself.
+REFUSED = {act.option_strings[0]: act for act in cli.setting_only_refused(
+    cli._spawn_parser_of(types.SimpleNamespace()))}
+
+
+def _value(act):
+    if act.nargs == 0:
+        return ()
+    return ("8G",) if act.dest.startswith("memory") else ("200",) if act.type is int else ("x",)
+
+
+def test_the_refused_set_is_every_override_and_the_named_budgets():
+    # A derivation that dropped one of these would let it through unseen.
+    assert {"--despite-governor", "--despite-host", "--despite-credential",
+            "--despite-publication", "--despite-blocker", "--despite-red-base", "--despite-live",
+            "--despite-landed", "--despite-done", "--after-report", "--max-context-k",
+            "--memory-max", "--memory-swap-max"} <= set(REFUSED)
+    assert "--priority" not in REFUSED and "--job" not in REFUSED
+
+
+@pytest.mark.parametrize("flag", sorted(REFUSED))
+def test_a_setting_only_role_is_refused_every_override(worker, capsys, flag):
     _allow(worker.root, 'jobs = ["worker"]\n')
-    assert _st(worker.root, *TASK, "it-1", *flags) == cli.REFUSED
-    assert flags[0] in capsys.readouterr().err and not worker.launched
+    assert _st(worker.root, *TASK, "it-1", flag, *_value(REFUSED[flag])) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert f"{flag} needs the administrator or a lead" in err
+    assert not worker.launched and eph.tickets(worker.root) == []
+
+
+@pytest.mark.parametrize("flag", sorted(REFUSED))
+def test_a_lead_may_still_pass_every_override(worker, capsys, flag):
+    _allow(worker.root, 'jobs = ["lead", "worker"]\n')
+    worker.act("lea")
+    rc = _st(worker.root, *TASK, "it-1", flag, *_value(REFUSED[flag]))
+    err = capsys.readouterr().err
+    assert "needs the administrator or a lead" not in err and "has role" not in err
+    # These three pass the setting and then meet checks of their own in this fixture.
+    later = {"--max-context-k": "not enabled for codex", "--memory-max": "memory cap unproved",
+             "--memory-swap-max": "memory cap unproved"}
+    assert rc == cli.OK if flag not in later else later[flag] in err
+
+
+def test_an_override_added_to_the_parser_later_is_refused_by_default(worker, monkeypatch, capsys):
+    built = cli.build_parser
+
+    def build():
+        parser = built()
+        sub = next(a for a in parser._actions if isinstance(a, cli.argparse._SubParsersAction))
+        agent = next(a for a in sub.choices["agent"]._actions
+                     if isinstance(a, cli.argparse._SubParsersAction))
+        agent.choices["spawn"].add_argument("--despite-x", default=None)
+        return parser
+    monkeypatch.setattr(cli, "build_parser", build)
+    _allow(worker.root, 'jobs = ["worker"]\n')
+    assert _st(worker.root, *TASK, "it-1", "--despite-x", "why") == cli.REFUSED
+    assert "--despite-x needs the administrator or a lead" in capsys.readouterr().err
+    assert not worker.launched
+
+
+def test_a_setting_only_role_may_not_queue_at_p0(worker, capsys):
+    _allow(worker.root, 'jobs = ["worker"]\n')
+    assert _st(worker.root, *TASK, "it-1", "--priority", "0") == cli.REFUSED
+    assert "--priority 0 needs the administrator or a lead" in capsys.readouterr().err
+    assert not worker.launched and eph.tickets(worker.root) == []
+    # P1 is its floor: it launches, and over cap it queues at P1.
+    assert _st(worker.root, *TASK, "it-1", "--priority", "1") == cli.OK
+    assert _st(worker.root, *TASK, "it-2", "--priority", "1") == cli.OK
+    assert [t["priority"] for t in eph.tickets(worker.root)] == [1]
+
+
+def test_an_inherited_p0_is_queued_at_the_floor(worker, monkeypatch, capsys):
+    from shantytown import work_item
+    monkeypatch.setattr(work_item, "exact", lambda tracker, item: types.SimpleNamespace(priority=0))
+    _allow(worker.root, 'jobs = ["worker"]\n')
+    assert _st(worker.root, *TASK, "it-1") == cli.OK
+    assert _st(worker.root, *TASK, "it-2") == cli.OK
+    assert [t["priority"] for t in eph.tickets(worker.root)] == [1]
+    toml = worker.root / "shantytown.toml"
+    toml.write_text(toml.read_text().replace('jobs = ["worker"]', 'jobs = ["lead", "worker"]'))
+    worker.act("lea")
+    assert _st(worker.root, *TASK, "it-3") == cli.OK
+    assert sorted(t["priority"] for t in eph.tickets(worker.root)) == [0, 1]
 
 
 def test_a_job_cannot_start_a_job_whatever_the_setting_says(worker, monkeypatch, capsys):

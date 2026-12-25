@@ -6,7 +6,7 @@
 
 * `st agent spawn --release-slot NAME --proof SHA256 --reason TEXT` lets the administrator free the slot of an ended job whose terminal evidence did not verify. The evidence, result and receipt are kept, and the audit is written with the release (aegis-xki.6).
 * `[session_budget.context_by_harness.<harness>] context_window` declares context capacity per harness. Every agent whose card resolves to that harness uses it, including agents named at launch. Agent and role declarations still win, and the fleet window applies only when neither does. An explicit fleet window sized for one harness no longer under-reads another harness's smaller window, about 4x for a 1M fleet window over a 258k Codex window.
-* `[ephemeral.spawn_roles]` names the crew roles that may queue ephemeral jobs: `jobs` for task, review and triage, `apply` for apply jobs. The default is unchanged (the administrator and leads). The result goes to the agent that queued the job, and no limit is raised.
+* `[ephemeral.spawn_roles]` names the crew roles that may queue ephemeral jobs: `jobs` for task, review and triage, `apply` for apply jobs. The default is unchanged (the administrator and leads). The result goes to the agent that queued the job, and no limit is raised. A role admitted only by the setting may pass no `--despite-*` override, `--after-report`, `--max-context-k` or memory cap, and queues at P1 or lower.
 * An apply job now waits in the queue when the pool is full. Its whole admission runs again when it starts, so an apply whose main has moved on is refused then.
 * Check the live dependency and last activity before queuing a Chaski stale-blocker task.
 
