@@ -5314,6 +5314,11 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
     return problems
 
 
+#: Marks the GitHub reviews st posts for a review job's REQUEST CHANGES, so an
+#: approve report clears only st's own, never a human reviewer's.
+_CHANGES_REVIEW_MARK = "<!-- st: review-job request-changes -->"
+
+
 def _spawn_gh_write(argv, payload, run):
     """One forge write with a JSON body on stdin; (answer dict or None, error)."""
     import subprocess
