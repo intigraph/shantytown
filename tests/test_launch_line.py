@@ -124,7 +124,7 @@ def test_the_line_lets_the_most_urgent_launch_in_first(tmp_path):
     for t in threads:
         t.join(30)
     assert order == ["q-4", "q-3", "q-2", "q-1"]
-    assert not list(eph.ledger_dir(tmp_path).glob(".launch-place-*"))
+    assert not list(launch_line.line_dir(tmp_path).glob("place-*"))
 
 
 def test_a_killed_launcher_gives_up_its_place_and_the_front(tmp_path):

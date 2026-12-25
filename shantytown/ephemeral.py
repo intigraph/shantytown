@@ -391,10 +391,11 @@ def _create_lock(filename, directory):
 
 
 @contextmanager
-def _lock_file(root, filename):
+def _lock_file(root, filename, within=None):
+    """Open a lock file in the ledger directory, or in `within` below it."""
     if Path(filename).name != filename:
         raise Refused("invalid ledger lock name")
-    with _ledger_directory(root, ledger_dir(root), create=True) as directory:
+    with _ledger_directory(root, within or ledger_dir(root), create=True) as directory:
         fd = _create_lock(filename, directory)
         with os.fdopen(fd, "w") as stream:
             meta = os.fstat(fd)

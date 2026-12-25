@@ -31,8 +31,14 @@ from .fleet_governor import AdmissionBusy
 #: inside ephemeral.LAUNCH_GRACE_S, after which the reaper ends the job.
 WAIT_S = 300
 POLL_S = 0.1
-_TURN = ".launch-turn.lock"
-_PLACE = ".launch-place-"
+_TURN = "turn.lock"
+_PLACE = "place-"
+
+
+def line_dir(root):
+    """The line's own directory. Every waiting launch lists it ten times a second,
+    and the ledger directory beside it holds thousands of job records."""
+    return ledger_dir(root) / "launch-line"
 
 
 def _key(entry):
@@ -45,7 +51,7 @@ def _key(entry):
 def waiting(root) -> list[dict]:
     """The launches in line, first one first. Drops places whose launcher died."""
     out = []
-    for path in ledger_dir(root).glob(_PLACE + "*.lock"):
+    for path in line_dir(root).glob(_PLACE + "*.lock"):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         except OSError:
@@ -70,14 +76,14 @@ def waiting(root) -> list[dict]:
 @contextmanager
 def _place(root, entry):
     name = f"{_PLACE}{secrets.token_hex(16)}.lock"
-    with _lock_file(root, name) as stream:
+    with _lock_file(root, name, line_dir(root)) as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         try:
             json.dump(entry, stream)
             stream.flush()
             yield
         finally:
-            (ledger_dir(root) / name).unlink(missing_ok=True)
+            (line_dir(root) / name).unlink(missing_ok=True)
 
 
 @contextmanager
@@ -87,7 +93,7 @@ def turn(root, entry: dict, deadline: float, *, say=lambda ahead: None):
     entry = {k: entry.get(k) for k in ("id", "priority", "rank", "submission_retry",
                                        "enqueued_at")}
     mine, said = _key(entry), False
-    with _place(root, entry), _lock_file(root, _TURN) as front:
+    with _place(root, entry), _lock_file(root, _TURN, line_dir(root)) as front:
         while True:
             ahead = [e for e in waiting(root) if _key(e) < mine]
             if not ahead:
