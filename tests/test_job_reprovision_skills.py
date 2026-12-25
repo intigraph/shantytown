@@ -40,6 +40,11 @@ def job(kit, tmp_path):  # noqa: F811
     return root, ws, source, Agent(name=JOB, harness='claude', workspace=str(ws))
 
 
+@pytest.fixture
+def data_skills(kit):  # noqa: F811
+    return kit[3]['skills']
+
+
 def links(ws):
     return {rt: ((ws / rt / 'search').readlink(), (ws / rt / 'search').lstat().st_ino)
             for rt in RUNTIMES}
@@ -154,3 +159,91 @@ def test_refusal_names_the_card(job, tmp_path, capsys):
     output = capsys.readouterr()
     assert not output.out
     assert f'registration refused for {JOB}: skill destination leaves workspace: search' in output.err
+
+
+def redirect_skills_dir(ws, tmp_path, entries):
+    """Make .claude/skills itself a link to a directory outside the worktree."""
+    outside = tmp_path / 'outside-skills'
+    outside.mkdir()
+    for name, target in entries.items():
+        (outside / name).symlink_to(target)
+    skills = ws / '.claude/skills'
+    for child in skills.iterdir():
+        child.unlink()
+    skills.rmdir()
+    skills.symlink_to(outside)
+    return outside
+
+
+def test_intermediate_link_outside_refuses_and_removes_nothing_outside(job, tmp_path):
+    root, ws, source, card = job
+    P.provision(card, root)
+    retired_target = source.parent / 'old'
+    retired_target.mkdir()
+    (retired_target / 'SKILL.md').write_text('# Old\n')
+    outside = redirect_skills_dir(ws, tmp_path, {'search': source, 'old': retired_target})
+    (ws / '.shantytown-tooling.json').write_text(json.dumps({'skills': {
+        'search': str(source), 'old': str(retired_target)}}) + '\n')
+    with pytest.raises(P.ProvisionError, match='skill destination leaves workspace: search'):
+        P.provision(card, root)
+    assert (outside / 'old').is_symlink() and (outside / 'old').readlink() == retired_target
+    assert (outside / 'search').readlink() == source
+    assert (retired_target / 'SKILL.md').read_text() == '# Old\n'
+
+
+def test_projection_exemption_requires_parent_inside(job, tmp_path):
+    _root, ws, source, _card = job
+    outside = tmp_path / 'outside-dir'
+    outside.mkdir()
+    (outside / 'search').symlink_to(source)
+    (ws / 'via').symlink_to(outside)
+    with pytest.raises(ValueError, match='leaves workspace'):
+        tracked(ws, ws / 'via/search', projection=source)
+
+
+def test_retired_link_loop_refuses_intermediate_link_outside(job, tmp_path, data_skills):
+    root, ws, source, card = job
+    P.provision(card, root)
+    retired_target = source.parent / 'old'
+    retired_target.mkdir()
+    (retired_target / 'SKILL.md').write_text('# Old\n')
+    # Only the retired loop runs: the manifest projects no skill into .claude.
+    data_skills.clear()
+    outside = redirect_skills_dir(ws, tmp_path, {'old': retired_target})
+    (ws / '.shantytown-tooling.json').write_text(json.dumps({'skills': {
+        'old': str(retired_target)}}) + '\n')
+    with pytest.raises(P.ProvisionError, match='retired skill link leaves workspace: old'):
+        P.provision(card, root)
+    assert (outside / 'old').readlink() == retired_target
+
+
+def test_forged_receipt_target_outside_canonical_source_is_refused(job, tmp_path):
+    root, ws, source, card = job
+    P.provision(card, root)
+    forged = tmp_path / 'forged/old'
+    forged.mkdir(parents=True)
+    (forged / 'SKILL.md').write_text('# Forged\n')
+    link = ws / '.claude/skills/old'
+    link.symlink_to(forged)
+    (ws / '.shantytown-tooling.json').write_text(json.dumps({'skills': {
+        'search': str(source), 'old': str(forged)}}) + '\n')
+    with pytest.raises(P.ProvisionError, match='retired skill link leaves workspace: old'):
+        P.provision(card, root)
+    assert link.readlink() == forged
+    assert (forged / 'SKILL.md').read_text() == '# Forged\n'
+    assert sorted(p.name for p in forged.parent.iterdir()) == ['old']
+
+
+def test_retired_projection_under_canonical_source_is_retracted(job):
+    root, ws, source, card = job
+    retired_target = source.parent / 'old'
+    retired_target.mkdir()
+    (retired_target / 'SKILL.md').write_text('# Old\n')
+    P.provision(card, root)
+    for runtime in RUNTIMES:
+        (ws / runtime / 'old').symlink_to(retired_target)
+    (ws / '.shantytown-tooling.json').write_text(json.dumps({'skills': {
+        'search': str(source), 'old': str(retired_target)}}) + '\n')
+    P.provision(card, root)
+    assert not any((ws / rt / 'old').is_symlink() for rt in RUNTIMES)
+    assert (retired_target / 'SKILL.md').read_text() == '# Old\n'

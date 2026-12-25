@@ -13,8 +13,9 @@ def tracked(workspace, path, projection=None):
     second provisioning of a job worktree found its own skill links resolving
     to that source, outside the worktree, and refused the whole host-wide
     provision while any job ran. Only a link that resolves exactly to that
-    source skips the resolved check; its own location must still lie inside
-    the workspace and be untracked, and a link to anywhere else is refused.
+    source skips the resolved check; its own location, parents resolved, must
+    still lie inside the workspace and be untracked, and a link to anywhere
+    else is refused.
     """
     ws = Path(workspace).resolve()
     path = Path(path)
@@ -27,8 +28,13 @@ def tracked(workspace, path, projection=None):
     if Path(probe.stdout.strip()).resolve() != ws:
         return False
     candidates = [path.absolute()]
-    if not (projection is not None and path.is_symlink()
+    if (projection is not None and path.is_symlink()
             and path.resolve() == Path(projection).resolve()):
+        # is_symlink() sees only the last component: a parent that is itself a
+        # link outside put the exempted link, and st's unlink of it, outside
+        # the workspace. The link's real location must be inside and untracked.
+        candidates.append(path.parent.resolve() / path.name)
+    else:
         candidates.append(path.resolve())
     for candidate in candidates:
         if not candidate.is_relative_to(ws):
