@@ -163,19 +163,32 @@ back, per agent, which source supplied each key, as the capture last saw it; it
 shows key names, sources and file states, never paths or values.
 A refusal is also kept per transcript, because the per-agent record is
 overwritten by the next capture: a clean session later must not hide that an
-earlier transcript still holds a bare token. It stays open until that same
-transcript is scrubbed again in full with masking covered (its own next `Stop`),
-or `python -m shantytown.stats masking-resolve --transcript <path>` closes it:
-a transcript still on disk is scrubbed again, and only when masking is covered
-in that process; one gone from disk is recorded as gone. `--list` names the open
-transcripts. Nothing closes more than the transcript named, and nothing expires
-by time; until then `st ops hooks check` names the agent and exits 1.
-`python -m shantytown.stats masking-refusals [--root <root>]` asks the same record
-(exit 0 covered, 1 names agents with a refused transcript, 2 unknown: no store,
-no capture recorded, or a capture whose source lookup failed);
-`scripts/st-history-corpus.sh` asks it before syncing to
-`ST_HISTORY_CORPUS_SYNC_DEST` and, unless it exits 0, skips the transfer off the
-host and says so.
+earlier transcript still holds a bare token. A transcript scrub that fails
+(the tail scrub after a tool call, or the full scrub at `Stop`) opens one too,
+with state `scrub-failed`, even when masking is covered. A refusal stays open
+until that same transcript is scrubbed again in full with masking covered (its
+own next `Stop`), or `python -m shantytown.stats masking-resolve --transcript <path>`
+closes it. That command needs masking covered in its own process: a transcript
+still on disk is scrubbed again, one gone from disk is recorded as gone. Either
+way, and on the `Stop` path too, every copy of that transcript is cleaned BEFORE
+the refusal closes: the archived copy under `ST_HISTORY_DIR` is scrubbed in place
+with the known token values, and the copies under `ST_HISTORY_SCRUBBED_DIR` and
+`ST_HISTORY_CORPUS_DIR` (with the scrub record) are scrubbed and removed, so the
+next scrub and projection rebuild them from the clean archive. Each directory is
+read from its variable when set and from `<root>/history`, `history-scrubbed`
+and `history-corpus` beside it. A copy that cannot be cleaned or read back keeps
+the refusal open. `--list` names the open transcripts. Nothing closes more than
+the transcript named, and nothing expires by time; until then
+`st ops hooks check` names the agent and exits 1.
+`python -m shantytown.stats masking-refusals [--root <root>] [--scan <dir>]...`
+asks the same record (exit 0 covered, 1 names agents with a refused or
+scrub-failed transcript, 2 unknown: no store, no capture recorded, or a capture
+whose source lookup failed). With `--scan` it then reads every file under each
+directory and exits 1, naming the file, when one holds a known token value, and
+2 when masking is not covered in its own process or a directory is missing.
+`scripts/st-history-corpus.sh` asks it with `--scan` on the projected records
+before syncing to `ST_HISTORY_CORPUS_SYNC_DEST` and, unless it exits 0, skips the
+transfer off the host and says so.
 
 ### Lead mini lifecycle
 

@@ -131,6 +131,13 @@ def test_optional_sync_publishes_only_after_projection(tmp_path):
         "config": "read", "files": [], "agent_override": False}, time.time())
     conn.commit()
     conn.close()
+    # The gate also scans the projection for known token values, which needs
+    # masking covered in its own process: a fixture token file and home only.
+    token = tmp_path / "fixture-token"
+    token.write_text("fixture-token-value-0123456789\n")
+    (shanty / "shantytown.toml").write_text(f'[env]\nQUIPU_AUTH_TOKEN_FILE = "{token}"\n')
+    home = tmp_path / "home"
+    home.mkdir()
     _run(
         tmp_path,
         {"agent/session.jsonl": [
@@ -140,6 +147,7 @@ def test_optional_sync_publishes_only_after_projection(tmp_path):
             "PATH": f"{bindir}:{os.environ['PATH']}",
             "ST_HISTORY_CORPUS_SYNC_DEST": "sync-target",
             "SHANTY_ROOT": str(shanty),
+            "HOME": str(home),
         },
     )
     args = calls.read_text()

@@ -145,12 +145,14 @@ chmod -R go-rwx "$OUT" 2>/dev/null || true
 # A capture that REFUSED token masking left a transcript with a token in it, and
 # the scrubbed archive is built from those transcripts. Such a copy never leaves
 # the host: ask the capture's own record first, and skip the sync, loudly, when
-# any agent's last capture refused or nothing proves masking either way.
+# any transcript is still open as refused, or nothing proves masking either way.
+# --scan reads the projected records themselves for a known token value: a copy
+# a resolve did not reach is caught on the bytes that would leave.
 if [ -n "${ST_HISTORY_CORPUS_SYNC_DEST:-}" ]; then
     # No --root: st's own resolution (SHANTY_ROOT, walk-up, the root pointer).
     source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
     verdict=$(PYTHONPATH="$source_dir${PYTHONPATH:+:$PYTHONPATH}" \
-        python3 -m shantytown.stats masking-refusals 2>&1)
+        python3 -m shantytown.stats masking-refusals --scan "$OUT" 2>&1)
     rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "corpus: sync to $ST_HISTORY_CORPUS_SYNC_DEST SKIPPED: $(printf '%s' "$verdict" | tr '\n' ';') (see st ops hooks check)" >&2

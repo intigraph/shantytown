@@ -488,13 +488,17 @@ def test_masking_resolve_closes_only_the_named_transcript(tmp_path):
     # Still on disk and masking still not covered here: refused, stays open.
     still = _gate(root, home, '--transcript', str(first), cmd='masking-resolve')
     assert still.returncode == 1 and 'NOT resolved' in still.stdout
+    # Gone from disk is no exception: without masking covered its copies cannot
+    # be proven clean, so it stays open too.
+    still = _gate(root, home, '--transcript', str(gone), cmd='masking-resolve')
+    assert still.returncode == 1 and 'NOT resolved' in still.stdout
+    (root / 'shantytown.toml').write_text(
+        f'[env]\nQUIPU_AUTH_TOKEN_FILE = "{tmp_path / "shared-token"}"\n')
     # Gone from disk: recorded as gone; the other transcript stays open.
     done = _gate(root, home, '--transcript', str(gone), cmd='masking-resolve')
     assert done.returncode == 0 and 'gone' in done.stdout
     assert _gate(root, home).returncode == 1
     # With the key set, the named transcript is scrubbed again and closed.
-    (root / 'shantytown.toml').write_text(
-        f'[env]\nQUIPU_AUTH_TOKEN_FILE = "{tmp_path / "shared-token"}"\n')
     done = _gate(root, home, '--transcript', str(first), cmd='masking-resolve')
     assert done.returncode == 0 and 'rescrubbed' in done.stdout, done.stdout
     assert SHARED_FIXTURE not in first.read_text()
@@ -504,3 +508,275 @@ def test_masking_resolve_closes_only_the_named_transcript(tmp_path):
     # Nothing open: naming it again changes nothing and says so.
     again = _gate(root, home, '--transcript', str(first), cmd='masking-resolve')
     assert again.returncode == 1 and 'no open refusal' in again.stdout
+
+
+# A refusal must not close while a copy of its transcript still holds the token:
+# the capture archives the transcript, the history scrubber passes a token it has
+# no pattern for, and the corpus sync sends what is left. Synthetic token and
+# transcripts only; every history directory is under the fixture root.
+SYNTH = 'synthetic-e2e-fixture-token-4f1c9a7e'
+
+
+def _covered(root, tmp_path):
+    token = tmp_path / 'synth-token'
+    token.write_text(SYNTH + '\n')
+    (root / 'shantytown.toml').write_text(f'[env]\nQUIPU_AUTH_TOKEN_FILE = "{token}"\n')
+
+
+def _plant_copies(root, name, agent='fixture-agent'):
+    """The copies the history scripts leave of one transcript, each with the token."""
+    stem = Path(name).stem
+    raw = root / 'history' / agent / name
+    scrubbed = root / 'history-scrubbed' / agent / name
+    marker = scrubbed.with_name(name + '.scrub-policy')
+    corpus = root / 'history-corpus' / agent / (stem + '.md')
+    line = '{"type": "user", "message": {"content": "token %s"}}\n' % SYNTH
+    for path, text in ((raw, line), (scrubbed, line), (marker, '{}'),
+                       (corpus, f'[user/text] token {SYNTH}\n')):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return raw, scrubbed, marker, corpus
+
+
+def _refuse(root, home, transcript, event='PostToolUse'):
+    env = _hook_env(home)
+    env['SHANTY_AGENT'] = 'fixture-agent'
+    result = _run_capture(root, home, transcript, env, event=event)
+    assert result.returncode == 0
+    return env
+
+
+def _synth_transcript(tmp_path, name='synth-session.jsonl'):
+    transcript = tmp_path / name
+    transcript.write_text('{"type": "user", "message": {"content": "token %s"}}\n' % SYNTH)
+    return transcript
+
+
+def _no_token_under(*dirs):
+    for d in dirs:
+        for f in Path(d).rglob('*'):
+            if f.is_file():
+                assert SYNTH.encode() not in f.read_bytes(), f
+
+
+def test_resolve_cleans_every_copy_before_the_refusal_closes(tmp_path):
+    # (a) rescrubbed: the source is on disk.
+    root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
+    transcript = _synth_transcript(tmp_path)
+    _refuse(root, home, transcript)
+    raw, scrubbed, marker, corpus = _plant_copies(root, transcript.name)
+    _covered(root, tmp_path)
+    done = _gate(root, home, '--transcript', str(transcript), cmd='masking-resolve')
+    assert done.returncode == 0 and 'rescrubbed' in done.stdout, done.stdout
+    assert SYNTH not in transcript.read_text()
+    # The archived raw copy is kept, cleaned in place; derived copies are gone,
+    # so the next scrub and projection rebuild them from the clean archive.
+    assert raw.exists() and SYNTH not in raw.read_text()
+    assert not scrubbed.exists() and not marker.exists() and not corpus.exists()
+    assert 'cleaned raw: synth-session.jsonl' in done.stdout
+    assert SYNTH not in done.stdout + done.stderr
+    assert _gate(root, home).returncode == 0
+
+
+def test_resolve_as_gone_cleans_every_copy_too(tmp_path):
+    # (a) gone: the source left the disk, its copies did not.
+    root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
+    transcript = _synth_transcript(tmp_path)
+    _refuse(root, home, transcript)
+    raw, scrubbed, marker, corpus = _plant_copies(root, transcript.name)
+    transcript.unlink()
+    _covered(root, tmp_path)
+    done = _gate(root, home, '--transcript', str(transcript), cmd='masking-resolve')
+    assert done.returncode == 0 and 'gone' in done.stdout, done.stdout
+    assert SYNTH not in raw.read_text()
+    assert not scrubbed.exists() and not marker.exists() and not corpus.exists()
+    _no_token_under(root)
+
+
+def test_a_copy_that_cannot_be_cleaned_keeps_the_refusal_open(tmp_path):
+    # (a)/(d) control: cleaning can fail, and then nothing closes.
+    if os.geteuid() == 0:
+        pytest.skip('root writes a read-only file')
+    root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
+    transcript = _synth_transcript(tmp_path)
+    env = _refuse(root, home, transcript)
+    raw, *_ = _plant_copies(root, transcript.name)
+    raw.chmod(0o400)
+    try:
+        _covered(root, tmp_path)
+        done = _gate(root, home, '--transcript', str(transcript), cmd='masking-resolve')
+        assert done.returncode == 2 and 'UNKNOWN' in done.stdout, done.stdout
+        assert _gate(root, home).returncode == 1
+        # The agent's own Stop does not close it either.
+        result = _run_capture(root, home, transcript, env, event='Stop')
+        assert 'refusal stays open' in result.stderr, result.stderr
+        gate = _gate(root, home)
+        assert gate.returncode == 1 and 'masking REFUSED for fixture-agent' in gate.stdout
+    finally:
+        raw.chmod(0o600)
+    # Once the copy can be written, the next Stop cleans it and closes.
+    result = _run_capture(root, home, transcript, env, event='Stop')
+    assert 'refusal stays open' not in result.stderr, result.stderr
+    assert SYNTH not in raw.read_text()
+    assert _gate(root, home).returncode == 0
+
+
+def test_the_agents_own_stop_cleans_copies_before_closing(tmp_path):
+    root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
+    transcript = _synth_transcript(tmp_path)
+    env = _refuse(root, home, transcript)
+    raw, scrubbed, _marker, corpus = _plant_copies(root, transcript.name)
+    _covered(root, tmp_path)
+    _run_capture(root, home, transcript, env, event='Stop')
+    assert SYNTH not in raw.read_text()
+    assert not scrubbed.exists() and not corpus.exists()
+    assert _gate(root, home).returncode == 0
+
+
+def _failing_full_scrub(monkeypatch, stats, home):
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('SHANTY_AGENT', 'fixture-agent')
+    real = stats._scrub_transcript
+
+    def scrub(path, *, full=False, root=None):
+        if full:
+            raise OSError('fixture scrub failure')
+        return real(path, full=full, root=root)
+    monkeypatch.setattr(stats, '_scrub_transcript', scrub)
+
+
+def test_a_failed_full_scrub_opens_a_refusal_even_when_masking_is_covered(tmp_path, monkeypatch):
+    # (b)
+    from shantytown import stats
+    root, home, _agent, transcript = _fixture(
+        tmp_path, lambda shared: {'QUIPU_AUTH_TOKEN_FILE': str(shared)})
+    _failing_full_scrub(monkeypatch, stats, home)
+    stats.capture(root, {'hook_event_name': 'Stop', 'session_id': 's1',
+                         'transcript_path': str(transcript)})
+    rows = stats.open_masking_refusals(root)
+    assert [(r['agent'], r['state']) for r in rows] == [('fixture-agent', 'scrub-failed')]
+    gate = _gate(root, home)
+    assert gate.returncode == 1, gate.stdout
+    assert 'masking REFUSED for fixture-agent: a transcript scrub failed' in gate.stdout
+    # Control: the same firing with a scrub that finishes opens nothing.
+    monkeypatch.undo()
+    other = tmp_path / 'other'
+    other.mkdir()
+    root2, home2, _a, transcript2 = _fixture(
+        other, lambda shared: {'QUIPU_AUTH_TOKEN_FILE': str(shared)})
+    monkeypatch.setenv('HOME', str(home2))
+    monkeypatch.setenv('SHANTY_AGENT', 'fixture-agent')
+    stats.capture(root2, {'hook_event_name': 'Stop', 'session_id': 's1',
+                          'transcript_path': str(transcript2)})
+    assert stats.open_masking_refusals(root2) == []
+    assert _gate(root2, home2).returncode == 0
+
+
+def test_a_failed_tail_scrub_opens_a_refusal_too(tmp_path, monkeypatch):
+    # (d): a tail scrub that did not finish proves nothing either.
+    from shantytown import stats
+    root, home, _agent, transcript = _fixture(
+        tmp_path, lambda shared: {'QUIPU_AUTH_TOKEN_FILE': str(shared)})
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('SHANTY_AGENT', 'fixture-agent')
+
+    def scrub(path, *, full=False, root=None):
+        raise OSError('fixture scrub failure')
+    monkeypatch.setattr(stats, '_scrub_transcript', scrub)
+    stats.capture(root, {'hook_event_name': 'PostToolUse', 'session_id': 's1',
+                         'transcript_path': str(transcript), 'tool_name': 'Bash',
+                         'tool_input': {'command': 'echo'}})
+    assert [r['state'] for r in stats.open_masking_refusals(root)] == ['scrub-failed']
+    assert _gate(root, home).returncode == 1
+
+
+def _scan_gate(root, home, corpus):
+    return _gate(root, home, '--scan', str(corpus))
+
+
+def test_the_sync_gate_refuses_a_known_token_in_the_bytes_that_would_leave(tmp_path):
+    # (d): a copy no resolve reached is still caught before the transfer.
+    root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
+    _covered(root, tmp_path)
+    transcript = _synth_transcript(tmp_path)
+    env = _hook_env(home)
+    env['SHANTY_AGENT'] = 'fixture-agent'
+    _run_capture(root, home, transcript, env, event='Stop')
+    corpus = tmp_path / 'outgoing'
+    (corpus / 'fixture-agent').mkdir(parents=True)
+    (corpus / 'fixture-agent' / 'clean.md').write_text('[user/text] nothing\n')
+    assert _scan_gate(root, home, corpus).returncode == 0
+    (corpus / 'fixture-agent' / 'stale.md').write_text(f'[user/text] token {SYNTH}\n')
+    gate = _scan_gate(root, home, corpus)
+    assert gate.returncode == 1, gate.stdout
+    assert 'a known token is in fixture-agent/stale.md' in gate.stdout
+    assert SYNTH not in gate.stdout + gate.stderr
+
+
+def test_every_doubt_in_the_sync_gate_means_nothing_is_sent(tmp_path):
+    # (d): unproven is never 0.
+    root, home, _agent, transcript = _fixture(tmp_path, lambda shared: {})
+    corpus = tmp_path / 'outgoing'
+    corpus.mkdir()
+    assert _scan_gate(root, home, corpus).returncode == 2  # no store at all
+    _covered(root, tmp_path)
+    env = _hook_env(home)
+    env['SHANTY_AGENT'] = 'fixture-agent'
+    _run_capture(root, home, transcript, env, event='Stop')
+    assert _scan_gate(root, home, corpus).returncode == 0
+    assert _scan_gate(root, home, tmp_path / 'absent').returncode == 2  # nothing to read
+    (root / 'shantytown.toml').write_text('')  # values no longer known here
+    gate = _scan_gate(root, home, corpus)
+    assert gate.returncode == 2 and 'cannot scan' in gate.stdout, gate.stdout
+
+
+@pytest.mark.skipif(shutil.which('rsync') is None, reason='the sync needs rsync')
+def test_refuse_archive_resolve_sync_leaves_no_token_at_the_destination(tmp_path):
+    # (c) end to end through the real history scripts: refuse, archive,
+    # resolve, sync. The synthetic token has no shape the history scrubber
+    # knows, so only the value-aware cleanup keeps it from the destination.
+    root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
+    claude = tmp_path / 'claude-projects' / 'crew-fixture-agent'
+    claude.mkdir(parents=True)
+    transcript = claude / 'e2e-session.jsonl'
+    transcript.write_text(
+        '{"type": "user", "message": {"content": "here is %s in dialogue"}}\n'
+        '{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", '
+        '"input": {"command": "echo %s"}}]}}\n' % (SYNTH, SYNTH))
+    env = _refuse(root, home, transcript)
+    bins = tmp_path / 'bin'
+    bins.mkdir()
+    (bins / 'python3').write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    (bins / 'python3').chmod(0o755)
+    dest = tmp_path / 'off-host'
+    scripts = Path(__file__).resolve().parents[1] / 'scripts'
+    env.update(PATH=f"{bins}:{os.environ.get('PATH', '')}", SHANTY_ROOT=str(root),
+               ST_HISTORY_DIR=str(root / 'history'),
+               ST_HISTORY_SCRUBBED_DIR=str(root / 'history-scrubbed'),
+               ST_HISTORY_CORPUS_DIR=str(root / 'history-corpus'),
+               ST_CLAUDE_ROOT=str(tmp_path / 'claude-projects'),
+               ST_CODEX_ROOT=str(tmp_path / 'no-codex'),
+               ST_HISTORY_CORPUS_SYNC_DEST=str(dest))
+
+    def archive_and_sync():
+        out = []
+        for name in ('st-history-capture.sh', 'st-history-scrub.sh', 'st-history-corpus.sh'):
+            out.append(subprocess.run(['bash', str(scripts / name)], env=env,
+                                      capture_output=True, text=True, timeout=120))
+        return out
+
+    capture, scrub, sync = archive_and_sync()
+    assert capture.returncode == 0 and scrub.returncode == 0, capture.stdout + scrub.stdout
+    assert sync.returncode != 0 and 'SKIPPED' in sync.stderr
+    assert not dest.exists()
+    # Not vacuous: every local copy holds the token while the refusal is open.
+    for d in ('history', 'history-scrubbed', 'history-corpus'):
+        assert any(SYNTH.encode() in f.read_bytes() for f in (root / d).rglob('*')
+                   if f.is_file()), d
+    _covered(root, tmp_path)
+    done = _gate(root, home, '--transcript', str(transcript), cmd='masking-resolve')
+    assert done.returncode == 0 and 'rescrubbed' in done.stdout, done.stdout
+    capture, scrub, sync = archive_and_sync()
+    assert sync.returncode == 0, sync.stderr
+    assert list(dest.rglob('*.md')), 'the clean projection reached the destination'
+    _no_token_under(dest, root / 'history', root / 'history-scrubbed', root / 'history-corpus')

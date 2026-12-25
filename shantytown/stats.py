@@ -582,6 +582,11 @@ def _known_quipu_bearers(root=None) -> tuple[bytes, ...]:
     return tuple(dict.fromkeys(v.encode() for v in values if len(v) >= 16))
 
 
+#: A refusal opened because a transcript scrub did not finish; the gate treats
+#: it as refused, since the file may still hold a bare token.
+SCRUB_FAILED = "scrub-failed"
+
+
 TOKEN_FILE_REFUSAL = ("stats capture: REFUSED token-file masking: neither "
                       "QUIPU_AUTH_TOKEN_FILE nor QUIPU_TOKEN_FILE is set in the "
                       "environment or [env]; a token kept in a file is NOT masked")
@@ -670,6 +675,97 @@ def open_masking_refusals(root: Path) -> list[dict] | None:
         return None
     return [{"transcript": t, "agent": a, "ts": float(ts), "state": st}
             for t, a, ts, st in rows]
+
+
+# Where the history scripts keep their copies of a transcript. Each directory
+# is the script's own variable when set here, and the root's default beside it:
+# a resolve that cleaned only one of them would close a refusal while the
+# other still held the token.
+_COPY_DIRS = (("raw", "ST_HISTORY_DIR", "history"),
+              ("scrubbed", "ST_HISTORY_SCRUBBED_DIR", "history-scrubbed"),
+              ("corpus", "ST_HISTORY_CORPUS_DIR", "history-corpus"))
+
+
+def _copy_dirs(root) -> list[tuple[str, Path]]:
+    out = []
+    for kind, var, name in _COPY_DIRS:
+        value = (os.environ.get(var) or "").strip()
+        for d in ([Path(value).expanduser()] if value else []) + (
+                [Path(root) / name] if root is not None else []):
+            if (kind, d) not in out:
+                out.append((kind, d))
+    return out
+
+
+def _is_copy_of(path: Path, key: str) -> bool:
+    """Whether an archived, scrubbed or corpus file is a copy of this transcript.
+
+    The capture keeps the transcript's file name; the corpus keeps its stem. A
+    key without a path (session:<id>) matches the harness names that carry the
+    id: <id>.jsonl, and rollout-...-<id>.jsonl.
+    """
+    stem = path.stem
+    if key.startswith("session:"):
+        sid = key[len("session:"):]
+        return bool(sid) and (stem == sid or stem.endswith("-" + sid))
+    return stem == Path(key).stem
+
+
+def transcript_copies(root, key: str) -> list[tuple[str, Path]]:
+    """Every copy of one transcript under the history directories.
+
+    A directory that exists but cannot be walked raises: an unread directory may
+    hold a copy, and a resolve must not close on what it could not see.
+    """
+    found = []
+    for kind, d in _copy_dirs(root):
+        if not d.exists():
+            continue
+        if not d.is_dir():
+            raise NotADirectoryError(f"{kind} history location is not a directory")
+        pattern = "*.jsonl" if kind != "corpus" else "*"
+        for f in sorted(d.rglob(pattern)):
+            if (f.is_file() or f.is_symlink()) and _is_copy_of(f, key):
+                found.append((kind, f))
+    return found
+
+
+def _assert_masked(path: Path, secrets) -> None:
+    data = path.read_bytes()
+    if any(secret in data for secret in secrets):
+        raise ValueError("a known token survived the scrub")
+
+
+def clean_transcript_copies(root, key: str) -> list[str]:
+    """Clean every copy of one transcript BEFORE its refusal closes; raise on doubt.
+
+    The source was scrubbed in place at equal length, so the capture's
+    grown-only copy skipped it and the archived copy kept the token; the history
+    scrubber matches token shapes, not values, so it passed the token on into
+    the scrubbed and corpus copies the sync sends (the review finding). Here an
+    archived raw copy is scrubbed in place with the known values, because it
+    may be the only one left; a scrubbed or corpus copy, and its scrub record,
+    is scrubbed (a relocated target included) and then removed, so the next
+    scrub and projection rebuild it from the clean archive. Every file is read
+    back afterwards. Returns one "<kind>: <name>" line per copy; any error
+    propagates and the caller keeps the refusal open.
+    """
+    secrets = _known_quipu_bearers(root)
+    done = []
+    for kind, f in transcript_copies(root, key):
+        _scrub_transcript(str(f), full=True, root=root)
+        _assert_masked(f, secrets)
+        if kind != "raw":
+            f.unlink()
+            if kind == "scrubbed":
+                f.with_name(f.name + ".scrub-policy").unlink(missing_ok=True)
+        done.append(f"{kind}: {f.name}")
+    return done
+
+
+def _open_masking_refusal(conn, key: str) -> bool:
+    return conn.execute("SELECT 1 FROM masking_refusals WHERE transcript=? AND resolved IS NULL",
+                        (key,)).fetchone() is not None
 
 
 def token_file_missing(records: dict | None) -> list[str]:
@@ -802,6 +898,26 @@ def _safe_scrub_transcript(path: object, *, full: bool = False, root=None) -> bo
         return False
 
 
+def _scrub_failed(conn, payload, agent, now) -> None:
+    try:
+        _record_masking_refusal(conn, _transcript_key(payload, agent), agent, SCRUB_FAILED, now)
+        conn.commit()
+    except Exception:
+        print("stats capture: masking refusal record UNKNOWN", file=sys.stderr)
+
+
+def _close_after_cleanup(root, conn, key: str, now: float) -> None:
+    """Close an open refusal only after every copy of the transcript is clean."""
+    try:
+        if not _open_masking_refusal(conn, key):
+            return
+        clean_transcript_copies(root, key)
+        _resolve_masking_refusal(conn, key, "rescrubbed", now)
+    except Exception as exc:  # noqa: BLE001 -- the refusal stays open
+        print(f"stats capture: copies of a refused transcript not cleaned "
+              f"({type(exc).__name__}); its refusal stays open", file=sys.stderr)
+
+
 def capture(root: Path, payload: dict) -> None:
     """One hook firing -> at most one events row (+ a tokens upsert on stop)."""
     now = time.time()
@@ -884,7 +1000,12 @@ def capture(root: Path, payload: dict) -> None:
             # Inspect RESULT CONTENT, not command text. The five motivating
             # leaks were stdout shaped like `token present: yes<bearer>`; a
             # command-text guard would have caught zero of them (aegis-02k5sq).
-            _safe_scrub_transcript(payload.get("transcript_path"), root=root)
+            tp = payload.get("transcript_path")
+            if (not _safe_scrub_transcript(tp, root=root)
+                    and isinstance(tp, str) and os.path.isfile(tp)):
+                # A scrub that did not finish proves nothing about this file,
+                # covered or not: the bare token may still be in it.
+                _scrub_failed(conn, payload, agent, now)
             ti = payload.get("tool_input") or {}
             tool = payload.get("tool_name") or "?"
             # `detail` holds the invoked binary for Bash, so CLI-via-Bash usage
@@ -907,13 +1028,12 @@ def capture(root: Path, payload: dict) -> None:
             tp = payload.get("transcript_path")
             if tp and os.path.isfile(tp):
                 # Only a full scrub with masking covered proves the whole file;
-                # a tail scrub leaves an earlier bare token where it was.
-                if _safe_scrub_transcript(tp, full=True, root=root) and covered:
-                    try:
-                        _resolve_masking_refusal(conn, _transcript_key(payload, agent),
-                                                 "rescrubbed", now)
-                    except Exception:
-                        print("stats capture: masking refusal record UNKNOWN", file=sys.stderr)
+                # a tail scrub leaves an earlier bare token where it was. A full
+                # scrub that failed opens a refusal even when masking is covered.
+                if not _safe_scrub_transcript(tp, full=True, root=root):
+                    _scrub_failed(conn, payload, agent, now)
+                elif covered:
+                    _close_after_cleanup(root, conn, _transcript_key(payload, agent), now)
                 inp, out = _transcript_tokens(tp)
                 conn.execute(
                     "INSERT INTO tokens(session, agent, input_toks, output_toks,"
@@ -1317,20 +1437,54 @@ def main(argv=None) -> int:
     return 0
 
 
+def _scan_for_known_tokens(root, dirs) -> int:
+    """0 when no known token value is in any file under dirs, 1 on a hit, 2 unproven.
+
+    The last check before a transfer, on the bytes that would leave: a copy a
+    resolve could not reach (another directory, a race with a running scrub)
+    still holds the value, and only the value finds it, since the token has no
+    shape the history scrubber knows. Without masking covered here the values
+    are not all known, so a clean scan would prove nothing.
+    """
+    problems = token_file_problems(token_file_sources(root))
+    if problems:
+        for line in problems:
+            print(line.replace("stats capture:", "masking UNKNOWN: cannot scan:"))
+        return 2
+    secrets = _known_quipu_bearers(root)
+    hits = []
+    for d in dirs:
+        base = Path(d)
+        if not base.is_dir():
+            print("masking UNKNOWN: a directory to scan is missing")
+            return 2
+        for f in sorted(base.rglob("*")):
+            if f.is_file():
+                data = f.read_bytes()
+                if any(secret in data for secret in secrets):
+                    hits.append(str(f.relative_to(base)))
+    for name in hits:
+        print(f"masking REFUSED: a known token is in {name}")
+    return 1 if hits else 0
+
+
 def _masking_refusals_main(argv) -> int:
-    """`python -m shantytown.stats masking-refusals [--root <shanty>]`.
+    """`python -m shantytown.stats masking-refusals [--root <shanty>] [--scan <dir>]...`.
 
     The gate a transcript-derived transfer off the host asks first: exit 0 when
-    no transcript is open as refused or unknown and at least one capture has
-    recorded its sources, 1 naming each agent with a refused transcript, 2 when
-    nothing proves it either way (no store, no rows, a failed source lookup).
-    The opposite of capture's contract on purpose: here an error must stop the
-    transfer.
+    no transcript is open as refused, scrub-failed or unknown, at least one
+    capture has recorded its sources and, with --scan, no file under each named
+    directory holds a known token value; 1 naming each agent with a refused
+    transcript or each file with a token; 2 when nothing proves it either way
+    (no store, no rows, a failed source lookup, masking not covered for the
+    scan). The opposite of capture's contract on purpose: here every doubt
+    stops the transfer.
     """
     try:
         import argparse
         ap = argparse.ArgumentParser(prog="shantytown.stats masking-refusals")
         ap.add_argument("--root")
+        ap.add_argument("--scan", action="append", default=[])
         a = ap.parse_args(argv)
         from .deployment import resolve_root
         root = resolve_root(a.root)[0]
@@ -1342,12 +1496,20 @@ def _masking_refusals_main(argv) -> int:
             print("masking UNKNOWN: no capture has recorded its token-file sources")
             return 2
         refused = sorted({r["agent"] for r in refusals if r["state"] == "refused"})
-        unknown = sorted({r["agent"] for r in refusals if r["state"] != "refused"})
+        failed = sorted({r["agent"] for r in refusals if r["state"] == SCRUB_FAILED})
+        unknown = sorted({r["agent"] for r in refusals
+                          if r["state"] not in ("refused", SCRUB_FAILED)})
         for agent in refused:
             print(f"masking REFUSED for {agent}")
+        for agent in failed:
+            print(f"masking REFUSED for {agent}: a transcript scrub failed")
         for agent in unknown:
             print(f"masking UNKNOWN for {agent}: its token-file source lookup failed")
-        return 1 if refused else 2 if unknown else 0
+        if refused or failed:
+            return 1
+        if unknown:
+            return 2
+        return _scan_for_known_tokens(root, a.scan) if a.scan else 0
     except SystemExit:
         return 2
     except Exception as e:  # noqa: BLE001 -- any doubt stops the transfer
@@ -1359,10 +1521,14 @@ def _masking_resolve_main(argv) -> int:
     """`python -m shantytown.stats masking-resolve (--list | --transcript <path>) [--root]`.
 
     Closes ONE open refusal, for an agent that may no longer exist to fire a
-    Stop of its own. A transcript still on disk is scrubbed again in full, and
-    only when this process proves masking covered; one gone from disk is
-    recorded as gone. There is deliberately no form that closes more than the
-    transcript it names. Exit 0 closed, 1 refused or nothing open, 2 error.
+    Stop of its own, and only when this process proves masking covered: the
+    token values are what every copy is cleaned of. A transcript still on disk
+    is scrubbed again in full; one gone from disk is recorded as gone. Either
+    way its archived, scrubbed and corpus copies are cleaned first (see
+    clean_transcript_copies), so a closed refusal never leaves a copy holding
+    the token for the sync to send. There is deliberately no form that closes
+    more than the transcript it names. Exit 0 closed, 1 refused or nothing
+    open, 2 error (the refusal stays open).
     """
     try:
         import argparse
@@ -1387,17 +1553,20 @@ def _masking_resolve_main(argv) -> int:
             print("masking-resolve: no open refusal for that transcript")
             return 1
         now = time.time()
+        problems = token_file_problems(token_file_sources(root))
+        if problems:
+            for line in problems:
+                print(line.replace("stats capture:", "masking-resolve:"))
+            print("masking-resolve: NOT resolved; masking is not covered here either")
+            return 1
         if os.path.exists(key):
-            problems = token_file_problems(token_file_sources(root))
-            if problems:
-                for line in problems:
-                    print(line.replace("stats capture:", "masking-resolve:"))
-                print("masking-resolve: NOT resolved; masking is not covered here either")
-                return 1
             _scrub_transcript(key, full=True, root=root)
+            _assert_masked(Path(key), _known_quipu_bearers(root))
             how = "rescrubbed"
         else:
             how = "gone"
+        for line in clean_transcript_copies(root, key):
+            print(f"masking-resolve: cleaned {line}")
         conn = _db(root)
         try:
             _resolve_masking_refusal(conn, key, how, now)
