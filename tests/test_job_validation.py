@@ -36,13 +36,16 @@ def test_checks_see_source_instructions_and_no_projected_hooks(repo):
     hooks = kit / 'hooks.json'
     hooks.write_text('{}\n')
     hooks.chmod(0o444)
-    before = instructions.read_bytes(), hooks.stat(), hooks.read_bytes()
+    # Not the whole stat_result: reading the hook below moves its st_atime
+    # (whole seconds), so a read in a later second than the write would fail.
+    before = instructions.read_bytes(), hooks.stat().st_mtime_ns, hooks.stat().st_mode, hooks.read_bytes()
     check = ('from pathlib import Path; '
              'assert Path("AGENTS.md").read_text() == "# Source instructions\\n"; '
              'assert not Path(".codex/hooks.json").exists(); '
              'assert Path("source.py").read_text() == "answer = 42\\n"')
     assert validate(repo, [sys.executable, '-c', check]) == 0
-    assert before == (instructions.read_bytes(), hooks.stat(), hooks.read_bytes())
+    assert before == (instructions.read_bytes(), hooks.stat().st_mtime_ns, hooks.stat().st_mode,
+                      hooks.read_bytes())
 
 
 def test_real_source_failure_remains_red(repo):
