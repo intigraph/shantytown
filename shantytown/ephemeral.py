@@ -1585,6 +1585,12 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     if pressure:
         # Busy host: the work is fine, so it queues, exactly as for disk.
         raise OverCap(pressure)
+    if harness == "codex":
+        from .codex_auth import refusal as codex_signed_out
+        if refusal := codex_signed_out(root):
+            # Queue, never drop: the work is fine once someone signs in. Each
+            # launch let through here spent ~30 s typing into the sign-in menu.
+            raise OverCap(refusal)
     if refusal := cap_refusal(root, policy, harness, req.job):
         over = policy.max_agents > 0 and not harness_off(policy, harness)
         raise (OverCap if over else Refused)(refusal)
@@ -5915,6 +5921,12 @@ def _storage_job_end(root) -> None:
         cfg, _err = config.load_or_default(Path(root))
         fleet_storage.event(root, cfg.ephemeral, job_end=True)
     except Exception:  # noqa: BLE001 - teardown never fails on the storage pass
+        pass
+    from . import tool_caches
+    try:
+        # Shared tool caches, when free space nears the floor (tool_caches.py).
+        tool_caches.sweep(root, cfg.ephemeral)
+    except Exception:  # noqa: BLE001 - teardown never fails on the cache pass
         pass
 
 

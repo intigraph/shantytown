@@ -1869,6 +1869,41 @@ its JSON) whenever a floor is set, and nothing when none is. Rollback: set
 `disk_floor_gb = 0` and run `st agent spawn --pool resume` to drain anything it
 held.
 
+**Shared tool caches.** No job owns the Go build cache, uv's cache or the temp
+folders that test runs leave in the user's temp root, so neither the job-end
+cleanup nor the reap sweep removed them. `[ephemeral] tool_cache_margin_gb`
+(default `0` = off) clears them at a job end and in the `st fleet tend` reap sweep
+while free space on the watched path is below `disk_floor_gb` plus the margin. It
+runs at most once every 30 minutes, and only these steps:
+
+| Step | Skipped while |
+|---|---|
+| `go clean -cache` | `go build`, `go test`, `go run`, `go install`, `go vet`, `go generate` or gopls is live |
+| `uv cache prune` (never `uv cache clean`) | `uv run` or `uv sync` is live |
+| folders under `pytest-of-<user>` in the temp root | pytest is live |
+| folders matching `tool_cache_temp_globs` in the temp root (default: none) | pytest, `go test` or a Go test binary is live |
+
+GOCACHE is not only `go build`'s: `go install`, `go vet`, `go generate` and gopls
+read and write it too, so each of them holds the Go step. The temp root is
+`getconf DARWIN_USER_TEMP_DIR` on macOS and `/tmp` elsewhere. A temp folder is
+removed only when nothing in it changed in the last hour, it is not a symlink and
+the current user owns it; the same holds for `pytest-of-<user>` itself, which on
+Linux sits in the shared `/tmp` where anyone can plant that name.
+
+st names no other tool's temp folders: a deployment lists its own in
+`tool_cache_temp_globs` (see [adapters](adapters.md#shared-tool-cache-paths)).
+`tool_cache_allowed_roots` (default empty = no limit) bounds every step: a cache
+directory or temp folder whose path, links resolved, is outside every listed root
+is refused and logged, not removed. On a host whose rule is to delete only under
+named folders, list them here; a cache that lives elsewhere is then never touched.
+`pgrep` decides what is live, and a check that gets no answer counts as live.
+Each step writes its path and size before it acts, and the free space after it,
+to the tend or teardown output. One pass spends at most 600 s in all, every `du`
+and tool call included; once that is spent the remaining steps are skipped and the
+cut is logged, so a job end never waits longer. A glob in `tool_cache_temp_globs`
+may not contain `/`. Each tool downloads or rebuilds its cache on the next use. To
+roll back, set the margin to `0`.
+
 **Host CPU and memory.** `[hostcpu] pressure_pct` and `[hostmem] floor_gib` hold new
 work while the host is already busy. Both are off unless set. CPU is read from the
 `some` line of `/proc/pressure/cpu`, the share of time a runnable task waited for a
@@ -2012,6 +2047,9 @@ disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below 
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`
 disk_path = ""              # absolute path to watch; "" = worktree storage root, else the st root
                             # (set it when worktrees land beside checkouts on another mount)
+tool_cache_margin_gb = 0    # below disk_floor_gb + this, clear go/uv caches and old test temp; 0 = off
+tool_cache_temp_globs = []  # temp-root globs of other tools' test folders the pass may remove; [] = none
+tool_cache_allowed_roots = []  # absolute roots; a resolved cache path outside them is refused; [] = no limit
 
 # Signed review verdicts (aegis-c01c.7). All empty = off.
 verdict_graph = ""          # registered Quipu graph IRI the records go into
@@ -2817,8 +2855,8 @@ lines add nothing, and a message carried into a resumed session's transcript
 counts once, in the oldest file that holds it. `usage.counting_version` names
 the counting: `2` is once per message. A record without the field was written by
 the earlier line sum, which counted one message once per block (about 1.4x to
-2.9x on the Mac's job records, median 1.9x). Old records are not rewritten, so a
-reader that compares or sums Claude totals must check the field.
+2.9x on the Mac's job records, median 1.9x). Capture never rewrites an old
+record, so a reader that compares or sums Claude totals must check the field.
 A line naming only the request id counts with the message whose line names
 both ids, in the same file or another file of the job.
 
@@ -2829,7 +2867,46 @@ Version 1 Claude totals are shown apart (`tokens_by_counting`,
 `tokens_earlier_counting`, `usage_by_counting`) and never averaged or summed
 with current ones; one factor cannot convert them.
 The stats `tokens` table records `counting_version` on each row it writes; a
-row written before the column has NULL, the line sum. Old rows are not rewritten.
+row written before the column has NULL, the line sum. `st agent stats` sums only
+rows of the current counting: an agent's earlier-counting rows are counted
+beside its totals (`+N earlier-counting rows not summed`) and one note line
+gives their number.
+
+### Recounting earlier records
+
+```bash
+python -m shantytown.job_usage recount --root <shanty root>          # dry run
+python -m shantytown.job_usage recount --root <shanty root> --apply
+```
+
+The command recounts, from their transcripts and with the installed counting,
+every ledger record (hot and archived) of an earlier counting and every stats
+`tokens` row still NULL. Without `--apply` it writes nothing: it prints each
+record's old and new total and the counts per outcome (`--json` for the data).
+With `--apply` a ledger record keeps its first totals under
+`usage.earlier_counting` (with their version and capture time), takes the
+current `counting_version` and the new totals, and gains `recounted_at`; a
+`tokens` row keeps its first totals in `earlier_input_toks` and
+`earlier_output_toks` and keeps its `updated` time. A record or row whose
+transcript is gone is skipped and counted (`no_transcript`), as is a job that no
+longer has every session file its first capture saw (`transcripts_changed`): a
+deleted file would recount low. A recounted record is of the current counting,
+so a second `--apply` changes nothing. Claude Code deletes its transcripts after
+`cleanupPeriodDays` (30 days by default), so a recount must run before then.
+
+Without `--apply` the stats store is opened read-only (SQLite `mode=ro`): no
+journal-mode change, no table created, no column added. A store written before
+the counting columns existed is still counted, and the output names the columns
+`--apply` would add (`columns missing: would add ...`); `--apply` adds them.
+
+Claude transcripts are read from `~/.claude/projects` by default. A host that
+keeps hard links of older transcripts in another folder of the same shape lists
+every folder to read, in order, with `--transcript-root` (repeatable) or
+`SHANTY_CLAUDE_TRANSCRIPT_ROOTS` (`os.pathsep`-separated); either replaces the
+default, so name the projects folder too. Each session is counted once: a
+session file in two folders, by the same inode or the same session id, is read
+from the first. A session found only in a later folder is recounted, not
+`no_transcript`.
 
 ## Job-owned tool profiles and graph context
 
@@ -3271,6 +3348,18 @@ body's SHA256, plus at most the last 16 KiB of the captured pane. Capture errors
 are recorded by exception type; storage errors warn without changing delivery.
 Files are created exclusively with mode 0600; appends reject replaced, linked
 or permissive files. No trace is collected for ordinary crew sends or unsubmitted typing.
+
+**A signed-out Codex.** When a Codex login is dead (for example, a revoked refresh
+token), Codex replaces its composer with its sign-in menu ("1. Sign in with
+ChatGPT … 3. Provide your own API key"). `codex login status` can still say
+"Logged in", because it reads only the saved file. st recognises the menu before it
+types and also during the wait after typing. It never presses Enter on the menu,
+because every option there needs a person. It names the launch failure "Codex is
+signed out on this host" and writes `ephemeral/codex-signed-out.json`. While that
+file stands, admission queues Codex jobs on this host (Claude jobs are not
+affected), instead of typing ~30 s into the menu for every ticket. The hold clears
+by itself once the job's `auth.json` changes, which a new `codex login` does. When
+no auth file was recorded, it clears after 30 minutes.
 
 Aggregate trace retention runs under the existing job-ledger lock in the
 regular ephemeral reaper. `st agent spawn --reap --dry-run` inventories counts

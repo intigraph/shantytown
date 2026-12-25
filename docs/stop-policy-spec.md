@@ -93,7 +93,7 @@ able to answer "why did my coordinator not stop?" from this list alone.
 | 0 | *(side effect, never blocks)* route + persist my own stop event upward | — | survival before any decision; a verdict must not be able to lose the event |
 | 1 | a pending event is **urgent** — a governance alert, or one that ROSE past an unreachable lead | **BLOCK**: deliver | the alert's content is "an agent is working untracked right now"; a risen event means the tier already failed once |
 | 2 | **Rule Zero**: free feedable workers AND dispatchable work both exist | **BLOCK**: dispatch | there is work to hand out. Sleeping through this is the stall the gate exists to prevent, and it OVERRIDES hibernate |
-| 2a | **P0 plate**: a ready P0 nobody is working on AND capacity to start it, in a state not already blocked on | **BLOCK** once: start, or re-rank or record a real blocker; milestone CI/review waits stay in_progress and say why | Rule Zero for the administrator's own plate and for ephemeral slots (§3.1). Yields to stood-down and over-capacity; overrides hibernate out loud |
+| 2a | **P0 plate**: a ready P0 nobody is working on, or one whose job holdings are UNKNOWN, AND capacity to start it, in a state not already blocked on | **BLOCK** once: start, or re-rank or record a real blocker; milestone CI/review waits stay in_progress and say why | Rule Zero for the administrator's own plate and for ephemeral slots (§3.1). Yields to stood-down and over-capacity; overrides hibernate out loud |
 | 2b | **directive not followed**: the last `st fleet tend` evaluation has a FAIL or UNKNOWN directive, in evidence not already blocked on | **BLOCK** once: `DIRECTIVE NOT FOLLOWED: <key> "<excerpt>" \| evidence: … \| do: …` | the operator's standing instructions, checked (§3.2). Reads tend's record, never re-measures. Yields to stood-down and over-capacity |
 | 3 | **hibernate** declines (policy on, schedule not elapsed) | **ALLOW**, loudly | nothing to dispatch and nothing urgent: quiet is correct. Says how many events stay pending |
 | 4 | a **deliverable** pending event (sender not mid-flight) | **BLOCK**: deliver | the ordinary drain |
@@ -179,6 +179,29 @@ ledger is untouched when a rank above 2a decided (2a never looked), kept while
 the plate is unchanged, and cleared when nothing is startable — a plate that
 empties and refills is a new state. A missing or unreadable ledger reads as
 "never judged": the worst case is one extra block, never a silent one.
+
+**A job is work.** An item is not "nobody is working on" while a task job for
+it is live, launching or ending, or a task ticket for it is queued or claimed,
+on this host or on a declared peer host. The peer's jobs come from the census
+cache that launch admission and the tend pass already save
+(`<root>/governor/peers/`), never over ssh from the hook. When that census is
+missing, unreadable, older than 15 minutes, or carries no job list (or this
+host's own job ledger cannot be read), the unassigned items it could have held
+are **UNKNOWN**: left out of the "nobody is working on" count. The
+administrator's own items stay countable. With no declared peers the census is
+not read.
+
+**UNKNOWN blocks once.** A ready P0 with capacity whose job holdings are
+UNKNOWN blocks rank 2a once per unchanged state, in words that claim only what
+was read: `N ready P0 item(s), job holdings UNKNOWN (<host> (<reason>, <census
+age>)): check or start: <items>` — never "nobody is working on". The state key
+is the plate key plus the UNKNOWN item ids and the reason, with the census age
+taken out (an age that grows every stop would block every stop). The next stop
+over the same state allows, naming the items again (`p0-jobs-unknown` when
+nothing else decided); a changed item set or reason blocks once again, and a
+fresh census that shows the jobs clears it. Allowing UNKNOWN outright was a
+hole: a peer's census is unreadable exactly while that host is overloaded, so
+for hours no unowned ready P0 would have prompted the administrator.
 
 **Fail-open.** A failed board read leaves the plate empty and says
 `P0-plate read FAILED` on stderr; a failed ephemeral read counts 0 slots. When
