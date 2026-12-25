@@ -4,6 +4,7 @@
 
 ### Features
 
+* `[ephemeral] forge_review_token_ref` lets the controller post a review job's Forgejo verdict comment with its own credential, after the job reports. The job token then needs no issue write, which on Forgejo also allows label edits. Unset by default, which keeps the job posting the comment itself.
 * `st agent spawn --release-slot NAME --proof SHA256 --reason TEXT` lets the administrator free the slot of an ended job whose terminal evidence did not verify. The evidence, result and receipt are kept, and the audit is written with the release (aegis-xki.6).
 * `[session_budget.context_by_harness.<harness>] context_window` declares context capacity per harness. Every agent whose card resolves to that harness uses it, including agents named at launch. Agent and role declarations still win, and the fleet window applies only when neither does. An explicit fleet window sized for one harness no longer under-reads another harness's smaller window, about 4x for a 1M fleet window over a 258k Codex window.
 * Check the live dependency and last activity before queuing a Chaski stale-blocker task.

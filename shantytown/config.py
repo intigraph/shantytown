@@ -159,6 +159,11 @@ class Ephemeral:
     forge_by_repo: dict = field(default_factory=dict)
     forge_token_ref: str | None = None
     forgejo_token_ref: str | None = field(default=None, repr=False)
+    # The controller's own Forgejo credential for a review job's verdict
+    # comment. The job token may hold read:issue only, because write:issue
+    # also opens the issue label routes and a job could take a hold off a PR.
+    # Unset keeps the old behaviour: the job posts with its own token.
+    forge_review_token_ref: str | None = None
     max_agents: int = 2
     # True only when the file sets something in [ephemeral]. The defaults above
     # allow a spawn anywhere, so they cannot say whether a deployment runs a pool.
@@ -1861,7 +1866,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
@@ -1945,6 +1950,22 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     values['forge_by_repo'] = dict(forges)
     values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
+    review_ref = tbl.get('forge_review_token_ref')
+    if review_ref is not None:
+        from .accounts import validate_credential_ref, AccountError
+        try:
+            validate_credential_ref(review_ref, 'ephemeral.forge_review_token_ref')
+        except AccountError as error:
+            raise ConfigError(f'{path}: {error}') from None
+        # An env: reference lives in the controller's environment, which every
+        # job it launches inherits unless something strips that one name.
+        if review_ref.startswith('env:'):
+            raise ConfigError(f'{path}: ephemeral.forge_review_token_ref must be a file: or '
+                              'secret: reference, never env: (jobs inherit the environment)')
+        if review_ref == ref:
+            raise ConfigError(f'{path}: ephemeral.forge_review_token_ref must differ from '
+                              'forge_token_ref (the job can read its own credential)')
+        values['forge_review_token_ref'] = review_ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb", "tool_cache_margin_gb",
                 "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
