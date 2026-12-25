@@ -1068,16 +1068,16 @@ class IdleFleetAlerter:
         reason, so the publisher retains the last sample and can say why.
         """
         from . import feed_check
-        from .idle_work import PaneLooks, incomplete, record_failure
+        from .idle_work import CensusIncomplete, PaneLooks, incomplete, record_failure
         looks = PaneLooks(self._root)
 
         def unknown(stage, exc):
             # Normal delivery continues on partial inputs; only the census is
             # UNKNOWN, and it must say where it stopped without raw text.
             failure = incomplete(stage, exc)
+            # One note per run: a later failure must not drop the names.
+            failure = CensusIncomplete(failure.stage, failure.reason, looks.unknown)
             self._log(f"idle census UNKNOWN ({failure})")
-            if looks.unknown and not failure.workers:
-                return        # keep the note that names a worker
             try:
                 record_failure(self._root, failure.stage, failure.reason,
                                workers=failure.workers)

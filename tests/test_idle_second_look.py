@@ -96,7 +96,7 @@ def world(request, tmp_path, monkeypatch):
     root = tmp_path / "root"
     idle_work.observe(root, {}, None, None, push=None, log=None, now=OLD)
 
-    def run(frames, *, dark=(), second_s=0, roles=None):
+    def run(frames, *, dark=(), second_s=0, roles=None, ready_error=None):
         panes = _Panes(clock, {f"p-{n}": f for n, f in frames.items()},
                        f"claude --settings {settings}")
         panes.dark, panes.second_s = {f"p-{n}" for n in dark}, second_s
@@ -104,7 +104,12 @@ def world(request, tmp_path, monkeypatch):
                     for n in frames])
         ready = [dict(id=f"work-{n}", title="queued", assignee=n) for n in frames]
         log = []
-        alerter = IdleFleetAlerter(root, reg, panes, _Runtime(), bd_ready=lambda: ready,
+
+        def bd_ready():
+            if ready_error:
+                raise ready_error
+            return ready
+        alerter = IdleFleetAlerter(root, reg, panes, _Runtime(), bd_ready=bd_ready,
                                    bd_in_progress=lambda cwd: [], log=log.append,
                                    push=lambda *a: None)
         # Delivery is not under test; the ordinary run stops at its audit fence.
@@ -207,6 +212,12 @@ def test_an_unclear_lead_voids_the_count_too(world):
     got = world({"ada": [UNCLEAR], "bob": [IDLE]}, roles={"ada": "lead"})
     assert got.census["samples"] == [[OLD, 0]]
     assert (got.failure["stage"], got.failure["workers"]) == ("leads", {"ada": "pane_unclear"})
+
+
+def test_a_later_failure_in_the_same_run_keeps_the_name(world):
+    got = world({"ada": [UNCLEAR], "bob": [IDLE]}, ready_error=TimeoutError("slow"))
+    assert got.census["samples"] == [[OLD, 0]]
+    assert got.failure["workers"] == {"ada": "pane_unclear"}
 
 
 @pytest.mark.parametrize("frames,count", [
