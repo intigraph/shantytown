@@ -391,6 +391,15 @@ def test_the_result_is_routed_to_the_owner_behind_the_claim(tmp_path, board, mon
     assert cli._spawn_item_assignee(None)("it-1") == NAME
 
 
+def test_an_incomplete_launch_read_never_stops_the_launch(tmp_path, board, monkeypatch):
+    put(board)
+    monkeypatch.setattr(cli, "_tracker", lambda a: board)
+    launch(tmp_path)
+    partial = types.SimpleNamespace(id="it-1", status="open", revision=1)      # no assignee
+    assert cli._spawn_item_status(_args(tmp_path), NAME, snapshot=partial) == ""
+    assert row(board)["assignee"] == NAME
+
+
 def test_the_prompt_asks_a_task_job_for_the_statement(tmp_path):
     text = eph.prompt(launch(tmp_path))
     assert "--item-outcome waits-for-merge" in text and "--item-outcome part --missing" in text

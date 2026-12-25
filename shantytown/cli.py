@@ -5979,7 +5979,7 @@ def _spawn_item_status(a, name, *, timeout=None, snapshot=None) -> str:
     from . import job_item_status
     row = None
     if type(getattr(snapshot, "revision", None)) is int:
-        row = {key: getattr(snapshot, key) for key in ("id", "status", "assignee", "revision")}
+        row = {key: getattr(snapshot, key, None) for key in ("id", "status", "assignee", "revision")}
     return job_item_status.attempt(a.root, name, lambda: _tracker(a), acting=_declared_actor,
                                    timeout=timeout, row=row)
 
