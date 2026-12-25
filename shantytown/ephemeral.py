@@ -1252,20 +1252,24 @@ def review_holders(root, item: str, repo, pr, head, *, ticket: str | None = None
     launched (two reviews of one PR head, measured 2026-12-25). It does not
     match a review pinned to an older head, because after the PR moves that
     review is not this one and the new head still needs its review. With the
-    current head unread, a headless request matches only headless reviews."""
+    current head unread, a headless request matches only headless reviews.
+
+    An explicit head matches a headless queued ticket, which will review the
+    PR's head when it launches, but not a headless live review: that launch
+    could not pin its head, so nothing shows it is reviewing this one."""
     head = head or None
 
-    def same(r):
+    def same(r, queued):
         theirs = r.get("head") or None
         if head is None:
             matches = theirs is None or (current_head is not None and theirs == current_head)
         else:
-            matches = theirs is None or theirs == head
+            matches = theirs == head or (queued and theirs is None)
         return _same_review(r, item, repo, pr) and matches
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
-            if same(r) and r.get("name") != superseded]
+            if same(r, False) and r.get("name") != superseded]
     held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
-             if same(t) and t.get("id") != ticket]
+             if same(t, True) and t.get("id") != ticket]
     return held
 
 

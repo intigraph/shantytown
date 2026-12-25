@@ -438,6 +438,11 @@ def admission_hold_warning(root):
             if not raw:
                 return ''
             hold = json.loads(raw)
+            if 'bound' not in hold:
+                # The local lock records its holder but enforces no hold
+                # bound, so there is no overdue hold to report. Reading this
+                # as an unknown age put a false warning on every local census.
+                return ''
             age = time.time() - hold['started']
             if age > hold['bound']:
                 return f"admission lock held {age:.1f}s exceeds bound {hold['bound']}s"

@@ -4192,6 +4192,17 @@ def test_a_headless_review_is_not_blocked_by_a_review_of_an_older_head(tmp_path)
         "q-00000000000d (queued ticket)"]
 
 
+def test_an_explicit_head_is_not_blocked_by_a_live_review_whose_pin_failed(tmp_path):
+    # A live review with no head pinned may be reviewing any head, so it does
+    # not prove that this explicit head is covered. A queued headless ticket
+    # does: it has not launched, and it reviews the PR's head when it does.
+    live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head=None, state=eph.LIVE)
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == []
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None) == [f"{live['name']} (live)"]
+    _merge_ticket(tmp_path, "q-00000000000e", job="review", item="it-9", pr=9, head=None)
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == ["q-00000000000e (queued ticket)"]
+
+
 @pytest.mark.parametrize("now, blocked", [("h2", False), ("h1", True)])
 def test_a_headless_review_spawn_reads_the_prs_head_before_coalescing(store, monkeypatch, now, blocked):
     root, panes, launched = store

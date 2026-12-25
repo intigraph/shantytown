@@ -1166,3 +1166,22 @@ def test_expired_before_ready_never_degrades_to_local(tmp_path, monkeypatch):
         with fg.admission_lock(tmp_path, 'laptop', {'desktop': peer}, owner='desktop'):
             pytest.fail('expired hold admitted locally')
     assert not (tmp_path / 'governor' / 'admission.lock').exists()
+
+
+def test_held_local_lock_carries_no_hold_warning(tmp_path):
+    # The local lock records who holds it but enforces no hold bound, so a
+    # census taken under it must not report an unknown hold age.
+    with fg.admission_lock(tmp_path, 'desktop', {}, local_required=True):
+        assert fg.admission_hold_warning(tmp_path) == ''
+        assert fg.snapshot('desktop', {}, [], root=tmp_path).get('admission_lock_warning', '') == ''
+
+
+def test_corrupt_held_lock_record_still_warns(tmp_path):
+    import fcntl
+    path = tmp_path / 'governor' / 'admission.lock'
+    path.parent.mkdir()
+    with path.open('w') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.write('{"bound": 5}')
+        handle.flush()
+        assert fg.admission_hold_warning(tmp_path) == 'admission lock hold age unknown'
