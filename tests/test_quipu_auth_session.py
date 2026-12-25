@@ -638,10 +638,10 @@ def _failing_full_scrub(monkeypatch, stats, home):
     monkeypatch.setenv('SHANTY_AGENT', 'fixture-agent')
     real = stats._scrub_transcript
 
-    def scrub(path, *, full=False, root=None):
+    def scrub(path, *, full=False, root=None, **kw):
         if full:
             raise OSError('fixture scrub failure')
-        return real(path, full=full, root=root)
+        return real(path, full=full, root=root, **kw)
     monkeypatch.setattr(stats, '_scrub_transcript', scrub)
 
 
@@ -680,7 +680,7 @@ def test_a_failed_tail_scrub_opens_a_refusal_too(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(home))
     monkeypatch.setenv('SHANTY_AGENT', 'fixture-agent')
 
-    def scrub(path, *, full=False, root=None):
+    def scrub(path, *, full=False, root=None, **kw):
         raise OSError('fixture scrub failure')
     monkeypatch.setattr(stats, '_scrub_transcript', scrub)
     stats.capture(root, {'hook_event_name': 'PostToolUse', 'session_id': 's1',
@@ -780,3 +780,179 @@ def test_refuse_archive_resolve_sync_leaves_no_token_at_the_destination(tmp_path
     assert sync.returncode == 0, sync.stderr
     assert list(dest.rglob('*.md')), 'the clean projection reached the destination'
     _no_token_under(dest, root / 'history', root / 'history-scrubbed', root / 'history-corpus')
+
+
+# A source that is readable but holds no value is not coverage, and the values
+# an operation cleans and verifies against come from the same read that judged
+# coverage: a read that fails after that check must not drop a value from the
+# set (the review finding). Synthetic token and files only.
+@pytest.mark.parametrize('blank', ['', ' \n\t \n'], ids=['empty', 'whitespace'])
+def test_a_blank_named_file_beside_a_valid_one_is_not_covered(tmp_path, blank):
+    root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
+    transcript = _synth_transcript(tmp_path)
+    _refuse(root, home, transcript)
+    raw, *_ = _plant_copies(root, transcript.name)
+    token = tmp_path / 'synth-token'
+    token.write_text(SYNTH + '\n')
+    other = tmp_path / 'blank-token'
+    other.write_text(blank)
+    (root / 'shantytown.toml').write_text(
+        f'[env]\nQUIPU_AUTH_TOKEN_FILE = "{token}"\nQUIPU_TOKEN_FILE = "{other}"\n')
+    env = _hook_env(home)
+    env['SHANTY_AGENT'] = 'fixture-agent'
+    capture = _run_capture(root, home, transcript, env, event='Stop')
+    assert 'QUIPU_TOKEN_FILE from config [env] names a file that is empty' in capture.stderr
+    done = _gate(root, home, '--transcript', str(transcript), cmd='masking-resolve')
+    assert done.returncode == 1 and 'NOT resolved' in done.stdout, done.stdout
+    gate = _gate(root, home)
+    assert gate.returncode == 1 and 'masking REFUSED for fixture-agent' in gate.stdout
+    corpus = tmp_path / 'outgoing'
+    corpus.mkdir()
+    scan = _scan_gate(root, home, corpus)
+    assert scan.returncode != 0, scan.stdout
+    # Control: the same layout with a value in the second file is covered.
+    other.write_text('second-synthetic-fixture-token-77aa\n')
+    done = _gate(root, home, '--transcript', str(transcript), cmd='masking-resolve')
+    assert done.returncode == 0, done.stdout
+    assert SYNTH not in raw.read_text()
+
+
+def _token_read_fails_after(monkeypatch, path, good_reads):
+    """The token file reads normally `good_reads` times, then raises."""
+    real = Path.read_text
+    calls = {'n': 0}
+
+    def read_text(self, *a, **kw):
+        if Path(self) == path:
+            calls['n'] += 1
+            if calls['n'] > good_reads:
+                raise PermissionError('fixture read failure')
+        return real(self, *a, **kw)
+    monkeypatch.setattr(Path, 'read_text', read_text)
+    return calls
+
+
+def _in_process(monkeypatch, home, *argv):
+    from shantytown import stats
+    for k in [k for k in os.environ if k.startswith(('QUIPU_', 'SHANTY_', 'ST_'))]:
+        monkeypatch.delenv(k)
+    monkeypatch.setenv('HOME', str(home))
+    return stats.main(list(argv))
+
+
+def test_a_read_error_after_the_coverage_check_never_drops_a_value(tmp_path, monkeypatch, capsys):
+    # Resolve: the one read that proves coverage is the read that cleans. Before
+    # the fix the second read failed silently, nothing was cleaned and the
+    # refusal closed with the token still in the archived copy.
+    root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
+    transcript = _synth_transcript(tmp_path)
+    _refuse(root, home, transcript)
+    raw, *_ = _plant_copies(root, transcript.name)
+    _covered(root, tmp_path)
+    _token_read_fails_after(monkeypatch, tmp_path / 'synth-token', good_reads=1)
+    code = _in_process(monkeypatch, home, 'masking-resolve', '--root', str(root),
+                       '--transcript', str(transcript))
+    monkeypatch.undo()
+    out = capsys.readouterr().out
+    assert SYNTH not in out
+    open_rows = _gate(root, home).returncode != 0
+    if code == 0:
+        assert not open_rows
+        assert SYNTH not in raw.read_text() and SYNTH not in transcript.read_text()
+    else:
+        assert open_rows, 'a resolve that did not finish must leave the refusal open'
+
+
+def test_a_read_error_during_resolution_keeps_the_refusal_open(tmp_path, monkeypatch, capsys):
+    root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
+    transcript = _synth_transcript(tmp_path)
+    _refuse(root, home, transcript)
+    raw, *_ = _plant_copies(root, transcript.name)
+    _covered(root, tmp_path)
+    _token_read_fails_after(monkeypatch, tmp_path / 'synth-token', good_reads=0)
+    code = _in_process(monkeypatch, home, 'masking-resolve', '--root', str(root),
+                       '--transcript', str(transcript))
+    monkeypatch.undo()
+    assert code != 0 and 'unreadable' in capsys.readouterr().out
+    assert _gate(root, home).returncode == 1
+    assert SYNTH in raw.read_text()
+
+
+def test_a_read_error_after_the_stop_coverage_check_keeps_the_refusal_open(tmp_path, monkeypatch):
+    # The agent's own Stop: coverage is judged at the start of the firing; a
+    # read that fails before the close leaves the refusal open, not closed
+    # with the archived copy unscrubbed.
+    from shantytown import stats
+    root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
+    transcript = _synth_transcript(tmp_path)
+    _refuse(root, home, transcript)
+    raw, *_ = _plant_copies(root, transcript.name)
+    _covered(root, tmp_path)
+    for k in [k for k in os.environ if k.startswith(('QUIPU_', 'SHANTY_', 'ST_'))]:
+        monkeypatch.delenv(k)
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('SHANTY_AGENT', 'fixture-agent')
+    _token_read_fails_after(monkeypatch, tmp_path / 'synth-token', good_reads=1)
+    stats.capture(root, {'hook_event_name': 'Stop', 'session_id': 's1',
+                         'transcript_path': str(transcript)})
+    monkeypatch.undo()
+    if SYNTH in raw.read_text() or SYNTH in transcript.read_text():
+        assert _gate(root, home).returncode == 1
+
+
+def test_a_read_error_after_the_scan_coverage_check_sends_nothing(tmp_path, monkeypatch, capsys):
+    root, home, _agent, transcript = _fixture(tmp_path, lambda shared: {})
+    _covered(root, tmp_path)
+    env = _hook_env(home)
+    env['SHANTY_AGENT'] = 'fixture-agent'
+    _run_capture(root, home, transcript, env, event='Stop')
+    corpus = tmp_path / 'outgoing'
+    (corpus / 'fixture-agent').mkdir(parents=True)
+    (corpus / 'fixture-agent' / 'stale.md').write_text(f'[user/text] token {SYNTH}\n')
+    _token_read_fails_after(monkeypatch, tmp_path / 'synth-token', good_reads=1)
+    code = _in_process(monkeypatch, home, 'masking-refusals', '--root', str(root),
+                       '--scan', str(corpus))
+    monkeypatch.undo()
+    assert code != 0, capsys.readouterr().out
+
+
+def _unreadable(path):
+    if os.geteuid() == 0:
+        pytest.skip('root reads a mode-000 directory')
+    path.chmod(0)
+
+
+def test_an_unreadable_subtree_keeps_the_refusal_open(tmp_path):
+    root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
+    transcript = _synth_transcript(tmp_path)
+    _refuse(root, home, transcript)
+    _raw, scrubbed, *_ = _plant_copies(root, transcript.name)
+    _covered(root, tmp_path)
+    _unreadable(scrubbed.parent)
+    try:
+        done = _gate(root, home, '--transcript', str(transcript), cmd='masking-resolve')
+        assert done.returncode == 2 and 'UNKNOWN' in done.stdout, done.stdout
+        assert _gate(root, home).returncode == 1
+    finally:
+        scrubbed.parent.chmod(0o700)
+    done = _gate(root, home, '--transcript', str(transcript), cmd='masking-resolve')
+    assert done.returncode == 0, done.stdout
+
+
+def test_an_unreadable_subtree_in_the_outgoing_tree_sends_nothing(tmp_path):
+    root, home, _agent, transcript = _fixture(tmp_path, lambda shared: {})
+    _covered(root, tmp_path)
+    env = _hook_env(home)
+    env['SHANTY_AGENT'] = 'fixture-agent'
+    _run_capture(root, home, transcript, env, event='Stop')
+    corpus = tmp_path / 'outgoing'
+    hidden = corpus / 'fixture-agent'
+    hidden.mkdir(parents=True)
+    (hidden / 'stale.md').write_text(f'[user/text] token {SYNTH}\n')
+    _unreadable(hidden)
+    try:
+        gate = _scan_gate(root, home, corpus)
+        assert gate.returncode == 2 and 'UNKNOWN' in gate.stdout, gate.stdout
+    finally:
+        hidden.chmod(0o700)
+    assert _scan_gate(root, home, corpus).returncode == 1

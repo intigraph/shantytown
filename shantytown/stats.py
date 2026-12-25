@@ -496,26 +496,43 @@ def _config_env(root) -> tuple[dict, bool]:
 ENV_SOURCE, CONFIG_SOURCE = "environment", "config [env]"
 
 
-def _file_state(path: Path) -> str:
-    """ok | missing | unreadable for a named token file; the value is discarded."""
+#: Shorter values are never masked: replacing a misconfigured value such as
+#: "yes" would destroy unrelated transcript content rather than protect a secret.
+_MIN_BEARER = 16
+
+
+def _read_token_file(path: Path) -> tuple[str, str]:
+    """(state, value) for one token file: ok, missing, unreadable, empty or too-short.
+
+    A readable file with no usable value is a state of its own, not "ok": the
+    coverage check once passed an empty file as covered while the value read
+    later dropped it, so a refusal closed with the token it should hold unknown.
+    """
     try:
-        path.read_text(encoding="utf-8")
+        value = path.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
-        return "missing"
+        return "missing", ""
     except (OSError, UnicodeError):
-        return "unreadable"
-    return "ok"
+        return "unreadable", ""
+    if not value:
+        return "empty", ""
+    if len(value) < _MIN_BEARER:
+        return "too-short", ""
+    return "ok", value
 
 
-def token_file_sources(root=None) -> dict:
-    """{key: [sources]} for both token-file keys, plus what masking cannot cover.
+def _resolve_masking(root=None) -> tuple[dict, tuple[bytes, ...]]:
+    """(sources, values): what masking covers and the values, from ONE read.
 
-    The values the hook resolves (two keys, two sources) are reported by name
-    and source only, so a read-back can prove them without a path or a token
-    ever leaving the process. "files" lists each named file that is missing or
-    unreadable: its token is not masked, and saying nothing would read as
-    covered. "agent_override" is set when the process QUIPU_AUTH_TOKEN_FILE is
-    a per-agent credential, which replaces the shared key in the environment;
+    Coverage and the values come from the same read of each file, so a file
+    that changes or fails between two reads cannot be judged covered by the
+    first and then skipped by the second. Every named file that yields no
+    value is listed in sources["files"]; the default ~/.config/quipu/token is
+    optional, but one that exists and cannot be read is listed too.
+    Values are never rendered: sources holds key names, labels and states only.
+
+    "agent_override" is set when the process QUIPU_AUTH_TOKEN_FILE is a
+    per-agent credential, which replaces the shared key in the environment;
     without a shared key in [env] the shared token is then masked nowhere.
     """
     from .crew_credentials import managed_cli_path
@@ -525,61 +542,79 @@ def token_file_sources(root=None) -> dict:
                   if (source.get(name) or '').strip()]
            for name in _TOKEN_FILE_KEYS}
     out["config"] = "read" if readable else "unreadable"
+    values: list[str] = []
+    env_value = os.environ.get("QUIPU_AUTH_TOKEN", "").strip()
+    if env_value:
+        values.append(env_value)
+    seen: dict[Path, tuple[str, str]] = {}
+
+    def read(path: Path) -> tuple[str, str]:
+        if path not in seen:
+            seen[path] = _read_token_file(path)
+            if seen[path][0] == "ok":
+                values.append(seen[path][1])
+        return seen[path]
+
     files = []
     for label, source in ((ENV_SOURCE, os.environ), (CONFIG_SOURCE, configured)):
         for name in _TOKEN_FILE_KEYS:
             value = (source.get(name) or '').strip()
             if value:
-                state = _file_state(Path(value).expanduser())
+                state = read(Path(value).expanduser())[0]
                 if state != "ok":
                     files.append({"key": name, "source": label, "state": state})
+    if read(Path.home() / '.config/quipu/token')[0] == "unreadable":
+        files.append({"key": "default token file", "source": "home", "state": "unreadable"})
     out["files"] = files
     agent_file = (os.environ.get("QUIPU_AUTH_TOKEN_FILE") or "").strip()
     out["agent_override"] = bool(agent_file) and managed_cli_path(agent_file)
-    return out
+    return out, tuple(dict.fromkeys(v.encode() for v in values if len(v) >= _MIN_BEARER))
 
 
-def _token_file_paths(root=None) -> set[Path]:
-    """Every token file to mask: the default one and both keys from both sources.
+def token_file_sources(root=None) -> dict:
+    """{key: [sources]} for both token-file keys, plus what masking cannot cover.
 
-    An agent with its own credential has QUIPU_AUTH_TOKEN_FILE replaced in its
-    environment, while the shared file is still named in [env]; either may
-    appear in output, so both are masked.
+    The values the hook resolves (two keys, two sources) are reported by name
+    and source only, so a read-back can prove them without a path or a token
+    ever leaving the process. "files" lists each named file that is missing,
+    unreadable, empty or too short: its token is not masked, and saying
+    nothing would read as covered.
     """
-    paths = {Path.home() / '.config/quipu/token'}
-    configured, _readable = _config_env(root)
-    for source in (os.environ, configured):
-        for name in _TOKEN_FILE_KEYS:
-            value = (source.get(name) or '').strip()
-            if value:
-                paths.add(Path(value).expanduser())
-    return paths
+    return _resolve_masking(root)[0]
 
 
 def _known_quipu_bearers(root=None) -> tuple[bytes, ...]:
     """Return bearer values without ever rendering them in hook output.
 
-    Read both sources: a session can retain the pre-rotation environment value
-    while the file already contains its replacement. Both have appeared in the
-    same operational window, and either value is sensitive transcript content.
+    Best effort, for the capture's masking: a file that cannot be read masks
+    nothing, and the capture's own coverage check opens the refusal for it.
+    Both sources are read: a session can retain the pre-rotation environment
+    value while the file already contains its replacement, and either value
+    is sensitive transcript content. A deployment-specific token path is named
+    through QUIPU_AUTH_TOKEN_FILE (or QUIPU_TOKEN_FILE), not built in.
     """
-    values: list[str] = []
-    env_value = os.environ.get("QUIPU_AUTH_TOKEN", "").strip()
-    if env_value:
-        values.append(env_value)
-    # Mask shadowed sources too: redaction is broader than writer resolution.
-    # A deployment-specific token path is named through QUIPU_AUTH_TOKEN_FILE
-    # (or QUIPU_TOKEN_FILE), not built in: a fresh install has no such file.
-    for token_file in _token_file_paths(root):
-        try:
-            file_value = token_file.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeError):
-            continue
-        if file_value:
-            values.append(file_value)
-    # Refuse tiny strings: replacing a short misconfigured value such as "yes"
-    # would destroy unrelated transcript content rather than protect a secret.
-    return tuple(dict.fromkeys(v.encode() for v in values if len(v) >= 16))
+    return _resolve_masking(root)[1]
+
+
+class MaskingNotCovered(Exception):
+    """Raised with the problem lines when an operation needs every value known."""
+
+
+def covered_bearers(root=None) -> tuple[bytes, ...]:
+    """Every token value, from one validated read; raise MaskingNotCovered on doubt.
+
+    For the operations that close a refusal or clear a transfer: a value
+    missing from the set they clean and verify against is a token they would
+    pass, so any missing, unreadable, empty or too-short source stops them.
+    """
+    sources, values = _resolve_masking(root)
+    problems = token_file_problems(sources)
+    if problems:
+        raise MaskingNotCovered(problems)
+    if not values:
+        raise MaskingNotCovered(["stats capture: no token value could be read; "
+                                 "masking UNKNOWN"])
+    return values
 
 
 #: A refusal opened because a transcript scrub did not finish; the gate treats
@@ -711,11 +746,28 @@ def _is_copy_of(path: Path, key: str) -> bool:
     return stem == Path(key).stem
 
 
+def _walk_files(base: Path):
+    """Every file (and symlink) under base, in order; raise on any unread directory.
+
+    Path.rglob skips a subdirectory it cannot list without a word, so a walk
+    that missed a copy, or a scan that missed a file, still reported success.
+    """
+    def fail(err):
+        raise err
+    for dirpath, dirnames, filenames in os.walk(base, onerror=fail):
+        dirnames.sort()
+        here = Path(dirpath)
+        links = [d for d in dirnames if (here / d).is_symlink()]
+        for name in sorted(filenames + links):
+            yield here / name
+
+
 def transcript_copies(root, key: str) -> list[tuple[str, Path]]:
     """Every copy of one transcript under the history directories.
 
-    A directory that exists but cannot be walked raises: an unread directory may
-    hold a copy, and a resolve must not close on what it could not see.
+    A directory that exists but cannot be walked, at any depth, raises: an
+    unread directory may hold a copy, and a resolve must not close on what it
+    could not see.
     """
     found = []
     for kind, d in _copy_dirs(root):
@@ -723,9 +775,10 @@ def transcript_copies(root, key: str) -> list[tuple[str, Path]]:
             continue
         if not d.is_dir():
             raise NotADirectoryError(f"{kind} history location is not a directory")
-        pattern = "*.jsonl" if kind != "corpus" else "*"
-        for f in sorted(d.rglob(pattern)):
-            if (f.is_file() or f.is_symlink()) and _is_copy_of(f, key):
+        for f in _walk_files(d):
+            if kind != "corpus" and f.suffix != ".jsonl":
+                continue
+            if _is_copy_of(f, key):
                 found.append((kind, f))
     return found
 
@@ -736,7 +789,7 @@ def _assert_masked(path: Path, secrets) -> None:
         raise ValueError("a known token survived the scrub")
 
 
-def clean_transcript_copies(root, key: str) -> list[str]:
+def clean_transcript_copies(root, key: str, secrets=None) -> list[str]:
     """Clean every copy of one transcript BEFORE its refusal closes; raise on doubt.
 
     The source was scrubbed in place at equal length, so the capture's
@@ -748,12 +801,15 @@ def clean_transcript_copies(root, key: str) -> list[str]:
     is scrubbed (a relocated target included) and then removed, so the next
     scrub and projection rebuild it from the clean archive. Every file is read
     back afterwards. Returns one "<kind>: <name>" line per copy; any error
-    propagates and the caller keeps the refusal open.
+    propagates and the caller keeps the refusal open. The values come from
+    one validated read (covered_bearers), and the same set scrubs and verifies
+    every copy: no value is dropped between the check and the cleaning.
     """
-    secrets = _known_quipu_bearers(root)
+    if secrets is None:
+        secrets = covered_bearers(root)
     done = []
     for kind, f in transcript_copies(root, key):
-        _scrub_transcript(str(f), full=True, root=root)
+        _scrub_transcript(str(f), full=True, root=root, secrets=secrets)
         _assert_masked(f, secrets)
         if kind != "raw":
             f.unlink()
@@ -843,10 +899,10 @@ def _mask(length: int) -> bytes:
     return (marker + b"*" * length)[:length]
 
 
-def _redact_bearer_output(data: bytes, root=None) -> tuple[bytes, int]:
+def _redact_bearer_output(data: bytes, root=None, secrets=None) -> tuple[bytes, int]:
     """Redact credential-shaped OUTPUT while preserving every byte offset."""
     count = 0
-    for secret in _known_quipu_bearers(root):
+    for secret in _known_quipu_bearers(root) if secrets is None else secrets:
         hits = data.count(secret)
         if hits:
             data = data.replace(secret, _mask(len(secret)))
@@ -860,7 +916,7 @@ def _redact_bearer_output(data: bytes, root=None) -> tuple[bytes, int]:
     return _BEARER_OUTPUT.sub(redact_match, data), count
 
 
-def _scrub_transcript(path: str, *, full: bool = False, root=None) -> int:
+def _scrub_transcript(path: str, *, full: bool = False, root=None, secrets=None) -> int:
     """Scrub a transcript in place; PostToolUse tails, Stop checks all of it.
 
     Equal-length replacement preserves JSONL validity, offsets, and the inode a
@@ -869,11 +925,13 @@ def _scrub_transcript(path: str, *, full: bool = False, root=None) -> int:
     """
     with open(path, "r+b") as fh:
         size = fh.seek(0, os.SEEK_END)
-        overlap = max((len(v) for v in _known_quipu_bearers(root)), default=256)
+        if secrets is None:
+            secrets = _known_quipu_bearers(root)
+        overlap = max((len(v) for v in secrets), default=256)
         start = 0 if full else max(0, size - _SCRUB_TAIL_BYTES - overlap)
         fh.seek(start)
         before = fh.read()
-        after, count = _redact_bearer_output(before, root)
+        after, count = _redact_bearer_output(before, root, secrets)
         if count:
             fh.seek(start)
             fh.write(after)
@@ -906,12 +964,21 @@ def _scrub_failed(conn, payload, agent, now) -> None:
         print("stats capture: masking refusal record UNKNOWN", file=sys.stderr)
 
 
-def _close_after_cleanup(root, conn, key: str, now: float) -> None:
-    """Close an open refusal only after every copy of the transcript is clean."""
+def _close_after_cleanup(root, conn, key: str, now: float, transcript=None) -> None:
+    """Close an open refusal only after every copy of the transcript is clean.
+
+    The values are read once here and that one set verifies the transcript
+    and cleans its copies: the coverage check at the start of the firing is an
+    earlier read, and a file that turned empty or unreadable since then must
+    keep the refusal open, not close it with that value unchecked.
+    """
     try:
         if not _open_masking_refusal(conn, key):
             return
-        clean_transcript_copies(root, key)
+        secrets = covered_bearers(root)
+        if transcript is not None:
+            _assert_masked(Path(transcript), secrets)
+        clean_transcript_copies(root, key, secrets)
         _resolve_masking_refusal(conn, key, "rescrubbed", now)
     except Exception as exc:  # noqa: BLE001 -- the refusal stays open
         print(f"stats capture: copies of a refused transcript not cleaned "
@@ -1033,7 +1100,7 @@ def capture(root: Path, payload: dict) -> None:
                 if not _safe_scrub_transcript(tp, full=True, root=root):
                     _scrub_failed(conn, payload, agent, now)
                 elif covered:
-                    _close_after_cleanup(root, conn, _transcript_key(payload, agent), now)
+                    _close_after_cleanup(root, conn, _transcript_key(payload, agent), now, tp)
                 inp, out = _transcript_tokens(tp)
                 conn.execute(
                     "INSERT INTO tokens(session, agent, input_toks, output_toks,"
@@ -1444,21 +1511,23 @@ def _scan_for_known_tokens(root, dirs) -> int:
     resolve could not reach (another directory, a race with a running scrub)
     still holds the value, and only the value finds it, since the token has no
     shape the history scrubber knows. Without masking covered here the values
-    are not all known, so a clean scan would prove nothing.
+    are not all known, so a clean scan would prove nothing; the values come
+    from one validated read, and a file or directory that cannot be read
+    raises, which the caller turns into UNKNOWN.
     """
-    problems = token_file_problems(token_file_sources(root))
-    if problems:
-        for line in problems:
+    try:
+        secrets = covered_bearers(root)
+    except MaskingNotCovered as e:
+        for line in e.args[0]:
             print(line.replace("stats capture:", "masking UNKNOWN: cannot scan:"))
         return 2
-    secrets = _known_quipu_bearers(root)
     hits = []
     for d in dirs:
         base = Path(d)
         if not base.is_dir():
             print("masking UNKNOWN: a directory to scan is missing")
             return 2
-        for f in sorted(base.rglob("*")):
+        for f in _walk_files(base):
             if f.is_file():
                 data = f.read_bytes()
                 if any(secret in data for secret in secrets):
@@ -1553,19 +1622,20 @@ def _masking_resolve_main(argv) -> int:
             print("masking-resolve: no open refusal for that transcript")
             return 1
         now = time.time()
-        problems = token_file_problems(token_file_sources(root))
-        if problems:
-            for line in problems:
+        try:
+            secrets = covered_bearers(root)
+        except MaskingNotCovered as e:
+            for line in e.args[0]:
                 print(line.replace("stats capture:", "masking-resolve:"))
             print("masking-resolve: NOT resolved; masking is not covered here either")
             return 1
         if os.path.exists(key):
-            _scrub_transcript(key, full=True, root=root)
-            _assert_masked(Path(key), _known_quipu_bearers(root))
+            _scrub_transcript(key, full=True, root=root, secrets=secrets)
+            _assert_masked(Path(key), secrets)
             how = "rescrubbed"
         else:
             how = "gone"
-        for line in clean_transcript_copies(root, key):
+        for line in clean_transcript_copies(root, key, secrets):
             print(f"masking-resolve: cleaned {line}")
         conn = _db(root)
         try:

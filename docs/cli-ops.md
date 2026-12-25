@@ -155,8 +155,9 @@ process environment and `[env]` in `<root>/shantytown.toml`, so a shared file
 stays masked when an agent's own credential overrides the variable. No other
 path is built in: a token file at any other location is not masked. The capture
 hook prints one `REFUSED token-file masking` line, on every firing, for each case
-masking cannot cover: neither key set anywhere; a named file that is missing or
-unreadable; and an agent whose `QUIPU_AUTH_TOKEN_FILE` is its own per-agent
+masking cannot cover: neither key set anywhere; a named file that is missing,
+unreadable, empty, whitespace only or too short to mask (under 16 characters);
+an existing `~/.config/quipu/token` that cannot be read; and an agent whose `QUIPU_AUTH_TOKEN_FILE` is its own per-agent
 credential while `[env]` names no shared token file. `st ops hooks check` then
 names the agent (`TOKEN-FILE`), lists the reason, and exits 1. The check reads
 back, per agent, which source supplied each key, as the capture last saw it; it
@@ -176,8 +177,11 @@ with the known token values, and the copies under `ST_HISTORY_SCRUBBED_DIR` and
 `ST_HISTORY_CORPUS_DIR` (with the scrub record) are scrubbed and removed, so the
 next scrub and projection rebuild them from the clean archive. Each directory is
 read from its variable when set and from `<root>/history`, `history-scrubbed`
-and `history-corpus` beside it. A copy that cannot be cleaned or read back keeps
-the refusal open. `--list` names the open transcripts. Nothing closes more than
+and `history-corpus` beside it. The token values are read once per operation,
+and that one validated set decides coverage and cleans and verifies every copy:
+a file that fails or turns blank after the check cannot drop its value from the
+cleaning. A copy that cannot be cleaned or read back, and a directory at any
+depth that cannot be listed, keeps the refusal open. `--list` names the open transcripts. Nothing closes more than
 the transcript named, and nothing expires by time; until then
 `st ops hooks check` names the agent and exits 1.
 `python -m shantytown.stats masking-refusals [--root <root>] [--scan <dir>]...`
@@ -185,7 +189,8 @@ asks the same record (exit 0 covered, 1 names agents with a refused or
 scrub-failed transcript, 2 unknown: no store, no capture recorded, or a capture
 whose source lookup failed). With `--scan` it then reads every file under each
 directory and exits 1, naming the file, when one holds a known token value, and
-2 when masking is not covered in its own process or a directory is missing.
+2 when masking is not covered in its own process, a directory is missing, or a
+file or subdirectory under it cannot be read.
 `scripts/st-history-corpus.sh` asks it with `--scan` on the projected records
 before syncing to `ST_HISTORY_CORPUS_SYNC_DEST` and, unless it exits 0, skips the
 transfer off the host and says so.
