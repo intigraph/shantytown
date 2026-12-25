@@ -192,6 +192,10 @@ class Ephemeral:
     recruit_reserve: int = 0
     mini: dict = field(default_factory=dict)
     unattended_uid_ready: bool = False
+    # [ephemeral.apply]: whether apply jobs may run under the ordinary job
+    # account, and the groups and tags no apply job may ever take, attended or
+    # protected. Empty = attended off, nothing listed.
+    apply: dict = field(default_factory=dict, kw_only=True)
     # Independent activation gate for the signed controller launch bridge.
     recruitment_launch_ready: bool = False
     review_enqueue_enabled: bool = False
@@ -1865,7 +1869,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
@@ -1903,6 +1907,11 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         values['mini'] = configuration(tbl.get('mini', {}))
     except ValueError as error:
         raise ConfigError(f'{path}: ephemeral.{error}') from error
+    from . import job_apply_attended
+    try:
+        values["apply"] = job_apply_attended.configuration(tbl["apply"]) if "apply" in tbl else {}
+    except ValueError as error:
+        raise ConfigError(f"{path}: ephemeral.{error}") from error
     publish_first = tbl.get('task_publish_first', True)
     if type(publish_first) is not bool:
         raise ConfigError(f'{path}: ephemeral.task_publish_first must be true or false')

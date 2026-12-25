@@ -408,6 +408,7 @@ def snapshot(host, governors, agents, *, now=None, hosts=None, admission_owner=N
                                for j in ephemeral.live(root) if j.get('work_class') == 'dream']
         from . import peer_items
         value[peer_items.KEY] = peer_items.census_rows(root)
+        value[peer_items.REPORTS_KEY] = peer_items.census_reports(root, now=now)
         value['admission_lock_warning'] = admission_hold_warning(root)
     value['admission_owner'] = admission_owner or (host if not hosts or len(hosts) == 1 else None)
     return value
