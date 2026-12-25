@@ -187,6 +187,33 @@ def test_task_prompt_names_the_comment_link_direction(tmp_path):
 
 
 @pytest.mark.parametrize("settings", [
+    {"job": "task"},
+    {"job": "review", "pr": 7},
+    {"job": "task", "read_only": True, "task_brief": "Report the count."},
+    {"job": "task", "harness": "opencode"},
+])
+def test_prompt_gives_the_exact_directive_query_and_its_warning(tmp_path, monkeypatch, settings):
+    monkeypatch.setenv("CAMAYOC_PLANE_NS", "https://memory.example/plane/")
+    monkeypatch.setenv("SHANTY_ONTO_NS", "http://example.test/ontology/")
+    text = eph.prompt(_rec(tmp_path, repo="o/n", **settings))
+    assert ("one name per query, with graph set to https://memory.example/plane/crew/declared:\n"
+            "SELECT ?p ?o WHERE { <EXACT-NAME> ?p ?o } LIMIT 60\n") in text
+    assert ("(<https://memory.example/mem/mem/directive/...> or "
+            "<http://example.test/ontology/mem/directive/...>) in a second query") in text
+    assert "Never put a list of names (VALUES) together with GRAPH ?g." in text
+    assert "A 408 is UNKNOWN; do not repeat the same query." in text
+
+
+def test_directive_query_uses_the_default_plane_and_refuses_a_bad_one(tmp_path, monkeypatch):
+    monkeypatch.delenv("CAMAYOC_PLANE_NS", raising=False)
+    text = eph.prompt(_rec(tmp_path, repo="o/n"))
+    assert "graph set to https://camayoc.local/plane/crew/declared:" in text
+    assert "ask for the other spelling of the name in a second query" in text
+    monkeypatch.setenv("CAMAYOC_PLANE_NS", "not an iri> }")
+    assert "<EXACT-NAME>" not in eph.prompt(_rec(tmp_path, repo="o/n"))
+
+
+@pytest.mark.parametrize("settings", [
     {},
     {"uid_binding": {"uid": 60000, "sha256": "a" * 64}},
     {"forge": "forgejo"},
@@ -2071,6 +2098,48 @@ def test_a_failed_comment_is_reported_not_hidden(store, monkeypatch):
     assert "NOT posted" in eph.read(root, rec["name"])["result"]["summary"]
 
 
+def test_a_forgejo_review_report_with_a_controller_credential_does_not_post(store, monkeypatch):
+    """The job's report leaves the verdict for the controller: no forge call
+    from the job process, so the job token needs no issue write."""
+    root, rec = _attended_review(store, monkeypatch)
+    eph.write(root, {**eph.read(root, rec["name"]), "forge": "forgejo"})
+    toml = root / "shantytown.toml"
+    toml.write_text(toml.read_text() + 'forge_review_token_ref = "file:/example/controller-review"\n')
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a, **k: pytest.fail("job posted"))
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda *a, **k: pytest.fail("job reached the forge"))
+    head = "e" * 40
+    assert _st(root, "--report", "--verdict", "request-changes", "--head", head,
+               "--summary", "1. a test cannot fail") in (cli.OK, cli.CANNOT_TELL)
+    after = eph.read(root, rec["name"])
+    assert after["review_comment"] == {"state": "queued", "verdict": "request-changes",
+                                       "head": head, "summary": "1. a test cannot fail"}
+    assert cli.REVIEW_COMMENT_QUEUED in after["result"]["summary"]
+    assert "acknowledgement UNKNOWN" not in after["result"]["summary"]
+    # The comment is the Forgejo veto and it is not on the PR yet.
+    assert cli.REVIEW_COMMENT_VETO_UNKNOWN in after["result"]["summary"]
+
+
+def test_a_queued_forgejo_approve_runs_no_landing_step(store, monkeypatch):
+    """The controller posts the APPROVE after the report, so the report lands
+    nothing: no landing may run before the PR carries its verdict."""
+    root, rec = _attended_review(store, monkeypatch)
+    eph.write(root, {**eph.read(root, rec["name"]), "forge": "forgejo"})
+    toml = root / "shantytown.toml"
+    toml.write_text(toml.read_text() + 'forge_review_token_ref = "file:/example/controller-review"\n')
+    for step in ("_spawn_auto_merge", "_spawn_clear_own_changes", "_spawn_release_own_hold",
+                 "_spawn_post_review_comment"):
+        monkeypatch.setattr(cli, step, lambda *a, _s=step, **k: pytest.fail(f"{_s} ran"))
+    monkeypatch.setattr("shantytown.forge_lifecycle.land", lambda *a, **k: pytest.fail("landed"))
+    head = "e" * 40
+    assert _st(root, "--report", "--verdict", "approve", "--head", head,
+               "--summary", "1. sound") in (cli.OK, cli.CANNOT_TELL)
+    after = eph.read(root, rec["name"])
+    assert after["review_comment"]["state"] == "queued"
+    assert cli.REVIEW_COMMENT_LANDING_HELD in after["result"]["summary"]
+    assert after["landing"] == {"state": "unproved", "head": head,
+                                "error": cli.REVIEW_COMMENT_LANDING_HELD}
+
+
 # --- codex job trust (aegis-e579) ------------------------------------------------
 # Codex 0.161 stops a folder with no trust record on "Trust this folder?"; the
 # job pane read as ready and st typed the job into the dialog. The spawner now
@@ -2795,22 +2864,32 @@ def test_a_harness_capped_at_zero_is_refused_not_queued(tmp_path):
 def test_with_shares_configured_the_under_share_track_drains_first(tmp_path):
     shares = eph.SUGGESTED_TRACK_SHARES
     # Live: two roadmap jobs. roadmap is at 100% of live slots against a 50%
-    # share; ops (20%) is the furthest below. An ops ticket of LOWER priority
-    # and younger age goes first; without shares it would go last.
+    # share; ops (20%) is the furthest below. Of tickets with ONE priority the
+    # youngest, on ops, goes first; without shares it would go last.
     _rec(tmp_path, name="eph-task-a00001", track="roadmap")
     _rec(tmp_path, name="eph-task-a00002", track="roadmap")
-    _tk(tmp_path, "it-road", track="roadmap", priority=0, at=NOW, tid="1" * 12)
+    _tk(tmp_path, "it-road", track="roadmap", priority=1, at=NOW, tid="1" * 12)
     _tk(tmp_path, "it-back", track="backlog", priority=1, at=NOW + 1, tid="2" * 12)
-    _tk(tmp_path, "it-ops", track="ops", priority=3, at=NOW + 2, tid="3" * 12)
+    _tk(tmp_path, "it-ops", track="ops", priority=1, at=NOW + 2, tid="3" * 12)
     live = eph.live(tmp_path)
     off = eph.route(eph.tickets(tmp_path), live, cap=10, harness_caps={}, shares={})
     assert [t["item"] for t in off] == ["it-road", "it-back", "it-ops"]
     on = eph.drain_plan(eph.tickets(tmp_path), live, cap=4, harness_caps={}, shares=shares)
     # ops first (20% under). Then with ops 1/3, backlog 0/3 is 15% under while
-    # roadmap 2/3 is 17% over: backlog before the higher-priority roadmap.
+    # roadmap 2/3 is 17% over: backlog before the older roadmap ticket.
     assert [t["item"] for t in on] == ["it-ops", "it-back"]
     assert _drain_all(tmp_path, cap=10, harness_caps={}, shares=shares) == [
         "it-ops", "it-back", "it-road"]
+
+
+def test_a_track_share_never_passes_a_more_urgent_ticket(tmp_path):
+    # Shares used to sort before priority, so a P3 on a quiet track started
+    # while a P0 waited for the next slot.
+    shares = eph.SUGGESTED_TRACK_SHARES
+    _rec(tmp_path, name="eph-task-a00001", track="roadmap")
+    _tk(tmp_path, "it-ops", track="ops", priority=3, at=NOW, tid="1" * 12)
+    _tk(tmp_path, "it-road", track="roadmap", priority=0, at=NOW + 1, tid="2" * 12)
+    assert _drain_all(tmp_path, cap=10, harness_caps={}, shares=shares) == ["it-road", "it-ops"]
 
 
 def test_list_shows_harness_and_track_on_tickets_and_live_jobs(store, capsys):

@@ -14,6 +14,7 @@ from pathlib import Path
 import stat
 import time
 
+from . import job_names
 from .harness import USAGE_COUNTING_VERSION
 from .job_usage import comparable_totals, counting_version
 
@@ -78,7 +79,7 @@ def iter_ledger(directory, *, start, end, errors, digest=None, limit_scan=False)
             if limit_scan and (index >= MAX_FILES or time.monotonic() - started > 3):
                 errors['scan bound reached'] += 1
                 break
-            if not name or not name.startswith('eph-') or not name.endswith('.json'):
+            if not name or not job_names.is_record_file(name):
                 continue
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)

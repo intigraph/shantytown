@@ -36,8 +36,7 @@ def _final(rec, name, repo, pr, branch):
     pub = rec.get('publication') or {}
     end = rec.get('end_publication') or {}
     head = pub.get('head')
-    return (rec.get('name') == name and eph.is_job_name(name, 'task')
-            and rec.get('job') == 'task' and providers.for_record(rec).result_urls
+    return (rec.get('name') == name and eph.record_is_job(rec, 'task') and providers.for_record(rec).result_urls
             and not rec.get('publication_refusal')
             and rec.get('repo') == pub.get('repo') == repo and pub.get('branch') == branch
             and all(type(n) is int and n == pr for n in (rec.get('pr'), pub.get('pr'), end.get('pr')))
@@ -56,7 +55,7 @@ def publish(root, rec, additional):
     publisher = rec['name']
     repo, pr = rec.get('repo'), rec.get('pr')
     if (not eph.lock_held(root) or rec.get('result') is not None
-            or not eph.is_job_name(owner, 'task') or not _repo(repo) or type(pr) is not int or pr < 1
+            or not eph.name_fits(owner, 'task') or not _repo(repo) or type(pr) is not int or pr < 1
             or not _final(rec, publisher, repo, pr, branch)):
         raise eph.Refused('invalid final publication identity')
     original = rec

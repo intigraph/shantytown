@@ -77,9 +77,10 @@ st agent                      one agent
                               see and manage the ephemeral pool: runtime size, pause (spawns queue),
                               drain (spawns refused, live jobs finish), resume. docs/ephemeral-agents.md
   spawn --ephemeral --job apply --item <id> --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS
-  spawn --run-apply  # inside the protected apply job only
+  spawn --run-apply  # inside an apply job only: its one recorded request, once
+  spawn --clear-apply NAME --reason TEXT  # allow applies again on the group NAME left with an unknown outcome
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
-        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only]
+        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold] [--allow-root REASON]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead
                               (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
@@ -88,6 +89,10 @@ st agent                      one agent
                               that the job end paths drain, routed by harness cap and --track
                               share. Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
+                              Jobs are denied sudo, su, doas and admin osascript in their harness
+                              settings; --allow-root REASON (administrator only) lifts that.
+                              --list ends with whether this host gives jobs root (`sudo -n true`,
+                              probed once per host and again after a day).
                               A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
                               nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME
@@ -384,6 +389,19 @@ stage is one of `setup`, `workers`, `anchors`, `continuations`, `leads`, `ready`
 `pane_unknown`, `unreadable`, `malformed`, `invalid` or `error`. The tend log
 line names the same pair, never exception text. The note lives in
 `notify/idle-work-failure.json`, apart from the retained census.
+
+A pane whose state is unclear is read once more after 3 seconds in the same run,
+only that pane. All second looks of one run share a limit of 10 seconds. If the
+pane is still unclear, the limit is reached, or an idle worker's wiring is
+unreadable, the count stays unknown (`pane_unknown`) in the normal tick and in the
+admission-busy one alike. It is never zero and never a count without that worker.
+A normal tick still wakes the workers it could read. The note's `workers` and the
+log line then name each such worker with `pane_unclear`, `pane_unreadable`,
+`wiring_unreadable` or `second_look_timeout`; neither holds pane contents, and the
+metric labels do not change. Each second look appends one row (`at`, `worker`, and
+`result`: `clear` or `still unclear`) to `notify/idle-work-second-looks.jsonl`, also
+when the count succeeds. A worker that is often still unclear points at how its pane
+is read, not at the count. Failure to write a row does not affect the count.
 
 Two gauges cover the 24 hours ending at the idle observation timestamp.
 `shantytown_crew_idle_ready_crew_seconds_24h` sums the earlier idle-ready

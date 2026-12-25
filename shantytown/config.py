@@ -68,6 +68,7 @@ from .hygiene import Policy as HygienePolicy, configuration as hygiene_configura
 from . import governor as governor_mod
 from . import hostcpu as hostcpu_mod
 from . import hostmem as hostmem_mod
+from . import job_names
 from . import quiet_detectors
 from . import halt as halt_mod
 from . import session_budget as session_budget_mod
@@ -160,12 +161,20 @@ class Ephemeral:
     forge_by_repo: dict = field(default_factory=dict)
     forge_token_ref: str | None = None
     forgejo_token_ref: str | None = field(default=None, repr=False)
+    # The controller's own Forgejo credential for a review job's verdict
+    # comment. The job token may hold read:issue only, because write:issue
+    # also opens the issue label routes and a job could take a hold off a PR.
+    # Unset keeps the old behaviour: the job posts with its own token.
+    forge_review_token_ref: str | None = None
     max_agents: int = 2
     # True only when the file sets something in [ephemeral]. The defaults above
     # allow a spawn anywhere, so they cannot say whether a deployment runs a pool.
     declared: bool = field(default=False, kw_only=True)
     foreground_signal: str | None = field(default=None, kw_only=True)
     names: tuple = ()
+    # `<word>-<6 hex>` for every kind of job. Off until every reader of job names,
+    # also outside st, knows that shape. Off again is the way back.
+    plain_names: bool = field(default=False, kw_only=True)
     # An explicitly configured class-default value must still beat a pack default.
     declared_bounds: tuple = field(default=(), kw_only=True)
     lifetime_minutes: int = 60
@@ -193,6 +202,10 @@ class Ephemeral:
     recruit_reserve: int = 0
     mini: dict = field(default_factory=dict)
     unattended_uid_ready: bool = False
+    # [ephemeral.apply]: whether apply jobs may run under the ordinary job
+    # account, and the groups and tags no apply job may ever take, attended or
+    # protected. Empty = attended off, nothing listed.
+    apply: dict = field(default_factory=dict, kw_only=True)
     # Independent activation gate for the signed controller launch bridge.
     recruitment_launch_ready: bool = False
     review_enqueue_enabled: bool = False
@@ -1768,6 +1781,9 @@ def _crew(path: Path, tbl: dict, declared: set[str] | None = None) -> dict:
         if not isinstance(spec, dict):
             raise ConfigError(f"{path}: [crew.{name}] must be a table, got "
                               f"{type(spec).__name__}")
+        if job_names.is_plain(name):
+            raise ConfigError(f"{path}: [crew.{name}] has the shape of a job name "
+                              "(<word>-<6 hex>); give the crew member another name")
         _refuse_unknown(path, f"crew.{name}", spec, _CREW_KEYS)
         role = spec.get("role", "worker")
         if role not in allowed:
@@ -1866,7 +1882,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
@@ -1875,7 +1891,7 @@ _EPHEMERAL_KEYS = {"max_lifetime_minutes", "terminal_verifiers", "pool", "foregr
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
                    "disk_floor_gb", "disk_path", "tool_cache_margin_gb",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
-                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "spawn_roles"}
+                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "spawn_roles"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
 
@@ -1904,6 +1920,11 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         values['mini'] = configuration(tbl.get('mini', {}))
     except ValueError as error:
         raise ConfigError(f'{path}: ephemeral.{error}') from error
+    from . import job_apply_attended
+    try:
+        values["apply"] = job_apply_attended.configuration(tbl["apply"]) if "apply" in tbl else {}
+    except ValueError as error:
+        raise ConfigError(f"{path}: ephemeral.{error}") from error
     publish_first = tbl.get('task_publish_first', True)
     if type(publish_first) is not bool:
         raise ConfigError(f'{path}: ephemeral.task_publish_first must be true or false')
@@ -1950,6 +1971,22 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     values['forge_by_repo'] = dict(forges)
     values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
+    review_ref = tbl.get('forge_review_token_ref')
+    if review_ref is not None:
+        from .accounts import validate_credential_ref, AccountError
+        try:
+            validate_credential_ref(review_ref, 'ephemeral.forge_review_token_ref')
+        except AccountError as error:
+            raise ConfigError(f'{path}: {error}') from None
+        # An env: reference lives in the controller's environment, which every
+        # job it launches inherits unless something strips that one name.
+        if review_ref.startswith('env:'):
+            raise ConfigError(f'{path}: ephemeral.forge_review_token_ref must be a file: or '
+                              'secret: reference, never env: (jobs inherit the environment)')
+        if review_ref == ref:
+            raise ConfigError(f'{path}: ephemeral.forge_review_token_ref must differ from '
+                              'forge_token_ref (the job can read its own credential)')
+        values['forge_review_token_ref'] = review_ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb", "tool_cache_margin_gb",
                 "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
@@ -1984,6 +2021,16 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f"{path}: ephemeral.names must be a list of unique names "
                           "matching [a-z][a-z0-9]{1,15}")
     values["names"] = tuple(names)
+    plain = tbl.get("plain_names", False)
+    if not isinstance(plain, bool):
+        raise ConfigError(f"{path}: ephemeral.plain_names must be true or false")
+    if plain and (unknown := [n for n in names if n not in job_names.WORDS]):
+        raise ConfigError(f"{path}: ephemeral.plain_names needs names from the built-in list, "
+                          f"because a job is recognised by them: {', '.join(unknown)} is not in it")
+    if plain and "names" in tbl and not names:
+        raise ConfigError(f"{path}: ephemeral.plain_names needs a word, but names is empty; "
+                          "remove names to use the whole built-in list")
+    values["plain_names"] = plain
     bots = tbl.get("release_bots", list(Ephemeral.release_bots))
     if (not isinstance(bots, list) or len(bots) > 16
             or any(not isinstance(b, str) or not re.fullmatch(r"[\w-]+\[bot\]", b) for b in bots)):
