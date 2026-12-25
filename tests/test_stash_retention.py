@@ -678,3 +678,64 @@ def test_new_stash_between_inspection_and_claim_keeps_tree(project, monkeypatch)
     assert 'kept (worktree changed or in use)' in result[0]
     assert tree.exists()
     assert git(tree, 'stash', 'list')
+
+
+@pytest.mark.parametrize('use, reason', [(True, 'worktree in use'),
+                                         (None, 'worktree process state unknown')])
+def test_a_kept_tree_says_whether_it_was_in_use_or_unknown(project, monkeypatch, use, reason):
+    # The two answers were joined in one reason, so a reader could not tell a
+    # process holding the tree from a probe that could not see.
+    root, primary, tree = project
+    monkeypatch.setattr(event_cleanup, 'in_use', lambda _: use)
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert result[0].endswith(f'kept ({reason})') and tree.exists()
+
+
+def _ended(root, tree, text):
+    eph.write(root, {'name': tree.name, 'state': eph.DONE, 'workspace': str(tree),
+                     'workspace_teardown': text})
+
+
+def test_the_list_shows_the_sweeps_latest_reason_for_a_kept_tree(project):
+    # The end-of-job text said "process state unknown"; the sweep later kept
+    # the tree for its agent output, and the list never said so.
+    root, primary, tree = project
+    _ended(root, tree, 'kept (worktree process state unknown)')
+    with (primary / '.git' / 'info' / 'exclude').open('a') as exclude:
+        exclude.write('.playwright-mcp/\n')
+    (tree / '.playwright-mcp').mkdir()
+    (tree / '.playwright-mcp' / 'shoot-before.js').write_text('// agent output\n')
+    ew.reap_worktrees(root, pane_alive=lambda _: False)
+    rec = eph.read(root, tree.name)
+    assert eph.latest_teardown(rec) == (
+        'kept (ignored output is not known build debris) (later sweep)')
+    first = rec['worktree_sweep']['at']
+    ew.reap_worktrees(root, pane_alive=lambda _: False, interval_s=0)
+    assert eph.read(root, tree.name)['worktree_sweep']['at'] == first  # unchanged: not rewritten
+    (tree / '.playwright-mcp' / 'shoot-before.js').unlink()
+    (tree / '.playwright-mcp').rmdir()
+    ew.reap_worktrees(root, pane_alive=lambda _: False, interval_s=0)
+    assert not tree.exists()
+    assert eph.latest_teardown(eph.read(root, tree.name)) == 'removed orphan (later sweep)'
+
+
+def test_an_orphan_awaiting_an_operator_is_named_in_the_list(project, tmp_path):
+    root, primary, tree = project
+    _ignored_kit(root, primary, tree, tmp_path, record=False)
+    assert ew.render_operator_decisions(root) == []
+    ew.reap_worktrees(root, pane_alive=lambda _: False)
+    lines = ew.render_operator_decisions(root)
+    assert len(lines) == 1 and tree.name in lines[0] and str(tree) in lines[0]
+    assert ew.OPERATOR_DECISION + '.claude/settings.local.json, .mcp.json' in lines[0]
+    # Once it holds output an operator need not judge, it is no longer theirs.
+    (tree / 'unknown-output').mkdir()
+    (tree / 'unknown-output' / 'result.bin').write_text('agent output')
+    ew.reap_worktrees(root, pane_alive=lambda _: False, interval_s=0)
+    assert ew.render_operator_decisions(root) == []
+
+
+def test_a_dry_run_names_no_orphan_for_an_operator(project, tmp_path):
+    root, primary, tree = project
+    _ignored_kit(root, primary, tree, tmp_path, record=False)
+    ew.reap_worktrees(root, pane_alive=lambda _: False, dry_run=True)
+    assert not (root / 'cleanup' / ew.DECISIONS).exists()

@@ -6709,6 +6709,12 @@ def latest_teardown(rec: dict) -> str:
     appends its result to worktree_teardowns. The list printed the first and
     went on saying "kept ... process state unknown" for trees long gone."""
     ws = rec.get("workspace")
+    sweep = rec.get("worktree_sweep")
+    # The sweep's latest word, kept or removed, replaces the end-of-job text.
+    if (isinstance(sweep, dict) and ws and isinstance(sweep.get("workspace"), str)
+            and isinstance(sweep.get("result"), str)
+            and Path(sweep["workspace"]).resolve() == Path(ws).resolve()):
+        return sweep["result"] + " (later sweep)"
     later = [entry for entry in rec.get("worktree_teardowns") or []
              if isinstance(entry, dict) and ws and isinstance(entry.get("workspace"), str)
              and Path(entry["workspace"]).resolve() == Path(ws).resolve()

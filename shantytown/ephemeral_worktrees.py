@@ -242,7 +242,52 @@ def _settle(root, name, orphan, teardown=None):
         current.pop('worktree_reaping', None)
         if teardown:
             current.setdefault('worktree_teardowns', []).append(teardown)
+            current['worktree_sweep'] = dict(workspace=teardown['workspace'],
+                                             result=teardown['result'], at=time.time())
         eph.write(root, current)
+
+
+def _note_kept(root, name, tree, result):
+    """Record the sweep's latest word on a tree it kept.
+
+    Only the end-of-job text and a removal were stored, so `st agent spawn
+    --list` went on saying "kept ... process state unknown" for a tree the
+    sweep had kept for a different reason ever since. One entry per job,
+    replaced, and written only when the reason changes."""
+    from . import ephemeral as eph
+    with eph.lock(root):
+        current = eph.read(root, name)
+        if current is None or current.get('state') != eph.DONE:
+            return
+        last = current.get('worktree_sweep') or {}
+        if last.get('workspace') == str(tree) and last.get('result') == result:
+            return
+        current['worktree_sweep'] = dict(workspace=str(tree), result=result, at=time.time())
+        eph.write(root, current)
+
+
+# Orphans the sweep named for an operator decision. They have no job record,
+# so `st agent spawn --list` had nothing to show them by: they stayed silent.
+DECISIONS = 'orphan-decisions.json'
+
+
+def operator_decisions(root) -> dict:
+    """Tree path -> reason for each orphan awaiting an operator; unreadable is empty."""
+    import json
+    try:
+        data = json.loads((Path(root) / 'cleanup' / DECISIONS).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def render_operator_decisions(root) -> list[str]:
+    """Lines for `st agent spawn --list`: one per orphan tree still on disk."""
+    return [f"{Path(path).name:<20} orphan  no job record · worktree kept ({reason}) · {path}"
+            for path, reason in sorted(operator_decisions(root).items())
+            if Path(path).exists()]
 
 
 # Attempt times replace the rotation cursor so a small pool of held trees
@@ -297,6 +342,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
     # Never tried first, then least recently tried: a held tree goes to the back.
     trees.sort(key=lambda tree: tried.get(str(tree), float('-inf')))
     attempts = {}
+    decided = {}  # orphan tree -> operator-decision reason, or None once it is not one
     # The budget starts after the brief state read: waiting on another lock
     # holder is not work, and must not spend this pass's trees.
     deadline = clock() + budget_s
@@ -371,6 +417,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             retire(root, tree.name, tree)
             pruned = event_cleanup.git('-C', primary, 'worktree', 'prune')
             claimed = False
+            decided[str(tree)] = None
             line = label + (': removed; prune unproved' if pruned.returncode else
                             ': removed' + (f'; stash bundle {bundle}' if bundle else ''))
             try:
@@ -380,7 +427,16 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                 line += f'; ledger not updated ({error})'
             out.append(line)
         except (*eph._RECORD_ERRORS, subprocess.SubprocessError) as error:
-            out.append(label + ': kept (' + str(error) + ')')
+            kept = 'kept (' + str(error) + ')'
+            out.append(label + ': ' + kept)
+            if not dry_run:
+                if orphan:
+                    decided[str(tree)] = str(error) if str(error).startswith(OPERATOR_DECISION) else None
+                else:
+                    try:
+                        _note_kept(root, tree.name, tree, kept)
+                    except eph._RECORD_ERRORS as note_error:
+                        out.append(label + f': sweep result not recorded ({note_error})')
         finally:
             if claimed:
                 try:
@@ -397,6 +453,16 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                     merged[path] = max(at, merged.get(path, at))
                 _save_sweep_state(root, {path: at for path, at in merged.items()
                                          if Path(path).exists()})
+                if decided or (Path(root) / 'cleanup' / DECISIONS).exists():
+                    from .workspace_preservation import _save
+                    named = operator_decisions(root)
+                    for path, reason in decided.items():
+                        if reason is None:
+                            named.pop(path, None)
+                        else:
+                            named[path] = reason
+                    _save(Path(root) / 'cleanup' / DECISIONS,
+                          {path: why for path, why in named.items() if Path(path).exists()})
         except OSError as error:
             out.append(f'job worktree sweep state not saved ({type(error).__name__}); '
                        'attempt times may be stale next pass')

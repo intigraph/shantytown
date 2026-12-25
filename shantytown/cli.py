@@ -6365,6 +6365,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 print(json.dumps(recs + rows, indent=2, sort_keys=True))
             else:
                 lines = eph.render(recs, time.time())
+                from .ephemeral_worktrees import render_operator_decisions
+                lines += render_operator_decisions(a.root)
                 lines += eph.render_tickets(queued, time.time())
                 lines += eph.unreadable_tickets(a.root)
                 lines += eph.render_dropped(eph.dropped(a.root, time.time()), time.time())
