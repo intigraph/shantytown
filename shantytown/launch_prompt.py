@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import hashlib
+from importlib import import_module
 import json
 
 
@@ -20,6 +21,34 @@ def _literals(code):
             yield from _literals(const)
 
 
+# Where st's fixed wording lives. tests/test_launch_prompt.py walks from the
+# prompt builder and fails when a text it uses is missing from these two lists.
+CONSTANTS = (
+    "ephemeral._COMMON", "ephemeral._BOUND_COMMON", "ephemeral._STACK_BOUNDARY_REVIEW",
+    "ephemeral._BUILD_HOLD", "ephemeral._TASK_VALIDATION", "ephemeral._JOBS", "ephemeral._PR_TRIAGE",
+    "ephemeral._PROTECTED_TRIAGE", "ephemeral._SLIM_TASK", "ephemeral._SLIM_REPORT",
+    "ephemeral.TEST_DEPS_LINE", "ephemeral.WORKER_READ_GUIDANCE", "ephemeral.VERDICTS",
+    "read_only_job._JOB", "read_only_job._BRIEF_OPEN", "read_only_job._BRIEF_CLOSE",
+    "alert_triage_job.CONTRACT", "job_context.COMMENTS_UNREAD", "stale_draft.FINISH_TASK",
+    "review_scope.IN", "review_scope.OUT", "read_only_job.VERDICTS",
+)
+WRITERS = (
+    "cli._spawn_prompt_text", "cli._spawn_main_red_prompt", "ephemeral.prompt",
+    "ephemeral.task_pr_metadata", "ephemeral._bounds_prompt", "ephemeral._item_block",
+    "ephemeral._boundary_read", "ephemeral.validation_command", "read_only_job.job_text",
+    "read_only_job.brief_block", "pr_events.thread_prompt", "pr_events.queue_failure_prompt",
+    "alert_triage_job.frozen_prompt", "mini_dispatch.proposal_instructions",
+    "bound_haul.instructions", "bound_haul.brief", "review_scope.prompt", "job_context.render",
+    "job_context.render_comments", "job_context.render_lead_comments", "job_context.render_haul_checkpoint",
+    "stale_draft.prompt_addendum", "grants.briefing",
+)
+
+
+def _resolve(name):
+    module, attribute = name.split(".")
+    return getattr(import_module(f"{__package__}.{module}"), attribute)
+
+
 @lru_cache(maxsize=1)
 def template_sha256() -> str:
     """Hash of st's fixed prompt wording, read from the code that is running.
@@ -27,16 +56,8 @@ def template_sha256() -> str:
     Covers the templates and the functions that write fixed sentences around
     them. Text from the item, the brief or the graph is not part of it.
     """
-    from . import alert_triage_job, cli, ephemeral, pr_events, read_only_job
-    templates = {name: getattr(ephemeral, name) for name in (
-        "_COMMON", "_BOUND_COMMON", "_STACK_BOUNDARY_REVIEW", "_BUILD_HOLD", "_TASK_VALIDATION",
-        "_JOBS", "_PR_TRIAGE", "_PROTECTED_TRIAGE", "_SLIM_TASK", "_SLIM_REPORT", "TEST_DEPS_LINE")}
-    templates["read_only"] = [read_only_job._JOB, read_only_job._BRIEF_OPEN, read_only_job._BRIEF_CLOSE]
-    templates["alert"] = alert_triage_job.CONTRACT
-    writers = (ephemeral.prompt, ephemeral.task_pr_metadata, ephemeral._bounds_prompt,
-               ephemeral._item_block, read_only_job.job_text, pr_events.thread_prompt,
-               alert_triage_job.frozen_prompt, cli._spawn_main_red_prompt)
-    wording = [templates, [[f.__name__, list(_literals(f.__code__))] for f in writers]]
+    wording = [[[name, _resolve(name)] for name in CONSTANTS],
+               [[name, list(_literals(_resolve(name).__code__))] for name in WRITERS]]
     return hashlib.sha256(json.dumps(wording, sort_keys=True).encode()).hexdigest()
 
 

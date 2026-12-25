@@ -2850,7 +2850,10 @@ The job record keeps `launch_prompt`, measured on the first message st sends:
 | `template_sha256` | hash of st's own fixed prompt wording |
 
 The text itself is never stored there. Two jobs with the same `template_sha256`
-got the same fixed wording; their items, briefs and context can differ. The
+got the same fixed wording; their items, briefs and context can differ. A
+different hash means other wording or, rarely, another Python version or an
+edited docstring in a prompt function. `launch_prompt.py` lists the
+texts it covers, and a test fails when the prompt uses one that is not listed. The
 field says what st sent, not that it arrived: `delivery` says that. A record
 without `launch_prompt` was not measured.
 
