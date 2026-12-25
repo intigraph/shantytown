@@ -8088,7 +8088,9 @@ def _no_pr_done_ending(root, rec, monkeypatch):
     from shantytown import task_checkpoint
     ws = Path(rec["workspace"])
     (ws / "change.txt").write_text("finished\n")
-    for args in (("add", "change.txt"), ("commit", "-qm", "fix(module): finish the change")):
+    # CI runners have no global git identity; a bare commit there exits 128.
+    for args in (("add", "change.txt"), ("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                          "commit", "-qm", "fix(module): finish the change")):
         subprocess.run(["git", "-C", str(ws), *args], check=True, capture_output=True)
     monkeypatch.setattr(task_checkpoint.preflight, "run", lambda *a, **k: pytest.fail("opened a PR"))
     monkeypatch.setattr(task_checkpoint, "push_branch", lambda record, at, **k: {
