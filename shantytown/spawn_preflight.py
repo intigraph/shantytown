@@ -9,10 +9,14 @@ import shlex
 import shutil
 import stat
 
-from .ephemeral import Refused
+from .ephemeral import PassingText, Refused
 
 class GovernorExclusion(str):
     """A measured optional-work exclusion, never an account/capacity refusal."""
+
+
+class GovernorHold(GovernorExclusion, PassingText):
+    """An exclusion by the usage tier: it ends when usage falls."""
 
 
 GATES = ('credential', 'publication', 'governor')

@@ -35,10 +35,13 @@ def _launch(head=HEAD):
 
 @pytest.fixture
 def forge(monkeypatch):
-    state = {"failing": [], "reviews": [], "reads": []}
+    state = {"failing": [], "reviews": [], "reads": [],
+             "pull": {"head": {"sha": HEAD}, "mergeable": True, "mergeable_state": "clean"}}
 
     def api(path, *rest):
         state["reads"].append(path)
+        if path == "repos/acme/widget/pulls/41":
+            return state["pull"]
         assert path.startswith("repos/acme/widget/pulls/41/reviews")
         return state["reviews"]
 

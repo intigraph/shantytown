@@ -1,0 +1,420 @@
+"""A queued job is lost only for a reason that does not end by itself.
+
+Three states that were gone minutes later each threw waiting jobs away: a done
+report that a conflict had overtaken, a red default branch, and an update of st
+under a running drain. And a reason known at once is said at once, not after
+hours in the queue."""
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from shantytown import ci_red_notify, cli, recruit, spawn_preflight, task_publication
+from shantytown import ephemeral as eph
+from shantytown.pr_preflight import GitHubError
+from test_ephemeral import BASE, _forge, _st, _task, store  # noqa: F401
+from test_launch_survival import quiet  # noqa: F401
+
+HEAD = "a" * 40
+BRIEF = "- fix the parser; it's urgent"
+
+
+@pytest.fixture
+def q(quiet, monkeypatch):  # noqa: F811
+    """A store whose queue only the test drains, and the messages requesters get."""
+    root, panes, launched, kicks = quiet
+    notices = []
+
+    def notice(a, ticket, message, *, started=False):
+        if not started and message not in notices:
+            notices.append(message)
+    monkeypatch.setattr(cli, "_spawn_queue_notice", notice)
+    return SimpleNamespace(root=root, panes=panes, launched=launched, kicks=kicks, notices=notices)
+
+
+def _queue(root, item="it-1", **fields):
+    ticket = eph.ticket_for(eph.Request("task", item, repo="o/n"), harness="claude",
+                            priority=1, requester="boss", now=time.time())
+    ticket.update(fields)
+    with eph.lock(root):
+        eph.enqueue(root, ticket)
+    return ticket
+
+
+def _due(root):
+    """The interval has passed."""
+    with eph.lock(root):
+        for t in eph.tickets(root):
+            if t.get("held"):
+                eph._put(root, dict(t, not_before=time.time() - 1))
+
+
+def _one(root):
+    (ticket,) = eph.tickets(root)
+    return ticket
+
+
+# --- a done pull request head is refused when it is asked for -------------------------
+
+@pytest.fixture
+def pull(q, monkeypatch):
+    """One open PR whose head the item's last job reported done."""
+    head = subprocess.run(["git", "-C", str(q.root.parent / "fixture-src"), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    q.head = head
+    info = {"number": 41, "state": "open", "mergeable": True, "mergeable_state": "blocked",
+            "head": {"ref": "wt/x", "sha": head, "repo": {"full_name": "o/n"}},
+            "base": {"ref": "main", "repo": {"full_name": "o/n"}}}
+
+    def api(path, *_a, **_k):
+        if path == "repos/o/n/pulls/41":
+            if info.get("down"):
+                raise OSError("no route")
+            return info
+        if path.startswith(("repos/o/n/pulls/41/", "repos/o/n/issues/41/")):
+            return []
+        raise RuntimeError("offline fixture")
+    monkeypatch.setattr(cli, "_spawn_api", lambda rec, cfg=None: api)
+    monkeypatch.setattr(ci_red_notify, "checks", lambda ev, _api: [])
+    monkeypatch.setattr(cli, "_spawn_base_ci", lambda req, cfg=None: None)
+    q.info = info
+    q.report = lambda: eph.write(q.root, {
+        "name": "eph-task-prior-1", "job": "task", "item": "it-1", "repo": "o/n", "forge": "github",
+        "pr": 41, "state": eph.DONE, "spawned_at": 1.0, "ended_at": 2.0,
+        "result": {"verdict": "done", "cause": "report", "summary": "s"},
+        "end_publication": {"state": "published", "head": head, "pr": 41}})
+    with eph.lock(q.root):          # so that every request here would queue
+        eph.set_pool(q.root, actor="boss", now=time.time(), paused=True)
+    return q
+
+
+def _resume(root):
+    with eph.lock(root):
+        eph.set_pool(root, actor="boss", now=time.time(), paused=False)
+
+
+@pytest.mark.parametrize("extra", [(), ("--dry-run",)])
+def test_a_done_head_is_refused_at_the_request_and_in_the_dry_run(pull, capsys, extra):
+    pull.report()
+    assert _task(pull.root, "it-1", "--pr", "41", *extra) == cli.REFUSED
+    said = capsys.readouterr()
+    assert "eph-task-prior-1 reported done" in said.err and "--despite-done REASON" in said.err
+    assert "would queue" not in said.out and eph.tickets(pull.root) == []
+
+
+def test_the_option_queues_it_and_travels_with_the_ticket(pull):
+    pull.report()
+    assert _task(pull.root, "it-1", "--pr", "41", "--despite-done", "second pass") == cli.OK
+    assert _one(pull.root)["preflight_overrides"] == {"done": "second pass"}
+
+
+def test_a_proven_conflict_lifts_the_refusal_and_the_job_record_says_so(pull):
+    pull.report()
+    pull.info.update(mergeable=False, mergeable_state="dirty")
+    assert _task(pull.root, "it-1", "--pr", "41") == cli.OK
+    _resume(pull.root)
+    assert _st(pull.root, "--drain") == cli.OK
+    (job,) = eph.live(pull.root)
+    assert job["lifted_by_conflict"] == {"job": "eph-task-prior-1", "repo": "o/n", "pr": 41,
+                                         "head": pull.head}
+
+
+def test_a_conflict_of_another_head_proves_nothing():
+    dirty = {"mergeable": False, "mergeable_state": "dirty", "head": {"sha": "b" * 40}}
+    rec = {"repo": "o/n", "pr": 41}
+    assert cli._spawn_base_conflict(rec, HEAD, lambda _p: dirty) is None
+    assert cli._spawn_base_conflict(rec, "b" * 40, lambda _p: dirty) is True
+
+
+def test_unknown_mergeability_does_not_lift_it(pull, capsys):
+    pull.report()
+    pull.info.update(mergeable=None, mergeable_state="unknown")
+    assert _task(pull.root, "it-1", "--pr", "41") == cli.REFUSED
+    assert "mergeability UNKNOWN" in capsys.readouterr().err and eph.tickets(pull.root) == []
+
+
+def test_a_report_that_arrives_while_the_ticket_waits_still_stops_the_launch(pull):
+    assert _task(pull.root, "it-1", "--pr", "41", "--summary", BRIEF) == cli.OK
+    pull.report()
+    _resume(pull.root)
+    assert _st(pull.root, "--drain") == cli.REFUSED
+    assert pull.launched == [] and eph.tickets(pull.root) == []
+    (gone,) = eph.dropped(pull.root, time.time())
+    (told,) = pull.notices
+    assert "reported done" in told and str(eph.kept_path(pull.root, gone["id"])) in told
+    assert f"st agent spawn --requeue {gone['id']}" in told
+
+
+def test_an_unread_answer_at_launch_keeps_the_ticket(pull):
+    assert _task(pull.root, "it-1", "--pr", "41") == cli.OK
+    pull.info["down"] = True
+    _resume(pull.root)
+    assert _st(pull.root, "--drain") == cli.OK
+    assert "binding refused" in _one(pull.root)["held"] and eph.live(pull.root) == []
+    del pull.info["down"]
+    _due(pull.root)
+    assert _st(pull.root, "--drain") == cli.OK and len(pull.launched) == 1
+
+
+def test_a_head_that_cannot_be_fetched_at_launch_keeps_the_ticket(pull):
+    pull.info["head"]["sha"] = HEAD                 # the forge names it, git cannot get it
+    assert _task(pull.root, "it-1", "--pr", "41") == cli.OK
+    _resume(pull.root)
+    _st(pull.root, "--drain")
+    kept = _one(pull.root)
+    assert "approved head unavailable" in kept["held"] and eph.on_hold(kept, time.time())
+    assert eph.records(pull.root) == [] and eph.dropped(pull.root, time.time()) == []
+
+
+def test_a_closed_pull_request_is_refused_at_the_request_but_an_unread_one_is_queued(pull, capsys):
+    pull.info["down"] = True
+    assert _task(pull.root, "it-1", "--pr", "41") == cli.OK
+    assert "the launch checks the pull request again" in capsys.readouterr().err
+    del pull.info["down"]
+    pull.info["state"] = "closed"
+    assert _task(pull.root, "it-2", "--pr", "41") == cli.REFUSED
+    assert [t["item"] for t in eph.tickets(pull.root)] == ["it-1"]
+
+
+def test_an_approved_head_in_conflict_still_gets_its_job(pull, monkeypatch):
+    monkeypatch.setattr(cli, "_spawn_task_approval", lambda *a: True)
+    rec = {"repo": "o/n", "pr": 41, "forge": "github"}
+    with pytest.raises(eph.Refused, match="approved head"):
+        cli._spawn_task_publication_binding(rec, task_args=SimpleNamespace())
+    pull.info.update(mergeable=False, mergeable_state="dirty")
+    cli._spawn_task_publication_binding(rec, task_args=SimpleNamespace())
+    assert rec["lifted_by_conflict"] == {"repo": "o/n", "pr": 41, "head": pull.head}
+
+
+@pytest.mark.parametrize("error,passes", [
+    (GitHubError("GET", "p", 1, 502, ""), True), (GitHubError("GET", "p", 1, 404, ""), False),
+    (RuntimeError("gh api p failed: Not Found (HTTP 404)"), False), (OSError("no route"), True),
+    (RuntimeError("gh api p failed: API rate limit exceeded (HTTP 403)"), True),
+    (RuntimeError("gh api p failed: forbidden (HTTP 403)"), False),
+    (ValueError("forge lifecycle requires SHANTY_FORGE_URL"), False)])
+def test_only_an_outage_passes(error, passes):
+    assert isinstance(task_publication.read_refusal(error), eph.Passing) is passes
+
+
+# --- a red default branch -------------------------------------------------------------
+
+def test_a_red_base_keeps_the_ticket_and_lets_others_pass(q, monkeypatch, capsys):
+    _forge(monkeypatch, [("unit", "FAILURE")])
+    red, same = _queue(q.root), _queue(q.root, "it-2")
+    _queue(q.root, "it-3", priority=2, preflight_overrides={"red-base": "a doc"})
+    reads = []
+    monkeypatch.setattr(cli, "_spawn_base_ci",
+                        lambda req, cfg=None, real=cli._spawn_base_ci: reads.append(req.item) or real(req))
+    assert _st(q.root, "--drain") == cli.OK
+    assert [r["item"] for r in eph.live(q.root)] == ["it-3"] and q.notices == []
+    kept = {t["id"]: t for t in eph.tickets(q.root)}
+    assert set(kept) == {red["id"], same["id"]} and "it-2" not in reads     # one read for both
+    for t in kept.values():
+        assert t["held"] == f"o/n main is red at {BASE[:12]}: unit" and t["state"] == eph.QUEUED
+        assert 0 < t["not_before"] - time.time() <= eph.HOLD_RETRY_S
+        assert t["enqueued_at"] <= time.time() and t.get("recoveries", 0) == 0
+    # Before the interval nothing is read again, whatever starts a drain.
+    reads.clear()
+    assert _st(q.root, "--stop", eph.live(q.root)[0]["name"]) == cli.OK
+    assert _st(q.root, "--drain") == cli.OK and reads == []
+    capsys.readouterr()
+    assert _st(q.root, "--pool", "status") == cli.OK
+    shown = capsys.readouterr().out
+    assert "0/1 slot(s) live" in shown and "2 of them kept for a passing reason" in shown
+    assert "KEPT, next try after" in shown and "main is red" in shown
+    # A new result on main.
+    _forge(monkeypatch, [("unit", "SUCCESS")])
+    _due(q.root)
+    assert _st(q.root, "--drain") == cli.OK
+    (job,) = eph.live(q.root)
+    assert job["ticket"] == red["id"]
+    assert "held" not in job.get("relaunch", {})
+
+
+def test_a_kept_ticket_takes_no_slot_from_recruitment(q):
+    policy = eph.pooled(cli.config.load_or_default(q.root)[0].ephemeral, eph.pool_state(q.root))
+    ticket = _queue(q.root)
+    assert recruit.free_slots(q.root, policy) == 0
+    with eph.lock(q.root):
+        eph.release(q.root, ticket["id"], held="main is red", not_before=time.time() + 60)
+    assert recruit.free_slots(q.root, policy) == 1
+    _due(q.root)
+    assert recruit.free_slots(q.root, policy) == 0
+
+
+def test_a_read_only_job_needs_no_green_base(q, monkeypatch, capsys):
+    _forge(monkeypatch, [("unit", "FAILURE")])
+    assert _task(q.root, "it-1", "--dry-run") == cli.REFUSED      # the dry run says so too
+    assert "main is red" in capsys.readouterr().err
+    assert _task(q.root, "it-1", "--harness", "claude", "--read-only", "--summary", "look") == cli.OK
+    assert "main is red" not in capsys.readouterr().err and len(q.launched) == 1
+
+
+def test_tend_starts_a_drain_for_a_kept_ticket_only_when_it_is_due(q):
+    ticket = _queue(q.root)
+    with eph.lock(q.root):
+        eph.release(q.root, ticket["id"], held="main is red", not_before=time.time() + 60)
+    a = SimpleNamespace(root=q.root)
+    assert cli._spawn_disk_kick(a) == [] and q.kicks == []
+    _due(q.root)
+    assert cli._spawn_disk_kick(a) and q.kicks == [q.root]
+
+
+# --- the governor's answers -------------------------------------------------------------
+
+@pytest.mark.parametrize("answer,kept", [
+    (spawn_preflight.GovernorHold("governor: FULL STOP"), True),
+    (eph.PassingText("governor admission could not be established (OSError)"), True),
+    (spawn_preflight.GovernorExclusion("governor: this harness does no reviews"), False),
+    ("account governor unconfigured for claude", False)])
+def test_a_governor_answer_keeps_the_ticket_only_while_it_can_change(q, monkeypatch, answer, kept):
+    monkeypatch.setattr(cli, "_spawn_governor_refusal", lambda *a: answer)
+    _queue(q.root)
+    _st(q.root, "--drain")
+    assert q.launched == [] and eph.records(q.root) == []
+    assert [t["held"] for t in eph.tickets(q.root)] == ([str(answer)] if kept else [])
+    assert len(eph.dropped(q.root, time.time())) == (0 if kept else 1)
+
+
+# --- a crash of st itself ---------------------------------------------------------------
+
+@pytest.fixture
+def code(tmp_path, monkeypatch):
+    """The directory st runs from, with one module that an update can replace."""
+    where = tmp_path / "code"
+    where.mkdir()
+    (where / "late.py").write_text("old = 1\n")
+    monkeypatch.setattr(cli, "_CODE_DIR", where)
+
+    def update():
+        (where / "new").write_text("new = 1\n# a longer file\n")
+        os.replace(where / "new", where / "late.py")
+    return update
+
+
+def _crash_on(monkeypatch, item, before=lambda: None):
+    real = cli._spawn_item_context
+
+    def read(a, got):
+        if got == item:
+            before()
+            raise ImportError("cannot import name 'late'")
+        return real(a, got)
+    monkeypatch.setattr(cli, "_spawn_item_context", read)
+    return lambda: monkeypatch.setattr(cli, "_spawn_item_context", real)
+
+
+def test_a_crash_keeps_the_ticket_and_ends_the_drain(q, code, monkeypatch, capsys):
+    bad, good = _queue(q.root, "it-bad"), _queue(q.root, "it-good", priority=3)
+    _crash_on(monkeypatch, "it-bad")
+    assert _st(q.root, "--drain") == cli.CANNOT_TELL
+    assert q.launched == [] and q.kicks == [q.root]          # nobody else in this process
+    kept = {t["id"]: t for t in eph.tickets(q.root)}
+    assert "launch crashed: ImportError" in kept[bad["id"]]["held"] and "held" not in kept[good["id"]]
+    assert "one more try by a fresh process" in capsys.readouterr().err
+    assert _st(q.root, "--drain") == cli.OK                  # the fresh process
+    assert [c["item"] for c in eph.live(q.root)] == ["it-good"] and _one(q.root)["id"] == bad["id"]
+    assert _st(q.root, "--stop", eph.live(q.root)[0]["name"]) == cli.OK
+    _due(q.root)
+    assert _st(q.root, "--drain") == cli.CANNOT_TELL
+    (gone,) = eph.dropped(q.root, time.time())
+    assert gone["id"] == bad["id"] and "second crash in a row" in gone["reason"] and gone["lost"]
+    assert f"--requeue {bad['id']}" in q.notices[-1]
+
+
+def test_a_clean_answer_between_two_crashes_starts_the_count_again(q, code, monkeypatch):
+    _queue(q.root)
+    repair = _crash_on(monkeypatch, "it-1")
+    _st(q.root, "--drain")
+    assert _one(q.root)["recoveries"] == 1
+    repair()
+    monkeypatch.setattr(cli, "_spawn_governor_refusal", lambda *a: spawn_preflight.GovernorHold("tier"))
+    _due(q.root)
+    _st(q.root, "--drain")
+    assert _one(q.root)["recoveries"] == 0
+    _crash_on(monkeypatch, "it-1")
+    _due(q.root)
+    _st(q.root, "--drain")
+    assert _one(q.root)["recoveries"] == 1 and eph.dropped(q.root, time.time()) == []
+
+
+def test_an_update_under_a_running_drain_loses_nothing(q, code, monkeypatch, capsys):
+    (q.root / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 2\nunattended = false\nrequire_verified_identity = true\n"
+        "recruit = false\n")
+    _queue(q.root, "it-1"), _queue(q.root, "it-2")
+    # The update lands between the start of the drain and a module it loads late.
+    repair = _crash_on(monkeypatch, "it-1", before=code)
+    assert _st(q.root, "--drain") == cli.CANNOT_TELL
+    assert q.launched == [] and len(eph.tickets(q.root)) == 2 and len(q.kicks) == 1
+    repair()
+    assert _st(q.root, "--drain") == cli.OK                  # no wait: this one has the new code
+    assert {j["item"] for j in eph.live(q.root)} == {"it-1", "it-2"} and eph.tickets(q.root) == []
+
+
+def test_a_drain_older_than_the_code_takes_no_ticket(q, code, monkeypatch, capsys):
+    _queue(q.root)
+    monkeypatch.setattr(cli, "_sweep_alert_tickets", lambda a: code())   # after the drain began
+    assert _st(q.root, "--drain") == cli.OK
+    assert q.launched == [] and _one(q.root)["state"] == eph.QUEUED and q.kicks == [q.root]
+    assert "st was updated" in capsys.readouterr().err
+    monkeypatch.setattr(cli, "_sweep_alert_tickets", lambda a: None)
+    assert _st(q.root, "--drain") == cli.OK and len(q.launched) == 1
+
+
+def test_an_apply_is_never_kept():
+    assert cli._spawn_keeps({"job": "task"}) and not cli._spawn_keeps({"job": "apply"})
+
+
+# --- one command queues a dropped ticket again --------------------------------------------
+
+def _dropped(root, **fields):
+    ticket = _queue(root, **fields)
+    with eph.lock(root):
+        eph.drop(root, ticket["id"], "fixture", time.time())
+    return ticket["id"]
+
+
+def test_requeue_carries_the_text_and_the_earlier_overrides(q):
+    tid = _dropped(q.root, task_brief=BRIEF, despite_blocker="known", hold=True,
+                   preflight_overrides={"red-base": "a doc"})
+    with eph.lock(q.root):
+        eph.set_pool(q.root, actor="boss", now=time.time(), paused=True)
+    assert _st(q.root, "--requeue", tid, "--dry-run") == cli.OK
+    assert eph.tickets(q.root) == []
+    assert _st(q.root, "--requeue", tid, "--despite-done", "second pass") == cli.OK
+    new = _one(q.root)
+    assert new["id"] != tid and (new["task_brief"], new["priority"], new["hold"]) == (BRIEF, 1, True)
+    assert new["preflight_overrides"] == {"red-base": "a doc", "done": "second pass"}
+    assert new["despite_blocker"] == "known"
+    assert "queued again since" in eph.render_dropped(eph.dropped(q.root, time.time()), time.time())[0]
+    assert _st(q.root, "--requeue", tid) == cli.REFUSED and len(eph.tickets(q.root)) == 1
+
+
+def test_requeue_runs_the_checks_of_a_new_request(q, monkeypatch, capsys):
+    tid = _dropped(q.root)
+    _forge(monkeypatch, [("unit", "FAILURE")])
+    assert _st(q.root, "--requeue", tid) == cli.REFUSED
+    assert "main is red" in capsys.readouterr().err
+    _forge(monkeypatch, [("unit", "SUCCESS")])
+    assert _st(q.root, "--requeue", tid) == cli.OK and len(q.launched) == 1   # not marked by the refusal
+
+
+def test_requeue_does_not_carry_root_but_the_message_names_it(q, monkeypatch):
+    tid = _dropped(q.root, allow_root="it's a mount")
+    (gone,) = eph.dropped(q.root, time.time())
+    assert "--allow-root 'it'\"'\"'s a mount'" in eph.requeue_hint(q.root, gone)
+    asked = []
+    monkeypatch.setattr(cli, "_cmd_spawn", lambda a: asked.append(a) or cli.REFUSED)
+    cli._spawn_requeue(SimpleNamespace(root=q.root, requeue=tid, dry_run=False))
+    assert asked[0].allow_root is None
+
+
+@pytest.mark.parametrize("tid", ["q-000000000000", "../boss"])
+def test_requeue_refuses_what_was_never_dropped(q, tid):
+    assert _st(q.root, "--requeue", tid) == cli.REFUSED
+    assert q.launched == []

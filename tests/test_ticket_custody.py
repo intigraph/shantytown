@@ -60,6 +60,13 @@ def _stop_after_grant(monkeypatch, error):
     return lambda: monkeypatch.setattr(grants, "bind_job", real)
 
 
+def _due(root):
+    """The wait after a crash has passed."""
+    with eph.lock(root):
+        for ticket in eph.tickets(root):
+            eph._put(root, dict(ticket, not_before=None))
+
+
 def _custody(root):
     """The one place that holds the work: a ticket, or a record that can requeue it."""
     held = [t["id"] for t in eph.tickets(root) if t["state"] == eph.QUEUED]
@@ -84,6 +91,10 @@ def test_a_launch_stopped_after_its_grant_is_queued_once_then_fails(quiet, monke
             _st(root, "--drain")
     drain()
     assert _custody(root) == [ticket["id"]] and not launched
+    if not isinstance(error, Killed):
+        _st(root, "--drain")    # a fresh process queues it again, to wait
+        assert str(error) in eph.tickets(root)[0]["held"] and eph.live(root) == []
+        _due(root)
     drain()                     # the second launch of the same ticket
     _st(root, "--drain")        # and the pass that settles it
     assert eph.tickets(root) == [] and eph.live(root) == [] and not launched
@@ -100,10 +111,12 @@ def test_a_stopped_launch_is_retried_and_then_launches_once(quiet, monkeypatch):
     ticket = _queue(root)
     repair = _stop_after_grant(monkeypatch, RuntimeError("once"))
     _st(root, "--drain")
+    _st(root, "--drain")        # the crash ended the first drain; this one recovers the launch
     (back,) = eph.tickets(root)
     assert back["recoveries"] == 1 and "once" in back["last_reason"]
     assert back["enqueued_at"] == ticket["enqueued_at"]
     repair()
+    _due(root)
     for _ in range(3):          # replays find the job and launch nothing more
         assert _st(root, "--drain") == cli.OK
     (rec,) = eph.live(root)

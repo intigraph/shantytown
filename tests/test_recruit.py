@@ -909,10 +909,12 @@ def test_drain_rechecks_priority_before_reservation(store, monkeypatch, pin, oth
     assert ticket["harness"] == "codex"
     assert _st(root, "--stop", launched[0].name) == cli.OK
     floors.update(codex=0, claude=other)
-    assert _st(root, "--drain") == (cli.OK if expected else cli.REFUSED)
+    assert _st(root, "--drain") == cli.OK
     assert _st(root, "--drain") == cli.OK
     assert [card.harness for card in launched[1:]] == expected
-    assert not eph.tickets(root)
+    # The tier ends when usage falls, so a ticket no lane admits now waits for that.
+    assert ["Dispatch it when usage falls" in t["held"] for t in eph.tickets(root)] == (
+        [] if expected else [True])
 
 
 def test_recruit_checks_each_priority(store, monkeypatch):

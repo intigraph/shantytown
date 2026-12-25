@@ -2983,7 +2983,7 @@ def _two_queued(store, monkeypatch, bad_item="it-bad"):
     return root, panes, launched
 
 
-def test_one_crashing_ticket_fails_and_the_drain_launches_the_next(store, monkeypatch, capsys):
+def test_a_twice_crashing_ticket_fails_and_the_next_drain_launches_the_other(store, monkeypatch, capsys):
     root, panes, launched = _two_queued(store, monkeypatch)
 
     real = cli._spawn_item_context
@@ -2994,9 +2994,13 @@ def test_one_crashing_ticket_fails_and_the_drain_launches_the_next(store, monkey
             raise FileNotFoundError("/nonexistent/checkout")
         return real(a, item)
     monkeypatch.setattr(cli, "_spawn_item_context", crash)
+    (bad,) = [t for t in eph.tickets(root) if t["item"] == "it-bad"]
+    eph._put(root, dict(bad, recoveries=1))        # it crashed once already
     assert _st(root, "--drain") != cli.OK          # the crash is reported, not raised
     err = capsys.readouterr().err
     assert "launch crashed: FileNotFoundError" in err
+    assert eph.live(root) == []                    # a process that crashed takes no other ticket
+    assert _st(root, "--drain") == cli.OK
     assert [r["item"] for r in eph.live(root)] == ["it-good"]
     assert eph.tickets(root) == []
     assert _st(root, "--list") == cli.OK
