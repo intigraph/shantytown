@@ -187,6 +187,33 @@ def test_task_prompt_names_the_comment_link_direction(tmp_path):
 
 
 @pytest.mark.parametrize("settings", [
+    {"job": "task"},
+    {"job": "review", "pr": 7},
+    {"job": "task", "read_only": True, "task_brief": "Report the count."},
+    {"job": "task", "harness": "opencode"},
+])
+def test_prompt_gives_the_exact_directive_query_and_its_warning(tmp_path, monkeypatch, settings):
+    monkeypatch.setenv("CAMAYOC_PLANE_NS", "https://memory.example/plane/")
+    monkeypatch.setenv("SHANTY_ONTO_NS", "http://example.test/ontology/")
+    text = eph.prompt(_rec(tmp_path, repo="o/n", **settings))
+    assert ("one name per query, with graph set to https://memory.example/plane/crew/declared:\n"
+            "SELECT ?p ?o WHERE { <EXACT-NAME> ?p ?o } LIMIT 60\n") in text
+    assert ("(<https://memory.example/mem/mem/directive/...> or "
+            "<http://example.test/ontology/mem/directive/...>) in a second query") in text
+    assert "Never put a list of names (VALUES) together with GRAPH ?g." in text
+    assert "A 408 is UNKNOWN; do not repeat the same query." in text
+
+
+def test_directive_query_uses_the_default_plane_and_refuses_a_bad_one(tmp_path, monkeypatch):
+    monkeypatch.delenv("CAMAYOC_PLANE_NS", raising=False)
+    text = eph.prompt(_rec(tmp_path, repo="o/n"))
+    assert "graph set to https://camayoc.local/plane/crew/declared:" in text
+    assert "ask for the other spelling of the name in a second query" in text
+    monkeypatch.setenv("CAMAYOC_PLANE_NS", "not an iri> }")
+    assert "<EXACT-NAME>" not in eph.prompt(_rec(tmp_path, repo="o/n"))
+
+
+@pytest.mark.parametrize("settings", [
     {},
     {"uid_binding": {"uid": 60000, "sha256": "a" * 64}},
     {"forge": "forgejo"},
@@ -1976,7 +2003,8 @@ def test_controller_reaper_drains_only_bound_mailbox_and_never_signs_for_job(tmp
     assert cli._spawn_reap(SimpleNamespace(root=tmp_path), quiet=True) == cli.OK
     assert len(ended) == 1
     args, kwargs = ended[0]
-    assert args[1] == rec['name'] and kwargs == {'detached': False}
+    assert args[1] == rec['name'] and kwargs == {
+        'detached': False, **({} if mode == 'budget' else {'statement': None})}
     assert args[2] == {'report': 'done', 'budget': 'failed', 'unsigned-review': 'blocked'}[mode]
     assert args[-1] == ('turn budget' if mode == 'budget' else 'report')
 
@@ -5323,6 +5351,56 @@ def test_end_of_job_wait_is_bounded_and_a_held_tree_stays(tmp_path, monkeypatch)
     assert tree.exists() and "process state unknown" in teardown
 
 
+class _OwnProcessOnly:
+    """libproc as macOS answers it for one process: this test's own."""
+
+    def pids(self):
+        return [os.getpid()]
+
+    def owner(self, pid):
+        return os.getuid(), False
+
+    def executable(self, pid):
+        return Path("/usr/local/bin/python3.12")
+
+    def cwd(self, pid):
+        return Path(os.getcwd()).resolve()
+
+    def files(self, pid):
+        return []
+
+
+def test_detached_teardown_starts_outside_the_job_tree(tmp_path, monkeypatch):
+    # The report runs in the job's tree, and the teardown it started inherited
+    # that working directory: the pass that removes the tree held it itself.
+    tree = tmp_path / "shantytown-wt" / "eph-task-own"
+    tree.mkdir(parents=True)
+    monkeypatch.chdir(tree)
+    calls = []
+    monkeypatch.setattr(eph.subprocess, "Popen", lambda argv, **kw: calls.append((argv, kw)))
+    eph.detached_teardown(Path("state"), "eph-task-own", delay=0)
+    argv, kw = calls[0]
+    assert kw.get("cwd") == os.path.abspath(os.sep)
+    assert argv[argv.index("--root") + 1] == str(tree / "state")
+
+
+def test_end_of_job_teardown_does_not_find_itself_in_the_tree(tmp_path, monkeypatch):
+    # A launcher from before the fix still starts the teardown inside the
+    # tree; on macOS its own cwd read as "worktree in use" at every job's end.
+    from shantytown import macos_processes, tmux
+    tree = tmp_path / "shantytown-wt" / "eph-task-own"
+    tree.mkdir(parents=True)
+    monkeypatch.chdir(tree)
+    seen = []
+    monkeypatch.setattr(tmux, "Tmux", lambda **kw: types.SimpleNamespace(kill_session=None, job_alive=None))
+    monkeypatch.setattr(tmux, "declared_socket", lambda root: None)
+    monkeypatch.setattr(eph, "account_slot_released", lambda *a, **k: None)
+    monkeypatch.setattr(eph, "teardown", lambda root, name, **kw: seen.append(
+        (root, macos_processes.in_use(tree, procs=_OwnProcessOnly()))))
+    assert eph.main(["teardown", "--root", "state", "eph-task-own"]) == 0
+    assert seen == [(tree / "state", False)]
+
+
 def test_list_shows_the_later_sweep_result_not_the_stored_end_of_job_text(tmp_path):
     ws = str(tmp_path / "shantytown-wt" / "eph-task-swept")
     rec = dict(name="eph-task-swept", job="task", item="it-1", state=eph.DONE, ended_at=NOW,
@@ -8081,3 +8159,46 @@ def test_queued_pool_task_needs_independent_readiness(ready_haul, case):
         sd.rows = None
     _st(root, "--drain")
     assert len(launched) == (case == "ready")
+
+
+def _no_pr_done_ending(root, rec, monkeypatch):
+    """End a launched job DONE through the real end publication, forge stubbed."""
+    from shantytown import task_checkpoint
+    ws = Path(rec["workspace"])
+    (ws / "change.txt").write_text("finished\n")
+    # CI runners have no global git identity; a bare commit there exits 128.
+    for args in (("add", "change.txt"), ("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                          "commit", "-qm", "fix(module): finish the change")):
+        subprocess.run(["git", "-C", str(ws), *args], check=True, capture_output=True)
+    monkeypatch.setattr(task_checkpoint.preflight, "run", lambda *a, **k: pytest.fail("opened a PR"))
+    monkeypatch.setattr(task_checkpoint, "push_branch", lambda record, at, **k: {
+        "repo": record["repo"], "branch": f"wt/{record['name']}", "head": at,
+        "verified": True, "pr": None, "branch_only": True})
+    task_checkpoint.preserve(root, rec, api=lambda *a, **k: pytest.fail("PR API"),
+                             verdict="done", summary="Finished; focused tests pass.")
+    return eph.read(root, rec["name"])["end_publication"]
+
+
+def test_a_retried_no_pr_job_ends_with_the_branch_only(store, monkeypatch):
+    root, _panes, launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1", "--no-pr") == cli.OK
+    (first,) = eph.live(root)
+    assert _st(root, "--retry", first["name"]) == cli.OK
+    (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
+    ending = _no_pr_done_ending(root, second, monkeypatch)
+    assert ending["state"] == "pushed" and ending["branch_only"] is True
+
+
+def test_a_queued_no_pr_ticket_ends_with_the_branch_only(store, monkeypatch):
+    root, _panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-1", "--despite-live", "watch main", "--no-pr") == cli.OK
+    _two_slots(root)
+    assert _st(root, "--drain") == cli.OK
+    (drained,) = [r for r in eph.live(root) if r.get("no_pr")]
+    ending = _no_pr_done_ending(root, drained, monkeypatch)
+    assert ending["state"] == "pushed" and ending["branch_only"] is True

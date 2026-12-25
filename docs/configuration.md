@@ -69,6 +69,7 @@ for the restrictions.
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
 | `[velocity]` | the crew velocity census: `census` (absolute path the tend pass atomically replaces with a private `crew-velocity/v1` JSON file), `writer` (absolute path of the textfile writer it then invokes with that path) and `repos` (every crew repository as `host/owner/name`, quiet ones included). Empty `census` is off. Any unreadable source publishes `complete: false`. `close_stale` (default false) lets tend close a proven stale-ready item through a backend's atomic fenced close; it requires a child-aware backend and an exact `accepted_scope` entry. A candidate it cannot prove (children, revision, merge refs, scope) is counted as `unverified` | [Velocity census](#velocity-census-velocity) below |
+| `[[doctor.local_checks]]` | host-declared status commands (`name`, `command`, `timeout`, `hint`) that `st ops doctor` and `st anchor` report when they fail | [Local checks](#local-checks-doctorlocal_checks) below |
 | `[checkouts]` | `roots`: the absolute directories that hold shared checkouts, searched in order for a bare repository name. Empty means `$GT_ROOT` (`~/gt`) | [Shared checkout roots](#shared-checkout-roots) below |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[directives.<key>]` | operator directives bound to a compliance check (`excerpt`, `check`, `action`); one without `check` is reported UNCHECKED | [Directive compliance](cli-supervision.md#directive-compliance) |
@@ -114,6 +115,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_WORKTREE_ROOT` | optional storage root for NEW project worktrees; must be paired with `SHANTY_WORKTREE_MOUNT` on a separate mounted filesystem. Existing trees are reused; invalid explicit selection refuses. See [mounted worktree storage](worktree-storage.md). | adjacent `<repository>-wt/<agent>`; or `worktree-storage.json` |
 | `SHANTY_WORKTREE_MOUNT` | required mount for `SHANTY_WORKTREE_ROOT`; both environment variables take precedence over the optional schema-1 config. Keep the configured root while external trees exist for enumeration. | unset |
 | `SHANTY_ROOT` | **which store `st` reads and writes** — the single most consequential setting. Precedence: `--root` > `$SHANTY_ROOT` > a `.shanty` found walking UP from the cwd > this box's pointer (`~/.config/shantytown/root`, written by `st fleet init`) > `cwd/.shanty`. The CLI and the Stop hook resolve it identically. The walk-up cannot help from a directory that is a SIBLING of the store rather than under it — an agent workspace, typically — which is what the pointer is for; with neither, `st` says so before the command runs rather than reporting "no such agent: &lt;your own name&gt;". | discovered; else `./.shanty` |
+| `SHANTY_CLAUDE_TRANSCRIPT_ROOTS` | the folders, shaped like `~/.claude/projects` and separated by `os.pathsep`, that `python -m shantytown.job_usage recount` reads Claude transcripts from, in order. Set it on a host that keeps hard links of older transcripts outside Claude Code's cleanup; it replaces the default, so list the projects folder too. Each session is counted once. `--transcript-root` wins. See [recounting earlier records](ephemeral-agents.md#recounting-earlier-records). | `~/.claude/projects` |
 | `SHANTY_CREW_COUNT_TTL` | seconds `st crew --count` reuses its last successful `busy/total` answer (cached under the store's `.shanty/cache/crew-count`). Its only consumer is a status bar, and each fresh answer is a crew-wide plate read. `0` disables the cache; an UNKNOWN answer is never cached. | `300` |
 | `SHANTY_MODEL` | Launch-generated provenance: exact resolved card/role/fleet model carried to client and tools; absent selection clears inherited metadata. Configure selection through cards or `[model]`, not this carrier. | resolved model; else unset |
 | `SHANTY_AGENT` | who you are, so `st anchor` needs no argument | — |
@@ -198,6 +200,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_SKILL_SOURCE_ROOT` | Absolute local toolkit source root used by `${SHANTY_SKILL_SOURCE_ROOT}/...` skill entries in the governed tooling manifest. Deployment `[env]` takes precedence over ambient environment; missing or relative roots refuse. | unset |
 | `CAMAYOC_SRC` | Absolute local Camayoc source root used by `${CAMAYOC_SRC}/...` skill entries. Declare it per deployment before selecting a portable tooling manifest. | unset |
 | `SHANTY_RULES_QUERY` | Name of the stored Quipu query that returns this deployment's crew process rules. When set, the session-start anchor tells every session to run it for its role and that a failed or empty read means the rules are UNKNOWN. Process rules then live in the graph, not in instruction files. | unset (no rules pointer) |
+| `SHANTY_SIGNED_ANSWERS` | Path of the trust settings for [signed Ask answers](work-context.md#signed-answers). Read from `[env]` only, never from the ambient environment. | unset (off) |
 | `SHANTY_ORPHAN_DIRECTIVES_QUERY` | Name of the stored Quipu query that returns operator directives no work item tracks (one row per directive, column `directive`). When set, the administrator's `st anchor` prints an ORPHAN DIRECTIVES section under DIRECTIVES with the exact count and the first names. A refused, truncated or overflowing read prints UNKNOWN, never zero. Other roles never read it. | unset (no section) |
 | `SHANTY_DIRECTIVE_LIST_QUERY` | Name of the stored Quipu query that lists operator Directives for the compliance check (column `directive`, optional `label`, `text`, `check`, `action`). Each tend pass evaluates them with any `[directives.<key>]` bindings; a listed directive with no check reports UNCHECKED. An unreadable list is reported UNKNOWN. | unset (config bindings only) |
 | `SHANTY_OPERATOR` | The operator's sender name in `st inbox`. A message sent by this name is captured verbatim as an `OperatorMessage` (see `st work directive` in cli.md) before it is delivered. Unset means no inbox capture: st never guesses who the operator is. The administrator's pane prompts are captured regardless. | unset |
@@ -698,6 +701,16 @@ on a [shared offload host](multi-host.md#single-job-offload-peer). This requires
 `max_agents = 1` (or `0` to disable launches). Runtime pool overrides cannot
 raise this limit. Other peers retain normal pool sizing and launch behavior.
 
+### Roles that may queue jobs
+
+`[ephemeral.spawn_roles]` names the crew roles that may start or queue a new job:
+`jobs` for task, review and triage, `apply` for apply jobs. Each is a list of
+`lead`, `worker`, `keeper` or `administrator`; a key left out keeps the default,
+the administrator and leads. A list replaces that default, so name `lead` in it to
+keep leads. A role admitted only by this setting may not pass any `--despite-*`
+override, `--after-report`, `--max-context-k` or the memory caps, and may not queue
+at P0. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
+
 ### Agent names
 
 `[ephemeral] names` is an optional ordered list of unique names matching
@@ -1053,6 +1066,44 @@ Absent or empty, the only root is `$GT_ROOT` (default `~/gt`), as before. The
 list replaces that default rather than adding to it: list `$GT_ROOT`'s directory
 too if some checkouts stay there.
 
+### Local checks (`[[doctor.local_checks]]`)
+
+A host's own small scheduled jobs (a nightly publish, a backup) often report a
+failed or stale run only through a status command that exits non-zero, and
+nothing runs that command by itself. Declare each such command here, and `st ops
+doctor` and `st anchor` run it and show it when it fails:
+
+```toml
+[[doctor.local_checks]]
+name    = "nightly-publish"                         # shown in every row
+command = ["/usr/local/bin/publish-status", "--quiet"]
+timeout = 10                                        # seconds; default 10, at most 60
+hint    = "read the publish log"                    # optional, shown beside a failure
+```
+
+A check passes when its command exits 0. A non-zero exit, a timeout, a command
+that is not found or cannot be run is a failing check. `st ops doctor` (a full
+run, no tool named) prints a `LOCAL CHECKS` section with one row per failing
+check (its name, the exit status and the first line of its output) and one
+`N of M passing` count line, and exits 1 when a check fails. `st anchor` prints
+one `LOCAL CHECK FAILING: <name>: ...` line per failing check and nothing when
+all pass. The anchor caches nothing, so it runs the checks itself within a
+shared budget of 3 seconds; a check that the budget cuts short is shown as
+`LOCAL CHECK UNKNOWN`, never as passing.
+
+**Security.** The command comes only from this root's own `shantytown.toml`. It
+runs as the same user as `st`, as an argument list and never through a shell,
+with stdin closed; a timeout kills its whole process group. Its output is
+treated as untrusted text: control and format characters are removed and the
+shown line is capped at 120 characters. Do not declare a command you would not
+run by hand on this host.
+
+`name` (1-64 letters, digits, `.`, `_` or `-`, unique) and `command` (a
+nonempty list of strings; a single string is refused because it would mean a
+shell line) are required. An unknown key, a malformed row or a `timeout` outside
+(0, 60] is refused at config load like any other table. With no table, nothing
+runs and the doctor and the anchor print exactly what they printed before.
+
 ## Velocity census (`[velocity]`)
 
 Off unless `census` is set. On the fleet owner host, every tend pass reads one
@@ -1121,6 +1172,21 @@ Forge and item reads share a 90-second budget per pass. With the writer's
 30-second limit that fits between a 12-minute tend interval and the consumer's
 15-minute expiry, leaving a minute for variation in the work before the census.
 Spending the budget makes the census incomplete and marks no item unverified.
+
+A ready-items read that the tracker refuses with `reason=proof_budget` is read
+again after 5 seconds, at most twice, inside the same budget. A third refusal,
+a refusal with no time left for the wait, and any other error make the census
+incomplete.
+
+A pass held by a busy launch admission still reads one velocity census, with
+its own 90-second budget, after the held duty census has decided the pass's
+result. Its reads start only after the launch was refused, so they cannot
+delay or refuse a launch, and a failed or slow read never changes the pass's
+exit status. It is read-only: it never sends the stale-ready close, whatever
+`close_stale` says. A failure logs one line naming a fixed stage (`setup`,
+`lanes`, `ready`, `leads`, `idle`, `repositories`, `stale`, `assembly`) and a
+reason (`timeout`, `partial`, `unreadable`, `malformed`, `invalid`, `error`),
+with no exception text. A urllib connect timeout counts as `timeout`.
 
 A merge into `main` does not change, so each proven merge commit is kept in
 `velocity/merged-prs.json` under the state root and read again after 7 to 13

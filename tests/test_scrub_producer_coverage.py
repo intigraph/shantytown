@@ -14,7 +14,10 @@ class ProducerCoverage(unittest.TestCase):
     def setUp(self):
         self.sandbox = tempfile.TemporaryDirectory()
         self.addCleanup(self.sandbox.cleanup)
-        self.home = Path(self.sandbox.name) / "home"
+        # Resolved: on macOS the default temporary directory is under /var, a
+        # symlink to /private/var, and the guard counts a producer clone as
+        # scratch only on its physical path.
+        self.home = Path(self.sandbox.name).resolve() / "home"
         self.home.mkdir()
         self.metrics = self.home / "coverage.prom"
         config = self.home / "scrub.conf"

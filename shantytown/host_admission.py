@@ -73,7 +73,10 @@ def read(cfg) -> Verdict:
 
 
 def overridden(ticket) -> bool:
-    """Did the requester record a reason to launch through host pressure?"""
+    """May this ticket launch through host pressure? With a recorded reason, or as
+    an apply: it may be the fix for the pressure, so a direct one is exempt too."""
+    if (ticket or {}).get("job") == "apply":
+        return True
     return bool(((ticket or {}).get("preflight_overrides") or {}).get(OVERRIDE))
 
 

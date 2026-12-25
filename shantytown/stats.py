@@ -78,7 +78,165 @@ def _db(root: Path) -> sqlite3.Connection:
             conn.execute(f"ALTER TABLE events ADD COLUMN {col}")
         except sqlite3.OperationalError:
             pass
+    # A row without it was counted by the line sum, which counted a Claude
+    # message once per content block; a finished session's row is never
+    # recounted by capture, so NULL keeps those rows distinguishable from
+    # version 2. `recount_tokens` keeps such a row's first totals in the
+    # earlier_* columns when it recounts it.
+    for col in ("counting_version INTEGER", "earlier_input_toks INTEGER",
+                "earlier_output_toks INTEGER"):
+        try:
+            conn.execute(f"ALTER TABLE tokens ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass
     return conn
+
+
+# Readers sum only rows of the current counting. A NULL row is a line sum
+# (about 1.4x-2.9x high per Claude session), and adding it to version 2 rows
+# gives a number that is neither; it is counted and named instead.
+def _current_counting():
+    from .harness import USAGE_COUNTING_VERSION
+    return USAGE_COUNTING_VERSION
+
+
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+# Folders shaped like ~/.claude/projects (one folder per workspace, one
+# <session>.jsonl each) that the recount reads. A host that keeps hard links of
+# older transcripts elsewhere, out of reach of Claude Code's cleanup, lists both
+# folders here; the recount then finds a session the cleanup already took.
+TRANSCRIPT_ROOTS_ENV = "SHANTY_CLAUDE_TRANSCRIPT_ROOTS"
+_TOKENS_COLUMNS = ("counting_version", "earlier_input_toks", "earlier_output_toks")
+
+
+def claude_transcript_roots(home: Path | None = None, roots=None) -> list[Path]:
+    """The transcript folders a recount reads, in order: ``roots`` if given,
+    else the os.pathsep-separated list in SHANTY_CLAUDE_TRANSCRIPT_ROOTS, else
+    the Claude projects folder alone."""
+    if roots is None:
+        roots = os.environ.get(TRANSCRIPT_ROOTS_ENV, "").split(os.pathsep)
+    roots = [Path(r).expanduser() for r in roots if str(r).strip()]
+    home = Path(home) if home is not None else Path.home()
+    return roots or [home / ".claude" / "projects"]
+
+
+def distinct_transcripts(paths):
+    """Each session once, the first path winning. A hard link in a second
+    folder has the same inode as the first; a copy has the same session id.
+    Counted twice, either would double the session's tokens."""
+    ids, inodes = set(), set()
+    for path in paths:
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        inode = (info.st_dev, info.st_ino)
+        if path.stem in ids or inode in inodes or not path.is_file():
+            continue
+        ids.add(path.stem)
+        inodes.add(inode)
+        yield path
+
+
+def _session_transcript(home: Path, session: str, roots=None) -> Path | None:
+    """The one Claude transcript named after a session, or None (gone or ambiguous).
+
+    The first folder holding the session decides: two distinct files of one
+    session in that folder are ambiguous, while the same file linked into a
+    later folder is the same transcript."""
+    if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
+        return None
+    if roots is None:
+        roots = [Path(home) / ".claude" / "projects"]
+    for base in roots:
+        found = {}
+        for p in sorted(Path(base).glob(f"*/{session}.jsonl")):
+            try:
+                if p.is_file():
+                    info = p.stat()
+                    found.setdefault((info.st_dev, info.st_ino), p)
+            except OSError:
+                continue
+        if found:
+            return next(iter(found.values())) if len(found) == 1 else None
+    return None
+
+
+def _db_read_only(root: Path) -> sqlite3.Connection:
+    """The stats store opened so that nothing can write it.
+
+    `_db` sets WAL mode and creates and migrates tables; a dry run that used it
+    changed the store it claimed only to read. mode=ro refuses every write at
+    the SQLite layer, so a later edit here cannot write by accident either."""
+    path = (Path(root) / "stats.sqlite").resolve()
+    return sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=3)
+
+
+def recount_tokens(root: Path, *, apply: bool = False, home: Path | None = None,
+                   transcript_roots=None) -> dict:
+    """Recount tokens rows of an earlier counting from their transcripts.
+
+    Dry run unless ``apply``: the store is opened read-only and a store
+    without the counting columns is counted as is, its missing columns named
+    (``missing_columns``) instead of added. With ``apply`` the store is
+    migrated. A row whose transcript is gone from every transcript folder is
+    skipped and counted. An applied row keeps its first totals in
+    earlier_input_toks and earlier_output_toks, takes the current
+    counting_version and keeps its ``updated`` time, so it stays in the window
+    it was captured in. The UPDATE matches only a row still of the earlier
+    counting: a second run, or a Stop hook that rewrote the row meanwhile,
+    changes nothing."""
+    home = Path(home) if home is not None else Path.home()
+    roots = claude_transcript_roots(home, transcript_roots)
+    counts = {"recounted": 0, "no_transcript": 0, "raced": 0}
+    rows = []
+    if not (Path(root) / "stats.sqlite").is_file():
+        return {"applied": apply, "rows": rows, "counts": counts, "store": "absent",
+                "missing_columns": []}
+    version = _current_counting()
+    conn = _db(root) if apply else _db_read_only(root)
+    try:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(tokens)")}
+        if not columns:
+            return {"applied": apply, "rows": rows, "counts": counts,
+                    "store": "no_tokens_table", "missing_columns": []}
+        missing = [c for c in _TOKENS_COLUMNS if c not in columns]
+        where = ("" if "counting_version" in missing
+                 else " WHERE counting_version IS NULL OR counting_version<?")
+        legacy = conn.execute(
+            f"SELECT session, agent, input_toks, output_toks FROM tokens{where} ORDER BY updated",
+            () if not where else (version,)).fetchall()
+        for session, agent, inp, out in legacy:
+            path = _session_transcript(home, session, roots)
+            row = {"session": session, "agent": agent, "old": [inp, out], "new": None}
+            if path is None:
+                counts["no_transcript"] += 1
+                rows.append(dict(row, status="no_transcript"))
+                continue
+            try:
+                new_in, new_out = _transcript_tokens(str(path))
+            except OSError:
+                counts["no_transcript"] += 1
+                rows.append(dict(row, status="no_transcript"))
+                continue
+            status = "recounted"
+            if apply:
+                changed = conn.execute(
+                    "UPDATE tokens SET earlier_input_toks=input_toks,"
+                    " earlier_output_toks=output_toks, input_toks=?, output_toks=?,"
+                    " counting_version=? WHERE session=? AND input_toks=? AND output_toks=?"
+                    " AND (counting_version IS NULL OR counting_version<?)",
+                    (new_in, new_out, version, session, inp, out, version)).rowcount
+                status = "recounted" if changed else "raced"
+            counts[status] += 1
+            rows.append(dict(row, status=status, new=[new_in, new_out]))
+        if apply:
+            conn.commit()
+    finally:
+        conn.close()
+    return {"applied": apply, "rows": rows, "counts": counts, "store": "present",
+            "missing_columns": missing}
 
 
 def _agent() -> str:
@@ -428,20 +586,20 @@ def _risk_class(tool: str, tool_input: dict) -> str | None:
 
 
 def _transcript_tokens(path: str) -> tuple[int, int]:
-    """Sum assistant-message usage over a transcript jsonl. ABSOLUTE totals for
-    the session — the tokens table upserts, so re-summing on every stop is
-    idempotent, not double-counting. Corrupt lines are skipped (the ev-172
-    lesson: one bad record must not dam the readable ones)."""
+    """Assistant usage over a transcript jsonl, each API message once (see
+    harness.claude_message_usages: a message's usage repeats on every content
+    block). ABSOLUTE totals for the session — the tokens table upserts, so
+    re-reading on every stop is idempotent, not double-counting. Corrupt lines
+    are skipped (the ev-172 lesson: one bad record must not dam the readable
+    ones)."""
+    from .harness import claude_message_usages
     inp = out = 0
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            u = (d.get("message") or {}).get("usage") or {}
+    for u in claude_message_usages(path).values():
+        try:
             inp += int(u.get("input_tokens") or 0)
             out += int(u.get("output_tokens") or 0)
+        except (TypeError, ValueError):
+            continue
     return inp, out
 
 
@@ -615,12 +773,15 @@ def capture(root: Path, payload: dict) -> None:
             if tp and os.path.isfile(tp):
                 _safe_scrub_transcript(tp, full=True)
                 inp, out = _transcript_tokens(tp)
+                from .harness import USAGE_COUNTING_VERSION
                 conn.execute(
                     "INSERT INTO tokens(session, agent, input_toks, output_toks,"
-                    " updated) VALUES (?,?,?,?,?) ON CONFLICT(session) DO UPDATE"
+                    " updated, counting_version) VALUES (?,?,?,?,?,?)"
+                    " ON CONFLICT(session) DO UPDATE"
                     " SET input_toks=excluded.input_toks,"
-                    " output_toks=excluded.output_toks, updated=excluded.updated",
-                    (session, agent, inp, out, now),
+                    " output_toks=excluded.output_toks, updated=excluded.updated,"
+                    " counting_version=excluded.counting_version",
+                    (session, agent, inp, out, now, USAGE_COUNTING_VERSION),
                 )
         conn.commit()
         _publish_task_order(root, conn, payload, agent, capture_ok)
@@ -689,7 +850,8 @@ def _maybe_export(root: Path, agent: str) -> None:
             (agent,)).fetchone()
         inp, out = conn.execute(
             "SELECT COALESCE(SUM(input_toks),0), COALESCE(SUM(output_toks),0)"
-            " FROM tokens WHERE agent=?", (agent,)).fetchone()
+            " FROM tokens WHERE agent=? AND counting_version=?",
+            (agent, _current_counting())).fetchone()
     finally:
         conn.close()
     body = (
@@ -896,7 +1058,8 @@ def stats_report(root: Path, agent: str | None = None, since_h: float = 24.0,
         print(f"st agent stats — last {since_h:g}h", file=out)
         if not rows and not observed:
             print("  (no activity captured in the window)", file=out)
-        measured = 0
+        measured = earlier_rows = 0
+        version = _current_counting()
         for ag in sorted(set(row_by_agent) | set(observed)):
             _, ev, files, stops = row_by_agent.get(ag, (ag, 0, 0, 0))
             # BOUNDED BY THE SAME WINDOW AS THE EVENTS BESIDE IT (aegis-u5u98).
@@ -908,11 +1071,16 @@ def stats_report(root: Path, agent: str | None = None, since_h: float = 24.0,
             # with rows left over from the last day the Stop path ever fired,
             # and the bug report reasonably went hunting for what made those
             # four special. Nothing did. The window did.
-            n, inp, outt = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(input_toks),0),"
-                " COALESCE(SUM(output_toks),0)"
-                " FROM tokens WHERE agent=? AND updated>?", (ag, cutoff)).fetchone()
-            measured += n
+            n, inp, outt, earlier = conn.execute(
+                "SELECT COALESCE(SUM(counting_version=?),0),"
+                " COALESCE(SUM(CASE WHEN counting_version=? THEN input_toks END),0),"
+                " COALESCE(SUM(CASE WHEN counting_version=? THEN output_toks END),0),"
+                " COALESCE(SUM(counting_version IS NOT ?),0)"
+                " FROM tokens WHERE agent=? AND updated>?",
+                (version, version, version, version, ag, cutoff)).fetchone()
+            # An earlier-counting row still proves the Stop hook fired.
+            measured += n + earlier
+            earlier_rows += earlier
             # NO ROW IS NOT A ZERO, and this is the whole reason the outage was
             # invisible for twelve days. `tokens_out=0` is a MEASUREMENT — it
             # says this agent ran and produced nothing — and it renders
@@ -921,7 +1089,9 @@ def stats_report(root: Path, agent: str | None = None, since_h: float = 24.0,
             # `roles --check` follows with `hooks: ?`, and `crew --governor`
             # with `?/?/?`: never print a word you did not measure.
             toks = (f"tokens_in={inp} tokens_out={outt}" if n
-                    else "tokens=? (none captured)")
+                    else "tokens=?" if earlier else "tokens=? (none captured)")
+            if earlier:
+                toks += f" (+{earlier} earlier-counting rows not summed)"
             print(f"  {ag:<14} events={ev:<6} files={files:<4} stops={stops:<4}"
                   f" {toks}{_render_usage(observed.get(ag, {}))}", file=out)
         if rows and not measured:
@@ -936,6 +1106,11 @@ def stats_report(root: Path, agent: str | None = None, since_h: float = 24.0,
                   " PostToolUse and prove the store itself is healthy. Check that"
                   " `shantytown.stats capture` is registered on Stop —"
                   " `st ops doctor` reports it.", file=out)
+        if earlier_rows:
+            print(f"  note: {earlier_rows} token rows of the earlier counting (a Claude"
+                  " message once per content block, 1.4x-2.9x high) are left out of"
+                  " the totals; `python -m shantytown.job_usage recount --root <root>`"
+                  " shows what a recount from their transcripts would give.", file=out)
         sk = conn.execute(
             f"SELECT skill, COUNT(*) FROM events WHERE skill IS NOT NULL"
             f" AND ts>? {where} GROUP BY skill ORDER BY 2 DESC LIMIT 10",

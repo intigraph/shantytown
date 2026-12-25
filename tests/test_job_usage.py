@@ -1,7 +1,10 @@
 """za4f.2 c5: the ephemeral ledger records harness session id, model and token
 usage per job, at report and at forced teardown; unreadable is UNKNOWN, not 0."""
 import json
+import os
 import time
+
+import pytest
 
 from shantytown import ephemeral as eph, job_usage
 from shantytown.stats import _claude_project_dir
@@ -245,3 +248,79 @@ def test_live_codex_list_includes_first_turn_without_changing_budget(tmp_path, m
     _job_home_rollout(tmp_path, rec["name"], "/work", turns=2, usage=False)
     assert listed()["turns"] == 2
     assert rec["turns"] == 0
+
+
+def _assistant(mid, usage, kind="text"):
+    return json.dumps({"type": "assistant", "message": {
+        "id": mid, "model": "claude-test", "content": [{"type": kind}], "usage": usage}}) + "\n"
+
+
+def test_claude_job_usage_counts_each_message_once_and_names_its_counting(tmp_path):
+    from shantytown.harness import USAGE_COUNTING_VERSION
+    ws = tmp_path / "ws" / "eph-task-a1b2c3"
+    d = tmp_path / "home" / ".claude" / "projects" / _claude_project_dir(str(ws))
+    d.mkdir(parents=True)
+    u = {"input_tokens": 1, "cache_read_input_tokens": 10, "output_tokens": 4}
+    (d / "sess-1.jsonl").write_text(_assistant("msg_a", u, "thinking")
+                                    + _assistant("msg_a", u, "tool_use")
+                                    + _assistant("msg_b", u))
+    got = job_usage.collect({"name": "eph-task-a1b2c3", "harness": "claude", "workspace": str(ws)},
+                            home=tmp_path / "home", state_base=tmp_path / "state")
+    assert got["counting_version"] == USAGE_COUNTING_VERSION == 2
+    assert got["totals"]["total_tokens"] == 2 * 15
+
+
+def test_a_resumed_claude_session_does_not_recount_the_carried_messages(tmp_path):
+    ws = tmp_path / "ws" / "eph-task-a1b2c3"
+    d = tmp_path / "home" / ".claude" / "projects" / _claude_project_dir(str(ws))
+    d.mkdir(parents=True)
+    u = {"input_tokens": 1, "output_tokens": 4}
+    first, resumed = d / "zz-first.jsonl", d / "aa-resumed.jsonl"
+    first.write_text(_assistant("msg_a", u) + _assistant("msg_b", u))
+    resumed.write_text(_assistant("msg_a", u) + _assistant("msg_b", u) + _assistant("msg_c", u))
+    os.utime(first, (1_000, 1_000))
+    os.utime(resumed, (2_000, 2_000))
+    rec = {"name": "eph-task-a1b2c3", "harness": "claude", "workspace": str(ws)}
+    got = job_usage.collect(rec, home=tmp_path / "home", state_base=tmp_path / "state")
+    assert got["state"] == "known"
+    assert got["totals"]["total_tokens"] == 3 * 5
+    by_id = {s["id"]: s["usage"]["total_tokens"] for s in got["sessions"]}
+    assert by_id == {"zz-first": 10, "aa-resumed": 5}
+    # A copy holding only carried messages observed usage: zero, not UNKNOWN.
+    resumed.write_text(_assistant("msg_a", u))
+    got = job_usage.collect(rec, home=tmp_path / "home", state_base=tmp_path / "state")
+    assert got["state"] == "known" and got["totals"]["total_tokens"] == 10
+
+
+def test_a_message_tied_to_its_request_id_only_in_a_later_file_counts_once(tmp_path):
+    """The older transcript names msg_a's lines by request id alone; the
+    resumed one carries the message with both ids. One message, one count."""
+    ws = tmp_path / "ws" / "eph-task-a1b2c3"
+    d = tmp_path / "home" / ".claude" / "projects" / _claude_project_dir(str(ws))
+    d.mkdir(parents=True)
+    u = {"input_tokens": 1, "output_tokens": 4}
+    first, resumed = d / "first.jsonl", d / "resumed.jsonl"
+    first.write_text(json.dumps({"type": "assistant", "requestId": "req_a",
+                                 "message": {"content": [], "usage": u}}) + "\n")
+    resumed.write_text(json.dumps({"type": "assistant", "requestId": "req_a",
+                                   "message": {"id": "msg_a", "content": [], "usage": u}}) + "\n"
+                       + _assistant("msg_b", u))
+    os.utime(first, (1_000, 1_000))
+    os.utime(resumed, (2_000, 2_000))
+    rec = {"name": "eph-task-a1b2c3", "harness": "claude", "workspace": str(ws)}
+    got = job_usage.collect(rec, home=tmp_path / "home", state_base=tmp_path / "state")
+    assert got["totals"]["total_tokens"] == 2 * 5
+    by_id = {s["id"]: s["usage"]["total_tokens"] for s in got["sessions"]}
+    assert by_id == {"first": 5, "resumed": 5}
+
+
+@pytest.mark.parametrize("rec, version", [
+    ({"harness": "claude", "usage": {"state": "known"}}, 1),
+    ({"harness": "claude", "usage": {"state": "known", "counting_version": 2}}, 2),
+    ({"harness": "codex", "usage": {"state": "known"}}, 2),
+    ({"usage": {"state": "known", "harness": "claude"}}, 1),
+    ({"harness": "claude"}, None),
+])
+def test_counting_version_reads_unversioned_claude_records_as_version_one(rec, version):
+    assert job_usage.counting_version(rec) == version
+    assert job_usage.comparable_totals(rec) is (version == 2)

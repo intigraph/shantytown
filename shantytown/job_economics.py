@@ -14,6 +14,9 @@ from pathlib import Path
 import stat
 import time
 
+from .harness import USAGE_COUNTING_VERSION
+from .job_usage import comparable_totals, counting_version
+
 MAX_FILES = 10000
 MAX_BYTES = 64 * 1024
 MAX_TOTAL = 32 * 1024 * 1024  # retained record bytes, not unrelated ledger history
@@ -142,6 +145,7 @@ def summarize(records, start, end, *, now, baselines=()):
     attempts = []
     for key, jobs in sorted(groups.items()):
         durations, tokens, outcomes, verdicts = [], [], Counter(), Counter()
+        by_counting = defaultdict(list)
         successful_work = set()
         retries = invalid_duration = ended = 0
         for rec in jobs:
@@ -171,8 +175,16 @@ def summarize(records, start, end, *, now, baselines=()):
             usage = rec.get('usage') or {}
             totals = (usage.get('totals') or {}) if isinstance(usage, dict) else {}
             value = totals.get('total_tokens') if isinstance(totals, dict) else None
+            version = earlier = None
             if isinstance(usage, dict) and usage.get('state') == 'known' and not usage.get('truncated') and number(value):
-                tokens.append(value)
+                version = counting_version(rec)
+                by_counting[version].append(value)
+                # A Claude total of counting 1 is 1.4x-2.9x high per job, so it
+                # is reported beside the current totals, never averaged in.
+                if comparable_totals(rec):
+                    tokens.append(value)
+                else:
+                    value, earlier = None, value
             else:
                 value = None
             attempts.append(dict(name=rec['name'], job=key[0],
@@ -181,7 +193,8 @@ def summarize(records, start, end, *, now, baselines=()):
                                  terminal_turns=rec.get('terminal_turns'),
                                  terminal_turns_source=rec.get('terminal_turns_source'),
                                  delivery=(rec.get('delivery') or {}).get('state', 'unknown'),
-                                 tokens=value, outcome=category,
+                                 tokens=value, tokens_earlier_counting=earlier,
+                                 tokens_counting_version=version, outcome=category,
                                  verdict=_verdict(result)))
         baseline = percentile(baseline_samples[key[0]], .5)
         terminal = sum(outcomes.values()) - outcomes['live']
@@ -189,6 +202,8 @@ def summarize(records, start, end, *, now, baselines=()):
                          duration_n=len(durations), invalid_duration=invalid_duration,
                          median_minutes=percentile(durations, .5), p90_minutes=percentile(durations, .9),
                          token_n=len(tokens), tokens_per_job=sum(tokens)/len(tokens) if tokens else None,
+                         tokens_by_counting={str(v): dict(n=len(t), per_job=sum(t)/len(t))
+                                             for v, t in sorted(by_counting.items())},
                          outcomes=dict(outcomes), verdicts=dict(verdicts),
                          budget_share=outcomes['budget']/terminal if terminal else None,
                          budget_share_upper=(outcomes['budget']+outcomes['other/unknown'])/terminal if terminal else None,
@@ -202,7 +217,7 @@ def render(snapshot):
     def show(value):
         return 'UNKNOWN' if value is None else escape(json.dumps(value, ensure_ascii=False))
     columns = ('cohort', 'jobs', 'retries', 'median_minutes', 'p90_minutes', 'duration_n',
-               'tokens_per_job', 'token_n', 'outcomes', 'verdicts', 'budget_share', 'budget_share_upper',
+               'tokens_per_job', 'token_n', 'tokens_by_counting', 'outcomes', 'verdicts', 'budget_share', 'budget_share_upper',
                'baseline_minutes', 'baseline_n', 'crew_minutes_replaced')
     types = sorted({kind for counts in snapshot['days'].values() for kind in counts})
     daily = '<table><tr><th>UTC day</th>' + ''.join('<th>'+escape(kind)+'</th>' for kind in types) + '</tr>'
@@ -210,7 +225,8 @@ def render(snapshot):
         daily += '<tr><th>'+escape(day)+'</th>' + ''.join('<td>'+show(counts.get(kind, 0))+'</td>' for kind in types) + '</tr>'
     daily += '</table>'
     rows = ''.join('<tr>' + ''.join('<td>'+show(r[k])+'</td>' for k in columns)+'</tr>' for r in snapshot['cohorts'])
-    attempt_columns = ('name', 'job', 'wall_minutes', 'first_commit_at', 'terminal_turns', 'delivery', 'tokens', 'outcome', 'verdict')
+    attempt_columns = ('name', 'job', 'wall_minutes', 'first_commit_at', 'terminal_turns', 'delivery', 'tokens',
+                       'tokens_earlier_counting', 'tokens_counting_version', 'outcome', 'verdict')
     attempt_rows = ''.join('<tr>'+''.join('<td>'+show(row[k])+'</td>' for k in attempt_columns)+'</tr>'
                            for row in snapshot['attempts'])
     return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
@@ -218,6 +234,8 @@ def render(snapshot):
             '<h1>Ephemeral job economics</h1><p>Private read-only ledger snapshot. UTC, spawn cohort [start,end). '
             'Nearest-rank median and p90; duration includes waiting. Fewer than 20 samples is low n. '
             'Tokens use only complete per-job harness captures; governor utilization percentages are not tokens. '
+            'tokens_per_job uses only the current counting; Claude captures of counting 1 counted each message once per '
+            'content block (1.4x-2.9x high per job) and are shown apart in tokens_by_counting, never averaged in. '
             'Budget share denominator: terminal attempts, including failed launches and unknown causes. '
             'The upper bound treats unknown causes as exhausted. Live jobs are censored. Retries count as attempts, not extra delivered work.</p>'
             '<h2>Coverage and provenance</h2><pre>'+show({k:v for k,v in snapshot.items() if k not in ('cohorts','days','attempts')})+'</pre>'
@@ -264,12 +282,21 @@ def text(snapshot):
     sources = Counter(a.get('terminal_turns_source') for a in terminal if a.get('terminal_turns') is not None)
     src = ', '.join(f'{k or "legacy"} {v}' for k, v in sorted(sources.items(), key=lambda kv: str(kv[0])))
     lines.append(f"terminal_turns: {len(turns)}/{n} observed" + (f" ({src}); median {percentile(turns, .5):g}" if turns else '') + f", {n - len(turns)} UNKNOWN")
-    tokens = seen('tokens')
-    lines.append(f"tokens: {len(tokens)}/{n} known" + (f"; median {percentile(tokens, .5):,.0f}, total {sum(tokens):,.0f}" if tokens else '') + f", {n - len(tokens)} UNKNOWN")
+    tokens, earlier = seen('tokens'), seen('tokens_earlier_counting')
+    lines.append(f"tokens: {len(tokens)}/{n} known" + (f"; median {percentile(tokens, .5):,.0f}, total {sum(tokens):,.0f}" if tokens else '')
+                 + (f", {len(earlier)} earlier counting" if earlier else '')
+                 + f", {n - len(tokens) - len(earlier)} UNKNOWN")
+    if earlier:
+        # Not summed with the line above: one factor cannot convert them.
+        lines.append(f"tokens (earlier counting, Claude once per content block, 1.4x-2.9x high): {len(earlier)}/{n}; "
+                     f"median {percentile(earlier, .5):,.0f}, total {sum(earlier):,.0f}, not comparable")
     for cohort in snapshot['cohorts']:
         known, jobs = cohort['token_n'], cohort['jobs']
+        older = sum(c['n'] for v, c in cohort['tokens_by_counting'].items()
+                    if v != str(USAGE_COUNTING_VERSION))
         lines.append('cohort ' + json.dumps(cohort['cohort'], ensure_ascii=False)
-                     + f": tokens {known}/{jobs} known, {jobs - known} UNKNOWN (all attempts)")
+                     + f": tokens {known}/{jobs} known" + (f", {older} earlier counting" if older else '')
+                     + f", {jobs - known - older} UNKNOWN (all attempts)")
     return '\n'.join(lines)
 
 

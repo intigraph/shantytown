@@ -376,6 +376,15 @@ class PaneSubmissionUnverified(PaneNotAgent):
     """Keystrokes may have arrived; submission is not confirmed. Do not resend."""
 
 
+class PaneCodexSignedOut(PaneSubmissionUnverified):
+    """Codex shows its sign-in menu, not a composer; no Enter was sent.
+
+    A subclass of PaneSubmissionUnverified so every caller keeps its rule
+    against resending. Retrying is pointless anyway: only a person's
+    `codex login` brings the composer back (see codex_auth).
+    """
+
+
 class PaneBusyDeferred(PaneSubmissionUnverified):
     """A working recipient was observed before typing anything."""
 
@@ -910,6 +919,14 @@ class Tmux:
                     claude_birth = self.session_created(pane)
             if codex:
                 from .triage import input_state, INPUT_EMPTY, INPUT_PLACEHOLDER
+                from .codex_auth import signed_out
+                if signed_out(before):
+                    # Keys typed into the sign-in menu move its selection, and
+                    # Enter would start a login that needs a person.
+                    _journal_send(pane, "<refused:codex-signed-out>")
+                    raise PaneCodexSignedOut(
+                        f"Codex is signed out in {pane} (sign-in screen, no composer); "
+                        f"nothing typed")
                 if (submit and custody is not None
                         and _codex_submission_busy(before)
                         and input_state(before) in (INPUT_EMPTY, INPUT_PLACEHOLDER)):
@@ -1055,6 +1072,14 @@ class Tmux:
                 if not self._confirmed_codex(pane, self.foreground(pane)):
                     raise PaneSubmissionUnverified(
                         "UNVERIFIED: typed Codex input not observed before initial submission")
+                # Codex drew its composer, then swapped to the sign-in menu
+                # when its token refresh failed mid-paste. Stop at once, Enter
+                # unsent, instead of polling out the whole wait.
+                from .codex_auth import signed_out
+                if signed_out(current):
+                    raise PaneCodexSignedOut(
+                        f"Codex signed out in {pane} while its input was typed "
+                        f"(sign-in screen replaced the composer); Enter not sent")
                 if triage.input_state(current) == triage.INPUT_QUEUED:
                     if not launch:
                         break

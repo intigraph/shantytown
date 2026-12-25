@@ -534,6 +534,91 @@ def _load(tmp_path, body):
     return config.load(tmp_path)
 
 
+PROOF_BUDGET = ("push read UNKNOWN [reason=proof_budget]: push read UNKNOWN: read exceeded "
+                "proof budget (bound 6168 ms, cap 5000 ms); no primary polling fallback")
+
+
+def _refused_reads(tmp_path, monkeypatch, *replies, seconds=4):
+    """One pass over the real tracker reader. Each reply answers one tracker
+    child: a refusal text, or rows. Returns the census, the children run, the
+    waits and the pass's elapsed seconds, all on a fake clock."""
+    from types import SimpleNamespace
+    from shantytown import cli
+    from shantytown.br import BrTracker
+    cfg = _load(tmp_path, '[velocity]\ncensus = "%s"\nrepos = ["github.com/o/r"]\n'
+                % (tmp_path / "out" / "v.json"))
+    (tmp_path / "dispatch-receipts").mkdir()
+    clock, children, waits, replies = [0.0], [], [], list(replies)
+
+    class Tracker(BrTracker):
+        def _bd(self, *args):
+            children.append(args[0])
+            clock[0] += seconds
+            reply = replies.pop(0)
+            if isinstance(reply, str):
+                return subprocess.CompletedProcess(args, 1, json.dumps(
+                    {"error": {"code": "REFUSED", "message": reply}}), "")
+            return subprocess.CompletedProcess(args, 0, json.dumps(reply), "")
+
+    def sleep(wait):
+        waits.append(wait)
+        clock[0] += wait
+    monkeypatch.setattr(cv.time, "sleep", sleep)
+    monkeypatch.setattr(cli, "_tracker", lambda a, **k: Tracker())
+    monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
+    monkeypatch.setattr(vf.Forges, "repo_events",
+                        lambda self, source, cutoff: cv.repo_row(cutoff - cv.MERGE_COVERAGE_S - 1,
+                                                         [], [], cutoff))
+    lead = SimpleNamespace(name="lead-a", role="lead", retired=False,
+                           effective_roles=lambda: ("lead",))
+    cli._crew_velocity(SimpleNamespace(root=str(tmp_path)), cfg, [lead], None,
+                       {"base": object()},
+                       {"base": SimpleNamespace(max_agents=7, signal_lost=False)},
+                       budget=vf.Budget(clock=lambda: clock[0]))
+    return json.loads((tmp_path / "out" / "v.json").read_text()), children, waits, clock[0]
+
+
+READY = [{"id": "w-1", "priority": 0, "assignee": "lead-a"}]
+
+
+def test_a_ready_read_refused_once_still_gives_a_full_census(tmp_path, monkeypatch):
+    data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, PROOF_BUDGET, READY, [])
+    assert data["complete"] is True and data["ready_p0"] == 1
+    assert children == ["ready", "ready", "list"] and waits == [cv.REFUSED_WAIT_S]
+
+
+def test_a_refused_second_half_reads_the_whole_snapshot_again(tmp_path, monkeypatch):
+    # The first ready answer is dropped with its refused half, never combined.
+    data, children, _, _ = _refused_reads(
+        tmp_path, monkeypatch, READY * 2, PROOF_BUDGET, READY, [])
+    assert data["complete"] is True and data["ready_p0"] == 1
+    assert children == ["ready", "list", "ready", "list"]
+
+
+def test_an_always_refused_ready_read_is_partial_inside_the_limit(tmp_path, monkeypatch):
+    data, children, waits, elapsed = _refused_reads(tmp_path, monkeypatch, *[PROOF_BUDGET] * 9)
+    assert data["complete"] is False and "[reason=proof_budget]" in data["why"]
+    assert children == ["ready"] * 3 and len(waits) == 2
+    assert elapsed < vf.CENSUS_BUDGET_S
+
+
+def test_a_refusal_without_time_for_the_wait_is_not_read_again(tmp_path, monkeypatch):
+    data, children, waits, elapsed = _refused_reads(
+        tmp_path, monkeypatch, *[PROOF_BUDGET] * 9, seconds=vf.CENSUS_BUDGET_S - 4)
+    assert data["complete"] is False and "[reason=proof_budget]" in data["why"]
+    assert children == ["ready"] and waits == [] and elapsed < vf.CENSUS_BUDGET_S
+
+
+@pytest.mark.parametrize("refusal", [
+    "push read UNKNOWN [reason=freshness_unknown]: replica bounded freshness is UNKNOWN",
+    "push read UNKNOWN: local transport or pinned input unavailable",
+])
+def test_another_ready_error_is_not_read_again(tmp_path, monkeypatch, refusal):
+    data, children, waits, _ = _refused_reads(tmp_path, monkeypatch, refusal, READY, [])
+    assert data["complete"] is False and refusal[:40] in data["why"]
+    assert children == ["ready"] and waits == []
+
+
 def test_config_defaults_off(tmp_path):
     cfg = _load(tmp_path, "")
     assert cfg.velocity_census == "" and cfg.velocity_writer == "" and cfg.velocity_repos == ()
