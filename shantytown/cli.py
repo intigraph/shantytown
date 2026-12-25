@@ -2192,6 +2192,11 @@ def build_parser() -> argparse.ArgumentParser:
     df.add_argument("--window", action="store_true",
                     help="explicit real scheduled window; permits a short date instead of an event backstop")
     df.add_argument("--admin-reason", default="", help="Administrator rationale for an operator ask behind lower priority")
+    # The flag's earlier name stays accepted, hidden and deprecated: briefs and
+    # scripts written before the rename would otherwise fail on the first install
+    # that carries it. Removing it is a later step of its own, as with old env names.
+    df.add_argument("--sattler-reason", dest="admin_reason", default=argparse.SUPPRESS,
+                    help=argparse.SUPPRESS)
     df.add_argument("-n", "--dry-run", action="store_true")
 
     cr = sub.add_parser("crew", help="who exists, what state, what role")
