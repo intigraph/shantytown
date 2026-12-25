@@ -2448,7 +2448,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--pr", type=int, default=None, help="pull request number")
     sp.add_argument("--no-pr", action="store_true",
                     help="with --job task: work without any PR, even one the item links "
-                         "(watch or main-only work); without it a task job adopts the "
+                         "(watch or main-only work), and end without one: a DONE ending "
+                         "pushes the job branch only; without it a task job adopts the "
                          "item's unique open linked PR and says so")
     sp.add_argument("--read-only", action=argparse.BooleanOptionalAction, default=None,
                     help="with --job task and --summary: the job may only read and report; st refuses "
@@ -6640,8 +6641,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                 else body_file.read_text(encoding="utf-8")[:70000])
                     try:
                         declare_metadata(rec, title, body)
-                        result["metadata_deferred"] = ("no PR yet; it opens with this title and "
-                                                       "body when this job reports done")
+                        result["metadata_deferred"] = (
+                            "no PR: this job runs with --no-pr, so its ending pushes the branch only"
+                            if rec.get("no_pr") else
+                            "no PR yet; it opens with this title and body when this job reports done")
                     except eph.Refused as error:
                         result["metadata_refused"] = str(error)[:300]
                 # Leave a job-bound branch receipt for the supervisor, so the

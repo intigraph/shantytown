@@ -70,7 +70,9 @@ def summary(rec, evidence):
         parts.append(f'PR: {repo}#{pr}.')
     elif checkpoint.get('branch') and checkpoint.get('head'):
         # A failed final push can leave only the earlier verified head recoverable.
-        parts.append(f"Checkpoint: {checkpoint['branch']}.")
+        # A --no-pr job's branch is its whole publication, not a checkpoint.
+        label = 'Branch only' if checkpoint.get('branch_only') else 'Checkpoint'
+        parts.append(f"{label}: {checkpoint['branch']}.")
         head = checkpoint['head']
     if head:
         parts.append(f'SHA: {head}.')

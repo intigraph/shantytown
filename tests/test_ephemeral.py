@@ -8081,3 +8081,44 @@ def test_queued_pool_task_needs_independent_readiness(ready_haul, case):
         sd.rows = None
     _st(root, "--drain")
     assert len(launched) == (case == "ready")
+
+
+def _no_pr_done_ending(root, rec, monkeypatch):
+    """End a launched job DONE through the real end publication, forge stubbed."""
+    from shantytown import task_checkpoint
+    ws = Path(rec["workspace"])
+    (ws / "change.txt").write_text("finished\n")
+    for args in (("add", "change.txt"), ("commit", "-qm", "fix(module): finish the change")):
+        subprocess.run(["git", "-C", str(ws), *args], check=True, capture_output=True)
+    monkeypatch.setattr(task_checkpoint.preflight, "run", lambda *a, **k: pytest.fail("opened a PR"))
+    monkeypatch.setattr(task_checkpoint, "push_branch", lambda record, at, **k: {
+        "repo": record["repo"], "branch": f"wt/{record['name']}", "head": at,
+        "verified": True, "pr": None, "branch_only": True})
+    task_checkpoint.preserve(root, rec, api=lambda *a, **k: pytest.fail("PR API"),
+                             verdict="done", summary="Finished; focused tests pass.")
+    return eph.read(root, rec["name"])["end_publication"]
+
+
+def test_a_retried_no_pr_job_ends_with_the_branch_only(store, monkeypatch):
+    root, _panes, launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1", "--no-pr") == cli.OK
+    (first,) = eph.live(root)
+    assert _st(root, "--retry", first["name"]) == cli.OK
+    (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
+    ending = _no_pr_done_ending(root, second, monkeypatch)
+    assert ending["state"] == "pushed" and ending["branch_only"] is True
+
+
+def test_a_queued_no_pr_ticket_ends_with_the_branch_only(store, monkeypatch):
+    root, _panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-1", "--despite-live", "watch main", "--no-pr") == cli.OK
+    _two_slots(root)
+    assert _st(root, "--drain") == cli.OK
+    (drained,) = [r for r in eph.live(root) if r.get("no_pr")]
+    ending = _no_pr_done_ending(root, drained, monkeypatch)
+    assert ending["state"] == "pushed" and ending["branch_only"] is True

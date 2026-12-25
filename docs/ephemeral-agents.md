@@ -3302,10 +3302,14 @@ Adoption is never silent: the launch prints `bound to PR R#N: linked from <item>
 the PR. For work that must not touch the linked PR, such as a watch of `main`,
 pass `--no-pr`. The job then has no PR binding at all: the linked PR is not read,
 a previous job's published PR is not resumed, and the ledger records `no_pr`.
-A queued ticket keeps the flag when the drain launches it. `--no-pr` with `--pr`,
-or on a job other than `task`, is refused before launch. `--no-pr` chooses the
-PR binding only. The job may still publish a new branch and PR. To forbid that,
-use `--read-only`.
+A queued ticket keeps the flag when the drain launches it, and so does a retry.
+`--no-pr` with `--pr`, or on a job other than `task`, is refused before launch.
+`--no-pr` covers the end publication too: every ending, DONE included, pushes
+the job branch and opens no PR. The DONE title gate does not apply, since no PR
+carries the title. The ledger's `end_publication` records `branch_only: true`,
+and the ending reads `end publication: pushed branch only: wt/<job> at <head>;
+no PR (--no-pr)`; the item comment says `Branch only: wt/<job>.` with the SHA.
+The branch is still pushed: to publish nothing at all, use `--read-only`.
 
 #### Task briefs and read-only jobs
 
