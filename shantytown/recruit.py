@@ -340,7 +340,7 @@ def claimed(root, recs=None, queued=None) -> set:
             for key in (record.get("item"), *record.get("bound_members", ())) if key}
 
 
-def _finished_tasks(recs):
+def finished_tasks(recs):
     for rec in recs:
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
         # A read-only "done" would retire the item's own unfinished work for good.
@@ -370,7 +370,7 @@ def cooling(root, now, recs=None, drops=None) -> set:
     recs = eph.records(root) if recs is None else recs
     drops = eph.dropped(root, now) if drops is None else drops
     out = {t.get("item") for t in drops if t.get("requester") == REQUESTER}
-    for rec, verdict, ended in _finished_tasks(recs):
+    for rec, verdict, ended in finished_tasks(recs):
         if verdict in BACKOFF_VERDICTS and 0 <= now - ended <= BACKOFF_S:
             out.add(rec["item"])
     return out - {None}
@@ -378,7 +378,7 @@ def cooling(root, now, recs=None, drops=None) -> set:
 
 def _latest_reports(recs):
     newest: dict = {}
-    for rec, verdict, ended in _finished_tasks(recs):
+    for rec, verdict, ended in finished_tasks(recs):
         if rec["item"] not in newest or ended > newest[rec["item"]][0]:
             newest[rec["item"]] = (ended, verdict, rec.get("name"))
     done = {item for item, (_, verdict, _) in newest.items() if verdict in DONE_VERDICTS}

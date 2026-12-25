@@ -13,6 +13,12 @@ from __future__ import annotations
 # The census key. A peer whose census lacks it runs an older st and cannot say
 # what it holds: that is UNKNOWN, never "holds nothing".
 KEY = 'item_jobs'
+# Finished task jobs whose report still holds their item: done or merged (in
+# review or awaiting acceptance), or blocked within the spawn guard's window.
+# A job that ended is absent from KEY, so without this a peer's finished work
+# read as "nobody is working on it" here. A census without this key comes from
+# an older st: its finished jobs are UNKNOWN, not absent.
+REPORTS_KEY = 'item_reports'
 
 
 def census_rows(root):
@@ -32,6 +38,47 @@ def census_rows(root):
     except (OSError, ValueError, KeyError, TypeError, eph.Refused):
         return None
     return rows
+
+
+def report_rows(recs, now):
+    """The newest finished task report per item that holds the item, as rows.
+
+    The pool's own reading of the ledger (recruit's finished tasks): a done or
+    merged report is in review or awaiting acceptance and the pool never
+    recruits it again; a blocked report holds it for the window the spawn guard
+    refuses a fresh job in. A newer report of any other verdict releases it."""
+    from . import ephemeral as eph
+    from . import recruit
+    newest = {}
+    for rec, verdict, ended in recruit.finished_tasks(recs):
+        if rec['item'] not in newest or ended > newest[rec['item']][2]:
+            newest[rec['item']] = (rec, verdict, ended)
+    rows = []
+    for item, (rec, verdict, ended) in sorted(newest.items()):
+        if verdict in recruit.DONE_VERDICTS:
+            pass
+        elif verdict != 'blocked' or not 0 <= now - ended <= eph.AFTER_REPORT_WINDOW_S:
+            continue
+        repo, pr, head = eph.reported_pr_head(rec)
+        rows.append(dict(item=item, name=str(rec.get('name') or ''), verdict=verdict,
+                         ended_at=ended, repo=repo, pr=pr, head=head))
+    return rows
+
+
+def census_reports(root, *, now=None):
+    """This host's report rows (report_rows), or None when the ledger is unreadable."""
+    import time
+    from . import ephemeral as eph
+    try:
+        return report_rows(eph.records(root), time.time() if now is None else now)
+    except (OSError, ValueError, KeyError, TypeError, eph.Refused):
+        return None
+
+
+def _valid_report(row):
+    return (isinstance(row, dict) and isinstance(row.get('item'), str)
+            and isinstance(row.get('name'), str) and isinstance(row.get('verdict'), str)
+            and type(row.get('ended_at')) in (int, float))
 
 
 def _valid(row):
@@ -103,19 +150,29 @@ def _age_text(seconds):
 
 
 def cached_jobs(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
-    """(rows, unknown) from the peer censuses this host last saved. No ssh.
+    """(rows, unknown): the job half of cached_census."""
+    rows, _reports, unknown, _unreported = cached_census(root, peers, now=now, max_age=max_age)
+    return rows, unknown
+
+
+def cached_census(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
+    """(rows, reports, unknown, unreported) from the peer censuses this host
+    last saved. No ssh.
 
     A Stop hook fires every turn, so it reads the census cache that admission
     and the tend pass already keep (`fleet_governor._peer_cache`) instead of
     asking the peer. `rows` lists every readable peer job as (host, row).
     `unknown` names each declared peer whose jobs the cache cannot show, with
     the cache's age when it has one: missing, unreadable, last read invalid,
-    older than `max_age`, or a census that carries no job list."""
+    older than `max_age`, or a census that carries no job list. `reports`
+    lists every readable peer report row as (host, row); `unreported` names
+    each peer whose otherwise readable census carries no report list (an older
+    st), so its finished jobs are UNKNOWN."""
     import json
     import time
     from . import fleet_governor as fg
     clock = time.time() if now is None else now
-    rows, unknown = [], []
+    rows, reports, unknown, unreported = [], [], [], []
     for peer in sorted(peers.values(), key=lambda p: p.name):
         try:
             record = json.loads(fg._peer_cache(root, peer).read_text())
@@ -139,4 +196,9 @@ def cached_jobs(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
                            f'{_age_text(age)} old)')
             continue
         rows += [(peer.name, r) for r in jobs]
-    return rows, unknown
+        done = census.get(REPORTS_KEY)
+        if not isinstance(done, list) or not all(_valid_report(r) for r in done):
+            unreported.append(peer.name)
+            continue
+        reports += [(peer.name, r) for r in done]
+    return rows, reports, unknown, unreported

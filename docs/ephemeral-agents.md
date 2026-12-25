@@ -764,6 +764,11 @@ whose holdings cannot be read (unreachable, an invalid census, or an older `st`
 whose census has no `item_jobs`) is UNKNOWN: a recruit pick is refused, and an
 explicit `--item` launch proceeds with one warning naming the unknown peer.
 `--despite-live REASON` overrides a peer holder as it does a local one.
+The census also carries `item_reports`: the newest finished task report per
+item that still holds it (done or merged, or blocked within the after-report
+window). Today only the administrator's Stop hook reads it, so a P0 whose job
+ended done on another host is not called unworked; launch admission does not
+yet refuse on a peer's report.
 
 `--retry` of a task job runs the same check before it ends the original, so a
 retry refused for a sibling job leaves the original running. A retry of a job
