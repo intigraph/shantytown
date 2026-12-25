@@ -76,6 +76,8 @@ NOT_WORDING = {
     "ephemeral.public_source": "an internal error, caught in the same function",
     "config.load_or_default": "a warning on the operator's terminal",
     "ephemeral._attended_rules": "permission rules in the job's settings, not in its prompt",
+    "publication_providers.DEFAULT": "the forge of a record that names none; it selects a prompt",
+    "publication_providers.provider_for": "refusal of an unsupported forge; no prompt is built",
     "investigate_alert.SOURCE": "a key that selects a prompt, never printed",
     "stale_blocker.SOURCE": "a key that selects a sentence, never printed",
     "stale_draft.SOURCE": "a key that selects a sentence, never printed",
