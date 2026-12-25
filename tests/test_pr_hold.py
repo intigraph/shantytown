@@ -2,7 +2,6 @@
 
 Every forge here is an in-memory fake; no test reaches a real one."""
 import json
-import subprocess
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
