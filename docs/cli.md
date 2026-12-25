@@ -273,7 +273,8 @@ context_window = 258400
 
 Declare the actual deployment window; transcript model names can omit window
 variants. Role and agent overrides inherit global settings; an agent override takes
-precedence over its role. Use harness windows for mixed-harness crews and agent
+precedence over its role, and an agent override without a `context_window` keeps
+the window its role declares. Use harness windows for mixed-harness crews and agent
 declarations for exceptions. An explicit fleet window would otherwise also apply
 to harnesses whose transcripts report their own capacity. Without an explicit window, Codex uses the server-provided `model_context_window`
 from the same usage record. Claude needs a declaration; missing capacity reports

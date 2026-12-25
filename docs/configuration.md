@@ -568,9 +568,14 @@ establish that a real subscription or its native refresh works.
 and agent overrides use the existing `context_by_role` and `context_by_agent`
 tables. `[session_budget.context_by_harness.<harness>]` declares only a
 `context_window` for every agent whose card resolves to that harness (card, role,
-fleet default, as launched), including agents named at launch. For capacity, a
-window declared in the agent's or role's own table wins, then the harness window,
-then the fleet `context_window`; thresholds still come from fleet, role and agent.
+fleet default, as launched), including agents named at launch. Capacity is
+resolved apart from the thresholds: a window declared in the agent's own table
+wins, then one declared in its role's table, then the harness window, then the
+fleet `context_window`. An agent table that sets only thresholds therefore keeps
+its role's window. Thresholds come from the agent's table when it has one, else
+the role's; keys that table omits come from the fleet settings. To remove an
+override, delete its key, and delete the table too when that was its only key: an
+empty agent, role or harness table is refused.
 A threshold crossing produces a visible hook instruction to checkpoint
 and request `st agent cycle --self --checkpoint-file <notes-file>`.
 `context_hard_pct` sets a separate handoff line (default 75%, configurable above
