@@ -1742,19 +1742,19 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
              and policy.max_turns == 40 else policy.max_turns)
     seconds = bounds["lifetime_minutes"] * 60 if "lifetime_minutes" in bounds else seconds
     max_turns = bounds.get("max_turns", turns)
+    # The lifetime counts from this launch. A ticket's earlier attempts never
+    # started an agent, so a deadline one of them left behind is ignored: a
+    # review that waited 94 minutes behind a full pool was dropped by the
+    # deadline of a launch that never ran. The queue age limit bounds waiting.
     deadline = _job_deadline(now, seconds, getattr(policy, "max_lifetime_minutes", 360))
     scope = getattr(policy, "terminal_verifiers", {}).get(req.item) if req.job == "task" else None
-    if scope:
-        deadline = min(deadline, scope["end"])
-    if ticket and "deadline" in ticket:
-        prior = ticket["deadline"]
-        if type(prior) not in (int, float) or not math.isfinite(prior):
-            raise Refused("invalid queued job deadline")
-        deadline = min(deadline, prior)
-        if ticket.get("terminal_scope") and ticket["terminal_scope"] != scope:
-            raise Refused("queued terminal verification scope changed")
-    if deadline <= now:
-        raise Refused("job deadline expired")
+    if ticket and ticket.get("terminal_scope") and ticket["terminal_scope"] != scope:
+        raise Refused("queued terminal verification scope changed")
+    if scope and scope["end"] < deadline:
+        deadline = scope["end"]
+        if deadline <= now:
+            ended = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(deadline))
+            raise Refused(f"job deadline expired: terminal verification window ended {ended}")
     record = {
         "name": name, "job": req.job, "item": req.item, "repo": req.repo,
         "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "harness": harness,
@@ -1880,11 +1880,12 @@ def _put(root, ticket: dict) -> None:
     os.replace(tmp, p)
 
 
-def carry_deadline(ticket, rec):
-    # Older reservations can lack a bound. Never clear an existing ticket's
-    # deadline when recovering one of those launches.
-    if rec.get("deadline") is not None:
-        ticket["deadline"] = min(ticket.get("deadline", rec["deadline"]), rec["deadline"])
+def carry_scope(ticket, rec):
+    """Keep a requeued launch's frozen terminal scope on its ticket.
+
+    Not its deadline: every path that requeues a reservation does so before an
+    agent ran, and the next launch's lifetime starts when that launch does."""
+    ticket.pop("deadline", None)
     if "terminal_scope" in rec:
         ticket["terminal_scope"] = rec["terminal_scope"]
 
@@ -2458,7 +2459,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         if not selected(t) or alert_ids is not None:
             continue
         if t.get("state") == QUEUED and now - t.get("capacity_ready_at", t["enqueued_at"]) >= QUEUE_TTL_S:
-            lines.append(drop(root, t["id"], "expired after 24h", now))
+            lines.append(drop(root, t["id"], f"queue age limit: waited {QUEUE_TTL_S // 3600}h "
+                              "without launching", now))
     pool = pool_state(root)
     if pool["paused"] or pool["draining"]:
         return None, lines + [pool_refusal(pool) + "; nothing launched"]
@@ -6720,7 +6722,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             else:
                 # No DONE record between the reservation and its replacement.
                 # A concurrent pool fill must see one owner throughout.
-                carry_deadline(requeue, rec)
+                carry_scope(requeue, rec)
                 # The ledger's diagnostic goes with it, so its receipt must name
                 # the ticket first or the failed launch can no longer be counted.
                 from . import launch_failures
