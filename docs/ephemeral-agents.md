@@ -2723,6 +2723,17 @@ workspace). Claude jobs are read from the job workspace's
 transcript records `state: "unknown"` with a reason, never zero. A capture error
 never fails the ending. A later second ending keeps the first result and usage.
 
+A Claude transcript writes one line per content block of a response, and each
+line repeats the whole message's usage. Claude totals therefore count each API
+message once, keyed on its message id (else its request id), with the last usage
+seen for a message winning. Only `assistant` lines count, so `api-request-blob`
+lines add nothing, and a message carried into a resumed session's transcript
+counts once, in the oldest file that holds it. `usage.counting_version` names
+the counting: `2` is once per message. A record without the field was written by
+the earlier line sum, which counted one message once per block (about 1.4x to
+2.9x on the Mac's job records, median 1.9x). Old records are not rewritten, so a
+reader that compares or sums Claude totals must check the field.
+
 ## Job-owned tool profiles and graph context
 
 An optional `[ephemeral.jobs.<job>]` table narrows the MCP and workspace skill

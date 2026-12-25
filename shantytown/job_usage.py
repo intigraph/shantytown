@@ -13,6 +13,11 @@ Where the transcripts are:
   jobs in the 2026-12 ledger).
 - claude jobs: ``~/.claude/projects/<encoded workspace>/*.jsonl``. Each job has
   its own workspace, so this directory is the job's alone.
+
+``counting_version`` on the record names how the totals were counted. Records
+without it (version 1) summed every Claude transcript line's usage, which counts
+one API message once per content block; version 2 counts each message once.
+Old records are left as written, so a reader must check the field.
 """
 from __future__ import annotations
 
@@ -148,8 +153,44 @@ def _sessions(rec: dict, home: Path, state_base: Path, root=None):
             yield sid, model, reader.read_usage(path), turns
     else:
         base = home / ".claude" / "projects" / _claude_project_dir(str(workspace))
-        for path in sorted(base.glob("*.jsonl")):
-            yield path.stem, _claude_model(path), reader.read_usage(path), None
+        yield from _claude_sessions(sorted(base.glob("*.jsonl")))
+
+
+def _claude_sessions(paths):
+    """Each API message counts once in the whole job, not once per file.
+
+    A resumed session starts a new transcript that carries the earlier
+    conversation's messages, ids and usage included, so the same message can
+    appear in two files of one job. It belongs to the oldest file holding it."""
+    from .harness import Usage, claude_message_usages, usage_from_messages
+    owned, per_path = set(), {}
+    for path in sorted(paths, key=_mtime_order):
+        try:
+            messages = claude_message_usages(path)
+        except OSError:
+            per_path[path] = None
+            continue
+        # Line-position keys (no id) are per file and never shared.
+        per_path[path] = (bool(messages), [usage for key, usage in messages.items()
+                                           if key not in owned])
+        owned.update(key for key in messages if not isinstance(key, tuple))
+    for path in paths:
+        read = per_path.get(path)
+        if read is None:
+            usage = None
+        else:
+            # A resumed copy whose every message an older file already holds
+            # observed usage: zero new tokens, not UNKNOWN.
+            had_usage, usages = read
+            usage = usage_from_messages(usages) or (Usage() if had_usage else None)
+        yield path.stem, _claude_model(path), usage, None
+
+
+def _mtime_order(path):
+    try:
+        return (path.stat().st_mtime_ns, path.name)
+    except OSError:
+        return (0, path.name)
 
 
 def collect(rec: dict, *, home: Path | None = None, state_base: Path | None = None,
@@ -157,7 +198,9 @@ def collect(rec: dict, *, home: Path | None = None, state_base: Path | None = No
     home = Path(home) if home is not None else Path.home()
     state_base = Path(state_base) if state_base is not None else Path(
         os.environ.get("XDG_STATE_HOME", home / ".local" / "state"))
-    out = {"captured_at": time.time() if now is None else now, "harness": rec.get("harness")}
+    from .harness import USAGE_COUNTING_VERSION
+    out = {"captured_at": time.time() if now is None else now, "harness": rec.get("harness"),
+           "counting_version": USAGE_COUNTING_VERSION}
     try:
         found = list(_sessions(rec, home, state_base, root))
     except (LookupError, OSError, ValueError) as error:
