@@ -504,7 +504,7 @@ def assess(path: Path, kind: str, *, rec, job, crew, opened, open_unknown, now,
         row.update(decision="keep", reason="preservation archive: owner releases it")
         return row
     if kind in ROOT_LANE:
-        row.update(decision="keep", reason="root lane owns deletion (harding)")
+        row.update(decision="keep", reason="root lane owns deletion")
         return row
     ttl = (rec or {}).get("ttl_s", TTL_S.get(kind)) if rec else TTL_S.get(kind)
     created = (rec or {}).get("created") or row["mtime"]
