@@ -2427,6 +2427,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="override the " + gate + " spawn preflight; record the reason "
                              "without changing downstream authority or delivery checks")
     _add_despite_host(sp)
+    sp.add_argument("--allow-root", default=None, metavar="REASON",
+                    help="administrator only: let this job run sudo, su, doas or osascript "
+                         "with administrator privileges, which its harness settings deny "
+                         "by default; the reason is recorded on the job and shown in --list")
     sp.add_argument("--despite-red-base", default=None, metavar="REASON",
                     help="launch a task job although CI on the repository's default "
                          "branch head is failing; the reason is recorded on the job")
@@ -6862,6 +6866,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if req.forge == "github" and req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
                 import dataclasses
                 req = dataclasses.replace(req, repo=_spawn_canonical_repo(req.repo))
+        # Root comes from the flag of THIS spawn only: a retry or a brief that
+        # asks for it does not carry it over.
+        if (allow_root := getattr(a, "allow_root", None)) is not None:
+            import dataclasses
+            req = dataclasses.replace(req, allow_root=allow_root.strip())
+            eph.validate(req)
         # Before any tracker, forge or ledger write: a restriction st cannot
         # deliver and enforce refuses here, not after the job has started.
         from . import read_only_job
@@ -7925,6 +7935,8 @@ def _spawn_carried_overrides(ticket) -> str:
         parts.append(f"--despite-blocker {ticket['despite_blocker']!r}")
     if ticket.get("despite_live"):
         parts.append(f"--despite-live {ticket['despite_live']!r}")
+    if ticket.get("allow_root"):
+        parts.append(f"--allow-root {ticket['allow_root']!r}")
     if not parts:
         return ""
     by = ticket.get("preflight_override_by") or ticket.get("requester") or "operator"
@@ -7980,6 +7992,8 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
         replacement["despite_blocker"] = blocker
     if rec.get("no_pr") or getattr(a, "no_pr", False):
         replacement["no_pr"] = True
+    if rec.get("allow_root"):
+        replacement["allow_root"] = rec["allow_root"]["reason"]
     for key in ("task_brief", "read_only"):
         if rec.get(key):
             replacement[key] = rec[key]
@@ -10529,6 +10543,8 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 argv += [flag, str(ticket[key])]
         if ticket.get("no_pr"):
             argv.append("--no-pr")
+        if ticket.get("allow_root"):
+            argv.append("--allow-root=" + ticket["allow_root"])   # one token, like the brief
         if ticket.get("task_brief"):
             # One token: a brief may start with a dash.
             argv.append("--summary=" + ticket["task_brief"])

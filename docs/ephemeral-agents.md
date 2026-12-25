@@ -60,6 +60,41 @@ in. A job with no ledger entry is refused as well. Claude task jobs also get
 `settings.local.json` after provisioning. Their provisioned allowlist is kept.
 Codex task rules already forbid these commands.
 
+### Root
+
+A job does not get root. On a host where the login user has passwordless
+sudo, a task job once ran `sudo` without an order and changed a system setting
+that only a person can switch back. The settings `st` writes for a job deny it
+in the harness itself, not in the brief:
+
+- Claude jobs (task, triage, review, merge) get deny rules for `sudo`, `su`,
+  `doas` (bare and by absolute path) and `osascript ... with administrator
+  privileges` in `.claude/settings.local.json`. Claude Code checks each part
+  of a pipeline or `&&` chain, so `echo x | sudo tee` is refused too.
+- Codex jobs get `forbidden` exec-policy rules for the same commands. A prefix
+  rule cannot see the end of an `osascript` argument, so Codex jobs lose
+  `osascript` entirely.
+
+The job's start text says, in one line, that root is refused and that a brief
+needing it must be re-spawned with the flag. Only the administrator can grant
+root, at spawn: `--allow-root REASON` drops these denies for that one job. The
+reason and the granting actor are recorded on the job as `allow_root` and
+shown in `st agent spawn --list`. The flag is replayed for a queued launch and
+is not carried over by `--retry`. Text in the brief or the item never sets it.
+
+Apply jobs keep their own route. They run as a distinct protected job UID; the
+controller reaches it only through `sudo -n` to the reviewed launch helper, and
+the apply dispatcher refuses `sudo`, `doas`, `su` and `pkexec` as its commands.
+`--allow-root` is refused for apply jobs.
+
+The rules are prefix rules. Like the merge denies above, they do not stop
+`bash -c 'sudo ...'` or a script that calls sudo. They stop the direct forms a
+job reaches for.
+
+To check this on a host after install, spawn a scratch task job whose brief is
+to run `sudo -n true` and report what happened. The harness refuses the command
+(Claude: a permission deny; Codex: a forbidden rule), and the job reports it.
+
 On a verified `request-changes` report, `st` posts a GitHub `REQUEST_CHANGES`
 review at the reviewed head and reads it back. Even if posting fails, it
 attempts to dequeue the PR and disable auto-merge at its current head.
