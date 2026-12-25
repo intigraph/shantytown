@@ -1330,10 +1330,7 @@ def haul_resume_message(nid: str, title: str, *, examples=None, jobs: str = "") 
         f"dependency edge or blocked:external with the named event. Capacity hold: "
         f"record the existing hold and ask the lead for ready work; do not invent "
         f"a date defer or re-pool it. If it is not yours, clear the assignee. "
-        # ONE write: each write raises the item revision, and a new revision resets
-        # the resume backoff. "Say so on the item" at every prompt was a loop.
-        + ("If a job is still working on it, note that on the item once; if the note is "
-           "already there, stop without another write. " if jobs else
+        + ("If a job is still working on it, say so on the item and stop. " if jobs else
            "Do not stop merely because the previous model turn ended. ") + begin)
 
 

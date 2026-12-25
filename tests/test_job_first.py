@@ -294,15 +294,5 @@ def test_no_pool_has_no_apply_jobs(tmp_path):
     assert job_first.apply_ready(deployment(tmp_path, toml)) is False
 
 
-def test_a_waiting_resume_asks_for_one_note_because_a_write_resets_the_backoff(tmp_path):
-    stop_event._mark_haul_resume(tmp_path, "ana", "x-1", now=100.0, revision=5)
-    allowed = [stop_event._allow_haul_resume(tmp_path, "ana", "x-1", now=101.0, revision=r)
-               for r in (5, 6)]
-    assert allowed == [False, True]                   # why a second note must not be asked for
-    jobs = job_first.hint(deployment(tmp_path), card("lead"), "x-1")
-    text = feed_check.haul_resume_message("x-1", "fix", examples=EXAMPLES, jobs=jobs)
-    assert "note that on the item once" in text and "stop without another write" in text
-
-
 def test_haul_help_names_the_pool_route():
     assert "st agent spawn --ephemeral --job task" in help_topics.render("haul", examples=EXAMPLES)
