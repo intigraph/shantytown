@@ -6,8 +6,16 @@ import subprocess
 MCP_SHADOW = '.shantytown-mcp.json'
 
 
-def tracked(workspace, path):
-    """Include symlink destinations: an untracked alias can still overwrite source."""
+def tracked(workspace, path, projection=None):
+    """Include symlink destinations: an untracked alias can still overwrite source.
+
+    ``projection`` names the canonical source st itself links ``path`` to. A
+    second provisioning of a job worktree found its own skill links resolving
+    to that source, outside the worktree, and refused the whole host-wide
+    provision while any job ran. Only a link that resolves exactly to that
+    source skips the resolved check; its own location must still lie inside
+    the workspace and be untracked, and a link to anywhere else is refused.
+    """
     ws = Path(workspace).resolve()
     path = Path(path)
     probe = subprocess.run(['git', '-C', str(ws), 'rev-parse', '--show-toplevel'],
@@ -18,7 +26,11 @@ def tracked(workspace, path):
         return False
     if Path(probe.stdout.strip()).resolve() != ws:
         return False
-    for candidate in (path.absolute(), path.resolve()):
+    candidates = [path.absolute()]
+    if not (projection is not None and path.is_symlink()
+            and path.resolve() == Path(projection).resolve()):
+        candidates.append(path.resolve())
+    for candidate in candidates:
         if not candidate.is_relative_to(ws):
             raise ValueError('kit destination leaves workspace')
         rel = candidate.relative_to(ws).as_posix()
@@ -31,9 +43,9 @@ def tracked(workspace, path):
     return False
 
 
-def protected(card, path):
+def protected(card, path, projection=None):
     from .ephemeral import is_ephemeral_name
-    return is_ephemeral_name(card.name) and tracked(card.workspace, path)
+    return is_ephemeral_name(card.name) and tracked(card.workspace, path, projection)
 
 
 def mcp_path(workspace, name):

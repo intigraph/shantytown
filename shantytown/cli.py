@@ -13427,6 +13427,7 @@ def _cmd_graph_adoption(a) -> int:
 def _cmd_provision(a) -> int:
     """Registration is a write of its own, never a side effect of crew inspection."""
     from .deployment import local_host
+    current = None
     try:
         if a.registry == "files" and not (a.root / "crew").exists():
             raise ValueError("no crew on this rig yet - run st fleet init / st agent new first")
@@ -13473,6 +13474,7 @@ def _cmd_provision(a) -> int:
                               "warning": cfg.source_warning, "agents": results}))
             return OK
         for card in sorted(cards, key=lambda card: card.name):
+            current = card.name
             extra = {}
             if action:
                 from . import lead_mini
@@ -13481,9 +13483,13 @@ def _cmd_provision(a) -> int:
                                    require_manifest=True)
             results.append({"name": card.name, "harness": card.harness,
                             "servers": servers, **extra})
+            current = None
     except (ValueError, OSError, LookupError, ProvisionError, CouldNotLook,
             PartialAnswer, QuipuQueryRejected) as e:
-        print(f"registration refused: {e}", file=sys.stderr)
+        # One card's refusal stops the run; name it, or the reason is
+        # unattributable among every card the host walks.
+        where = f" for {current}" if current else ""
+        print(f"registration refused{where}: {e}", file=sys.stderr)
         return REFUSED
     if a.json:
         print(json.dumps({"version": 1, "owner": "shantytown", "agents": results}))

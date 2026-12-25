@@ -1462,7 +1462,13 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                 raise ProvisionError(f"canonical skill source unavailable: {name}")
             for runtime in (SKILLS_RUNTIME, CODEX_SKILLS_RUNTIME):
                 link = ws.joinpath(*runtime, name)
-                if protected(card, link):
+                try:
+                    owned = protected(card, link, projection=src)
+                except ValueError:
+                    # Not st's own projection: a link to some other place
+                    # outside the worktree is never written through.
+                    raise ProvisionError(f"skill destination leaves workspace: {name}") from None
+                if owned:
                     raise ProvisionError(f"repository-owned skill destination: {name}")
                 if link.exists() and not link.is_symlink():
                     raise ProvisionError(f"refusing to replace personal skill: {name}")
@@ -1480,8 +1486,13 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                         continue
                     link.unlink()
                 link.symlink_to(src)
+        # retired_links admits only a link to its receipt target or the clone's
+        # own skills/<name>; that target is st's earlier projection, outside
+        # the worktree, and must not refuse the retirement.
+        previous = (json.loads((ws / tooling.RECEIPT).read_text())["skills"]
+                    if retired else {})
         for link in retired:
-            if not protected(card, link):
+            if not protected(card, link, projection=previous.get(link.name)):
                 link.unlink()
         (ws / tooling.RECEIPT).write_text(json.dumps({"skills": {
             name: str(src) for name, src in manifest.sources(ws)}}) + "\n")
