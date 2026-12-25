@@ -160,6 +160,9 @@ class Ephemeral:
     forge_token_ref: str | None = None
     forgejo_token_ref: str | None = field(default=None, repr=False)
     max_agents: int = 2
+    # True only when the file sets something in [ephemeral]. The defaults above
+    # allow a spawn anywhere, so they cannot say whether a deployment runs a pool.
+    declared: bool = field(default=False, kw_only=True)
     foreground_signal: str | None = field(default=None, kw_only=True)
     names: tuple = ()
     # An explicitly configured class-default value must still beat a pack default.
@@ -221,6 +224,10 @@ class Ephemeral:
     # to read, edit, test and open a PR. aegis-za4f.3 adds "max_concurrent":
     # live jobs of that type at once; over it a spawn queues like any over-cap.
     limits: dict = field(default_factory=dict)
+    # [ephemeral.spawn_roles]: which crew roles besides the administrator may
+    # queue a job, {"jobs": (...), "apply": (...)}. "jobs" is task, review and
+    # triage. A key left out keeps leads only (ephemeral.spawn_admit).
+    spawn_roles: dict = field(default_factory=dict, kw_only=True)
     # aegis-js1 cause 4: per-repository overrides of the per-job bounds,
     # {"owner/name": {job: {"lifetime_minutes": n, "max_turns": n}}}. quipu's
     # full `just check` outlasts a 40-turn task bound, so four quipu task jobs
@@ -237,6 +244,15 @@ class Ephemeral:
     # (default: the worktree storage root, else the st root).
     disk_floor_gb: int = 0
     disk_path: str = ""
+    # Below disk_floor_gb + this margin, the job end and the reap sweep clear shared
+    # tool caches that rebuild themselves (shantytown/tool_caches.py). 0 = off.
+    tool_cache_margin_gb: int = 0
+    # Temp-root globs (e.g. "mytool-test-*") of folders the cache pass may also remove.
+    # Empty: st knows no other tool's data paths, so a deployment names its own.
+    tool_cache_temp_globs: tuple = ()
+    # When set, a cache path that resolves outside every root is refused, not removed.
+    # Empty = no limit (the paths each tool reports).
+    tool_cache_allowed_roots: tuple = ()
     # Claude Code's scratch folder of an ended job (shantytown/job_scratch.py):
     # off, list (report only) or remove.
     scratch_reap: str = "off"
@@ -1860,14 +1876,16 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
-                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
+                   "disk_floor_gb", "disk_path", "tool_cache_margin_gb",
+                   "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
+                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "spawn_roles"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
 
 def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     _refuse_unknown(path, "ephemeral", tbl, _EPHEMERAL_KEYS)
-    values = {"declared_bounds": tuple(k for k in ("lifetime_minutes", "max_turns") if k in tbl)}
+    values = {"declared_bounds": tuple(k for k in ("lifetime_minutes", "max_turns") if k in tbl),
+              "declared": bool(tbl)}
     maximum = tbl.get("max_lifetime_minutes", 360)
     if type(maximum) is not int or not 1 <= maximum <= 360:
         raise ConfigError(f"{path}: ephemeral.max_lifetime_minutes must be an integer in 1..360")
@@ -1941,12 +1959,13 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
-                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb", "cpu_weight",
-                "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
+                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb", "tool_cache_margin_gb",
+                "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
-                             "disk_floor_gb", "cpu_weight", "lifetime_minutes",
+                             "disk_floor_gb", "tool_cache_margin_gb", "cpu_weight",
+                             "lifetime_minutes",
                              "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
@@ -1984,6 +2003,23 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f"{path}: ephemeral.disk_path must be an absolute path, "
                           f"got {disk_path!r}")
     values["disk_path"] = disk_path
+    globs = tbl.get("tool_cache_temp_globs", [])
+    # A glob names direct children of the temp root: no "/" at all, since a glob that
+    # walks a folder there follows a link someone planted in a shared /tmp.
+    if (not isinstance(globs, list) or len(globs) > 32
+            or any(not isinstance(g, str) or not g.strip() or g.startswith("~")
+                   or g in (".", "..") or any(c in g for c in "/\r\n\0")
+                   for g in globs)):
+        raise ConfigError(f"{path}: ephemeral.tool_cache_temp_globs must be a list of "
+                          "globs of names in the temp root, without '/'")
+    values["tool_cache_temp_globs"] = tuple(globs)
+    roots = tbl.get("tool_cache_allowed_roots", [])
+    if (not isinstance(roots, list) or len(roots) > 32
+            or any(not isinstance(r, str) or not Path(os.path.expanduser(r)).is_absolute()
+                   or any(c in r for c in "\r\n\0") for r in roots)):
+        raise ConfigError(f"{path}: ephemeral.tool_cache_allowed_roots must be a list of "
+                          "absolute paths")
+    values["tool_cache_allowed_roots"] = tuple(os.path.expanduser(r) for r in roots)
     build_root = tbl.get("build_root", "")
     if (not isinstance(build_root, str) or any(c in build_root for c in "\r\n\0")
             or build_root and not Path(build_root).is_absolute()):
@@ -2083,6 +2119,18 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
                                   f"integer >= {floor}, got {value!r}")
         parsed_limits[job] = dict(bounds)
     values["limits"] = parsed_limits
+    from .ephemeral import SPAWN_ROLE_KEYS, SPAWNER_ROLES
+    spawn_roles = tbl.get("spawn_roles", {})
+    if not isinstance(spawn_roles, dict):
+        raise ConfigError(f"{path}: [ephemeral.spawn_roles] must be a table")
+    _refuse_unknown(path, "ephemeral.spawn_roles", spawn_roles, set(SPAWN_ROLE_KEYS))
+    known = ("administrator", *SPAWNER_ROLES)
+    for key, roles in spawn_roles.items():
+        # A misspelt role would admit nobody and read as done.
+        if not isinstance(roles, list) or any(role not in known for role in roles):
+            raise ConfigError(f"{path}: ephemeral.spawn_roles.{key} must be a list of crew roles "
+                              f"({', '.join(known)}), got {roles!r}")
+    values["spawn_roles"] = {key: tuple(roles) for key, roles in spawn_roles.items()}
     repo_limits = tbl.get("repo_limits", {})
     if not isinstance(repo_limits, dict):
         raise ConfigError(f"{path}: [ephemeral.repo_limits] must be a table")

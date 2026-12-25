@@ -299,6 +299,12 @@ def _command(args, tracker):
         result.pop("assignee_missing", None)
         if isinstance(tracker, SdTracker) and item.status == "blocked":
             _show_gates(result, tracker.gate_ledger(item.id))
+        from . import ask_answer
+        from .ask_visibility import is_ask
+        answer = ask_answer.for_item(item, getattr(args, "root", None)) if is_ask(result) else None
+        if answer is not None:
+            # Beside status, never folded into it: neither one implies the other.
+            result["signed_answer"] = ask_answer.fields(answer)
         return result
     # Mutation preconditions and read-backs retain the full SDK read.
     item = exact(tracker, args.item)
