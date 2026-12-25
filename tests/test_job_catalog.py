@@ -60,3 +60,14 @@ def test_invalid_or_unbounded_range_cannot_write(tmp_path, first, count, control
     target=tmp_path/'catalog'
     with pytest.raises(IdentityError): catalog.render(first,count,controller,'task',[],target)
     assert not target.exists()
+
+
+@pytest.mark.parametrize('kind', ['review', 'merge', 'triage', 'task', 'apply'])
+def test_every_new_slot_has_its_kind_in_its_name(tmp_path, kind):
+    """The launcher reads the kind from the slot name, so it is never a plain name."""
+    from shantytown import job_launch, job_names
+    target = tmp_path/'catalog'
+    catalog.render(60000, 3, 51000, kind, [], target)
+    names = set(json.loads((target/'slots.json').read_bytes())['slots'])
+    assert names == {f'eph-{kind}-{uid:06x}' for uid in range(60000, 60003)}
+    assert all(job_launch._NAME.fullmatch(n) and not job_names.is_plain(n) for n in names)

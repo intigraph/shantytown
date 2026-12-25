@@ -2730,7 +2730,10 @@ PR workflow, so this mode disables shared PR signing.
 
 At run start the controller sends the resolved definition, legal steps, run
 IRI, job, spawner, item and deadline. Task verifiers use the job name. Other
-kinds keep the kind in the suffix, for example `eph-task-review-abc123`.
+kinds keep the kind in the suffix, for example `eph-task-review-abc123`. A plain
+name such as `raptor-3f9a1c` signs as `eph-task-raptor-3f9a1c-plain`, because the
+broker signs only for `eph-task-*` and no other job may get the same verifier.
+Such a verifier is not a job name: find the job by the registration's `job` field.
 The controller registers the public key and linkage in
 `shuttle_run.registration`. The job's signing code reads only a bearer token
 from the private `ephemeral/.<name>.cap` file (0600). Keep this directory
