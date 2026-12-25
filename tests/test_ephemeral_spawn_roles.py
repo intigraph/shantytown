@@ -5,7 +5,7 @@ import types
 
 import pytest
 
-from shantytown import cli, config, ephemeral as eph, host_admission, job_apply, job_launch
+from shantytown import cli, config, ephemeral as eph, host_admission, job_apply, job_launch, job_names
 from shantytown.events import FilesEvents
 from tests.test_ephemeral import _Card, _rec, _route, _st, store  # noqa: F401
 
@@ -304,6 +304,23 @@ def test_an_apply_waits_when_the_pool_is_full(applies, capsys):
     assert "already live or queued" in capsys.readouterr().err
     assert _st(applies.root, "--drain") == cli.OK          # still full
     assert [t["id"] for t in eph.tickets(applies.root)] == [ticket["id"]] and not applies.launched
+
+
+def test_a_protected_job_keeps_its_slot_name_with_plain_names_on(applies, monkeypatch):
+    path = applies.root / "shantytown.toml"
+    path.write_text(path.read_text().replace("unattended = true", "plain_names = true\nunattended = true"))
+    _free(applies.root)
+    plans, real = [], eph.plan
+
+    def plan(req, **kw):
+        plans.append((kw["policy"].plain_names, real(req, **kw)["name"], real(req, **{**kw, "name": None})["name"]))
+        raise eph.Refused("stop before the launch")
+    monkeypatch.setattr(eph, "plan", plan)
+    assert _st(applies.root, *APPLY) == cli.REFUSED
+    ((on, name, without_slot),) = plans
+    assert on and name == "eph-apply-123abc"
+    # The control: the setting does work in this root, a slot only comes first.
+    assert job_names.is_plain(without_slot)
 
 
 def test_a_queued_apply_is_admitted_again_with_its_exact_scope(applies, monkeypatch):
