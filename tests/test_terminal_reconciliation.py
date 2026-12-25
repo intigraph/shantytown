@@ -281,6 +281,7 @@ def _archivable(root, rec, state):
     rec['torn_down_at'] = 10
     rec['terminal_reconciliation'] = dict(rec['terminal_reconciliation'], state=state)
     rec['terminal_reconciliation'].pop('prepared', None)
+    rec['item_status']['settle']['state'] = 'done'    # the other outbox of an ending
     eph.write(root, rec)
     key = hashlib.sha256(f"ephemeral:{rec['name']}:result".encode()).hexdigest()
     (root / 'events').mkdir(exist_ok=True)

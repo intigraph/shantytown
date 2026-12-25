@@ -701,6 +701,16 @@ on a [shared offload host](multi-host.md#single-job-offload-peer). This requires
 `max_agents = 1` (or `0` to disable launches). Runtime pool overrides cannot
 raise this limit. Other peers retain normal pool sizing and launch behavior.
 
+### Roles that may queue jobs
+
+`[ephemeral.spawn_roles]` names the crew roles that may start or queue a new job:
+`jobs` for task, review and triage, `apply` for apply jobs. Each is a list of
+`lead`, `worker`, `keeper` or `administrator`; a key left out keeps the default,
+the administrator and leads. A list replaces that default, so name `lead` in it to
+keep leads. A role admitted only by this setting may not pass any `--despite-*`
+override, `--after-report`, `--max-context-k` or the memory caps, and may not queue
+at P0. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
+
 ### Agent names
 
 `[ephemeral] names` is an optional ordered list of unique names matching
@@ -1181,6 +1191,16 @@ Forge and item reads share a 90-second budget per pass. With the writer's
 30-second limit that fits between a 12-minute tend interval and the consumer's
 15-minute expiry, leaving a minute for variation in the work before the census.
 Spending the budget makes the census incomplete and marks no item unverified.
+
+A pass held by a busy launch admission still reads one velocity census, with
+its own 90-second budget, after the held duty census has decided the pass's
+result. Its reads start only after the launch was refused, so they cannot
+delay or refuse a launch, and a failed or slow read never changes the pass's
+exit status. It is read-only: it never sends the stale-ready close, whatever
+`close_stale` says. A failure logs one line naming a fixed stage (`setup`,
+`lanes`, `ready`, `leads`, `idle`, `repositories`, `stale`, `assembly`) and a
+reason (`timeout`, `partial`, `unreadable`, `malformed`, `invalid`, `error`),
+with no exception text. A urllib connect timeout counts as `timeout`.
 
 A merge into `main` does not change, so each proven merge commit is kept in
 `velocity/merged-prs.json` under the state root and read again after 7 to 13

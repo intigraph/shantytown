@@ -1976,7 +1976,8 @@ def test_controller_reaper_drains_only_bound_mailbox_and_never_signs_for_job(tmp
     assert cli._spawn_reap(SimpleNamespace(root=tmp_path), quiet=True) == cli.OK
     assert len(ended) == 1
     args, kwargs = ended[0]
-    assert args[1] == rec['name'] and kwargs == {'detached': False}
+    assert args[1] == rec['name'] and kwargs == {
+        'detached': False, **({} if mode == 'budget' else {'statement': None})}
     assert args[2] == {'report': 'done', 'budget': 'failed', 'unsigned-review': 'blocked'}[mode]
     assert args[-1] == ('turn budget' if mode == 'budget' else 'report')
 

@@ -86,14 +86,15 @@ def rules_line(query: str | None, role: str) -> str | None:
 
 
 def startup_lines(role: str, plate_empty: bool, plate_stale: bool = False, *,
-                  pool: bool = False, ephemeral: bool = False) -> list[str]:
+                  pool: bool = False, ephemeral: bool = False,
+                  apply: bool = False) -> list[str]:
     """The role's startup instructions. Generic by design: no deployment names,
     because this ships in a public package and every deployment reads it.
 
     `pool`: the deployment declares an ephemeral pool, so standing crew are told
     to turn the plate into jobs. `ephemeral`: this session IS a job. It carries a
     crew role on its card, and that role's text would send it looking for more
-    work or for jobs it may not start."""
+    work or for jobs it may not start. `apply`: apply jobs are switched on here."""
     lines = list(_ALL)
     if ephemeral:
         lines[1] = "    " + job_first.OWN_ITEM
@@ -102,7 +103,7 @@ def startup_lines(role: str, plate_empty: bool, plate_stale: bool = False, *,
         lines[1:2] = [
             "    Turn your plate into ephemeral jobs, independent ones at the same time.",
             "    " + job_first.BY_HAND,
-            f"    To start one: {job_first.start(role)}.",
+            f"    To start one: {job_first.start(role, apply=apply)}.",
         ]
     if plate_stale:
         if pool:
@@ -200,7 +201,8 @@ def render(root: str, agent: str) -> str:
     empty = "ON YOUR PLATE\n    nothing." in text or "Current work: nothing." in text
     stale = "\n      STALE PLATE:" in text
     lines = startup_lines(role, empty, stale, pool=job_first.pool(root),
-                          ephemeral=is_ephemeral_name(agent))
+                          ephemeral=is_ephemeral_name(agent),
+                          apply=job_first.apply_ready(root))
     from .deployment import deployment_default
     rules = rules_line(deployment_default(root, "SHANTY_RULES_QUERY"), role)
     if rules:

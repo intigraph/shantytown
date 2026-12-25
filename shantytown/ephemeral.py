@@ -1107,6 +1107,20 @@ def review_holders(root, item: str, repo, pr, head, *, ticket: str | None = None
     return held
 
 
+def apply_holders(root, req: Request, *, ticket: str | None = None) -> list[str]:
+    """Live apply jobs and queued tickets for this exact scope. Repeating a
+    command that only queued must not apply the same change twice. Caller holds
+    lock()."""
+    def scope(r):
+        return (r.get("job"), r.get("repo"), r.get("head"), r.get("limit"),
+                frozenset((r.get("tags") or "").split(",")))
+    wanted = scope(vars(req))
+    held = [f"{r['name']} ({r.get('state')})" for r in live(root) if scope(r) == wanted]
+    held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
+             if scope(t) == wanted and t.get("id") != ticket]
+    return held
+
+
 def free_slots(root) -> int:
     """Ephemeral slots free on this host: the cap minus live jobs. The plug
     stop_policy.ephemeral_free_slots reads (aegis-c01c.1, Rule Zero)."""
@@ -1384,6 +1398,20 @@ def model_for(harness: str, policy) -> str | None:
 # administrator boundary unless they opt in explicitly.
 ADMINISTRATOR_ONLY = ("administrator",)
 JOB_MANAGERS = ("administrator", "lead")
+#: [ephemeral.spawn_roles] key -> the job kinds it covers. Apply changes live
+#: hosts, so a deployment names its roles separately.
+SPAWN_ROLE_KEYS = {"jobs": ("task", "review", "triage"), "apply": ("apply",)}
+
+
+def spawn_admit(policy, job: str | None) -> tuple[str, ...]:
+    """The roles that may queue a NEW job of this kind. Stop, retry, reap and
+    pool changes act on other agents' jobs and stay with JOB_MANAGERS."""
+    roles = next(((getattr(policy, "spawn_roles", {}) or {}).get(key)
+                  for key, jobs in SPAWN_ROLE_KEYS.items() if job in jobs), None)
+    if roles is None:
+        return JOB_MANAGERS
+    # The pool launches its own picks as the administrator, so it always stays.
+    return ("administrator", *(role for role in roles if role != "administrator"))
 
 
 def authority(actor: str | None, role_of: Callable[[str], str | None], *,
@@ -1410,7 +1438,11 @@ def authority(actor: str | None, role_of: Callable[[str], str | None], *,
         return
     if is_ephemeral_name(actor):
         raise Refused("an ephemeral agent cannot spawn, stop or retry ephemeral agents")
-    if role_of(actor) not in admit:
+    role = role_of(actor)
+    if role not in admit:
+        if admit not in (ADMINISTRATOR_ONLY, JOB_MANAGERS):
+            raise Refused(f"{actor} has role {role or 'UNKNOWN'}; [ephemeral.spawn_roles] admits "
+                          f"{', '.join(admit)} for this job (route the ask to one of them)")
         if admit == ADMINISTRATOR_ONLY:
             raise Refused(f"{actor} is not the administrator; ephemeral agents are "
                           "managed by the administrator (route the ask there)")
@@ -1528,7 +1560,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     validate(req)
     authority(actor, role_of, require_verified=policy.require_verified_identity,
               recruiter_scope=recruiter_scope, request=req, root=root, host=host,
-              admit=JOB_MANAGERS)
+              admit=spawn_admit(policy, req.job))
     if not administrator:
         raise Refused("no administrator card on this host; nobody would receive "
                       "the result, so nothing is spawned")
@@ -1712,6 +1744,7 @@ def ticket_for(req: Request, *, harness: str, priority: int | None,
         "requester": requester or "operator", "enqueued_at": now,
         "state": QUEUED, "claimed_by": None, "claimed_at": None,
         "despite_live": despite_live, "not_before": not_before,
+        **({"limit": req.limit, "tags": req.tags} if req.job == "apply" else {}),
     }
 
 
@@ -2411,7 +2444,9 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
                    f"waiting {age}m" + (f"  UNKNOWN: {t['unknown']}" if t.get("unknown") else
                       "  (launching)" if t.get("state") == CLAIMED else "")
                    + ("  OVERDUE" if t.get("overdue_reported_at") else "")
-                   + ("  read-only" if t.get("read_only") else ""))
+                   + ("  read-only" if t.get("read_only") else "")
+                   + (f"  {t.get('limit')}/{t.get('tags')} at {(t.get('head') or '?')[:12]}"
+                      if t["job"] == "apply" else ""))
     return out
 
 
@@ -3740,7 +3775,7 @@ When you are done, report EXACTLY ONCE (this posts your result on {item}, tells 
   st agent spawn --report --verdict <{verdicts}> --summary '<nonempty summary, under 1500 chars>'
 Run this command directly with the summary as ONE quoted argument. Do not wrap it in a heredoc,
 pipe, shell script or bash -c: the attended Codex report permission matches the direct command only.
-If you cannot do the job, report --verdict blocked with what is missing. Do not keep trying past your bounds.
+{item_outcome}If you cannot do the job, report --verdict blocked with what is missing. Do not keep trying past your bounds.
 """
 
 WORKER_READ_GUIDANCE = """Worker reads and verdict guidance:
@@ -3993,7 +4028,7 @@ New failures or UNKNOWN/missing/timed-out base evidence block publication. CI st
 _SLIM_REPORT = """
 When the task is done, run this ONE command, with the summary as ONE quoted argument, and then stop:
   st agent spawn --report --verdict <{verdicts}> --summary '<what you did and what you found>'
-If you cannot do the task, run the same command with --verdict blocked and say what is missing."""
+{item_outcome}If you cannot do the task, run the same command with --verdict blocked and say what is missing."""
 
 
 def slim_task(rec: dict) -> bool:
@@ -4132,7 +4167,7 @@ def prompt(rec: dict) -> str:
         from .grants import briefing
         from .job_context import render as render_context
         fields = dict(rec, target=target, verdicts="|".join(job_verdicts(rec)),
-                      bounds=_bounds_prompt(rec))
+                      bounds=_bounds_prompt(rec), item_outcome="")
         return (first + _COMMON.format(**fields) + "\n" + read_only_job.job_text(rec)
                 + _item_block(rec) + render_context(rec.get("quipu_context"))
                 + ("\n\n" + briefing(rec["grant"]) if rec.get("grant") else ""))
@@ -4181,11 +4216,12 @@ def prompt(rec: dict) -> str:
                      "Fetch that bundle into this worktree, verify its head and ancestry against "
                      "the leased PR head, merge the saved commit, rerun focused tests, then "
                      "publish through --publish. Reuse this repair instead of redoing it.")
+    from .job_item_status import instructions as item_statement
     fields = dict(rec, pr_metadata=metadata if rec["job"] == "task" and not slim_task(rec) else "",
                   target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
-                  bounds=_bounds_prompt(rec))
+                  bounds=_bounds_prompt(rec), item_outcome=item_statement(rec))
     # Protected jobs must never inherit the attended triage prompt's permission
     # to fix and publish. UID binding is controller ledger data, not an agent
     # environment declaration. Endpoint permissions still need native proof.
@@ -5031,6 +5067,8 @@ def mark_live(root, name: str) -> None:
         # Only a launch in progress needs them.
         rec.pop("relaunch", None)
         rec.pop("launcher", None)
+        from .job_item_status import request_claim
+        request_claim(rec)
         write(root, rec)
     run_step(root, name, "claim")
 
@@ -5322,6 +5360,8 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
             outbox = request(rec)
             if outbox is not None:
                 rec['terminal_reconciliation'] = outbox
+            from .job_item_status import request_settle
+            request_settle(rec)
             write(root, rec)
     return rec
 
@@ -5505,6 +5545,16 @@ def lifecycle_route(rec: dict) -> str | None:
     return LIFECYCLE
 
 
+def queued_by_crew(rec: dict, card_of, is_up) -> bool:
+    """A live worker or keeper queued this job itself. Automation launches as the
+    operator or the administrator, so such a spawner is waiting for the answer."""
+    spawner = rec.get("spawned_by")
+    if (not spawner or spawner in ("operator", rec.get("administrator"))
+            or card_of is None or is_up is None or _live_crew(spawner, card_of, is_up)):
+        return False
+    return card_of(spawner).role not in JOB_MANAGERS
+
+
 def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
            wake=None, assignee_of=None) -> list[str]:
     """Tell whoever is waiting on the job (result_recipient) and the item. Each
@@ -5539,6 +5589,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     if authorship_failure(rec) and AUTHOR_WARNING not in text[:600]:
         text = AUTHOR_WARNING + " " + text
     route = lifecycle_route(rec)
+    if route is not None and queued_by_crew(rec, card_of, is_up):
+        route = TO_LEAD     # result_recipient below names the spawner
     if route == LIFECYCLE:
         # The item comment (or the posted evidence item) and the ledger are the
         # record; no stop event and no wake. Only when that record could not be
@@ -6803,6 +6855,9 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
         res = r.get("result") or {}
         lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']} · ended {res.get('verdict', '?')}"
                      f" ({res.get('cause', '?')}) · worktree {latest_teardown(r)}")
+    # Not cut to `recent`: a write that keeps failing outlives the newest jobs.
+    from .job_item_status import line as status_line
+    lines += [text for r in recs if (text := status_line(r))]
     return lines
 
 
