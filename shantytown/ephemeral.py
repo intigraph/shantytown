@@ -3729,7 +3729,11 @@ def make_job_tmpdir(rec: dict) -> None:
     path = job_tmpdir(rec)
     if path is None:
         return
-    parent = os.open(JOB_TMP_PARENT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    # The fixed parent's real path: on macOS /tmp is a symlink to private/tmp, and
+    # O_NOFOLLOW on it failed every call there, so no job got its private temp dir
+    # and remove_job_tmpdir kept every one. The stj-* leaf is still never followed.
+    parent = os.open(os.path.realpath(JOB_TMP_PARENT),
+                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # Shared /tmp collisions must refuse rather than repair permissions.
         try:

@@ -173,6 +173,7 @@ def _declared_limit(checkout):
 _PYTEST_PLUGIN = r'''
 import json
 import os
+import sys
 from pathlib import Path
 import uuid
 
@@ -192,6 +193,10 @@ if pytest is not None:
         if cap > 0 and hasattr(config.option, "maxprocesses"):
             current = config.option.maxprocesses
             config.option.maxprocesses = min(current, cap) if current else cap
+            asked = getattr(config.option, "numprocesses", None)
+            if isinstance(asked, int) and asked > cap:
+                sys.stderr.write(f"st validation: -n {asked} capped to {cap} workers, "
+                                 "the job's share of the host\n")
         yield
 
 def pytest_collection_modifyitems(session, config, items):
@@ -227,6 +232,16 @@ def _test_share_env(temp, env):
         values[test_share.WORKERS_ENV] = str(workers)
         values["ST_VALIDATION_MAX_WORKERS"] = str(workers)
     return values
+
+
+def _added_line(command, added):
+    """The job's command as it was given, and each setting st added to its run."""
+    shown = " ".join(command) if isinstance(command, (list, tuple)) else str(command)
+    parts = [f"{key}={value}" for key, value in sorted(added.items())]
+    if "ST_VALIDATION_MAX_WORKERS" in added:
+        parts.append(f"an explicit pytest -n above {added['ST_VALIDATION_MAX_WORKERS']} "
+                     "is cut to it (the job's share of the host)")
+    return f"Check command as given: {shown}\nst added: " + "; ".join(parts)
 
 
 @contextmanager
@@ -280,7 +295,10 @@ def _run_checks(command, checkout, scratch, *, ids=None, timeout=DEFAULT_TIMEOUT
     env["ST_VALIDATION_RECEIPTS"] = str(receipts)
     env["ST_VALIDATION_IDS"] = json.dumps(ids)
     if temp is not None:
-        env.update(_test_share_env(temp, env))
+        added = _test_share_env(temp, env)
+        env.update(added)
+        # An `-n 8` that quietly ran 2 workers read as a slow suite, not as st's cap.
+        print(_added_line(command, added), flush=True)
     returncode = _run_bounded(command, cwd=checkout, env=env, timeout=timeout,
                               stage="the check command", transcript=transcript)
     records = [json.loads(path.read_text()) for path in receipts.glob("*.json")]

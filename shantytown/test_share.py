@@ -130,7 +130,9 @@ def validation_workers(environ=None, rec=None) -> int | None:
 
     The record's share holds even when the job's environment drops or raises
     PYTEST_XDIST_AUTO_NUM_WORKERS; a smaller value there lowers it. Outside a job
-    nothing is capped, so a run on an operator's own shell is unchanged.
+    nothing is capped, so a run on an operator's own shell is unchanged. "Inside"
+    is read from SHANTY_ROOT and SHANTY_AGENT, so a job that unsets either is not
+    capped: this guards the default and the habit, it is not a sandbox.
     """
     environ = os.environ if environ is None else environ
     if not in_job(environ):

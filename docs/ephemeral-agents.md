@@ -3852,7 +3852,18 @@ lower cap from the deployment; a larger value never raises the share. A host wit
 job slot and no `test_workers` gets nothing set. The validation step sets the same
 value from the job's record, lowered by a smaller value in the job's environment but
 never raised by a larger one, and caps an explicit `-n` above it through xdist's
-`--maxprocesses`.
+`--maxprocesses`. Its output names the command as the job gave it and every setting
+st added, and pytest prints a line when an explicit `-n` was cut.
+
+What this does not stop: the cap reads the job from `SHANTY_ROOT` and `SHANTY_AGENT`,
+so a job that unsets either, or runs pytest itself outside the validation step with an
+explicit `-n`, is not capped. It is a guard against the default and the habit, not a
+sandbox. Weighing jobs against each other for CPU is `[ephemeral] cpu_weight`.
+
+On macOS `/tmp` is a symlink to `/private/tmp`. st opens the real parent, so the job's
+temp dir and its `pytest` folder are made and removed there too; the `stj-*` folder and
+its `pytest` leaf are never followed through a symlink: a leaf replaced by one gives
+the launch no temp root, and teardown unlinks the link without deleting what it names.
 
 The same runs left gigabytes in `pytest-of-<user>` under the user's temp root, which no
 job owns. A job's pytest temp root is `PYTEST_DEBUG_TEMPROOT=<job temp dir>/pytest`: the
