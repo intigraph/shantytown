@@ -9268,8 +9268,11 @@ def _drain_stale_drafts(a, events, policy, role_of) -> int:
         if ev["item"] is None and (item := _drain_event_job_item(a.root, ev)):
             ev = {**ev, "item": item}
         if ev["item"] is None:
-            pending(pe.ITEMLESS)
-            continue
+            item, why = _drain_event_shared_item(a, ev, info)
+            if item is None:
+                pending(why)
+                continue
+            ev = {**ev, "item": item}
         try:
             why = _drain_event_held(a, pe, ev, info)
         except _HoldUnknown as error:
@@ -9804,6 +9807,16 @@ def _drain_events(a, discovery=None) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300],
                                          execution=execution.receipt() if execution else None)
                     continue
+            if ev["job"] == "review" and (pe.scope(ev), ev["head"]) in completed_reviews:
+                # A review started by hand can finish while this event waits, for
+                # example for its item. A second one of the same head decides nothing
+                # new, and disarming would undo the merge that the first one allowed.
+                why = "a finished review job already approved this head"
+                if not a.dry_run:
+                    pe.settle(a.root, ev, "superseded", time.time(), why)
+                counts["superseded"] += 1
+                print(f"  superseded {label}: {why}; no second review")
+                continue
             if ev["job"] == "review" and ev.get("forge", "github") == "github":
                 try:
                     from .pr_auto_merge import disarm
@@ -9860,12 +9873,16 @@ def _drain_events(a, discovery=None) -> int:
                 # last worked this PR); the PR's own title/body marker is the
                 # fallback. Crew PRs carry no tracker IDs, so without the
                 # ledger most red heads were item-less. Never mint an item.
-                item = _drain_event_job_item(a.root, ev)
+                forge_info = {}
+                item, why = _drain_event_job_item(a.root, ev, forge_info), pe.ITEMLESS
+                if not item and ev["item"] is None:
+                    item, why = _drain_event_shared_item(a, ev, forge_info)
                 if item:
                     ev = {**ev, "item": item}
             if ev["item"] is None:
                 rc = CANNOT_TELL
-                _drain_event_pending(a, pe, ev, label, refused, counts, pe.ITEMLESS)
+                _drain_event_pending(a, pe, ev, label, refused, counts,
+                                     pe.ITEMLESS if main_red or thread else why)
                 continue
             running = (pe.in_flight(ev, eph.live(a.root), eph.tickets(a.root), tried[eid])
                        if eid in tried else None)
@@ -10383,7 +10400,38 @@ def pe_recruit_sources():
     return pe.RECRUIT_SOURCE_NAMES
 
 
-def _drain_event_job_item(root, ev):
+def _drain_event_shared_item(a, ev, info):
+    """(item, why) for a PR this host's job records do not know.
+
+    A job on another host leaves its record there, and a public PR must not name
+    its item, so such a PR stayed without a review for ever. What st wrote on the
+    item itself is readable everywhere. `info` is the PR as the forge gave it."""
+    from . import pr_events as pe
+    if ev.get("forge", "github") != "github" or not ev.get("pr"):
+        return None, pe.ITEMLESS
+    if unread := getattr(a, "_shared_unread", ""):
+        return None, unread
+    try:
+        tracker = getattr(a, "_shared_tracker", None) or _tracker(a)
+        a._shared_tracker = tracker
+        read = getattr(tracker, "pull_request_records", None)
+        if read is None:
+            return None, pe.ITEMLESS
+        head = info.get("head") if isinstance(info, dict) else None
+        if not isinstance(head, dict) or not isinstance(head.get("ref"), str):
+            return None, f"{pe.SHARED_UNREAD} (the forge did not give its branch)"
+        # A fork can use any branch name, so its name proves nothing here.
+        own = (head.get("repo") or {}).get("full_name") == ev["repo"]
+        branch = head["ref"] if own else None
+        rows = read(pe.pr_address(ev), pe.job_of_branch(branch))
+        return (None, pe.ITEMLESS) if rows is None else pe.shared_item(ev, branch, rows.exact())
+    except Exception as error:  # noqa: BLE001 - an unread record is UNKNOWN, never an item
+        # One try per drain: each of many events would wait for the same timeout.
+        a._shared_unread = f"{pe.SHARED_UNREAD} ({type(error).__name__})"
+        return None, a._shared_unread
+
+
+def _drain_event_job_item(root, ev, seen=None):
     """Resolve public PRs through private job records, never publishing the item.
 
     First the newest job record that worked this PR (its repo and PR, or a
@@ -10410,6 +10458,8 @@ def _drain_event_job_item(root, ev):
         return item
     try:
         info = _lifecycle_api(ev)(f"repos/{ev['repo']}/pulls/{ev['pr']}") or {}
+        if seen is not None:
+            seen.update(info)       # reused by the shared lookup
         branch = info.get("head", {}).get("ref", "")
         if not isinstance(branch, str) or not branch.startswith("wt/"):
             return None
