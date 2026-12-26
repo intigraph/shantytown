@@ -8,7 +8,7 @@ import time
 from . import ephemeral as eph, forge_lifecycle, pr_events, pr_preflight
 from .job_reads import bounded_output
 
-LIMIT = 4 * 1024 * 1024
+LIMIT = pr_preflight.DIFF_LIMIT
 
 
 def earlier_heads(rec, root):
@@ -36,7 +36,7 @@ def compare(rec, info, old, new, *, root):
     if info['base'].get('ref') != 'main' or not eph._SHA.fullmatch(main or ''):
         raise eph.Refused('PR main identity unproved')
     prior = earlier_heads(rec, root)
-    if new == rec.get('head') and new == info['head']['sha']:
+    if new == rec.get('head') and new in (info['head']['sha'], rec.get('observed_pr_head')):
         cutoff = rec.get('spawned_at')
     elif new in prior:
         cutoff = prior[new]
@@ -69,9 +69,15 @@ def render(rec, directory, old, new, main, known_old):
     api = forge_lifecycle.api(rec, None)
     shared = rec.get('worktree_of') or rec.get('checkout')
     if shared:
-        pr_preflight.verify_origin(shared, rec['repo'], api)
-        remote = pr_preflight.git(shared, 'remote', 'get-url', 'origin')
-        objects = pr_preflight.git(shared, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
+        remote = git('-C', str(shared), 'remote', 'get-url', 'origin').strip()
+        origin = pr_preflight.parse_remote(remote)
+        hosts = api.origin_hosts if api else {'github.com'}
+        if (not origin or origin[0].lower() not in hosts
+                or origin[1:] != tuple(rec['repo'].split('/'))
+                or '://' in remote and not remote.startswith(('https://', 'ssh://', 'http://'))):
+            raise eph.Refused('checkout origin does not match the job repository')
+        objects = git('-C', str(shared), 'rev-parse', '--path-format=absolute',
+                      '--git-path', 'objects').strip()
         (Path(directory) / 'objects/info/alternates').write_text(objects + '\n')
     else:
         base = api.base if api else 'https://github.com'

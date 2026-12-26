@@ -217,9 +217,9 @@ def pr_status(rec, info, request, counted):
     else:
         path = f'repos/{repo}/commits/{sha}/check-runs?per_page=100'
         body = json.loads((bounded_get if request is get else request)(path))
-        rows = body.get('check_runs')
+        rows = body.get('check_runs') if isinstance(body, dict) else None
         if (not isinstance(rows, list) or len(rows) != body.get('total_count')
-                or any(row.get('head_sha') != sha for row in rows)):
+                or any(not isinstance(row, dict) or row.get('head_sha') != sha for row in rows)):
             raise eph.Refused('incomplete or unbound PR checks')
         status = dict(sha=sha, check_runs=[
             {k: row.get(k) for k in ('name', 'status', 'conclusion')} for row in rows])
@@ -562,6 +562,8 @@ def classify_runs(runs):
 
 
 def metadata_fields(path):
+    if '/check-runs?' in path:
+        return 'check_runs', ('head_sha', 'name', 'status', 'conclusion')
     if '/actions/runs?' in path:
         return 'workflow_runs', ('id', 'head_sha', 'repository', 'head_repository',
                                  'pull_requests', 'event', 'head_branch', 'status', 'conclusion',
@@ -669,10 +671,10 @@ def bounded_output(argv, deadline, operation, limit, **options):
             while selector.get_map():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+                    raise subprocess.TimeoutExpired(argv[0], CI_REQUEST_SECONDS)
                 events = selector.select(remaining)
                 if not events:
-                    raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+                    raise subprocess.TimeoutExpired(argv[0], CI_REQUEST_SECONDS)
                 for key, _ in events:
                     part = os.read(key.fileobj.fileno(), 8192)
                     if not part:
@@ -685,7 +687,7 @@ def bounded_output(argv, deadline, operation, limit, **options):
                         diagnostic.extend(part[:max(0, CI_STDERR_BYTES - len(diagnostic))])
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+            raise subprocess.TimeoutExpired(argv[0], CI_REQUEST_SECONDS)
         code = child.wait(timeout=remaining)
         return code, data, ' '.join(diagnostic.decode('utf-8', errors='replace').split())
     except subprocess.TimeoutExpired:

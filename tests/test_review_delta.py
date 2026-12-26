@@ -117,3 +117,42 @@ def test_hold_is_explained_without_hiding_failure(review):
     assert 'checks still running are no reason for BLOCKED' in prompt
     info['labels'] = []
     assert 'hold_gate_note' not in status()
+
+
+def test_wrong_checkout_refused(review):
+    rec, _, old, new, _ = review
+    subprocess.run(['git', 'remote', 'set-url', 'origin', 'https://github.com/other/repo.git'],
+                   cwd=rec['workspace'], check=True)
+    with pytest.raises(eph.Refused, match='origin'):
+        delta(review, old, new)
+
+
+def test_cli_preserves_only_verified_pin(review, tmp_path, monkeypatch):
+    from shantytown import cli
+    from test_ephemeral import _st
+    rec, info, old, new, _ = review
+    root = tmp_path / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+    eph.write(root, rec)
+    original = job_reads.read
+
+    def request(path):
+        if path.endswith('/pulls/7'):
+            return json.dumps(info)
+        return json.dumps(dict(total_count=0, check_runs=[]))
+
+    def read(*args, **kw):
+        return original(*args, **kw, request=request, counted=lambda *a, **k: ([], 0))
+
+    monkeypatch.setattr(job_reads, 'read', read)
+    info['head']['sha'] = old
+    assert _st(root, '--read', 'pr-status') == cli.OK
+    assert 'observed_pr_head' not in eph.read(root, rec['name'])
+    info['head']['sha'] = new
+    assert _st(root, '--read', 'pr-status') == cli.OK
+    assert eph.read(root, rec['name'])['observed_pr_head'] == new
+    info['head']['sha'] = old
+    assert _st(root, '--read', 'pr-delta', '--read-id', old + '..' + new) == cli.OK

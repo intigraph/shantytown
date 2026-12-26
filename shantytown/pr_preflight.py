@@ -170,6 +170,9 @@ def _retry_wait(error, attempt):
     return min(_RETRY_BASE * (2 ** (attempt - 1)) * (0.5 + _jitter()), _RETRY_AFTER_CAP)
 
 
+DIFF_LIMIT = 4 * 1024 * 1024
+
+
 class ForgejoAPI:
     """Bind requests to the checkout's forge, retaining exact-head create checks."""
     def __init__(self, host, *, environ=None):
@@ -237,8 +240,8 @@ class ForgejoAPI:
         try:
             with urllib.request.build_opener(_NoForgeRedirect).open(request, timeout=timeout) as response:
                 if raw:
-                    data = response.read(4 * 1024 * 1024 + 1)
-                    if len(data) > 4 * 1024 * 1024:
+                    data = response.read(DIFF_LIMIT + 1)
+                    if len(data) > DIFF_LIMIT:
                         raise Refused("forge diff exceeds read bound; response UNKNOWN")
                     return data.decode('utf-8')
                 value = json.load(response)
