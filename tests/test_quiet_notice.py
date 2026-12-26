@@ -407,3 +407,71 @@ def test_a_crew_member_without_a_card_still_stays_pending(tmp_path):
     assert data['pending'] == ['worker']
     assert data.get('receipts') == {}
     assert 'pending_by_reason{reason="no-card"} 1\n' in quiet_notice.metrics(tmp_path, now=1000)
+
+
+def test_single_timeout_changes_build_gate_without_crew_notices(tmp_path, monkeypatch):
+    from shantytown import cli
+
+    (tmp_path / 'shantytown.toml').write_text('''
+[[quiet_time.detector]]
+name="media"
+kind="process"
+effect="no-heavy-builds"
+executable="private-fixture"
+''')
+    monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
+    sent = []
+    for active in (False, None, False):
+        monkeypatch.setitem(detectors.READERS, 'process', lambda *a: detectors.Signal(active))
+        status = quiet.probe(tmp_path)
+        quiet_notice.sweep(tmp_path, status, roster(), SimpleNamespace(exists=lambda p: True),
+                           push=lambda *a: sent.append(a) or True, page=lambda *a: True)
+        if active is None:
+            assert json.loads((tmp_path/'quiet_time/media/state.json').read_text())['state'] == 'unknown'
+            assert 'probe_ok{reason="media"} 0' in quiet.metrics(status)
+            for flag in ('--status', '--builds-status'):
+                assert cli.main(['--root', str(tmp_path), 'hold', 'all', flag]) == cli.CANNOT_TELL
+    assert sent == []
+
+
+def test_crew_unknown_requires_three_consecutive_probes_then_one_recovery(tmp_path):
+    pages = []
+    def run(state):
+        status = quiet.Status((('media', quiet.Observation(state)),))
+        return quiet_notice.sweep(tmp_path, status, roster(), SimpleNamespace(exists=lambda p: True),
+                                  push=lambda *a: True, page=lambda *a: pages.append(a) or True)
+
+    both = ['sattler', 'worker']
+    for state in ('unknown', 'unknown', 'clear', 'unknown', 'unknown'):
+        assert run(state) == []
+    assert run('unknown') == both
+    assert run('unknown') == []
+    assert len(pages) == 2
+    assert run('clear') == both
+    assert run('clear') == []
+    assert run('unknown') == []
+    assert run('active') == both
+
+
+@pytest.mark.parametrize('fail_first', [False, True])
+def test_slow_hold_push_resumes_without_starving_other_panes(tmp_path, monkeypatch, fail_first):
+    clock = 0
+    attempts = []
+    monkeypatch.setattr(quiet_notice, 'time', SimpleNamespace(monotonic=lambda: clock))
+    def push(reg, panes, name, message):
+        nonlocal clock
+        attempts.append(name)
+        clock += 30
+        return not fail_first or len(attempts) > 1
+
+    held = quiet.Status((('media', quiet.Observation('active')),))
+    def run():
+        return quiet_notice.sweep(tmp_path, held, roster(), SimpleNamespace(exists=lambda p: True),
+                                  now=1000, push=push)
+
+    assert run() == ([] if fail_first else ['sattler'])
+    assert attempts == ['sattler']
+    assert run() == ['worker']
+    assert run() == (['sattler'] if fail_first else [])
+    assert run() == []
+    assert attempts == ['sattler', 'worker'] + (['sattler'] if fail_first else [])

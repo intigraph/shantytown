@@ -502,10 +502,15 @@ def _tracker_rows(trk):
     return beads_mod.rows(trk)
 
 
-def _tracker_plate(trk, who, *, require_complete=False):
-    """Plate reader paired with ``trk`` for non-CLI call sites."""
-    from .br import BrTracker, plate as br_plate, plate_reader
+def _tracker_plate(trk, who, *, require_complete=False, held=None):
+    """Plate reader paired with ``trk`` for non-CLI call sites.
+
+    A ``held`` list asks for work a cycle may RESUME: gated work is passed over
+    and named in that list (see br.resume_plate)."""
+    from .br import BrTracker, plate as br_plate, plate_reader, resume_plate
     if isinstance(trk, BrTracker):
+        if held is not None:
+            return resume_plate(trk, who, held)
         if require_complete:
             return plate_reader(trk, require_complete=True)(who)
         return br_plate(trk, who)
@@ -2488,7 +2493,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--read", choices=('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log',
                                             'pr-diff', 'pr-commits', 'pr-status', 'pr-delta'),
                          help="controller-built GET for this source job's own PR")
-    sp.add_argument("--read-id", help="CI job id, CI run id or full current PR head SHA, or OLD_SHA..NEW_SHA for pr-delta")
+    sp.add_argument("--read-id", help="CI job id, CI run id or full current PR head SHA, or OLD_SHA..NEW_SHA[:PART] for pr-delta")
     sp.add_argument("--pr-title", default=None,
                     help="with --publish: set the job's own PR title (conventional type(scope): summary)")
     sp.add_argument("--pr-scope-change", action="store_true",
@@ -2578,6 +2583,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "(watch or main-only work), and end without one: a DONE ending "
                          "pushes the job branch only; without it a task job adopts the "
                          "item's unique open linked PR and says so")
+    from . import hold_comment
+    hold_comment.arguments(sp)
     sp.add_argument("--hold", action="store_true",
                     help="with --job task: the job's pull request opens as a draft with the hold "
                          "label, read back; if the label fails, the result is BLOCKED. The same "
@@ -3307,7 +3314,11 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("repository", help="explicit forge owner/name")
     pr.add_argument("--checkout", type=Path, default=Path.cwd())
     pr.add_argument("--base", default="main")
-    pr.add_argument("--bead", required=True)
+    target = pr.add_mutually_exclusive_group(required=True)
+    target.add_argument("--bead")
+    target.add_argument("--renew-hold", type=int, metavar="N", help="explain an existing hold on PR N")
+    pr.add_argument("--forge", choices=("github", "forgejo"), default="github", help="forge for --renew-hold")
+    hold_comment.arguments(pr)
     pr.add_argument("--bead-family", action="append", default=[])
     pr.add_argument("--title")
     pr.add_argument("--body-file", type=Path)
@@ -3587,7 +3598,13 @@ def _launch_refused(a, why, *, quiet=False) -> int:
 def main(argv: list[str] | None = None) -> int:
     from .job_ssh import use_peer_path
     use_peer_path()
-    a = _parse_args(argv)
+    try:
+        a = _parse_args(argv)
+    except SystemExit as error:
+        tokens = sys.argv[1:] if argv is None else argv
+        if error.code == 2 and "spawn" in tokens and "--report" in tokens[tokens.index("spawn") + 1:]:
+            print(_REPORT_RETRY, file=sys.stderr)
+        raise
     # a.cmd/a.group come from argparse choices, so they are registered verbs.
     with (declared_command(a.cmd, getattr(a, "group", None), registered=True),
           _launch_reads(a)):
@@ -5383,6 +5400,49 @@ def _spawn_settle_review_entry(root, name, now):
                         "posting; not sent again")}[marked["error"]]
 
 
+def _spawn_post_queued_holds(a, cfg):
+    """Only the controller's reap pass may resolve the credential for a new draft."""
+    from . import ephemeral as eph, pr_hold
+    problems = []
+
+    def sender(rec):
+        if not cfg.ephemeral.forge_review_token_ref:
+            raise eph.Refused("controller credential disabled")
+        send, problem = _spawn_review_comment_sender(a, cfg)
+        if not send:
+            raise eph.Refused(problem)
+        return send(rec)
+
+    for rec in eph.records(a.root):
+        held = (rec.get("end_publication") or {}).get("hold") or {}
+        if not rec.get("result") or (
+                held.get("controller") not in ("queued", "posting") and not held.get("notice_pending")):
+            continue
+        name = rec["name"]
+        try:
+            saved = pr_hold.settle_queued(
+                a.root, name, lambda record: _spawn_api(record, cfg), sender, cfg.ephemeral.forge_hold_labels)
+            if not saved or saved["end_publication"]["hold"]["set"]:
+                continue
+            reason = saved["end_publication"]["hold"]["reason"]
+            detail = f"{saved['repo']}#{saved['pr']} {reason}, check the draft and labels"
+            to = saved.get("spawned_by")
+            if not to or to == "operator":
+                to = saved["administrator"]
+            FilesEvents(Path(a.root) / "events").persist(
+                to=to, frm=name, reason=eph.RESULT_REASON, rose=True, item=saved["item"],
+                item_status=None, detail=detail, key=f"ephemeral:{name}:hold")
+            # A crash before this acknowledgement retries only the keyed event.
+            with eph.lock(a.root):
+                current = eph.read(a.root, name)
+                for field in ("end_publication", "publication"):
+                    current[field]["hold"].pop("notice_pending", None)
+                eph.write(a.root, current)
+        except Exception as error:
+            problems.append(f"{name}: controller hold or notice unverified ({type(error).__name__})")
+    return problems
+
+
 def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, now=None):
     """Post every queued Forgejo verdict comment with the controller's credential.
 
@@ -5751,7 +5811,7 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     job_prs = {r.get("pr") for r in own} | {(r.get("publication") or {}).get("pr") for r in own}
     unowned = []
     number = linked_pr(req.repo, texts, gh=_spawn_api({"forge": req.forge}, cfg), host=host,
-                       despite_landed=bool(a._spawn_preflight_overrides.get("landed")),
+                       despite_landed=a._read_only or bool(a._spawn_preflight_overrides.get("landed")),
                        owned=lambda info: pr_owned(info, req.item, job_prs=job_prs - {None},
                                                    job_names={r.get("name") for r in own}),
                        on_unowned=unowned.append)
@@ -6483,6 +6543,10 @@ def _spawn_result_evidence(a):
         if not getattr(tracker, '_supports_closed_children', False):
             raise RuntimeError('tracker cannot create closed evidence children')
         exact(tracker, rec['item'])
+        # The files adapter has no command-line actor flag.
+        fields = {}
+        if (rec.get('board_binding') or rec.get('binding_member')) and isinstance(tracker, FilesTracker):
+            fields['created_by'] = rec['name']
         # The generic read bound is too short for a loaded create; widen it
         # for this one write only.
         bound = getattr(tracker, 'timeout', None)
@@ -6492,7 +6556,7 @@ def _spawn_result_evidence(a):
             with _declared_actor(tracker, rec['name']):
                 child = tracker.create(f"Ephemeral run result: {rec['name']}",
                                        parent=rec['item'], description=body, status='closed',
-                                       close_reason='Completed run evidence')
+                                       close_reason='Completed run evidence', **fields)
         finally:
             if isinstance(bound, (int, float)):
                 tracker.timeout = bound
@@ -6758,6 +6822,18 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
     return (rec if detached else eph.read(a.root, name) or rec), problems
 
 
+def _spawn_report_end(a, name, verdict, summary, **kw):
+    """The ending a job reports from inside its own pane. Marked until it has
+    returned, so that the teardown it starts, or a reaper, does not stop it."""
+    from . import ephemeral as eph
+    try:
+        pane_pid = _panes(a).pane_pid(f"st-{name}")
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        pane_pid = None
+    with eph.reporting(a.root, name, pane_pid):
+        return _spawn_end(a, name, verdict, summary, "report", detached=True, **kw)
+
+
 def _spawn_release_slot(a, policy, actor, role_of):
     """Free the slot of an ended job whose evidence is retained (terminal_release)."""
     from . import ephemeral as eph, terminal_release as tr
@@ -6831,7 +6907,7 @@ def _report_identity(a, policy, actor, inside):
 
 
 def _end_haul(a, me, summary, verdict="blocked"):
-    _, problems = _spawn_end(a, me, verdict, summary, "report", detached=True)
+    _, problems = _spawn_report_end(a, me, verdict, summary)
     for problem in problems:
         print(problem, file=sys.stderr)
     return CANNOT_TELL if problems else OK
@@ -7074,11 +7150,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if eph.read(a.root, rec["name"]) != expected_launch:
             raise eph.Refused(f"{rec['name']}: launch reservation changed during admission")
 
-    def save_launch():
+    def save_launch(*, choose_scratch=False):
         nonlocal expected_launch
         with eph.lock(a.root):
             check_launch()
-            eph.write(a.root, rec)
+            if choose_scratch:
+                from . import job_tmp
+                job_tmp.reserve(a.root, rec, policy)
+            else:
+                eph.write(a.root, rec)
             expected_launch = json.loads(json.dumps(rec))
 
     if recruitment is not None:
@@ -7108,16 +7188,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise IdentityError("protected mailbox cannot report members")
                 if spec['root'] != str(Path(a.root).resolve()):
                     raise IdentityError('report root differs from protected job binding')
-                if not a.verdict:
-                    raise IdentityError('job report requires a verdict')
-                if not re.fullmatch(r'[a-z][a-z-]{0,63}', a.verdict):
-                    raise IdentityError('job report verdict is malformed')
+                if not a.verdict or not re.fullmatch(r'[a-z][a-z-]{0,63}', a.verdict):
+                    return refusal('  refused: supply --verdict using lowercase letters and hyphens')
                 # The controller validates against its own launch-bound profile;
                 # the job UID cannot read or select that ledger contract.
                 if a.dry_run:
                     print(f"would queue report for {spec['principal']}")
                     return OK
                 message = {'kind': 'report', 'verdict': a.verdict, 'summary': _spawn_summary(a)}
+                if len(message['summary']) > 1500 or '\0' in message['summary']:
+                    return refusal('  refused: use a summary of at most 1500 characters without NUL')
                 if said := _spawn_statement(a, {'job': spec.get('request', {}).get('job')}):
                     message['item'] = said
                 from . import job_mailbox
@@ -7126,7 +7206,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     from . import job_review, review_scope
                     # The protected UID cannot read the controller's item snapshot.
                     if any(line.strip() == review_scope.OUT for line in message["summary"].splitlines()):
-                        review_scope.validate(a.verdict, message["summary"])
+                        try:
+                            review_scope.validate(a.verdict, message["summary"])
+                        except ValueError as error:
+                            return refusal(f"  refused: {error}")
                     report_unsaved = False
                     message['review'] = job_review.write(spec, a.verdict, a.head, a.evidence)
                 report_unsaved = False
@@ -7161,6 +7244,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 continue
         return None
     try:
+        from . import hold_comment
+        if any(getattr(a, "hold_" + key, None) is not None for key in hold_comment.DEFAULT) and not getattr(a, "hold", False):
+            raise eph.Refused("hold details require --hold")
         if getattr(a, "hold", False) and not (getattr(a, "ephemeral", False) or getattr(a, "retry", None)):
             # A job that passes it to --publish must not read silence as a hold.
             raise eph.Refused("--hold belongs to the launch (--ephemeral --job task or --retry); "
@@ -7457,8 +7543,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # The PR may have moved since the launch. `head` stays the launch pin,
                 # and a verdict settles a lost review only at the head that was read.
                 _spawn_record_landing(a.root, me, a.head, field="reviewed_head")
-            rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
-                                       detached=True, statement=said)
+            rec, problems = _spawn_report_end(a, me, a.verdict, summary, statement=said)
             if problem:
                 problems = [problem, *problems]
             for p in problems:
@@ -7776,6 +7861,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 req.job, no_pr=getattr(a, "no_pr", False) or bool(a.retry and old.get("no_pr")),
                 read_only=read_only)):
             raise eph.Refused(why)
+        if getattr(a, "hold", False):
+            a.hold_details = hold_comment.details(a, (old if a.retry else ticket or {}).get("hold_details"))
+            if a.hold_details == hold_comment.DEFAULT:
+                print("  hold: review, waits for an independent review, until 24 hours after labelling")
         if read_only:
             read_only_job.require_enforceable(eph.harness_for(req, policy), unattended=False)
         from . import spawn_preflight
@@ -7929,7 +8018,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         red_base = None
         if req.job == "task" and req.repo and not a.dry_run:
             red_base = _spawn_base_ci(req, cfg=cfg, api=preflight_api)
-            if red_base is not None:
+            if red_base is not None and not read_only:
                 fixing = ((main_event["branch"], main_event["head"])
                           if main_bound and main_event else None)
                 why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base, fixing=fixing)
@@ -8553,6 +8642,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["no_pr"] = True
         if getattr(a, "hold", False):
             rec["hold"] = True
+            rec["hold_details"] = getattr(a, "hold_details", hold_comment.DEFAULT)
         # From checkout onwards, never infer that launch had no effects.
         reservation = None
         # An apply edits nothing: the dispatcher reads its own declared checkout.
@@ -8668,6 +8758,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
             scratch.mkdir(parents=True, exist_ok=True)
             rec["workspace"] = str(scratch)
+        if shared is not None and not uid_launch:
+            eph.record_job_uv_cache(a.root, rec, unattended=unattended)
         from .mini_dispatch import enroll
         try:
             if not read_only:
@@ -8691,7 +8783,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["codex_rules"] = str(rules) if rules else None
             if rules:
                 rec["codex_rules_sha256"] = eph.kit_settings_sha256(rules)
-                save_launch()  # Sandbox provisioning can fail before the next ledger write.
+            choose_scratch = (not unattended and not rec.get("uid_binding") and eph.source_job(rec)
+                              and bool(eph.codex_job_tool_env(rec)))
+            if rules or choose_scratch:
+                # Sandbox provisioning can fail before the next ledger write.
+                save_launch(choose_scratch=choose_scratch)
             sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
                                                   unattended=unattended)
             rec["codex_sandbox"] = str(sandbox) if sandbox else None
@@ -9074,6 +9170,7 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
         replacement["no_pr"] = True
     if rec.get("hold") or getattr(a, "hold", False):
         replacement["hold"] = True
+        replacement["hold_details"] = rec.get("hold_details") or getattr(a, "hold_details", None)
     if rec.get("allow_root"):
         replacement["allow_root"] = rec["allow_root"]["reason"]
     for key in ("task_brief", "read_only"):
@@ -9296,7 +9393,8 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
     if getattr(a, "no_pr", False):
         ticket["no_pr"] = True          # replayed by the drain as --no-pr
     if getattr(a, "hold", False):
-        ticket["hold"] = True           # replayed by the drain as --hold
+        ticket["hold"] = True
+        ticket["hold_details"] = getattr(a, "hold_details", None)
     # Replayed too: a queued job once launched without the request it was for.
     if getattr(a, "_task_brief", None):
         ticket["task_brief"] = a._task_brief
@@ -11416,7 +11514,9 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
     from . import ephemeral as eph
     from .recruit import REQUESTER as pool_requester
     to = ticket["requester"]
-    if to == pool_requester and started:
+    cfg, _err = config.load_or_default(Path(a.root))
+    paused = cfg.ephemeral.paused_agents
+    if started and (to == pool_requester or not cfg.ephemeral.legacy_job_wakes or to in paused):
         return
     if not eph.claim_queue_notice(a.root, ticket["id"]):
         return
@@ -11430,14 +11530,14 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         except Exception as error:  # noqa: BLE001 — --list still shows the failure
             print(f"  queue: {ticket['id']}: item comment not written ({type(error).__name__})",
                   file=sys.stderr)
-    if to == pool_requester:
-        # Nobody answers to "pool": its drops reach the administrator.
-        cfg, _err = config.load_or_default(Path(a.root))
-        to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+    cards, _up, wake = _spawn_result_route(a, _panes(a))
+    if to == pool_requester or to in paused:
+        # A pool ticket has no human requester. A paused requester cannot
+        # respond until another turn, so its lead handles the failure.
+        to = eph.failure_recipient(to, cards, None) if to in paused else None
         if not to:
-            return
-    _cards, _up, wake = _spawn_result_route(a, _panes(a))
-    if wake is not None and to != "operator":
+            to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+    if wake is not None and to and to != "operator" and to not in paused:
         wake(to, f"[st spawn queue] {message}")
 
 
@@ -11916,6 +12016,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             except (IdentityError, eph.Refused, OSError, ValueError, subprocess.SubprocessError) as error:
                 problems.append(f"{rec['name']}: mailbox/lifecycle unproved ({type(error).__name__})")
         try:
+            problems.extend(_spawn_post_queued_holds(a, reap_cfg))
+        except (eph.Refused, OSError, ValueError) as error:
+            problems.append(f"queued draft holds unproved ({type(error).__name__})")
+        try:
             problems.extend(_spawn_post_queued_review_comments(a, reap_cfg))
         except (eph.Refused, OSError, ValueError) as error:
             problems.append(f"queued verdict comments unproved ({type(error).__name__})")
@@ -11955,6 +12059,11 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             problems += job_item_status.retry(a.root, lambda: _tracker(a), acting=_declared_actor)
         except Exception as error:  # noqa: BLE001 — a status retry must never stop the reap
             problems.append(f"item status retry unproved ({type(error).__name__})")
+        try:
+            from . import hold_comment
+            problems += hold_comment.retry(a.root, lambda rec: eph.publication_request(a.root, rec, reap_cfg))
+        except Exception as error:
+            problems.append(f"hold comment retry unproved ({type(error).__name__})")
         try:
             lines += _spawn_report_lost(a)
         except Exception as error:  # noqa: BLE001 — a report must never stop the reap
@@ -12708,6 +12817,25 @@ def _eph_refused():
     return Refused
 
 
+def _record_job_scope(a, card, panes, session) -> None:
+    """Name the job's own scope in its ledger while only the pane is in it.
+
+    Teardown stops what the job left running there. A miss never refuses a
+    launch: that job's leftovers are then not touched, and its record says why."""
+    from . import ephemeral as eph, job_scope
+    if not eph.is_ephemeral_name(card.name) or sys.platform == "darwin":
+        return
+    try:
+        entry = job_scope.observe(panes.pane_pid(session))
+    except (AttributeError, OSError, RuntimeError, ValueError) as error:
+        entry = {"scope": None, "reason": type(error).__name__}
+    # Reopening a lock already held by the launcher waits on our own descriptor.
+    with contextlib.nullcontext() if eph.lock_held(a.root) else eph.lock(a.root):
+        if job := eph.read(a.root, card.name):
+            job["process_scope"] = entry
+            eph.write(a.root, job)
+
+
 def _weigh_job(a, card, panes, session) -> None:
     """Apply each requested CPU control independently. A miss never blocks launch."""
     from . import ephemeral as eph, panemem
@@ -13087,6 +13215,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             return _launch_refused(a, f"offload preparation failed: {exc}")
     if (refused := _verify_job_memory(a, card, panes, session)) != OK:
         return refused
+    _record_job_scope(a, card, panes, session)
     _weigh_job(a, card, panes, session)
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)
@@ -21086,11 +21215,13 @@ def _write_resume_brief(a, card, agent_name: str, checkpoint: str) -> str:
     handoff would leave it degrading with its context full. Loud on stderr so the
     operator knows this one lands without a briefing.
     """
-    item = ""
+    item, held = "", []
     try:
         trk = _tracker(a)
-        held = _tracker_plate(trk, agent_name)
-        item = held.id if held is not None else ""
+        # The same selection the re-dispatch makes, or the brief would tell the
+        # fresh session to work an item the dispatch deliberately passed over.
+        plate = _tracker_plate(trk, agent_name, held=held)
+        item = plate.id if plate is not None else ""
     except Exception:  # noqa: BLE001 — the tracker is not on this critical path
         item = ""
     docs = []
@@ -21116,7 +21247,7 @@ def _write_resume_brief(a, card, agent_name: str, checkpoint: str) -> str:
         text = resume_brief_mod.compose(
             agent_name, checkpoint=checkpoint,
             checkpoint_bead=getattr(a, "checkpoint_bead", "") or "",
-            quipu_nodes=nodes, item=item, docs=docs, suggested=suggested,
+            quipu_nodes=nodes, item=item, docs=docs, suggested=suggested, held=held,
             process_replaced=bool(getattr(a, "no_in_place", False)))
         warnings = getattr(a, '_cycle_warnings', [])
         if warnings:
@@ -21679,22 +21810,23 @@ def _redispatch_after_cycle(a, agent_name: str, checkpoint_bead: str = "",
         cycle_advice.clear(a.root, agent_name)
     except OSError:
         pass
+    held: list[str] = []
     try:
         tracker = _tracker(a)
-        item = _tracker_plate(tracker, agent_name, require_complete=True)
+        item = _tracker_plate(tracker, agent_name, require_complete=True, held=held)
     except Exception as e:  # noqa: BLE001 — a tracker fault must not fail the cycle
         print(f"  note: {agent_name}'s plate UNKNOWN after cycle ({e}).",
               file=sys.stderr)
         item = None
     if item is None:
-        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes)
+        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes, held)
         return
     try:
         d = _wire(a)
     except Exception as e:  # noqa: BLE001 — no dispatch was attempted yet
         print(f"  note: cycle dispatcher unavailable for {agent_name}: {e}",
               file=sys.stderr)
-        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes)
+        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes, held)
         return
     try:
         # reassign=True: the item is ALREADY assigned to this agent — that is the
@@ -21704,7 +21836,7 @@ def _redispatch_after_cycle(a, agent_name: str, checkpoint_bead: str = "",
                            else " checkpoint is on the stop record.")
         d.go(item.id, agent_name, reassign=True,
              note="resumed after a context cycle — your" + checkpoint_note
-                  + "\n" + _cycle_anchor_summary(a, agent_name, item, card))
+                  + _held_note(held) + "\n" + _cycle_anchor_summary(a, agent_name, item, card))
         print(f"  re-dispatched {item.id} -> {agent_name}")
     except (DispatchedButUntracked, SendUnverified) as e:
         # Both exceptions happen AFTER sending. Never append a second kickoff
@@ -21716,7 +21848,7 @@ def _redispatch_after_cycle(a, agent_name: str, checkpoint_bead: str = "",
     except (TriageRefused, AlreadyAssigned, Blocked, Closed, HasOpenBlocker) as e:
         print(f"  note: {agent_name} is UP but {item.id} was not re-dispatched "
               f"({e}). Trying an anchor/resume kickoff.", file=sys.stderr)
-        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes)
+        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes, held)
     except Exception as e:  # noqa: BLE001
         # An arbitrary transport/audit failure can occur after sending. Without
         # a stage-specific verdict, a second prompt could duplicate the turn.
@@ -21724,8 +21856,14 @@ def _redispatch_after_cycle(a, agent_name: str, checkpoint_bead: str = "",
               "no duplicate kickoff attempted.", file=sys.stderr)
 
 
+def _held_note(held) -> str:
+    """Name the in-hand work a cycle did not resume, bounded for one prompt."""
+    lines = list(held[:5]) + ([f"and {len(held) - 5} more"] if len(held) > 5 else [])
+    return "".join(f"\nHELD: {line}" for line in lines)
+
+
 def _kickoff_after_cycle(a, agent_name: str, checkpoint_bead: str,
-                         card=None, panes=None) -> None:
+                         card=None, panes=None, held=()) -> None:
     """Start a fresh turn without guessing or mutating an unreadable plate."""
     import uuid
     marker = f"[resume-id:{uuid.uuid4().hex}]"
@@ -21736,6 +21874,7 @@ def _kickoff_after_cycle(a, agent_name: str, checkpoint_bead: str,
     if checkpoint_bead:
         text += (f" Checkpoint pointer: {checkpoint_bead}; confirm its current "
                  "status and assignment before resuming it.")
+    text += _held_note(held)
     try:
         # The fallback starts a new turn too. Admit it conservatively as a
         # lowest-priority status prompt, never borrowing a checkpoint's priority
@@ -25086,7 +25225,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
             Path(a.root), _registry(a), panes, log=_log,
             stand_in=bool(owner_down),
-            listed=lambda rows: lost_starts.save_board(a.root, rows)).sweep)
+            listed=lambda rows, tracker: lost_starts.save_board(a.root, rows, tracker=tracker)).sweep)
         if announced:
             print(f"  🌱 announced {len(announced)} new seed(s): "
                   f"{', '.join(announced)}", file=sys.stderr)

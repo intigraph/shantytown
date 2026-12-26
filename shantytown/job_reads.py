@@ -88,7 +88,7 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
             raise eph.Refused(f'{kind} requires a full main-red head SHA' if event else
                               f'{kind} requires a full PR head SHA')
     elif kind == 'pr-delta':
-        if not re.fullmatch(r'[0-9a-f]{40}\.\.[0-9a-f]{40}', identifier or ''):
+        if not re.fullmatch(r'[0-9a-f]{40}\.\.[0-9a-f]{40}(?::[1-9][0-9]{0,5})?', identifier or ''):
             raise eph.Refused('pr-delta requires full OLD_SHA..NEW_SHA')
     elif identifier is not None:
         raise eph.Refused('this read takes no identifier')
@@ -154,7 +154,8 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
         return body
     if kind == 'pr-delta':
         from .review_delta import compare
-        return compare(rec, info, *identifier.split('..'), root=root)
+        heads, _, part = identifier.partition(':')
+        return compare(rec, info, *heads.split('..'), root=root, part=int(part or 0))
     if kind == 'pr-status':
         return pr_status(rec, info, request, counted)
     if kind in ('pr-diff', 'pr-commits'):

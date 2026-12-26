@@ -366,7 +366,7 @@ def _route(cards, up):
 
 def test_a_leads_job_result_goes_to_the_lead_not_the_administrator(tmp_path):
     """aegis-0dh5 replay: ellie spawned the job, sattler administers. The DONE
-    must reach ellie's events AND pane; sattler must not get it."""
+    must reach the lead once and leave a delivery receipt."""
     rec = _rec(tmp_path, spawned_by="ellie")
     eph.record_result(tmp_path, rec["name"], "done", "PR #9", "report", NOW)
     events = FilesEvents(tmp_path / "events")
@@ -376,8 +376,9 @@ def test_a_leads_job_result_goes_to_the_lead_not_the_administrator(tmp_path):
                           comment=lambda *a: None, card_of=card_of, is_up=is_up,
                           wake=lambda name, text: woke.append((name, text)) or True)
     assert problems == []
-    got = events.pending("ellie")
-    assert len(got) == 1 and "DONE" in got[0].detail and not got[0].rose
+    assert events.pending("ellie") == []
+    from shantytown.ephemeral_archive import result_event_delivered
+    assert result_event_delivered(tmp_path, rec["name"])
     assert events.pending("boss") == []
     assert len(woke) == 1 and woke[0][0] == "ellie" and "DONE" in woke[0][1] and "PR #9" not in woke[0][1]
 
@@ -469,7 +470,7 @@ def test_a_lead_still_hears_what_needs_its_decision(tmp_path, job, verdict, fiel
     """The routing must be able to say yes: a task's DONE or BLOCKED, the cap,
     and a refusal still reach the lead with its live wake."""
     problems, events, woke, _ = _lifecycle_notify(tmp_path, job, verdict, **fields)
-    assert len(events.pending("ellie")) == 1 and woke == ["ellie"]
+    assert events.pending("ellie") == [] and woke == ["ellie"]
     assert events.pending("boss") == []
 
 
@@ -521,8 +522,7 @@ def test_an_automation_job_result_goes_to_the_items_live_assignee(tmp_path):
                           comment=lambda *a: None, card_of=card_of, is_up=is_up,
                           wake=lambda n, t: woke.append(n) or True, assignee_of=assignee_of)
     assert problems == [] and asked == ["it-7"] and woke == ["owner"]
-    (ev,) = events.pending("owner")
-    assert not ev.rose
+    assert events.pending("owner") == []
     assert events.pending("boss") == []
 
 
@@ -598,7 +598,7 @@ def test_the_live_wake_never_carries_the_agents_summary(tmp_path):
                wake=lambda name, text: woke.append(text) or True)
     assert len(woke) == 1 and hostile not in woke[0]
     assert "DONE" in woke[0] and rec["item"] in woke[0]
-    assert hostile in events.pending("ellie")[0].detail
+    assert hostile in json.loads(next(events.root.glob("ev-*.json")).read_text())["detail"]
 
 
 def test_an_unverified_wake_is_not_called_undelivered(tmp_path):
@@ -627,7 +627,7 @@ def test_a_second_ending_never_types_the_wake_twice(tmp_path):
                    card_of=card_of, is_up=is_up,
                    wake=lambda name, text: woke.append(name) or True)
     assert woke == ["ellie"]
-    assert len(events.pending("ellie")) == 1
+    assert events.pending("ellie") == []
 
 
 class _WakePanes:
@@ -4193,9 +4193,9 @@ def test_account_capacity_queues_and_release_starts_priority_once(store, monkeyp
     eph.account_slot_released(root)
     assert [c.name for c in launched] == [eph.live(root)[0]['name']]
     assert eph.live(root)[0]['item'] == 'it-b'
-    assert len(notices) == 1 and 'started ' in notices[0][1]
+    assert not notices
     assert _st(root, '--drain') == cli.OK
-    assert len(notices) == 1 and len(launched) == 1
+    assert not notices and len(launched) == 1
 
 
 def test_the_suite_starts_no_real_queue_drain(store, monkeypatch):
@@ -8817,6 +8817,11 @@ def test_stop_report_reminder(tmp_path, monkeypatch, capsys, harness, reported):
     panes = types.SimpleNamespace(capture=lambda _: "· 1 shell ·" if busy else "ready")
     monkeypatch.setattr(codex_shells, "count", lambda *_: int(busy))
     if harness == "codex":
+        from shantytown import codex_daemon
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        directory = codex_daemon.runtime_home(name) / "app-server-daemon"
+        directory.mkdir(parents=True)
+        (directory / "daemon.pid").touch()
         panes.capture = lambda _: "ready"
 
     def stop():
@@ -8861,9 +8866,315 @@ def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatc
     args = types.SimpleNamespace(report=True, root=tmp_path, verdict="done", dry_run=False,
                                  summary="x" * 1501)
     assert cli._cmd_spawn(args) == cli.REFUSED
-    assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)
+    refusal = capsys.readouterr().err
+    assert "1500 characters" in refusal and refusal.rstrip().endswith(cli._REPORT_RETRY)
     assert not sent
     args.summary = "finished"
     assert cli._cmd_spawn(args) == cli.REFUSED
     assert sent == ["finished"]
     assert capsys.readouterr().err.strip() == "refused: protected job report unproved (OSError)"
+
+
+@pytest.mark.parametrize("answer", [True, False, None, 1, OSError()])
+def test_result_delivery_survives_restart_and_repeated_ending(tmp_path, answer, capsys):
+    from shantytown.stop_event import _drain
+
+    rec = _rec(tmp_path, spawned_by="requester")
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    sent = []
+
+    def wake(name, text):
+        sent.append(name)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    path = tmp_path / "events"
+    # A separate recipient's copy must survive a confirmed requester wake.
+    FilesEvents(path).persist("boss", rec["name"], eph.RESULT_REASON, False, item=rec["item"])
+    for _ in range(2):
+        eph.finish(tmp_path, rec["name"], "done", "result", "report", now=NOW,
+                   persist_event=FilesEvents(path).persist, comment=lambda *a: None,
+                   schedule_teardown=lambda n: None, card_of=cards, is_up=up, wake=wake)
+    assert sent == ["requester"]
+    for name, count in (("requester", int(answer is not True)), ("boss", 1)):
+        _drain(FilesEvents(path), name)
+        payload = capsys.readouterr().out
+        assert payload.count("Ephemeral job results") == count
+        _drain(FilesEvents(path), name)
+        assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("verdict", ["done", "failed"])
+@pytest.mark.parametrize("live", [True, False])
+def test_paused_requester_waits_or_escalates_failure(tmp_path, verdict, live, capsys):
+    from shantytown.stop_event import _drain
+
+    (tmp_path / "shantytown.toml").write_text('[ephemeral]\npaused_agents = ["requester"]\n')
+    rec = _rec(tmp_path, spawned_by="requester")
+    worker = _Card("requester", "worker")
+    worker.reports_to = "supervisor"
+    cards, up = _route({"requester": worker, "supervisor": _Card("supervisor", "lead")},
+                       {"supervisor", "requester"} if live else {"supervisor"})
+    sent, comments = [], []
+    path = tmp_path / "events"
+    eph.finish(tmp_path, rec["name"], verdict, "result", "report", now=NOW,
+               persist_event=FilesEvents(path).persist, comment=lambda *a: comments.append(a),
+               schedule_teardown=lambda n: None, card_of=cards, is_up=up,
+               wake=lambda name, text: sent.append(name) or True)
+    assert comments and eph.read(tmp_path, rec["name"])["result"]["verdict"] == verdict
+    assert sent == (["supervisor"] if verdict == "failed" else [])
+    _drain(FilesEvents(path), "requester")
+    assert capsys.readouterr().out.count("Ephemeral job results") == int(verdict == "done")
+    _drain(FilesEvents(path), "requester")
+    assert not capsys.readouterr().out
+    assert not FilesEvents(path).drain("supervisor")
+
+
+def test_legacy_job_wakes_restore_start_and_stop(tmp_path, monkeypatch):
+    (tmp_path / "shantytown.toml").write_text('[ephemeral]\nlegacy_job_wakes = true\n')
+    sent = []
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    def wake(name, text):
+        sent.append(name)
+        return True
+    monkeypatch.setattr(cli, "_panes", lambda a: None)
+    monkeypatch.setattr(cli, "_spawn_result_route", lambda *a: (cards, up, wake))
+    cli._spawn_queue_notice(types.SimpleNamespace(root=tmp_path),
+                            dict(requester="requester", id="ticket", job="task"),
+                            "started job", started=True)
+    rec = _rec(tmp_path, spawned_by="requester")
+    events = FilesEvents(tmp_path / "events")
+    eph.finish(tmp_path, rec["name"], "done", "result", "report", now=NOW,
+               persist_event=events.persist, comment=lambda *a: None,
+               schedule_teardown=lambda n: None, card_of=cards, is_up=up, wake=wake)
+    assert sent == ["requester", "requester"]
+    assert len(events.drain("requester")) == 1
+
+
+def test_paused_lost_start_wakes_lead(tmp_path, monkeypatch):
+    (tmp_path / "shantytown.toml").write_text('[ephemeral]\npaused_agents = ["requester"]\n')
+    worker = _Card("requester", "worker")
+    worker.reports_to = "supervisor"
+    cards, up = _route({"requester": worker, "supervisor": _Card("supervisor", "lead")},
+                       {"supervisor"})
+    sent = []
+    monkeypatch.setattr(cli, "_panes", lambda a: None)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: lambda *args: None)
+    monkeypatch.setattr(cli, "_spawn_result_route",
+                        lambda *a: (cards, up, lambda name, text: sent.append(name)))
+    cli._spawn_queue_notice(types.SimpleNamespace(root=tmp_path),
+                            dict(requester="requester", id="ticket", job="task",
+                                 item="work", lost=True, reason="lost"), "dropped")
+    assert sent == ["supervisor"]
+
+
+@pytest.mark.parametrize("bad", ['paused_agents = "agent"', 'paused_agents = [1]',
+                                 'legacy_job_wakes = 1'])
+def test_refuse_invalid_job_wake_settings(tmp_path, bad):
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\n" + bad)
+    with pytest.raises(config.ConfigError):
+        config.load(tmp_path)
+
+
+def test_unwritten_live_receipt_preserves_the_stop_fallback(tmp_path, monkeypatch):
+    rec = _rec(tmp_path, spawned_by="requester")
+    rec = eph.record_result(tmp_path, rec["name"], "done", "result", "report", NOW)
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    events = FilesEvents(tmp_path / "events")
+
+    def fail_write(path, data):
+        raise OSError("receipt unavailable")
+
+    monkeypatch.setattr(events, "_write_json", fail_write)
+    problems = eph.notify(rec, persist_event=events.persist, card_of=cards, is_up=up,
+                          wake=lambda *args: True, comment=lambda *args: None)
+    assert problems and "UNKNOWN" in problems[0]
+    assert len(FilesEvents(events.root).drain("requester")) == 1
+
+
+def test_confirmed_pointer_names_evidence_without_stop_reminder(tmp_path):
+    rec = _rec(tmp_path, spawned_by="requester",
+               result=dict(verdict="done", cause="report", summary="private words"),
+               report_evidence=dict(state="posted", item="it-1.1"))
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    events = FilesEvents(tmp_path / "events")
+    sent = []
+    assert not eph.notify(rec, persist_event=events.persist, comment=lambda *a: None,
+                          card_of=cards, is_up=up,
+                          wake=lambda name, text: sent.append(text) or True)
+    assert not events.drain("requester")
+    assert "stop events" not in sent[0]
+    assert "it-1.1" in sent[0]
+    assert "private words" not in sent[0]
+
+
+def test_stop_winning_after_persist_reports_no_delivery_problem(tmp_path, monkeypatch):
+    rec = _rec(tmp_path, spawned_by="requester",
+               result=dict(verdict="done", cause="report", summary="result"))
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    events = FilesEvents(tmp_path / "events")
+    original = events.deliver_once
+
+    def race(event, send):
+        assert FilesEvents(events.root).drain("requester") == [event]
+        return original(event, send)
+
+    monkeypatch.setattr(events, "deliver_once", race)
+    assert not eph.notify(rec, persist_event=events.persist, comment=lambda *a: None,
+                          card_of=cards, is_up=up, wake=lambda *a: pytest.fail("duplicate"))
+
+
+@pytest.mark.parametrize("case", ["idle", "busy", "reported", "stale", "helper", "duplicate", "daemon",
+                                  "release", "outside", "sandbox", "script", "script_env", "script_busy",
+                                  "script_split", "script_split_busy"])
+def test_local_codex_reminder(tmp_path, case):
+    """A real runtime child launches the hook through a wrapper while its sibling runs."""
+    import sys
+    from shantytown import codex_daemon, notify
+
+    rec = _rec(tmp_path, harness="codex", state=eph.LIVE, now=time.time())
+    name = rec["name"]
+    if case == "reported":
+        eph.record_result(tmp_path, name, "done", "finished", "report", time.time())
+    if case == "daemon":
+        directory = codex_daemon.runtime_home(name, tmp_path) / "app-server-daemon"
+        directory.mkdir(parents=True)
+        (directory / "daemon.pid").write_text("invalid")
+    (tmp_path / "config.toml").write_text('[mcp_servers.example]\ncommand="sleep"\nargs=["30"]\n')
+    runtime = tmp_path / "codex"
+    import shutil
+    if case in ("release", "outside", "sandbox"):
+        runtime = tmp_path / "releases" / "version" / "bin" / "codex"
+        runtime.parent.mkdir(parents=True)
+        (runtime.parent.parent / "lib").symlink_to(Path(sys.base_prefix) / "lib")
+        shutil.copy(sys.executable, runtime)
+        folder = tmp_path if case == "outside" else runtime.parent
+        child = "codex-linux-sandbox" if case == "sandbox" else "codex-code-mode-host"
+        shutil.copy(shutil.which("sh"), folder / child)
+    else:
+        runtime.symlink_to(sys.executable)
+    if case.startswith("script"):
+        server = tmp_path / "server"
+        interpreter = "/usr/bin/env sh" if case == "script_env" else "/bin/sh"
+        if case.startswith("script_split"):
+            interpreter = "/usr/bin/env -S sh -e"
+        server.write_text(f"#!{interpreter}\nread line\n")
+        server.chmod(0o700)
+        (tmp_path / "config.toml").write_text(f'[mcp_servers.example]\ncommand="{server}"\nargs=["private"]\n')
+    hook = tmp_path / "hook.py"
+    hook.write_text("""
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from shantytown import stop_event
+reg = SimpleNamespace(get=lambda _: SimpleNamespace(pane="job"))
+panes = SimpleNamespace(capture=lambda _: "ready")
+assert stop_event._send(reg, None, panes, sys.argv[1], Path.cwd()) == 0
+""")
+    program = """
+import os, subprocess, sys
+from pathlib import Path
+from shantytown import ephemeral, session_process
+root = Path.cwd()
+name, case, python = sys.argv[1:]
+rec = ephemeral.read(root, name)
+rec["session_process"] = session_process.read(os.getpid())
+if case == "stale":
+    rec["session_process"]["start"] += 1
+ephemeral.write(root, rec)
+children = []
+try:
+    if case.startswith("script"):
+        children.append(subprocess.Popen([root / "server", "private"], stdin=subprocess.PIPE))
+    if case in ("release", "outside", "sandbox"):
+        folder = root if case == "outside" else root / "releases" / "version" / "bin"
+        child = "codex-linux-sandbox" if case == "sandbox" else "codex-code-mode-host"
+        children.append(subprocess.Popen([folder / child, "-c", "read private"],
+                                         stdin=subprocess.PIPE, start_new_session=case == "release"))
+    if case in ("busy", "script_busy", "script_split_busy"):
+        children.append(subprocess.Popen(["sh", "-c", "read private\\n"],
+                                         stdin=subprocess.PIPE, start_new_session=True))
+    if case in ("helper", "duplicate"):
+        children.append(subprocess.Popen(["sleep", "30"]))
+    if case == "duplicate":
+        children.append(subprocess.Popen(["sleep", "30"]))
+    for _ in range(2 if case in ("idle", "helper", "release", "script", "script_env", "script_split") else 1):
+        subprocess.run(["sh", "-c", '"$1" hook.py "$2"; exit $?', "sh", python, name], check=True)
+finally:
+    for child in children:
+        child.terminate()
+        child.wait()
+"""
+    result = subprocess.run([runtime, "-c", program, name, case, sys.executable], cwd=tmp_path,
+                            env=dict(os.environ, XDG_RUNTIME_DIR=str(tmp_path), CODEX_HOME=str(tmp_path),
+                                     PYTHONPATH=str(Path(eph.__file__).resolve().parents[1])),
+                            capture_output=True, text=True, check=True, timeout=25)
+    if case in ("idle", "helper", "release", "script", "script_env", "script_split"):
+        assert json.loads(result.stdout)["decision"] == "block"
+        assert notify.unattended_shell_block("ready", "codex", agent=name, root=tmp_path)
+    else:
+        assert not result.stdout
+    if case in ("stale", "duplicate"):
+        assert len(result.stderr.splitlines()) == 1
+        assert ("stale or missing session" if case == "stale" else "ambiguous tool server") in result.stderr
+    elif case == "outside":
+        assert len(result.stderr.splitlines()) == 1
+        assert "codex-code-mode-host" in result.stderr
+        assert "private" not in result.stderr and str(tmp_path) not in result.stderr
+    elif case != "daemon":
+        assert not result.stderr
+
+
+def test_report_parser_retry(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        _st(tmp_path, "--report", "--summary")
+    assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)
+
+
+@pytest.mark.parametrize("failure", [None, "write", "provision"])
+def test_queued_codex_scratch(codex_store, monkeypatch, tmp_path, failure):
+    root, _, launched, _, _ = codex_store
+    disk = tmp_path / "disk"
+    disk.mkdir(mode=0o700)
+    config = root / "shantytown.toml"
+    config.write_text(config.read_text().replace(
+        "[ephemeral]", f'[ephemeral]\nscratch_parent = "{disk}"\nscratch_jobs = 1'))
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    assert _st(root, "--pool", "pause") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert len(eph.tickets(root)) == 1 and not launched
+    assert _st(root, "--pool", "resume") == cli.OK
+    seen = []
+    write = eph.write
+    sandbox = eph.write_codex_job_sandbox
+
+    def persist(root, rec, **kwargs):
+        if failure == "write" and rec.get("scratch_identity") and not seen:
+            seen.append(rec["scratch_tmpdir"])
+            raise OSError("ledger unavailable")
+        return write(root, rec, **kwargs)
+
+    def provision(rec, *args, **kwargs):
+        seen.append(eph.read(root, rec["name"])["scratch_tmpdir"])
+        if failure == "provision":
+            raise OSError("sandbox unavailable")
+        return sandbox(rec, *args, **kwargs)
+
+    monkeypatch.setattr(eph, "write", persist)
+    monkeypatch.setattr(eph, "write_codex_job_sandbox", provision)
+    _st(root, "--drain")
+    assert len(seen) == 1 and Path(seen[0]).parent == disk
+    if failure:
+        assert not launched and not eph.live(root) and not list(disk.iterdir())
+        return
+    (rec,) = eph.live(root)
+    assert launched and rec["state"] == eph.LIVE and rec["scratch_tmpdir"] == seen[0]
+    sandbox_file = Path(rec["codex_sandbox"])
+    assert f'shell_environment_policy.set.TMPDIR="{seen[0]}"' in json.loads(sandbox_file.read_text())["args"]
+    eph.codex_daemon_sandbox_args(rec["name"], sandbox_file.parent, rec)
+    sandbox_file.write_text(sandbox_file.read_text().replace(str(disk), "/other"))
+    with pytest.raises(eph.Refused):
+        eph.codex_daemon_sandbox_args(rec["name"], sandbox_file.parent, rec)
