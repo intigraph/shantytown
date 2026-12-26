@@ -35,7 +35,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -512,6 +512,122 @@ def launcher_gone(root, rec: dict) -> bool:
     finally:
         os.close(fd)
     return True
+
+
+# --- who is reporting a job -----------------------------------------------------
+#
+# The result is stored first, and the report then still writes the evidence, the
+# item comment, the event and the wake, and frees the lane and the item. It does so
+# from inside the scope teardown clears. A teardown started from outside stopped it
+# halfway, and a job that is already ended is not reported again. So the report
+# holds a file lock until it has returned: the kernel frees it however it ends.
+
+#: Counted from the stored result. The slowest writes after it are the evidence and
+#: the merge lane, 60 s each, and a harness cuts the whole command off at 120 s by
+#: default. A report still there after this hangs: it must not keep the job's slot
+#: or its left-over processes.
+REPORT_WAIT_S = 180
+_REPORT_POLL_S = 0.1
+
+
+def _reporter_file(name: str) -> str:
+    return f".reporter-{name}.lock"
+
+
+@contextmanager
+def reporting(root, name: str, pane_pid=None):
+    """Only expose a stored result while teardown can see the report lock."""
+    from .job_scope import started
+    path = ledger_dir(root) / _reporter_file(name)
+    with ExitStack() as held:
+        try:
+            try:
+                stream = held.enter_context(_lock_file(root, path.name))
+            except OSError:
+                # A transient creation failure need not cost the job its report.
+                stream = held.enter_context(_lock_file(root, path.name))
+            # reporter() takes this lock for an instant to see whether it is held.
+            for attempt in range(20):
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.05)
+            # Another reporter may have unlinked the file while we waited.
+            if not os.path.samestat(os.fstat(stream.fileno()), path.lstat()):
+                raise Refused("report lock changed before result storage")
+            held.callback(path.unlink, missing_ok=True)
+            # The pane kill targets its whole group. Record separation only
+            # after checking the actual group, even when setpgid succeeded.
+            separate = False
+            with suppress(OSError):
+                group = os.getpgrp()
+                if str(pane_pid) == str(group):
+                    os.setpgid(0, 0)
+                    held.callback(_rejoin, group)
+                separate = (str(pane_pid).isdecimal() and int(pane_pid) > 0
+                            and os.getpgrp() != int(pane_pid))
+            stream.truncate(0)
+            stream.write(f"{os.getpid()} {started(os.getpid())} {int(separate)}")
+            stream.flush()
+            if reporter(root, name) is None:
+                raise Refused("report lock not visible before result storage")
+        except OSError as error:
+            raise Refused(f"cannot mark report before result storage ({type(error).__name__})") from error
+        yield
+
+
+def _rejoin(group: int) -> None:
+    with suppress(OSError):       # the pane, and its group with it, may be gone
+        os.setpgid(0, group)
+
+
+def reporter(root, name: str) -> dict | None:
+    """The process that still reports this job, or None when there is none.
+
+    Its `pid` is None when a report is running but cannot be identified. The pid
+    counts only with its start time, because a pid alone may be somebody else's."""
+    from .job_scope import started
+    try:
+        fd = os.open(ledger_dir(root) / _reporter_file(name), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"pid": None}
+    with os.fdopen(fd) as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return None
+        except OSError:
+            pid, _, rest = stream.read(64).partition(" ")
+            start, _, separate = rest.partition(" ")
+    known = pid.isdecimal() and start and started(int(pid)) == start
+    if known and separate == "1":
+        return {"pid": int(pid), "separate": True}
+    return {"pid": int(pid) if known else None}
+
+
+def _pane_at_risk(root, name: str) -> bool:
+    active = reporter(root, name)
+    return active is not None and not active.get("separate")
+
+
+def report_wait(root, rec: dict) -> float:
+    """Seconds a teardown must still leave to this job's report; 0 when none runs.
+
+    Never more than the whole bound, so a clock step cannot extend it."""
+    if reporter(root, rec["name"]) is None:
+        return 0.0
+    since = rec.get("ended_at") or time.time()
+    return min(REPORT_WAIT_S, max(0.0, since + REPORT_WAIT_S - time.time()))
+
+
+def _await_report(root, rec: dict) -> None:
+    deadline = time.monotonic() + report_wait(root, rec)
+    while time.monotonic() < deadline and reporter(root, rec["name"]) is not None:
+        time.sleep(_REPORT_POLL_S)
 
 
 def abandoned_launches(root) -> list[dict]:
@@ -2939,7 +3055,8 @@ def _drain_environment(root, source=None) -> dict | None:
                 # for the existing controller drain; never guess a bus address.
                 return None
     env.pop("SHANTY_AGENT", None)
-    return env
+    from .read_only_job import without_no_push
+    return without_no_push(env)
 
 
 def _recruits(root) -> bool:
@@ -2967,6 +3084,10 @@ def kick_drain(root, *, source=None) -> bool:
     # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
     # next queued job fails containment before its runtime starts (za4f.12).
+    from . import job_caller
+    if why := job_caller.drain_refusal(root, source=source):
+        print(f"queue drain: {why}", file=sys.stderr)
+        return False
     env = _drain_environment(root, source)
     if env is None:
         print("queue drain: controller runtime environment unavailable; tickets remain queued",
@@ -2997,7 +3118,11 @@ def account_slot_released(root, *, source=None):
     """Fan out a release event to configured hosts, without a timer or retry loop."""
     import shlex
 
-    from . import config
+    from . import config, job_caller
+    # Before the peers too: each of them would start a drain of its own.
+    if why := job_caller.drain_refusal(root, source=source):
+        print(f"queue drain: {why}", file=sys.stderr)
+        return
     if source is None:
         kick_drain(root)
     else:
@@ -3788,6 +3913,10 @@ def reapply_attended_settings(root, name) -> Path | None:
     else:
         cfg["permissions"] = {"allow": list(job["permissions"]["allow"]),
                               "deny": sorted(set(deny) | set(job["permissions"]["deny"]))}
+    from . import read_only_job
+    if read_only_job.enabled(rec):
+        given = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+        cfg["env"] = {**given, **read_only_job.NO_PUSH_ENV}
     body = json.dumps(cfg, indent=2, sort_keys=True) + "\n"
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     emitted = body.encode("utf-8")
@@ -4179,6 +4308,8 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
             roots.append(extra)
     if short := job_tmpdir(rec):
         roots.append(str(short))
+        if rec.get("scratch_identity"):
+            roots.append(rec["scratch_tmpdir"])
     from .job_writable_tracked import writable_files
     try:
         if not rec.get("read_only"):
@@ -4188,12 +4319,14 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
     args = ["-c", 'sandbox_mode="workspace-write"',
             "-c", "sandbox_workspace_write.network_access=true",
             "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots)]
-    if ssh_env := codex_job_ssh_env(rec):
-        for key, value in ssh_env.items():
-            args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
-    elif ssh := codex_job_ssh_command():
-        args += ["-c", "shell_environment_policy.set.GIT_SSH_COMMAND=" + json.dumps(ssh)]
-    for key, value in codex_job_tool_env(rec).items():
+    env = dict(codex_job_ssh_env(rec))
+    if not env and (ssh := codex_job_ssh_command()):
+        env["GIT_SSH_COMMAND"] = ssh
+    env.update(codex_job_tool_env(rec))
+    if rec.get("read_only"):
+        from .read_only_job import no_push_env
+        env.update(no_push_env(env.get("GIT_SSH_COMMAND")))
+    for key, value in env.items():
         args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
     return args
 
@@ -4319,7 +4452,7 @@ def codex_job_tool_env(rec: dict) -> dict:
         return {}
     env = {key: str(base / leaf) for key, leaf in JOB_TOOL_ENV.items()}
     if short := job_tmpdir(rec):
-        env["TMPDIR"] = str(short)
+        env["TMPDIR"] = rec.get("scratch_tmpdir", str(short))
         # systemd 259 reaches the user manager only through
         # $XDG_RUNTIME_DIR/systemd/private and ignores DBUS_SESSION_BUS_ADDRESS
         # for --user. Under the worktree that socket path passed AF_UNIX's
@@ -4327,6 +4460,74 @@ def codex_job_tool_env(rec: dict) -> dict:
         # failed with E2BIG and memory-capped rehearsals could not run as jobs.
         env["XDG_RUNTIME_DIR"] = str(short / JOB_RUNTIME_LEAF)
     return env
+
+
+def job_uv_cache_dir(rec: dict) -> Path | None:
+    """The job's own uv cache, under the worktree that teardown removes."""
+    workspace = rec.get("workspace")
+    if not workspace:
+        return None
+    # A checkout can supply a link even when the cache itself is absent.
+    # Leave missing directories for uv so other jobs create nothing.
+    path = Path(workspace).absolute()
+    for part in (".work", "job-env", JOB_TOOL_ENV["UV_CACHE_DIR"]):
+        path /= part
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise Refused(f"Cannot check UV_CACHE_DIR component {path}: {error.strerror}. "
+                          "Refusing to launch.") from error
+        if not stat.S_ISDIR(mode):
+            reason = "a symlink" if stat.S_ISLNK(mode) else "not a directory"
+            raise Refused(f"UV_CACHE_DIR component {path} is {reason}. Refusing to launch.")
+    return path
+
+
+def record_job_uv_cache(root, rec: dict, *, unattended: bool) -> None:
+    """Remember only a fresh default path, before Codex creates tool dirs.
+
+    Cleanup may run long after the operator has changed the Claude override.
+    An existing directory belongs to the checkout, even if uv later uses it.
+    """
+    if rec.get("harness") == "claude":
+        from .config import load_or_default
+        config, error = load_or_default(root)
+        if error or config.env.get("UV_CACHE_DIR"):
+            return
+    elif (rec.get("harness") != "codex" or unattended or rec.get("uid_binding")
+          or not source_job(rec) or not codex_job_tool_env(rec)):
+        return
+    path = job_uv_cache_dir(rec)
+    if path is not None:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            rec["job_uv_cache"] = str(path)
+
+
+def job_uv_cache_env(root, rec: dict) -> dict:
+    """UV_CACHE_DIR for a Claude job's launch line; {} for a job with no worktree.
+
+    uv keys an editable install's environment by the project's path, and every
+    job's worktree is a new path, so the shared ~/.cache/uv gained one ~38 MB
+    environment per job that nothing ever used again (3 GiB in four hours on
+    one host, which closed the job pool at the disk floor). A cache inside the
+    worktree leaves with it. Measured with uv 0.10.2 for this repository's test
+    command: the first run on an empty cache took 1.2 s and wrote 80 MB.
+
+    `UV_CACHE_DIR` in the deployment's `[env]` table wins. Claude's
+    standard carried settings do not include this key.
+    The ambient value is not read: a launcher started from a job's own shell
+    would hand that job's cache path to the next job.
+    """
+    from .config import load_or_default
+    declared = load_or_default(root)[0].env.get("UV_CACHE_DIR") if root is not None else None
+    if declared:
+        return {"UV_CACHE_DIR": declared}
+    path = job_uv_cache_dir(rec)
+    return {"UV_CACHE_DIR": str(path)} if path else {}
 
 
 #: The short tool-shell runtime dir, inside the job's private /tmp/stj-* dir.
@@ -4565,6 +4766,10 @@ def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
             raise Refused(f"{p} is a symlink; refusing to write the job sandbox through it")
     body = json.dumps({"schema": "st-job-sandbox/v1", "name": rec["name"], "args": args},
                       indent=2, sort_keys=True) + "\n"
+    if rec.get("scratch_identity"):
+        # Rebuilding arguments at launch would depend on the launcher's
+        # current PATH, cache location and git configuration.
+        rec["codex_sandbox_sha256"] = hashlib.sha256(body.encode()).hexdigest()
     if path.exists():
         if path.read_text() == body:
             return path
@@ -4591,6 +4796,17 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
                           r'|shell_environment_policy\.set\.XDG_RUNTIME_DIR="/tmp/stj-[0-9a-f]{16}/run"')
 
 
+def _no_push_arg(arg: str) -> bool:
+    """Exactly what read_only_job.no_push_env gives, around an ssh _SANDBOX_ARG
+    admits. The rest of it can only take a push away, never run a command."""
+    from .read_only_job import NO_PUSH_ENV, no_push_env
+    key, _, value = arg.removeprefix("shell_environment_policy.set.").partition("=")
+    if key not in NO_PUSH_ENV or not arg.startswith("shell_environment_policy.set."):
+        return False
+    ssh = re.search(r"ssh -F /[A-Za-z0-9_./-]+", value)
+    return value in (json.dumps(NO_PUSH_ENV[key]), json.dumps(no_push_env(ssh and ssh[0])[key]))
+
+
 def codex_job_build_args() -> list:
     """Bound Rust build resources; explicit operator values win."""
     args = []
@@ -4604,7 +4820,7 @@ def codex_job_build_args() -> list:
     return args
 
 
-def codex_daemon_sandbox_args(name: str, home: Path) -> list:
+def codex_daemon_sandbox_args(name: str, home: Path, job_record=None) -> list:
     """The job's build defaults and recorded overrides; [] for other cards.
 
     Only an ephemeral card reads the file, and only the declared tool keys pass:
@@ -4616,16 +4832,27 @@ def codex_daemon_sandbox_args(name: str, home: Path) -> list:
     build_args = codex_job_build_args() + ["-c", "features.shell_snapshot=false",
                                          "-c", "features.shell_snapshot_v2=false"]
     path = Path(home) / CODEX_SANDBOX_FILE
+    alternate = job_record and job_record.get("scratch_identity")
     if not path.is_file() or path.is_symlink():
+        if alternate:
+            raise Refused(f"{path} is missing or unsafe for the recorded job sandbox")
         return build_args
     try:
-        data = json.loads(path.read_text())
+        body = path.read_bytes()
+        data = json.loads(body)
     except (OSError, ValueError):
         raise Refused(f"{path} is unreadable; refusing to guess the job sandbox") from None
+    from . import job_tmp
     args = data.get("args") if isinstance(data, dict) else None
-    if (data.get("name") != name or not isinstance(args, list) or len(args) % 2
+    if alternate:
+        if (job_record.get("name") != name
+                or hashlib.sha256(body).hexdigest() != job_record.get("codex_sandbox_sha256")):
+            raise Refused(f"{path} differs from the recorded job sandbox")
+    if (not isinstance(data, dict) or data.get("name") != name or not isinstance(args, list) or len(args) % 2
             or any(args[i] != "-c" or not isinstance(args[i + 1], str)
-                   or not _SANDBOX_ARG.fullmatch(args[i + 1]) for i in range(0, len(args), 2))):
+                   or not (_SANDBOX_ARG.fullmatch(args[i + 1]) or _no_push_arg(args[i + 1])
+                           or job_tmp.sandbox_arg(args[i + 1], args, job_record))
+                   for i in range(0, len(args), 2))):
         raise Refused(f"{path} is not an st job sandbox; refusing to launch with it")
     return build_args + args
 
@@ -5263,6 +5490,9 @@ The controller posts the verdict. Landing uses the native forge helper, which in
             job_prompt += """
 For a repaired pull request, use st agent spawn --read pr-delta --read-id <OLD_SHA>..<NEW_SHA>
 with full commit IDs. Inspect the files, patch, incoming main commits and merge resolutions.
+Files unchanged from main are intentionally omitted. This is complete evidence and no reason for BLOCKED.
+If output is cut, append :1 to the read ID, then read every numbered part through the displayed total.
+Restart if the main SHA changes between parts.
 Use st agent spawn --read pr-status to check the hold label. A red hold-gate alone while held
 and checks still running are no reason for BLOCKED. Report them and give a review verdict.
 Other failures still count. Never lift a hold."""
@@ -6445,6 +6675,9 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 if evidence is not None:
                     rec['terminal_reconciliation'] = evidence
             from .job_item_status import request_settle
+            if rec.get("board_binding_intent"):
+                from .publication_binding import recover
+                recover(root, rec)
             request_settle(rec)
             write(root, rec)
     return rec
@@ -6515,8 +6748,12 @@ def wake_text(rec: dict) -> str:
     The summary is the job agent's own words (for a review job, shaped by the
     PR it read); the wake is signed by st, so it must hold only what st wrote.
     The full summary stays in the linked evidence item, unsigned."""
-    return (f"{report_head(rec)} for {rec['item']}. Read the result in your "
-            f"stop events or on the item comment.")
+    from .job_evidence import requires_alert_evidence
+    receipt = rec.get("report_evidence") or {}
+    pointer = f"{report_head(rec)} for {rec['item']}."
+    if receipt.get("item") and (receipt.get("state") == "posted" or not requires_alert_evidence(rec)):
+        return f"{pointer} Read the result on evidence item {receipt['item']}."
+    return f"{pointer} Read the result on the item."
 
 
 #: Crew roles whose own job's result goes back to them, not to the
@@ -6642,8 +6879,20 @@ def queued_by_crew(rec: dict, card_of, is_up) -> bool:
     return card_of(spawner).role not in JOB_MANAGERS
 
 
+def failure_recipient(name, card_of, administrator):
+    """A paused agent cannot act on a lost job. Keep its supervisor informed."""
+    try:
+        lead = card_of(name).reports_to
+        card = card_of(lead) if lead else None
+        if card and card.role in JOB_MANAGERS and not getattr(card, "retired", None):
+            return lead
+    except Exception:  # An unreadable roster must not swallow a failure.
+        pass
+    return administrator
+
+
 def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
-           wake=None, assignee_of=None) -> list[str]:
+           wake=None, assignee_of=None, paused=(), legacy=False) -> list[str]:
     """Tell whoever is waiting on the job (result_recipient) and the item. Each
     leg is best-effort and named when it fails: one lost leg must not hide the
     other, and none may block teardown (an agent that cannot report must still
@@ -6675,8 +6924,19 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     from .job_evidence import AUTHOR_WARNING, authorship_failure
     if authorship_failure(rec) and AUTHOR_WARNING not in text[:600]:
         text = AUTHOR_WARNING + " " + text
+    spawner = rec.get("spawned_by")
+    # A paused requester may have no pane until its next turn.
+    if paused:
+        live = is_up
+
+        def is_up(card):
+            return card.name in paused or (live is not None and live(card))
+
     route = lifecycle_route(rec)
-    if route is not None and queued_by_crew(rec, card_of, is_up):
+    failed = (rec.get("result") or {}).get("verdict") == "failed"
+    if failed and spawner in paused:
+        route = TO_LEAD
+    elif route is not None and queued_by_crew(rec, card_of, is_up):
         route = TO_LEAD     # result_recipient below names the spawner
     if route == LIFECYCLE:
         # The item comment (or the posted evidence item) and the ledger are the
@@ -6716,22 +6976,39 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         except Exception:  # Missing crew information falls back to the job's supervisor.
             to = rec["administrator"]
         why = "review cap reached, lead intervention required"
+    escalation = failed and (spawner in paused or to in paused)
+    if escalation:
+        origin = spawner if spawner in paused else to
+        to = failure_recipient(origin, card_of, rec["administrator"])
+        why = f"{origin} paused, job failed"
     detail = (f"({why}) " if why else "") + text
     if rec.get("report_evidence") and len(detail) > 600:
         # The routing note is optional. The evidence ID at the end is essential.
         detail = text
+    event = None
     try:
-        persist_event(to=to, frm=rec["name"], reason=RESULT_REASON,
-                      rose=bool(why), item=rec["item"], item_status=None,
-                      detail=detail[:600], key=f"ephemeral:{rec['name']}:result")
+        event = persist_event(to=to, frm=rec["name"], reason=RESULT_REASON,
+                              rose=bool(why), item=rec["item"], item_status=None,
+                              detail=detail[:600], key=f"ephemeral:{rec['name']}:result")
     except Exception as exc:  # noqa: BLE001
         problems.append(f"result event for {to} NOT written ({type(exc).__name__})")
-    if wake is not None and to != rec["administrator"]:
+    if wake is not None and to not in paused and (escalation or to != rec["administrator"]):
+        from .events import ALREADY_DELIVERED, FilesEvents
+        store = getattr(persist_event, "__self__", None)
         try:
-            woke = wake(to, wake_text(rec))
+            def send():
+                return wake(to, wake_text(rec))
+
+            # A keyed retry can return the first recipient's event. A wake
+            # elsewhere is never proof that the original recipient heard it.
+            if (not legacy and isinstance(store, FilesEvents) and event is not None
+                    and event.to == to and event.frm == rec["name"]
+                    and event.reason == RESULT_REASON and event.item == rec["item"]):
+                woke = ALREADY_DELIVERED if event.delivered else store.deliver_once(event, send)
+            else:
+                woke = send()
         except Exception as exc:  # noqa: BLE001
-            woke = False
-            problems.append(f"live wake of spawner {to} NOT delivered ({type(exc).__name__})")
+            problems.append(f"live wake of spawner {to} UNKNOWN ({type(exc).__name__})")
         else:
             if woke is None:
                 # The keys went in but the submit was not confirmed: the text
@@ -6740,7 +7017,7 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
                 problems.append(f"live wake of spawner {to} UNVERIFIED (typed, "
                                 "submit not confirmed; not resent); the durable "
                                 "event is pending")
-            elif not woke:
+            elif woke is not True and woke is not _SKIPPED and woke is not ALREADY_DELIVERED:
                 problems.append(f"live wake of spawner {to} NOT delivered; "
                                 "the durable event is pending")
     try:
@@ -6920,6 +7197,23 @@ def _publish_stranded_triage(rec, *, git, gh):
             "remote SHA verified")
 
 
+@contextmanager
+def publication_request(root, current, policy):
+    """Use the same credential scope for a late comment as for publication."""
+    from .forge_lifecycle import api
+    from .pr_preflight import github
+    from .credentials import delivery_environment
+    from .job_forgejo_auth import environment
+    env = environment(root, current, environ={**os.environ, **policy.env})
+    # Explicit delivery supersedes legacy resolution, as at launch.
+    if any('jobs' in row['to'] and row['name'] in
+           {'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}
+           for row in policy.credentials):
+        env.pop('SHANTY_FORGE_AUTH_ERROR', None)
+    with delivery_environment(root, 'jobs', environ=env) as delivered:
+        yield api(current, github, environ=delivered)
+
+
 def record_publication(root, name, receipt, workspace):
     """Diagnostic receipt, fenced to this live job's repository and checkout."""
     with lock(root):
@@ -6929,6 +7223,9 @@ def record_publication(root, name, receipt, workspace):
                 or not _SHA.fullmatch(receipt.get("head") or "")
                 or receipt.get("verified") is not True):
             raise Refused("publication receipt is not bound to a live source-job checkout")
+        if receipt.get("hold_missing") is True and receipt.get("pr"):
+            # The job may signal a missed write, never supply its public body.
+            rec["hold_retry"] = {"pr": receipt["pr"], "through": time.time()}
         rec["publication"] = receipt
         rec.pop("publication_refusal", None)
         write(root, rec)
@@ -7189,6 +7486,9 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     # Workspace stashes preserve source, not unrelated database/test scratch.
     # The job has ended; TMPDIR retains its own identity checks and receipt.
     out['tmpdir_teardown'] = remove_job_tmpdir(rec)
+    if rec.get("scratch_identity"):
+        from . import job_tmp
+        out["scratch_teardown"] = job_tmp.remove(rec)
     # Exact external owner declarations also apply to scratch-only jobs.
     from . import event_cleanup
     try:
@@ -7197,6 +7497,24 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         out['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
     return out
+
+
+def _stop_left_over(root, name: str, snapshot: dict) -> None:
+    """Stop what the ended job left in its scope, and say so in its record.
+
+    Written at once and appended, not merged at the commit: a teardown that dies
+    in between is run again, and by then there is nothing left to report."""
+    from . import job_scope
+    late = reporter(root, name)
+    receipt = job_scope.stop_left_over(snapshot, reporter=lambda: reporter(root, name))
+    if late is not None:
+        receipt["reporter"] = dict(late, reason=f"still reporting {REPORT_WAIT_S} s after "
+                                                "the result; left running")
+    with lock(root):
+        current = read(root, name)
+        if current is not None:
+            current.setdefault("scope_stops", []).append(receipt)
+            write(root, current)
 
 
 def _usage_ticket(rec):
@@ -7226,7 +7544,7 @@ def _usage_ticket(rec):
         ticket["account"] = rec["account"]
     for key in ("request_id", "recruit", "main_red_event", "external_thread", "merge_queue_failure",
                 "preflight_overrides", "preflight_override_by", "task_brief",
-                "read_only", "no_pr", "hold", "automatic_pr", "auto_harness", "raised"):
+                "read_only", "no_pr", "hold", "hold_details", "automatic_pr", "auto_harness", "raised"):
         if rec.get(key):
             ticket[key] = rec[key]
     for key in ("despite_live", "despite_blocker"):
@@ -7239,6 +7557,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
              requeue: dict | None = None, session_exists=None) -> dict:
     """Card first, then pane, then worktree. In that order so a tend pass that
     lands mid-teardown finds no card for the dead pane and cannot respawn it."""
+    from . import job_caller
+    job_caller.require(root, f"tear down {name}", owner=name)
     rec = read(root, name)
     if rec is None:
         raise Refused(f"no ledger entry for {name}")
@@ -7260,6 +7580,11 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             write(root, rec)
     elif rec.get("state") == ENDING and not rec.get("result"):
         requeue = rec.get("requeue_ticket")
+    if requeue is None:
+        # Before the card, the pane and the scope: a report needs all three.
+        _await_report(root, rec)
+        if _pane_at_risk(root, name):
+            raise Refused("reporter separation unproven; teardown deferred")
     if 'uid_binding' in rec:
         from . import job_launch
         # No pane/tree observation can establish termination of a separate UID.
@@ -7309,6 +7634,11 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if snapshot.get("state") in (LAUNCHING, LIVE):
                 snapshot["state"] = ENDING
                 write(root, snapshot)
+        # Before disposal: a process left in the worktree also keeps the worktree.
+        # Never for a job that is already DONE. The pass that finished it goes on
+        # to drain the queue from inside this same scope, and that is no leftover.
+        if snapshot["state"] == ENDING and requeue is None:
+            _stop_left_over(root, name, snapshot)
         if "terminal_scope" in snapshot:
             from .terminal_verification import finalize, verify
             if snapshot["state"] == DONE:
@@ -7342,6 +7672,9 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             (ledger_dir(root) / f".run-{name}.lock").unlink()
         except OSError:
             pass
+        # Left by a report that was killed. One that still runs removes its own.
+        if reporter(root, name) is None:
+            (ledger_dir(root) / _reporter_file(name)).unlink(missing_ok=True)
         # Commit: merge the results into a fresh read, so a field another writer
         # set meanwhile (a recorded result, a delivery) is kept.
         with lock(root):
@@ -7396,10 +7729,15 @@ def claim_wake(root, name: str, now: float) -> bool:
     return True
 
 
+# A previous claim proves only an attempt. Treating it as True on replay
+# would discard the fallback after an unconfirmed send or a crash.
+_SKIPPED = object()
+
+
 def _wake_once(root, name: str, wake):
     def once(to, text):
         if not claim_wake(root, name, time.time()):
-            return True           # already woken by the first ending; not a fault
+            return _SKIPPED
         return wake(to, text)
     return once
 
@@ -7458,25 +7796,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                 summary = (summary + '\n' + read_only_job.ending(root, current)).strip()
         elif (current and current.get('result') is None and policy.ephemeral.task_publish_first
                 and current.get('job') == 'task' and current.get('workspace')):
-            from contextlib import contextmanager
-
-            from .forge_lifecycle import api
-            from .pr_preflight import github
-            @contextmanager
             def request():
-                from .credentials import delivery_environment
-                from .job_forgejo_auth import environment
-                env = environment(root, current, environ={**os.environ, **policy.env})
-                # Explicit delivery supersedes legacy resolution, as at launch.
-                if any('jobs' in row['to'] and row['name'] in
-                       {'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}
-                       for row in policy.credentials):
-                    env.pop('SHANTY_FORGE_AUTH_ERROR', None)
-                with delivery_environment(root, 'jobs', environ=env) as delivered:
-                    yield api(current, github, environ=delivered)
+                return publication_request(root, current, policy)
             try:
                 if note := task_checkpoint.preserve(root, current, api_context=request,
                                                      publication_items=policy.ephemeral.publication_items,
+                                                     board_binding=policy.ephemeral.board_binding,
                                                      verdict=verdict, summary=summary):
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
@@ -7485,8 +7810,14 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             if verdict == 'done' and held.get('set') is False:
                 # First, so that a shortened summary still says why.
                 from . import pr_hold
-                verdict = 'blocked'
-                summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
+                ending = current['end_publication']
+                if (current.get('forge') == 'forgejo' and ending.get('state') == 'published'
+                        and ending.get('final') is True and ending.get('pr') and held.get('draft') is True):
+                    if held.get('controller') != 'queued':
+                        summary = f"hold missing on PR #{ending['pr']}, still a draft\n" + summary
+                else:
+                    verdict = 'blocked'
+                    summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
         if current and not current.get("result"):
             group = current.get("bound_haul") or {}
             if (group.get("started") or group.get("start_pending")) and not group.get("ending"):
@@ -7524,9 +7855,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             # A repeat ending must still name the first write's recorded cause.
             cause = (rec.get('report_evidence') or {}).get('error') or failure_class(error)
             evidence_problems.append(f"report evidence UNKNOWN ({cause}); inspect before retrying")
-    problems = group_problems + evidence_problems + notify(rec, persist_event=persist_event, comment=comment,
-                      card_of=card_of, is_up=is_up, wake=wake,
-                      assignee_of=assignee_of)
+    from .config import load_or_default
+    cfg, _ = load_or_default(root)
+    problems = group_problems + evidence_problems + notify(
+        rec, persist_event=persist_event, comment=comment, card_of=card_of,
+        is_up=is_up, wake=wake, assignee_of=assignee_of,
+        paused=cfg.ephemeral.paused_agents, legacy=cfg.ephemeral.legacy_job_wakes)
     if create_evidence is None:
         from .job_evidence import requires_alert_evidence
         if requires_alert_evidence(rec):
@@ -7658,7 +7992,8 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     PRESSURE_HEADROOM_GB every ended tree is a candidate, trees on the pressured
     filesystem first, until space is back or PRESSURE_BUDGET_S has passed.
     Returns one receipt per reaped job."""
-    from . import disk
+    from . import disk, job_caller
+    job_caller.require(root, "clean up ended jobs' trees")
     now = time.time() if now is None else now
     deadline = time.monotonic() + PRESSURE_BUDGET_S
     ended = sorted((r for r in records(root, ended=True)
@@ -7785,6 +8120,9 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     `prompting(pane)` says whether the pane waits on an approval prompt (True),
     does not (False) or cannot tell (None). A prompt seen on two ticks at least
     `prompt_wait_s` apart ends the job as blocked instead of idling to TTL."""
+    if not dry_run:
+        from . import job_caller
+        job_caller.require(root, "clean up jobs")
     from .ephemeral_worktrees import reap_worktrees
     from .sweep_rotation import measure
     with measure("orphan-trees", enabled=not dry_run):
@@ -7865,6 +8203,13 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                 out.append(f"{name}: release record invalid; slot and evidence retained")
             continue
         if rec["state"] == ENDING:
+            # Teardown would wait for it here, and hold up every other job's reap.
+            if left := report_wait(root, rec):
+                out.append(f"{name}: still reporting; teardown waits up to {left:.0f}s more")
+                continue
+            if _pane_at_risk(root, name):
+                out.append(f"{name}: reporter separation unproven; teardown deferred")
+                continue
             out.append(f"{name}: finishing interrupted teardown")
             if not dry_run:
                 if end(name, None, None) is False:

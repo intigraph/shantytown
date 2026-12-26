@@ -282,21 +282,28 @@ becomes UNKNOWN. With no active hold, a healthy clear detector keeps the aggrega
 clear even if a peer is UNKNOWN (including before its first probe). That peer
 remains UNKNOWN in diagnostics and per-reason metrics. The aggregate is UNKNOWN
 only when no detector supplies a healthy observation and at least one is unknown.
-`aegis_quiet_time_detector_active{reason="media"}` identifies
-the cause; `aegis_quiet_time_hold_active` is the combined launch-hold decision
+Every series starts with the deployment's `SHANTY_METRICS_PREFIX` (default
+`shantytown`, shown below), so existing alert rules keep their names when a
+deployment declares the prefix they already use.
+`shantytown_quiet_time_detector_active{reason="media"}` identifies
+the cause; `shantytown_quiet_time_hold_active` is the combined launch-hold decision
 (full-effect detectors only). Per-reason
-`aegis_quiet_time_probe_enabled{reason}` shows whether each automatic detector is
+`shantytown_quiet_time_probe_enabled{reason}` shows whether each automatic detector is
 enabled. Disabled detectors remain visible as zero and omit their probe-health
 and timestamp series; OFF is not a failed observation. For enabled detectors,
-`aegis_quiet_time_probe_ok` and `aegis_quiet_time_probe_timestamp_seconds` expose
+`shantytown_quiet_time_probe_ok` and `shantytown_quiet_time_probe_timestamp_seconds` expose
 unavailable or stale evidence, including UNKNOWN before the first read. Alert on
 failed, stale or missing observations only for enabled reasons. A manual hold
 remains visible independently of automatic enablement. Existing gaming metrics
 still describe gaming only.
 
 Scheduled probes deliver operational hold/lift transitions to live crew panes,
-separately from routine budget advice. Failed pane deliveries to crew remain
-pending. An ephemeral job's notice settles instead, with a receipt in the
+separately from routine budget advice. Crew receive an aggregate UNKNOWN notice
+on the third consecutive UNKNOWN probe. A shorter outage and its recovery
+send no crew notices. Status, metrics, administrator warnings and admission
+checks still reflect the first sample. Each sweep stops starting deliveries
+after 30 seconds. The current push finishes and remaining recipients stay
+pending for the next probe. Failed deliveries move behind other recipients. An ephemeral job's notice settles instead, with a receipt in the
 delivery ledger. If the job has ended, the notice is dropped (`recipient-ended`).
 If the job is live but has no card, it gets one try at its `st-<name>` pane
 (`delivered-pane`); when that fails, the notice is skipped (`skipped-no-card`).
@@ -314,9 +321,9 @@ heavy work) while any hold, throttle or builds-only hold is active. An unreadabl
 builds-only detector degrades to not watching. If its last good observation was
 active or ending, builds remain held until `lift_delay` has elapsed since that
 observation. UNKNOWN alone does not hold builds; full-effect gaming is unchanged. The separate
-gauge `aegis_quiet_time_build_hold_active` carries that same decision for an external
+gauge `shantytown_quiet_time_build_hold_active` carries that same decision for an external
 build policy (Yupana). It is its own metric, not an `effect` label on
-`aegis_quiet_time_hold_active`, so existing rules on the launch-hold series do not
+`shantytown_quiet_time_hold_active`, so existing rules on the launch-hold series do not
 start matching film playback. A builds-only hold leaves crew CPU limits unchanged.
 Steam shader compilation without a game still throttles crew CPU and defers
 heavy builds under either effect. A builds-only hold

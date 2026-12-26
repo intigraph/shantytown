@@ -177,6 +177,11 @@ def keep_reason(root, rec: dict, now: float) -> str | None:
     outbox = rec.get("terminal_reconciliation")
     if isinstance(outbox, dict) and outbox.get("state") in ("pending", "unknown") and enabled(root):
         return "terminal reconciliation pending"
+    held = (rec.get("end_publication") or {}).get("hold") or {}
+    if held.get("pending"):
+        return "hold comment pending"
+    if held.get("controller") in ("queued", "posting") or held.get("notice_pending"):
+        return "controller hold pending"
     from .job_item_status import open_step
     if open_step(rec):
         # The tick retries item status writes from the hot directory only.

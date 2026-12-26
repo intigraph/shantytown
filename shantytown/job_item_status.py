@@ -18,6 +18,10 @@ The item changes only while it carries this job's own claim, read from the item 
 not from the ledger. A job once closed an item that a person had taken over during
 the run, and a claim that never landed looked like nobody had taken it. Whoever
 else has the item, the job writes its result as a comment and changes nothing.
+
+A merge closed items whose own job had said that something was missing: the word was
+only in a comment, and what closes an item on a merge reads labels. With `part_label`
+set, st reserves that label for explicit reports of unfinished work.
 """
 from __future__ import annotations
 
@@ -28,7 +32,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-from . import ephemeral as eph
+from . import config, ephemeral as eph
 from .item_status import REVIEW_WAITS
 
 COMPLETES, WAITS, PART = "completes", "waits-for-merge", "part"
@@ -114,16 +118,25 @@ def request_settle(rec) -> None:
     """Called in the ledger commit that records the job's first result.
 
     A launch that never became live claimed nothing, so it has nothing to settle."""
+    if rec.get("board_binding"):
+        rec.setdefault("item_status", {})["binding"] = {"state": "pending"}
     if applies(rec) and (rec.get("item_status") or rec["result"]["cause"] == "report"):
         rec.setdefault("item_status", {})["settle"] = {"state": "pending"}
 
 
-def open_step(rec):
-    """The request still to be written, or None. An ending replaces a late claim."""
+def pending_steps(rec):
+    """An ending replaces a late claim. The result notes can land independently."""
     box = rec.get("item_status") or {}
-    if "settle" in box:
-        return "settle" if box["settle"]["state"] == "pending" else None
-    return "claim" if (box.get("claim") or {}).get("state") == "pending" else None
+    if (box.get("settle") or {}).get("state") == "pending":
+        yield "settle"
+    if (box.get("binding") or {}).get("state") == "pending":
+        yield "binding"
+    if "settle" not in box and (box.get("claim") or {}).get("state") == "pending":
+        yield "claim"
+
+
+def open_step(rec):
+    return next(pending_steps(rec), None)
 
 
 def owns(rec) -> bool:
@@ -143,11 +156,14 @@ def previous_owner(rec) -> str:
 
 def line(rec) -> str:
     """One `--list` line for a status write that has not landed, else ''."""
-    name = open_step(rec)
-    step = rec["item_status"][name] if name else {}
+    return "\n".join(filter(None, (_step_line(rec, name) for name in pending_steps(rec))))
+
+
+def _step_line(rec, name):
+    step = rec["item_status"][name]
     if not step.get("attempts"):
         return ""
-    what = "claim" if name == "claim" else "final status"
+    what = {"claim": "claim", "settle": "final status", "binding": "publication binding"}[name]
     return (f"{rec['name']:<20} item status of {rec['item']} NOT written ({what}): "
             f"{step.get('error', 'UNKNOWN')}; {step['attempts']} attempt(s), the next tick retries")
 
@@ -189,7 +205,7 @@ def stated(rec):
     if branch := eph.unmerged_branch(rec):
         return UNMERGED, (f"Not merged: branch {branch[0]}, head {branch[1]}, needs a pull request.\n"
                           "Whoever opens the pull request puts its address on the item (sd update "
-                          f"{rec['item']} --status in_review --external-ref URL); its merge closes the item.")
+                          f"{rec['item']} --status in_review --external-ref URL). Existing holds still apply.")
     ending, pr = rec.get("end_publication") or {}, pull_request(rec)
     # Commits that no pull request holds are neither complete nor waiting for one.
     if ending.get("state") not in (None, "no-work", "published"):
@@ -243,10 +259,12 @@ def marker(rec) -> str:
     return f"Written by st when task job {rec['name']} ended ({rec['result']['verdict']})."
 
 
-def decide(rec, row, *, heir="", busy=False):
+def decide(rec, row, *, heir="", busy=False, label=""):
     """The one write that settles this item, or None when there is nothing to write.
 
-    `busy`: another task job works on it. `heir`: the one that takes the claim over."""
+    `busy`: another task job works on it. `heir`: the one that takes the claim over.
+    `label`: what marks an item whose job said `part`; empty changes no label."""
+    from .ask_visibility import label_names
     status, assignee = row["status"], row.get("assignee") or ""
     mine = assignee == rec["name"]
     fields = {"assignee": heir or previous_owner(rec)} if mine else {}
@@ -286,6 +304,14 @@ def decide(rec, row, *, heir="", busy=False):
         fields["status"] = before(rec)["status"]
     if fields.get("status") == status:
         fields.pop("status")
+    if label:
+        present = label in label_names(row.get("labels"))
+        # A failed check can also yield PART. Only the job's own statement adds a label.
+        if (not present and rec["result"]["cause"] == "report"
+                and (rec.get("item_statement") or {}).get("outcome") == PART):
+            fields["add_labels"] = [label]
+        elif present and outcome in (COMPLETES, WAITS):
+            fields["remove_labels"] = [label]
     return dict(fields, comment=_comment(rec, first, ref), children=children)
 
 
@@ -435,7 +461,11 @@ def _settle(root, rec, tracker):
         # The comment commits with the change, so it proves an unanswered write.
         return "done", f"status {row['status']}"
     others = _others(root, rec)
-    change = decide(rec, row, heir=_heir(others), busy=bool(others))
+    # Read here and not at the launch: a retry must use the label that is set now.
+    # An unreadable optional setting must not strand the claim or change labels.
+    settings, error = config.load_or_default(root)
+    label = "" if error else settings.ephemeral.part_label
+    change = decide(rec, row, heir=_heir(others), busy=bool(others), label=label)
     if change is None:
         return "left", f"status {row['status']} kept"
     children, comment = change.pop("children", ()), change.pop("comment")
@@ -444,6 +474,48 @@ def _settle(root, rec, tracker):
     if comment and not _landed(rec, after) or after.get("assignee") == rec["name"]:
         raise RuntimeError("item status readback unproven")
     return "done", f"status {after['status']}"
+
+
+def _binding(root, rec, tracker):
+    from .publication_binding import board_notes
+
+    settings, error = config.load_or_default(root)
+    if error:
+        raise RuntimeError("binding configuration UNKNOWN")
+    if not settings.ephemeral.board_binding:
+        return "left", "board binding disabled"
+    document = rec["board_binding"]
+    if rec.get("bound_haul"):
+        item = next((member.get("result_child") for member in rec["bound_haul"]["members"]
+                     if member["id"] == document["items"][0]), None)
+        if not item:
+            # Enabling midway cannot retroactively capture a member's receipt.
+            return "left", "no result child recorded for first completed haul member"
+    else:
+        receipt = rec.get("report_evidence") or {}
+        item = receipt.get("item") if receipt.get("kind") == "child" else None
+    if not isinstance(item, str) or not item or item == rec["item"] or item in document["items"]:
+        raise RuntimeError("result child UNKNOWN")
+    notes = board_notes(document)
+
+    def observed():
+        row = _read(tracker, item)
+        if (row.get("id") != item or row.get("status") != "closed"
+                or row.get("created_by") != rec["name"] or document["publisher_job"] != rec["name"]
+                or row.get("title") != f"Ephemeral run result: {rec['name']}"):
+            raise RuntimeError("closed publisher result unproven")
+        return row
+
+    row = observed()
+    if row.get("notes") in (None, ""):
+        revision = row["revision"]
+        if type(revision) is not int or revision < 1:
+            raise RuntimeError("result revision unproven")
+        tracker.update(item, notes=notes, if_revision=revision)
+        row = observed()
+    if row.get("notes") != notes:
+        raise RuntimeError("publication notes differ")
+    return "done", "publication binding verified"
 
 
 def _cause(error):
@@ -463,27 +535,32 @@ def attempt(root, name, tracker_of, *, acting=None, timeout=None, now=None, row=
     try:
         with eph.run_lock(root, name):
             rec = eph.read(root, name)
-            if rec is None or (kind := open_step(rec)) is None:
+            if rec is None or not open_step(rec):
                 return ""
-            step = dict(rec["item_status"][kind])
-            step["attempts"] = step.get("attempts", 0) + 1
-            step["attempted_at"] = time.time() if now is None else now
-            try:
-                tracker = tracker_of()
-                if not getattr(tracker, "_supports_closed_children", False):
-                    # No revision guard or no children: st cannot do this safely there.
-                    state, reason = "unsupported", "tracker cannot make a guarded status change"
-                else:
-                    if timeout and isinstance(getattr(tracker, "timeout", None), (int, float)):
-                        tracker.timeout = min(timeout, tracker.timeout)
-                    with acting(tracker, name) if acting else contextlib.nullcontext():
-                        state, reason = (_claim(root, rec, tracker, step, row) if kind == "claim"
-                                         else _settle(root, rec, tracker))
-                step.update(state=state, reason=reason)
-                step.pop("error", None)
-            except Exception as error:  # noqa: BLE001 - kept, shown and retried
-                step["error"] = _cause(error)
-            rec = _save(root, name, kind, step)
+            for kind in pending_steps(rec):
+                step = dict(rec["item_status"][kind])
+                step["attempts"] = step.get("attempts", 0) + 1
+                step["attempted_at"] = time.time() if now is None else now
+                try:
+                    tracker = tracker_of()
+                    if kind != "binding" and not getattr(tracker, "_supports_closed_children", False):
+                        # No revision guard or no children: st cannot do this safely there.
+                        state, reason = "unsupported", "tracker cannot make a guarded status change"
+                    else:
+                        if timeout and isinstance(getattr(tracker, "timeout", None), (int, float)):
+                            tracker.timeout = min(timeout, tracker.timeout)
+                        with acting(tracker, name) if acting else contextlib.nullcontext():
+                            if kind == "binding":
+                                state, reason = _binding(root, rec, tracker)
+                            elif kind == "claim":
+                                state, reason = _claim(root, rec, tracker, step, row)
+                            else:
+                                state, reason = _settle(root, rec, tracker)
+                    step.update(state=state, reason=reason)
+                    step.pop("error", None)
+                except Exception as error:  # noqa: BLE001 - kept, shown and retried
+                    step["error"] = _cause(error)
+                rec = _save(root, name, kind, step)
             if rec["state"] == eph.DONE:
                 # Teardown removed this lock file; do not leave a new one behind.
                 (eph.ledger_dir(root) / f".run-{name}.lock").unlink(missing_ok=True)

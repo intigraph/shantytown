@@ -6,7 +6,7 @@ from pathlib import Path
 from . import ephemeral as eph, pr_preflight as preflight
 
 
-def _save(root, rec, *, publication_items=None):
+def _save(root, rec, *, publication_items=None, board_binding=False):
     with eph.lock(root):
         current = eph.read(root, rec['name'])
         if current is None:
@@ -14,11 +14,21 @@ def _save(root, rec, *, publication_items=None):
         for key in ('end_publication', 'publication', 'pr', 'publication_binding', 'branch_checkpoint'):
             if key in rec:
                 current[key] = rec[key]
+        # A restarted ending must earn its own snapshot even if an earlier
+        # checkpoint reached the forge before the process died.
+        current.pop('board_binding', None)
+        current.pop('board_binding_intent', None)
         eph.write(root, current)
         if publication_items is not None:
             from . import publication_binding
             try:
-                publication_binding.publish(root, current, publication_items)
+                document = publication_binding.publish(root, current, publication_items,
+                                                       board_binding=board_binding)
+                if board_binding and document:
+                    # Repairs replace the branch file. Retries need this publisher's snapshot.
+                    current.pop('board_binding_intent', None)
+                    current['board_binding'] = document
+                    eph.write(root, current)
             except (OSError, ValueError, eph.Refused, TypeError, AttributeError) as error:
                 # A failed private projection cannot undo a verified forge write.
                 return f'private publication binding UNKNOWN ({type(error).__name__})'
@@ -733,6 +743,13 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     reconcile_resumed_pr(rec, api)
     from . import pr_hold
     options = {'hold': True} if pr_hold.wanted(rec) else {}
+    if root and rec.get('forge') == 'forgejo':
+        from . import config
+        policy, _ = config.load_or_default(Path(root))
+        if policy.ephemeral.forge_review_token_ref:
+            options['queue_hold'] = True
+    if pr_hold.wanted(rec) and rec.get('hold_details'):
+        options['hold_details'] = rec['hold_details']
     try:
         result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
                                create=True, draft=as_draft, api=api, hold_paths=True, **options)
@@ -750,6 +767,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                                               forge=rec.get('forge', 'github'))
         if binding['head'] != head or binding['branch'] != branch:
             raise eph.Refused('draft publication read-back UNKNOWN')
+        if result.get('hold') and rec.get('forge') == 'forgejo':
+            result['hold']['draft'] = pr_hold.forgejo_draft(info)
     except Exception as error:
         if (result.get('hold') or {}).get('set') is False:
             error.needs_hold = True
@@ -760,7 +779,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': unverified_pr(number)}
         raise
     receipt = {**binding, 'verified': True, 'url': result['created']}
-    if options or result.get('hold'):
+    if pr_hold.wanted(rec) or result.get('hold'):
         receipt['hold'] = result.get('hold') or {'set': False, 'reason': 'no hold outcome'}
     if redacted:
         receipt['redacted'] = redacted
@@ -808,7 +827,8 @@ def _take_over_hold(root, rec):
         return f'hold takeover UNKNOWN ({type(error).__name__}); check the hold label after an approve'
 
 
-def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='', publication_items=None):
+def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
+             publication_items=None, board_binding=False):
     """One attempt per ending; a refusal remains evidence, never a retry route."""
     if rec.get('read_only'):
         return ''  # Not even the snapshot commit; ephemeral.finish records the ending.
@@ -868,7 +888,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
                 # Nothing is published, but the pull request must still wait.
                 with (api_context() if api_context else nullcontext(api)) as request:
                     outcome['hold'] = pr_hold.hold_existing(
-                        request, rec['repo'], pr, forge=rec.get('forge', 'github'))
+                        request, rec['repo'], pr, forge=rec.get('forge', 'github'),
+                        details=rec.get('hold_details'))
         else:
             if receipt.get('verified') and receipt.get('pr'):
                 rec['pr'] = receipt['pr']
@@ -910,7 +931,14 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             # Not `head`: readers of the ledger take that key as a pushed commit.
             outcome['local_head'] = head
         if pr_hold.wanted(rec) or getattr(error, 'needs_hold', False):
-            outcome['hold'] = {'set': False, 'reason': 'publication failed'}
+            outcome.setdefault('hold', {'set': False, 'reason': 'publication failed'})
+    retry = rec.get('hold_retry')
+    if retry and retry['pr'] == outcome.get('pr') and not (outcome.get('hold') or {}).get('comment_reason'):
+        from datetime import datetime, timezone
+        outcome['hold'] = {**outcome.get('hold', {'set': True}),
+                           'comment_reason': 'hold-v1 comment missing or unverified, retry pending',
+                           'pending': {'since': datetime.fromtimestamp(rec['spawned_at'], timezone.utc).isoformat(),
+                                       'through': datetime.fromtimestamp(retry['through'], timezone.utc).isoformat()}}
     if left:
         # Reported, never committed: provisioning's block is not the job's source.
         outcome['uncommitted'] = list(left)
@@ -921,7 +949,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
         outcome['checkpoint'] = dict(saved)
     rec['end_publication'] = outcome
     final = verdict == 'done' and outcome.get('final') is True and outcome['state'] == 'published'
-    warning = _save(root, rec, publication_items=(publication_items or {}) if final else None)
+    warning = _save(root, rec, publication_items=(publication_items or {}) if final else None,
+                    board_binding=board_binding)
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
     if outcome.get('branch_only'):

@@ -94,6 +94,12 @@ Every CLI command loads `[env]` after resolving its root. These values also reac
 child processes and readers that use the process environment directly. The CLI
 restores the caller's environment on return when invoked as a Python function.
 
+The governor's Pushgateway pushes, and the serial-landing metrics reader, authenticate as
+`ST_GOVERNOR_PUSHGATEWAY_USER` with the password read at push time from the absolute path in
+`ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE`. Neither has a built-in value: without the user the
+governor falls back to userinfo in the gateway URL, if any, and serial-landing admission is
+UNKNOWN (missing reader coordinates) rather than borrowing another install's account.
+
 Optional Desire Path metrics delivery uses the supported
 `DESIRE_PATH_METRICS_PUSHGATEWAY` and `DESIRE_PATH_METRICS_PASSWORD_FILE`
 pair in `[env]` (with the normal ambient fallback). Claude settings and both
@@ -175,7 +181,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_JOB_BROKER_MAX_TTL` | Maximum lifetime in positive whole seconds for broker jobs, subject to the controller ceiling. Set on spawn and queue drain controllers at or below `shuttle-signer serve --max-ttl`. Other signing modes ignore it. | `21600` |
 | `SHANTY_JOB_RUNS` | whether each ephemeral job is one Shuttle workflow run. With default settings, `shuttle` (default) starts a run at spawn, claims it on delivery and ends it on the report, signing with the administrator's EXISTING registered key (`--require-existing-keys`; no per-job key); `broker` uses a run-scoped capability via `SHUTTLE_SIGNER_SOCKET` and records locally verified transitions without administrator fallback; `none` records no run. A host with no `shuttle` on PATH records why on the ledger's `shuttle_run` and the job still runs. See docs/ephemeral-agents.md. | `shuttle` |
 | `SHANTY_RECORD_JOB_RUNS` | Off by default. Set to `1` on the finishing controller to [publish finished Shuttle runs](finished-job-runs.md) through Camayoc. Requires access to the signed run ledger and a `cy record workflow-run` version that accepts the jobs pack’s `st:` AgentTypes. An unconfirmed write logs a warning and job teardown continues. | unset |
-| `SHANTY_STALL_MIN` | minutes an idle worker may hold an in_progress item with zero pane/item/shell change before tend acts on the neglected anchor. At this threshold tend NUDGES the agent itself to close-or-release it (self-heal); the coordinator is only escalated to if that goes unanswered. Default 15 — ~30 consecutive unchanged 30s passes: far above prompt-render lag, far below the measured hours-long parked failure. The same threshold applies to LEADS: a lead idle on an in_progress item while holding ready work, unchanged for this long and not waiting on a live ephemeral job it spawned, raises one notice per stall episode to the administrator. Ready items are counted after the same governor admission the haul applies, and asks and decision/blocked-labelled anchors are excluded, so a lead whose held work is all parked raises nothing; neither does a lead stall with no ready work. Separately, every stop-time haul wake (worker or lead) now leads with `you hold N ready item(s): <ids>`, where N includes the item that stop claims. | `15` |
+| `SHANTY_STALL_MIN` | minutes an idle worker may hold an in_progress item with zero pane/item/shell change before tend acts on the neglected anchor. At this threshold tend NUDGES the agent itself to close-or-release it (self-heal); the coordinator is only escalated to if that goes unanswered. Default 15 — ~30 consecutive unchanged 30s passes: far above prompt-render lag, far below the measured hours-long parked failure. The same threshold applies to LEADS: a lead idle on an in_progress item while holding ready work, unchanged for this long and not waiting on a live ephemeral job it spawned, raises one notice per stall episode to the administrator. Both checks exclude items with open blocking dependencies, including ready work counted for a lead. Unreadable dependencies are logged when a notice is due and do not suppress it. Ready items are counted after the same governor admission the haul applies, and asks and decision/blocked-labelled anchors are excluded, so a lead whose held work is all parked raises nothing; neither does a lead stall with no ready work. Separately, every stop-time haul wake (worker or lead) now leads with `you hold N ready item(s): <ids>`, where N includes the item that stop claims. | `15` |
 | `SHANTY_STALL_ESCALATE_MIN` | minutes a still-frozen anchor waits AFTER the self-heal nudge before tend escalates it to the coordinator. Default = `SHANTY_STALL_MIN`: the agent gets the same grace to act on the nudge that it got to be noticed. Any progress in the window re-arms the episode, so an agent that acts is never escalated; an anchor that `st work defer` refuses as an ask (by label, title or type), or any decision/blocked-labelled anchor, is never nudged or escalated at all. | `SHANTY_STALL_MIN` |
 | `SHANTY_GOVERNOR_WAKE` | **set by `st`, not by you** — the window name (`five_hour`\|`seven_day`) on the tend pass a governor reset-wake timer started. tend prints it when a tier is released, so the log says whether the crew came back via the one-shot wake or via the ordinary five-minute pass. Setting it by hand only mislabels a line; it changes no decision, because the timer never decides anything — it schedules a READING, and the reading releases the tier. Unset = an ordinary pass. | unset |
 | `SHANTY_DARK_AGENTS` | names (space/comma-separated) Rule Zero and tend must never count feedable — panes another orchestrator keeps respawning with this deployment's worker settings, which carry the stop-event wiring but route nothing here. The launch-stamp ownership gate excludes unstamped agents structurally; this list is the explicit override/belt for named ghosts. | the gastown-dark crew |
@@ -211,6 +217,8 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_QUEUE_REQUESTER` | The declared operator whose explicit "now" quote permits Now promotion. No name is embedded in the library. Absence refuses promotion; unreadable configuration refuses rather than falling back. | unset (UNKNOWN) |
 | `SHANTY_BACKLOG_PICKUP` | `1` enables graph-ranked worker pickup after the current anchor ends. Requires the reviewed `seeds_work_rank_v2` stored query and the matching installed v2 consumer; there is no v1 fallback. Unknown query/revision/admission or active background custody prevents pickup. See [pickup gates](cli-dispatch.md#graph-ranked-pickup-after-an-anchor-ends). | unset (off) |
 | `SHANTY_BOARD_METRICS_QUERY` | Named query used by the fleet-owner ranking advisory for reconciled P0 created/closed counts across seven UTC calendar dates. Failed or incomplete coverage is UNKNOWN. | `seeds_board_metrics_v1` |
+| `SHANTY_METRICS_PREFIX` | the first word of every Prometheus series st writes (quiet-time, gaming and ephemeral storage textfiles). Alert rules and dashboards are keyed on series names, so a deployment that already alerts on them declares its existing prefix. A value that is not a valid metric-name start falls back to the default. Falling back, unset or invalid, is said once per process on stderr by the commands that write those textfiles, and as the `metrics prefix` row of `st ops doctor --deploy` (INCOMPLETE only when a declared value is unusable). | `shantytown` |
+| `SHANTY_FOREIGN_UNITS` | systemd user units of another launcher that supervises the same crew, whitespace- or comma-separated. `st fleet tend --install` refuses while one is active or enabled (masked units are ignored), and `--status` warns about it. | unset (no known competitor) |
 | `SHANTY_ONTO_CREW_CLASS` | the class local-name your graph uses for a crew member, resolved under `SHANTY_ONTO_NS`. Point st at your own vocabulary instead of adopting ours. | `CrewMember` |
 | `SHANTY_ONTO_REPORTS_PRED` | the predicate local-name for the supervisor edge. | `reports_to` |
 | `SHANTY_ONTO_STATUS_PRED` | the predicate local-name marking a non-live crew member (its ABSENCE means active, so a forgotten mark leaves a retiree visible rather than hiding a live agent). | `crewStatus` |
@@ -743,6 +751,16 @@ it. Allocation and the ledger write share the existing spawn admission lock.
 The full `eph-<job>-<name>` identity remains in panes, inbox senders and comments.
 Explicit controller-bound identities retain their assigned names.
 
+#### Job notifications
+
+Under `[ephemeral]`, `legacy_job_wakes = false` keeps successful queued starts
+quiet and counts confirmed live result delivery at the next stop.
+Set it to `true` to restore start messages and stop reminders after live delivery.
+`paused_agents = []` lists agents whose job results should wait for their
+next stop even when their pane is available. Failed jobs and dropped tickets
+go to their supervisor. This list is independent of automatic feed holds.
+See [job notifications](ephemeral-agents.md#the-spawn-queue).
+
 #### Plain names
 
 `[ephemeral] plain_names = true` names every new job `<word>-<6 hex>`, for example
@@ -792,8 +810,23 @@ Any job token is readable by the job: pair it with branch protection so it can o
 PRs without pushing the default branch. Configure and verify that protection before
 enabling the reference.
 
+To let the controller add labels to new Forgejo task drafts, set
+`forge_review_token_ref` and list each allowed repository under
+`[ephemeral.forge_hold_labels]`. The list defaults to empty. Each entry names
+`hold` first and optionally one more required repository label.
+
+```toml
+[ephemeral.forge_hold_labels]
+"example/project" = ["hold"]
+"example/library" = ["hold", "do-not-merge"]
+```
+
+With the controller credential configured, task endings queue new holds for
+the next reap pass. An unlisted repository gets no controller write. Without
+the credential, the existing job-token path remains in use.
+
 `[ephemeral] forge_review_token_ref` optionally names a second credential, the
-controller's own, for a review job's Forgejo verdict comment. It is unset by
+controller's own, for Forgejo review verdicts and new draft holds. It is unset by
 default, and then the review job posts the comment with its own token, as before.
 When it is set, a Forgejo review job posts nothing. The controller posts the
 comment with this credential and reads it back. For a verified verdict in the
@@ -854,6 +887,19 @@ directory is owner-only (0700) and new records and bindings use 0600. Repairs
 keep the original branch owner's item, even when the repair has a different
 item. The controller refuses unsafe records, including group-writable legacy
 files. It does not backfill historical bindings.
+
+Set `[ephemeral] board_binding = true` to share verified final GitHub
+publications with merge workers on other hosts. This defaults to `false`.
+The publisher's closed result child gets two lines in its otherwise empty
+notes, a search key such as `binding-v1 github:owner/repo#245;` followed by
+the same document as the local file in compact JSON. A bound haul uses one
+existing result child of its first completed item. The controller checks the creator and
+revision before updating notes. Failed writes appear in `st agent spawn --list`
+and retry on the normal tick. Turning the switch off also stops pending retries.
+Existing different notes are never replaced. After an interrupted checkpoint,
+the controller recovers the pending document only if the local file still
+matches it. If sharing was off when the first completed haul member reported,
+the controller records the missing receipt and skips sharing for that haul.
 
 To link additional items, set a private controller table before the DONE report.
 Each quoted key combines the repository and original item. The ordered list

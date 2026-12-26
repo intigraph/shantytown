@@ -371,6 +371,226 @@ def test_a_statement_needs_what_is_missing_and_a_known_word():
             jis.statement(*bad)
 
 
+# --- the label of unfinished work ---------------------------------------------
+
+LABEL = "work-left"
+PARTLY = {"outcome": "part", "missing": "the second host"}
+OTHER = "eph-task-0000bb"
+
+
+@pytest.fixture
+def labelled(tmp_path, board):
+    (tmp_path / "shantytown.toml").write_text(f'[ephemeral]\npart_label = "{LABEL}"\n')
+    put(board, labels=["lane:x"])
+    return board
+
+
+def job(root, board, name=NAME, verdict="done", cause="report", **kw):
+    """One whole job on the item; returns the item's labels after it."""
+    launch(root, name=name)
+    assert attempt(root, board, name) == ""
+    end(root, verdict, cause, name=name, **kw)
+    assert attempt(root, board, name) == ""
+    return row(board).get("labels")
+
+
+def test_part_adds_the_label_in_the_one_settling_write(tmp_path, labelled, monkeypatch):
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    end(tmp_path, said=PARTLY)
+    writes, real = [], FilesTracker.update
+    monkeypatch.setattr(FilesTracker, "update", lambda self, i, **f: writes.append(f) or real(self, i, **f))
+    assert attempt(tmp_path, labelled) == ""
+    write, = writes
+    assert write["add_labels"] == [LABEL] and write["status"] == "open" and write["transition_comment"]
+    assert row(labelled)["labels"] == ["lane:x", LABEL]
+    assert last(labelled).splitlines()[0] == "Not finished: the second host"
+
+
+@pytest.mark.parametrize("said, extra, status", [
+    (WAITS, PUBLISHED, "in_review"),
+    (COMPLETES, {}, "closed"),
+])
+def test_a_later_job_that_finishes_takes_the_label_off(tmp_path, labelled, said, extra, status):
+    assert job(tmp_path, labelled, said=PARTLY) == ["lane:x", LABEL]
+    assert job(tmp_path, labelled, OTHER, said=said, **extra) == ["lane:x"]
+    assert row(labelled)["status"] == status
+
+
+@pytest.mark.parametrize("said, extra", [(WAITS, PUBLISHED), (COMPLETES, {})])
+def test_finished_job_removes_only_the_reserved_label_without_history(tmp_path, labelled, said, extra, monkeypatch):
+    labelled.update("it-1", labels=["manual-review", LABEL])
+    launch(tmp_path)
+    assert attempt(tmp_path, labelled) == ""
+    end(tmp_path, said=said, **extra)
+    reads, real = [], jis.read_row
+    monkeypatch.setattr(jis, "read_row", lambda *a: reads.append(a) or real(*a))
+    assert attempt(tmp_path, labelled) == ""
+    assert len(reads) == 2  # The usual revision read and write verification.
+    assert row(labelled)["labels"] == ["manual-review"]
+
+
+@pytest.mark.parametrize("said", [COMPLETES, WAITS])
+@pytest.mark.parametrize("guard", [None, "child", "hold"])
+def test_a_pushed_branch_keeps_the_label(tmp_path, labelled, said, guard):
+    labels = job(tmp_path, labelled, said=PARTLY)
+    assert labels == ["lane:x", LABEL]
+    if guard == "child":
+        put(labelled, "it-2", parent="it-1")
+    elif guard == "hold":
+        labels = [*labels, "hold"]
+        labelled.update("it-1", labels=labels)
+    assert job(tmp_path, labelled, OTHER, said=said, end_publication=BRANCH) == labels
+    assert row(labelled)["status"] == "open"
+    assert last(labelled).startswith(NOT_MERGED)
+    assert "its merge closes" not in last(labelled)
+
+
+def test_unreadable_config_does_not_prevent_settlement(tmp_path, board):
+    put(board)
+    (tmp_path / "shantytown.toml").mkdir()
+    assert not job(tmp_path, board, said=PARTLY)
+    assert row(board)["status"] == "open"
+    assert last(board).startswith("Not finished: the second host")
+
+
+def test_two_unfinished_jobs_keep_one_label_that_st_can_still_take_off(tmp_path, labelled):
+    job(tmp_path, labelled, said=PARTLY)
+    assert job(tmp_path, labelled, OTHER, said=PARTLY) == ["lane:x", LABEL]
+    assert job(tmp_path, labelled, "eph-task-0000cc", said=COMPLETES) == ["lane:x"]
+
+
+@pytest.mark.parametrize("verdict, cause, said", [
+    ("done", "report", None), ("blocked", "report", None), ("failed", "died", None),
+    # Not the job's word that something is missing, only a ledger that does not agree.
+    ("blocked", "report", COMPLETES), ("done", "report", WAITS),
+])
+def test_an_ending_without_the_word_part_changes_no_label(tmp_path, labelled, verdict, cause, said):
+    assert job(tmp_path, labelled, verdict=verdict, cause=cause, said=said) == ["lane:x"]
+    job(tmp_path, labelled, OTHER, said=PARTLY)
+    assert job(tmp_path, labelled, "eph-task-0000cc", verdict, cause, said=said) == ["lane:x", LABEL]
+
+
+def test_a_completes_that_may_not_close_keeps_the_label(tmp_path, labelled):
+    job(tmp_path, labelled, said=PARTLY)
+    put(labelled, "it-2", parent="it-1")
+    assert job(tmp_path, labelled, OTHER, said=COMPLETES) == ["lane:x", LABEL]
+    assert "1 open child item" in last(labelled)
+
+
+@pytest.mark.parametrize("stored", ["hold, lane:x", ["hold", "lane:x"]])
+def test_part_preserves_a_hold_that_blocks_later_completion(tmp_path, labelled, stored):
+    labelled.update("it-1", labels=stored)
+    expected = ["hold", "lane:x", LABEL]
+    assert job(tmp_path, labelled, said=PARTLY) == expected
+    assert job(tmp_path, labelled, OTHER, said=COMPLETES) == expected
+    assert row(labelled)["status"] == "open"
+    assert "on hold or blocked" in last(labelled)
+
+
+@pytest.mark.parametrize("said, extra", [(WAITS, PUBLISHED), (COMPLETES, {})])
+def test_a_separate_hold_still_blocks_settlement(tmp_path, labelled, said, extra):
+    labelled.update("it-1", labels=["hold", LABEL])
+    assert job(tmp_path, labelled, said=said, **extra) == ["hold", LABEL]
+    assert row(labelled)["status"] == "open"
+    assert "on hold or blocked" in last(labelled)
+
+
+def test_a_refused_label_write_changes_nothing_is_listed_and_retried(tmp_path, labelled, monkeypatch):
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    end(tmp_path, said=PARTLY)
+    real, before = FilesTracker.update, row(labelled)
+
+    def update(self, item_id, **fields):
+        if fields.get("add_labels"):
+            raise RuntimeError("label refused")
+        return real(self, item_id, **fields)
+
+    with monkeypatch.context() as refused:
+        refused.setattr(FilesTracker, "update", update)
+        assert "label refused" in attempt(tmp_path, labelled)
+    assert row(labelled) == before
+    shown = "\n".join(eph.render(eph.records(tmp_path), NOW + 200))
+    assert "item status of it-1 NOT written (final status): RuntimeError: label refused" in shown
+    assert jis.retry(tmp_path, lambda: labelled, now=NOW + 1000) == []
+    assert (row(labelled)["status"], row(labelled)["labels"]) == ("open", ["lane:x", LABEL])
+    assert "NOT written" not in "\n".join(eph.render(eph.records(tmp_path), NOW + 200))
+
+
+def test_a_label_write_without_an_answer_is_read_back_not_repeated(tmp_path, labelled, monkeypatch):
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    end(tmp_path, said=PARTLY)
+    real = FilesTracker.update
+
+    def update(self, item_id, **fields):
+        real(self, item_id, **fields)
+        raise subprocess.TimeoutExpired(["sd"], 15)
+
+    with monkeypatch.context() as lost:
+        lost.setattr(FilesTracker, "update", update)
+        assert "NOT written" in attempt(tmp_path, labelled)
+    landed = row(labelled)
+    assert attempt(tmp_path, labelled) == "" and row(labelled) == landed
+    assert len(landed["comments"]) == 1
+    assert landed["labels"] == ["lane:x", LABEL]
+    assert job(tmp_path, labelled, OTHER, said=WAITS, **PUBLISHED) == ["lane:x"]
+
+
+@pytest.mark.parametrize("toml", ["", '[ephemeral]\npart_label = ""\n'])
+def test_without_the_key_no_label_changes_and_the_comment_is_as_before(tmp_path, labelled, toml):
+    job(tmp_path, labelled, said=PARTLY)                    # while the key was set
+    (tmp_path / "shantytown.toml").write_text(toml)
+    assert job(tmp_path, labelled, OTHER, said=COMPLETES) == ["lane:x", LABEL]
+    put(labelled, "it-3")
+    launch(tmp_path, name="eph-task-0000cc", item="it-3")
+    attempt(tmp_path, labelled, "eph-task-0000cc")
+    end(tmp_path, name="eph-task-0000cc", said=PARTLY)
+    attempt(tmp_path, labelled, "eph-task-0000cc")
+    assert "labels" not in row(labelled, "it-3")
+    assert last(labelled, "it-3") == ("Not finished: the second host\n"
+                                      + jis.marker(eph.read(tmp_path, "eph-task-0000cc")))
+
+
+@pytest.mark.parametrize("said, extra", [(PARTLY, {}), (WAITS, {"pr": 7})])
+def test_an_item_without_the_jobs_claim_keeps_its_labels(tmp_path, labelled, said, extra):
+    job(tmp_path, labelled, OTHER, said=PARTLY)
+    if said is PARTLY:
+        labelled.update("it-1", labels=["lane:x"])
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    labelled.update("it-1", assignee="lea")
+    unchanged(tmp_path, labelled, said=said, **extra)       # compares every other field
+
+
+def test_the_label_key_is_off_by_default_and_must_be_one_label(tmp_path):
+    def parse(table):
+        return config._ephemeral(tmp_path / "c.toml", table).part_label
+    assert parse({}) == "" and parse({"part_label": ""}) == "" and parse({"part_label": LABEL}) == LABEL
+    for bad in (1, None, "a,b", " a", "a\nb", "x" * 101):
+        with pytest.raises(config.ConfigError, match="part_label"):
+            parse({"part_label": bad})
+
+
+def test_seeds_sends_the_label_with_the_status_and_the_comment():
+    calls = []
+
+    class Fake(SdTracker):
+        def __init__(self):
+            self.quipu = None
+
+        def _bd_for(self, item, *args):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+    Fake().job_status("it-1", revision=3, comment="c", status="open", add_labels=["a"], remove_labels=["b"])
+    args, = calls
+    assert {"--status=open", "--if-revision=3", "--transition-comment=c",
+            "--add-label=a", "--remove-label=b"} <= set(args)
+    assert not any("labels" in arg for arg in args)
+
+
 # --- (c) never closed ---------------------------------------------------------
 
 @pytest.mark.parametrize("fields, why", [
@@ -721,3 +941,216 @@ def test_seeds_closes_and_releases_in_one_guarded_write(quipu):
     with pytest.raises(ValueError):
         close(None)
     assert len(calls) == 3
+
+
+def prepare_binding(root, board, monkeypatch, *, enabled=True, haul=False, fault=None):
+    from shantytown import bound_haul, job_evidence, task_checkpoint
+
+    (root / "shantytown.toml").write_text(f"[ephemeral]\nboard_binding = {str(enabled).lower()}\n")
+    monkeypatch.setattr(cli, "_tracker", lambda a: board)
+    create = cli._spawn_result_evidence(types.SimpleNamespace(root=root))
+    put(board)
+    launch(root)
+    attempt(root, board)
+    rec = eph.read(root, NAME)
+    rec.update(pr=245, publication=dict(repo="o/n", pr=245, branch=f"wt/{NAME}",
+                                        head="a" * 40, verified=True, final=True),
+               end_publication=dict(state="published", final=True, pr=245, head="a" * 40))
+    if haul:
+        rec["bound_haul"] = dict(members=[dict(id=i, outcome="done", summary="done")
+                                          for i in ("it-2", "it-3")])
+        for index, member in enumerate(rec["bound_haul"]["members"]):
+            if fault == "late":
+                (root / "shantytown.toml").write_text(
+                    f"[ephemeral]\nboard_binding = {str(index > 0).lower()}\n")
+            put(board, member["id"])
+            bound_haul.result(root, rec, member, create, lambda *_: None)
+    if fault == "review":
+        rec["job"] = "review"
+    elif fault == "refusal":
+        rec["publication_refusal"] = "refused"
+    elif fault == "interim":
+        rec["publication"]["final"] = False
+    elif fault == "forge":
+        rec["forge"] = "forgejo"
+    elif fault == "owner":
+        rec["publication"]["branch"] = "wt/eph-task-0000bb"
+    eph.write(root, rec)
+    if fault in ("interrupt", "repair", "changed_head", "missing"):
+        from shantytown import publication_binding
+
+        publish = publication_binding.publish
+
+        def interrupt(*args, **kwargs):
+            publish(*args, **kwargs)
+            raise SystemExit
+
+        with monkeypatch.context() as patch:
+            patch.setattr(publication_binding, "publish", interrupt)
+            with pytest.raises(SystemExit):
+                task_checkpoint._save(root, rec, publication_items={}, board_binding=enabled)
+        path = eph.ledger_dir(root) / (NAME + eph.BINDING_SUFFIX)
+        document = json.loads(path.read_text())
+        if fault == "repair":
+            document["publisher_job"] = "eph-task-0000bb"
+        if fault == "changed_head":
+            document["head"] = "b" * 40
+        if fault == "missing":
+            path.unlink()
+        elif fault != "interrupt":
+            eph._write_record(root, path, document)
+    else:
+        task_checkpoint._save(root, rec, publication_items={}, board_binding=enabled)
+    end(root, said=WAITS)
+    saved = job_evidence.deliver(root, NAME, create=create, comment=lambda *_: None)
+    if haul:
+        return saved["bound_haul"]["members"][0].get("result_child")
+    return saved["report_evidence"]["item"]
+
+
+@pytest.mark.parametrize("haul", [True, False])
+def test_board_binding_retry(tmp_path, board, monkeypatch, haul):
+    child = prepare_binding(tmp_path, board, monkeypatch, haul=haul)
+    path = eph.ledger_dir(tmp_path) / (NAME + eph.BINDING_SUFFIX)
+    expected = json.loads(path.read_text())
+    path.unlink()  # A later repair can replace the branch owner's copy.
+    writes = []
+    update = board.update
+
+    def refuse_once(item, **fields):
+        if "notes" in fields:
+            writes.append(fields)
+            if len(writes) == 1:
+                raise RuntimeError("refused")
+        update(item, **fields)
+
+    monkeypatch.setattr(board, "update", refuse_once)
+    assert "binding" in attempt(tmp_path, board)
+    assert not row(board, child).get("notes")
+    assert "binding" in jis.line(eph.read(tmp_path, NAME))
+    assert jis.retry(tmp_path, lambda: board) == []
+    observed = row(board, child)
+    assert observed["status"] == "closed" and observed["created_by"] == NAME
+    assert observed["parent"] == expected["items"][0]
+    if haul:
+        assert expected["items"] == ["it-2", "it-3"]
+        assert [p.stem for p in board.root.glob("*.json") if row(board, p.stem).get("notes")] == [child]
+    key, payload = observed["notes"].split("\n")
+    assert key == "binding-v1 github:o/n#245;" and "github:o/n#24;" not in key
+    assert json.loads(payload) == expected
+    assert len(writes) == 2 and writes[0] == writes[1]
+    assert attempt(tmp_path, board) == "" and len(writes) == 2
+
+
+@pytest.mark.parametrize("fault", ["off", "refusal", "interim", "forge", "owner", "review"])
+def test_board_binding_absent(tmp_path, board, monkeypatch, fault):
+    child = prepare_binding(tmp_path, board, monkeypatch, enabled=fault != "off", fault=fault)
+    assert attempt(tmp_path, board) == ""
+    assert not row(board, child).get("notes")
+    assert "binding" not in eph.read(tmp_path, NAME)["item_status"]
+
+
+def test_board_binding_example():
+    from shantytown.publication_binding import board_notes
+    document = dict(version=1, forge="github", repo="example/widget", pr=245,
+                    branch="wt/raptor-3f9a1c", head="a" * 40, owner_job="raptor-3f9a1c",
+                    publisher_job="raptor-3f9a1c", items=["demo-12"], verified=True, final=True)
+    key, payload = board_notes(document).split("\n")
+    assert key == "binding-v1 github:example/widget#245;"
+    assert json.loads(payload) == document
+    assert board_notes(dict(document, pr=24)).splitlines()[0] not in key
+
+
+def test_board_binding_lost_acknowledgement(tmp_path, board, monkeypatch):
+    child = prepare_binding(tmp_path, board, monkeypatch)
+    update = board.update
+
+    def lost(item, **fields):
+        update(item, **fields)
+        if "notes" in fields:
+            raise subprocess.TimeoutExpired("update", 2)
+
+    monkeypatch.setattr(board, "update", lost)
+    assert "TimeoutExpired" in attempt(tmp_path, board)
+    landed = row(board, child)
+    assert "binding-v1" in landed["notes"]
+    assert jis.retry(tmp_path, lambda: board) == []
+    assert row(board, child) == landed
+
+
+@pytest.mark.parametrize("change", [{"status": "open"}, {"created_by": "other"}, {"notes": "occupied"}])
+def test_board_binding_refuses_unsafe_child(tmp_path, board, monkeypatch, change):
+    child = prepare_binding(tmp_path, board, monkeypatch)
+    board.update(child, **change)
+    before = row(board, child)
+    assert "binding" in attempt(tmp_path, board)
+    assert row(board, child) == before
+    assert "publication binding" in "\n".join(eph.render([eph.read(tmp_path, NAME)], NOW))
+
+
+def test_board_binding_config(tmp_path):
+    assert not config._ephemeral(tmp_path, {}).board_binding
+    assert config._ephemeral(tmp_path, {"board_binding": True}).board_binding
+    with pytest.raises(config.ConfigError, match="board_binding"):
+        config._ephemeral(tmp_path, {"board_binding": "true"})
+
+
+def test_board_binding_rollback_stops_retry(tmp_path, board, monkeypatch):
+    child = prepare_binding(tmp_path, board, monkeypatch)
+    board.update(child, status="open")
+    assert "binding" in attempt(tmp_path, board)
+    board.update(child, status="closed")
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nboard_binding = false\n")
+    assert jis.retry(tmp_path, lambda: board) == []
+    assert not row(board, child).get("notes")
+    assert not jis.open_step(eph.read(tmp_path, NAME))
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_board_binding_at_report(tmp_path, board, monkeypatch, enabled):
+    from shantytown import task_checkpoint
+
+    put(board)
+    head = _source_job(tmp_path, board, monkeypatch, tmp_path)
+    rec = eph.read(tmp_path, NAME)
+    rec.pop("no_pr")
+    eph.write(tmp_path, rec)
+    if enabled:
+        (tmp_path / "shantytown.toml").write_text("[ephemeral]\nboard_binding = true\n")
+
+    def publish(job, sha, **kwargs):
+        assert sha == head and kwargs["verdict"] == "done"
+        return dict(repo=job["repo"], head=sha, branch=f"wt/{NAME}", pr=245, final=True, verified=True)
+
+    monkeypatch.setattr(task_checkpoint, "publish", publish)
+    assert _report_completes(tmp_path)["final"]
+    saved = eph.read(tmp_path, NAME)
+    child = row(board, saved["report_evidence"]["item"])
+    assert child["description"] == eph.report_text(saved)
+    if enabled:
+        assert child["notes"].startswith("binding-v1 github:o/n#245;\n")
+    else:
+        assert "notes" not in child and "board_binding" not in saved
+
+
+@pytest.mark.parametrize("fault", ["interrupt", "repair", "changed_head", "missing"])
+def test_board_binding_interrupted_checkpoint(tmp_path, board, monkeypatch, fault):
+    child = prepare_binding(tmp_path, board, monkeypatch, fault=fault)
+    assert attempt(tmp_path, board) == ""
+    notes = row(board, child).get("notes")
+    if fault == "interrupt":
+        path = eph.ledger_dir(tmp_path) / (NAME + eph.BINDING_SUFFIX)
+        assert notes and json.loads(notes.split("\n")[1]) == json.loads(path.read_text())
+    else:
+        assert not notes
+        assert "binding" not in eph.read(tmp_path, NAME)["item_status"]
+
+
+def test_board_binding_enabled_mid_haul(tmp_path, board, monkeypatch):
+    assert prepare_binding(tmp_path, board, monkeypatch, haul=True, fault="late") is None
+    assert attempt(tmp_path, board) == ""
+    saved = eph.read(tmp_path, NAME)
+    step = saved["item_status"]["binding"]
+    assert step["state"] == "left" and "first completed" in step["reason"]
+    assert not jis.open_step(saved)
+    assert not any(row(board, p.stem).get("notes") for p in board.root.glob("*.json"))

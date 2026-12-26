@@ -292,11 +292,17 @@ def mid_flight(screen: str) -> bool:
 # The first is the one that matters: it is printed exactly when the turn has
 # ENDED, which is the moment the whole tier currently books as "finished".
 _SHELLS_DONE = re.compile(r"(\d+)\s+shells?\s+still running")
-_SHELLS_LIVE = re.compile(r"·\s*(\d+)\s+shells?\s*·")
+#
+# When the background work is not only shells, the footer counts it as
+# "12 background tasks" instead. It is the same custody and it dies with the
+# process in the same way, so it is the same count: read as "no shells", an
+# unattended cycle would have replaced the process under twelve running tasks.
+_SHELLS_LIVE = re.compile(r"·\s*(\d+)\s+(?:shells?|background tasks?)\s*·")
 
 
 def running_shells(screen: str) -> int | None:
-    """How many background shells does this agent still own? None = NOT REPORTED.
+    """How many background shells (or tasks) does this agent still own?
+    None = NOT REPORTED.
 
     None IS NOT ZERO, and callers must not print it as "none running". A pane
     that is not showing the runtime's chrome (a bare shell, a scrolled view, a

@@ -81,7 +81,7 @@ st agent                      one agent
   spawn --run-apply  # inside an apply job only: its one recorded request, once
   spawn --clear-apply NAME --reason TEXT  # allow applies again on the group NAME left with an unknown outcome
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
-        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold] [--allow-root REASON]
+        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold [--hold-kind KIND --hold-reason SENTENCE --hold-until END]] [--allow-root REASON]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead
                               (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
@@ -196,6 +196,7 @@ st repo                       a shared project repo
   push <repo> [agent] --branch <destination>  push wt/<agent> to EVERY remote; requires explicit destination
   context <query>             what code should I be looking at? (bobbin)
   pr <owner/repo> --bead <id>  advisory overlap inventory; --create opens ready unless --draft
+  pr <owner/repo> --renew-hold N [--forge github|forgejo] [--dry-run]  explain a held PR
 st ops                        the installation
   hygiene [paths ...] [--roots] [--json]  inspect repository coverage and unpushed work
   doctor [--install]          what's installed, stale, missing (out-of-box)
@@ -493,6 +494,17 @@ session opens small and knows where to look rather than opening large. It is
 delivered exactly once: a brief that survived its own delivery would be re-read
 at every later session start, telling an agent to resume work it finished two
 sessions ago.
+
+**What a cycle does not resume.** An in-hand item whose Seeds gate has a recheck
+date in the future is not put back on the hook. The cycle dispatches the next
+eligible item instead, and the brief and the prompt both name the held item, who
+holds it and until when. The item, its gate and its checkpoint are not changed.
+The brief names a provisional choice. Dispatch checks the plate again, so a
+checkpoint that becomes due between reads can resume instead. If the gate state of the
+item that would resume cannot be read, the cycle reports it as UNKNOWN and submits
+a status prompt, not a dispatch. The gates come from the plate read the cycle
+already makes; a board read through the `sd` command line does not carry them, and
+keeps the earlier behaviour.
 
 Before accepting a self-cycle, optional Jev advice checks the checkpoint's exact
 next step, landed versus local work, and decisions made. Configure
@@ -1159,8 +1171,10 @@ priority; no setting is added to crew panes or shell profiles.
   The counting test models two consumers at 60 stops/hour: previously 120 inbox
   observations/hour, now 60 watermark requests/hour on unchanged snapshots.
   This is a synthetic rate, not a production measurement. Durable sends retain
-  their single SDK send; named acknowledgments retain exact ownership reads plus
-  the SDK mark-read call. Their internal server call budgets are unchanged.
+  their single SDK send. Acknowledging a message that the same command listed from
+  the native page is one `sd msg ack`, which checks recipient and unread state in
+  that update. Any other named ID, or an `sd` without that verb, retains the exact
+  ownership read plus the SDK mark-read call.
   The status-bar `--count` TTL cache remains separate.
 - Codex haul continuation backoff is keyed by anchor and item revision. During
   backoff, a lightweight revision probe replaces full active-item hydration.
@@ -1207,8 +1221,19 @@ identities through repository-scoped head-SHA lookup, bounded task pagination an
 fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
 On GitHub and Forgejo, attended reviewers can run
 `st agent spawn --read pr-delta --read-id OLD_SHA..NEW_SHA` with two full
-commit IDs. The controller returns a file list, incoming main commits, merge
-resolutions and the full two-tree patch within the 4 MiB diff limit. NEW must
+commit IDs. The file list and OLD-to-NEW patch omit paths whose content and
+mode in NEW match every merge base of main and NEW. The controller counts
+these omissions and names paths OLD changed against its own main merge bases
+that now match main. If a repair undoes an incoming change so OLD and NEW
+match, Files and Patch show the merge-base-to-NEW difference under
+`incoming change taken back`. The controller reports the incoming commit count and newest 20
+commits, and shows merge resolutions independently of the path filter.
+If the terminal cuts the output, append `:1` to the read ID and read through
+the last numbered part, restarting if the displayed main SHA changes.
+Each part contains up to 16,000 characters plus a header. The controller
+checks the heads on every request and can reuse the completed comparison
+from a bounded cache while the job, commits and head evidence still match.
+The complete comparison still has a 4 MiB limit. NEW must
 be the current pinned head or a head verified by an earlier review of this PR.
 OLD must be its ancestor or an earlier verified head, even after a force push.
 If main already contains NEW, the comparison returns UNKNOWN because the
@@ -1252,6 +1277,10 @@ three change-feed) before this field cache, and three watermark requests after i
 This local measurement excludes initialization and does not establish fleet-wide
 request rates or the one-hour acceptance target.
 
+
+A task launched with `--read-only` can inspect a red default branch or an item
+with a merged PR link without an override, including after a queue wait. A
+brief alone cannot select this mode. Omit `--pr` for a post-merge check.
 
 Ephemeral spawn readiness overrides accept a nonempty reason:
 `--despite-credential`, `--despite-publication`, `--despite-governor`,
