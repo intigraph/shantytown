@@ -1388,7 +1388,7 @@ def discard_busy(events, me: str, busy: set, candidates=None) -> list:
 
 def _stop_pool(root):
     """Return declaration and a launchable pool snapshot, without remote probes."""
-    from . import config, ephemeral, job_profiles
+    from . import config, ephemeral, harness, job_profiles
     if not root:
         return False, None
     cfg, error = config.load_or_default(root)
@@ -1399,7 +1399,8 @@ def _stop_pool(root):
     default = policy.harness_by_job.get("task", job_profiles.HARNESS["task"])
     balanced = ephemeral.BALANCE_HARNESSES
     lanes = balanced if default in balanced else (default,)
-    caps = {h: ephemeral.harness_cap(policy, h) for h in lanes}
+    known = {h.name for h in harness.all_harnesses()}
+    caps = {h: ephemeral.harness_cap(policy, h) for h in lanes if h in known}
     if (ephemeral.pool_refusal(state) or policy.max_agents <= 0
             or ephemeral.job_cap(policy, "task") == 0 or not any(caps.values())):
         return True, None
@@ -1410,8 +1411,9 @@ def _lane_decision(root, holder, item, pool):
     # A transaction may advance for unrelated items. Only this plate and the
     # pool (including pause/resume timestamps) should re-arm the suggestion.
     fields = {k: v for k, v in vars(item).items() if k != "tx"}
+    fields["labels"] = sorted(item.labels)
     snapshot = json.dumps([holder, fields, pool], sort_keys=True)
-    key = hashlib.sha256(holder.encode()).hexdigest()
+    key = hashlib.sha256(json.dumps([holder, item.id]).encode()).hexdigest()
     path = root / "stop-lanes" / (key + ".json")
     return path, hashlib.sha256(snapshot.encode()).hexdigest()
 
@@ -1423,7 +1425,7 @@ def _leave_on_lane(root, reg, me, holder, ident):
             raise ValueError("only the administrator can decide stop advice")
         item = _plate_reader(root, require_complete=True, owners=[holder])(holder)
         _, pool = _stop_pool(root)
-        if not item or item.id != ident or not pool:
+        if not item or item.id != ident or not pool or not workflow.job_item(item):
             raise ValueError("current plate or available pool does not match")
         path, stamp = _lane_decision(root, holder, item, pool)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1624,7 +1626,7 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     mode = argv[0] if argv else ""
-    if mode == "leave-on-lane" and len(argv) != 3:
+    if mode == "leave-on-lane" and (len(argv) != 3 or "--root" in argv):
         print("usage: python -m shantytown.stop_event leave-on-lane HOLDER ITEM", file=sys.stderr)
         return 2
     if mode not in ("send", "drain", "haul", "leave-on-lane"):

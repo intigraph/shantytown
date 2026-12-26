@@ -300,6 +300,7 @@ def test_haul_help_names_the_pool_route():
 
 
 @pytest.mark.parametrize("fields", [
+    {"title": "Standing role: release lead"},
     {"labels": ()}, {"labels": ("no-repo", "repo:org/app")},
     {"labels": ("repo:org/app", "standing-role")}, {"issue_type": "role"},
     {"labels": ("repo:org/app", "hold")}, {"labels": ("repo:org/app", "blocked:human")},
@@ -352,7 +353,10 @@ def test_stop_advice_tracks_decision_item_and_pool(tmp_path, capsys, monkeypatch
     assert stop_event._leave_on_lane(root, reg, "ana", "ana", "x") == 1
     assert stop_event._leave_on_lane(root, reg, "boss", "ana", "other") == 1
     drain(True)
-    assert stop_event._leave_on_lane(root, reg, "boss", "ana", "x") == 0
+    monkeypatch.setenv("SHANTY_AGENT", "boss")
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    monkeypatch.setattr(stop_event, "_root", lambda argv: root)
+    assert stop_event.main(["leave-on-lane", "ana", "x"]) == 0
     drain(False)
     drain(False)
     row["revision"] += 1
@@ -369,3 +373,20 @@ def test_stop_advice_tracks_decision_item_and_pool(tmp_path, capsys, monkeypatch
         drain(bool(cap))
     row["labels"] = ["no-repo"]
     drain(False)
+
+
+def test_lane_decision_is_scoped_to_holder_and_item(tmp_path):
+    from dataclasses import replace
+    first = WorkItem("x", labels=("hold", "repo:org/app"))
+    def decision(holder, item):
+        return stop_event._lane_decision(tmp_path, holder, item, {})
+    path, stamp = decision("ana", first)
+    assert decision("bo", first)[0] != path
+    assert decision("ana", replace(first, id="y"))[0] != path
+    assert decision("ana", replace(first, tx=2, labels=first.labels[::-1]))[1] == stamp
+
+
+def test_unknown_task_harness_cannot_run(tmp_path):
+    root = deployment(tmp_path, '[ephemeral]\nmax_agents = 2\n'
+                      '[ephemeral.harness_by_job]\ntask = "unknown"\n')
+    assert stop_event._stop_pool(root) == (True, None)

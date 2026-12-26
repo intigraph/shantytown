@@ -116,6 +116,9 @@ class PrioritizedWorkflow:
                          f"{_describe(s.candidate)}")
         if self.pool and any(s.action.startswith(("start a job", "assign lane work"))
                              for s in self.steps):
+            if any(s.action.startswith("start a job") for s in self.steps):
+                lines.append("    Leave on lane: `python -m shantytown.stop_event "
+                             "leave-on-lane HOLDER ITEM`.")
             lines.append(f"    Start ready work as ephemeral jobs, independent items at the "
                          f"same time: {command()}.")
         return "\n".join(lines + notes)
@@ -246,7 +249,9 @@ def fold_events(candidates: list[Candidate], events, *,
 
 def job_item(item: WorkItem) -> bool:
     labels = {v.lower() for v in item.labels if isinstance(v, str)}
-    if (item.status not in ("open", "in_progress", "hooked") or item.defer_until
+    title = (item.title or "").lower().replace("-", " ")
+    if (title.startswith(("standing role:", "standing role —"))
+            or item.status not in ("open", "in_progress", "hooked") or item.defer_until
             or item.issue_type in ("role", "standing-role", "ask")
             or labels.intersection({"no-repo", "role", "standing-role", "standing:role"})
             or any(v.startswith("role:") for v in labels)):
@@ -269,8 +274,8 @@ def prioritize(candidates: list[Candidate], *,
     to hand out work, it does not decline to ANSWER. What was withheld is reported
     (render), never silently dropped.
 
-    `pool` changes the verb, not the order: with an ephemeral pool a held item is
-    started as a job, and an idle crew agent is offered lane work only.
+    With a declared pool, omit unavailable jobs before assigning ranks.
+    Idle crew agents are offered lane work only.
     """
     actionable = []
     for c in candidates:
