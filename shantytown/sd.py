@@ -1440,9 +1440,6 @@ class SdTracker(BrTracker):
         from .seeds_plate import pull_request_records
         return pull_request_records(self.prove_store(), address, job, timeout=self.timeout)
 
-    def handoff_statuses(self, identifiers):
-        return self.closed_statuses(identifiers, batch_size=max(1, len(identifiers)))
-
     def closed_statuses(self, identifiers, *, batch_size=25) -> Answer[dict[str, bool | None]] | None:
         if not self._use_remote_projection():
             return None

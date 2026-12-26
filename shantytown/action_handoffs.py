@@ -284,6 +284,15 @@ def pull_closed(pull, repo, number):
         return None
 
 
+def handoff_statuses(tracker, ids):
+    from . import files
+
+    if isinstance(tracker, files.FilesTracker):
+        return files.handoff_statuses(tracker, ids)
+    # All due waits share a single query even above the usual chunk size.
+    return tracker.closed_statuses(ids, batch_size=max(1, len(ids)))
+
+
 def reconcile(pending, due, tracker, pull, now):
     """Check due waits once across all recipients, including escalation."""
     rows = {key: row for key, row in pending.items()
@@ -294,8 +303,7 @@ def reconcile(pending, due, tracker, pull, now):
         return set()
     ids = sorted({row['item'] for row in rows.values()})
     try:
-        read = getattr(tracker, 'handoff_statuses', None) or tracker.closed_statuses
-        statuses = read(ids).exact()
+        statuses = handoff_statuses(tracker, ids).exact()
         if not isinstance(statuses, dict):
             statuses = {}
     except Exception:

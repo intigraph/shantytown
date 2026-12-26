@@ -63,5 +63,6 @@ def test_handoffs_share_one_query_beyond_normal_chunk_size(monkeypatch):
                           for i in ids])
 
     monkeypatch.setattr(seeds_plate, '_query', query)
-    assert tracker.handoff_statuses(ids).exact() == dict.fromkeys(ids, True)
+    from shantytown.action_handoffs import handoff_statuses
+    assert handoff_statuses(tracker, ids).exact() == dict.fromkeys(ids, True)
     assert len(queries) == 1

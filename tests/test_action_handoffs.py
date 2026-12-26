@@ -495,7 +495,7 @@ def due_waits(tmp_path, monkeypatch):
     scenario = NS(active=active, reads=[], pulls=[], closed=False, state='open',
                   store=store, states=states, box=box)
 
-    def statuses(ids):
+    def statuses(ids, *, batch_size):
         scenario.reads.append(ids)
         if scenario.closed is None:
             raise TimeoutError
@@ -605,5 +605,6 @@ def test_local_status_map_distinguishes_closed_and_unreadable(tmp_path):
     tracker = FilesTracker(tmp_path)
     item = tracker.create('fixture')
     tracker.update(item.id, status='closed')
-    assert tracker.handoff_statuses([item.id, 'missing']).exact() == {
+    from shantytown.action_handoffs import handoff_statuses
+    assert handoff_statuses(tracker, [item.id, 'missing']).exact() == {
         item.id: True, 'missing': None}
