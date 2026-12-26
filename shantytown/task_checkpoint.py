@@ -731,9 +731,13 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                                         [('PR title', title), ('PR body', body)])
         title, body = values['PR title'], values['PR body']
     reconcile_resumed_pr(rec, api)
+    from . import pr_hold
+    options = {'hold': True} if pr_hold.wanted(rec) else {}
+    if options and rec.get('hold_details'):
+        options['hold_details'] = rec['hold_details']
     try:
         result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
-                               create=True, draft=as_draft, api=api)
+                               create=True, draft=as_draft, api=api, hold_paths=True, **options)
     except Exception as error:
         # The forge may have created the PR and lost only the reply: its
         # existence is UNKNOWN, never absent, until a forge read settles it.
@@ -748,7 +752,9 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                                               forge=rec.get('forge', 'github'))
         if binding['head'] != head or binding['branch'] != branch:
             raise eph.Refused('draft publication read-back UNKNOWN')
-    except Exception:
+    except Exception as error:
+        if (result.get('hold') or {}).get('set') is False:
+            error.needs_hold = True
         # The create answered #N, so a PR exists as far as the forge said; only
         # its read-back or binding failed. Keep the number as UNVERIFIED for
         # reconciliation and never fall back to claiming no PR.
@@ -756,6 +762,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': unverified_pr(number)}
         raise
     receipt = {**binding, 'verified': True, 'url': result['created']}
+    if options or result.get('hold'):
+        receipt['hold'] = result.get('hold') or {'set': False, 'reason': 'no hold outcome'}
     if redacted:
         receipt['redacted'] = redacted
     if note := record_author(root, rec, result):
@@ -790,6 +798,18 @@ def _bound_pr(rec, receipt):
     return task_publication.adopt_pending_pr(rec).get('pr')
 
 
+def _take_over_hold(root, rec):
+    """Make a review's hold on this --hold job's PR the job's own; a line or ""."""
+    from . import pr_hold, review_hold
+    if not pr_hold.wanted(rec):
+        return ''
+    try:
+        pr = _bound_pr(rec, rec.get('publication') or {})
+        return review_hold.take_over(root, rec['repo'], pr) if pr else ''
+    except Exception as error:  # noqa: BLE001 - an ending must still record its result
+        return f'hold takeover UNKNOWN ({type(error).__name__}); check the hold label after an approve'
+
+
 def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='', publication_items=None):
     """One attempt per ending; a refusal remains evidence, never a retry route."""
     if rec.get('read_only'):
@@ -804,6 +824,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
     _save(root, rec)
     left = []
     head = None
+    from . import pr_hold
+    # First, so a refused or failed publication below cannot skip it.
+    taken_over = _take_over_hold(root, rec)
     try:
         head = snapshot(rec, left=left)
         if rec.get('publication_refusal'):
@@ -843,6 +866,12 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             else:
                 outcome = {'state': 'local', 'head': head, 'branch': branch, 'pr': pr,
                            'workspace': rec['workspace']}
+            if pr_hold.wanted(rec):
+                # Nothing is published, but the pull request must still wait.
+                with (api_context() if api_context else nullcontext(api)) as request:
+                    outcome['hold'] = pr_hold.hold_existing(
+                        request, rec['repo'], pr, forge=rec.get('forge', 'github'),
+                        details=rec.get('hold_details'))
         else:
             if receipt.get('verified') and receipt.get('pr'):
                 rec['pr'] = receipt['pr']
@@ -872,6 +901,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
                 outcome['draft'] = True
             if receipt.get('redacted'):
                 outcome['redacted'] = receipt['redacted']
+            if receipt.get('hold'):
+                outcome['hold'] = receipt['hold']
         if receipt.get('authorship'):
             outcome['authorship'] = receipt['authorship']
     except Exception as error:  # Ending and retention must survive failed publication.
@@ -881,6 +912,15 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
         if head and head != rec.get('worktree_base_sha'):
             # Not `head`: readers of the ledger take that key as a pushed commit.
             outcome['local_head'] = head
+        if pr_hold.wanted(rec) or getattr(error, 'needs_hold', False):
+            outcome.setdefault('hold', {'set': False, 'reason': 'publication failed'})
+    retry = rec.get('hold_retry')
+    if retry and retry['pr'] == outcome.get('pr') and not (outcome.get('hold') or {}).get('comment_reason'):
+        from datetime import datetime, timezone
+        outcome['hold'] = {**outcome.get('hold', {'set': True}),
+                           'comment_reason': 'hold-v1 comment missing or unverified, retry pending',
+                           'pending': {'since': datetime.fromtimestamp(rec['spawned_at'], timezone.utc).isoformat(),
+                                       'through': datetime.fromtimestamp(retry['through'], timezone.utc).isoformat()}}
     if left:
         # Reported, never committed: provisioning's block is not the job's source.
         outcome['uncommitted'] = list(left)
@@ -918,6 +958,10 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
         where += '; PR kept as a draft (parked before this job)'
     if outcome.get('draft'):
         where += '; PR opened as a draft (commits of an unfinished haul member)'
+    if outcome.get('hold'):
+        where += '; ' + pr_hold.line(outcome['hold'])
+    if taken_over:
+        where += '; ' + taken_over
     if left:
         where += '; left uncommitted (st tooling block only): ' + ', '.join(left)
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')

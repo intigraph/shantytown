@@ -86,6 +86,14 @@ def snapshot(root, *, backend=None):
                        "New stores: --peer NAME=SSH,ROOT; existing stores: see docs/new-host.md."))
     relay_code, relay_text = relay_doctor.check(root, backend=backend)
     checks.append(_row("incoming relay environment", relay_code, relay_text))
+    from .deployment_values import metrics_prefix_notice, metrics_prefix_status
+    # Unset is a fresh install's right to the neutral name, so it stays OK but
+    # says what it costs; a declared value st cannot use is the deployment's
+    # intent silently ignored, which is INCOMPLETE.
+    _prefix, problem = metrics_prefix_status(root)
+    checks.append(_row("metrics prefix", 1 if problem and problem != "is not set" else 0,
+                       metrics_prefix_notice(problem) + "; declare it in [env] to keep them."
+                       if problem else "SHANTY_METRICS_PREFIX declared; series names follow it."))
     if cfg.host_name:
         checks.append(_host_graph(root, cfg.host_name))
     try:

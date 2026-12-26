@@ -5,7 +5,7 @@ import types
 
 import pytest
 
-from shantytown import cli, config, ephemeral as eph, host_admission, job_apply, job_launch
+from shantytown import cli, config, ephemeral as eph, host_admission, job_apply, job_launch, job_names
 from shantytown.events import FilesEvents
 from tests.test_ephemeral import _Card, _rec, _route, _st, store  # noqa: F401
 
@@ -146,6 +146,37 @@ def test_an_override_added_to_the_parser_later_is_refused_by_default(worker, mon
     assert not worker.launched
 
 
+def test_allow_root_is_outside_the_setting_only_set_because_its_gate_is_stricter():
+    # setting_only_refused lists what a lead may pass and a setting-only role
+    # may not. --allow-root is refused to leads as well, in plan(), before any
+    # queue or lane wait; listing it here would say a lead may pass it.
+    assert "--allow-root" not in REFUSED
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_a_role_admitted_to_queue_is_still_refused_allow_root(worker, capsys, full):
+    _allow(worker.root, 'jobs = ["worker"]\n')
+    if full:   # max_agents = 1: the spawn would otherwise be queued as a ticket
+        assert _st(worker.root, *TASK, "it-0") == cli.OK and len(worker.launched) == 1
+    capsys.readouterr()
+    assert _st(worker.root, *TASK, "it-1", "--allow-root", "because") == cli.REFUSED
+    assert "wkr is not the administrator" in capsys.readouterr().err
+    assert len(worker.launched) == int(full) and eph.tickets(worker.root) == []
+    assert _st(worker.root, *TASK, "it-1") == cli.OK           # the same spawn, no flag
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_an_admitted_lead_is_refused_allow_root_under_spawn_admit(worker, capsys, full):
+    _allow(worker.root, 'jobs = ["lead", "worker"]\n')
+    worker.act("lea")
+    if full:
+        assert _st(worker.root, *TASK, "it-0") == cli.OK
+    capsys.readouterr()
+    assert _st(worker.root, *TASK, "it-1", "--allow-root", "because") == cli.REFUSED
+    assert "lea is not the administrator" in capsys.readouterr().err
+    assert eph.tickets(worker.root) == []
+
+
 def test_a_setting_only_role_may_not_queue_at_p0(worker, capsys):
     _allow(worker.root, 'jobs = ["worker"]\n')
     assert _st(worker.root, *TASK, "it-1", "--priority", "0") == cli.REFUSED
@@ -155,6 +186,20 @@ def test_a_setting_only_role_may_not_queue_at_p0(worker, capsys):
     assert _st(worker.root, *TASK, "it-1", "--priority", "1") == cli.OK
     assert _st(worker.root, *TASK, "it-2", "--priority", "1") == cli.OK
     assert [t["priority"] for t in eph.tickets(worker.root)] == [1]
+
+
+def test_a_setting_only_role_cannot_jump_a_lead_p0_with_a_track(worker, capsys):
+    # The track share once sorted before priority, so a worker ticket on a quiet
+    # track would have started ahead of a lead's P0 on a busy one.
+    _allow(worker.root, 'jobs = ["lead", "worker"]\n')
+    assert _st(worker.root, *TASK, "it-1", "--track", "roadmap") == cli.OK   # fills the pool
+    assert _st(worker.root, *TASK, "it-2", "--track", "ops") == cli.OK
+    worker.act("lea")
+    assert _st(worker.root, *TASK, "it-3", "--track", "roadmap", "--priority", "0") == cli.OK
+    # The live roadmap job leaves ops furthest under its share.
+    plan = eph.drain_plan(eph.tickets(worker.root), eph.live(worker.root), cap=2,
+                          harness_caps={}, shares=eph.SUGGESTED_TRACK_SHARES)
+    assert [(t["item"], t["requester"], t["priority"]) for t in plan] == [("it-3", "lea", 0)]
 
 
 def test_an_inherited_p0_is_queued_at_the_floor(worker, monkeypatch, capsys):
@@ -218,7 +263,7 @@ def _notify(tmp_path, job, verdict, role, up):
 @pytest.mark.parametrize("job,verdict", [("task", "done"), ("review", "approve"),
     ("triage", "done"), ("triage", "failed"), ("apply", "done")])
 def test_the_result_goes_to_the_worker_that_queued_the_job(tmp_path, job, verdict):
-    assert _notify(tmp_path, job, verdict, "worker", {"wkr"}) == ([1, 0], ["wkr"])
+    assert _notify(tmp_path, job, verdict, "worker", {"wkr"}) == ([0, 0], ["wkr"])
 
 
 def test_a_lead_or_a_stopped_worker_keeps_the_old_review_route(tmp_path):
@@ -273,6 +318,23 @@ def test_an_apply_waits_when_the_pool_is_full(applies, capsys):
     assert "already live or queued" in capsys.readouterr().err
     assert _st(applies.root, "--drain") == cli.OK          # still full
     assert [t["id"] for t in eph.tickets(applies.root)] == [ticket["id"]] and not applies.launched
+
+
+def test_a_protected_job_keeps_its_slot_name_with_plain_names_on(applies, monkeypatch):
+    path = applies.root / "shantytown.toml"
+    path.write_text(path.read_text().replace("unattended = true", "plain_names = true\nunattended = true"))
+    _free(applies.root)
+    plans, real = [], eph.plan
+
+    def plan(req, **kw):
+        plans.append((kw["policy"].plain_names, real(req, **kw)["name"], real(req, **{**kw, "name": None})["name"]))
+        raise eph.Refused("stop before the launch")
+    monkeypatch.setattr(eph, "plan", plan)
+    assert _st(applies.root, *APPLY) == cli.REFUSED
+    ((on, name, without_slot),) = plans
+    assert on and name == "eph-apply-123abc"
+    # The control: the setting does work in this root, a slot only comes first.
+    assert job_names.is_plain(without_slot)
 
 
 def test_a_queued_apply_is_admitted_again_with_its_exact_scope(applies, monkeypatch):

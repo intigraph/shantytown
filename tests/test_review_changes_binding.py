@@ -30,8 +30,11 @@ class ReviewForge(Forge):
         self.posted, self.dismissed, self.disarms = [], [], []
         self.post_reply = None  # None: GitHub accepts the review
         self.events, self.label_writes = [], []
+        self.login = "operator"  # the account st's gh credentials act as
 
     def gh(self, path):
+        if path == "user":
+            return {"login": self.login}
         if path.startswith("repos/o/n/issues/7/events?per_page=100&page="):
             page = int(path.rsplit("=", 1)[1])
             return self.events[(page - 1) * 100:page * 100]
@@ -64,7 +67,8 @@ class ReviewForge(Forge):
                     if name not in {x["name"] for x in self.info["labels"]}:
                         self.info["labels"].append({"name": name})
                         self.events.append({"id": 900 + len(self.events), "event": "labeled",
-                                            "label": {"name": name}})
+                                            "label": {"name": name},
+                                            "actor": {"login": self.login}})
                 return CompletedProcess(argv, 0, json.dumps(self.info["labels"]), "")
             if method == "PUT" and path.endswith("/dismissals"):
                 rid = int(path.split("/")[-2])

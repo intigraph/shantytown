@@ -241,7 +241,7 @@ class UnblockedEventConsumer:
                     break
                 try:
                     comment_fn(bead, f"st tend: status blocked -> open from chaski event "
-                                     f"{firing} ({at}); br confirms {reason}. (aegis-sfpfwf)")
+                                     f"{firing} ({at}); br confirms {reason}.")
                 except Exception as e:
                     self._log(f"unblocked-events: comment on {bead} failed ({e!r})")
                 push(self._reg, self._panes,

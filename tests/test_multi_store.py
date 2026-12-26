@@ -175,6 +175,7 @@ def test_get_routes_to_whichever_store_holds_the_id(monkeypatch, tmp_path):
 
 def test_a_total_miss_reports_the_PRIMARY_stores_error(monkeypatch, tmp_path):
     """The error must name the store the caller expected, not a random extra."""
+    monkeypatch.setenv("HOME", str(tmp_path))       # a miss lists the stores under it
     a, b = str(tmp_path / "aegis"), str(tmp_path / "na")
     t = BeadsTracker(repo=a, extra_repos=[b])
     _fake_stores(monkeypatch, t, {t.repo: [], t.extra_repos[0]: []})

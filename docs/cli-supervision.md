@@ -282,13 +282,16 @@ becomes UNKNOWN. With no active hold, a healthy clear detector keeps the aggrega
 clear even if a peer is UNKNOWN (including before its first probe). That peer
 remains UNKNOWN in diagnostics and per-reason metrics. The aggregate is UNKNOWN
 only when no detector supplies a healthy observation and at least one is unknown.
-`aegis_quiet_time_detector_active{reason="media"}` identifies
-the cause; `aegis_quiet_time_hold_active` is the combined launch-hold decision
+Every series starts with the deployment's `SHANTY_METRICS_PREFIX` (default
+`shantytown`, shown below), so existing alert rules keep their names when a
+deployment declares the prefix they already use.
+`shantytown_quiet_time_detector_active{reason="media"}` identifies
+the cause; `shantytown_quiet_time_hold_active` is the combined launch-hold decision
 (full-effect detectors only). Per-reason
-`aegis_quiet_time_probe_enabled{reason}` shows whether each automatic detector is
+`shantytown_quiet_time_probe_enabled{reason}` shows whether each automatic detector is
 enabled. Disabled detectors remain visible as zero and omit their probe-health
 and timestamp series; OFF is not a failed observation. For enabled detectors,
-`aegis_quiet_time_probe_ok` and `aegis_quiet_time_probe_timestamp_seconds` expose
+`shantytown_quiet_time_probe_ok` and `shantytown_quiet_time_probe_timestamp_seconds` expose
 unavailable or stale evidence, including UNKNOWN before the first read. Alert on
 failed, stale or missing observations only for enabled reasons. A manual hold
 remains visible independently of automatic enablement. Existing gaming metrics
@@ -314,9 +317,9 @@ heavy work) while any hold, throttle or builds-only hold is active. An unreadabl
 builds-only detector degrades to not watching. If its last good observation was
 active or ending, builds remain held until `lift_delay` has elapsed since that
 observation. UNKNOWN alone does not hold builds; full-effect gaming is unchanged. The separate
-gauge `aegis_quiet_time_build_hold_active` carries that same decision for an external
+gauge `shantytown_quiet_time_build_hold_active` carries that same decision for an external
 build policy (Yupana). It is its own metric, not an `effect` label on
-`aegis_quiet_time_hold_active`, so existing rules on the launch-hold series do not
+`shantytown_quiet_time_hold_active`, so existing rules on the launch-hold series do not
 start matching film playback. A builds-only hold leaves crew CPU limits unchanged.
 Steam shader compilation without a game still throttles crew CPU and defers
 heavy builds under either effect. A builds-only hold
@@ -485,8 +488,14 @@ membership reported by a reachable peer holds admission. `[host] admission_owner
 is optional. When it names a reachable host, launch admission is serialized on
 that host using an SSH-held file lock under its governor state directory, the
 census is read after acquiring the lock, and the lock remains held through
-launch. `tend` recounts local agents between respawns, so one pass cannot reuse
-a slot. A BUSY owner (another launch holds its lock) still refuses; retry.
+launch. For an ephemeral job it is released once the job's pane runs, because
+every census counts the pane from then on. `tend` recounts local agents between
+respawns, so one pass cannot reuse a slot. A BUSY owner (another launch holds its
+lock) still refuses a crew launch; retry. A job launch waits for it, in
+[queue order](ephemeral-agents.md#the-spawn-queue). A busy refusal names the
+holder its lock file records, for example `account admission authority rig-a busy
+(held by rig-b launch eph-review-1a2b3c (pid 4242) for 12s)`; a holder from an
+older binary reads `holder UNKNOWN`.
 The owner's helper may print login noise before its ready line, and a helper
 still waiting on the owner's lock gets up to 12 more seconds to report BUSY, so
 a slow SSH connection to a busy owner is never mistaken for an unreachable one.

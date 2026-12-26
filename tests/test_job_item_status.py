@@ -79,6 +79,9 @@ def run(root, board, *args, **kw):
 
 COMPLETES, WAITS = {"outcome": "completes"}, {"outcome": "waits-for-merge"}
 PUBLISHED = {"pr": 7, "end_publication": {"state": "published", "pr": 7, "head": "b" * 40}}
+CHECKPOINT = {"repo": "o/n", "branch": f"wt/{NAME}", "head": "b" * 40}
+BRANCH = {"state": "pushed", "branch": f"wt/{NAME}", "head": "b" * 40, "branch_only": True}
+NOT_MERGED = f"Not merged: branch wt/{NAME}, head {'b' * 40}, needs a pull request."
 
 
 # --- (a) the claim ------------------------------------------------------------
@@ -336,8 +339,19 @@ def test_no_statement_is_part_even_when_the_job_reports_done(tmp_path, board):
     (COMPLETES, PUBLISHED, "merged", "closed", "Completed"),
     (COMPLETES, {}, "blocked", "open", "Not finished: the job reported blocked"),
     (WAITS, {}, "done", "open", "Not finished: the job waits for a merge, but no pull request"),
-    (COMPLETES, {"end_publication": {"state": "pushed", "branch": "wt/x"}}, "done", "open",
-     "Not finished: the work is on branch wt/x"),
+    (WAITS, {"end_publication": BRANCH}, "done", "open", NOT_MERGED),
+    (COMPLETES, {"end_publication": BRANCH}, "merged", "open", NOT_MERGED),
+    # The newest push counts, also when the ending itself found nothing more to push.
+    (COMPLETES, {"end_publication": {"state": "no-work", "head": "a" * 40}, "branch_checkpoint": CHECKPOINT},
+     "done", "open", NOT_MERGED),
+    (COMPLETES, {"branch_checkpoint": CHECKPOINT}, "done", "open", NOT_MERGED),
+    (COMPLETES, {"end_publication": {"state": "unpublished", "reason": "Refused: remote SHA unverified"},
+                 "branch_checkpoint": CHECKPOINT}, "done", "open",
+     "Not finished: the job's last commits were not published: Refused: remote SHA unverified"),
+    (COMPLETES, {"end_publication": {"state": "some-later-state"}}, "done", "open",
+     "Not finished: the job's last commits were not published"),
+    (COMPLETES, {"publication_receipt_error": "origin unreadable"}, "done", "open",
+     "Not finished: what the job published is UNKNOWN, its receipt could not be verified: origin unreadable"),
     (WAITS, {"pr": 7, "end_publication": {"state": "local", "pr": 7}}, "done", "open",
      "Not finished: the job's last commits were not published"),
 ])
@@ -533,6 +547,88 @@ def test_an_ending_settles_the_item_before_the_teardown(tmp_path, board, monkeyp
     # The detached teardown kills the pane that runs this code.
     assert seen == ["closed"] and row(board)["assignee"] == "lea"
     assert "Evidence: st-" in last(board)
+
+
+def _source_job(root, board, monkeypatch, tmp_path, *, commit=True, **fields):
+    """A live --no-pr job in a real checkout; returns its head."""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(ws), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               *args], check=True, capture_output=True, text=True).stdout.strip()
+    ws = tmp_path / "checkout"
+    ws.mkdir()
+    git("init", "-q", "-b", f"wt/{NAME}")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    if commit:
+        (ws / "change.txt").write_text("finished\n")
+        git("add", "change.txt")
+        git("commit", "-qm", "fix(module): finish the change")
+    (root / "shantytown.toml").write_text("[ephemeral]\ntask_publish_first = true\n")
+    monkeypatch.setattr(cli, "_tracker", lambda a: board)
+    monkeypatch.setattr(cli, "_panes", lambda a: NullPanes())
+    monkeypatch.setattr(eph, "detached_teardown", lambda root, name: None)
+    launch(root, workspace=str(ws), worktree_base_sha=base, no_pr=True, **fields)
+    assert attempt(root, board) == ""
+    return git("rev-parse", "HEAD")
+
+
+def _report_completes(root):
+    cli._spawn_end(_args(root), NAME, "done", "before -> after", "report", detached=True, statement=COMPLETES)
+    return eph.read(root, NAME)["end_publication"]
+
+
+def _push_lands(monkeypatch):
+    from shantytown import task_checkpoint
+    monkeypatch.setattr(task_checkpoint, "push_branch", lambda rec, head, **k: {
+        "repo": rec["repo"], "branch": f"wt/{rec['name']}", "head": head,
+        "verified": True, "pr": None, "branch_only": True})
+
+
+def test_a_pushed_branch_stays_open_until_its_pull_request_is_merged(tmp_path, board, monkeypatch):
+    """Two items were closed by the word `completes` while their work was only on a branch."""
+    put(board)
+    head = _source_job(tmp_path, board, monkeypatch, tmp_path)
+    _push_lands(monkeypatch)
+    assert _report_completes(tmp_path)["branch_only"] is True
+    after = row(board)
+    assert after["status"] == "open" and not after.get("assignee")
+    first, how = last(board).splitlines()[:2]
+    assert first == f"Not merged: branch wt/{NAME}, head {head}, needs a pull request."
+    assert "sd update it-1 --status in_review --external-ref URL" in how
+
+    # Somebody opens the pull request; its squash merge has another head than the branch.
+    def ticks():
+        assert attempt(tmp_path, board) == ""
+        assert jis.retry(tmp_path, lambda: board, now=NOW * 2) == []
+    board.update("it-1", status="in_review", external_ref=PR)
+    waiting = row(board)
+    ticks()
+    assert row(board) == waiting
+    board.update("it-1", status="closed", close_reason=f"merged: {PR}")      # the merge consumer
+    closed = row(board)
+    ticks()
+    assert row(board) == closed
+
+
+def test_a_job_that_published_nothing_still_closes(tmp_path, board, monkeypatch):
+    put(board)
+    _source_job(tmp_path, board, monkeypatch, tmp_path, commit=False)
+    assert _report_completes(tmp_path)["state"] == "no-work"
+    assert row(board)["status"] == "closed"
+
+
+def test_a_failed_push_does_not_close(tmp_path, board, monkeypatch):
+    from shantytown import task_checkpoint
+    put(board)
+    _source_job(tmp_path, board, monkeypatch, tmp_path)
+
+    def push(*args, **kwargs):
+        raise eph.Refused("branch publication UNKNOWN; remote SHA unverified")
+    monkeypatch.setattr(task_checkpoint, "push_branch", push)
+    assert _report_completes(tmp_path)["state"] == "unpublished"
+    assert row(board)["status"] == "open"
+    assert last(board).startswith("Not finished: the job's last commits were not published: ")
+    assert "remote SHA unverified" in last(board).splitlines()[0]
 
 
 def test_the_result_is_routed_to_the_owner_behind_the_claim(tmp_path, board, monkeypatch):

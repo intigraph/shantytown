@@ -119,7 +119,7 @@ def test_expired_registered_scratch_with_pushed_work_is_deleted_and_counted(worl
     assert not scratch.exists(), out
     assert out["freed"]["build"] > 0 and out["freed"]["whole"] > 0
     assert fs.read_record(root, scratch) is None
-    assert 'aegis_eph_reaped_bytes_total{trigger="job-end"} ' in fs.metrics(root)
+    assert 'shantytown_eph_reaped_bytes_total{trigger="job-end"} ' in fs.metrics(root)
     assert 'trigger="job-end"} 0' not in fs.metrics(root)
 
 

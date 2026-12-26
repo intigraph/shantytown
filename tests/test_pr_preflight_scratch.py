@@ -9,6 +9,8 @@ import pytest
 from shantytown import pr_preflight as p
 from test_pr_preflight import Forge, REPO
 
+pytestmark = pytest.mark.usefixtures('dead_forge_transport')
+
 
 class World(Forge):
     def __init__(self, root, tracked=False):

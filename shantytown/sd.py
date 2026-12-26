@@ -20,7 +20,7 @@ Selected by SHANTY_BACKEND=seeds (opt-in). Configuration, from the deployment
 env like the other SHANTY_* keys:
   SHANTY_SD_STORE  path to a local seeds store, or
   SHANTY_SD_QUIPU  base URL of the quipu server holding the board
-  SHANTY_SD_PREFIX the board's id prefix (e.g. aegis). REQUIRED: a fresh or
+  SHANTY_SD_PREFIX the board's id prefix (e.g. proj). REQUIRED: a fresh or
                    wrong store reports sd's default prefix, so this is what
                    catches a mistyped store in quipu mode
   SHANTY_SD_BIN    the sd binary (default: sd)
@@ -38,6 +38,7 @@ from .br import BrTracker, _failure_reason, _unknown_msg_ack
 from . import operator_policy
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
+from .job_names import looks_like_job
 from .protocols import ExternalGateConflict, WorkItem
 from .inbox import MESSAGE_PREFIXES, NATIVE_INBOX_LIMIT, is_message, is_board_message, is_unworkable
 
@@ -127,7 +128,7 @@ class SdTracker(BrTracker):
     def terminal_restore(self, prepared):
         row = prepared['before']
         if (not isinstance(row.get('assignee'), str)
-                or not row['assignee'].startswith('eph-')
+                or not looks_like_job(row['assignee'])
                 or type(row.get('revision')) is not int):
             raise ValueError('terminal ownership CAS precondition unknown')
         self.update(row['id'], assignee=prepared['owner'],
@@ -1286,8 +1287,11 @@ class SdTracker(BrTracker):
                 self._directive_index = None
         return annotate(rows, self._directive_index)
 
-    def plate_rows(self, agent: str) -> Answer[list[dict]]:
+    def plate_rows(self, agent: str, *, readiness: bool = False) -> Answer[list[dict]]:
         """Query both accepted owner spellings before selecting the plate.
+
+        `readiness` adds a `ready` verdict to each projected row, inside the
+        same requests. Other transports cannot and return their rows without it.
 
         Reading every active issue and filtering its owner locally costs a
         whole-board read on a remote store. Selection still uses br's ranking,
@@ -1304,7 +1308,8 @@ class SdTracker(BrTracker):
         if projected:
             from .seeds_plate import owner_rows
             self._plate_projection_candidates.pop(agent, None)
-            full = owner_rows(self.prove_store(), agent, timeout=self.timeout, decision=True)
+            full = owner_rows(self.prove_store(), agent, timeout=self.timeout, decision=True,
+                              **({"readiness": True} if readiness else {}))
             self._decision_candidates[agent] = full
             answer = (Answer.complete_read([row for row in full.exact()
                       if row["status"] in PLATE_STATUSES], how=full.how)
@@ -1412,6 +1417,13 @@ class SdTracker(BrTracker):
             return None
         from .seeds_plate import comment_landed
         return comment_landed(self.prove_store(), identifier, index, body, timeout=self.timeout)
+
+    def pull_request_records(self, address: str, job: str | None = None) -> Answer[list[dict]] | None:
+        """None when this board is not the shared one, so nothing is recorded there."""
+        if not self._use_remote_projection():
+            return None
+        from .seeds_plate import pull_request_records
+        return pull_request_records(self.prove_store(), address, job, timeout=self.timeout)
 
     def closed_statuses(self, identifiers) -> Answer[dict[str, bool | None]] | None:
         if not self._use_remote_projection():

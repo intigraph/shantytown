@@ -8,6 +8,7 @@ import subprocess
 import importlib.util
 import hashlib
 import io
+import itertools
 import tarfile
 import json
 from pathlib import Path
@@ -36,6 +37,11 @@ def load(name, path):
 
 publisher = load("publisher_test", ROOT / "publish_repository_share.py")
 verifier = load("verifier_test", ROOT / "verify-repository-share.py")
+
+
+ASSETS = tuple("shantytown-v1.2.3-repository.pendant.tar.gz" + suffix
+               for suffix in ("", ".sha256", ".provenance.json"))
+PARTIAL_SETS = [subset for size in (1, 2) for subset in itertools.combinations(ASSETS, size)]
 
 
 class Publication(unittest.TestCase):
@@ -442,6 +448,112 @@ class Publication(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(pauses, [30])
 
+    def staged_downloads(self, *reads):
+        """Synthetic gh: each read exits 0 with only the named assets."""
+        folders = []
+
+        def download(args, **kwargs):
+            folder = Path(args[args.index("--dir") + 1])
+            # An earlier read must never complete a later one.
+            self.assertEqual(list(folder.iterdir()), [])
+            patterns = [args[i + 1] for i, arg in enumerate(args) if arg == "--pattern"]
+            self.assertEqual(patterns, list(ASSETS))
+            for name in reads[len(folders)]:
+                shutil.copyfile(self.root / name, folder / name)
+            folders.append(folder)
+            return SimpleNamespace(returncode=0)
+
+        return download, folders
+
+    def test_verifier_names_every_missing_asset(self):
+        self.prepare()
+        for present in [(), *PARTIAL_SETS]:
+            folder = Path(tempfile.mkdtemp(dir=self.root))
+            for name in present:
+                shutil.copyfile(self.root / name, folder / name)
+            missing = [name for name in ASSETS if name not in present]
+            with self.subTest(present=present), self.assertRaises(verifier.IncompleteSet) as refusal:
+                verifier.verify(folder, "v1.2.3", self.revision)
+            self.assertEqual(str(refusal.exception),
+                             "incomplete repository pendant asset set; missing: " + ", ".join(missing))
+
+    def test_polling_retries_each_partial_set_until_complete(self):
+        self.prepare()
+        for present in PARTIAL_SETS:
+            download, folders = self.staged_downloads(present, ASSETS)
+            pauses = []
+            with self.subTest(present=present):
+                proof = verifier.wait("v1.2.3", self.revision, attempts=3, pause=pauses.append, run=download)
+                self.assertEqual(proof["archive_sha256"], publisher.digest(self.archive))
+                self.assertEqual(len(folders), 2)
+                self.assertEqual(pauses, [30])
+
+    def test_polling_complete_set_never_pauses(self):
+        self.prepare()
+        download, folders = self.staged_downloads(ASSETS)
+        verifier.wait("v1.2.3", self.revision, attempts=3, run=download,
+                      pause=lambda _: self.fail("complete set paused"))
+        self.assertEqual(len(folders), 1)
+
+    def test_polling_persistent_partial_set_is_bounded_and_named(self):
+        self.prepare()
+        for present in PARTIAL_SETS:
+            download, folders = self.staged_downloads(present, present, present)
+            pauses = []
+            missing = ", ".join(name for name in ASSETS if name not in present)
+            with self.subTest(present=present), self.assertRaises(ValueError) as refusal:
+                verifier.wait("v1.2.3", self.revision, attempts=3, pause=pauses.append, run=download)
+            self.assertTrue(str(refusal.exception).endswith("asset set; missing: " + missing))
+            self.assertIn("bounded", str(refusal.exception))
+            self.assertEqual(len(folders), 3)
+            self.assertEqual(pauses, [30, 30])
+
+    def test_polling_never_combines_assets_from_two_reads(self):
+        self.prepare()
+        download, folders = self.staged_downloads(ASSETS[:1], ASSETS[1:])
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            verifier.wait("v1.2.3", self.revision, attempts=2, pause=lambda _: None, run=download)
+        self.assertEqual(len(folders), 2)
+
+    def test_polling_refuses_complete_invalid_set_without_retry(self):
+        self.prepare()
+        wrong = "f" * 64
+        cases = [
+            ("wrong tag", self.proof_path, json.dumps({**self.proof, "release_tag": "v9.9.9"}), "provenance mismatch"),
+            ("provenance digest", self.proof_path, json.dumps({**self.proof, "archive_sha256": wrong}), "provenance mismatch"),
+            ("engine digest", self.proof_path, json.dumps({**self.proof, "quipu_sha256": "short"}), "engine/indexer digest"),
+            ("checksum", self.root / ASSETS[1], wrong + "  " + ASSETS[0] + "\n", "archive checksum"),
+            ("empty checksum", self.root / ASSETS[1], "", "archive checksum"),
+            ("archive bytes", self.archive, "corrupt", "archive checksum"),
+        ]
+        for name, path, content, refusal in cases:
+            original = path.read_bytes()
+            path.write_text(content)
+            # The first read is partial, so the refusal comes from inside a poll.
+            download, folders = self.staged_downloads(ASSETS[:2], ASSETS, ASSETS)
+            pauses = []
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, refusal):
+                verifier.wait("v1.2.3", self.revision, attempts=3, pause=pauses.append, run=download)
+            self.assertEqual((len(folders), pauses), (2, [30]))
+            path.write_bytes(original)
+
+    def test_completion_event_refuses_partial_set_without_retry(self):
+        self.prepare()
+        original_wait = verifier.wait
+        for present in PARTIAL_SETS:
+            download, folders = self.staged_downloads(present)
+
+            def one_read(tag, revision, **kwargs):
+                return original_wait(tag, revision, run=download,
+                                     pause=lambda _: self.fail("event receiver slept"), **kwargs)
+
+            with self.subTest(present=present), \
+                    patch.object(verifier.subprocess, "check_output", return_value=self.revision), \
+                    patch.object(verifier, "wait", side_effect=one_read):
+                with self.assertRaisesRegex(ValueError, "incomplete repository pendant asset set"):
+                    verifier.verify_published_event(self.publication_event())
+            self.assertEqual(len(folders), 1)
+
     def publication_event(self):
         return {"action": publisher.PUBLISHED_EVENT,
                 "repository": {"full_name": publisher.EVENT_REPOSITORY},
@@ -539,10 +651,10 @@ class Publication(unittest.TestCase):
                 verifier.verify_published_event(self.publication_event())
         self.assertEqual(len(calls), 1)
 
-    def run_fixture_publication(self, *, corrupt=False, dispatch_fails=False):
+    def run_fixture_publication(self, *, corrupt=False, dispatch_fails=False, present=()):
         self.add_alignment()
         tooling = self.root / "tooling"
-        tooling.mkdir()
+        tooling.mkdir(exist_ok=True)
         binary = self.root / "quipu"
         binary.write_bytes(b"fixture engine")
         server = self.root / "quipu-server"
@@ -563,7 +675,7 @@ class Publication(unittest.TestCase):
             if args[0] == "git":
                 return "" if "status" in args else self.revision + "\n"
             if args[:3] == ["gh", "release", "view"]:
-                return '{"assets":[]}'
+                return json.dumps({"assets": [{"name": name} for name in present]})
             if args[:3] == ["gh", "release", "upload"]:
                 events.append("upload")
                 return ""
@@ -602,7 +714,11 @@ class Publication(unittest.TestCase):
                 receipt = publisher.publish("v1.2.3", self.revision, output)
             except (ValueError, subprocess.CalledProcessError):
                 self.assertFalse((output / "verification-event.accepted.json").exists())
-                if corrupt:
+                if present:
+                    # Refused before anything is retained, uploaded or signalled.
+                    self.assertEqual(events, [])
+                    self.assertFalse(output.exists())
+                elif corrupt:
                     self.assertEqual(events, ["upload", "download"])
                     self.assertFalse((output / "delivery.json").exists())
                 else:
@@ -610,12 +726,21 @@ class Publication(unittest.TestCase):
                     self.assertTrue((output / "delivery.json").exists())
                     self.assertTrue((output / "verification-event.started.json").exists())
                 raise
-        self.assertEqual(events, ["upload", "download", "dispatch"])
+        self.assertEqual(events, ["download", "dispatch"] if present else ["upload", "download", "dispatch"])
         self.assertTrue((output / "verification-event.accepted.json").exists())
         return receipt
 
     def test_publisher_signals_only_after_real_trio_readback_and_receipt(self):
         self.assertTrue(self.run_fixture_publication()["published_and_read_back"])
+
+    def test_publisher_refuses_each_partial_set_before_upload(self):
+        for present in PARTIAL_SETS:
+            # An unrelated release asset must not hide or complete the set.
+            with self.subTest(present=present), self.assertRaisesRegex(ValueError, "partial publication"):
+                self.run_fixture_publication(present=(*present, "unrelated.whl"))
+
+    def test_publisher_reads_back_complete_set_without_upload(self):
+        self.assertTrue(self.run_fixture_publication(present=ASSETS)["published_and_read_back"])
 
     def test_publisher_does_not_signal_corrupt_readback(self):
         with self.assertRaisesRegex(ValueError, "differs"):

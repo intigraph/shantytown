@@ -166,3 +166,24 @@ def test_external_date_review_is_not_automatic_permission(tmp_path):
     w = World(tmp_path, condition="date:2020-01-01", kind="external")
     w.sweep()
     assert not w.released
+
+
+@pytest.mark.parametrize("stored, released", [
+    # A deferral written before the flag was neutral named that deployment's
+    # administrator; it is the same mechanical metadata and must still release.
+    ("gate_scope_flag: UNKNOWN repo/epic; Exampleadmin verification pending natural tend", True),
+    ("gate_scope_flag: cross-repo/epic; Exampleadmin notification pending natural tend", True),
+    ("gate_scope_flag: UNKNOWN repo/epic; administrator verification pending natural tend", True),
+    # Anything beyond one addressee word is prose and keeps its hold.
+    ("gate_scope_flag: UNKNOWN repo/epic; ask the owner first verification pending natural tend", False),
+    ("gate_scope_flag: UNKNOWN repo/epic; verification pending natural tend", False),
+])
+def test_scope_flags_stored_under_an_older_wording_stay_mechanical(tmp_path, stored, released):
+    w = World(tmp_path)
+    lines = w.row()["notes"].splitlines()
+    flag = next(i for i, line in enumerate(lines) if line.startswith("gate_scope_flag:"))
+    assert lines[flag] == "gate_scope_flag: UNKNOWN repo/epic; administrator verification pending natural tend"
+    lines[flag] = stored
+    w.tracker.update("waiter", notes="\n".join(lines))
+    w.sweep()
+    assert w.released == (["waiter"] if released else [])

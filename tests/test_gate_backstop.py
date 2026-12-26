@@ -55,13 +55,13 @@ def test_gate_priority_and_technical_reason(tmp_path):
  with pytest.raises(DeferRefused):d.defer('paper','bead','resume_when: closed:code')
  with pytest.raises(DeferRefused):d.defer('paper','bead','resume_when: closed:code',dependency_reason='Paper executes code')
  assert tr.get('code').priority==3
- kwargs=dict(dependency_reason='Paper executes code',sattler_reason='Exact approved required code path',gate_authority='sattler')
+ kwargs=dict(dependency_reason='Paper executes code',admin_reason='Exact approved required code path',gate_authority='sattler')
  d.defer('paper','bead','resume_when: closed:code',dry_run=True,**kwargs)
  assert tr.get('code').priority==3
  d.defer('paper','bead','resume_when: closed:code',**kwargs)
  assert tr.get('code').priority==0
  assert 'dependency_reason: Paper executes code' in tr.get('paper').notes
- assert 'sattler_gate_reason:' in tr.get('paper').notes
+ assert 'administrator_gate_reason:' in tr.get('paper').notes
 
 @pytest.mark.parametrize('phase',['planned','inflight'])
 def test_dependency_keeps_admitted_operation_priority_unchanged(tmp_path,monkeypatch,phase):
@@ -263,7 +263,7 @@ def test_two_administrator_cards_refuse_with_a_named_error(tmp_path):
  assert sole_role_holder(reg,'administrator',host='h1')=='admin-a'
  tr=FilesTracker(tmp_path/'items');tr.update('paper',status='open',priority=0,notes=ASK);tr.update('code',status='open',priority=3)
  with pytest.raises(DeferRefused,match='refusing to pick one'):
-  Dispatcher(reg,tr,NullPanes()).defer('paper','bead','resume_when: closed:code',dependency_reason='Paper executes code',sattler_reason='why',gate_authority='admin-a')
+  Dispatcher(reg,tr,NullPanes()).defer('paper','bead','resume_when: closed:code',dependency_reason='Paper executes code',admin_reason='why',gate_authority='admin-a')
  assert tr.get('code').priority==3
 def test_missing_proxy_key_skips_the_second_hop_and_says_so(tmp_path):
  import shantytown.notify as notify
@@ -324,7 +324,7 @@ def _h1_dispatcher(tmp_path, *cards):
  tr=FilesTracker(tmp_path/'items');tr.update('paper',status='open',priority=0,notes=ASK);tr.update('code',status='open',priority=3)
  return Dispatcher(reg,tr,NullPanes(),root=root),tr
 def _defer(d,who):
- return d.defer('paper','bead','resume_when: closed:code',dependency_reason='Paper executes code',sattler_reason='why',gate_authority=who)
+ return d.defer('paper','bead','resume_when: closed:code',dependency_reason='Paper executes code',admin_reason='why',gate_authority=who)
 def test_defer_accepts_the_local_administrator_beside_a_remote_one(tmp_path,monkeypatch):
  monkeypatch.delenv('SHANTY_HOST',raising=False)
  d,tr=_h1_dispatcher(tmp_path,Agent(name='admin-a',role='administrator',host='h1'),Agent(name='admin-b',role='administrator',host='h2'))

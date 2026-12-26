@@ -2,7 +2,7 @@
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from itertools import cycle
+from itertools import cycle, zip_longest
 from pathlib import Path
 import re
 import subprocess
@@ -68,7 +68,9 @@ class Discovery:
         repo_cycle, start = divmod(tick, len(repos))
         budget = active.get()
         pages = max(1, budget.remaining // 4)
-        live, inventory, history = [], [], []
+        landing, live, inventory, history = [], [], [], []
+        requests = {(e["repo"], e["pr"], e.get("head")): settled.get(e["event_id"], {}).get("outcome")
+                    for e in events if e.get("job") == "auto-merge"}
         for repo in rotate(repos, start):
             if len(self.listings) >= pages:
                 # This subset repeats once per repository cycle.
@@ -87,13 +89,22 @@ class Discovery:
                 self.deferred = True
                 continue
             opened = self.numbers.get(repo, set())
+            landing.extend((repo, row["number"]) for path, rows in self.listings.items()
+                           if path.startswith(f"repos/{repo}/pulls?") for row in rows
+                           if _landing(row, requests, repo))
             live.extend((repo, n) for n in opened & pending[repo])
             inventory.extend((repo, n) for n in opened - pending[repo])
             history.extend((repo, n) for n in pending[repo] - opened)
         # Discovery costs PR, status and checks. Leave half the remaining
         # allowance for actions when a full slice fits.
         limit = max(1, budget.remaining // 6)
-        self.selected = _schedule(live, inventory, history, tick, limit)
+        ordinary = _schedule(live, inventory, history, tick, limit)
+        # Every second place, never the first: the rotation above keeps its order
+        # and its first turn, so a request that is always refused starves nobody.
+        places = limit // 2
+        urgent = rotate(sorted(landing), tick * places)[:places]
+        self.selected = list(dict.fromkeys(
+            scope for pair in zip_longest(ordinary, urgent) for scope in pair if scope))[:limit]
         self.deferred |= len(self.selected) < len(live) + len(inventory) + len(history)
 
     def read(self, path, *args):
@@ -123,6 +134,25 @@ class Discovery:
         if number in self.numbers.get(repo, ()):
             return True
         raise ValueError("incomplete open PR inventory")
+
+
+def _landing(row, requests, repo):
+    """Whether the listed PR's landing request can change something this tick.
+
+    An approved PR waited for its turn among every open PR: its request was
+    written, and three drains passed without reading it. The listing already
+    names the head, the labels and the arm. It only orders the work; the arm
+    path reads all of them again."""
+    key = (repo, row["number"], (row.get("head") or {}).get("sha"))
+    labels = row.get("labels")
+    if (key not in requests or row.get("draft") is not False or not isinstance(labels, list)
+            or any(not isinstance(x, dict) or not isinstance(x.get("name"), str) for x in labels)):
+        return False
+    if any(x["name"].casefold() in {"hold", "do-not-merge"} for x in labels):
+        return bool(row.get("auto_merge"))  # armed under a hold: disarm it
+    # A settled arm that is gone again, for example after a hold came and went.
+    return requests[key] is None or (
+        requests[key] == "admitted" and "auto_merge" in row and row["auto_merge"] is None)
 
 
 def _schedule(live, inventory, history, tick, limit):
