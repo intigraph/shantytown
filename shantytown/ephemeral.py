@@ -3751,7 +3751,11 @@ def make_job_tmpdir(rec: dict) -> None:
     path = job_tmpdir(rec)
     if path is None:
         return
-    parent = os.open(JOB_TMP_PARENT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    # The fixed parent's real path: on macOS /tmp is a symlink to private/tmp, and
+    # O_NOFOLLOW on it failed every call there, so no job got its private temp dir
+    # and remove_job_tmpdir kept every one. The stj-* leaf is still never followed.
+    parent = os.open(os.path.realpath(JOB_TMP_PARENT),
+                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # Shared /tmp collisions must refuse rather than repair permissions.
         try:
@@ -4626,6 +4630,10 @@ def _bounds_prompt(rec: dict) -> str:
     root = (ROOT_REFUSED + ROOT_STOP if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
+    if rec.get("test_workers"):
+        # Agents passed -n auto, or a larger -n, and several jobs overloaded one host.
+        root += (f"Test runs: this job's share of the host is {rec['test_workers']} test "
+                 f"workers. `pytest -n auto` uses that number; never pass a larger -n.\n")
     if not limits:
         return root
     suffix = ", whichever comes first" if len(limits) > 1 else ""
@@ -4696,7 +4704,8 @@ def prompt(rec: dict) -> str:
                      "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")
     if rec.get("hold"):
         metadata += ("\nMERGE HOLD: st sets the hold label on this job's pull request and reads it "
-                     "back before anything can arm a merge. You have no command for labels: do not try "
+                     "back before anything can arm a merge. A new one opens as a draft and stays "
+                     "one until a person lifts the hold. You have no command for labels: do not try "
                      "to set or remove one, and do not report it as missing. Never open the pull "
                      "request with `gh pr create`; it would open without the hold.")
     if rec.get("resume_branch"):
@@ -6922,6 +6931,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
+            held = (current.get('end_publication') or {}).get('hold') or {}
+            if verdict == 'done' and held.get('set') is False:
+                # First, so that a shortened summary still says why.
+                from . import pr_hold
+                verdict = 'blocked'
+                summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
         if current and not current.get("result"):
             group = current.get("bound_haul") or {}
             if (group.get("started") or group.get("start_pending")) and not group.get("ending"):
