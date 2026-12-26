@@ -8028,10 +8028,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         host_exempt = req.job == "apply" or bool(preflight_overrides.get("host"))
         # Before a retried original ends: a refusal after that would lose the work.
         if ticket is not None:
-            # Not one that its item has come up to since: that job stands above nothing.
+            # A higher item priority can mask the raise until the item falls back.
             a._raised = ticket.get("raised")
-        elif not (a.retry and _spawn_keep_priority(a, old)):
+        else:
             a._raised = _spawn_raise(a, policy, req.item, actor)
+            if a.retry and a.priority is None:
+                _spawn_keep_priority(a, old)
         if a.retry and not host_exempt:
             if busy := _host_verdict(cfg).refusal:
                 raise eph.Refused(f"{busy}; the original job is unchanged. Retry when it "
@@ -8911,15 +8913,14 @@ def _spawn_raise(a, policy, item, actor) -> dict | None:
             "reason": reason}
 
 
-def _spawn_keep_priority(a, old) -> bool:
+def _spawn_keep_priority(a, old) -> None:
     """A retry takes the slot of the job it replaces, so it stands no lower for this
     start. As ordinary work it could find no slot, after the original in a reserved one
-    had ended. Queued again, it stands where its item does."""
+    had ended. Only the recorded raise survives another trip through the queue."""
+    a._raised = old.get("raised")
     kept, level = old.get("priority"), _spawn_item_level(a, old.get("item"))
-    if a.priority is not None or kept is None or (level is not None and kept >= level):
-        return False
-    a._kept_priority, a._raised = kept, old.get("raised")
-    return True
+    if kept is not None and (level is None or kept < level):
+        a._kept_priority = kept
 
 
 def _spawn_urgent_now(a, policy) -> bool:

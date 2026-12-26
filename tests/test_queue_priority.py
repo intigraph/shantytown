@@ -442,24 +442,55 @@ def test_the_drain_starts_the_item_that_is_highest_now(board):
     assert _order(board.root) == [("it-parked", 0), ("it-first", 1)]
 
 
-def test_raise_survives_launch_at_p0_and_usage_limit(board):
-    root = board.root
+@pytest.mark.parametrize("step", ["drain", "retry", "refused", "recover", "pool"])
+def test_raise_survives_item_promotion(board, store, monkeypatch, step):
+    root, panes, launched = store
     board.put("it-1", 3)
     assert _st(root, *TASK, "it-1", "--harness", "codex", "--priority", "1", *WHY) == cli.OK
     assert _order(root) == [("it-1", 1)]
+    raised = eph.tickets(root)[0]["raised"]
     board.put("it-1", 0)
     _stop_running(root)
-    assert _st(root, "--drain") == cli.OK
-    job, = eph.live(root)
-    assert job["priority"] == 0 and not eph.raised_text(job)
-
     now = cli.time.time()
-    eph.record_result(root, job["name"], "failed", "ended", "usage limit", now)
-    eph.teardown(root, job["name"], kill_session=lambda _: None)
+    qp.listed(root, [vars(board.items["it-1"])], now)
+    assert _order(root) == [("it-1", 0)]
+
+    if step == "recover":
+        assert _claim(root, now)[0] == "it-1"
+        _, notes = eph.claim_next(root, now=now, cap=1, item_state=lambda _: "open",
+                                  pid_alive=lambda _: False, host_hold="busy")
+        assert any("claimer gone" in line for line in notes)
+    else:
+        if step == "refused":
+            panes.behaviour.update(rc=cli.REFUSED, delivered=False,
+                                   during=lambda a: setattr(a, "_admission_busy", True))
+        elif step == "pool":
+            attempts = []
+
+            def full(*args, **kwargs):
+                attempts.append(kwargs["priority"])
+                raise eph.OverCap("last slot taken")
+
+            monkeypatch.setattr(eph, "plan", full)
+        assert _st(root, "--drain") == cli.OK
+        if step == "pool":
+            assert attempts == [0]
+        elif step == "refused":
+            assert launched and not eph.live(root)
+        else:
+            job, = eph.live(root)
+            if step == "retry":
+                assert _st(root, "--retry", job["name"]) == cli.OK
+                job, = eph.live(root)
+            assert job["priority"] == 0 and not eph.raised_text(job)
+            eph.record_result(root, job["name"], "failed", "ended", "usage limit", cli.time.time())
+            eph.teardown(root, job["name"], kill_session=lambda _: None)
+
     board.put("it-1", 3)
-    qp.listed(root, [vars(board.items["it-1"])], now + 1)
+    qp.listed(root, [vars(board.items["it-1"])], cli.time.time() + 1)
     ticket, = eph.tickets(root)
     assert (ticket["priority"], ticket["item_priority"]) == (1, 3)
+    assert ticket["raised"] == raised
     assert WHY[1] in eph.raised_text(ticket)
 
 
