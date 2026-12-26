@@ -63,8 +63,9 @@ def place(ticket: dict, level: int | None, at: float) -> dict:
     """The ticket with its item at `level`. A recorded raise keeps it above its item,
     never below; without one the item's number is the ticket's."""
     from .investigate_alert import alert_ticket
-    if level is None or alert_ticket(ticket):
-        return ticket           # an alert's ticket is frozen into its signed intent
+    # A relaunch can fall back to a listing older than the claimed ticket.
+    if level is None or at < (ticket.get("item_priority_at") or 0) or alert_ticket(ticket):
+        return ticket
     out = dict(ticket, priority=level, item_priority=level, item_priority_at=at)
     out.pop("item_unread", None)
     if raised := ticket.get("raised"):
@@ -174,25 +175,27 @@ def listed(root, rows, at: float, *, now: float | None = None) -> list[dict]:
                         and t.get("waits_on") and t["waits_on"]["until"] <= now]
 
 
-def wrote(root, item: str, level: int) -> list[dict]:
+def wrote(root, item: str, level: int, at: float) -> list[dict]:
     """st itself just wrote this item's priority: its tickets move without any read."""
     if not any(_source(t) == item for t in eph.tickets(root)):
         return []
     with eph.lock(root):
-        now = time.time()
         state = _state(root)
-        if _superseded(state, now):
+        # An unchanged listing leaves no ticket timestamp. A write to another
+        # item, however, says nothing about this one.
+        if at < (state.get("read_at") or 0):
             return []
         freed = []
         for t in eph.tickets(root):
             if _source(t) == item and t.get("state") == eph.QUEUED:
-                new = place(t, level, now)
-                if _changed(t, new):
+                new = place(t, level, at)
+                # Even an unchanged number fences out a delayed write callback.
+                if new != t:
                     eph.enqueue(root, new)
                     if _freed(t, new):
                         freed.append(new)
         # One write invalidates older answers without making a whole batch fresh.
-        _save(root, dict(state, wrote_at=now))
+        _save(root, dict(state, wrote_at=max(at, state.get("wrote_at") or 0)))
         return freed
 
 

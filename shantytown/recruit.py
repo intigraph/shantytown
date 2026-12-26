@@ -701,7 +701,7 @@ READY_WORK_SOURCE = "chaski:ready-work"
 
 
 def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, forgejo=frozenset(),
-                       now=None, bound=None) -> tuple[dict | None, str]:
+                       now=None, bound=None, observed_at=0.0) -> tuple[dict | None, str]:
     """Queue ONE task ticket for a ready-work event that passed ready_work_check.
 
     Returns (ticket, "") or (None, why). The ticket is the pool's own kind
@@ -752,7 +752,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
                               forge="forgejo" if repo in forgejo else "github")
         ticket = queue_priority.place(
             eph.ticket_for(req, harness=harness, priority=level, requester=REQUESTER, now=now),
-            level, now)
+            level, observed_at)
         ticket["rank"] = row.get("rank")
         if bound:
             from .pr_events import ready_work_wire

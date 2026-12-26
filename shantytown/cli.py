@@ -7900,6 +7900,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise eph.Refused(refusal)
             if census is not None:
                 census.result()
+            a._spawn_priority_at = time.time()
             context = _spawn_item_context(a, req.item)
             snapshot = getattr(a, "_spawn_item_snapshot", None)
             if req.job == "task" and getattr(snapshot, "issue_type", None) == "haul":
@@ -7917,6 +7918,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                             or event["repo"] != req.repo or event["event_id"] != req.request_id
                             or snapshot.revision != event["revision"]):
                         raise eph.Refused("queued ready haul disabled or changed")
+                a._spawn_priority_at = time.time()
                 req, a._bound_first, group, a._bound_shown = bound_haul.resolve(
                     _spawn_reader(a), req, policy, expected=expected)
                 if expected and ticket.get("haul_plan") != group["plan"]:
@@ -8213,6 +8215,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec["host_admission"] = pressure.wire()
             if rec["harness"] == "codex":
                 # A usage-limit requeue copies these into its ticket.
+                observed = _spawn_stand(a, req, a._launch_place)
+                for key in ("item_priority", "item_priority_at"):
+                    if key in observed:
+                        rec[key] = observed[key]
                 for flag in ("automatic_pr", "auto_harness"):
                     if getattr(a, "_" + flag, False) or (ticket or {}).get(flag):
                         rec[flag] = True
@@ -8840,11 +8846,13 @@ def _spawn_stand(a, req, ticket, *, read=False) -> dict:
     an item this launch could not read is asked for once more. A failed read leaves
     the last known number, never "after everything else"."""
     from . import queue_priority
-    level, at = _spawn_item_level(a, req.item), time.time()
+    level = _spawn_item_level(a, req.item)
+    at = getattr(a, "_spawn_priority_at", 0.0)
     if level is None and read:
         from .work_item import exact
         source = req.bound_members[0] if req.bound_members else req.item
         try:
+            at = time.time()
             level = exact(_tracker(a), source).priority
         except Exception:  # noqa: BLE001 — the last listing may still know it
             level, at = queue_priority.last_known(a.root, source)
@@ -8935,7 +8943,7 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, *, read=False) -> dict:
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
                             if k not in ("state", "claimed_by", "claimed_at", "claim_id")})
-    # After the claimed ticket is folded in: this launch read the item later.
+    # Compare the launch observation with the claimed ticket, even on fallback.
     replacement = _spawn_stand(a, req, replacement, read=read)
     if getattr(a, "_automatic_pr", False):
         replacement["automatic_pr"] = True
@@ -10550,6 +10558,7 @@ def _drain_ready_context(a, ctx: dict) -> dict:
         if ctx.get("_haul") and not policy.ready_hauls:
             ctx["error"] = "bound haul recruitment disabled"
             return ctx
+        ctx["ready_at"] = time.time()
         if policy.ready_hauls:
             rows = recruit_mod.grouped_ready(_spawn_reader(a))
         else:
@@ -10639,6 +10648,7 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     reason = ev["reason"]
     verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"],
                                            ready_hauls=ctx["policy"].ready_hauls)
+    observed_at = ctx.get("ready_at", 0.0)
     bound = None
     if verdict is None and grouped:
         from . import bound_haul
@@ -10649,6 +10659,7 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
             req = eph.Request("task", ev["item"], repo=ev["repo"],
                               forge="forgejo" if ev["repo"] in ctx["forgejo"] else "github")
             try:
+                observed_at = time.time()
                 bound = bound_haul.resolve(_spawn_reader(a), req, policy, expected=ev["bound_members"])
             except eph.Refused as error:
                 verdict = "pending", str(error)
@@ -10682,7 +10693,7 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     try:
         ticket, why = recruit_mod.enqueue_ready_work(
             a.root, ctx["policy"], ev, row, admits=ctx["admits"], balance=ctx.get("balance"),
-            forgejo=ctx["forgejo"], bound=bound)
+            forgejo=ctx["forgejo"], bound=bound, observed_at=observed_at)
     except eph.Refused as error:
         ticket, why = None, str(error)
     if ticket is None:
@@ -11480,7 +11491,7 @@ def _spawn_recover_launches(a) -> list[str]:
 def _board_listed(root, rows, asked_at, log) -> None:
     """Every reader of the one open listing a tend pass makes."""
     from . import lost_starts, queue_priority
-    lost_starts.save_board(root, rows)
+    lost_starts.save_board(root, rows, now=asked_at)
     try:
         queue_priority.start_now(root, queue_priority.listed(root, rows, asked_at))
     except Exception as error:  # noqa: BLE001 — the next listing or drain moves the tickets

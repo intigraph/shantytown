@@ -180,15 +180,17 @@ def test_a_failed_read_keeps_the_last_numbers_and_the_list_says_they_are_old(tmp
 def test_a_newer_unchanged_p0_supersedes_the_whole_batch(tmp_path, monkeypatch, source, failed):
     _ticket(tmp_path, "it-1", 0, NOW - 100, "a" * 12)
     qp.listed(tmp_path, [_row("it-1", 0)], NOW - 100, now=NOW)
-    monkeypatch.setattr(eph, "enqueue", lambda *a: pytest.fail("written again"))
+    if source == "listed":
+        monkeypatch.setattr(eph, "enqueue", lambda *a: pytest.fail("written again"))
     accepted = {}
 
     def read(items):
         if source == "listed":
             qp.listed(tmp_path, [_row("it-1", 0)], NOW + 1, now=NOW + 1)
         else:
-            monkeypatch.setattr(qp.time, "time", lambda: NOW + 1)
-            qp.wrote(tmp_path, "it-1", 0)
+            qp.wrote(tmp_path, "it-1", 0, NOW + 1)
+            assert eph.tickets(tmp_path)[0]["item_priority_at"] == NOW + 1
+            qp.wrote(tmp_path, "it-1", 2, NOW)
         accepted.update(qp._state(tmp_path))
         if failed:
             raise TimeoutError
@@ -423,6 +425,9 @@ def test_the_drain_starts_the_item_that_is_highest_now(board):
 def test_a_requeued_and_a_usage_limited_job_stand_at_the_item(board):
     rec = _rec(board.root, item="it-1", harness="codex", priority=0, ended_at=NOW, spawned_by="boss",
                raised={"from": 3, "to": 1, "by": "boss", "at": NOW, "reason": "x"})
+    carried = eph._usage_ticket(dict(rec, item_priority=0, item_priority_at=NOW - 5))
+    assert carried["item_priority_at"] == NOW - 5
+    assert qp.place(carried, 3, NOW - 10)["priority"] == 0
     ticket = qp.place(eph._usage_ticket(rec), 3, NOW)
     assert (ticket["priority"], ticket["item_priority"]) == (1, 3)
     ticket = qp.place(eph._usage_ticket({k: v for k, v in rec.items() if k != "raised"}), 3, NOW)
@@ -473,7 +478,18 @@ def test_a_priority_that_st_writes_moves_the_ticket_without_a_read(tmp_path, mon
     _ticket(tmp_path, item, 2, NOW, "a" * 12)
     args = cli._parse_args(["--root", str(tmp_path), "work", "item", "update", item, "--priority", "0",
                             *(["--dry-run"] if dry_run else [])])
+    clock = [NOW]
+    monkeypatch.setattr(work_item.time, "time", lambda: clock[0])
+    exact = work_item.exact
+
+    def slow_read(*args):
+        clock[0] += 10
+        return exact(*args)
+
+    monkeypatch.setattr(work_item, "exact", slow_read)
     work_item.command(args, tracker)
+    if not dry_run:
+        assert eph.tickets(tmp_path)[0]["item_priority_at"] == clock[0] - 10
     assert _order(tmp_path) == [(item, 2 if dry_run else 0)] and len(kicks) == (0 if dry_run else 1)
 
 
@@ -486,3 +502,75 @@ def test_the_list_shows_how_many_tickets_run_on_p0(board, capsys):
     assert _st(board.root, "--list", "--json") == cli.OK
     (ticket,) = [r for r in json.loads(capsys.readouterr().out) if r["state"] == eph.QUEUED]
     assert (ticket["priority"], ticket["item_priority"]) == (0, 0)
+
+@pytest.mark.parametrize("offset, expected", [(-1, 0), (1, 2)])
+def test_verified_writes_follow_read_order_even_when_callbacks_reverse(tmp_path, offset, expected):
+    _ticket(tmp_path, "it-1", 2, NOW - 30, "a" * 12)
+    _ticket(tmp_path, "it-2", 3, NOW - 30, "b" * 12)
+    qp.wrote(tmp_path, "it-1", 0, NOW)
+    qp.wrote(tmp_path, "it-2", 1, NOW + 10)
+    qp.wrote(tmp_path, "it-1", 2, NOW + offset)
+    by_item = {t["item"]: t for t in eph.tickets(tmp_path)}
+    assert by_item["it-1"]["priority"] == expected
+    assert by_item["it-1"]["item_priority_at"] == NOW + max(0, offset)
+    assert qp._state(tmp_path)["wrote_at"] == NOW + 10
+
+
+def test_unchanged_listing_supersedes_delayed_write(tmp_path):
+    _ticket(tmp_path, "it-1", 0, NOW - 30, "a" * 12)
+    qp.listed(tmp_path, [_row("it-1", 0)], NOW - 20)
+    qp.listed(tmp_path, [_row("it-1", 0)], NOW)
+    qp.wrote(tmp_path, "it-1", 2, NOW - 10)
+    assert _order(tmp_path) == [("it-1", 0)]
+
+
+def test_late_listing_cannot_replace_fallback_or_newer_claim(board):
+    cli._board_listed(board.root, [_row("it-1", 2)], NOW, pytest.fail)
+    cli._board_listed(board.root, [_row("it-1", 3)], NOW - 1, pytest.fail)
+    assert qp.last_known(board.root, "it-1") == (2, NOW)
+    args = types.SimpleNamespace(root=board.root, priority=None)
+    req = eph.Request("task", "it-1")
+    claimed = qp.place({}, 0, NOW + 1)
+    replacement = cli._spawn_relaunch_ticket(
+        args, {"harness": "codex"}, req, "boss", claimed, read=True)
+    assert (replacement["priority"], replacement["item_priority_at"]) == (0, NOW + 1)
+
+
+def test_spawn_keeps_the_start_of_the_context_read(board, monkeypatch):
+    board.put("it-1", 2)
+    context = cli._spawn_item_context
+    clock = [NOW]
+    monkeypatch.setattr(cli.time, "time", lambda: clock[0])
+
+    def slow_context(a, item):
+        clock[0] += 10
+        return context(a, item)
+
+    monkeypatch.setattr(cli, "_spawn_item_context", slow_context)
+    assert _st(board.root, *TASK, "it-1") == cli.OK
+    ticket, = eph.tickets(board.root)
+    assert ticket["item_priority_at"] == NOW < ticket["enqueued_at"]
+    qp.wrote(board.root, "it-1", 0, NOW + 5)
+    assert _order(board.root) == [("it-1", 0)]
+
+
+def test_ready_event_preserves_observation_across_admission(tmp_path):
+    event = dict(item="it-1", event_id="ready", revision="v1")
+    ticket, why = recruit.enqueue_ready_work(
+        tmp_path, config.Ephemeral(max_agents=10), event, _row("it-1", 2, repo="o/n"),
+        admits=lambda h: True, observed_at=NOW, now=NOW + 10)
+    assert ticket, why
+    assert ticket["item_priority_at"] == NOW and ticket["enqueued_at"] == NOW + 10
+    qp.wrote(tmp_path, "it-1", 0, NOW + 5)
+    assert _order(tmp_path) == [("it-1", 0)]
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_retry_relaunch_uses_the_item_or_first_member_read_time(bound):
+    req = eph.Request("task", "it-1", bound_members=("it-2", "it-3") if bound else ())
+    args = types.SimpleNamespace(priority=None, _spawn_priority_at=NOW,
+                                 _spawn_item_snapshot=WorkItem("it-1", title="t", priority=2),
+                                 _bound_first=WorkItem("it-2", title="t", priority=1) if bound else None)
+    assert cli._spawn_keep_priority(args, {"item": "it-1", "priority": 0})
+    ticket = cli._spawn_relaunch_ticket(args, {"harness": "codex", "attempt": 2}, req, "boss", None)
+    assert ticket["priority"] == (1 if bound else 2)
+    assert ticket["item_priority_at"] == NOW

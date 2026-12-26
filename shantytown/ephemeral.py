@@ -7189,7 +7189,8 @@ def _usage_ticket(rec):
     for key in ("despite_live", "despite_blocker"):
         if rec.get(key):
             ticket[key] = rec[key]["reason"]
-    return ticket
+    from .queue_priority import place
+    return place(ticket, rec.get("item_priority"), rec.get("item_priority_at") or 0)
 
 
 def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None,

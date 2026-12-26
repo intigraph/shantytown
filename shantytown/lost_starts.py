@@ -194,8 +194,13 @@ def save_board(root, rows, *, now=None) -> None:
     passed: an item missing from it is taken as closed."""
     items = {str(row["id"]): {key: row[key] for key in _BOARD_KEYS if row.get(key) is not None}
              for row in rows if isinstance(row, dict) and row.get("id")}
-    _write(root, directory(root) / "board.json",
-           {"at": time.time() if now is None else now, "items": items})
+    at = time.time() if now is None else now
+    # Concurrent tend sweeps can finish in reverse order. A late copy would
+    # also regress the fallback priority used by a new spawn.
+    with eph.lock(root):
+        previous, _ = _board(root, [])
+        if previous is None or at >= previous:
+            _write(root, directory(root) / "board.json", {"at": at, "items": items})
 
 
 def _board(root, unknown: list) -> tuple[float | None, dict]:
