@@ -355,7 +355,8 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
         # Before the push: a new head must never reach a pull request that was
         # to wait and does not show it.
         try:
-            pr_hold.ensure(gh, repo, pr, forge=rec.get("forge", "github"))
+            comment = pr_hold.ensure(gh, repo, pr, forge=rec.get("forge", "github"),
+                                     details=rec.get("hold_details"))
         except Exception as error:
             refused = eph.Refused(f"PR #{pr} is NOT HELD: {error}; nothing was pushed; "
                                   "set the hold label by hand")
@@ -384,7 +385,7 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
         raise eph.Refused('publication read-back UNKNOWN; inspect remote, never blindly repeat the push')
     result = dict(repo=repo, pr=pr, branch=branch, head=head, verified=True)
     if held:
-        result["hold"] = {"set": True}
+        result["hold"] = {"set": True, **comment}
     if warnings:
         result["warnings"] = warnings
     return result

@@ -823,7 +823,7 @@ def run(*args, **kwargs):
 
 
 def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
-         create=False, draft=False, dry_run=False, api=None, patch_api=None, hold=False,
+         create=False, draft=False, dry_run=False, api=None, patch_api=None, hold=False, hold_details=None,
          hold_paths=False, progress):
     from . import pr_lineage
     if api is None:
@@ -1003,7 +1003,7 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     if hold:
         from . import pr_hold
         review["hold"] = pr_hold.settle_new(api, repo, result["number"], forge=forge,
-                                            because=because)
+                                            because=because, details=hold_details)
         held_note = "; " + pr_hold.line(review["hold"])
         if review["hold"]["draft"] is not None:
             review["draft"] = review["hold"]["draft"]
@@ -1125,7 +1125,7 @@ def _job_hold(args):
             print(f"no ledger record for job {name}: cannot tell whether it was launched with "
                   "--hold, so st does not set the hold label on this pull request",
                   file=sys.stderr)
-        return pr_hold.wanted(rec)
+        return rec if pr_hold.wanted(rec) else None
     except (eph.Refused, OSError, ValueError) as error:
         # A PR opened without its hold is what this option prevents.
         raise Refused(f"job record unreadable ({type(error).__name__}); cannot tell whether "
@@ -1135,7 +1135,23 @@ def _job_hold(args):
 def command(args):
     try:
         from .ephemeral import is_ephemeral_name
-        options = {"hold": True} if _job_hold(args) else {}
+        from . import hold_comment, ephemeral as eph
+        if getattr(args, "renew_hold", None) is not None:
+            from .forge_lifecycle import api
+            if args.create or args.draft or is_ephemeral_name(os.environ.get("SHANTY_AGENT", "")):
+                raise Refused("renewal is an operator action on an existing held PR")
+            try:
+                print(hold_comment.renew(api({"forge": args.forge}, github), args.repository,
+                                         args.renew_hold, hold_comment.details(args), dry_run=args.dry_run))
+            except eph.Refused as error:
+                raise Refused(str(error)) from error
+            return 0
+        if any(getattr(args, "hold_" + key, None) is not None for key in hold_comment.DEFAULT):
+            raise Refused("hold details require --renew-hold")
+        job = _job_hold(args)
+        options = {"hold": True} if job else {}
+        if job and job.get("hold_details"):
+            options["hold_details"] = job["hold_details"]
         if is_ephemeral_name(os.environ.get("SHANTY_AGENT", "")):
             options["hold_paths"] = True      # anybody else can label their own PR
         body = args.body_file.read_text() if args.body_file else ""
@@ -1158,7 +1174,8 @@ def command(args):
                         {"repo": args.repository, "head": result["candidate"]["head"],
                          "branch": result["candidate"]["head_ref"],
                          "pr": result["number"], "url": result["created"], "verified": True,
-                         "authorship": note},
+                         "authorship": note,
+                         **({"hold_missing": True} if (result.get("hold") or {}).get("pending") else {})},
                         args.checkout)
                 except (eph.Refused, OSError, AttributeError) as error:
                     result["publication_record"] = "UNKNOWN: " + str(error)

@@ -192,6 +192,7 @@ st repo                       a shared project repo
   push <repo> [agent] --branch <destination>  push wt/<agent> to EVERY remote; requires explicit destination
   context <query>             what code should I be looking at? (bobbin)
   pr <owner/repo> --bead <id>  advisory overlap inventory; --create opens ready unless --draft
+  pr <owner/repo> --renew-hold N [--forge github|forgejo] [--dry-run]  explain a held PR
 st ops                        the installation
   hygiene [paths ...] [--roots] [--json]  inspect repository coverage and unpushed work
   doctor [--install]          what's installed, stale, missing (out-of-box)

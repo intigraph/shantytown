@@ -4116,6 +4116,36 @@ labels, so the pull request stood open and unheld until a person set the label.
 st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
 ```
 
+When st adds the label it also posts a one-line `hold-v1` comment. The owner
+is the role `lead`. With just `--hold`, the kind is `review`, the reason is
+"waits for an independent review" and the deadline is 24 hours from labelling,
+rounded down to a UTC minute. To change these details, give all three options.
+
+```bash
+st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold \
+  --hold-kind order --hold-reason "lands after the change below" --hold-until 'example/widget#12'
+```
+
+The kind can be `order`, `window`, `review`, `security`, `permissions`,
+`credentials`, `workflow` or `decision`. Use one public sentence up to 200
+characters, without names, hosts or tracker IDs. The end condition is a
+pull request to merge, a future UTC minute (`YYYY-MM-DDTHH:MMZ`) within
+24 hours, or `decision` for a decision hold. A PR dependency becomes overdue
+after 24 hours. Tickets and retries keep these options.
+
+An existing label and its comment are left alone. To explain or renew an
+existing hold, preview the comment below and remove `--dry-run` to post it.
+Use `--forge forgejo` for Forgejo. This command never changes labels.
+
+```bash
+st repo pr example/widget --renew-hold 15 --dry-run \
+  --hold-kind decision --hold-reason "needs a maintainer decision" --hold-until decision
+```
+
+If the comment cannot be verified, the label stays. The job result reports
+the missing comment. Reap checks the label history and existing comments
+before retrying. If the deadline has passed, renew with a new reason.
+
 - **New pull request.** No forge creates a pull request with a label in one
   step, so st opens it as a draft, sets the label, and reads the label and the
   draft state back. This applies to the job's DONE ending and to `st repo pr`.

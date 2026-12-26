@@ -3241,7 +3241,11 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("repository", help="explicit forge owner/name")
     pr.add_argument("--checkout", type=Path, default=Path.cwd())
     pr.add_argument("--base", default="main")
-    pr.add_argument("--bead", required=True)
+    target = pr.add_mutually_exclusive_group(required=True)
+    target.add_argument("--bead")
+    target.add_argument("--renew-hold", type=int, metavar="N", help="explain an existing hold on PR N")
+    pr.add_argument("--forge", choices=("github", "forgejo"), default="github", help="forge for --renew-hold")
+    hold_comment.arguments(pr)
     pr.add_argument("--bead-family", action="append", default=[])
     pr.add_argument("--title")
     pr.add_argument("--body-file", type=Path)
@@ -7589,10 +7593,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         unattended = admin_dangerous if policy.unattended is None else policy.unattended
         if getattr(a, "hold", False) and (why := pr_hold.refusal(req.job, unattended=unattended)):
             raise eph.Refused(why)
-        if getattr(a, "hold", False):
-            a.hold_details = hold_comment.details(a, (old if a.retry else ticket or {}).get("hold_details"))
-            if a.hold_details == hold_comment.DEFAULT:
-                print("  hold: review, waits for an independent review, until 24 hours after labelling")
         if read_only:
             read_only_job.require_enforceable(eph.harness_for(req, policy), unattended=unattended)
         if (recruiter_scope is not None or recruitment is not None) and not unattended:
@@ -11579,6 +11579,11 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             problems += job_item_status.retry(a.root, lambda: _tracker(a), acting=_declared_actor)
         except Exception as error:  # noqa: BLE001 — a status retry must never stop the reap
             problems.append(f"item status retry unproved ({type(error).__name__})")
+        try:
+            from . import hold_comment
+            problems += hold_comment.retry(a.root, lambda rec: eph.publication_request(a.root, rec, reap_cfg))
+        except Exception as error:
+            problems.append(f"hold comment retry unproved ({type(error).__name__})")
         try:
             lines += _spawn_report_lost(a)
         except Exception as error:  # noqa: BLE001 — a report must never stop the reap

@@ -6636,6 +6636,23 @@ def _publish_stranded_triage(rec, *, git, gh):
             "remote SHA verified")
 
 
+@contextmanager
+def publication_request(root, current, policy):
+    """Use the same credential scope for a late comment as for publication."""
+    from .forge_lifecycle import api
+    from .pr_preflight import github
+    from .credentials import delivery_environment
+    from .job_forgejo_auth import environment
+    env = environment(root, current, environ={**os.environ, **policy.env})
+    # Explicit delivery supersedes legacy resolution, as at launch.
+    if any('jobs' in row['to'] and row['name'] in
+           {'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}
+           for row in policy.credentials):
+        env.pop('SHANTY_FORGE_AUTH_ERROR', None)
+    with delivery_environment(root, 'jobs', environ=env) as delivered:
+        yield api(current, github, environ=delivered)
+
+
 def record_publication(root, name, receipt, workspace):
     """Diagnostic receipt, fenced to this live job's repository and checkout."""
     with lock(root):
@@ -6645,6 +6662,9 @@ def record_publication(root, name, receipt, workspace):
                 or not _SHA.fullmatch(receipt.get("head") or "")
                 or receipt.get("verified") is not True):
             raise Refused("publication receipt is not bound to a live source-job checkout")
+        if receipt.get("hold_missing") is True and rec.get("hold"):
+            # The job may signal a missed write, never supply its public body.
+            rec["hold_retry"] = {"pr": receipt["pr"], "through": time.time()}
         rec["publication"] = receipt
         rec.pop("publication_refusal", None)
         write(root, rec)
@@ -7173,22 +7193,8 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                 summary = (summary + '\n' + read_only_job.ending(root, current)).strip()
         elif (current and current.get('result') is None and policy.ephemeral.task_publish_first
                 and current.get('job') == 'task' and current.get('workspace')):
-            from contextlib import contextmanager
-
-            from .forge_lifecycle import api
-            from .pr_preflight import github
-            @contextmanager
             def request():
-                from .credentials import delivery_environment
-                from .job_forgejo_auth import environment
-                env = environment(root, current, environ={**os.environ, **policy.env})
-                # Explicit delivery supersedes legacy resolution, as at launch.
-                if any('jobs' in row['to'] and row['name'] in
-                       {'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}
-                       for row in policy.credentials):
-                    env.pop('SHANTY_FORGE_AUTH_ERROR', None)
-                with delivery_environment(root, 'jobs', environ=env) as delivered:
-                    yield api(current, github, environ=delivered)
+                return publication_request(root, current, policy)
             try:
                 if note := task_checkpoint.preserve(root, current, api_context=request,
                                                      publication_items=policy.ephemeral.publication_items,
