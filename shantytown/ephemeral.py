@@ -22,6 +22,7 @@ so the rules can be tested without any of them.
 """
 from __future__ import annotations
 
+import copy
 import fcntl
 import hashlib
 import json
@@ -513,9 +514,8 @@ def abandoned_launches(root) -> list[dict]:
     """Jobs still LAUNCHING whose launcher is gone. A job under its own UID is
     left out: only its launcher contract can prove what is running there."""
     out = []
-    for seen in records(root):
-        if (seen.get("state") != LAUNCHING or "uid_binding" in seen
-                or not launcher_gone(root, seen)):
+    for seen in records(root, only=lambda r: r.get("state") == LAUNCHING):
+        if "uid_binding" in seen or not launcher_gone(root, seen):
             continue
         # A launch that just succeeded frees its lock too. Read again now that
         # the launcher can no longer write, or a live job could be ended here.
@@ -713,36 +713,112 @@ def _skip_record(path, error):
     print(f"ledger: skipped {path.name!r} ({type(error).__name__})", file=sys.stderr)
 
 
+#: Parsed hot records of this launch: {directory: {file name: (stamp, record)}}.
+_PARSED: ContextVar[dict | None] = ContextVar("ephemeral_parsed_records", default=None)
+#: A file written this recently is parsed again: two writes within one tick of the
+#: file system clock could leave the same stamp.
+_STAMP_SETTLES_NS = 1_000_000_000
+
+
+@contextmanager
+def parse_once():
+    """Within this block a hot record is parsed again only when its file changed.
+
+    One launch asks the ledger more than ten questions before it has a slot, and
+    each parsed all 5,000 files: measured, 12 s of CPU, most of it under the lock
+    every other launch waits for. Each question still lists the directory and
+    stats every file, so an answer is never older than it was without this."""
+    if _PARSED.get() is not None:
+        yield
+        return
+    token = _PARSED.set({})
+    try:
+        yield
+    finally:
+        _PARSED.reset(token)
+
+
+def _stamp(meta):
+    return meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns
+
+
+def _parse_changed(root, seen: dict):
+    """(path, record, error) for each hot record, in records() order. The record
+    is shared: a caller that hands it out copies it."""
+    directory = ledger_dir(root)
+    known = seen.setdefault(str(directory), {})
+    stamps = {}
+    try:
+        with _ledger_directory(root, directory) as fd:
+            for name in os.listdir(fd):
+                if job_names.is_record_file(name) and not name.endswith(BINDING_SUFFIX):
+                    try:
+                        stamps[name] = _stamp(os.stat(name, dir_fd=fd, follow_symlinks=False))
+                    except OSError:
+                        stamps[name] = None     # the read below names the reason
+    except OSError:
+        # No directory, or one that must not be opened: then each file says so.
+        stamps = {p.name: None for p in record_files(directory)}
+    for name in sorted(stamps):
+        path, held = directory / name, known.get(name)
+        if held is None or held[0] != stamps[name]:     # None never matches
+            known.pop(name, None)
+            try:
+                with _open_record(root, path) as (stream, meta):
+                    held = _stamp(meta), json.load(stream)
+            except _RECORD_ERRORS as error:
+                yield path, None, error
+                continue
+            if time.time_ns() - max(meta.st_mtime_ns, meta.st_ctime_ns) > _STAMP_SETTLES_NS:
+                known[name] = held
+        yield path, held[1], None
+
+
+def _hot_records(root, ended):
+    seen = _PARSED.get()
+    if seen is not None and not ended:
+        yield from _parse_changed(root, seen)
+        return
+    for p in record_files(ledger_dir(root)):
+        try:
+            rec = _read_ended(root, p) if ended else _read_record(root, p)
+        except _RECORD_ERRORS as error:
+            yield p, None, error
+        else:
+            yield p, rec, None
+
+
 def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False,
-            unreadable: list | None = None) -> list[dict]:
+            unreadable: list | None = None, only=None) -> list[dict]:
     """Hot ledger records: every job not yet archived (aegis-wye3.2).
 
     History readers pass include_archive=True. `where(row)` then narrows the
     ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
-    files that can match are opened; hot records are always all returned.
+    files that can match are opened; hot records are all returned, or those that
+    `only(record)` accepts. `only` must not change the record it is shown.
     `unreadable`, when given, receives the name of each hot record left out."""
-    out = []
-    for p in record_files(ledger_dir(root)):
-        try:
-            rec = _read_ended(root, p) if ended else _read_record(root, p)
-            if isinstance(rec, dict):
-                out.append(rec)
-            elif strict and not ended:
-                raise ValueError("invalid ledger record")
-            elif unreadable is not None:
-                unreadable.append(p.stem)
-        except _RECORD_ERRORS as error:
+    out, hot, shared = [], set(), _PARSED.get() is not None and not ended
+    for p, rec, error in _hot_records(root, ended):
+        if error is not None:
             if strict:
-                raise
+                raise error
             # A record that finished moving to the archive is not a damaged one.
             if unreadable is not None and not isinstance(error, FileNotFoundError):
                 unreadable.append(p.stem)
             if ended:
                 _skip_record(p, error)
+        elif isinstance(rec, dict):
+            hot.add(rec.get("name"))
+            if only is None or only(rec):
+                out.append(copy.deepcopy(rec) if shared else rec)
+        elif strict and not ended:
+            raise ValueError("invalid ledger record")
+        elif unreadable is not None:
+            unreadable.append(p.stem)
     if include_archive:
         from .ephemeral_archive import archived_records
-        hot = {r.get("name") for r in out}
-        out.extend(r for r in archived_records(root, where) if r.get("name") not in hot)
+        out.extend(r for r in archived_records(root, where) if r.get("name") not in hot
+                   and (only is None or only(r)))
     return out
 
 
@@ -754,7 +830,7 @@ def review_records(root, items, targets):
             row.get("item") in items or
             (row.get("repo") and row.get("pr") and pe.scope(row) in targets))
 
-    return records(root, include_archive=True, where=relevant)
+    return records(root, include_archive=True, where=relevant, only=relevant)
 
 
 def review_history(root, items, targets):
@@ -764,11 +840,15 @@ def review_history(root, items, targets):
 
 def live(root) -> list[dict]:
     """Every job not yet torn down. ENDING counts: its pane may still be up."""
-    return live_jobs(records(root))
+    return records(root, only=_is_live)
+
+
+def _is_live(rec) -> bool:
+    return rec.get("state") in (LAUNCHING, LIVE, ENDING)
 
 
 def live_jobs(jobs):
-    return [r for r in jobs if r.get("state") in (LAUNCHING, LIVE, ENDING)]
+    return [r for r in jobs if _is_live(r)]
 
 
 def slot_holders(jobs):
@@ -939,7 +1019,7 @@ def recent_blocked_end(root, item: str, now: float,
     re-attempting what the job before it had just reported as blocked. A job
     that died or failed is not a report and never holds the item."""
     best = None
-    for rec in records(root):
+    for rec in records(root, only=lambda r: r.get("item") == item):
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
         ended = rec.get("ended_at")
         if (rec.get("job") != "task" or rec.get("item") != item or rec.get("state") != DONE
@@ -988,7 +1068,8 @@ def landed_result(root, item: str, now: float) -> dict | None:
     hold legitimate follow-up work. Resolved PRs have a separate launch guard."""
     best = None
     for rec in records(root, include_archive=True,
-                       where=lambda row: row.get("job") == "task" and row.get("item") == item):
+                       where=lambda row: row.get("job") == "task" and row.get("item") == item,
+                       only=lambda r: r.get("item") == item):
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
         ended = rec.get("ended_at")
         publication = rec.get("publication")
@@ -1078,7 +1159,8 @@ def latest_task_report(root, item: str) -> dict | None:
     refused the first."""
     best = None
     for rec in records(root, include_archive=True,
-                       where=lambda row: row.get("job") == "task" and row.get("item") == item):
+                       where=lambda row: row.get("job") == "task" and row.get("item") == item,
+                       only=lambda r: r.get("item") == item):
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
         ended = rec.get("ended_at")
         if (rec.get("job") != "task" or rec.get("item") != item or rec.get("state") != DONE
@@ -1780,7 +1862,7 @@ def lane_refusal(root, repo: str, spacing_minutes: int, now: float) -> str:
 def lane_state(root, repo: str, spacing_minutes: int, now: float) -> tuple[str, float | None]:
     """(refusal, not_before) for the repo's merge lane: "" when free. not_before
     is when spacing ends, or None while a live job holds the lane."""
-    merges = [r for r in records(root) if r.get("job") == "merge" and r.get("repo") == repo]
+    merges = records(root, only=lambda r: r.get("job") == "merge" and r.get("repo") == repo)
     holder = next((r for r in merges if r.get("state") in (LAUNCHING, LIVE, ENDING)), None)
     if holder:
         return f"merge lane for {repo} is held by {holder['name']}; one merge at a time", None
@@ -2250,7 +2332,9 @@ def slots_ahead(root, me: dict, now: float, *, policy=None) -> list[dict]:
     a more urgent launch. With `policy`, for a start by hand, also the queued
     tickets the next drain would launch first: such a start stands in the same
     line and does not pass a more urgent ticket."""
-    mine, jobs = _order(me), records(root)
+    mine, claims = _order(me), {t["id"] for t in tickets(root)}
+    # A claim's job record matters in any state: it says the claim has launched.
+    jobs = records(root, only=lambda r: _is_live(r) or r.get("ticket") in claims)
     ahead = [t for t in starting(root, jobs, now)
              if t["id"] != me["id"] and _order(t) < mine]
     if policy is not None:

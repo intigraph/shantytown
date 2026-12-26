@@ -777,6 +777,19 @@ def _local_governors(a):
     return cfg, out
 
 
+def _routing_census(a, name, read):
+    """One count of the running agents for all the lanes a launch may route to.
+
+    Only `_spawn_admits` holds one, and it only picks the harness. The check of the
+    reserved job has no such store, so it always counts again."""
+    held = getattr(a, '_routing_counts', None)
+    if held is None:
+        return read()
+    if name not in held:
+        held[name] = read()
+    return held[name]
+
+
 def _governor_agents(a):
     """Small local census, charged to the running process before the card."""
     from .deployment import local_host
@@ -784,10 +797,8 @@ def _governor_agents(a):
     panes = _panes(a)
     cfg, _err = config.load_or_default(a.root)
     from . import accounts, account_state
-    rows = []
-    for card in _registry(a).all().exact():
-        if getattr(card, 'host', None) not in (None, host):
-            continue
+
+    def row(card):
         live = bool(card.pane and panes.exists(card.pane))
         actual = None
         reader = getattr(panes, 'cmdline', None)
@@ -795,10 +806,53 @@ def _governor_agents(a):
             actual = harness_mod.running_name(reader(card.pane))
         running = account_state.process_card(a.root, card, cfg, panes)
         account = accounts.selected(running, cfg)
-        rows.append(dict(name=card.name, host=host, live=live,
-                         harness=actual or harness_mod.name_for(running, root=a.root),
-                         account=account.name if account else None))
-    return rows
+        return dict(name=card.name, host=host, live=live,
+                    harness=actual or harness_mod.name_for(running, root=a.root),
+                    account=account.name if account else None)
+
+    return _each_pane(row, [card for card in _registry(a).all().exact()
+                            if getattr(card, 'host', None) in (None, host)])
+
+
+class _Started:
+    """A read that runs beside its caller. `result()` waits, and returns or raises
+    what the read did. A refusal in between leaves it behind, so the thread is a
+    daemon: it must not keep a refused command waiting for a slow host."""
+
+    def __init__(self, read):
+        import contextvars
+        import threading
+        self._read, self._answer, self._error = read, None, None
+        self._thread = threading.Thread(target=contextvars.copy_context().run,
+                                        args=(self._run,), daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            self._answer = self._read()
+        except BaseException as error:  # noqa: BLE001 - raised again in result()
+            self._error = error
+
+    def result(self):
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        return self._answer
+
+
+#: Each pane costs a census several tmux and ps calls, about 70 ms on a busy host.
+_CENSUS_WORKERS = 8
+
+
+def _each_pane(read, cards) -> list:
+    """`read(card)` for every card, in their order, a few at the same time."""
+    cards = list(cards)
+    if len(cards) < 2:
+        return [read(card) for card in cards]
+    from concurrent.futures import ThreadPoolExecutor
+    from .query_identity import context_map
+    with ThreadPoolExecutor(max_workers=min(_CENSUS_WORKERS, len(cards))) as pool:
+        return list(context_map(pool, read, cards))
 
 
 def _governors(a):
@@ -810,10 +864,12 @@ def _governors(a):
     fleet = getattr(a, '_account_governor', None)
     if fleet is None:
         host = local_host(a.root) or 'local'
+        # The peers answer over SSH and do not depend on this host's own census.
+        peers = _Started(lambda: fg.collect(cfg.host_peers))
         snapshot = fg.snapshot(host, local, _governor_agents(a),
                                hosts=[host, *cfg.host_peers],
                                admission_owner=cfg.host_admission_owner, root=a.root)
-        fleet = fg.FleetGovernor(snapshot, fg.collect(cfg.host_peers), a.root,
+        fleet = fg.FleetGovernor(snapshot, peers.result(), a.root,
                                  peer_config=cfg.host_peers,
                                  census_max_age=cfg.host_peer_census_max_age)
         a._account_governor = fleet
@@ -983,7 +1039,7 @@ def _account_launch_refusal(a, card, *, replacing=False):
         fleet = getattr(a, '_account_governor', None)
         if fleet is None and account is None:
             return ''
-        rows = _governor_agents(a)
+        rows = _routing_census(a, 'agents', lambda: _governor_agents(a))
         if replacing:
             # A live local session being replaced already owns one slot. Never
             # subtract a same-named peer or a different harness lane by guess.
@@ -3525,11 +3581,20 @@ def main(argv: list[str] | None = None) -> int:
     use_peer_path()
     a = _parse_args(argv)
     # a.cmd/a.group come from argparse choices, so they are registered verbs.
-    with declared_command(a.cmd, getattr(a, "group", None), registered=True):
+    with (declared_command(a.cmd, getattr(a, "group", None), registered=True),
+          _launch_reads(a)):
         if background_invocation(a):
             with background_reads():
                 return _main(a, argv)
         return _main(a, argv)
+
+
+def _launch_reads(a):
+    """`st agent spawn` parses each job record once; see ephemeral.parse_once."""
+    if a.cmd != "spawn":
+        return contextlib.nullcontext()
+    from . import ephemeral as eph
+    return eph.parse_once()
 
 
 def _launch_apart(a, argv) -> int | None:
@@ -4594,7 +4659,7 @@ def _gh_request(*args):
     return json.loads(r.stdout)
 
 
-def _spawn_canonical_repo(repo: str) -> str:
+def _spawn_canonical_repo(repo: str, *, read=None) -> str:
     """The forge's canonical owner/name for a task job's --repo (aegis-za4f).
 
     A renamed or transferred repo answers under its old slug through a
@@ -4605,7 +4670,7 @@ def _spawn_canonical_repo(repo: str) -> str:
     every spawn, and the PR step still refuses loudly on a mismatch.
     """
     try:
-        name = (_gh_json(f"repos/{repo}") or {}).get("full_name") or ""
+        name = ((read or _gh_json)(f"repos/{repo}") or {}).get("full_name") or ""
     except (RuntimeError, ValueError, OSError) as e:
         print(f"  note: could not confirm --repo {repo} is canonical ({e}); using it as given",
               file=sys.stderr)
@@ -5542,7 +5607,7 @@ def _spawn_clear_own_changes(rec, head, *, gh=None, run=None):
     return notes, "; ".join(problems)
 
 
-def _spawn_base_ci(req, *, cfg=None):
+def _spawn_base_ci(req, *, cfg=None, api=None):
     """(branch, head, failing REQUIRED check names) for the default branch, or None.
 
     Bounded forge reads; the protection read happens only when something fails. Any failure is UNKNOWN and the spawn proceeds as
@@ -5550,7 +5615,7 @@ def _spawn_base_ci(req, *, cfg=None):
     from . import ci_red_notify
     from .ephemeral import _SHA
     try:
-        api = _spawn_api({"forge": req.forge}, cfg)
+        api = api or _spawn_api({"forge": req.forge}, cfg)
         info = api(f"repos/{req.repo}") or {}
         branch = info.get("default_branch") or ""
         if not branch:
@@ -6161,6 +6226,29 @@ def _spawn_administrator(files, cfg) -> tuple[str | None, bool]:
     return None, False
 
 
+def _spawn_start_census(a, req, cfg):
+    """Start the fleet census while the forge answers, or None.
+
+    It was the longest read before a job had its slot. Only for a launch that
+    needs it before the slot: for any other, the governor check after the slot
+    would get an older count than it reads by itself."""
+    from . import ephemeral as eph
+    if not cfg.host_peers or getattr(a, "local", False):
+        return None
+    if req.harness or eph.harness_for(req, cfg.ephemeral) not in eph.BALANCE_HARNESSES:
+        # Not routed by usage. Then only the search for a peer's job needs it.
+        if req.job != "task" or getattr(a, "despite_live", None) is not None:
+            return None
+
+    def read():
+        try:
+            _governors(a)
+        except Exception:  # noqa: BLE001 - the check that needs it reads again and reports it
+            pass
+
+    return _Started(read)
+
+
 def _spawn_balance(a, cfg):
     """An unpinned spawn can consume only its harness's default account."""
     balance = _fleet_balance(a)
@@ -6181,6 +6269,7 @@ def _spawn_admits(a, cfg, admin, job="task", *, waiting=None):
     # into the real reservation or accounting for a dream launch twice.
     context = copy(a)
     context._spawn_candidate_record = None
+    context._routing_counts = {}
 
     def admits(harness):
         probe = Agent(name=f"eph-{job}-pool", role="worker", roles=("worker", "first"),
@@ -6233,8 +6322,8 @@ def _spawn_governor_refusal(a, card) -> str:
             return GovernorExclusion("governor: " + why)
         cap = verdict.max_agents
         if cap is not None:
-            live = _live_by_governor(_registry(a).all().exact(), _panes(a), cfg,
-                                     governors, a.root)
+            live = _routing_census(a, 'lanes', lambda: _live_by_governor(
+                _registry(a).all().exact(), _panes(a), cfg, governors, a.root))
             key = lane if lane in governors else "base"
             if live.get(key, 0) >= cap:
                 from .fleet_governor import CapacityWait
@@ -7455,6 +7544,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         from . import investigate_alert
         alert_bound = ticket is not None and investigate_alert.alert_ticket(ticket)
         retry_of, attempt = None, (ticket or {}).get("attempt", 1)
+        census = None
+        # The canonical name, the publication check and the base branch all come
+        # from this one GitHub row; each of them read it again. A failed read is
+        # not kept, so the next check still asks for itself.
+        repo_row = functools.cache(lambda path: _spawn_api({"forge": "github"}, cfg)(path))
         if a.retry:
             old = eph.read(a.root, a.retry)
             if old is None:
@@ -7514,9 +7608,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             expected_forge = getattr(a, "_event_forge", (ticket or {}).get("forge", req.forge))
             if req.forge != expected_forge:
                 raise eph.Refused("event forge does not match checkout")
+            if recruitment is None and recruiter_scope is None:
+                census = _spawn_start_census(a, req, cfg)
             if req.forge == "github" and req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
                 import dataclasses
-                req = dataclasses.replace(req, repo=_spawn_canonical_repo(req.repo))
+                req = dataclasses.replace(req, repo=_spawn_canonical_repo(req.repo, read=repo_row))
         # Root comes from the flag of THIS spawn only: a retry or a brief that
         # asks for it does not carry it over.
         if (allow_root := getattr(a, "allow_root", None)) is not None:
@@ -7643,9 +7739,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             import dataclasses
             req = dataclasses.replace(req, head=binding['head'])
 
-        def preflight_api(path, **kwargs):
+        def preflight_api(path, *args, **kwargs):
             try:
-                return _spawn_api({"forge": req.forge}, cfg)(path, **kwargs)
+                if req.forge == "github" and not (args or kwargs) and path == f"repos/{req.repo}":
+                    return repo_row(path)
+                return _spawn_api({"forge": req.forge}, cfg)(path, *args, **kwargs)
             except Exhausted as error:
                 if req.job == "triage":
                     raise TriagePreflightDeferred(str(error)) from error
@@ -7689,7 +7787,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         despite_red_base = preflight_overrides.get("red-base")
         red_base = None
         if req.job == "task" and req.repo and not a.dry_run:
-            red_base = _spawn_base_ci(req, cfg=cfg)
+            red_base = _spawn_base_ci(req, cfg=cfg, api=preflight_api)
             if red_base is not None:
                 fixing = ((main_event["branch"], main_event["head"])
                           if main_bound and main_event else None)
@@ -7790,6 +7888,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if (req.job == "task" or req.job == "triage" and req.pr) and not despite:
                 with eph.lock(a.root):
                     check_holders()
+                if census is not None:
+                    census.result()
                 # Before a worktree or ticket exists; the launch checks again
                 # under the admission lock. Outside the ledger lock: SSH.
                 recruit_pick = bool(recruitment is not None or recruiter_scope is not None
@@ -7798,6 +7898,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if refusal := _peer_item_refusal(a, req.item, members=req.bound_members,
                                                  recruit=recruit_pick):
                     raise eph.Refused(refusal)
+            if census is not None:
+                census.result()
             context = _spawn_item_context(a, req.item)
             snapshot = getattr(a, "_spawn_item_snapshot", None)
             if req.job == "task" and getattr(snapshot, "issue_type", None) == "haul":
@@ -18496,15 +18598,14 @@ def _live_by_governor(cards, panes, cfg, governors, root):
     An UNGOVERNED harness is counted by neither: it has no cap to be under, and
     `st crew --governor` already prints it its own "no usage governor" line.
     """
-    live = {name: 0 for name in governors}
-    for card in cards:
+    def charged_to(card):
         if not (card.pane and panes is not None and panes.exists(card.pane)):
-            continue
+            return None
         from . import account_state
         card = account_state.process_card(root, card, cfg, panes)
         harness, _governor, unconfigured = _governor_for(cfg, governors, card, root)
         if unconfigured is not None:
-            continue
+            return None
         # ACCOUNTING FOLLOWS THE PROCESS, NOT THE CARD (aegis-93fajy).
         #
         # `_governor_for` resolves through `harness.name_for`, which reads the
@@ -18527,8 +18628,12 @@ def _live_by_governor(cards, panes, cfg, governors, root):
             except Exception:
                 actual = None
         spending = harness if harness in getattr(cfg, "accounts", {}) else (actual or harness)
-        name = spending if spending in governors else "base"
-        live[name] = live.get(name, 0) + 1
+        return spending if spending in governors else "base"
+
+    live = {name: 0 for name in governors}
+    for name in _each_pane(charged_to, cards):
+        if name is not None:
+            live[name] = live.get(name, 0) + 1
     return live
 
 

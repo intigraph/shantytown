@@ -1353,6 +1353,17 @@ alert's ticket stays as its signed intent froze it. A job that runs is never sto
 `--list` begins the queue with the number of tickets that run on P0 and the age of the
 numbers.
 
+**What a start reads before it has a slot.** With a free slot, a job should be in
+it within 10 seconds. `st agent spawn` therefore parses each job record once:
+every later question lists the ledger again, stats each file and parses only the
+files that changed, so no check decides on an older ledger. The fleet census
+starts while the forge answers, the peers are asked while this host counts its own
+panes, and the panes are read a few at a time. The two harness lanes a start may
+route to share one count of the running agents. That count only picks the lane:
+the governor counts again for the reserved job, and the launch counts once more
+under the admission lock. A failed early read is not an answer; the check that
+needs it reads for itself and reports the failure.
+
 **Waiting for account admission.** One launch at a time holds the account
 admission lock. The launches of a host wait for it in the queue's order, and only
 the first of them asks for the lock. A launch that reaches the front looks at the
