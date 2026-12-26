@@ -1378,6 +1378,10 @@ the job record without waking the requester. Dropped tickets still send a
 notice. The controller saves the result event before sending a live pointer.
 Only confirmed delivery marks that recipient's event delivered. Failed or
 uncertain sends leave it pending for the next stop, including across restarts.
+The live pointer names the evidence item when available. The stop hook
+handles unlocked events first and waits up to 0.8 seconds total for live
+sends. It delivers any still unconfirmed results itself, so a late send
+can duplicate a result.
 Under `[ephemeral]`, set `legacy_job_wakes = true` to restore start notices
 and a stop reminder even after a successful wake.
 

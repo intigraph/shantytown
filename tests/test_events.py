@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from shantytown.events import FilesEvents, NullEvents, StopEvent
+from shantytown.events import ALREADY_DELIVERED, FilesEvents, NullEvents, StopEvent
 
 
 @pytest.fixture(params=["files", "null"])
@@ -221,11 +221,47 @@ def test_stop_claim_racing_live_delivery_rechecks_the_receipt(tmp_path):
         assert sending.wait(timeout=5)
         assert consumer.drain("lead", accept) == []
         assert live.result(timeout=5) is True
-    assert not producer.deliver_once(event, lambda: pytest.fail("duplicate wake"))
+    assert producer.deliver_once(event, lambda: pytest.fail("duplicate wake")) is ALREADY_DELIVERED
 
 
 def test_stop_drain_winning_before_live_send_prevents_a_duplicate(tmp_path):
     events = FilesEvents(tmp_path)
     event = events.persist("lead", "job", "ephemeral-result", False, key="job")
     assert FilesEvents(tmp_path).drain("lead") == [event]
-    assert not events.deliver_once(event, lambda: pytest.fail("duplicate wake"))
+    assert events.deliver_once(event, lambda: pytest.fail("duplicate wake")) is ALREADY_DELIVERED
+
+
+def test_stalled_send_does_not_block_stop_batch(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    events = FilesEvents(tmp_path)
+    stuck = events.persist("lead", "job", "ephemeral-result", False)
+    other = events.persist("lead", "other", "stop", False)
+    sending, release = Event(), Event()
+    consumer = FilesEvents(tmp_path)
+    marked = []
+    write = consumer._write_json
+
+    def record(path, data):
+        marked.append(path.stem)
+        write(path, data)
+
+    monkeypatch.setattr(consumer, "_write_json", record)
+
+    def send():
+        sending.set()
+        return release.wait(timeout=5)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        live = pool.submit(events.deliver_once, stuck, send)
+        try:
+            assert sending.wait(timeout=2)
+            batch = pool.submit(consumer.drain, "lead")
+            assert batch.result(timeout=2) == [stuck, other]
+            assert marked == [other.id, stuck.id]
+            assert not events.pending("lead")
+        finally:
+            release.set()
+        assert live.result(timeout=2)
+    assert not events.drain("lead")

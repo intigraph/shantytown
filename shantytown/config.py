@@ -173,9 +173,9 @@ class Ephemeral:
     names: tuple = ()
     # `<word>-<6 hex>` for every kind of job. Off until every reader of job names,
     # also outside st, knows that shape. Off again is the way back.
+    plain_names: bool = field(default=False, kw_only=True)
     legacy_job_wakes: bool = field(default=False, kw_only=True)
     paused_agents: tuple[str, ...] = field(default=(), kw_only=True)
-    plain_names: bool = field(default=False, kw_only=True)
     # An explicitly configured class-default value must still beat a pack default.
     declared_bounds: tuple = field(default=(), kw_only=True)
     lifetime_minutes: int = 60

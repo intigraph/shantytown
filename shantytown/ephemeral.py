@@ -6515,8 +6515,12 @@ def wake_text(rec: dict) -> str:
     The summary is the job agent's own words (for a review job, shaped by the
     PR it read); the wake is signed by st, so it must hold only what st wrote.
     The full summary stays in the linked evidence item, unsigned."""
-    return (f"{report_head(rec)} for {rec['item']}. Read the result in your "
-            f"stop events or on the item comment.")
+    from .job_evidence import requires_alert_evidence
+    receipt = rec.get("report_evidence") or {}
+    pointer = f"{report_head(rec)} for {rec['item']}."
+    if receipt.get("item") and (receipt.get("state") == "posted" or not requires_alert_evidence(rec)):
+        return f"{pointer} Read the result on evidence item {receipt['item']}."
+    return f"{pointer} Read the result on the item."
 
 
 #: Crew roles whose own job's result goes back to them, not to the
@@ -6756,7 +6760,7 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     except Exception as exc:  # noqa: BLE001
         problems.append(f"result event for {to} NOT written ({type(exc).__name__})")
     if wake is not None and to not in paused and (escalation or to != rec["administrator"]):
-        from .events import FilesEvents
+        from .events import ALREADY_DELIVERED, FilesEvents
         store = getattr(persist_event, "__self__", None)
         try:
             def send():
@@ -6767,7 +6771,7 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
             if (not legacy and isinstance(store, FilesEvents) and event is not None
                     and event.to == to and event.frm == rec["name"]
                     and event.reason == RESULT_REASON and event.item == rec["item"]):
-                woke = _SKIPPED if event.delivered else store.deliver_once(event, send)
+                woke = ALREADY_DELIVERED if event.delivered else store.deliver_once(event, send)
             else:
                 woke = send()
         except Exception as exc:  # noqa: BLE001
@@ -6780,7 +6784,7 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
                 problems.append(f"live wake of spawner {to} UNVERIFIED (typed, "
                                 "submit not confirmed; not resent); the durable "
                                 "event is pending")
-            elif woke is not True and woke is not _SKIPPED:
+            elif woke is not True and woke is not _SKIPPED and woke is not ALREADY_DELIVERED:
                 problems.append(f"live wake of spawner {to} NOT delivered; "
                                 "the durable event is pending")
     try:

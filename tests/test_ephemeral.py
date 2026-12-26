@@ -8982,3 +8982,35 @@ def test_unwritten_live_receipt_preserves_the_stop_fallback(tmp_path, monkeypatc
                           wake=lambda *args: True, comment=lambda *args: None)
     assert problems and "UNKNOWN" in problems[0]
     assert len(FilesEvents(events.root).drain("requester")) == 1
+
+
+def test_confirmed_pointer_names_evidence_without_stop_reminder(tmp_path):
+    rec = _rec(tmp_path, spawned_by="requester",
+               result=dict(verdict="done", cause="report", summary="private words"),
+               report_evidence=dict(state="posted", item="it-1.1"))
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    events = FilesEvents(tmp_path / "events")
+    sent = []
+    assert not eph.notify(rec, persist_event=events.persist, comment=lambda *a: None,
+                          card_of=cards, is_up=up,
+                          wake=lambda name, text: sent.append(text) or True)
+    assert not events.drain("requester")
+    assert "stop events" not in sent[0]
+    assert "it-1.1" in sent[0]
+    assert "private words" not in sent[0]
+
+
+def test_stop_winning_after_persist_reports_no_delivery_problem(tmp_path, monkeypatch):
+    rec = _rec(tmp_path, spawned_by="requester",
+               result=dict(verdict="done", cause="report", summary="result"))
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    events = FilesEvents(tmp_path / "events")
+    original = events.deliver_once
+
+    def race(event, send):
+        assert FilesEvents(events.root).drain("requester") == [event]
+        return original(event, send)
+
+    monkeypatch.setattr(events, "deliver_once", race)
+    assert not eph.notify(rec, persist_event=events.persist, comment=lambda *a: None,
+                          card_of=cards, is_up=up, wake=lambda *a: pytest.fail("duplicate"))

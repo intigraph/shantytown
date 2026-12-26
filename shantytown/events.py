@@ -52,10 +52,18 @@ import fcntl
 import json
 import os
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
+
+
+ALREADY_DELIVERED = object()
+_BUSY = object()
+# Allow the normal half-second pane settle, but never wait for an unbounded
+# send-keys subprocess. All contended events share this stop-hook budget.
+_DRAIN_WAIT = 0.8
 
 
 @dataclass(frozen=True)
@@ -236,7 +244,6 @@ class FilesEvents:
         else:
             # Publish complete bytes without replacing an existing event. A
             # crash or concurrent producer may repeat this key after delivery.
-            import tempfile
             fd, temporary = tempfile.mkstemp(dir=self.root, prefix=".event-")
             try:
                 with os.fdopen(fd, "w") as stream:
@@ -251,9 +258,15 @@ class FilesEvents:
 
     @staticmethod
     def _write_json(path: Path, d: dict) -> None:
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(d, indent=2, sort_keys=True))
-        os.replace(tmp, path)
+        # A late confirmation and a timed-out drain can both mark delivery.
+        # Their identical updates must never share a temporary inode.
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".event-")
+        try:
+            with os.fdopen(fd, "w") as stream:
+                json.dump(d, stream, indent=2, sort_keys=True)
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
 
     def _read(self, p: Path) -> StopEvent:
         d = json.loads(p.read_text())
@@ -322,7 +335,12 @@ class FilesEvents:
         # so a caller can look without consuming — the two halves must not be one
         # call, or "I looked" and "I took delivery" become the same act.
         mine = [ev for ev in self.pending(me) if accept is None or accept(ev)]
-        return [ev for ev in mine if self.deliver_once(ev, lambda: True) is True]
+        deadline = time.monotonic() + _DRAIN_WAIT
+        outcomes = {ev.id: self._deliver(ev, lambda: True, wait=False) for ev in mine}
+        for ev in mine:
+            if outcomes[ev.id] is _BUSY:
+                outcomes[ev.id] = self._deliver(ev, lambda: True, deadline=deadline)
+        return [ev for ev in mine if outcomes[ev.id] is True]
 
     def deliver_once(self, event: StopEvent, send: Callable):
         """Serialize a live send with a stop drain of the same event.
@@ -331,13 +349,33 @@ class FilesEvents:
         replacement ends contention because the new inode is already delivered.
         A crash before confirmation releases the lock with the fallback intact.
         """
+        return self._deliver(event, send)
+
+    def _deliver(self, event, send, *, wait=True, deadline=None):
         path = self.root / f"{event.id}.json"
         with path.open() as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+            if wait and deadline is None:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+            else:
+                while True:
+                    try:
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if not wait:
+                            return _BUSY
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            # Only a drain can time out. Prefer a duplicate to
+                            # losing the fallback if the sender never returns.
+                            break
+                        time.sleep(min(0.01, remaining))
             data = json.loads(path.read_text())
-            if (data.get("delivered") or data["to"] != event.to or data["frm"] != event.frm
+            if (data["to"] != event.to or data["frm"] != event.frm
                     or data.get("reason") != event.reason or data.get("item") != event.item):
                 return False
+            if data.get("delivered"):
+                return ALREADY_DELIVERED
             confirmed = send()
             if confirmed is True:
                 data["delivered"] = True
