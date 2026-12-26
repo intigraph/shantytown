@@ -12778,6 +12778,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             panes.new_session(session, cwd=card.workspace)
     except RuntimeError as e:
         return _launch_refused(a, e)
+    from . import session_process
+    session_process.record(a.root, card.name, panes, session)
     if getattr(a, '_account_card', None) is not None:
         # The old TUI is gone and the target has not started. Per-card remote
         # daemons outlive pane replacement and must not keep spending the old
@@ -12808,6 +12810,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                 # Nothing has been typed yet, so no job can run twice.
                 print(f"  {exc}; retrying once in a fresh pane", file=sys.stderr)
                 panes.respawn(session, cwd=card.workspace)
+                session_process.record(a.root, card.name, panes, session)
                 mcp_limits.prepare_launch(a.root, card.name, panes, session)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         a._pane_scope_unsettled = isinstance(exc, mcp_limits.PaneScopeUnsettled)

@@ -17,6 +17,7 @@ from pathlib import Path
 
 PROC_ALL_PIDS = 1
 PROC_PIDLISTFDS = 1
+PROC_PIDTBSDINFO = 3
 PROC_PIDVNODEPATHINFO = 9
 PROC_PIDT_SHORTBSDINFO = 13
 PROC_PIDFDVNODEPATHINFO = 2
@@ -31,6 +32,9 @@ PROC_PIDPATHINFO_MAXSIZE = 4 * MAXPATHLEN
 SHORTBSDINFO_SIZE = 64          # struct proc_bsdshortinfo
 SHORTBSDINFO_STATUS = 12        # pbsi_status
 SHORTBSDINFO_UID = 36           # pbsi_uid, the effective uid
+BSDINFO_SIZE = 136              # struct proc_bsdinfo
+BSDINFO_PID = 12                # pbi_pid
+BSDINFO_START = 120             # pbi_start_tvsec, then pbi_start_tvusec
 VNODE_INFO_SIZE = 152           # struct vnode_info, before vip_path
 VNODE_INFO_PATH_SIZE = VNODE_INFO_SIZE + MAXPATHLEN
 VNODEPATHINFO_SIZE = 2 * VNODE_INFO_PATH_SIZE   # pvi_cdir, then pvi_rdir
@@ -96,6 +100,17 @@ class Libproc:
         status = int.from_bytes(raw[SHORTBSDINFO_STATUS:SHORTBSDINFO_STATUS + 4], 'little')
         uid = int.from_bytes(raw[SHORTBSDINFO_UID:SHORTBSDINFO_UID + 4], 'little')
         return uid, status == SZOMB
+
+    def started(self, pid):
+        """When the process started, in whole microseconds since 1970 (UTC)."""
+        raw = self._info(pid, PROC_PIDTBSDINFO, BSDINFO_SIZE, 'start time')
+        if int.from_bytes(raw[BSDINFO_PID:BSDINFO_PID + 4], 'little') != pid:
+            raise OSError(errno.EIO, 'start time: another process answered')
+        seconds, micros = (int.from_bytes(raw[at:at + 8], 'little')
+                           for at in (BSDINFO_START, BSDINFO_START + 8))
+        if not seconds or micros >= 1_000_000:
+            raise OSError(errno.EIO, 'start time: malformed')
+        return seconds * 1_000_000 + micros
 
     def executable(self, pid):
         buf = ctypes.create_string_buffer(PROC_PIDPATHINFO_MAXSIZE)

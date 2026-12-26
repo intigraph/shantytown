@@ -1081,6 +1081,42 @@ original branch are removed; tracked changes, untracked output, ahead commits,
 a changed branch or an uncertain Git identity keep the tree. Per-tree outcomes
 are retained in `worktree_teardowns`. Provisioning after a job ends is refused.
 
+### The session process
+
+A job's record, `<root>/ephemeral/<name>.json`, names the process that is its
+session, so that another program can check whether it runs inside the job:
+
+```json
+"session_process": {"pid": 41233, "start": 8812345, "boot": "0b7c1f3e-5a62-4d0e-9c1b-2f6f0a4d9e11"}
+```
+
+The process is the shell of the job's tmux pane, and the agent and its tools
+descend from it. st copies the three values from the kernel of the host that runs
+the job. It writes them under the ledger lock when the pane exists and before it
+types anything into it, and writes them again for every new pane of the job.
+
+| Key     | JSON type | Linux | macOS |
+|---------|-----------|-------|-------|
+| `pid`   | integer   | process id | process id |
+| `start` | integer   | field 22 (`starttime`) of `/proc/<pid>/stat`: clock ticks since boot, unconverted. Field 2 is the program name in brackets and can itself hold spaces and brackets, so split after the **last** `)`; `starttime` is the 20th field after it. | microseconds since 1970-01-01 UTC: `pbi_start_tvsec` * 1000000 + `pbi_start_tvusec` of `struct proc_bsdinfo`, from `proc_pidinfo(pid, PROC_PIDTBSDINFO, ...)` |
+| `boot`  | string    | `/proc/sys/kernel/random/boot_id` without the newline (UUID, lower case) | `sysctl kern.bootsessionuuid` (UUID, upper case). Not `kern.boottime`: macOS changes that value when the clock is corrected. |
+
+How to use it:
+
+- Read the same three values for each of your own ancestors. You run inside the
+  job when all three equal the record of one ancestor and the job's `state` is
+  `launching`, `live` or `ending`. The record keeps the field after the job ends.
+- The pid alone proves nothing: a kernel uses a pid again for another process,
+  and that process has another `start`.
+- **The field is optional.** Records of older versions do not have it. When st
+  cannot read the process, it leaves the field out, prints `session process NOT
+  recorded` with the reason in the launch output, and launches the job. An absent
+  field means "not known", never "not inside". The field never holds only some of
+  the three values.
+- A reader in another PID namespace, such as a sandboxed tool shell, sees other
+  pids and cannot match.
+- It is evidence for readers, not a permission. No check of st uses it.
+
 Names are generated as `eph-<job>-<6 hex>`. Each agent has its own worktree on
 branch `wt/<name>` when `--repo` names a checkout. A review, merge or triage
 job without `--repo` gets a scratch directory under the ledger; a task job
