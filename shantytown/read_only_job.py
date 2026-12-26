@@ -100,11 +100,37 @@ def refuse_publication(rec) -> None:
 #: --read; its write modes refuse on the job record.
 _COMMANDS = frozenset({"spawn", "stats", "prime", "help", "anchor", "context", "log", "cost"})
 
+#: What a hold command may carry and still only read. A build wrapper asks
+#: `st hold NAME --status` before every build and takes exit 1 as "held", so
+#: refusing the question put off every build of a read-only job while no hold
+#: existed. An allowlist over the whole parsed command: an option nobody listed
+#: here, alone or next to a reading one, is refused.
+_HOLD_READS = frozenset({"status", "launch_status", "builds_status"})
+_HOLD_CONTEXT = frozenset({"cmd", "group", "fleet_cmd", "kind", "version", "invocation",
+                           "root", "root_how", "backend", "repo", "registry"})
+
+
+def _reads_hold(a) -> bool:
+    # Identity, not truth: `--option 0` and `--option ''` were still given.
+    return a.cmd == "hold" and all(
+        value is None or value is False
+        for name, value in vars(a).items() if name not in _HOLD_READS | _HOLD_CONTEXT)
+
+
+def asks_status(a) -> bool:
+    """A status question, whose exit 1 is an answer ("held", "halted").
+
+    Refused, it must exit "could not tell" instead. `is True` because on other
+    commands --status takes a value to write."""
+    return any(getattr(a, name, None) is True for name in _HOLD_READS)
+
 
 def command_refusal(a, *, environ=None, cwd=None) -> str:
     """Why this st command must not run here, or ''."""
     from . import ephemeral as eph
     if a.cmd in _COMMANDS or a.cmd == "item" and getattr(a, "item_action", None) == "show":
+        return ""
+    if _reads_hold(a):
         return ""
     environ = os.environ if environ is None else environ
     names = [environ.get("SHANTY_AGENT")]
