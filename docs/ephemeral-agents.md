@@ -933,6 +933,16 @@ or one whose delivery is uncertain. When a live Claude or Codex job stops
 without a result, its Stop hook prompts it once to report if the hook can
 read the job record and confirm no background tasks are running. The reminder
 uses the local job ledger and does not change the job’s time or turn limits.
+Protected jobs submit through the mailbox and get no reminder.
+
+For this reminder alone, a Codex job without a control daemon checks the
+recorded session process and follows the Stop hook’s ancestry to the Codex
+runtime. The hook branch includes its wrappers. Every other direct child
+counts as work unless its full command matches an enabled stdio tool server’s
+`command` and `args` in the job’s Codex configuration. Extra matches beyond the configured
+number of servers are ambiguous. An unreadable or
+ambiguous tree skips the reminder and logs a diagnostic. A daemon identity
+file keeps the usual server check even if the file is malformed.
 
 Every job ending runs through one path, whichever process runs it: the job's own
 `--report`, a `--stop` or `--retry` by its lead, the tend reaper, a budget end,

@@ -3582,7 +3582,13 @@ def _launch_refused(a, why, *, quiet=False) -> int:
 def main(argv: list[str] | None = None) -> int:
     from .job_ssh import use_peer_path
     use_peer_path()
-    a = _parse_args(argv)
+    try:
+        a = _parse_args(argv)
+    except SystemExit as error:
+        tokens = sys.argv[1:] if argv is None else argv
+        if error.code == 2 and "spawn" in tokens and "--report" in tokens[tokens.index("spawn") + 1:]:
+            print(_REPORT_RETRY, file=sys.stderr)
+        raise
     # a.cmd/a.group come from argparse choices, so they are registered verbs.
     with (declared_command(a.cmd, getattr(a, "group", None), registered=True),
           _launch_reads(a)):
@@ -7089,16 +7095,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise IdentityError("protected mailbox cannot report members")
                 if spec['root'] != str(Path(a.root).resolve()):
                     raise IdentityError('report root differs from protected job binding')
-                if not a.verdict:
-                    raise IdentityError('job report requires a verdict')
-                if not re.fullmatch(r'[a-z][a-z-]{0,63}', a.verdict):
-                    raise IdentityError('job report verdict is malformed')
+                if not a.verdict or not re.fullmatch(r'[a-z][a-z-]{0,63}', a.verdict):
+                    return refusal('  refused: supply --verdict using lowercase letters and hyphens')
                 # The controller validates against its own launch-bound profile;
                 # the job UID cannot read or select that ledger contract.
                 if a.dry_run:
                     print(f"would queue report for {spec['principal']}")
                     return OK
                 message = {'kind': 'report', 'verdict': a.verdict, 'summary': _spawn_summary(a)}
+                if len(message['summary']) > 1500 or '\0' in message['summary']:
+                    return refusal('  refused: use a summary of at most 1500 characters without NUL')
                 if said := _spawn_statement(a, {'job': spec.get('request', {}).get('job')}):
                     message['item'] = said
                 from . import job_mailbox
@@ -7107,7 +7113,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     from . import job_review, review_scope
                     # The protected UID cannot read the controller's item snapshot.
                     if any(line.strip() == review_scope.OUT for line in message["summary"].splitlines()):
-                        review_scope.validate(a.verdict, message["summary"])
+                        try:
+                            review_scope.validate(a.verdict, message["summary"])
+                        except ValueError as error:
+                            return refusal(f"  refused: {error}")
                     report_unsaved = False
                     message['review'] = job_review.write(spec, a.verdict, a.head, a.evidence)
                 report_unsaved = False
