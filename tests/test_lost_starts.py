@@ -600,7 +600,7 @@ def test_the_first_day_is_one_line_of_counts_and_the_newest_five_urgent_ones(roo
     assert len(ls.render(ls.evaluate(root, now=NOW))) >= 23 + 19
 
 
-def test_a_line_break_in_free_text_does_not_add_a_line(root):
+def test_a_line_break_in_free_text_does_not_add_a_line(root, monkeypatch):
     rows = [f"it-{n}" for n in range(6)]
     board(root, *({"id": i} for i in rows))
     for n, item in enumerate(rows):
@@ -611,8 +611,10 @@ def test_a_line_break_in_free_text_does_not_add_a_line(root):
     text, _aside = ls.notice(root, "boss", administrator=True, now=NOW)
     assert len(text.splitlines()) == 7
     assert "--despite-blocker 'first second third fourth'" in text
-    result = ls.evaluate(root, now=NOW)
-    assert all(len(line.splitlines()) == 1 for line in ls.render(result))
+    monkeypatch.setattr(ls, "_peers", lambda *a: ([], [], ["h2 (no\ncensus)"]))
+    shown = ls.render(ls.evaluate(root, now=NOW))
+    assert "jobs on other host(s) UNKNOWN: h2 (no census)" in shown
+    assert all(len(line.splitlines()) == 1 for line in shown)
 
 
 def _haul_stop(root, monkeypatch, capsys, who="lead1"):
