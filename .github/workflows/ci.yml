@@ -33,7 +33,8 @@ jobs:
     # hosted-runner alias ubuntu-latest.  A non-matching label leaves every job
     # unassigned with task_id=0 until the next push cancels it.
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    # Python 3.14 can need over 25 on a slow runner; a job stopped there reads as cancelled by hand.
+    timeout-minutes: 40
     strategy:
       # Never stop the other versions because one failed — "3.11 broke" and
       # "every version broke" are different diagnoses and the matrix is the
