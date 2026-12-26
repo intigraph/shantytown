@@ -8867,8 +8867,8 @@ def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("answer", [True, False, None, 1, OSError()])
-def test_result_delivery_survives_restart_and_repeated_ending(tmp_path, answer):
-    from shantytown.stop_event import pending_for_stop
+def test_result_delivery_survives_restart_and_repeated_ending(tmp_path, answer, capsys):
+    from shantytown.stop_event import _drain
 
     rec = _rec(tmp_path, spawned_by="requester")
     cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
@@ -8889,21 +8889,24 @@ def test_result_delivery_survives_restart_and_repeated_ending(tmp_path, answer):
                    schedule_teardown=lambda n: None, card_of=cards, is_up=up, wake=wake)
     assert sent == ["requester"]
     for name, count in (("requester", int(answer is not True)), ("boss", 1)):
-        events = FilesEvents(path)
-        assert len(pending_for_stop(tmp_path, events, name, cards(name).role if cards(name)
-                                    else "administrator")) == count
-        assert len(events.drain(name)) == count
-        assert FilesEvents(path).drain(name) == []
+        _drain(FilesEvents(path), name)
+        payload = capsys.readouterr().out
+        assert payload.count("Ephemeral job results") == count
+        _drain(FilesEvents(path), name)
+        assert not capsys.readouterr().out
 
 
 @pytest.mark.parametrize("verdict", ["done", "failed"])
-def test_paused_requester_waits_without_a_pane_or_escalates_failure(tmp_path, verdict):
+@pytest.mark.parametrize("live", [True, False])
+def test_paused_requester_waits_or_escalates_failure(tmp_path, verdict, live, capsys):
+    from shantytown.stop_event import _drain
+
     (tmp_path / "shantytown.toml").write_text('[ephemeral]\npaused_agents = ["requester"]\n')
     rec = _rec(tmp_path, spawned_by="requester")
     worker = _Card("requester", "worker")
     worker.reports_to = "supervisor"
     cards, up = _route({"requester": worker, "supervisor": _Card("supervisor", "lead")},
-                       {"supervisor"})
+                       {"supervisor", "requester"} if live else {"supervisor"})
     sent, comments = [], []
     path = tmp_path / "events"
     eph.finish(tmp_path, rec["name"], verdict, "result", "report", now=NOW,
@@ -8912,8 +8915,10 @@ def test_paused_requester_waits_without_a_pane_or_escalates_failure(tmp_path, ve
                wake=lambda name, text: sent.append(name) or True)
     assert comments and eph.read(tmp_path, rec["name"])["result"]["verdict"] == verdict
     assert sent == (["supervisor"] if verdict == "failed" else [])
-    assert len(FilesEvents(path).drain("requester")) == int(verdict == "done")
-    assert not FilesEvents(path).drain("requester")
+    _drain(FilesEvents(path), "requester")
+    assert capsys.readouterr().out.count("Ephemeral job results") == int(verdict == "done")
+    _drain(FilesEvents(path), "requester")
+    assert not capsys.readouterr().out
     assert not FilesEvents(path).drain("supervisor")
 
 
@@ -8964,7 +8969,8 @@ def test_refuse_invalid_job_wake_settings(tmp_path, bad):
 
 
 def test_unwritten_live_receipt_preserves_the_stop_fallback(tmp_path, monkeypatch):
-    rec = _rec(tmp_path, spawned_by="requester", result={"verdict": "done"})
+    rec = _rec(tmp_path, spawned_by="requester")
+    rec = eph.record_result(tmp_path, rec["name"], "done", "result", "report", NOW)
     cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
     events = FilesEvents(tmp_path / "events")
 
