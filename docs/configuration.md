@@ -230,6 +230,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
 | `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend <forge-backend>` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
 | `SHANTY_LANDING_AUTHOR` | `st agent spawn --drain-events`: the st agent name a Forgejo `ci-green` merge event is classified and landed as through `pr-risk.py` | unset (ci-green landings stay pending) |
+| `SHANTY_METRICS_PREFIX` | the first word of the stranded start ticket gauges (`PREFIX_eph_stranded_tickets{host}` and its companions, see [stranded start tickets](ephemeral-agents.md#stranded-start-tickets)). Alert rules are keyed on the series name, so a deployment that alerts under another prefix declares it in `[env]`. A value that is not a valid metric name falls back. | `st` |
 | `SHANTY_FORGE_LOG_READER` | Controller executable for bound Forgejo CI task logs; absolute path, argv described below | undeclared (logs refused) |
 | `SHANTY_CI_RED_NOTIFY` | Deliver durable CI-red notices after PR-event admission | off |
 | `SHANTY_VERDICT_APPROVAL_SUPERSEDES` | Merge-gate verdicts: a trusted non-author APPROVE recorded after another reviewer's REQUEST CHANGES on the same head supersedes it (a tie keeps the veto). `0`/`off`/`false`/`no` restores "any reviewer's veto blocks" for rollback. | on |

@@ -62,6 +62,12 @@ _BOARD_KEYS = ("status", "priority", "labels", "defer_until", "issue_type", "tit
                "parent", "dependency_count", "open_blockers", "blocked_by")
 
 
+def ended_with_outcome(rec: dict) -> bool:
+    """An ended job that worked: neither a start that never ran nor one handed on."""
+    result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+    return result.get("cause") not in (*NEVER_RAN, *_CRASHED, *_HANDED_ON)
+
+
 def directory(root) -> Path:
     return eph.ledger_dir(root) / "lost-starts"
 
@@ -83,7 +89,7 @@ def classify(reason: str, *, crashed: bool = False) -> str:
     text = (reason or "").lower()
     if crashed or "launch crashed" in text or "claimer died" in text:
         return "crash"
-    if "queue age limit" in text or text.startswith("expired"):
+    if "queue age limit" in text or text.startswith("expired") or "deadline expired" in text:
         return "expired"
     if "has an approved head" in text:
         return "approved-head"
@@ -301,11 +307,17 @@ def _previous(root, unknown: list) -> list[dict]:
         return []
 
 
-def evaluate(root, *, now=None) -> dict:
+def evaluate(root, *, now=None, extras: dict | None = None) -> dict:
     """Every lost start and every silent priority item, from local files only.
 
     The queue is read before the ledger: a launch moves its ticket into the ledger in
-    one locked step, so work in flight is seen in at least one of the two."""
+    one locked step, so work in flight is seen in at least one of the two.
+
+    `extras`, when given, receives what the stranded-ticket judge needs and the saved
+    evaluation does not keep: `ended` (item -> newest end of a job that worked, on any
+    host), `waited` (starts refused because a job already held the item, which nobody
+    replaced and whose holder ended without an outcome) and `starts_unread` (hosts
+    whose later starts are UNKNOWN)."""
     from .ephemeral_archive import archived_records
     from .investigate_alert import alert_ticket
     now = time.time() if now is None else now
@@ -318,10 +330,15 @@ def evaluate(root, *, now=None) -> dict:
     unknown += unreadable
 
     failed: dict[str, dict] = {}
+    waited: dict[str, dict] = {}            # item -> newest start refused for a holder
     reviews: dict[str, dict] = {}           # pull request, or item -> newest lost review
     def failure(row):
         if re.search("already has a (task job|review)", row["reason"]):
-            return             # refused because the work was running: nothing was lost
+            # Refused because the work was running: nothing was lost while it runs. If
+            # that holder then ended without an outcome, the item stood still anyway.
+            if not row.get("closed") and row["at"] > waited.get(row["item"], {"at": -1})["at"]:
+                waited[row["item"]] = dict(row, **{"class": "live-elsewhere"})
+            return
         if row["job"] == "review" and row["at"] > reviews.get(_key(row), {"at": -1})["at"]:
             reviews[_key(row)] = row
         if row.get("closed"):
@@ -406,6 +423,8 @@ def evaluate(root, *, now=None) -> dict:
     # Archived jobs can only matter as a LATER run of an item that has a failed start,
     # or as the verdict on a pull request whose review was lost.
     first = {item: row["at"] for item, row in failed.items()}
+    for item, row in waited.items():
+        first[item] = min(first.get(item, row["at"]), row["at"])
     def later(rec):
         return rec.get("item") in first and (rec.get("spawned_at") or 0) > first[rec["item"]]
     def reviewed(rec):
@@ -415,6 +434,14 @@ def evaluate(root, *, now=None) -> dict:
             job(rec)
         verdict(rec)
 
+    # Any start on another host, whatever its kind or ending, is a later start there.
+    starts, starts_unread = _peer_starts(root, now)
+    done_at = {item: ended for item, (_began, ended) in ran.items()}
+    for _host, row in starts:
+        was = ran.get(row["item"], (0.0, 0.0))
+        ran[row["item"]] = (max(was[0], row["started_at"]), was[1])
+        if row.get("done_at") is not None:
+            done_at[row["item"]] = max(done_at.get(row["item"], 0.0), row["done_at"])
     board_at, board = _board(root, unknown)
     def closed(row):
         """A listing newer than the failed start lacks the item, or says it is closed."""
@@ -444,6 +471,18 @@ def evaluate(root, *, now=None) -> dict:
                 start += " --despite-blocker 'WHY'"     # a closed item refuses without it
             lost.append(dict(row, state="closed", start=start, **{"class": UNREVIEWED}))
     lost.sort(key=lambda r: (_priority(r["priority"]), r["at"], r["item"]))
+    if extras is not None:
+        held_out = []
+        for item, row in waited.items():
+            facts = board.get(item)
+            if (item in held or item in failed or ran.get(item, (0.0, 0.0))[0] > row["at"]
+                    or done_at.get(item, 0.0) > row["at"]
+                    or max(settled.get(item, 0), _solved_at(root, item, unknown)) >= row["at"]
+                    or closed(row) or (facts is not None and _parked(facts, now))):
+                continue
+            row["priority"] = (facts or {}).get("priority", row["priority"])
+            held_out.append(dict(row, state="open" if facts is not None else "unknown"))
+        extras.update(ended=done_at, waited=held_out, starts_unread=starts_unread)
     silent, unseen = (None, None)
     if board_at is not None and now - board_at <= BOARD_STALE_S:
         skip = held | {r["item"] for r in lost} | {
@@ -488,6 +527,18 @@ def _peers(root, now) -> tuple[list, list, list]:
     return rows, reports, missing + unreported
 
 
+def _peer_starts(root, now) -> tuple[list, list]:
+    """(start rows as (host, row), hosts whose later starts are UNKNOWN)."""
+    from . import config, peer_items
+    try:
+        peers = config.load_or_default(root)[0].host_peers
+        if not peers:
+            return [], []
+        return peer_items.cached_starts(root, peers, now=now)
+    except Exception as error:  # noqa: BLE001 — this host's own starts are still known
+        return [], [f"every peer ({type(error).__name__})"]
+
+
 def _silent(root, board, skip, now, unknown) -> tuple[list, list]:
     """(P0 and P1 directive items nobody works on, those whose blockers st cannot see).
 
@@ -511,9 +562,9 @@ def _silent(root, board, skip, now, unknown) -> tuple[list, list]:
     return silent, unread
 
 
-def refresh(root, *, now=None) -> dict:
+def refresh(root, *, now=None, extras: dict | None = None) -> dict:
     """Evaluate and keep the result, for the Stop hooks and the next pass."""
-    result = evaluate(root, now=now)
+    result = evaluate(root, now=now, extras=extras)
     _write(root, directory(root) / "latest.json", result)
     return result
 

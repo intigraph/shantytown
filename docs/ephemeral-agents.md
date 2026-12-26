@@ -1136,6 +1136,7 @@ Stop count still governs the turn budget.
 ```
 st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12 [--checkout PATH]
 st agent spawn --list [--json]          # lost starts first (text only), then live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
+st agent spawn --list --stranded [--json]  # only start tickets nothing replaced (STRANDED) or that st cannot judge (UNKNOWN), with the next step
 st agent spawn --startup-failures [--json]   # Codex launches whose submission was not verified, once each
 st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 highest (default: the item's)
 st agent spawn --ephemeral ... --track ops    # work track for queue shares: ops | short-term | roadmap | backlog (default roadmap)
@@ -1448,6 +1449,61 @@ Each tend pass publishes, with no item text in any label:
 
 An alert needs the evaluation time as well as the counts: when the evaluation
 fails, no count is published.
+
+### Stranded start tickets
+
+A lost start says that nothing replaced a start. It does not say whether the refusal
+still stands: of 13 failed tickets checked by hand, 8 needed nothing because the pull
+request the refusal named had merged in the meantime, or a later job held the item on
+another host. `st agent spawn --list --stranded` judges each lost start again
+(`shantytown/stranded_starts.py`) and shows only those that still need someone, one line
+each: ticket, item, age, class and the next step.
+
+A ticket is **STRANDED** when, after `[ephemeral] stranded_grace_minutes` (default 30):
+
+- no later ticket or job of any kind exists for its item, on this host or on any peer.
+  Peers carry every start they made per item in their census (`item_starts`). A peer
+  whose census has no such list runs an older st, and the ticket is UNKNOWN;
+- the item is not closed and not parked or deferred;
+- when the refusal names a pull request, that pull request is open and auto-merge is
+  not armed at the head the refusal names. One merged or closed since is resolved;
+- for a withdrawn ticket (`withdrawn by NAME: ...`), its reason names no requeue
+  condition that is still unmet. `requeue after ITEM reports` is met when a job on that
+  item ends with an outcome; a shorter item name takes the ticket's prefix. Any other
+  requeue condition cannot be read, and the ticket is UNKNOWN;
+- a start refused because another job held the item counts once that holder ended
+  without an outcome.
+
+A read that fails (the forge, the board copy, a peer) makes the ticket **UNKNOWN**,
+never resolved. At most 20 pull requests are read in one pass; the rest are UNKNOWN until
+the next. A review dropped because its item closed stays on the plain list as merged
+without review, and is not a stranded start.
+
+The next step comes from the class: approved head, arm auto-merge or merge at that exact
+head; reported done, review or merge the pull request; red base, fix the base or requeue
+with `--despite-red-base`; a limit, requeue after it resets; an expired deadline or a
+failed launch, requeue; a holder that ended without an outcome, requeue.
+
+**Where it runs.** In the tend reap pass (`st agent spawn --reap`), after the lost-start
+evaluation it already made, so there is no loop of its own. When a ticket first becomes
+STRANDED, the crew member who queued it is told once through the durable inbox (reason
+`ephemeral-stranded-start`); a requester with no crew card here, or a job, means this
+host's administrator is told. A ticket is marked told only when the message is on the
+store. The event key keeps a retry from arriving twice. The judgement is saved in
+`ephemeral/lost-starts/stranded/latest.json`, and the governor push reads it, so the
+push never waits on the forge:
+
+| Metric | Meaning |
+|---|---|
+| `PREFIX_eph_stranded_tickets{host}` | STRANDED tickets |
+| `PREFIX_eph_stranded_oldest_age_seconds{host}` | age of the oldest, 0 when there is none |
+| `PREFIX_eph_stranded_unknown_tickets{host}` | tickets st cannot judge |
+| `PREFIX_eph_stranded_evaluated_timestamp_seconds{host}` | time of the judgement |
+
+`PREFIX` is the deployment's `SHANTY_METRICS_PREFIX`, else `st`, the prefix of the
+series pushed beside it. Without a saved judgement, or one that does not read, no count
+is published. An alert rule fires when `PREFIX_eph_stranded_tickets` stays above 0 for
+the grace period; the rule belongs to the deployment.
 
 ## The pool recruits from ready work
 
@@ -2435,6 +2491,7 @@ unattended_uid_ready = false # unattended gate: OFF until distinct job UID isola
 recruitment_launch_ready = false # separate signed-controller gate; no runtime wiring
 # [ephemeral.apply] attended = false # apply jobs under this account; see "Attended apply jobs"
 queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
+stranded_grace_minutes = 30 # an ended start ticket nothing replaced is STRANDED only after this long; 0 = at once
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`

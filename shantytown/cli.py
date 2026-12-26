@@ -2361,6 +2361,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--ephemeral", action="store_true",
                          help="spawn one: needs --job and --item")
     sp_mode.add_argument("--list", action="store_true", help="live and recent jobs, and the queue")
+    sp.add_argument("--stranded", action="store_true",
+                    help="with --list: only ended start tickets that nothing replaced "
+                         "(STRANDED) or that st cannot judge (UNKNOWN), with the next step")
     sp_mode.add_argument("--startup-failures", action="store_true",
                          help="launches whose Codex submission was not verified, once each, "
                               "including requeued ones, and what became of the work")
@@ -6806,6 +6809,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # A job that passes it to --publish must not read silence as a hold.
             raise eph.Refused("--hold belongs to the launch (--ephemeral --job task or --retry); "
                               "st sets the label itself and no job command changes it")
+        if getattr(a, "stranded", False) and not a.list:
+            raise eph.Refused("--stranded belongs to --list")
+        if a.list and getattr(a, "stranded", False):
+            from . import stranded_starts
+            found = stranded_starts.evaluate(a.root)
+            if a.json:
+                print(json.dumps(found, indent=2, sort_keys=True))
+            else:
+                print("\n".join("  " + line for line in stranded_starts.render(found)))
+            return CANNOT_TELL if any(r["state"] == stranded_starts.UNKNOWN
+                                      for r in found["tickets"]) else OK
         if a.list:
             recs = eph.listing(a.root, eph.records(a.root))
             queued = eph.tickets(a.root)
@@ -11373,11 +11387,18 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
         except Exception as error:  # noqa: BLE001 — a report must never stop the reap
             problems.append(f"lost-launch check unproved ({type(error).__name__})")
         try:
-            from . import lost_starts
-            found = lost_starts.refresh(a.root)
-            if found["lost"] or found["unknown"]:
-                lines.append(f"lost starts: {len(found['lost'])}, unreadable records: "
-                             f"{len(found['unknown'])}; `st agent spawn --list` names them")
+            from . import stranded_starts
+            from .events import FilesEvents as events
+            # Lost starts, then the stranded ones among them, told once to their lead.
+            # Here and not in a loop of its own: the reap rides every tend pass already.
+            found = stranded_starts.evaluate(a.root, keep=True)
+            if found["lost"] or found["unreadable_records"]:
+                lines.append(f"lost starts: {found['lost']}, unreadable records: "
+                             f"{len(found['unreadable_records'])}; `st agent spawn --list` names them")
+            lines += stranded_starts.alert(
+                a.root, found, recipient=_spawn_stranded_recipient(a),
+                persist_event=events(Path(a.root) / "events").persist)
+            stranded_starts.save(a.root, found)
         except Exception as error:  # noqa: BLE001 — a report must never stop the reap
             problems.append(f"lost-start check unproved ({type(error).__name__})")
     # Queue TTL (aegis-za4f.3) rides the same tend sweep: no poller of its own.
@@ -11424,6 +11445,25 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
     if not lines and not quiet:
         print("  ephemeral: nothing to reap")
     return CANNOT_TELL if problems else OK
+
+
+def _spawn_stranded_recipient(a):
+    """Who is told of a stranded ticket: the crew member who queued it, else this host's
+    administrator. A job's name is no inbox: the job ended with the ticket's work."""
+    from . import ephemeral as eph
+    files = FilesRegistry(Path(a.root) / "crew")
+    cfg, _err = config.load_or_default(Path(a.root))
+    admin, _ = _spawn_administrator(files, cfg)
+
+    def recipient(requester):
+        if requester and not eph.is_ephemeral_name(requester):
+            try:
+                files.get(requester)
+                return requester
+            except Exception:  # noqa: BLE001 — no card here: the host's lead is told
+                pass
+        return admin
+    return recipient
 
 
 def _spawn_mini_recovery(a, *, dry_run=False, run=None) -> list[str]:
