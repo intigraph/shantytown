@@ -489,7 +489,10 @@ launch. For an ephemeral job it is released once the job's pane runs, because
 every census counts the pane from then on. `tend` recounts local agents between
 respawns, so one pass cannot reuse a slot. A BUSY owner (another launch holds its
 lock) still refuses a crew launch; retry. A job launch waits for it, in
-[queue order](ephemeral-agents.md#the-spawn-queue).
+[queue order](ephemeral-agents.md#the-spawn-queue). A busy refusal names the
+holder its lock file records, for example `account admission authority rig-a busy
+(held by rig-b launch eph-review-1a2b3c (pid 4242) for 12s)`; a holder from an
+older binary reads `holder UNKNOWN`.
 The owner's helper may print login noise before its ready line, and a helper
 still waiting on the owner's lock gets up to 12 more seconds to report BUSY, so
 a slow SSH connection to a busy owner is never mistaken for an unreachable one.

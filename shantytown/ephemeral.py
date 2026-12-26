@@ -1231,19 +1231,52 @@ def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
     return held
 
 
+def _same_review(r, item, repo, pr) -> bool:
+    return (r.get("job") == "review" and r.get("item") == item and r.get("repo") == repo
+            and str(r.get("pr")) == str(pr))
+
+
+def pinned_review_heads(root, item: str, repo, pr) -> set[str]:
+    """Heads that live reviews and queued review tickets of this PR are pinned to.
+
+    Read without lock(): it only decides whether a headless request needs the
+    PR's current head before review_holders runs under the lock."""
+    return {r["head"] for r in [*live(root), *tickets(root)]
+            if _same_review(r, item, repo, pr) and r.get("head")}
+
+
 def review_holders(root, item: str, repo, pr, head, *, ticket: str | None = None,
-                   superseded: str | None = None) -> list[str]:
+                   superseded: str | None = None, current_head: str | None = None) -> list[str]:
     """Live review jobs and queued or claimed review tickets for the same
     (item, repo#pr, head) (aegis-1jtb, sattler 2026-11-28: five duplicate review
     tickets queued for one item within two minutes). A new head is a new review
-    and does not coalesce. Caller holds lock()."""
-    def same(r):
-        return (r.get("job") == "review" and r.get("item") == item and r.get("repo") == repo
-                and str(r.get("pr")) == str(pr) and (r.get("head") or None) == (head or None))
+    and does not coalesce. Caller holds lock().
+
+    A request without a head reviews whatever head the PR has at launch, and
+    the launch pins that head onto its record. So a headless request matches a
+    review pinned to `current_head`, the PR's head now: compared exactly, a
+    queued headless ticket and a live review pinned to the current head both
+    launched (two reviews of one PR head, measured 2026-12-25). It does not
+    match a review pinned to an older head, because after the PR moves that
+    review is not this one and the new head still needs its review. With the
+    current head unread, a headless request matches only headless reviews.
+
+    An explicit head matches a headless queued ticket, which will review the
+    PR's head when it launches, but not a headless live review: that launch
+    could not pin its head, so nothing shows it is reviewing this one."""
+    head = head or None
+
+    def same(r, queued):
+        theirs = r.get("head") or None
+        if head is None:
+            matches = theirs is None or (current_head is not None and theirs == current_head)
+        else:
+            matches = theirs == head or (queued and theirs is None)
+        return _same_review(r, item, repo, pr) and matches
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
-            if same(r) and r.get("name") != superseded]
+            if same(r, False) and r.get("name") != superseded]
     held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
-             if same(t) and t.get("id") != ticket]
+             if same(t, True) and t.get("id") != ticket]
     return held
 
 
@@ -1994,6 +2027,64 @@ def enqueue(root, ticket: dict) -> None:
     """Caller holds lock(): the cap check that found no slot and this write are
     one step, or a slot freed in between would sit idle behind a ticket."""
     _put(root, ticket)
+    record_root_grant(root, ticket)
+
+
+#: The ticket fields a root grant binds. The drain replays allow_root under the
+#: ticket's requester, so a ticket written by hand into the queue directory,
+#: naming the administrator as requester, launched a job with root. Only
+#: enqueue() writes a grant, and only after plan() refused everyone but the
+#: administrator; the drain launches allow_root only when the grant matches.
+_ROOT_GRANT_FIELDS = ("id", "job", "item", "requester", "allow_root")
+
+
+def _root_grant_path(root, tid: str) -> Path:
+    _ticket_path(root, tid)   # the same id check: no path outside the queue
+    return queue_dir(root) / "root-grants" / f"{tid}.json"
+
+
+def record_root_grant(root, ticket: dict) -> None:
+    """Caller holds lock() and has just queued `ticket` for a launch it admitted."""
+    path = _root_grant_path(root, ticket["id"])
+    if not ticket.get("allow_root"):
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({k: ticket.get(k) for k in _ROOT_GRANT_FIELDS},
+                              indent=2, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def root_grant_refusal(root, ticket: dict) -> str | None:
+    """Why the drain must not launch this ticket's allow_root, or None.
+
+    The grant is a second file the controller writes when it queues the
+    ticket; nothing that writes only the ticket can supply it. Both live under
+    the ledger, so this is not a wall against a writer of the whole ledger: the
+    wall is still a job user without passwordless root."""
+    if not ticket.get("allow_root"):
+        return None
+    tid = ticket.get("id")
+    lead = (f"{tid} carries --allow-root, but the controller has no record that the "
+            "administrator queued it with root")
+    try:
+        grant = json.loads(_root_grant_path(root, tid).read_text())
+    except FileNotFoundError:
+        return lead + "; not launched (spawn it again with --allow-root to give it root)"
+    except (OSError, ValueError, Refused) as error:
+        return lead + f" (grant unreadable: {type(error).__name__}); not launched"
+    if not isinstance(grant, dict) or any(grant.get(k) != ticket.get(k)
+                                          for k in _ROOT_GRANT_FIELDS):
+        return lead + " (the ticket differs from its grant); not launched"
+    return None
+
+
+def _forget_root_grant(root, tid: str) -> None:
+    try:
+        _root_grant_path(root, tid).unlink(missing_ok=True)
+    except (OSError, Refused):
+        pass
 
 
 def _priority(t: dict) -> int:
@@ -2062,6 +2153,8 @@ def settle(root, tid: str) -> None:
         _ticket_path(root, tid).unlink()
     except FileNotFoundError:
         pass
+    # A requeue of the launch goes through enqueue(), which grants again.
+    _forget_root_grant(root, tid)
 
 
 def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
@@ -2187,6 +2280,7 @@ def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
                                    **({"lost": True} if lost else {})),
                               indent=2, sort_keys=True))
     _ticket_path(root, tid).unlink()
+    _forget_root_grant(root, tid)
     line = f"dropped {tid} ({t['job']} on {t['item']}): {reason}"
     from . import investigate_alert as alerts
     if alerts.alert_ticket(t):
@@ -3188,6 +3282,13 @@ _probe_sudo = probe_sudo   # the test suite replaces this one: it never runs sud
 HOST_ROOT_TTL_S = {"passwordless": 24 * 3600, "password": 24 * 3600, "unknown": 3600}
 
 
+def _finite_time(value) -> bool:
+    # json reads NaN and Infinity, and bool is an int: each crashed the age
+    # shown by `--list` (int(nan)) or read as a time nobody recorded.
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
 def read_host_root(root) -> dict | None:
     """This host's recorded answer, or None. Runs nothing, so a job may call it."""
     from .host_identity import physical_hostname
@@ -3197,7 +3298,7 @@ def read_host_root(root) -> dict | None:
     except (OSError, ValueError):
         return None
     if (not isinstance(state, dict) or state.get("sudo") not in HOST_ROOT_TTL_S
-            or not isinstance(state.get("probed_at"), (int, float))
+            or not _finite_time(state.get("probed_at"))
             or state.get("host") != host):
         return None
     return state

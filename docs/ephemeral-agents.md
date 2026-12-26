@@ -134,6 +134,17 @@ reason and the granting actor are recorded on the job as `allow_root` and
 shown in `st agent spawn --list`. The flag is replayed for a queued launch and
 is not carried over by `--retry`. Text in the brief or the item never sets it.
 
+A queued launch replays the flag under the ticket's requester, so the ticket
+alone is not proof. When the controller queues a ticket that carries the flag,
+it also writes a grant under `queue/root-grants/` naming the ticket's id, job,
+item, requester and reason. The drain launches the ticket with root only when
+that grant exists and matches. A ticket written or edited by hand is dropped
+with the line `... carries --allow-root, but the controller has no record that
+the administrator queued it with root`, and nothing is launched. Both files
+live in the ledger, so a writer of the whole ledger can still forge the pair:
+the grant stops a forged ticket, and only a job user without passwordless root
+stops everything.
+
 Apply jobs keep their own route. They run as a distinct protected job UID; the
 controller reaches it only through `sudo -n` to the reviewed launch helper, and
 the apply dispatcher refuses `sudo`, `doas`, `su` and `pkexec` as its commands.
@@ -1194,7 +1205,13 @@ Unreadable proceeds, since the guarded merge reads again before it acts.
 One per PR: a merge spawn refuses, naming the holder, when the same repo#PR
 already has a live merge job or a queued or claimed merge ticket. A review
 spawn refuses the same way for the same (item, repo#PR, head); a new head is a
-new review.
+new review. A review requested without `--head` reviews whatever head the PR has
+at launch, so the spawn reads the PR's current head and matches a headless review
+or one pinned to that head: a queued headless ticket and a live review whose
+launch pinned the current head are the same review. A review pinned to an older
+head does not block it. A request with `--head` matches a queued headless ticket,
+which reviews the PR's head when it launches, but not a live review whose launch
+could not pin a head.
 
 ## The spawn queue
 
@@ -1250,7 +1267,9 @@ and receive their prompt side by side. The order is per host: hosts that share a
 admission owner each send their first launch.
 
 A launch whose wait runs out goes back to the queue and the item stays claimed.
-Each requeue increments `attempts` and updates `last_reason`
+A direct spawn requeued that way reports one outcome, `queued <ticket>: ... not
+launched yet (...)`, and no `refused` line: the queue launches it, and spawning it
+again would launch the same work twice. Each requeue increments `attempts` and updates `last_reason`
 on the same ticket. It leaves no job record, evidence or result notification
 and starts no six-hour recruitment backoff. A refusal for any other reason does
 not wait: it ends the launch and is recorded as before.
@@ -4202,6 +4221,11 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --no-pr \
   may write, from that job. Its ending makes no snapshot commit, pushes no branch
   and opens no PR. Cleanup never pushes its commits to a rescue branch. Anything
   it wrote stays in the worktree and the result names it.
+- Reading a hold stays allowed, because build wrappers ask before every build:
+  `st fleet hold NAME`, bare or with `--status`, `--launch-status` or
+  `--builds-status`. Every other hold option is refused, also next to one of
+  these. A refused status question exits 2 (could not tell), never 1, which
+  would read as "held".
 - Its verdicts are `done`, `blocked` and `failed`. The result never counts as
   finishing the item: it does not hold later task jobs or recommend closure.
 - Claude jobs lose the edit tools and the usual `git`, `gh`, `st` and `sd` write
