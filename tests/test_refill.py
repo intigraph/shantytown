@@ -697,3 +697,19 @@ def test_owner_seen_in_another_state_ends_its_idle_episode(tmp_path, pushed):
         pending_state(tmp_path, {}, coverage=True, observations={'peer': observation})
         refill.report(tmp_path, None, None)
         assert len(pushed) == total
+
+
+def test_drain_skips_routine_refill_but_allows_urgent(tmp_path, monkeypatch):
+    (tmp_path / "shantytown.toml").write_text("""
+[dream.sprint]
+enabled = true
+weekly = true
+podcast_to = "editor"
+drain_pct = { codex = 80 }
+""")
+    (tmp_path / "dream-sprint.json").write_text('{"drains":{"codex":{"since":100}}}')
+    f, calls = feeder(tmp_path, monkeypatch, [row("routine"), row("urgent", priority=0)])
+    from shantytown.protocols import Agent
+    f.reg = NS(get=lambda name: Agent(name, harness="codex"))
+    f.sweep()
+    assert calls == [("urgent", "a")]

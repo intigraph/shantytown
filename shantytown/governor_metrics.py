@@ -760,6 +760,8 @@ def publish(root, lanes, *, agents=None, now=None, url=None, instance=None,
         totals = Ledger(root).bump(**events)
         body = render(lanes, agents=agents, now=now, totals=totals)
         from .refill import metrics as refill_metrics
+        from . import dream_drain
+        body += dream_drain.metrics(root)
         body += refill_metrics(root, now)
         from .event_cleanup import metrics as cleanup_metrics
         body += cleanup_metrics(root)
