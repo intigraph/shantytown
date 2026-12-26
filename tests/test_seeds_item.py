@@ -428,15 +428,16 @@ def test_review_wait_status_preserved(monkeypatch, status):
 
 @pytest.mark.parametrize("status", ["in_progress", "open", "closed"])
 def test_show_uses_selected_board_blocker_vocabulary(tmp_path, monkeypatch, status):
-    from shantytown import config
+    from rdflib import Dataset, Literal, URIRef
+    from shantytown import config, operator_policy
     from shantytown.notify import _stall_blocked
 
-    monkeypatch.setenv("SHANTY_ROOT", str(tmp_path / "other"))
-    config.config_path(tmp_path).write_text(f'[operator]\nvocabulary_aliases = ["{OLD_NS}"]\n')
+    def policy(root=None):
+        return config.OperatorPolicy(vocabulary_aliases=(OLD_NS,) if root == tmp_path else ())
+
+    monkeypatch.setattr(operator_policy, "current", policy)
     edge = OLD_NS + "blockedOn"
     target = seeds_item.SEEDS + "item/test-two"
-    from rdflib import Dataset, Literal, URIRef
-
     store = Dataset()
     graph = store.graph(URIRef(GRAPH))
     graph.add((URIRef(SUBJECT), URIRef(edge), URIRef(target)))
