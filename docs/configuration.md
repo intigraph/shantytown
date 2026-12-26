@@ -403,6 +403,14 @@ listed in `ignore_handles`
 (for a crew name or a generic word such as `needs-review`); it exits 2 when the
 store or `[operator]` cannot be read.
 
+On each host with governor publication enabled, a local `st fleet tend` sweep
+checks both sets of spellings in one board query at most once every 24 hours.
+The next governor push and subsequent pushes include
+`st_unread_stored_spellings` for that instance. Zero means every stored spelling
+was recognized. A positive value can indicate a missing or incomplete
+`[operator]` table. Run `st ops doctor` for the individual spellings.
+A failed, incomplete, expired or missing observation produces no sample.
+
 The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
 the `directive_label` parameter. Reload the stored queries before installing a
 shantytown that passes it.

@@ -775,6 +775,8 @@ def publish(root, lanes, *, agents=None, now=None, url=None, instance=None,
         body += stranded_metrics(root, instance, now=now)
         from .owner_plate_metrics import metrics as owner_metrics
         body += owner_metrics(supplied_time)
+        from .vocabulary_metrics import metrics as vocabulary_metrics
+        body += vocabulary_metrics(root, now)
         if not body.strip():
             status = NOTHING_TO_SAY
     except Exception as exc:                     # noqa: BLE001 — see docstring
