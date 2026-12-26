@@ -6,6 +6,16 @@ import subprocess
 MCP_SHADOW = '.shantytown-mcp.json'
 
 
+class LeavesWorkspace(ValueError):
+    """A kit path, or where it resolves, lies outside the workspace.
+
+    A subclass, so callers that catch ValueError are unchanged. The skill
+    provisioning reported every ValueError from tracked() as a destination
+    leaving the workspace, so a failed git probe read as a planted link.
+    """
+
+
+
 def tracked(workspace, path, projection=None):
     """Include symlink destinations: an untracked alias can still overwrite source.
 
@@ -38,7 +48,7 @@ def tracked(workspace, path, projection=None):
         candidates.append(path.resolve())
     for candidate in candidates:
         if not candidate.is_relative_to(ws):
-            raise ValueError('kit destination leaves workspace')
+            raise LeavesWorkspace('kit destination leaves workspace')
         rel = candidate.relative_to(ws).as_posix()
         result = subprocess.run(['git', '-C', str(ws), 'ls-files', '-z', '--',
                                  ':(literal)' + rel], capture_output=True, timeout=30)
