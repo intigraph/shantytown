@@ -27,6 +27,8 @@ _JOB_HARNESSES = ("claude", "codex", "agy", "opencode")
 # Names the work item a job reads for, so the server's own read log can be
 # joined to the job. It carries the item ID and nothing else.
 TASK_HEADER = "X-Quipu-Task"
+AGENT_HEADER = "X-Quipu-Agent"
+_JOB_HEADERS = (TASK_HEADER, AGENT_HEADER)
 
 
 def _names(value, field):
@@ -51,8 +53,9 @@ def validate_job_servers(value):
     for name, server in value.items():
         if not _NAME.fullmatch(str(name)) or not isinstance(server, dict):
             raise ValueError("ephemeral.job_servers entries must be named tables")
-        if TASK_HEADER.lower() in (_admitted_headers(server) or {}):
-            raise ValueError(f"{TASK_HEADER} is set by st for each job, not in ephemeral.job_servers")
+        for header in _JOB_HEADERS:
+            if header.lower() in (_admitted_headers(server) or {}):
+                raise ValueError(f"{header} is set by st for each job, not in ephemeral.job_servers")
         result[name] = json.loads(json.dumps(server))
     return result
 
@@ -110,7 +113,7 @@ def validate_specs(value, jobs, job_servers=None, *, resolved=False):
             if set(defs) - anonymous_read_servers(defs, spec):
                 raise ValueError("job-only servers must be anonymous read-only Quipu profiles "
                                  "with an explicit mcp_tools read subset")
-            spec["server_defs"] = json.loads(json.dumps(defs))
+            spec["server_defs"] = validate_job_servers(defs)
         if overrides is not None:
             spec[_BY_HARNESS] = overrides
         result[name] = spec
@@ -172,7 +175,7 @@ def explicit_empty_kit(root, name):
 
 def selected(root, name):
     from . import ephemeral as eph
-    if not root or not eph.is_ephemeral_name(name):
+    if not root or not isinstance(name, str) or not eph.is_ephemeral_name(name):
         return None
     rec = eph.read(root, name)
     if not rec or rec.get("jobspec") is None:
@@ -187,23 +190,38 @@ def selected(root, name):
     digest = hashlib.sha256(json.dumps(parsed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     if digest != bound.get("sha256"):
         raise ValueError("job tool profile hash mismatch")
-    return _with_task_header(parsed, rec.get("item"))
+    agent = name if (rec.get("name") == name and len(name) <= 64
+                     and eph.record_is_job(rec, *eph.JOBS)) else None
+    return _with_job_headers(parsed, rec.get("item"), agent, harness=rec.get("harness"))
 
 
-def _with_task_header(spec, item):
-    """Add the job's item ID to its own bound Quipu read servers.
-
-    Runs after the hash check: the bound definition and its hash stay the
-    operator's. Only `server_defs` get it, which validate_specs has already
-    proved to be anonymous Quipu read endpoints. No valid ID, no header.
-    """
+def _with_job_headers(spec, item, agent=None, *, harness=None):
+    """Keep per-job provenance out of the hashed profile and shared kit."""
     from .task_order import valid_task
-    if not spec.get("server_defs") or not valid_task(item):
+    headers = {}
+    if valid_task(item):
+        headers[TASK_HEADER] = item
+    if agent:
+        headers[AGENT_HEADER] = agent
+    if not spec.get("server_defs"):
         return spec
     defs = {}
     for name, server in spec["server_defs"].items():
-        key = "http_headers" if "http_headers" in server and "headers" not in server else "headers"
-        defs[name] = dict(server, **{key: {**server.get(key, {}), TASK_HEADER: item}})
+        server = server.copy()
+        if harness in ("claude", "codex"):
+            # Each client reads only its native map. HTTP names compare
+            # case-insensitively, so keep the native spelling on collisions.
+            key, other = ("headers", "http_headers") if harness == "claude" else ("http_headers", "headers")
+            merged = {}
+            for fields in (server.pop(other, {}), server.pop(key, {}), headers):
+                for field, value in fields.items():
+                    merged[field.lower()] = (field, value)
+            if merged:
+                server[key] = dict(merged.values())
+        elif headers:
+            key = "http_headers" if "http_headers" in server and "headers" not in server else "headers"
+            server[key] = {**server.get(key, {}), **headers}
+        defs[name] = server
     return dict(spec, server_defs=defs)
 
 
@@ -235,11 +253,10 @@ def _same_admitted_server(present, admitted):
     headers, expected = _admitted_headers(present), _admitted_headers(admitted)
     if headers is None or expected is None:
         return False
-    # A kit written before st sent the task header is still the same endpoint.
-    # A different task is not: it would book this job's reads on another item.
-    task = TASK_HEADER.lower()
-    if task not in headers:
-        expected.pop(task, None)
+    # Older kits may lack provenance. Never adopt another job's attribution.
+    for header in _JOB_HEADERS:
+        if header.lower() not in headers:
+            expected.pop(header.lower(), None)
     return headers == expected
 
 
@@ -533,6 +550,10 @@ def anonymous_read_servers(servers, spec):
         safe_fields = {"url", "type", "headers", "http_headers", "enabled_tools",
                        "disabled_tools", "enabled", "startup_timeout_sec", "tool_timeout_sec"}
         safe_headers = {"accept", "content-type", "x-quipu-client", TASK_HEADER.lower()}
+        bound = spec.get("server_defs", {}).get(name, {})
+        agent = (_admitted_headers(bound) or {}).get(AGENT_HEADER.lower())
+        if agent and (_admitted_headers(server) or {}).get(AGENT_HEADER.lower()) == agent:
+            safe_headers.add(AGENT_HEADER.lower())
         header_maps = [server.get(key, {}) for key in ("headers", "http_headers")]
         headers_safe = all(isinstance(fields, dict) and
                            all(str(key).lower() in safe_headers and isinstance(value, str)
