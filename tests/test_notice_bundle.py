@@ -156,3 +156,65 @@ def test_config_and_hooks(tmp_path, monkeypatch):
     path.write_text("[notice_bundle]\nminutes=false\n")
     with pytest.raises(config.ConfigError):
         config.load(tmp_path)
+
+
+def test_stop_attaches_only_to_an_existing_turn(world, capsys):
+    root, routes, sent = world
+    result(world, "job")
+    notices.stop_turn(root, "boss", lambda: 0)
+    assert not capsys.readouterr().out
+
+    def block():
+        print(json.dumps({"decision": "block", "reason": "human question"}))
+        return 0
+
+    assert notices.stop_turn(root, "boss", block) == 0
+    reason = json.loads(capsys.readouterr().out)["reason"]
+    assert reason.startswith("human question") and "job" in reason
+    notices.on_turn(root, "boss", routes[2])
+    assert not sent
+
+
+def test_first_alert_and_review_cap_are_immediate(world, monkeypatch):
+    root, routes, sent = world
+    rec = dict(name="one", job="task", item="task", result=dict(verdict="done"), alert_event="signal")
+    notices.result(root, POLICY, routes, "boss", rec, True)
+    assert len(sent) == 1
+    monkeypatch.setattr(notices, "replaced", lambda *_: True)
+    rec = dict(name="two", job="review", item="task", review_capped=True, result=dict(verdict="failed"))
+    notices.result(root, POLICY, routes, "boss", rec, True)
+    assert "review cap" in sent[1][1]
+
+
+@pytest.mark.parametrize("covered", [True, False])
+def test_dropped_start(world, monkeypatch, covered):
+    from shantytown import cli
+    root, routes, sent = world
+    monkeypatch.setattr(cli, "_panes", lambda a: None)
+    monkeypatch.setattr(cli, "_spawn_result_route", lambda *_: routes)
+    monkeypatch.setattr(notices, "replaced", lambda *_: covered)
+    ticket = dict(id="ticket", job="task", item="task", requester="boss")
+    for _ in range(2):
+        cli._spawn_queue_notice(SimpleNamespace(root=root), ticket, "dropped")
+    assert len(sent) == int(not covered)
+    notices.on_turn(root, "boss", routes[2])
+    assert len(sent) == 1 and "ticket dropped" in sent[0][1]
+
+
+def test_lead_stop_and_result_share_a_bundle(world, monkeypatch):
+    from shantytown import cli
+    root, routes, sent = world
+    reg = SimpleNamespace(get=lambda name: SimpleNamespace(role="lead", host=None))
+    monkeypatch.setattr(cli, "_spawn_result_route", lambda *_: routes)
+    assert notices.lead_stop(root, reg, None, "report", "boss", "task")
+    result(world, "job")
+    assert not sent
+    notices.on_turn(root, "boss", routes[2])
+    assert len(sent) == 1 and "report stopped" in sent[0][1] and "job" in sent[0][1]
+
+
+def test_setting_removed_flushes_the_old_queue(world):
+    root, routes, sent = world
+    result(world, "job")
+    notices.sweep(root, notices.Policy(), routes)
+    assert len(sent) == 1

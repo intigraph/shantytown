@@ -6672,6 +6672,9 @@ def _spawn_result_route(a, panes):
         try:
             if not text.startswith(("Crew notices\n", "Overdue notice bundle\n")):
                 text = " ".join(text.split())
+            else:
+                # A literal control character can submit each line separately.
+                text = text.replace("\n", "\u2028")
             panes.send(card.pane, attribute(text, ST_JOB_RESULT))
         except PaneSubmissionUnverified:
             return None           # typed, submit unconfirmed: never resend
@@ -11629,7 +11632,7 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         to = eph.failure_recipient(to, cards, None) if to in paused else None
         if not to:
             to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
-    if wake is not None and to and to != "operator" and to not in paused:
+    if to and to != "operator" and to not in paused:
         if not started and to in cfg.notice_bundle.agents:
             from . import notice_bundle
             try:
@@ -11642,7 +11645,8 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
                 return
             except Exception as exc:
                 print(f"queue notice UNKNOWN ({type(exc).__name__})", file=sys.stderr)
-        wake(to, f"[st spawn queue] {message}")
+        if wake is not None:
+            wake(to, f"[st spawn queue] {message}")
 
 
 def _recruit_forge_reader(policy, cfg):

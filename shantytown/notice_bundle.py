@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+import json
 import re
 import sys
 import time
@@ -38,7 +39,6 @@ def routine(root, item, now):
     from .br import BrTracker, show
     from .files import FilesTracker
     from .work_item import opaque_id
-    import json
     try:
         opaque_id(item)
         tracker = _raw_tracker(SimpleNamespace(root=root, backend=None))
@@ -59,7 +59,8 @@ def routine(root, item, now):
 def replaced(root, record):
     from . import ephemeral as eph
     try:
-        return any(not other.get("result") and other.get("item") == record["item"] and other["job"] == record["job"]
+        return any(not other.get("result") and other.get("item") == record["item"]
+                   and other["job"] == record["job"]
                    and other.get("pr") == record.get("pr")
                    and (other.get("name") or other.get("id")) != (record.get("name") or record.get("id"))
                    for other in eph.live(root) + eph.tickets(root, strict=True))
@@ -116,7 +117,7 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False):
             elif (recipient in policy.agents and len(rows) < policy.count
                   and now - rows[0]["created"] < policy.minutes * 60):
                 return
-        late = any(not r["late"] and now - r["created"] > policy.minutes * 120 for r in rows)
+        late = not rows[0]["late"] and now - rows[0]["created"] > policy.minutes * 120
         body = render(rows, late)
         batch = uuid.uuid4().hex
         db.executemany("""UPDATE notices SET state='UNKNOWN', destination=?, batch=?,
@@ -173,13 +174,21 @@ def result(root, policy, routes, recipient, rec, recorded):
     verdict = rec["result"]["verdict"]
     repo, pr, _ = reported_pr_head(rec)
     target = f"{repo}#{pr}" if pr else "PR —"
-    decision = (verdict in ("blocked", "failed", "request-changes")
+    failure = verdict in ("blocked", "failed")
+    decision = (verdict == "request-changes"
                 or rec.get("review_capped") or rec.get("lifecycle_refusal")
                 or (rec.get("landing") or {}).get("state") in ("unproved", "elsewhere"))
-    force = (not recorded or requires_alert_evidence(rec) or bool(authorship_failure(rec))
-             or (decision and not (verdict in ("blocked", "failed") and replaced(root, rec))))
-    heading = "Needs a decision" if decision or not recorded else "Approved" if verdict == "approve" else "Done"
+    decision = decision or not recorded or bool(authorship_failure(rec))
+    force = decision or requires_alert_evidence(rec) or (failure and not replaced(root, rec))
+    heading = "Needs a decision" if decision or failure else "Approved" if verdict == "approve" else "Done"
     line = f"{rec['item']} {target} {rec['name']} {verdict}"
+    if authorship_failure(rec):
+        line += " (authorship UNKNOWN)"
+    if rec.get("review_capped"):
+        line += " (review cap reached)"
+    if evidence := (rec.get("report_evidence") or {}).get("item"):
+        if recorded:
+            line += f" evidence {evidence}"
     if not recorded:
         line += " (item record UNKNOWN, inspect ledger)"
     submit(root, policy, routes, recipient, "result:" + rec["name"], "result", heading,
@@ -213,7 +222,6 @@ def on_turn(root, me, emit):
 
 def main():
     import argparse
-    import json
     import os
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
@@ -225,10 +233,6 @@ def main():
         return True
 
     on_turn(args.root, os.environ.get("SHANTY_AGENT"), emit)
-
-
-if __name__ == "__main__":
-    main()
 
 
 def lead_stop(root, reg, panes, me, to, item):
@@ -250,3 +254,34 @@ def lead_stop(root, reg, panes, me, to, item):
     except (Exception, SystemExit) as exc:
         print(f"notice_bundle: stop UNKNOWN ({type(exc).__name__})", file=sys.stderr)
         return False
+
+def stop_turn(root, me, run):
+    """Append to a lead's existing block, never manufacture another turn."""
+    import io
+    from contextlib import redirect_stdout
+    out = io.StringIO()
+    with redirect_stdout(out):
+        status = run()
+    raw = out.getvalue()
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = None
+    emitted = False
+
+    def emit(_, text):
+        nonlocal emitted
+        print(json.dumps({**payload, "reason": payload["reason"] + "\n\n" + text}), flush=True)
+        emitted = True
+        return True
+
+    if (isinstance(payload, dict) and payload.get("decision") == "block"
+            and isinstance(payload.get("reason"), str)):
+        on_turn(root, me, emit)
+    if not emitted:
+        print(raw, end="", flush=True)
+    return status
+
+
+if __name__ == "__main__":
+    main()

@@ -1602,6 +1602,9 @@ def _main(argv: list[str] | None = None) -> int:
     # unreadable plate is UNKNOWN, never a retry loop. Claims stay exact.
     from .owner_display_cache import hook_reads
     with hook_reads():
+        from . import notice_bundle
+        if mode in ("drain", "haul") and notice_bundle.database(root).exists():
+            return notice_bundle.stop_turn(root, me, lambda: _dispatch(mode, reg, events, panes, me, root))
         return _dispatch(mode, reg, events, panes, me, root)
 
 
