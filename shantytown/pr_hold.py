@@ -148,11 +148,11 @@ def ensure(api, repo, number, *, forge="github"):
     return now, datetime.now(timezone.utc)
 
 
-def _state(api, repo, number):
+def _state(api, repo, number, *, forge="github"):
     """(label shown, draft flag or None) from one fresh read."""
     try:
         info = api(f"repos/{repo}/pulls/{number}")
-        draft = info.get("draft")
+        draft = forgejo_draft(info) if forge == "forgejo" else info.get("draft")
         return labelled(info), draft if type(draft) is bool else None
     except Exception:  # noqa: BLE001 - an unread state is UNKNOWN, never a pass
         return False, None
@@ -171,7 +171,7 @@ def settle_new(api, repo, number, *, forge, because="", details=None):
         comment = explain(api, repo, number, prepare(details, interval), forge=forge)
     except Exception as error:  # noqa: BLE001 - reported, and the draft stays
         why = _why(error)
-    held, is_draft = _state(api, repo, number)
+    held, is_draft = _state(api, repo, number, forge=forge)
     if not why and not held:
         why = "the label is not on the final read-back"
     if not why and is_draft is not True:
@@ -215,6 +215,8 @@ def line(held):
     problems = [held[key] for key in ("reason", "disarm", "comment_reason") if held.get(key)]
     why = f" ({'; '.join(problems)})" if problems else ""
     because = f"; held because {held['because']}" if held.get("because") else ""
+    if held.get("controller") == "queued" and held.get("draft") is True:
+        return "hold queued for the controller, PR stays a draft" + because
     if held.get("set"):
         text = f"{LABEL} label set and read back" + (f"; INCOMPLETE{why}" if why else "")
         if held.get("draft"):
@@ -223,3 +225,96 @@ def line(held):
     left = {True: "the PR stays a draft", False: "the PR is OPEN AND NOT HELD"}.get(
         held.get("draft"), "treat the PR as NOT HELD")
     return f"{LABEL.upper()} LABEL NOT PROVEN{why}; {left}; set the label by hand" + because
+
+
+def forgejo_draft(info):
+    """Some Forgejo versions signal drafts only in the title."""
+    from .task_checkpoint import _still_draft
+    draft = info.get("draft")
+    if type(draft) is bool:
+        return draft
+    if draft is None and _still_draft(info, "forgejo"):
+        return True
+    return None
+
+
+def _controller_labels(api, repo, number, labels):
+    """Each write adds a single repository label. A lost reply may have committed."""
+    from .pr_preflight import pages
+    inventory = pages(api, f"repos/{repo}/labels")
+    path = f"repos/{repo}/issues/{number}/labels"
+    resolved = {}
+    problem = ""
+    for name in labels:
+        ids = [row.get("id") for row in inventory if row.get("name") == name]
+        if len(ids) != 1 or type(ids[0]) is not int or ids[0] <= 0:
+            problem = f"repository label {name!r} missing or ambiguous"
+            if name == LABEL:
+                return problem
+            break
+        resolved[name] = ids[0]
+
+    required = {}
+    for name, label_id in resolved.items():
+        required[name] = label_id
+        failure = ""
+        try:
+            api(path, {"labels": [label_id]}, method="POST")
+        except Exception as error:
+            failure = type(error).__name__
+        seen = {row["name"]: row["id"] for row in api(path) if type(row.get("id")) is int}
+        if any(seen.get(label) != value for label, value in required.items()):
+            return f"{name} label read-back failed" + (f" after {failure}" if failure else "")
+    return problem
+
+
+def _apply_queued(rec, reader, sender, repositories):
+    from .task_publication import pr_binding
+    end = rec["end_publication"]
+    repo, number = rec["repo"], end["pr"]
+    receipt = rec["publication"]
+    binding = dict(repo=repo, pr=number, branch=f"wt/{rec['name']}", head=end["head"])
+    if (rec.get("job") != "task" or rec.get("forge") != "forgejo"
+            or not eph._REPO.fullmatch(repo) or type(number) is not int or number <= 0
+            or end.get("state") != "published" or end.get("final") is not True
+            or rec.get("publication_binding") != binding or rec.get("pr") != number
+            or receipt.get("verified") is not True or type(receipt.get("pr")) is not int
+            or any(receipt.get(key) != value for key, value in binding.items())):
+        return "hold target unverified"
+    if repo not in repositories:
+        return "repository not configured for controller holds"
+    info = reader(rec)(f"repos/{repo}/pulls/{number}")
+    if forgejo_draft(info) is not True or pr_binding(repo, number, info, forge="forgejo") != binding:
+        return "draft or head changed"
+    return _controller_labels(sender(rec), repo, number, repositories[repo])
+
+
+def settle_queued(root, name, reader, sender, repositories):
+    """Claim before POST. A stopped controller may have sent it, so never replay it."""
+    with eph.run_lock(root, name):
+        with eph.lock(root):
+            rec = eph.read(root, name)
+            held = rec["end_publication"]["hold"]
+            state = held.get("controller")
+            if state == "settled" and held.get("notice_pending"):
+                return rec
+            if state not in ("queued", "posting") or not rec.get("result"):
+                return
+            held["controller"] = "posting"
+            eph.write(root, rec)
+        reason = "controller hold acknowledgement UNKNOWN"
+        if state == "queued":
+            try:
+                reason = _apply_queued(rec, reader, sender, repositories)
+            except Exception as error:  # Never copy credential or transport diagnostics to a job.
+                reason = f"controller hold unverified ({type(error).__name__})"
+        with eph.lock(root):
+            current = eph.read(root, name)
+            outcome = {"controller": "settled", "set": not reason}
+            if reason:
+                outcome["reason"] = "hold missing: " + reason
+                outcome["notice_pending"] = True
+            for field in ("end_publication", "publication"):
+                current[field]["hold"].update(outcome)
+            eph.write(root, current)
+        return current
