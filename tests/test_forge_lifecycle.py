@@ -16,6 +16,8 @@ def holds(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     directory = tmp_path / 'home/.local/state/merge-hold'
     directory.mkdir(parents=True)
+    # This home has no execution copy; tests/test_classifier_currency.py reads real ones.
+    monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (SHA, 'current'))
     return directory
 
 
@@ -347,7 +349,7 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
     else:
         monkeypatch.setattr(cli, '_gh_json', request)
         monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host, **kwargs: pytest.fail('Forgejo API called'))
-    monkeypatch.setattr(cli, '_spawn_canonical_repo', lambda repo: repo)
+    monkeypatch.setattr(cli, '_spawn_canonical_repo', lambda repo, **_: repo)
     monkeypatch.setattr(cli, '_spawn_item_context', lambda *a: '')
     assert _st(root, '--ephemeral', '--job', job, '--repo', 'owner/repo', '--pr', '7',
                '--item', 'item-1', '--head', SHA, '--harness', 'claude', '-n') == cli.OK
@@ -913,6 +915,17 @@ def test_ci_green_lane_rechecks_a_late_hold_before_each_merge(holds, tmp_path, s
     before = len(lane.helper_calls())
     assert lane.land()[0] == 'merged'
     assert [c[0] for c in lane.helper_calls()[before:]] == ['classify', 'merge', 'merge']
+
+
+def test_ci_green_lane_never_asks_a_classifier_that_is_not_current(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (None, 'UNKNOWN: behind main'))
+    with pytest.raises(lifecycle.MergeHeld, match='UNKNOWN: behind main') as error:
+        lane.land()
+    assert error.value.unreadable            # the drain exits 2 and offers it again
+    assert lane.helper_calls() == []
+    monkeypatch.setattr(lifecycle.classifier_currency, 'read', lambda path: (SHA, 'current'))
+    assert lane.land()[0] == 'merged'
 
 
 @pytest.mark.parametrize('lane', ['native', 'ci-green'])

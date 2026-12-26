@@ -17,7 +17,17 @@ def valid(title):
 
 
 def main():
-    if os.environ.get('GITHUB_EVENT_NAME') != 'pull_request':
+    event = os.environ.get('GITHUB_EVENT_NAME')
+    if event == 'merge_group':
+        # Titles belong to the individual PRs. Bind the queue result to the
+        # group under test instead of treating its merge subject as a title.
+        head = os.environ.get('GROUP_HEAD')
+        if not head or head != os.environ.get('GITHUB_SHA'):
+            print('Missing or mismatched merge group head', file=sys.stderr)
+            return 1
+        print('Merge group head verified')
+        return 0
+    if event != 'pull_request':
         print('PR title check: not a pull_request event')
         return 0
     try:

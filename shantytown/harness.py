@@ -97,6 +97,16 @@ class Unsupported(Exception):
     """
 
 
+def _bound_job(record, name, harness):
+    """Only a current ledger binding distinguishes a job from a crew launch."""
+    from . import ephemeral as eph
+    return (isinstance(record, dict)
+            and record.get("name") == name
+            and record.get("harness") == harness
+            and record.get("job") in eph.JOBS
+            and record.get("state") in (eph.LAUNCHING, eph.LIVE))
+
+
 def _crew_launch_identity(card, root):
     """Carry a selected CLI credential path, never its contents, into either process."""
     from .crew_credentials import cli_environment, cli_launch_enabled
@@ -540,7 +550,7 @@ class ClaudeHarness:
         if profile is not None:
             if not profile["skills"]:
                 flags += " --disable-slash-commands"
-        if self._remote_control(root):
+        if not _bound_job(job, card.name, self.name) and self._remote_control(root):
             flags += f" --remote-control {card.name}"
         # --dangerously-skip-permissions is OPT-IN per agent (card.dangerous), never
         # global — a crew worker that must act without prompts sets it on its own
@@ -625,10 +635,11 @@ class ClaudeHarness:
         st_roles = f"ST_ROLES={','.join(card.effective_roles())} "
         st_domain = f"ST_ROLE_DOMAIN={card.domain} " if card.domain else ""
         st_reports = f"ST_REPORTS_TO={card.reports_to} " if card.reports_to else ""
+        from .job_ssh import claude_env
         # Isolation introduces a noninteractive shell: replace it after setup so
         # tmux observes the agent as the foreground process-group leader.
         launch = (
-            f"exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
+            f"exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{claude_env(root, card.name)}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
             f"claude {flags} --settings {settings_path}"
         )
@@ -1184,12 +1195,8 @@ class CodexHarness:
             job_record = eph.read(root, card.name) if root and eph.is_ephemeral_name(card.name) else None
         except (OSError, ValueError, TypeError) as error:
             raise Unsupported("job launch identity unreadable") from error
-        no_prompt = (isinstance(job_record, dict)
-                     and job_record.get("name") == card.name
-                     and job_record.get("harness") == "codex"
-                     and job_record.get("job") in eph.JOBS
-                     and job_record.get("state") in (eph.LAUNCHING, eph.LIVE))
-        if no_prompt:
+        bound_job = _bound_job(job_record, card.name, self.name)
+        if bound_job:
             flags += ' -c approval_policy="never"'
         daemon_start = ""
         from .session_storage import configured, Storage
@@ -1197,7 +1204,9 @@ class CodexHarness:
             session_storage = configured(root)
         except ValueError as error:
             raise Unsupported(str(error)) from error
-        remote_control = self._remote_control(root)
+        # Hooks spawned by a detached app-server lose the pane ancestry
+        # that proves they belong to the recorded job session.
+        remote_control = not bound_job and self._remote_control(root)
         if session_storage is not None and not remote_control:
             raise Unsupported("mount-required session storage needs an installed managed remote-control daemon; refusing local fallback")
         if remote_control:
@@ -1338,7 +1347,7 @@ class CodexHarness:
             #
             # Same contract as the TUI flag: opt-in on ONE card, never a default.
             # A card without `dangerous` keeps codex's sandbox exactly as before.
-            daemon_sandbox = '-c approval_policy="never" ' if no_prompt else ""
+            daemon_sandbox = ""
             if card.dangerous:
                 daemon_sandbox = ("-c sandbox_mode=\"danger-full-access\" "
                                   "-c approval_policy=\"never\" ")

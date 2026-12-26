@@ -364,3 +364,21 @@ def test_archive_skips_unsafe_before_batch_and_repairs_only_on_move(root, capsys
     assert bad.exists() and not old.exists()
     assert eph.record_path(root, "eph-review-old").stat().st_mode & 0o777 == 0o644
     assert bad.name in capsys.readouterr().err
+
+
+def test_disabled_backlog_preserves_recent_listing_and_five_job_histories(root):
+    for i in range(5):
+        _job(root, f"eph-review-old{i}", ticket=f"ticket-{i}",
+             terminal_reconciliation={"state": "pending"})
+        _job(root, f"eph-review-new{i}", ended=NOW - i)
+
+    def listing():
+        return eph.render(eph.listing(root, eph.records(root)), NOW)
+
+    def history():
+        return {r["name"]: r for r in eph.records(root, include_archive=True)}
+
+    before, shown = history(), listing()
+    assert arc.archive_pass(root, NOW) == ["ledger archive: moved 5 finished records"]
+    assert listing() == shown
+    assert history() == before

@@ -80,3 +80,22 @@ def test_approve_report_records_the_arm_outcome_in_the_job_record(store, monkeyp
     else:
         assert landing["state"] == "unproved" and landing["head"] == HEAD
         assert "no recorded author agent" in landing["error"]
+
+
+@pytest.mark.parametrize("verdict", ["approve", "request-changes"])
+def test_a_report_keeps_the_head_that_was_read_beside_the_launch_head(store, monkeypatch, verdict):
+    """The pull request moved after the launch. A verdict counts at the head it names."""
+    from test_ephemeral import _attended_review
+    root, job = _attended_review(store, monkeypatch)
+    for name, value in (("_spawn_post_review_comment", ("https://example.test/r", "posted")),
+                        ("_spawn_write_verdict", ("", "")), ("_spawn_request_changes", ([], "")),
+                        ("_spawn_auto_merge", ("auto-merge", "armed"))):
+        monkeypatch.setattr(cli, name, lambda *a, _value=value, **k: _value)
+    launched, read = eph.read(root, job["name"])["head"], "b" * 40
+    assert launched != read
+    _st(root, "--report", "--verdict", verdict, "--head", read, "--summary", "reviewed")
+    rec = eph.read(root, job["name"])
+    assert (rec["result"]["verdict"], rec["head"], rec["reviewed_head"]) == (verdict, launched, read)
+    # The first result stands, and so does the head it was given for.
+    _st(root, "--report", "--verdict", verdict, "--head", "d" * 40, "--summary", "again")
+    assert eph.read(root, job["name"])["reviewed_head"] == read

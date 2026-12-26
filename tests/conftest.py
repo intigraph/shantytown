@@ -97,6 +97,20 @@ def _no_detached_queue_waiter(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_detached_queue_drain(monkeypatch):
+    """A spawn that queues behind other tickets starts `st agent spawn --drain`
+    as its own process. That process has none of the test's patches: it asked the
+    empty tracker of a tmp root about the queued items, read "missing" and dropped
+    the tickets, so a later assertion failed whenever it won the race. A test that
+    stubs Popen still runs the real kick_drain; no other test starts a process."""
+    import subprocess
+    from shantytown import ephemeral
+    popen, kick = subprocess.Popen, ephemeral.kick_drain
+    monkeypatch.setattr(ephemeral, "kick_drain", lambda root, **kw: (
+        subprocess.Popen is not popen and kick(root, **kw)))
+
+
+@pytest.fixture(autouse=True)
 def _no_host_verdict_signers(monkeypatch, tmp_path):
     """A real /etc pin file must not turn pool unit tests into live registry reads.
     Tests of signer custody install their own explicit fixture after this."""
@@ -109,7 +123,7 @@ def _no_host_verdict_signers(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _no_sudo_probe(monkeypatch):
-    """`st agent spawn --list` probes `sudo -n true` once per host. The suite
+    """A job launch runs `sudo -n true` once per host. The suite
     must never run sudo on the machine that runs it; tests of the probe pass
     their own probe or restore this one."""
     from shantytown import ephemeral

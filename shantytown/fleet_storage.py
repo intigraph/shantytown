@@ -41,6 +41,7 @@ import sys
 import time
 
 from .disk import GB, PRESSURE_HEADROOM_GB
+from .job_names import looks_like_job
 
 SCHEMA = 1
 HOUR = 3600
@@ -438,7 +439,7 @@ def inventory(mount: Path) -> list[tuple[Path, str]]:
                     elif repo.name.endswith("-wt"):
                         for t in sorted(repo.iterdir()):
                             if t.is_dir() and not t.is_symlink():
-                                units.append((t, "eph-worktree" if t.name.startswith("eph-")
+                                units.append((t, "eph-worktree" if looks_like_job(t.name)
                                               else "crew-worktree"))
                     else:
                         units.append((repo, "crew-worktree"))

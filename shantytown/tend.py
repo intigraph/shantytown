@@ -780,6 +780,12 @@ class Tender:
                 self._log(f"BACKOFF {card.name}: {why}")
                 return Finding(card.name, "down", BACKOFF, why)
 
+        from .ephemeral import reserved_name_refusal
+        root = getattr(self._runtime, "_root", None)
+        if root and (why := reserved_name_refusal(root, card.name)):
+            self._log(f"REFUSED {card.name}: {why}")
+            return Finding(card.name, "down", REFUSED, why)
+
         if dry_run:
             return Finding(card.name, "down", WOULD,
                            f"would ensure {card.workspace or 'default cwd'}, "

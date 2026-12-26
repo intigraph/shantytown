@@ -1,0 +1,642 @@
+"""--hold: a pull request that must wait shows the label before a merge can be armed.
+
+Every forge here is an in-memory fake; no test reaches a real one."""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from shantytown import cli, ephemeral as eph, pr_auto_merge, pr_hold, pr_preflight
+from shantytown import publication_text, review_hold, task_checkpoint, task_publication as pub
+from test_ephemeral import _rec, _st, _task, _two_slots, store  # noqa: F401 - fixture
+from test_review_changes_binding import HEAD, JOB, ReviewForge
+from test_task_checkpoint import git, source  # noqa: F401 - fixture
+from test_task_publication import repair  # noqa: F401 - fixture
+
+SUMMARY = "Finished the module change; focused tests pass."
+TITLE = "fix(module): finish the change"
+HOLD_LIST = (Path(__file__).resolve().parent.parent / pr_hold.LIST).read_text()
+#: The changed paths of the pull request that was armed before anybody read it.
+GUARD_CHANGE = ["shantytown/cli.py", "shantytown/provision.py", "shantytown/workspace_kit.py",
+                "tests/test_job_reprovision_skills.py"]
+
+
+class Forge:
+    """One repository and at most one pull request, with every write in order.
+
+    `faults`: label-call (refused), label-lost (applied, reply lost),
+    label-ignored (acknowledged, never shown), create-lost."""
+    base = "http://forge.example"
+
+    def __init__(self, repo, branch, head, base_sha, *, forge="github", faults=(), exists=False):
+        self.repo, self.branch, self.forge, self.faults = repo, branch, forge, set(faults)
+        self.shas = {"main": base_sha, branch: head}
+        self.log, self.pull = [], None
+        if exists:
+            self._open(TITLE, False)
+
+    def _open(self, title, draft):
+        url = (f"https://github.com/{self.repo}/pull/7" if self.forge == "github"
+               else f"{self.base}/{self.repo}/pulls/7")
+        self.pull = dict(number=7, state="open", merged=False, draft=draft, title=title, body="b",
+                         labels=[{"name": "keep"}], node_id="PR_node7", html_url=url,
+                         head=dict(ref=self.branch, sha=self.shas[self.branch],
+                                   repo={"full_name": self.repo}),
+                         base=dict(ref="main", sha=self.shas["main"], repo={"full_name": self.repo}))
+
+    @property
+    def names(self):
+        return [row["name"] for row in self.pull["labels"]]
+
+    def armable(self):
+        """Open, not a draft and without the label: a merge could be armed now."""
+        return bool(self.pull) and not self.pull["draft"] and "hold" not in self.names
+
+    def _write(self, kind):
+        self.log.append((kind, self.armable()))
+
+    def __call__(self, path, body=None, *, method=None, **_):
+        tail = urlsplit(path).path.removeprefix(f"repos/{self.repo}").strip("/")
+        if body is None:
+            return self._get(tail, path)
+        if tail == "pulls":
+            title = body["title"]
+            self._open(title, body["draft"] if self.forge == "github" else title.startswith("WIP:"))
+            self._write("create")
+            if "create-lost" in self.faults:
+                raise OSError("reply lost")
+            return dict(self.pull)
+        if tail == "issues/7/labels":
+            assert method in (None, "POST")          # additive: never a replacement
+            assert body == {"labels": ["hold" if self.forge == "github" else 41]}
+            if "label-call" in self.faults:
+                raise pr_preflight.GitHubError("POST", path, 1, 403, "forbidden")
+            if "label-ignored" not in self.faults:
+                self.pull["labels"].append({"name": "hold"})
+            self._write("label")
+            if "label-lost" in self.faults:
+                raise OSError("reply lost")
+            return self.pull["labels"]
+        # Nothing marks a held pull request ready: a person does.
+        raise AssertionError((path, method))
+
+    def _get(self, tail, path):
+        if tail == "":
+            return dict(id=1, full_name=self.repo, visibility="private", private=True, internal=False)
+        for prefix in ("git/ref/heads/", "branches/"):
+            if tail.startswith(prefix):
+                sha = self.shas[tail.removeprefix(prefix).replace("%2F", "/")]
+                return {"object": {"sha": sha}} if self.forge == "github" else {"commit": {"id": sha}}
+        if tail == "pulls/7":
+            return json.loads(json.dumps(self.pull))
+        first = parse_qs(urlsplit(path).query).get("page") == ["1"]
+        if tail == "pulls":
+            return [dict(self.pull)] if self.pull and first else []
+        if tail == "labels":
+            return [{"id": 41, "name": "hold"}] if first and "no-label" not in self.faults else []
+        raise AssertionError(path)
+
+
+class ForgejoForge(Forge, pr_preflight.ForgejoAPI):
+    origin_hosts = frozenset({"git.example"})
+
+
+@pytest.fixture
+def ending(source, monkeypatch):  # noqa: F811
+    """End a finished job DONE through real preflight and publication code."""
+    root, ws, rec = source
+    monkeypatch.setattr(publication_text, "policy", lambda: SimpleNamespace(
+        publication_denylist={}, publication_item_prefix="", publication_public_forgejo_repos=()))
+    monkeypatch.setattr(publication_text, "check_push", lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, "item_checker", lambda: None)
+    monkeypatch.setattr(pr_preflight, "record_authorship", lambda *a, **k: "recorded")
+
+    def write(name, text):
+        (ws / name).parent.mkdir(parents=True, exist_ok=True)
+        (ws / name).write_text(text)
+
+    def end(*, forge="github", faults=(), hold=True, verdict="done", listed=None,
+            files=("module.py",), before=lambda: None):
+        if listed is not None:
+            write(pr_hold.LIST, listed)
+            git(ws, "add", "-A")
+            git(ws, "commit", "-qm", "chore: base")
+            rec["worktree_base_sha"] = git(ws, "rev-parse", "HEAD")
+        for name in files:
+            write(name, "finished\n")
+        git(ws, "add", "-A")
+        git(ws, "commit", "-qm", TITLE)
+        before()
+        head, branch = git(ws, "rev-parse", "HEAD"), f"wt/{rec['name']}"
+        rec.update(item="project-new", forge=forge)
+        if hold:
+            rec["hold"] = True
+        eph.write(root, rec)
+        fake = (Forge if forge == "github" else ForgejoForge)(
+            rec["repo"], branch, head, rec["worktree_base_sha"], forge=forge, faults=faults)
+        origin = f"https://{'github.com' if forge == 'github' else 'git.example'}/{rec['repo']}.git"
+        real = pr_preflight.git
+
+        def read_git(tree, *args):
+            if args[0] == "remote":
+                return origin
+            if args[0] == "fetch":
+                return ""
+            if args[:2] == ("rev-parse", "FETCH_HEAD^{commit}"):
+                return rec["worktree_base_sha"]
+            assert args[0] != "push"
+            return real(tree, *args)
+
+        monkeypatch.setattr(pr_preflight, "git", read_git)
+        monkeypatch.setattr(task_checkpoint, "push_branch", lambda record, at, **k: record.update(
+            branch_checkpoint=dict(repo=record["repo"], branch=branch, head=at)))
+        note = task_checkpoint.preserve(root, rec, api=fake, verdict=verdict, summary=SUMMARY)
+        return fake, note, eph.read(root, rec["name"])
+
+    return end
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_the_label_is_read_back_before_a_merge_can_be_armed(ending, forge):
+    fake, note, rec = ending(forge=forge)
+    assert fake.log == [("create", False), ("label", False)]
+    assert fake.names == ["keep", "hold"] and fake.pull["draft"] is True
+    assert fake.pull["title"] == (TITLE if forge == "github" else "WIP: " + TITLE)
+    assert rec["end_publication"]["hold"] == {"set": True, "draft": True}
+    assert "hold label set and read back; the PR is a draft until a person" in note, note
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_without_the_option_the_same_ending_opens_ready_and_unlabelled(ending, forge):
+    """The control: the fake does show an armable pull request when nothing holds it."""
+    fake, note, rec = ending(forge=forge, hold=False)
+    assert fake.log == [("create", True)]
+    assert fake.names == ["keep"] and "hold" not in note
+    assert "hold" not in rec["end_publication"] and "hold" not in rec["publication"]
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+@pytest.mark.parametrize("fault", ["label-call", "label-ignored"])
+def test_an_unproven_label_leaves_a_draft_and_says_so(ending, forge, fault):
+    fake, note, rec = ending(forge=forge, faults=[fault])
+    assert fake.pull["draft"] is True and not fake.armable()
+    assert "HOLD LABEL NOT PROVEN" in note and "the PR stays a draft" in note
+    assert rec["pr"] == 7 and rec["end_publication"]["hold"]["set"] is False
+
+
+def test_a_forgejo_repository_without_the_label_leaves_a_draft(ending):
+    fake, note, _ = ending(forge="forgejo", faults=["no-label"])
+    assert fake.pull["draft"] is True and "the repository has no 'hold' label" in note
+
+
+def test_a_lost_label_reply_is_settled_by_the_read_back(ending):
+    fake, note, _ = ending(faults=["label-lost"])
+    assert fake.pull["draft"] is True and "hold" in fake.names
+    assert "NOT PROVEN" not in note
+
+
+def test_a_lost_create_reply_never_leaves_an_unheld_ready_pr(ending):
+    fake, note, _ = ending(faults=["create-lost"])
+    assert not any(armable for _, armable in fake.log)
+    assert fake.names == ["keep", "hold"] or "HOLD LABEL NOT PROVEN" in note
+
+
+# --- a changed file on the repository's list ------------------------------------
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_a_guard_change_opens_as_a_held_draft_without_being_asked(ending, forge):
+    fake, note, rec = ending(forge=forge, hold=False, listed=HOLD_LIST, files=GUARD_CHANGE)
+    assert fake.log == [("create", False), ("label", False)]
+    assert fake.names == ["keep", "hold"] and fake.pull["draft"] is True
+    assert "changes shantytown/provision.py and 1 more, listed in .github/hold-paths.txt" in note
+    assert rec["publication"]["hold"]["set"] is True
+
+
+def test_an_unlisted_change_opens_ready_as_before(ending):
+    """The control for the test above: the same list, other files."""
+    fake, note, rec = ending(hold=False, listed=HOLD_LIST, files=["docs/a.md", "shantytown/cli.py"])
+    assert fake.log == [("create", True)] and fake.names == ["keep"]
+    assert "hold" not in note and "hold" not in rec["publication"]
+
+
+@pytest.mark.parametrize("fault", ["label-call", "label-ignored"])
+def test_a_guard_change_whose_label_fails_stays_a_draft(ending, fault):
+    fake, note, rec = ending(hold=False, listed=HOLD_LIST, files=GUARD_CHANGE, faults=[fault])
+    assert not any(armable for _, armable in fake.log) and fake.pull["draft"] is True
+    assert "HOLD LABEL NOT PROVEN" in note and rec["end_publication"]["hold"]["set"] is False
+
+
+def test_a_change_cannot_take_itself_off_the_list(ending):
+    fake, note, _ = ending(hold=False, listed=HOLD_LIST, files=[pr_hold.LIST, *GUARD_CHANGE])
+    assert "hold" in fake.names and fake.pull["draft"] is True
+    assert "changes .github/hold-paths.txt" in note
+
+
+@pytest.mark.parametrize("listed", ["", "# only a comment\n"])
+def test_a_list_that_cannot_be_used_holds_the_pull_request(ending, listed):
+    fake, note, _ = ending(hold=False, listed=listed, files=["docs/a.md"])
+    assert "hold" in fake.names and fake.pull["draft"] is True
+    assert "could not be used" in note
+
+
+def test_a_matcher_that_fails_holds_the_pull_request(ending, monkeypatch):
+    def broken(*_a):
+        raise OSError("no git")
+    fake, note, _ = ending(hold=False, listed=HOLD_LIST, files=["docs/a.md"],
+                           before=lambda: monkeypatch.setattr(pr_hold, "_matching", broken))
+    assert "hold" in fake.names and "could not be used (OSError: no git)" in note
+
+
+def test_the_list_is_read_with_the_rules_of_gitignore(tmp_path, monkeypatch):
+    # An inherited GIT_DIR, as in a git hook, must not send the matcher elsewhere.
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere"))
+    files = ["a/x_auth.py", "a/b/x_auth.py", "guards/deep/one", "keep.py", ":(top)odd", "-n"]
+    assert pr_hold._matching("/a/*_auth.py\nguards/\n# keep.py\n", files) == [
+        "a/x_auth.py", "guards/deep/one"]
+    assert pr_hold._matching("*\n!keep.py\n", files) == [f for f in files if f != "keep.py"]
+
+
+# --- the verdict of a job whose hold failed --------------------------------------
+
+@pytest.mark.parametrize("held,verdict", [
+    ({"set": False, "draft": True, "reason": "forbidden"}, "blocked"),
+    ({"set": True, "draft": True}, "done"),
+    (None, "done"),
+])
+def test_an_unproven_hold_turns_done_into_blocked(tmp_path, monkeypatch, held, verdict):
+    rec = _rec(tmp_path, repo="o/n", workspace=str(tmp_path))
+
+    def preserve(_root, current, **_k):
+        current["end_publication"] = {"state": "published", "pr": 7, **({"hold": held} if held else {})}
+        return "end publication: published"
+    monkeypatch.setattr(task_checkpoint, "preserve", preserve)
+    ended, _problems = eph.finish(tmp_path, rec["name"], "done", SUMMARY, "report", now=5,
+                                  persist_event=lambda *a, **k: "event", comment=lambda *a, **k: None,
+                                  schedule_teardown=lambda name: None)
+    assert ended["result"]["verdict"] == verdict
+    said = ended["result"]["summary"]
+    assert said.startswith("BLOCKED: HOLD LABEL NOT PROVEN (forbidden)") is (verdict == "blocked")
+    assert SUMMARY in said
+
+
+def test_an_open_unheld_pr_is_named_loudly():
+    """A forge that ignored the draft request is reported as what it is."""
+    text = pr_hold.line({"set": False, "draft": False, "reason": "x"})
+    assert "OPEN AND NOT HELD" in text
+    assert "treat the PR as NOT HELD" in pr_hold.line({"set": False, "draft": None})
+    assert pr_hold.line(None) == ""
+
+
+# --- an existing pull request ---------------------------------------------------
+
+@pytest.fixture
+def existing(repair, monkeypatch):  # noqa: F811
+    rec, head, info, run, calls, remote, base = repair
+    rec["hold"] = True
+    order = []
+    monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **k: order.append("disarm") or ("unarmed", ""))
+    info["labels"] = [{"name": "keep"}]
+
+    def gh(path, body=None, **_):
+        if body is None:
+            return json.loads(json.dumps(info))
+        assert path == "repos/o/n/issues/7/labels" and body == {"labels": ["hold"]}
+        order.append("label")
+        if "refuse" in order:
+            raise OSError("forbidden")
+        if "ignore" not in order:
+            info["labels"].append({"name": "hold"})
+        return info["labels"]
+
+    def push(*args):
+        if args[2] == "push":
+            order.append("push")
+        return run(*args)
+
+    return SimpleNamespace(rec=rec, head=head, info=info, gh=gh, git=push, order=order)
+
+
+def test_existing_pr_is_labelled_and_disarmed_before_the_push(existing):
+    result = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert existing.order == ["label", "disarm", "push"]
+    assert result["hold"] == {"set": True}
+    assert existing.info["labels"] == [{"name": "keep"}, {"name": "hold"}]
+
+
+def test_an_armed_merge_is_withdrawn_even_when_the_head_is_already_published(existing):
+    """An armed merge does not read labels again, and no head move disarms it here."""
+    assert existing.git("-C", existing.rec["workspace"], "push", "origin",
+                        f"{existing.head}:feature/fix").returncode == 0
+    existing.info["head"]["sha"] = existing.rec["publication_binding"]["head"] = existing.head
+    existing.order.clear()
+    pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert existing.order[:2] == ["label", "disarm"]
+
+
+def test_existing_label_is_not_written_again(existing):
+    existing.info["labels"].append({"name": "hold"})
+    pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert existing.order == ["disarm", "push"]
+
+
+@pytest.mark.parametrize("fault", ["refuse", "ignore"])
+def test_existing_pr_without_a_proven_label_gets_no_push(existing, fault):
+    existing.order.append(fault)
+    with pytest.raises(eph.Refused, match="PR #7 is NOT HELD.*nothing was pushed"):
+        pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert "push" not in existing.order
+
+
+def test_existing_pr_without_the_option_gets_no_label(existing):
+    del existing.rec["hold"]
+    result = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert existing.order == ["disarm", "push"] and "hold" not in result
+
+
+@pytest.mark.parametrize("listed,order", [(True, ["label", "disarm", "push"]), (False, ["disarm", "push"])])
+def test_a_listed_file_added_after_the_job_opened_its_pr_is_held(existing, listed, order):
+    rec, ws = existing.rec, existing.rec["workspace"]
+    del rec["hold"]
+    branch = f"wt/{rec['name']}"
+
+    def commit(name, text):
+        Path(ws, name).parent.mkdir(parents=True, exist_ok=True)
+        Path(ws, name).write_text(text)
+        git(ws, "add", "-A")
+        git(ws, "commit", "-qm", "fix: next")
+        return git(ws, "rev-parse", "HEAD")
+
+    git(ws, "switch", "-q", "main")
+    commit(pr_hold.LIST, HOLD_LIST)
+    git(ws, "push", "-q", "origin", "main")
+    git(ws, "switch", "-q", branch)
+    git(ws, "push", "-q", "origin", branch)
+    existing.info["head"].update(ref=branch, sha=existing.head)
+    rec["publication_binding"].update(branch=branch, head=existing.head)
+    head = commit("shantytown/workspace_kit.py" if listed else "docs/a.md", "x")
+    result = pub.publish(rec, head, gh=existing.gh, git=existing.git)
+    assert existing.order == order and ("hold" in result) is listed
+
+
+@pytest.mark.parametrize("fault", [None, "refuse"])
+def test_a_blocked_ending_still_holds_its_existing_pr(existing, tmp_path, fault):
+    if fault:
+        existing.order.append(fault)
+    rec = {**existing.rec, "item": "it-1", "worktree_base_sha": "0" * 40, "spawned_at": 1}
+    eph.write(tmp_path, rec)
+    note = task_checkpoint.preserve(tmp_path, rec, api=existing.gh, verdict="blocked")
+    assert "push" not in existing.order
+    if fault:
+        assert "HOLD LABEL NOT PROVEN" in note and "disarm" not in existing.order
+    else:
+        assert existing.order == ["label", "disarm"] and "hold label set and read back" in note
+
+
+# --- a review's own hold on the same pull request --------------------------------
+
+@pytest.fixture
+def reviewed(existing, tmp_path):
+    """One pull request that a --hold job and a review job both act on."""
+    f = ReviewForge()
+    rec = {**existing.rec, "item": "it-1", "worktree_base_sha": "0" * 40, "spawned_at": 1}
+    eph.write(tmp_path, rec)
+
+    def api(path, body=None, **_):
+        if body is None:
+            return f.gh(path)
+        done = f.run(["gh", "api", "-X", "POST", path, "--input", "-"], input=json.dumps(body))
+        return json.loads(done.stdout)
+
+    def refuse():
+        _notes, problem = cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=f.run,
+                                                     root=tmp_path)
+        assert problem == "" and names() == ["hold"]
+        f.node["autoMergeRequest"] = None
+
+    def approve():
+        """The two steps of an approve report: release st's hold, then arm."""
+        notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+        f.reviews.clear()                       # st's own change request, dismissed on approve
+        try:
+            pr_auto_merge.arm("o/n", 7, HEAD, gh=f.gh, run=f.run, verdict={"approved": True})
+        except eph.Refused as error:
+            assert "merge hold" in str(error)
+        return " ".join([*notes, problem])
+
+    def names():
+        return [row["name"] for row in f.info["labels"]]
+
+    return SimpleNamespace(
+        root=tmp_path, rec=rec, names=names, refuse=refuse, approve=approve,
+        end=lambda: task_checkpoint.preserve(tmp_path, rec, api=api, verdict="blocked"),
+        armed=lambda: any("--auto" in argv for argv in f.calls),
+        record=lambda: review_hold.read_record(tmp_path, "o/n", 7),
+        path=review_hold._path(tmp_path, "o/n", 7))
+
+
+def test_review_hold_then_hold_then_approve_keeps_the_label(reviewed):
+    reviewed.refuse()
+    note = reviewed.end()
+    assert "--hold took over the hold that review" in note and reviewed.record() is None
+    # The takeover itself must hold, not the ledger row, which is archived later.
+    eph.record_path(reviewed.root, reviewed.rec["name"]).unlink()
+    reviewed.approve()
+    assert reviewed.names() == ["hold"] and not reviewed.armed()
+
+
+def test_hold_then_review_hold_then_approve_keeps_the_label(reviewed):
+    assert "hold label set and read back" in reviewed.end()
+    reviewed.refuse()
+    assert reviewed.record() is None
+    reviewed.approve()
+    assert reviewed.names() == ["hold"] and not reviewed.armed()
+
+
+def test_an_approve_while_the_hold_job_still_runs_keeps_the_label(reviewed):
+    """A sandboxed job cannot write the ledger, so its takeover waits for its ending."""
+    reviewed.refuse()
+    assert "was launched with --hold and took it over" in reviewed.approve()
+    assert reviewed.names() == ["hold"] and not reviewed.armed()
+    assert reviewed.record() is None
+
+
+def test_without_the_option_the_same_approve_removes_the_review_hold_and_arms(reviewed):
+    """The control: only --hold keeps the label in the tests above."""
+    del reviewed.rec["hold"]
+    eph.write(reviewed.root, reviewed.rec)
+    reviewed.refuse()
+    assert "took over" not in reviewed.end()
+    reviewed.approve()
+    assert reviewed.names() == [] and reviewed.armed()
+
+
+def test_a_hold_job_that_ended_before_the_review_hold_does_not_claim_it(reviewed):
+    """Its hold was lifted since, or st would not have had to set the label again."""
+    eph.write(reviewed.root, {**reviewed.rec, "state": eph.DONE, "ended_at": 2})
+    reviewed.refuse()
+    reviewed.approve()
+    assert reviewed.names() == [] and reviewed.armed()
+
+
+def test_an_unreadable_review_record_keeps_the_hold_and_is_reported(reviewed):
+    reviewed.refuse()
+    reviewed.path.write_text("{ damaged")
+    note = reviewed.end()
+    assert "was unreadable" in note and "the hold stays" in note
+    reviewed.approve()
+    assert reviewed.names() == ["hold"] and not reviewed.armed()
+
+
+def test_a_review_record_that_cannot_be_dropped_is_reported(reviewed, monkeypatch):
+    def fail(*_a):
+        raise PermissionError("read-only")
+    reviewed.refuse()
+    monkeypatch.setattr(review_hold, "_drop_record", fail)
+    note = reviewed.end()
+    assert "could not be dropped (PermissionError)" in note and str(reviewed.path) in note
+
+
+# --- launch, queue, retry -------------------------------------------------------
+
+def test_hold_reaches_the_record_the_prompt_and_the_list(store, monkeypatch, capsys):  # noqa: F811
+    root, _panes, _launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1", "--hold") == cli.OK
+    assert _task(root, "it-2") == cli.OK
+    held, plain = sorted(eph.live(root), key=lambda r: r["item"])
+    assert held["hold"] is True and "hold" not in plain
+    assert "MERGE HOLD: st sets the hold label" in eph.prompt(held)
+    assert "MERGE HOLD" not in eph.prompt(plain)
+    capsys.readouterr()
+    assert _st(root, "--list") == cli.OK
+    rows = {line.split()[2]: line for line in capsys.readouterr().out.splitlines() if "eph-task-" in line}
+    assert " · hold" in rows["it-1"] and " · hold" not in rows["it-2"]
+
+
+@pytest.mark.parametrize("title,description,extra,held", [
+    ("t", "The change is small.\nThe pull request opens with hold.", [], True),
+    ("t", "x" * 5000 + " Opens  with\nhold", [], True),       # past the prompt's cut
+    ("t", "d", ["--summary", "Do it; it opens with hold", "--no-read-only"], True),
+    ("t", "It opens with a holding page.", [], False),
+    ("t", "It opens with hold.", ["--no-pr"], False),
+])
+def test_the_item_or_the_brief_can_ask_for_the_hold(store, monkeypatch, title, description, extra, held):  # noqa: F811
+    root, _panes, _launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    real = cli._spawn_item_context
+
+    def read(a, item):
+        text = real(a, item)
+        a._spawn_item_snapshot = SimpleNamespace(id=item, title=title, description=description,
+                                                 issue_type="task", status="open", assignee=None,
+                                                 priority=1, labels=(), revision=1)
+        return text
+    monkeypatch.setattr(cli, "_spawn_item_context", read)
+    assert _task(root, "it-1", *extra) == cli.OK
+    (rec,) = eph.live(root)
+    assert (rec.get("hold") is True) is held
+
+
+def test_a_queued_ticket_keeps_the_hold(store, monkeypatch, capsys):  # noqa: F811
+    root, _panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-2", "--hold") == cli.OK
+    (ticket,) = eph.tickets(root)
+    assert ticket["hold"] is True
+    assert eph.render_tickets([ticket], 0)[0].endswith("  hold")
+    _two_slots(root)
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 2 and eph.tickets(root) == []
+    assert {r["item"]: r.get("hold") for r in eph.live(root)} == {"it-1": None, "it-2": True}
+
+
+def test_a_retry_keeps_the_hold(store, monkeypatch):  # noqa: F811
+    root, _panes, _launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1", "--hold") == cli.OK
+    (first,) = eph.live(root)
+    assert _st(root, "--retry", first["name"]) == cli.OK
+    (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
+    assert second["hold"] is True
+
+
+def test_requeued_launches_keep_the_hold(store, monkeypatch):  # noqa: F811
+    """A usage-limit requeue and a busy-admission requeue build their own tickets."""
+    root, _panes, _launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1", "--hold") == cli.OK
+    (rec,) = eph.live(root)
+    assert eph._usage_ticket({**rec, "ended_at": 1})["hold"] is True
+    assert "hold" not in eph._usage_ticket({**rec, "ended_at": 1, "hold": None})
+
+
+@pytest.mark.parametrize("args,why", [
+    (["--ephemeral", "--job", "task", "--no-pr"], "conflicts with --no-pr"),
+    (["--ephemeral", "--job", "review", "--pr", "7"], "only to --job task"),
+    (["--publish", "--head", "a" * 40], "belongs to the launch"),
+])
+def test_hold_is_refused_where_it_cannot_be_kept(store, capsys, args, why):  # noqa: F811
+    root, _panes, launched = store
+    target = [] if "--publish" in args else ["--repo", "o/n", "--item", "it-1"]
+    assert _st(root, *args, *target, "--hold") == cli.REFUSED
+    assert why in capsys.readouterr().err
+    assert launched == [] and eph.records(root) == []
+
+
+def test_a_protected_job_cannot_promise_a_hold():
+    assert "not supported for a protected job" in pr_hold.refusal("task", unattended=True)
+    assert pr_hold.refusal("task") == ""
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_repo_pr_takes_the_hold_from_the_job_record(tmp_path, monkeypatch, capsys, held):
+    seen = {}
+    monkeypatch.setenv("SHANTY_AGENT", "eph-task-abc123")
+    monkeypatch.setattr(eph, "read", lambda root, name: {"name": name, "hold": held})
+    monkeypatch.setattr(pr_preflight, "run", lambda *a, **k: seen.update(k) or {})
+    args = SimpleNamespace(body_file=None, dispositions_file=None, checkout=tmp_path, repository="o/n",
+                           base="main", bead="it-1", title="t", bead_family=[], create=True,
+                           draft=False, dry_run=False, root=tmp_path)
+    assert pr_preflight.command(args) == 0
+    assert seen.get("hold", False) is held and seen["hold_paths"] is True
+
+
+def test_repo_pr_refuses_when_the_job_record_is_unreadable(tmp_path, monkeypatch, capsys):
+    def unreadable(root, name):
+        raise ValueError("corrupt")
+    monkeypatch.setenv("SHANTY_AGENT", "eph-task-abc123")
+    monkeypatch.setattr(eph, "read", unreadable)
+    monkeypatch.setattr(pr_preflight, "run", lambda *a, **k: pytest.fail("opened a PR"))
+    assert pr_preflight.command(SimpleNamespace(create=True, root=tmp_path)) == 2
+    assert "must be held" in capsys.readouterr().err
+
+
+def test_repo_pr_says_when_a_job_name_has_no_ledger_record(tmp_path, monkeypatch, capsys):
+    seen = []
+    monkeypatch.setenv("SHANTY_AGENT", "eph-task-abc123")
+    monkeypatch.setattr(pr_preflight, "run", lambda *a, **k: seen.append(k) or {})
+    args = SimpleNamespace(body_file=None, dispositions_file=None, checkout=tmp_path, repository="o/n",
+                           base="main", bead="it-1", title="t", bead_family=[], create=True,
+                           draft=False, dry_run=False, root=tmp_path)
+    assert pr_preflight.command(args) == 0
+    assert len(seen) == 1 and "hold" not in seen[0]
+    assert capsys.readouterr().err.count("no ledger record for job eph-task-abc123") == 1
+
+
+@pytest.mark.parametrize("name", ["eph-test", "someone", ""])
+def test_repo_pr_by_a_caller_that_is_no_job_is_unchanged(tmp_path, monkeypatch, name):
+    """Only a real job has a record; any other caller opened its PR before --hold existed."""
+    seen = []
+    monkeypatch.setenv("SHANTY_AGENT", name)
+    monkeypatch.setattr(pr_preflight, "run", lambda *a, **k: seen.append(k) or {})
+    args = SimpleNamespace(body_file=None, dispositions_file=None, checkout=tmp_path, repository="o/n",
+                           base="main", bead="it-1", title="t", bead_family=[], create=True,
+                           draft=False, dry_run=False, root=tmp_path)
+    assert pr_preflight.command(args) == 0
+    assert len(seen) == 1 and "hold" not in seen[0]

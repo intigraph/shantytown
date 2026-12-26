@@ -6,6 +6,7 @@ JOB_SCOPE_TESTS_REQUIRED, which turns that skip into a failure, so that these
 tests cannot all be skipped everywhere without anybody seeing it. The second group
 needs no systemd and covers what must never select a target.
 """
+import errno
 import functools
 import os
 import signal
@@ -74,20 +75,37 @@ left = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
                         start_new_session=True)
 (base / "left.pid").write_text(str(left.pid))
 subprocess.Popen([sys.executable, "-c", '''
-import os, sys, time
+import os, subprocess, sys, time
 from pathlib import Path
 from types import SimpleNamespace
 sys.path.insert(0, sys.argv[1])
 base, root, name, pane = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5]
 from shantytown import cli, ephemeral as eph
+failure = sys.argv[6]
+def denied(*args):
+    raise PermissionError("injected")
+if failure == "marker":
+    create = eph._create_lock
+    def fail_once(filename, directory):
+        if filename == eph._reporter_file(name):
+            eph._create_lock = create
+            denied()
+        return create(filename, directory)
+    eph._create_lock = fail_once
+if failure == "setpgid":
+    os.setpgid = denied
 def comment(item, body):
+    if failure in ("marker", "lookup", "setpgid"):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                                 start_new_session=failure == "marker")
+        (base / "child.pid").write_text(str(child.pid))
     (base / "reporter.pid").write_text(str(os.getpid()))
     (base / "blocked").touch()
     while not (base / "release").exists():
         time.sleep(0.02)
     with open(base / "comments", "a") as out:
         out.write(item + "\\n")
-cli._panes = lambda a: SimpleNamespace(pane_pid=lambda s: pane)
+cli._panes = lambda a: SimpleNamespace(pane_pid=denied if failure == "lookup" else lambda s: pane)
 cli._spawn_result_route = lambda a, panes: (None, None, None)
 cli._spawn_item_assignee = lambda a, rec: None
 cli._spawn_item_comment = lambda a, actor=None: comment
@@ -104,7 +122,7 @@ if end:
     end(a, name, "done", "what was done")
 else:
     cli._spawn_end(a, name, "done", "what was done", "report", detached=True)
-''', source, str(base), root, name, str(os.getpid())], start_new_session=where == "session")
+''', source, str(base), root, name, str(os.getpid()), where], start_new_session=where in ("session", "marker"))
 time.sleep(300)
 """
 
@@ -404,11 +422,11 @@ def test_a_report_is_known_by_its_start_time_and_never_by_the_pid_alone(tmp_path
     assert receipt["result"] == "unknown" and "identified" in receipt["reason"]
 
 
-def test_a_second_report_does_not_wait_for_the_first(tmp_path, held, capsys):
+def test_a_second_report_cannot_run_unmarked(tmp_path, held):
     rec, process = held
-    with eph.reporting(tmp_path, rec["name"]):
-        assert eph.reporter(tmp_path, rec["name"])["pid"] in (process.pid, None)
-    assert "not marked" in capsys.readouterr().err
+    with pytest.raises(eph.Refused, match="cannot mark report"):
+        with eph.reporting(tmp_path, rec["name"]):
+            pytest.fail("second report ran unmarked")
     assert eph.reporter(tmp_path, rec["name"]) is not None, "the first report lost its mark"
 
 
@@ -506,3 +524,72 @@ def test_the_receipt_names_the_program_without_its_arguments(tmp_path):
         for process in (shown, hidden):
             process.kill()
             process.wait()
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="requires procfs")
+@pytest.mark.parametrize("failure", ["marker", "lookup", "setpgid"])
+def test_blocked_report_survives_setup_failure(tmp_path, monkeypatch, failure):
+    rec = _rec(tmp_path, name="eph-task-abcdef", state=eph.LIVE)
+    name = rec["name"]
+    # A private session exercises group separation even without a user manager.
+    process = subprocess.Popen([sys.executable, "-c", REPORTING_PANE, str(tmp_path),
+                                SOURCE, str(tmp_path), name, failure], start_new_session=True)
+    def pid(kind):
+        return int((tmp_path / f"{kind}.pid").read_text())
+    try:
+        assert _until((tmp_path / "blocked").exists)
+        reporter, child = pid("reporter"), pid("child")
+        current = eph.read(tmp_path, name)
+        result = current["result"]
+        assert result["verdict"] == "done"
+        current["process_scope"] = _fake_scope(monkeypatch, [reporter, child])["process_scope"]
+        if failure != "marker":
+            current["ended_at"] = time.time() - 180
+            assert eph.report_wait(tmp_path, current) == 0
+            assert os.getpgid(reporter) == os.getpgid(child) == process.pid
+        eph.write(tmp_path, current)
+        signals = []
+        monkeypatch.setattr(job_scope, "_signal", lambda pid, *args: signals.append(pid))
+        if failure == "marker":
+            assert os.getsid(child) == child
+            assert eph.report_wait(tmp_path, current) > 0
+        else:
+            with pytest.raises(eph.Refused, match="separation unproven"):
+                eph.teardown(tmp_path, name, kill_session=lambda s: signals.append(s))
+            eph.reap(tmp_path, pane_alive=lambda p: True, now=time.time(),
+                     end=lambda *a: pytest.fail("premature teardown"))
+            assert not signals
+            assert eph.read(tmp_path, name)["state"] == eph.ENDING
+        assert _alive(reporter) and _alive(child)
+        (tmp_path / "release").touch()
+        assert _until(lambda: not _alive(reporter))
+        assert (tmp_path / "comments").read_text().splitlines() == ["it-1"]
+        monkeypatch.setattr(job_scope, "_left", lambda path: [])
+        done = eph.teardown(tmp_path, name, kill_session=lambda s: signals.append(s))
+        assert done["state"] == eph.DONE and done["result"] == result
+        assert signals == [f"st-{name}"]
+    finally:
+        for kind in ("child", "reporter", "left"):
+            if (tmp_path / f"{kind}.pid").exists() and _alive(pid(kind)):
+                os.kill(pid(kind), signal.SIGKILL)
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.ENODEV])
+def test_churn_cannot_stall_teardown(tmp_path, monkeypatch, code):
+    calls = []
+    def churn(path):
+        calls.append(path)
+        assert len(calls) <= 4, "unbounded retries"
+        raise OSError(code, "child disappeared")
+    monkeypatch.setattr(panemem, "scope_pids", churn)
+    monkeypatch.setattr(job_scope, "Path", lambda path: SimpleNamespace(exists=lambda: True))
+    monkeypatch.setattr(job_scope, "_signal", lambda *a: pytest.fail("signalled"))
+    rec = _rec(tmp_path)
+    rec.update(state=eph.ENDING, result={"verdict": "done", "summary": "s", "at": 1.0},
+               process_scope={"scope": GOOD, "cgroup": _path(GOOD)})
+    eph.write(tmp_path, rec)
+    done = eph.teardown(tmp_path, rec["name"], kill_session=lambda s: None)
+    assert done["state"] == eph.DONE and calls
+    assert done["scope_stops"][0]["result"] == "unknown"

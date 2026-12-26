@@ -382,10 +382,13 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
     if is_ephemeral_name(me):
         # AN EPHEMERAL AGENT'S TURN BOUNDARY IS NOT A CREW STOP (aegis-c01c.2).
         # Its one report to the administrator is the job RESULT; a per-turn
-        # stop event rendered as "STOPPED — re-dispatch". Only its bounds run here.
+        # stop event rendered as "STOPPED — re-dispatch". Keep reminders local to the job.
         if root is not None:
-            if _ephemeral_bounds(root, me, _my_context_k(reg, panes, me)) == 'unproved':
+            status = _ephemeral_bounds(root, me, _my_context_k(reg, panes, me))
+            if status == 'unproved':
                 return 1
+            if status is None:
+                _remind_unreported(root, me, reg, panes)
         return 0
     recovered = ""
     if root is not None:
@@ -510,6 +513,38 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
     return 0
 
 
+def _remind_unreported(root, me, reg, panes):
+    from . import claude_shells, ephemeral as eph, notify
+
+    def eligible(rec):
+        return (rec and rec.get("state") == eph.LIVE and not rec.get("result")
+                and not rec.get("report_reminded") and not rec.get("bound_warned")
+                and rec.get("harness") in ("claude", "codex"))
+
+    try:
+        rec = eph.read(root, me)
+        if not eligible(rec):
+            return
+        pane = reg.get(me).pane
+        if not pane or notify.unattended_shell_block(
+                panes.capture(pane), rec["harness"], agent=me, root=root,
+                process_shells=claude_shells.counter(panes, pane)):
+            return
+        # Pane inspection can take seconds. Recheck under the result writer's
+        # lock so concurrent stops cannot both claim the reminder.
+        with eph.lock(root):
+            current = eph.read(root, me)
+            if not eligible(current):
+                return
+            current["report_reminded"] = True
+            eph.write(root, current)
+    except Exception:  # An advisory prompt must never keep a job alive on error.
+        return
+    print(json.dumps({"decision": "block", "reason":
+        "You have not reported. Run the st agent spawn --report command from your "
+        "job instructions now. If a previous submission may have been saved, do not resend it."}))
+
+
 def _ephemeral_bounds(root: Path, me: str, context_k, now: float | None = None,
                       end=None) -> str | None:
     """Enforce an ephemeral agent's bounds at its own turn boundary (aegis-c01c.2).
@@ -546,7 +581,7 @@ def _ephemeral_bounds(root: Path, me: str, context_k, now: float | None = None,
             rec["bound_warned"] = cause
             eph.write(root, rec)
             reason = (f"EPHEMERAL BOUND REACHED ({cause}). Stop working now and report "
-                      f"exactly once: `st agent spawn --report --verdict <blocked|done|...> "
+                      f"one accepted result: `st agent spawn --report --verdict <blocked|done|...> "
                       f"--summary-file -` with what you found. Your next stop ends this "
                       f"job either way.")
             print(json.dumps({"decision": "block", "reason": reason}))
@@ -794,6 +829,33 @@ def _ceiling_took_the_stop(root: Path, me: str, next_bead: str | None = None):
     print(json.dumps({"decision": "block",
                       "reason": sb.stop_message(ceiling, next_bead)}))
     return True, limits, spend
+
+
+def _lost_starts_took_the_stop(root: Path, me: str, reg: FilesRegistry) -> bool:
+    """Tell a requester which of its job starts nothing replaced. True: the stop is decided.
+
+    Before the haul, whose own block would hide this for as long as there is work. After
+    the hold and the session ceiling, like the haul: both mean this agent is to take no
+    more turns, and a block would give it one. The administrator is told by stop_policy,
+    which owns that one decision."""
+    try:
+        from . import lost_starts
+        from .feed_check import haul_hold_reason
+        if reg.get(me).role == "administrator" or haul_hold_reason(root, me):
+            return False                    # _haul says why it is held
+        text, unread = lost_starts.at_stop(root, me, administrator=False)
+        if unread:
+            print(unread, file=sys.stderr)
+        if not text:
+            return False
+        if _ceiling_took_the_stop(root, me)[0]:
+            return True
+        lost_starts.told(root, me)
+        print(json.dumps({"decision": "block", "reason": text}))
+        return True
+    except Exception as error:  # noqa: BLE001 — a report must never trap a stop
+        print(f"lost starts UNKNOWN: {type(error).__name__}", file=sys.stderr)
+        return False
 
 
 def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> int:
@@ -1452,6 +1514,8 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     from .inbox_snapshot import observation
+    from .job_ssh import use_peer_path
+    use_peer_path()
     with observation(), declared_command("haul" if args and args[0] == "haul" else "stop_event"):
         return _main(args)
 
@@ -1524,6 +1588,8 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
         # and wrote a NULL session identity on every such Stop (aegis-zxor).
         from .stop_policy import read_hook_payload
         payload = read_hook_payload()
+        if _lost_starts_took_the_stop(root, me, reg):
+            return 0
         try:
             from . import config
             cfg, _error = config.load_or_default(root)

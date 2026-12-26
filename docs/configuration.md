@@ -79,7 +79,8 @@ for the restrictions.
 | `[memory]` | crew file-memory sync | [Per-crew file memory](#per-crew-file-memory-default-off) below, [Crew memory](crew-memory.md) |
 | `[dream]` | spare-capacity reflection | [Sleep / dream](dream.md) |
 | `[hostmem]` | the host memory floor for admitting a launch | `SHANTY_HOSTMEM_FLOOR_GIB` in the table below |
-| `[hostcpu]` | the CPU pressure at which new work is held (`pressure_pct`, `clear_pct`, `settle_seconds`) | [host CPU and memory](ephemeral-agents.md) |
+| `[hostcpu]` | the CPU pressure at which new work is held (`pressure_pct`, `clear_pct`, `settle_seconds`) | [host CPU, disk IO and memory](ephemeral-agents.md) |
+| `[hostio]` | the disk IO pressure at which new work is held: the same keys as `[hostcpu]`, set separately | [host CPU, disk IO and memory](ephemeral-agents.md) |
 | `[escalation_poller]` | carrier records for an escalation poller | the paragraph above |
 
 It is `shantytown.toml`, never `shanty.toml` — `shanty` is a different program on the same PATH, for
@@ -156,7 +157,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_MCP_GUARD` | a command emitted as a PreToolUse hook on matcher `mcp__.*` in every role's settings — the deployment's policy guard for the MCP tool surface, which is otherwise entirely ungoverned (hook matchers match TOOL NAMES, and no edit/Bash matcher covers `mcp__*`). Matchers cannot see arguments, so the guard filters itself. Separate from `SHANTY_BASH_GUARD` because the payload shapes differ — a command string vs a tool name plus an arbitrary argument object. Claude Code contract: exit 2 blocks, else allows. Unset = no hook emitted; shantytown ships no guard and hardcodes no path. | — |
 | `SHANTY_CODEX_MCP_APPROVE` | MCP server names (comma- or space-separated) whose tools a **codex** worker may call without approval — rendered as `mcp_servers.<name>.default_tools_approval_mode = "approve"` in that role's `config.toml`. codex judges an MCP tool from its ANNOTATIONS (`destructive_hint`/`open_world_hint`, both defaulting to TRUE when absent), so a server that ships none has EVERY tool — read or write — judged approval-requiring, which under `approval_policy = never` is a flat refusal. A server named here but absent from the config is skipped, never created, and the key is merged into the existing table so a server definition is never replaced. Unset = nothing emitted. `writes` is deliberately not offered: without annotations it narrows nothing while looking as though it does. | — |
 | `SHANTY_PANEMEM_LOG` | file the launcher appends one line to for every pane memory-ceiling outcome, applied or refused (default `~/.local/log/panemem.log`). The stderr warning goes to whoever ran the launch, which for an interactive `st agent new <agent>` is a pane scrollback that is gone with the pane — so the reason a pane is unbounded was unrecoverable for most cases. This is the record that outlives the pane it describes. | `~/.local/log/panemem.log` |
-| `SHANTY_REMOTE_CONTROL` | whether sessions use Remote Control. Claude adds `--remote-control <agent>` for access through Anthropic's relay. Codex starts its managed standalone app-server and attaches the TUI; if the role's standalone payload is missing, it warns and launches locally until installed. Accepts `true`/`false` (and common boolean spellings); an invalid value refuses launch. See [harnesses](harnesses.md) for the Codex prerequisite and recovery. | Claude: `true`; Codex: `false` |
+| `SHANTY_REMOTE_CONTROL` | whether crew sessions use Remote Control. Ephemeral jobs always run locally. Claude adds `--remote-control <agent>` for access through Anthropic's relay. Codex starts its managed standalone app-server and attaches the TUI; if the role's standalone payload is missing, it warns and launches locally until installed. Accepts `true`/`false` (and common boolean spellings); an invalid value refuses launch. See [harnesses](harnesses.md) for the Codex prerequisite and recovery. | Claude: `true`; Codex: `false` |
 | `SHANTY_CODEX_SESSIONS_ROOT` | Opt-in absolute base for managed Codex session logs only, expanded to `<base>/<agent>/sessions`. Set together with the three admission fields below. The mount is checked before stopping a daemon and checked again during setup; failure refuses launch with no local fallback. Existing session directories or links to another location are preserved and refuse setup: migrate them only through a separately verified stopped-owner cutover. Runtime sockets, config, credentials and other XDG state stay in their existing locations. Unset all four fields preserves legacy durability behavior. | unset |
 | `SHANTY_CODEX_SESSIONS_MOUNT` | Required canonical mount point containing the session root (Linux only; configured use on other platforms refuses). It must be a mounted non-root, non-RAM filesystem. Setup writes relative to its pinned directory descriptor and rejects symlinked/nested-device destination components. | unset |
 | `SHANTY_CODEX_SESSIONS_DEVICE` | Required expected decimal `major:minor` device identity for that mount. Read it from the actual deployment's mounted filesystem; do not copy another host's value. | unset |
@@ -230,6 +231,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
 | `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend <forge-backend>` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
 | `SHANTY_LANDING_AUTHOR` | `st agent spawn --drain-events`: the st agent name a Forgejo `ci-green` merge event is classified and landed as through `pr-risk.py` | unset (ci-green landings stay pending) |
+| `SHANTY_METRICS_PREFIX` | the first word of the stranded start ticket gauges (`PREFIX_eph_stranded_tickets{host}` and its companions, see [stranded start tickets](ephemeral-agents.md#stranded-start-tickets)). Alert rules are keyed on the series name, so a deployment that alerts under another prefix declares it in `[env]`. A value that is not a valid metric name falls back. | `st` |
 | `SHANTY_FORGE_LOG_READER` | Controller executable for bound Forgejo CI task logs; absolute path, argv described below | undeclared (logs refused) |
 | `SHANTY_CI_RED_NOTIFY` | Deliver durable CI-red notices after PR-event admission | off |
 | `SHANTY_VERDICT_APPROVAL_SUPERSEDES` | Merge-gate verdicts: a trusted non-author APPROVE recorded after another reviewer's REQUEST CHANGES on the same head supersedes it (a tie keeps the veto). `0`/`off`/`false`/`no` restores "any reviewer's veto blocks" for rollback. | on |
@@ -711,6 +713,14 @@ keep leads. A role admitted only by this setting may not pass any `--despite-*`
 override, `--after-report`, `--max-context-k` or the memory caps, and may not queue
 at P0. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
 
+### Read gates on other hosts
+
+A job may not log in on another host. `[ephemeral.ssh_gates]` names the exceptions:
+each entry has exactly `login` (`user@host`) and `key` (an absolute or `~/` path),
+and a job reaches it as `ssh-gate NAME 'COMMAND'`. List only keys that the host pins
+to a forced command which allows reads: `st` does not check the command. The default
+is none. See [Other hosts](ephemeral-agents.md#other-hosts).
+
 ### Agent names
 
 `[ephemeral] names` is an optional ordered list of unique names matching
@@ -732,6 +742,32 @@ its identity, including completed and unreadable records, until retention remove
 it. Allocation and the ledger write share the existing spawn admission lock.
 The full `eph-<job>-<name>` identity remains in panes, inbox senders and comments.
 Explicit controller-bound identities retain their assigned names.
+
+#### Plain names
+
+`[ephemeral] plain_names = true` names every new job `<word>-<6 hex>`, for example
+`raptor-3f9a1c`, whatever its kind. The default is `false`.
+
+- The word and the token are both random. Nothing counts and nothing reads older
+  names, so hosts with separate records can launch at the same time. If this host
+  already uses a name (a record, a runtime home, a held name, a mini or a branch
+  `wt/<name>`), `st` draws again, at most 8 times, and then refuses the launch.
+- `names` may choose some of the built-in words shown above; without it, all 18
+  are used. Other words and an empty list are refused while the setting is on:
+  without a prefix, the built-in list is what tells a job from another name.
+- The name does not say the kind. The job's record does, and `st agent spawn
+  --list`, result lines, the job's own messages and its tmux window name show it
+  as a separate word (`UNKNOWN` when the record cannot be read). A check that
+  needs the kind and has no record gets no proof from a plain name.
+- A crew member cannot have a name of this shape, also while the setting is off:
+  `[crew.<name>]`, card writes and launches refuse it.
+- Older names stay valid, and jobs in flight keep theirs.
+
+Turn it on only when every tool that reads job names or `wt/<name>` branches
+knows this shape too. Each host sets it for itself, and setting it back to
+`false` is the way back: new jobs then get the older names at once. An `st`
+version from before this setting does not recognise a plain name as a job, so
+let those jobs end before you install one.
 
 ### Release bot authors
 
@@ -755,6 +791,55 @@ Codex ephemeral launches disable shell snapshots to prevent environment capture.
 Any job token is readable by the job: pair it with branch protection so it can open
 PRs without pushing the default branch. Configure and verify that protection before
 enabling the reference.
+
+`[ephemeral] forge_review_token_ref` optionally names a second credential, the
+controller's own, for a review job's Forgejo verdict comment. It is unset by
+default, and then the review job posts the comment with its own token, as before.
+When it is set, a Forgejo review job posts nothing. The controller posts the
+comment with this credential and reads it back. For a verified verdict in the
+job's mailbox, the reap pass (`st fleet tend`) posts it before any landing step,
+using the summary as the job reported it, without the landing notes. A report
+that runs in the job's own process leaves the verdict on the job's record for
+the next reap pass instead. A verdict that is not posted first runs no landing
+step: an APPROVE waits for a lead, even after a later pass posts it, and a
+REQUEST CHANGES says `veto UNKNOWN until posted` on the item, because on Forgejo
+the comment is the veto. The body is the same as before:
+`APPROVE|REQUEST CHANGES at head <sha>`, the findings, then `Independent review by
+st.`. Its login must be one the verdict readers count as inside the repository.
+The job token then needs only read access to issues. On Forgejo, issue write also
+allows adding and removing labels, so a job holding it could take a hold label
+off a pull request. The reference is resolved only in the controller and is never
+put in a job's environment, files or argv. `env:` references are refused,
+because jobs inherit the controller's environment, and so is the same reference
+as `forge_token_ref`. A sent request that is not acknowledged is recorded as
+`acknowledgement UNKNOWN` and is never sent again. A credential that cannot be
+read sends nothing and leaves the comment queued. A post that a stopped pass
+left half done is reported `acknowledgement UNKNOWN` on the item after 15
+minutes and is never sent again; that note reaches the item even when the
+credential cannot be read. The controller posts a queued entry only for a review
+job on Forgejo with an `approve` or `request-changes` verdict, because the job's
+user can write its own record; any other entry is marked `refused`, reported
+once and never posted.
+
+The comment goes only to the pull request the review was launched on. The launch
+writes that repository, PR number and head to
+`ephemeral/review-targets/<job>.json`, and no step of a job's normal run writes
+there. An entry is `refused` when the record names another repository or PR, when
+the verdict is for another head, or when no whole target was bound, which
+includes every review launched before this file existed. A malformed entry is
+marked once, `refused` or, when it may already have been sent, `acknowledgement
+UNKNOWN`, and the other entries are still posted. When the record changes while
+its comment is being built, nothing is sent: the entry stays queued, the pass
+reports it, and the next pass posts it from the current record. A review whose
+target cannot be written is refused at launch and frees its slot.
+
+The target file is protected by its place and mode, not by a signature. A
+finished record whose comment is still queued stays out of the ledger archive,
+and each archive pass names it. On a host where jobs run as the controller's own
+user, the job can still read the credential's file or secret command, and can
+still change the target file, a queued launch ticket or another review's record:
+there this stops mistakes, not a job that looks for it. Only a separate user for
+the jobs closes that.
 
 `[ephemeral] task_publish_first` defaults to `true`. Task jobs push their own
 branch after their first committed focused validation passes, preserve unfinished
@@ -1172,6 +1257,11 @@ Forge and item reads share a 90-second budget per pass. With the writer's
 30-second limit that fits between a 12-minute tend interval and the consumer's
 15-minute expiry, leaving a minute for variation in the work before the census.
 Spending the budget makes the census incomplete and marks no item unverified.
+
+A ready-items read that the tracker refuses with `reason=proof_budget` is read
+again after 5 seconds, at most twice, inside the same budget. A third refusal,
+a refusal with no time left for the wait, and any other error make the census
+incomplete.
 
 A pass held by a busy launch admission still reads one velocity census, with
 its own 90-second budget, after the held duty census has decided the pass's

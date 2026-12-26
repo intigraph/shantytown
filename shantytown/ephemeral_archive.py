@@ -86,9 +86,8 @@ def archived_path(root, name: str) -> Path | None:
 
 def archived_names(root) -> set[str]:
     """Every archived job name: directory listings only, nothing is parsed."""
-    from .ephemeral import BINDING_SUFFIX
-    return {p.stem for month in _months(root) for p in month.glob("eph-*.json")
-            if not p.name.endswith(BINDING_SUFFIX)}
+    from .ephemeral import record_files
+    return {p.stem for month in _months(root) for p in record_files(month)}
 
 
 def index_rows(root) -> dict[str, dict]:
@@ -116,10 +115,10 @@ def archived_records(root, where: Callable[[dict], bool] | None = None) -> list[
     """Archived records. Without `where`, every archived file. With it, only the
     files whose index row matches: a row whose file is missing is a move that
     has not happened yet, and that record is still read from the hot directory."""
-    from .ephemeral import BINDING_SUFFIX, _read_record
+    from .ephemeral import BINDING_SUFFIX, _read_record, record_files
     out = []
     if where is None:
-        paths = [p for month in _months(root) for p in sorted(month.glob("eph-*.json"))]
+        paths = [p for month in _months(root) for p in record_files(month)]
     else:
         base = archive_dir(root)
         paths = [base / str(row.get("month")) / f"{name}.json"
@@ -151,6 +150,10 @@ def _ended(rec: dict) -> float | None:
     return float(ended) if isinstance(ended, (int, float)) else None
 
 
+#: The keep reason of a record whose verdict comment the controller has not posted.
+VERDICT_COMMENT_PENDING = "verdict comment not yet posted"
+
+
 def keep_reason(root, rec: dict, now: float) -> str | None:
     """Why `rec` stays hot, or None when it may be archived."""
     from . import ephemeral as eph
@@ -170,13 +173,18 @@ def keep_reason(root, rec: dict, now: float) -> str | None:
     if not finalized(rec):
         # Reap retries the final check from the hot directory only.
         return "final terminal verification pending"
+    from .terminal_reconciliation import enabled
     outbox = rec.get("terminal_reconciliation")
-    if isinstance(outbox, dict) and outbox.get("state") in ("pending", "unknown"):
+    if isinstance(outbox, dict) and outbox.get("state") in ("pending", "unknown") and enabled(root):
         return "terminal reconciliation pending"
     from .job_item_status import open_step
     if open_step(rec):
         # The tick retries item status writes from the hot directory only.
         return "item status write pending"
+    comment = rec.get("review_comment") if isinstance(rec.get("review_comment"), dict) else {}
+    if comment.get("state") in ("queued", "posting"):
+        # The controller posts queued verdict comments from hot records only.
+        return VERDICT_COMMENT_PENDING
     if not result_event_delivered(root, rec["name"]):
         return "result not delivered"
     return None
@@ -221,7 +229,7 @@ def append_index(root, rec: dict, month: str, *, previous=None) -> None:
 
 def move(root, rec: dict) -> Path:
     """Index, then rename. Caller holds the ledger lock and re-read `rec`."""
-    from .ephemeral import _ledger_directory, _path
+    from .ephemeral import _ledger_directory, _path, review_target_path
     ended = _ended(rec) or time.time()
     month = time.strftime("%Y-%m", time.gmtime(ended))
     dest_dir = archive_dir(root) / month
@@ -231,6 +239,8 @@ def move(root, rec: dict) -> Path:
           _ledger_directory(root, dest_dir, create=True) as target):
         append_index(root, rec, month)
         os.rename(hot.name, dest.name, src_dir_fd=source, dst_dir_fd=target)
+    # keep_reason held the record until its verdict comment was settled.
+    review_target_path(root, rec["name"]).unlink(missing_ok=True)
     return dest
 
 
@@ -263,12 +273,22 @@ def archive_pass(root, now: float, *, skip=frozenset(), dry_run: bool = False,
     records with settings still to retire this pass."""
     from . import ephemeral as eph
     deadline = time.monotonic() + budget_s
-    chosen = [r["name"] for r in eph.records(root, ended=True)
-              if r.get("name") not in skip and keep_reason(root, r, now) is None]
+    chosen, waiting = [], []
+    for r in eph.records(root, ended=True):
+        if r.get("name") in skip:
+            continue
+        reason = keep_reason(root, r, now)
+        if reason is None:
+            chosen.append(r["name"])
+        elif reason == VERDICT_COMMENT_PENDING:
+            waiting.append(r["name"])
+    # Otherwise archivable: say so, rather than leave it hot without a word.
+    held = ([f"ledger archive: kept {len(waiting)} records hot, verdict comment not yet posted: "
+             + ", ".join(sorted(waiting)[:5])] if waiting else [])
     if not chosen:
-        return []
+        return held
     if dry_run:
-        return [f"ledger archive: would move {len(chosen)} finished records"]
+        return held + [f"ledger archive: would move {len(chosen)} finished records"]
     moved = 0
     for name in chosen:
         if moved >= batch or time.monotonic() >= deadline:
@@ -286,8 +306,8 @@ def archive_pass(root, now: float, *, skip=frozenset(), dry_run: bool = False,
                 move(root, rec)
                 moved += 1
         except (OSError, ValueError, eph.Refused) as error:
-            return [f"ledger archive: moved {moved}, stopped at {name} "
-                    f"({type(error).__name__}); the rest stay hot"]
+            return held + [f"ledger archive: moved {moved}, stopped at {name} "
+                           f"({type(error).__name__}); the rest stay hot"]
     left = len(chosen) - moved
-    return [f"ledger archive: moved {moved} finished records"
+    return held + [f"ledger archive: moved {moved} finished records"
             + (f", {left} left for the next pass" if left else "")]

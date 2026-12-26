@@ -74,7 +74,7 @@ def _invalid(entry) -> str:
 def _left(path: str) -> list[int]:
     """Pids in the scope, without this process and its children: a job that
     reports starts its own teardown, so the teardown runs in the job's scope."""
-    while True:
+    for attempt in range(3):
         try:
             pids = panemem.scope_pids(path)
             break
@@ -85,6 +85,8 @@ def _left(path: str) -> list[int]:
             # gone is empty; a child group that went says nothing about the rest.
             if not Path(f"/sys/fs/cgroup{path}").exists():
                 return []
+            if attempt == 2:
+                raise
             time.sleep(POLL_S)
     return [pid for pid in pids if not panemem._is_descendant(pid, os.getpid())]
 

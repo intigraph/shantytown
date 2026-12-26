@@ -1,0 +1,204 @@
+"""The merge hold st puts on a job's pull request from the moment it opens.
+
+# arming: library -- called by PR creation, task publication and job endings.
+
+Two jobs were told to "label hold" in their brief. A job has no command that
+sets a label, so both pull requests opened unheld and stayed so until a person
+noticed. A third changed a provisioning guard, nobody had asked for a hold at
+launch, and the scheduled merge pass armed it before any review. So st decides
+for itself: a hold asked for at launch, words in the work item, or a changed
+file on the repository's own list (LIST). It trusts only the forge's read-back.
+A held pull request opens as a draft and stays one; a person lifts both.
+Nothing here removes a label.
+"""
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+from . import ephemeral as eph
+
+LABEL = "hold"
+#: Patterns with the rules of .gitignore, one per line. A repository without
+#: this file on its base branch has no path rule.
+LIST = ".github/hold-paths.txt"
+_ASKED = re.compile(r"\bopens\s+with\s+hold\b", re.IGNORECASE)
+
+
+def wanted(rec):
+    return bool(rec) and rec.get("hold") is True
+
+
+def asked(*texts):
+    """Whether a work item or a brief says that its pull request opens with hold."""
+    return any(isinstance(text, str) and _ASKED.search(text) for text in texts)
+
+
+def _matching(patterns, files):
+    """The files that the patterns match, by git's own matcher.
+
+    In an empty repository of its own: in the job's checkout, a `!` line in a
+    .gitignore the job can edit would take a file off the list."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    with tempfile.TemporaryDirectory(prefix="st-hold-") as home:
+        def git(*args, **kw):
+            return subprocess.run(["git", "-C", home, "-c",
+                                   f"core.excludesFile={os.devnull}", *args],
+                                  capture_output=True, text=True, timeout=30, env=env, **kw)
+        git("init", "-q", "--template=").check_returncode()
+        info = Path(home, ".git", "info")
+        info.mkdir(exist_ok=True)
+        (info / "exclude").write_text(patterns)
+        # `./` keeps a file named `:(top)x` a file name; git reads that as an option.
+        done = git("check-ignore", "--no-index", "-z", "--stdin",
+                   input="".join(f"./{name}\0" for name in files))
+    if done.returncode not in (0, 1):       # 1 is git's "none of them"
+        raise eph.Refused(f"git check-ignore exited {done.returncode}: {done.stderr.strip()[:120]}")
+    return [name.removeprefix("./") for name in done.stdout.split("\0") if name]
+
+
+def path_reason(read, base, files):
+    """Why these changed files need a hold, or "". `read` runs git in the checkout.
+
+    The list comes from the base commit, so a change cannot take itself off it.
+    A list that is there but cannot be used holds everything."""
+    try:
+        if not read("ls-tree", "--full-tree", "-z", "--name-only", base, "--", LIST).strip("\0\n"):
+            return ""
+        patterns = read("show", f"{base}:{LIST}")
+        if not any(line.strip() and not line.startswith("#") for line in patterns.splitlines()):
+            raise eph.Refused("it has no pattern")
+        hits = _matching(patterns, files)
+    except Exception as error:  # noqa: BLE001 - an unread list must not read as "no match"
+        return f"{LIST} could not be used ({_why(error)})"
+    if not hits:
+        return ""
+    more = f" and {len(hits) - 1} more" if len(hits) > 1 else ""
+    return f"it changes {hits[0]}{more}, listed in {LIST}"
+
+
+def branch_reason(read, base_ref, head):
+    """path_reason for a pull request that is already open, from a fresh base."""
+    try:
+        read("fetch", "--no-tags", "origin", f"refs/heads/{base_ref}")
+        base = read("rev-parse", "FETCH_HEAD^{commit}")
+        names = read("diff", "--no-renames", "--name-only", "-z", f"{base}...{head}")
+    except Exception as error:  # noqa: BLE001 - unread paths are not "no match"
+        return f"its changed paths could not be read ({_why(error)})"
+    return path_reason(read, base, [name for name in names.split("\0") if name])
+
+
+def refusal(job, *, no_pr=False, read_only=False, unattended=False):
+    """Why --hold cannot be kept for this launch, or ""."""
+    if job != "task":
+        return "--hold applies only to --job task"
+    if no_pr:
+        return "--hold conflicts with --no-pr; that job opens no pull request to hold"
+    if read_only:
+        return "--hold conflicts with a read-only job; it opens no pull request to hold"
+    if unattended:
+        return ("--hold is not supported for a protected job: its publication does not "
+                "go through st, so the label cannot be guaranteed")
+    return ""
+
+
+def labelled(info):
+    """Whether this forge read shows the label. An absent label list proves nothing."""
+    labels = info.get("labels") if isinstance(info, dict) else None
+    return isinstance(labels, list) and any(
+        isinstance(row, dict) and isinstance(row.get("name"), str)
+        and row["name"].casefold() == LABEL for row in labels)
+
+
+def _label_value(api, repo, forge):
+    if forge != "forgejo":
+        return LABEL
+    # Forgejo adds a label by id, so the repository must already define it.
+    from .pr_preflight import pages
+    for row in pages(api, f"repos/{repo}/labels"):
+        if row.get("name") == LABEL and type(row.get("id")) is int:
+            return row["id"]
+    raise eph.Refused(f"the repository has no {LABEL!r} label")
+
+
+def _why(error):
+    return f"{type(error).__name__}: {' '.join(str(error).split())}"[:200]
+
+
+def ensure(api, repo, number, *, forge="github"):
+    """Add the label if it is missing; refuse unless a fresh read shows it."""
+    path = f"repos/{repo}/pulls/{number}"
+    if labelled(api(path)):
+        return
+    failed = ""
+    try:
+        api(f"repos/{repo}/issues/{number}/labels", {"labels": [_label_value(api, repo, forge)]})
+    except Exception as error:  # noqa: BLE001 - a lost reply may have committed; the read decides
+        failed = _why(error)
+    if not labelled(api(path)):
+        raise eph.Refused(f"{LABEL} label read-back failed"
+                          + (f" after the label call failed ({failed})" if failed else ""))
+
+
+def _state(api, repo, number):
+    """(label shown, draft flag or None) from one fresh read."""
+    try:
+        info = api(f"repos/{repo}/pulls/{number}")
+        draft = info.get("draft")
+        return labelled(info), draft if type(draft) is bool else None
+    except Exception:  # noqa: BLE001 - an unread state is UNKNOWN, never a pass
+        return False, None
+
+
+def settle_new(api, repo, number, *, forge, because=""):
+    """Label a pull request that st just opened as a draft, and leave it a draft.
+
+    Never raises: the pull request exists, so its caller must keep the number
+    and report this outcome."""
+    why = ""
+    try:
+        ensure(api, repo, number, forge=forge)
+    except Exception as error:  # noqa: BLE001 - reported, and the draft stays
+        why = _why(error)
+    held, is_draft = _state(api, repo, number)
+    if not why and not held:
+        why = "the label is not on the final read-back"
+    if not why and is_draft is not True:
+        why = "the draft state is not on the final read-back"
+    return {"set": held, "draft": is_draft, **({"because": because} if because else {}),
+            **({"reason": why} if why else {})}
+
+
+def hold_existing(api, repo, number, *, forge="github", **disarm_options):
+    """Label an existing pull request and withdraw any merge already armed.
+
+    An armed merge does not look at labels again, so the label alone does not
+    stop it. Never raises; for endings that publish nothing."""
+    try:
+        ensure(api, repo, number, forge=forge)
+        if forge == "github":
+            from .pr_auto_merge import disarm
+            head = (api(f"repos/{repo}/pulls/{number}").get("head") or {}).get("sha")
+            state, _ = disarm(repo, number, head, gh=api, reason="merge hold", **disarm_options)
+            if state != "unarmed":
+                return {"set": True, "reason": f"auto-merge is {state}, not withdrawn"}
+    except Exception as error:  # noqa: BLE001 - an ending must still record its result
+        return {"set": _state(api, repo, number)[0], "reason": _why(error)}
+    return {"set": True}
+
+
+def line(held):
+    """One plain clause for the job's result; "" when no hold was asked for."""
+    if not held:
+        return ""
+    why = f" ({held['reason']})" if held.get("reason") else ""
+    because = f"; held because {held['because']}" if held.get("because") else ""
+    if held.get("set"):
+        text = f"{LABEL} label set and read back" + (f"; INCOMPLETE{why}" if why else "")
+        if held.get("draft"):
+            text += "; the PR is a draft until a person lifts the hold and marks it ready"
+        return text + because
+    left = {True: "the PR stays a draft", False: "the PR is OPEN AND NOT HELD"}.get(
+        held.get("draft"), "treat the PR as NOT HELD")
+    return f"{LABEL.upper()} LABEL NOT PROVEN{why}; {left}; set the label by hand" + because

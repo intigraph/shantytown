@@ -1068,15 +1068,19 @@ class IdleFleetAlerter:
         reason, so the publisher retains the last sample and can say why.
         """
         from . import feed_check
-        from .idle_work import incomplete, record_failure
+        from .idle_work import CensusIncomplete, PaneLooks, incomplete, record_failure
+        looks = PaneLooks(self._root)
 
         def unknown(stage, exc):
             # Normal delivery continues on partial inputs; only the census is
             # UNKNOWN, and it must say where it stopped without raw text.
             failure = incomplete(stage, exc)
+            # One note per run: a later failure must not drop the names.
+            failure = CensusIncomplete(failure.stage, failure.reason, looks.unknown)
             self._log(f"idle census UNKNOWN ({failure})")
             try:
-                record_failure(self._root, failure.stage, failure.reason)
+                record_failure(self._root, failure.stage, failure.reason,
+                               workers=failure.workers)
             except OSError:
                 self._log("idle census failure note UNKNOWN (unwritable)")
         if census_only:
@@ -1093,7 +1097,8 @@ class IdleFleetAlerter:
             strict = {}
         try:
             free = feed_check.free_feedable_workers(self._reg, self._panes, self._runtime,
-                                                    root=self._shanty_root, **strict)
+                                                    root=self._shanty_root, looks=looks,
+                                                    **strict)
         except Exception as exc:
             if census_only:
                 raise incomplete('workers', exc) from exc
@@ -1102,6 +1107,20 @@ class IdleFleetAlerter:
         # Delivery can continue on partial inputs, but replacing the census
         # with a smaller observed subset would manufacture an idle count.
         census_complete = True
+        pane_stage, named = None, 0
+
+        def check_panes(stage):
+            """The normal pass once published a count that silently left out a
+            worker it could not read, while the held pass refused the same
+            fleet. Delivery to the others continues; the count does not."""
+            nonlocal census_complete, pane_stage, named
+            if len(looks.unknown) == named:
+                return
+            pane_stage, named = pane_stage or stage, len(looks.unknown)
+            census_complete = False
+            unknown(pane_stage, feed_check.PaneUnknown("pane UNKNOWN", looks.unknown))
+
+        check_panes('workers')
         # Read anchors before the idle ledger: an idle Codex continuation is
         # deliberately absent from free_feedable_workers (it already owns
         # work), but is exactly the state this fallback must recover.
@@ -1127,11 +1146,12 @@ class IdleFleetAlerter:
         try:
             resumable = feed_check.idle_resumable_codex(
                 self._reg, self._panes, self._runtime, active,
-                root=self._shanty_root, **strict)
+                root=self._shanty_root, looks=looks, **strict)
         except Exception as exc:
             if census_only:
                 raise incomplete('continuations', exc) from exc
             raise
+        check_panes('continuations')
         # IDLE LEADS ARE HAUL-FEEDABLE, ON EVERY HARNESS (aegis-n9f2pc).
         #
         # A THIRD input, not a widening of `free`, and the distinction is the
@@ -1148,13 +1168,15 @@ class IdleFleetAlerter:
         # and assigned, tend "acted on 0", bead OPEN until a hand-typed `st go`.
         try:
             lead_haulers = feed_check.idle_haulable_leads(
-                self._reg, self._panes, self._runtime, root=self._shanty_root, **strict)
+                self._reg, self._panes, self._runtime, root=self._shanty_root, looks=looks,
+                **strict)
         except Exception as exc:          # noqa: BLE001 — fail-open like `free`
             if census_only:
                 raise incomplete('leads', exc) from exc
             unknown('leads', exc)
             census_complete = False
             lead_haulers = []
+        check_panes('leads')
         from .ephemeral import is_ephemeral_name
         observed_idle = sorted(w for w in set(free) | set(resumable) | set(lead_haulers)
                                if not is_ephemeral_name(w))

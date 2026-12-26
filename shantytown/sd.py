@@ -38,6 +38,7 @@ from .br import BrTracker, _failure_reason
 from . import operator_policy
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
+from .job_names import looks_like_job
 from .protocols import ExternalGateConflict, WorkItem
 from .inbox import MESSAGE_PREFIXES, NATIVE_INBOX_LIMIT, is_message, is_board_message, is_unworkable
 
@@ -127,7 +128,7 @@ class SdTracker(BrTracker):
     def terminal_restore(self, prepared):
         row = prepared['before']
         if (not isinstance(row.get('assignee'), str)
-                or not row['assignee'].startswith('eph-')
+                or not looks_like_job(row['assignee'])
                 or type(row.get('revision')) is not int):
             raise ValueError('terminal ownership CAS precondition unknown')
         self.update(row['id'], assignee=prepared['owner'],
@@ -1385,6 +1386,13 @@ class SdTracker(BrTracker):
             return None
         from .seeds_plate import comment_landed
         return comment_landed(self.prove_store(), identifier, index, body, timeout=self.timeout)
+
+    def pull_request_records(self, address: str, job: str | None = None) -> Answer[list[dict]] | None:
+        """None when this board is not the shared one, so nothing is recorded there."""
+        if not self._use_remote_projection():
+            return None
+        from .seeds_plate import pull_request_records
+        return pull_request_records(self.prove_store(), address, job, timeout=self.timeout)
 
     def closed_statuses(self, identifiers) -> Answer[dict[str, bool | None]] | None:
         if not self._use_remote_projection():

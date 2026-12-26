@@ -134,7 +134,7 @@ def inventory(root):
         return
     physical(parent)
     from .ephemeral import is_ephemeral_name
-    for home in sorted(parent.glob('agent-eph-*')):
+    for home in sorted(parent.glob('agent-*')):
         agent = home.name.removeprefix('agent-')
         if not is_ephemeral_name(agent):
             continue

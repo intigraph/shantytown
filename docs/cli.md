@@ -73,14 +73,15 @@ st work                       the item and the board
                               unsigned observe-only job grants; see grants.md
 st agent                      one agent
   new <agent>                 create an agent from a card
-  spawn --pool <status|size N|config|pause|drain|resume>
-                              see and manage the ephemeral pool: runtime size, pause (spawns queue),
+  spawn --pool <status|size N|config|priority-slots N|config|pause|drain|resume>
+                              see and manage the ephemeral pool: runtime size, the slots only P0 may
+                              use, pause (spawns queue),
                               drain (spawns refused, live jobs finish), resume. docs/ephemeral-agents.md
   spawn --ephemeral --job apply --item <id> --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS
   spawn --run-apply  # inside an apply job only: its one recorded request, once
   spawn --clear-apply NAME --reason TEXT  # allow applies again on the group NAME left with an unknown outcome
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
-        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--allow-root REASON]
+        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold] [--allow-root REASON]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead
                               (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
@@ -89,13 +90,19 @@ st agent                      one agent
                               that the job end paths drain, routed by harness cap and --track
                               share. Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
+                              --priority 0 on an item that is not P0 needs --priority-reason TEXT
+                              when the pool has slots only for P0.
                               Jobs are denied sudo, su, doas and admin osascript in their harness
                               settings; --allow-root REASON (administrator only) lifts that.
-                              --list ends with whether this host gives jobs root (`sudo -n true`,
-                              probed once per host and again after a day).
+                              --reclaim REASON marks the job sent to free disk: one such job at a
+                              time may launch below [ephemeral] disk_floor_gb (docs/ephemeral-agents.md).
+                              --list and --pool status say when this host gives jobs root, or that
+                              it is UNKNOWN (`sudo -n true`, run by st at a launch, kept for a day).
+                              A job whose harness settings differ at --report from what st wrote
+                              ends failed, its item unfinished, the changed files named on it.
                               A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
-                              nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME
+                              nothing is queued or launched. --list (lost starts first) · --list --stranded [--json] · --stop NAME|TICKET · --retry NAME
                               · --startup-failures (unverified Codex launches, once each)
                               · --report (by the agent) · --reap (tend) · --drain
                               · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)
@@ -212,13 +219,11 @@ class (the refusal text with its numbers collapsed, so a count or a time in it
 does not notify on every drain); an expired refusal is not offered again. A failure whose only failed
 steps are PR-metadata steps (`Conventional squash title`) that the PR's
 current title now passes is settled `title-fixed-awaiting-event`: no job is
-rerun (a rerun replays the old title) and none is recruited. No lead is
-notified: the next edited/synchronize event re-runs CI, and nothing needs a
-decision. A title that still fails gets the usual
-repair. Every drain re-reads that head's latest runs: the title step runs
-first, so the tests behind it never ran, and a later run that fails outside
-metadata steps (or a title that fails again) reopens the event and recruits
-the usual repair once. A recheck the reads cannot prove leaves the settlement
+rerun (a rerun replays the old title) and none is recruited. The next edit or synchronization reruns the separate
+`pr-title` check. A title that still fails gets the usual repair. Every drain
+reads the latest runs for that head. The suite runs independently, so a
+failure outside the metadata steps (or a title that fails again) reopens
+the event and recruits the usual repair once. A recheck the reads cannot prove leaves the settlement
 standing and the drain reports UNKNOWN. A new head or changed failing set is eligible again. Old `ci-red` triage events in the stream
 cannot override the current check state. Age and conflict triage keep their
 separate discovery rules.
@@ -389,6 +394,19 @@ stage is one of `setup`, `workers`, `anchors`, `continuations`, `leads`, `ready`
 `pane_unknown`, `unreadable`, `malformed`, `invalid` or `error`. The tend log
 line names the same pair, never exception text. The note lives in
 `notify/idle-work-failure.json`, apart from the retained census.
+
+A pane whose state is unclear is read once more after 3 seconds in the same run,
+only that pane. All second looks of one run share a limit of 10 seconds. If the
+pane is still unclear, the limit is reached, or an idle worker's wiring is
+unreadable, the count stays unknown (`pane_unknown`) in the normal tick and in the
+admission-busy one alike. It is never zero and never a count without that worker.
+A normal tick still wakes the workers it could read. The note's `workers` and the
+log line then name each such worker with `pane_unclear`, `pane_unreadable`,
+`wiring_unreadable` or `second_look_timeout`; neither holds pane contents, and the
+metric labels do not change. Each second look appends one row (`at`, `worker`, and
+`result`: `clear` or `still unclear`) to `notify/idle-work-second-looks.jsonl`, also
+when the count succeeds. A worker that is often still unclear points at how its pane
+is read, not at the count. Failure to write a row does not affect the count.
 
 Two gauges cover the 24 hours ending at the idle observation timestamp.
 `shantytown_crew_idle_ready_crew_seconds_24h` sums the earlier idle-ready
@@ -1187,6 +1205,21 @@ Review and task jobs use controller-bound
 `SHANTY_FORGEJO_URL`. Forgejo `ci-run` and `ci-log` reads bind run/task
 identities through repository-scoped head-SHA lookup, bounded task pagination and
 fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
+On GitHub and Forgejo, attended reviewers can run
+`st agent spawn --read pr-delta --read-id OLD_SHA..NEW_SHA` with two full
+commit IDs. The controller returns a file list, incoming main commits, merge
+resolutions and the full two-tree patch within the 4 MiB diff limit. NEW must
+be the current pinned head or a head verified by an earlier review of this PR.
+OLD must be its ancestor or an earlier verified head, even after a force push.
+If main already contains NEW, the comparison returns UNKNOWN because the
+current history cannot distinguish incoming commits from repairs. The controller
+escapes control characters except tabs and newlines and limits missing-object
+fetches to 64 MiB per file within the 60-second comparison deadline.
+Run `st agent spawn --read pr-status` on each review to record the pinned head
+for later comparisons. A red `hold-gate` while the PR carries `hold` and
+checks still running do not by themselves block a review verdict. Merge
+requirements still apply.
+
 Forgejo landing is synchronous through the installed native `pr-risk.py merge
 --forge forgejo --expected-head` helper after a successful, nonempty combined
 status. Shantytown runs the helper with its Python interpreter, so a
@@ -1223,8 +1256,8 @@ request rates or the one-hour acceptance target.
 Ephemeral spawn readiness overrides accept a nonempty reason:
 `--despite-credential`, `--despite-publication`, `--despite-governor`,
 `--despite-red-base`, `--despite-landed` and `--despite-done`. `--despite-landed`
-allows a follow-up task after a no-change report, a merged PR or approval of the
-current PR head. `--despite-done` allows a task job on a still-open PR whose head
+allows a follow-up task after a no-change report, a report that left only a pushed
+branch, a merged PR or approval of the current PR head. `--despite-done` allows a task job on a still-open PR whose head
 is the one the item's latest task report called done. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
 for the checked declarations, UNKNOWN results, retained boundaries and ledger
 attribution. An override changes readiness admission, not the job's authority.
