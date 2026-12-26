@@ -11310,6 +11310,16 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                       file=sys.stderr)
             continue
         seen.add(ticket["id"])
+        if refusal := eph.root_grant_refusal(a.root, ticket):
+            # Refused here, before the replayed --allow-root reaches plan(): it
+            # would admit the ticket's requester, whoever wrote the ticket.
+            with eph.lock(a.root):
+                if eph.owns_claim(a.root, ticket):
+                    print(f"  queue: {eph.drop(a.root, ticket['id'], refusal, time.time())}",
+                          file=sys.stderr)
+            for dropped in eph.dropped(a.root, time.time()):
+                _spawn_queue_notice(a, dropped, f"dropped {dropped['id']}: {dropped['reason']}")
+            continue
         argv = ["--root", str(a.root), "agent", "spawn", "--ephemeral",
                 "--job", ticket["job"], "--item", ticket["item"]]
         for flag, key in (("--repo", "repo"), ("--pr", "pr"), ("--checkout", "checkout"),

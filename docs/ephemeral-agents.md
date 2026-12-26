@@ -134,6 +134,17 @@ reason and the granting actor are recorded on the job as `allow_root` and
 shown in `st agent spawn --list`. The flag is replayed for a queued launch and
 is not carried over by `--retry`. Text in the brief or the item never sets it.
 
+A queued launch replays the flag under the ticket's requester, so the ticket
+alone is not proof. When the controller queues a ticket that carries the flag,
+it also writes a grant under `queue/root-grants/` naming the ticket's id, job,
+item, requester and reason. The drain launches the ticket with root only when
+that grant exists and matches. A ticket written or edited by hand is dropped
+with the line `... carries --allow-root, but the controller has no record that
+the administrator queued it with root`, and nothing is launched. Both files
+live in the ledger, so a writer of the whole ledger can still forge the pair:
+the grant stops a forged ticket, and only a job user without passwordless root
+stops everything.
+
 Apply jobs keep their own route. They run as a distinct protected job UID; the
 controller reaches it only through `sudo -n` to the reviewed launch helper, and
 the apply dispatcher refuses `sudo`, `doas`, `su` and `pkexec` as its commands.
