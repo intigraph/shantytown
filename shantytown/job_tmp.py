@@ -64,8 +64,14 @@ def reserve(root, rec, policy):
         try:
             eph.write(root, rec)
         except BaseException:
-            rec.pop("scratch_identity", None)
-            rec["scratch_tmpdir"] = str(short)
+            # Directory sync can fail after the atomic rename. Clear only
+            # this exact reservation while admission is still locked.
+            if rollback is not None:
+                published = eph.read(root, rec["name"]) == rec
+                rec.pop("scratch_identity")
+                rec["scratch_tmpdir"] = str(short)
+                if published:
+                    eph.write(root, rec)
             raise
         if rollback is not None:
             # The ledger now owns teardown. Keep the parent pinned until then.
@@ -173,6 +179,12 @@ def sandbox_arg(arg, args, rec):
     if not short or short.name != path.name:
         return False
     if str(path) != match[1] or ".." in path.parts or f'shell_environment_policy.set.XDG_RUNTIME_DIR="{short}/run"' not in args:
+        return False
+    try:
+        with _parent(path.parent) as fd:
+            if _identity(fd, path.name) != rec["scratch_identity"]:
+                return False
+    except (OSError, ValueError, RuntimeError):
         return False
     prefix = "sandbox_workspace_write.writable_roots="
     for value in args:

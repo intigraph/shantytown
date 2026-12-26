@@ -4766,6 +4766,10 @@ def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
             raise Refused(f"{p} is a symlink; refusing to write the job sandbox through it")
     body = json.dumps({"schema": "st-job-sandbox/v1", "name": rec["name"], "args": args},
                       indent=2, sort_keys=True) + "\n"
+    if rec.get("scratch_identity"):
+        # Rebuilding arguments at launch would depend on the launcher's
+        # current PATH, cache location and git configuration.
+        rec["codex_sandbox_sha256"] = hashlib.sha256(body.encode()).hexdigest()
     if path.exists():
         if path.read_text() == body:
             return path
@@ -4828,17 +4832,21 @@ def codex_daemon_sandbox_args(name: str, home: Path, job_record=None) -> list:
     build_args = codex_job_build_args() + ["-c", "features.shell_snapshot=false",
                                          "-c", "features.shell_snapshot_v2=false"]
     path = Path(home) / CODEX_SANDBOX_FILE
+    alternate = job_record and job_record.get("scratch_identity")
     if not path.is_file() or path.is_symlink():
+        if alternate:
+            raise Refused(f"{path} is missing or unsafe for the recorded job sandbox")
         return build_args
     try:
-        data = json.loads(path.read_text())
+        body = path.read_bytes()
+        data = json.loads(body)
     except (OSError, ValueError):
         raise Refused(f"{path} is unreadable; refusing to guess the job sandbox") from None
     from . import job_tmp
     args = data.get("args") if isinstance(data, dict) else None
-    if job_record and job_record.get("scratch_identity"):
-        if (job_record.get("name") != name or not isinstance(args, list)
-                or args != codex_job_sandbox(job_record, unattended=False)):
+    if alternate:
+        if (job_record.get("name") != name
+                or hashlib.sha256(body).hexdigest() != job_record.get("codex_sandbox_sha256")):
             raise Refused(f"{path} differs from the recorded job sandbox")
     if (not isinstance(data, dict) or data.get("name") != name or not isinstance(args, list) or len(args) % 2
             or any(args[i] != "-c" or not isinstance(args[i + 1], str)

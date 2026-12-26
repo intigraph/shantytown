@@ -54,7 +54,10 @@ def test_two_slots_and_teardown(tmp_path, monkeypatch):
     parent.mkdir(mode=0o700)
     def launch(letter):
         return reserve(tmp_path, parent, 2, name="eph-task-" + letter * 6)
-    a, b, c = map(launch, "abc")
+    a, b = map(launch, "ab")
+    with eph.lock(tmp_path):
+        eph.write(tmp_path, dict(b, state=eph.ENDING))
+    c = launch("c")
     for rec in (a, b):
         assert Path(rec["scratch_tmpdir"]).parent == parent
     assert c["scratch_tmpdir"] == str(eph.job_tmpdir(c))
@@ -77,12 +80,25 @@ def test_sandbox_roundtrip(tmp_path, monkeypatch):
     Path(rec["workspace"]).mkdir()
     home = tmp_path / "home"
     sandbox = eph.write_codex_job_sandbox(rec, home, unattended=False, cache_home=tmp_path)
+    with eph.lock(tmp_path):
+        eph.write(tmp_path, rec)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "changed"))
     args = eph.codex_daemon_sandbox_args(rec["name"], home, eph.read(tmp_path, rec["name"]))
     roots = json.loads(next(a.split("=", 1)[1] for a in args if a.startswith("sandbox_workspace_write.writable_roots=")))
     path = Path(rec["scratch_tmpdir"])
     assert str(path) in roots and str(parent) not in roots
     assert f'shell_environment_policy.set.TMPDIR="{path}"' in args
     assert eph.codex_job_tool_env(rec)["XDG_RUNTIME_DIR"] == str(eph.job_tmpdir(rec) / "run")
+    with pytest.raises(eph.Refused):
+        eph.codex_daemon_sandbox_args(rec["name"], home)
+    with pytest.raises(eph.Refused):
+        eph.codex_daemon_sandbox_args(rec["name"], home, dict(rec, scratch_tmpdir=str(parent)))
+    original = path.rename(tmp_path / "original")
+    path.mkdir(mode=0o700)
+    with pytest.raises(eph.Refused):
+        eph.codex_daemon_sandbox_args(rec["name"], home, eph.read(tmp_path, rec["name"]))
+    path.rmdir()
+    original.rename(path)
     sandbox.write_text(sandbox.read_text().replace(f"TMPDIR=\\\"{path}", f"TMPDIR=\\\"/other/{path.name}"))
     with pytest.raises(eph.Refused):
         eph.codex_daemon_sandbox_args(rec["name"], home, eph.read(tmp_path, rec["name"]))
@@ -166,3 +182,36 @@ def test_verify_removal(tmp_path, monkeypatch, event):
         result = job_tmp.remove(rec)
     assert result == "removed" and not path.exists()
     assert job_tmp.remove(rec) == "none"
+
+
+@pytest.mark.parametrize("event", ["sync", "replace", "populate"])
+def test_failed_persistence_only_reverses_own_empty_reservation(tmp_path, monkeypatch, event):
+    parent = tmp_path / "disk"
+    parent.mkdir(mode=0o700)
+    write = eph.write
+    observed = []
+
+    def fail(root, rec):
+        if not rec.get("scratch_identity"):
+            return write(root, rec)
+        path = Path(rec["scratch_tmpdir"])
+        observed.append(path)
+        if event == "sync":
+            write(root, rec)
+        elif event == "replace":
+            path.rename(tmp_path / "moved")
+            path.mkdir(mode=0o700)
+        else:
+            (path / "keep").touch()
+        raise OSError("write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(eph, "write", fail)
+        with pytest.raises(OSError, match="write failed"):
+            reserve(tmp_path, parent, 1)
+    path, = observed
+    assert path.exists() == (event != "sync")
+    if event == "populate":
+        assert (path / "keep").exists()
+    assert not any(rec.get("scratch_identity") for rec in eph.live(tmp_path))
+    assert reserve(tmp_path, parent, 1, name="eph-task-bbbbbb")["scratch_identity"]
