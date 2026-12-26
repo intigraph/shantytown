@@ -129,7 +129,8 @@ def admission(fleet, item, *, members=(), recruit=False):
     if unknown:
         what = f"peer job holdings UNKNOWN for {', '.join(unknown)}"
         if recruit:
-            return (f"{item}: {what}; a recruit pick is refused while a peer may hold it"), ''
+            from .ephemeral import PassingText
+            return PassingText(f"{item}: {what}; a recruit pick is refused while a peer may hold it"), ''
         return '', f"{what}; launching {item} on an explicit request without that check"
     return '', ''
 

@@ -3037,7 +3037,7 @@ def _two_queued(store, monkeypatch, bad_item="it-bad"):
     return root, panes, launched
 
 
-def test_one_crashing_ticket_fails_and_the_drain_launches_the_next(store, monkeypatch, capsys):
+def test_a_twice_crashing_ticket_fails_and_the_next_drain_launches_the_other(store, monkeypatch, capsys):
     root, panes, launched = _two_queued(store, monkeypatch)
 
     real = cli._spawn_item_context
@@ -3048,9 +3048,13 @@ def test_one_crashing_ticket_fails_and_the_drain_launches_the_next(store, monkey
             raise FileNotFoundError("/nonexistent/checkout")
         return real(a, item)
     monkeypatch.setattr(cli, "_spawn_item_context", crash)
+    (bad,) = [t for t in eph.tickets(root) if t["item"] == "it-bad"]
+    eph._put(root, dict(bad, recoveries=1))        # it crashed once already
     assert _st(root, "--drain") != cli.OK          # the crash is reported, not raised
     err = capsys.readouterr().err
     assert "launch crashed: FileNotFoundError" in err
+    assert eph.live(root) == []                    # a process that crashed takes no other ticket
+    assert _st(root, "--drain") == cli.OK
     assert [r["item"] for r in eph.live(root)] == ["it-good"]
     assert eph.tickets(root) == []
     assert _st(root, "--list") == cli.OK
@@ -9168,7 +9172,19 @@ def test_queued_codex_scratch(codex_store, monkeypatch, tmp_path, failure):
     _st(root, "--drain")
     assert len(seen) == 1 and Path(seen[0]).parent == disk
     if failure:
-        assert not launched and not eph.live(root) and not list(disk.iterdir())
+        # The crashed start keeps its reservation, so the request is not lost.
+        # The next drain clears it, with its folder, before anything starts.
+        first = Path(seen[0])
+        (crashed,) = eph.live(root)
+        assert not launched and crashed["state"] == eph.LAUNCHING
+        assert set(disk.iterdir()) == ({first} if failure == "provision" else set())
+        failure = None
+        eph.write(root, dict(crashed, relaunch=dict(crashed["relaunch"], not_before=None)))
+        _st(root, "--drain")
+        assert not first.exists()
+        (again,) = eph.live(root)
+        assert launched and again["state"] == eph.LIVE and again["item"] == "it-1"
+        assert set(disk.iterdir()) == {Path(again["scratch_tmpdir"])}
         return
     (rec,) = eph.live(root)
     assert launched and rec["state"] == eph.LIVE and rec["scratch_tmpdir"] == seen[0]

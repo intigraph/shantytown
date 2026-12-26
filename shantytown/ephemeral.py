@@ -127,6 +127,32 @@ class NameTaken(Refused):
     a name whose runtime home exists."""
 
 
+class Passing(Refused):
+    """Refused for a reason that ends by itself: a red default branch, a usage
+    tier, an answer nobody could read.
+
+    A fresh request is refused as for any other reason. A queued ticket stays
+    in the queue and is tried again after HOLD_RETRY_S: dropping it lost hours
+    of waiting over a state that was gone minutes later. `reason` is what the
+    queue shows meanwhile. `red_base` is set when it holds every task job of the
+    repository, `lane` names the harness when it holds that whole lane."""
+
+    def __init__(self, message: str, *, reason: str | None = None, red_base: bool = False,
+                 lane: str | None = None):
+        super().__init__(message)
+        self.reason = reason or str(message)
+        self.red_base, self.lane = red_base, lane
+
+
+class PassingText(str):
+    """A reason some check returned as text, for a state that ends by itself."""
+
+
+def refused(why, **kw) -> Refused:
+    """The refusal for a reason text; passing when the check marked it so."""
+    return Passing(why, **kw) if isinstance(why, PassingText) else Refused(why)
+
+
 # --- naming + the ledger ------------------------------------------------------
 
 def is_ephemeral_name(name: str | None) -> bool:
@@ -1362,15 +1388,17 @@ def unmerged_refusal(item: str, prior: dict | None, comments: dict | None, now: 
 
 
 def done_head_refusal(item: str, prior: dict | None, *, repo: str, pr: int, head: str,
-                      failing, changes_requested: bool, despite: str | None) -> str | None:
+                      failing, changes_requested: bool, despite: str | None,
+                      conflict: bool | None = False) -> str | None:
     """Why a task job must not launch on a PR its item's last report called done, or None.
 
     A refill loop over the ready list relaunched items whose task job had
     already reported done on a still-open PR; spawn adopted that PR and the new
     job worked a head that had nothing left to do. Only new commits on the PR
-    (a different head), red CI on the head, or a changes-requested review since
-    the report lift the hold; --despite-done REASON is the override. `failing`
-    None means CI is UNKNOWN, which proves nothing red and so does not lift it."""
+    (a different head), red CI on the head, a changes-requested review since
+    the report, or a proven conflict with the base lift the hold; --despite-done
+    REASON is the override. `failing` None means CI is UNKNOWN, which proves
+    nothing red and so does not lift it; the same holds for `conflict` None."""
     if prior is None or (despite or "").strip():
         return None
     if (prior.get("result") or {}).get("verdict") not in ("done", "merged"):
@@ -1378,11 +1406,12 @@ def done_head_refusal(item: str, prior: dict | None, *, repo: str, pr: int, head
     was_repo, was_pr, was_head = reported_pr_head(prior)
     if was_repo != repo or was_pr != pr or was_head != head:
         return None
-    if failing or changes_requested:
+    if failing or changes_requested or conflict:
         return None
+    merge = "mergeability UNKNOWN" if conflict is None else "no conflict with its base"
     ci = "CI UNKNOWN" if failing is None else "CI not red"
     return (f"{item}: {prior['name']} reported done on {repo}#{pr} at head {head}, and the "
-            f"PR is still open at that head ({ci}, no changes-requested review since). "
+            f"PR is still open at that head ({ci}, {merge}, no changes-requested review since). "
             f"Another task job would find nothing new; nothing was launched or queued. "
             f"Review or merge the PR, or re-run with: --despite-done REASON")
 
@@ -1440,6 +1469,13 @@ def item_state_refusal(item: str, snapshot, despite: str | None) -> str | None:
             f"with: --despite-blocker REASON")
 
 
+def base_red(repo: str, branch: str, head: str, failing) -> str:
+    """What a red default branch is, in one line."""
+    names = list(failing)
+    shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
+    return f"{repo} {branch} is red at {head[:12]}: {shown}"
+
+
 def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | None,
                     *, fixing: tuple[str, str] | None = None) -> str | None:
     """Why a fresh task job must not launch on a red base, or None.
@@ -1457,9 +1493,7 @@ def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | N
     # own main-red event recruits its own job.
     if fixing is not None and tuple(fixing) == (branch, head):
         return None
-    names = list(failing)
-    shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
-    return (f"{repo} {branch} is red at {head[:12]}: {shown}. A task job cut from it cannot "
+    return (f"{base_red(repo, branch, head, failing)}. A task job cut from it cannot "
             f"show its own change green. Nothing was launched or queued. Fix the base, or, "
             f"for work that does not need green CI, re-run with: --despite-red-base REASON")
 
@@ -2208,6 +2242,10 @@ _TICKET = re.compile(r"q-[0-9a-f]{12}")
 QUEUED, CLAIMED = "queued", "claimed"
 #: A claim whose claimer died is revived this many times, then dropped.
 MAX_RECOVERIES = 1
+#: A ticket kept for a passing reason is not tried, and its reason not read
+#: again, before this long. The next drain after that tries it: a job end or a
+#: tend pass starts one.
+HOLD_RETRY_S = 5 * 60
 #: How long a dropped ticket stays on --list.
 DROPPED_VISIBLE_S = 24 * 3600
 #: Default of [ephemeral] queue_age_limit_hours. It was one day: shorter than a weekend
@@ -2311,12 +2349,12 @@ def root_grant_refusal(root, ticket: dict) -> str | None:
     if not ticket.get("allow_root"):
         return None
     tid = ticket.get("id")
-    lead = (f"{tid} carries --allow-root, but the controller has no record that the "
+    lead = (f"{tid} requests root, but the controller has no record that the "
             "administrator queued it with root")
     try:
         grant = json.loads(_root_grant_path(root, tid).read_text())
     except FileNotFoundError:
-        return lead + "; not launched (spawn it again with --allow-root to give it root)"
+        return lead + "; not launched"
     except (OSError, ValueError, Refused) as error:
         return lead + f" (grant unreadable: {type(error).__name__}); not launched"
     if not isinstance(grant, dict) or any(grant.get(k) != ticket.get(k)
@@ -2395,7 +2433,14 @@ def settle(root, tid: str) -> None:
     _forget_root_grant(root, tid)
 
 
-def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
+def on_hold(ticket: dict, now: float) -> bool:
+    """Kept for a passing reason and not due yet, so it wants no slot now."""
+    return (ticket.get("state") == QUEUED and bool(ticket.get("held"))
+            and (ticket.get("not_before") or 0) > now)
+
+
+def give_back(root, ticket: dict, *, not_before: float | None = None,
+              held: str | None = None) -> bool:
     """Return a claim that launched nothing. Caller holds lock().
 
     The caller, here or on another host, holds the only other copy, so a ticket
@@ -2404,7 +2449,7 @@ def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
     replaced returns nothing: queueing it would launch the work twice."""
     tid, since = ticket["id"], ticket.get("claimed_at") or 0
     if owns_claim(root, ticket):
-        release(root, tid, not_before=not_before)
+        release(root, tid, not_before=not_before, held=held)
         return True
     if (_ticket_path(root, tid).exists() or (removed_dir(root) / f"{tid}.json").exists()
             or (queue_dir(root) / "dropped" / f"{tid}.json").exists()
@@ -2416,8 +2461,27 @@ def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
             or unreadable_since(root, since)):
         return False
     _put(root, ticket)
-    release(root, tid, not_before=not_before)
+    release(root, tid, not_before=not_before, held=held)
     return True
+
+
+def hold_red_base(root, first: dict, reason: str, not_before: float) -> list[str]:
+    """Hold the other queued tickets that the same red base would refuse.
+
+    One launch read that base. Without this every waiting ticket of the
+    repository reads it again in the same drain. Caller holds lock()."""
+    out = []
+    for t in tickets(root):
+        if (t["id"] == first["id"] or t.get("state") != QUEUED or t.get("job") != "task"
+                or (t.get("repo"), t.get("forge")) != (first.get("repo"), first.get("forge"))
+                or t.get("read_only") or t.get("main_red_event")
+                or (t.get("preflight_overrides") or {}).get("red-base")
+                # Waiting longer for a reason of its own.
+                or (t.get("not_before") or 0) > not_before):
+            continue
+        _put(root, dict(t, held=reason, not_before=not_before))
+        out.append(t["id"])
+    return out
 
 
 def starting(root, jobs, now: float, *, pid_alive=None) -> list[dict]:
@@ -2492,16 +2556,21 @@ def unreadable_tickets(root) -> list[str]:
 
 
 def release(root, tid: str, *, recovered: bool = False,
-            not_before: float | None = None) -> None:
+            not_before: float | None = None, held: str | None = None) -> None:
     """Back to queued, keeping its age: the claimer found no slot after all.
-    `recovered` counts a dead claimer, which claim_next() tolerates only once.
+    `recovered` counts a claimer that died or crashed, tolerated only once in a
+    row: a return for any other reason proves st itself worked, and clears it.
+    `held` is the passing reason the queue shows for it.
     `not_before` (a busy merge lane's spacing end) keeps the drain from
     claiming it again before then."""
     t = read_ticket(root, tid)
     if t is not None:
         t.pop("claim_id", None)
         t.pop("unknown", None)
-        n = (t.get("recoveries") or 0) + (1 if recovered else 0)
+        t.pop("held", None)
+        if held:
+            t["held"] = held
+        n = (t.get("recoveries") or 0) + 1 if recovered else 0
         _put(root, dict(t, state=QUEUED, claimed_by=None, claimed_at=None, recoveries=n,
                         not_before=not_before))
 
@@ -2533,6 +2602,33 @@ def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
             kept = f"ticket unreadable ({type(exc).__name__})"
         line += "; alert intent released" if kept is None else f"; alert intent kept: {kept}"
     return line
+
+
+def kept_path(root, tid: str) -> Path | None:
+    """The file of a dropped or cancelled ticket, or None."""
+    _ticket_path(root, tid)            # refuses anything that is not a ticket id
+    return next((p for d in (queue_dir(root) / "dropped", removed_dir(root))
+                 if (p := d / f"{tid}.json").exists()), None)
+
+
+def requeue_hint(root, ticket: dict) -> str:
+    """Where a dropped ticket is kept and the one command that queues it again,
+    or "" for a job that only its own event may ask for again."""
+    from . import investigate_alert as alerts
+    path = kept_path(root, ticket["id"])
+    if path is None or ticket.get("job") == "merge" or alerts.alert_ticket(ticket):
+        return ""
+    command = f"st agent spawn --requeue {ticket['id']}"
+    note = " The ticket asked for root; the administrator decides that again." if ticket.get("allow_root") else ""
+    return (f"Kept at {path}.{note} Queue it again with its text and overrides: {command} "
+            "(add the --despite-... option named above if one applies)")
+
+
+def write_kept(path: Path, ticket: dict) -> None:
+    """Replace under the ledger lock so a crash leaves either complete record."""
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(ticket, indent=2, sort_keys=True))
+    os.replace(tmp, path)
 
 
 def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
@@ -3149,6 +3245,10 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
                    f"P{p if p is not None else '?'}  by {t.get('requester')}  "
                    f"waiting {age}m" + (f"  UNKNOWN: {t['unknown']}" if t.get("unknown") else
                       "  (launching)" if t.get("state") == CLAIMED else "")
+                   + (f"  KEPT, next try after {time.strftime('%H:%MZ', time.gmtime(t['not_before']))}: "
+                      f"{t['held']}" if on_hold(t, now) else
+                      f"  KEPT, due now: {t['held']}" if t.get("held") and t.get("state") == QUEUED
+                      else "")
                    + ("  OVERDUE" if t.get("overdue_reported_at") else "")
                    + ("  read-only" if t.get("read_only") else "")
                    + ("  hold" if t.get("hold") else "")
@@ -3328,7 +3428,9 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
              else "off" if size <= 0 else "open")
     retained, running = running, slot_holders(running)
     lines = [f"pool: {state}; {len(running)}/{size} slot(s) live ({src}); "
-             f"{len(queued)} queued"]
+             f"{len(queued)} queued"
+             + (f", {held} of them kept for a passing reason"
+                if (held := sum(bool(t.get("held")) for t in queued)) else "")]
     if pool["draining"] and not running:
         lines[0] += "; drained (no live jobs)"
     if reason := pool_refusal(pool):
@@ -3403,6 +3505,7 @@ def report_overdue(root, administrator: str | None, ttl_minutes: int, now: float
 def render_dropped(ts: list[dict], now: float) -> list[str]:
     return [f"{t['id']}  failed     {t['job']:<6} {t['item']}  "
             f"{int(max(0, now - (t.get('dropped_at') or now)) // 60)}m ago: {t.get('reason')}"
+            + ("; queued again since" if t.get("requeued_at") else "")
             for t in ts]
 
 
@@ -3953,11 +4056,12 @@ def prepare_source_worktree(shared, rec, *, ensure):
                                     "origin", head], 60, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True)
         if git(shared, "cat-file", "-e", head + "^{commit}").returncode:
-            raise Refused("approved head unavailable; nothing launched")
+            # The forge just named this head, so the fetch failed, not the head.
+            raise Passing("approved head unavailable; nothing launched")
         ws = ensure(shared, rec["name"], base=head)
         observed = git(ws, "rev-parse", "HEAD")
     except (OSError, subprocess.SubprocessError) as error:
-        raise Refused("approved head unavailable (" + type(error).__name__ + ")") from None
+        raise Passing("approved head unavailable (" + type(error).__name__ + ")") from None
     # Existing trees may hold work. Never reset them, or switch through an
     # already projected read-only trust surface on a subsequent request.
     if observed.returncode or observed.stdout.strip() != head:

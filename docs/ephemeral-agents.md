@@ -1470,6 +1470,7 @@ st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 high
         [--priority-reason TEXT]        # why it stands above its item; needed for P0 on a pool with priority slots
 st agent spawn --ephemeral ... --track ops    # work track for queue shares: ops | short-term | roadmap | backlog (default roadmap)
 st agent spawn --drain [-n]             # launch queued tickets into free slots (the end paths run this)
+st agent spawn --requeue TICKET [-n]   # queue a dropped or cancelled ticket again, with its text and overrides
 st agent spawn --drain-events FILE [-n] # one spawn per unseen chaski pr-lifecycle event (below)
 st agent spawn --pool status|size N|priority-slots N|pause|drain|resume   # see and manage the pool (below)
 st agent spawn --stop eph-review-1a2b3c # result "stopped", report, teardown
@@ -1642,7 +1643,8 @@ is the next job end. Before this, both refusals dropped the ticket as failed
 without a human respawn. Nothing is queued for a CLOSED item: the spawn refuses
 where the requester sees it, instead of leaving the drain to drop the ticket.
 Proved account-capacity refusals queue too, with `queued #N` and exit 0.
-Policy holds and unknown governor admission remain terminal.
+For a new request, policy holds and unknown governor admission are terminal. A
+ticket that already waits is kept (see "What keeps a ticket").
 Every other refusal (authority, no administrator, governor policy, `max_agents = 0`)
 still refuses, as do `--retry` and scoped recruitment.
 
@@ -1724,20 +1726,56 @@ the full spawn path as its requester, so authority, governor and trust checks
 apply again at launch. A ticket whose item is closed or no longer exists is
 dropped, never launched, and kept with its reason under `queue/dropped/`; an
 item the tracker cannot read keeps its ticket queued. A ticket the spawn
-refuses at launch is dropped the same way with the refusal as its reason,
-except a name collision: when the job's Codex daemon home already holds
+refuses at launch for a lasting reason is dropped the same way with the refusal
+as its reason. A name collision does not drop it: when the job's Codex daemon home already holds
 another job's rules (`already exists with other rules`), the ticket goes back
 to the queue at its age. The name was the problem, not the work. Name
 allocation skips any name that already has a Codex runtime home
 (`$XDG_RUNTIME_DIR/shantytown/codex/<name>`). That home is keyed by name
 alone and shared by every root on the host, so the next launch gets a fresh
 name, and the leftover file stays where it is as evidence.
-A ticket whose launch raises before its reservation is dropped the same way
-(`launch crashed: <error>`). One that raises after it is queued again once, with
-that error as its reason, and a second time ends as failed. In both cases the
-drain goes on to the next ticket: one bad ticket never ends a drain.
 Tickets dropped in the last 24h show
 on `--list` as `failed` with their reason.
+
+**What keeps a ticket.** A request is refused at once when the reason is known
+then. A ticket that already waits is dropped at launch only for a reason that
+does not end by itself. For these it stays queued, keeps its age and takes no
+slot, also none from recruitment:
+
+| Reason | Tried again |
+|---|---|
+| a required check on the default branch is red | after the interval; one read answers for every waiting task of that repository |
+| a full stop or a freeze of the usage governor, or an answer nobody could read | after the interval; the same drain tries no other ticket of that harness |
+| the priority floor of a usage tier | after the interval; it holds this task only, and other tickets of the harness still launch |
+| the forge, a peer host or the item's comments cannot be read | after the interval |
+| the launch crashed in st itself | once, by a fresh process |
+
+The interval is five minutes (`HOLD_RETRY_S`). Nothing about the ticket is read
+before it is over. The next drain after that tries it: a job end starts one, and
+so does a tend pass when a kept ticket is due. `--pool status` and `--list` show
+`KEPT`, the reason and the earliest next try. The queue's 24-hour age limit still
+applies. An `apply` is never kept, and an alert ticket comes back with its event.
+
+A drain whose launch crashes takes no other ticket. It puts this one back, ends,
+and starts a fresh process. The ticket waits for the interval, unless st was
+updated in the meantime. A second crash in a row drops it, or ends the job as
+failed if the launch already had a job record. A drain also compares st's source
+files with those at its own start before it takes a ticket, and hands over to a
+fresh process when they changed: it would mix old modules with new ones.
+
+**Queue a dropped ticket again.** The requester's message names the kept file and
+the command:
+
+```
+st agent spawn --requeue q-3f9a1c2b4d5e [--despite-done REASON ...]
+```
+
+It is a new request by the caller with the ticket's text, priority and overrides,
+and passes every check now. Overrides given on the command are added. Permission
+for root requires a fresh administrator decision. A dropped or cancelled ticket
+can be requeued once. A refusal releases the claim. If the process stops before
+recording the outcome, the claim stays in the kept file to prevent a duplicate.
+Check `st agent spawn --list` for the job or ticket.
 
 **The drain's log.** A drain is detached, so nobody sees what it prints. Every
 `--drain` therefore also appends its stderr lines to
@@ -5336,9 +5374,10 @@ The usage governor already runs before launch. A measured usage exclusion can be
 explicitly overridden; unknown accounting, account identity and capacity waits
 retain their existing handling. The existing red-default-branch CI check also runs
 on retries and queue drains, before releasing the retried job. A red result
-does not block an explicit `--read-only` task. Unknown CI is
-reported, not called green. Dry runs perform local presence and publication
-readiness checks but retain the existing no-base-CI-query behavior.
+does not block an explicit `--read-only` task. It skips this check because it
+has no change to show green. Unknown CI is reported, not called green.
+Dry runs perform the same local presence, publication readiness and base CI
+checks as live requests.
 
 Each preflight has a reasoned override, validated as nonempty:
 `--despite-credential REASON`, `--despite-publication REASON`,
@@ -5392,10 +5431,14 @@ open PR, so each new job worked a head with nothing left to do. Only the job's
 own report counts as the latest report: a refused launch is not one. The hold
 lifts when the PR has new commits (a different head), when CI on the head is
 red, or when a changes-requested review, on the forge or from a review job in
-the ledger, is newer than the report. UNKNOWN CI proves nothing red and does not
-lift it. The refusal names the prior job, the PR and the head. `--despite-done
+the ledger, is newer than the report, or when the forge proves a conflict with the
+base branch. The job records such a conflict under `lifted_by_conflict`, and it
+lifts the refusal of an approved head too. UNKNOWN CI proves nothing red and does
+not lift it, nor does UNKNOWN mergeability. The refusal names the prior job, the PR and the head. `--despite-done
 REASON` overrides; the job records it under `despite_done` with that job, PR and
-head, and queued tickets keep it. A retry is not checked.
+head, and queued tickets keep it. A retry is not checked. A new request and its
+dry run get this answer before they are queued, as they do for a closed or merged
+pull request. The launch asks again, since things change while a ticket waits.
 
 Use `--despite-landed REASON` for a follow-up slice. This does not make a
 closed PR writable. Omit `--pr` to start fresh after a merge. The existing

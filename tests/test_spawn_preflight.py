@@ -180,9 +180,11 @@ def test_newly_red_base_is_rechecked_on_queue_drain(store, monkeypatch, capsys):
     first, = eph.live(root)
     assert _st(root, "--stop", first["name"]) == cli.OK
     _forge(monkeypatch, [("unit", "FAILURE")])
-    assert _st(root, "--drain") == cli.REFUSED
+    # Red passes, so the ticket waits for it instead of being dropped.
+    assert _st(root, "--drain") == cli.OK
     assert "main is red" in capsys.readouterr().err
     assert len(launched) == 1 and not eph.live(root)
+    assert "main is red" in eph.tickets(root)[0]["held"]
 
 
 def test_unsupported_publication_provider_refuses_before_read(tmp_path):

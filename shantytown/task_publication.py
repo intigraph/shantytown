@@ -13,6 +13,43 @@ def _git(*args):
     return subprocess.run(['git', *args], capture_output=True, text=True, timeout=eph._push_timeout() if "push" in args else 60)
 
 
+#: Read failures that need an operator, and what to tell them.
+_CONFIGURATION = {
+    'Forgejo PR authentication unavailable: set SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE':
+        'configure SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE through declared credential delivery',
+    'Forgejo PR authentication unavailable: SHANTY_FORGE_TOKEN_FILE must be a readable 0600 regular file containing a nonempty single-line token':
+        'declared Forge credential requires a readable 0600 token file',
+    'Forgejo PR authentication unavailable: forge_token_ref resolution failed':
+        'declared forge_token_ref resolver failed',
+    'SHANTY_FORGE_TOKEN must contain a nonempty single-line token':
+        'declared Forge credential must be a nonempty single-line token',
+    'forge lifecycle requires SHANTY_FORGE_URL':
+        'configure SHANTY_FORGE_URL for the declared forge',
+    'forge API URL does not match origin host':
+        'declared forge API URL does not match the checkout origin host',
+}
+
+
+def outage(error):
+    """Whether a failed forge read may succeed later with nothing changed here.
+
+    An answer that denies the read, or credentials that are missing or wrong,
+    stay that way until somebody acts."""
+    if str(error) in _CONFIGURATION:
+        # A resolver is a program that asks another service, so it can recover.
+        return 'resolution failed' in str(error)
+    status = getattr(error, 'status', None)
+    if status is None and (found := re.search(r'\(HTTP (\d{3})\)', str(error))):
+        status = int(found[1])
+    return (status not in (400, 401, 403, 404, 410, 422)
+            or status == 403 and 'rate limit' in str(error).lower())
+
+
+def read_refusal(error):
+    """The launch refusal for a PR that could not be read."""
+    return (eph.Passing if outage(error) else eph.Refused)(binding_read_failure(error))
+
+
 def binding_read_failure(error):
     """Expose only typed status and fixed diagnoses, never remote text or secrets."""
     from .pr_preflight import GitHubError
@@ -22,22 +59,8 @@ def binding_read_failure(error):
         if type(status) is int and 100 <= status <= 599:
             return prefix + f'forge GET returned HTTP {status}; check repository access and declared forge credentials'
         return prefix + 'forge GET failed without HTTP status; check declared forge credentials and transport'
-    known = {
-        'Forgejo PR authentication unavailable: set SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE':
-            'configure SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE through declared credential delivery',
-        'Forgejo PR authentication unavailable: SHANTY_FORGE_TOKEN_FILE must be a readable 0600 regular file containing a nonempty single-line token':
-            'declared Forge credential requires a readable 0600 token file',
-        'Forgejo PR authentication unavailable: forge_token_ref resolution failed':
-            'declared forge_token_ref resolver failed',
-        'SHANTY_FORGE_TOKEN must contain a nonempty single-line token':
-            'declared Forge credential must be a nonempty single-line token',
-        'forge lifecycle requires SHANTY_FORGE_URL':
-            'configure SHANTY_FORGE_URL for the declared forge',
-        'forge API URL does not match origin host':
-            'declared forge API URL does not match the checkout origin host',
-    }
-    if str(error) in known:
-        return prefix + known[str(error)]
+    if str(error) in _CONFIGURATION:
+        return prefix + _CONFIGURATION[str(error)]
     if isinstance(error, OSError):
         return prefix + 'transport OSError; check declared forge connectivity'
     return prefix + ('read failure ValueError' if isinstance(error, ValueError)
@@ -139,8 +162,9 @@ def linked_pr(repo, texts, *, gh, host="github.com", despite_landed=False,
     for number in sorted(links):
         try:
             info = gh(f'repos/{repo}/pulls/{number}')
-        except (RuntimeError, ValueError, OSError):
-            raise eph.Refused('linked PR state unreadable; pass an explicit --pr') from None
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            raise (eph.Passing if outage(error) else eph.Refused)(
+                'linked PR state unreadable; pass an explicit --pr') from None
         if (not isinstance(info, dict) or info.get('number') != number
                 or ((info.get('base') or {}).get('repo') or {}).get('full_name') != repo
                 or info.get('state') not in ('open', 'closed')):

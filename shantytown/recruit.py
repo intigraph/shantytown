@@ -315,7 +315,10 @@ def free_slots(root, policy, live=None, queued=None) -> int:
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    used = [*eph.slot_holders(live), *queued]
+    # A ticket kept for a passing reason wants no slot until it is due. Counting
+    # it let one red repository stop recruitment for all the others.
+    now = time.time()
+    used = [*eph.slot_holders(live), *(t for t in queued if not eph.on_hold(t, now))]
     return min(max(0, policy.max_agents - policy.recruit_reserve) - len(used),
                target(policy) - sum(1 for job in used if not eph.urgent(job)))
 
@@ -324,7 +327,9 @@ def harness_room(root, policy, harness, live=None, queued=None) -> int:
     """This harness's cap minus its live jobs and queued tickets. Caller holds lock()."""
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    used = [r for r in [*eph.slot_holders(live), *queued] if r.get("harness") == harness]
+    now = time.time()
+    used = [r for r in [*eph.slot_holders(live), *(t for t in queued if not eph.on_hold(t, now))]
+            if r.get("harness") == harness]
     return eph.room(used, eph.harness_cap(policy, harness), policy.priority_slots)
 
 

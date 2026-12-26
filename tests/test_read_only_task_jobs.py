@@ -145,7 +145,8 @@ def test_task_start_after_base_or_pr_change(live, monkeypatch, capsys, queued, m
         assert rec.get("read_only", False) is (mode == "read-only")
         assert not rec.get("pr") and not rec.get("preflight_overrides")
         if state == "unknown-ci":
-            assert "base CI UNKNOWN" in err
+            # A read-only job has no change to show green: base CI is not read.
+            assert ("base CI UNKNOWN" in err) is (mode != "read-only")
     else:
         assert not jobs
         assert {"red": "main is red", "merged": "already merged",

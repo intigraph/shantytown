@@ -105,6 +105,7 @@ st agent                      one agent
                               nothing is queued or launched. --list (lost starts first) · --list --stranded [--json] · --stop NAME|TICKET · --retry NAME
                               · --startup-failures (unverified Codex launches, once each)
                               · --report (by the agent) · --reap (tend) · --drain
+                              · --requeue TICKET (a dropped or cancelled ticket, with its text and overrides)
                               · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)
                               · --drain-events FILE (chaski pr-lifecycle events and old/conflicted/red PR triage, idempotent).
                               · --draft-jobs FILE --draft-jobs-forge github|forgejo --draft-jobs-outbox JSONL

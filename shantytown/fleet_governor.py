@@ -886,15 +886,16 @@ class FleetGovernor:
         return balance_mod.balance(self.lane_paces(now, local_agents), band)
 
     def admits_launch(self, harness, local_agents=None, *, administrators=(), target=None):
+        from .ephemeral import PassingText
         if self.errors:
-            return self.fallback()
+            return PassingText(self.fallback())
         lane = self.lane(harness)
         governor = self.governors.get(lane)
         if governor is None:
             return 'account governor unconfigured for ' + harness if self.governors else ''
         verdict = governor.evaluate(persist=False)
         if verdict.frozen or verdict.drains:
-            return ((verdict.alarm or verdict.why or 'account governor holds launches')
+            return PassingText((verdict.alarm or verdict.why or 'account governor holds launches')
                     + '; no account-governor override; --despite-hold covers gaming/quiet-time only')
         rows = [r for r in self.agents
                 if local_agents is None or r['host'] != self.local]

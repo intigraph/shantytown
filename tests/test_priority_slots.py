@@ -335,6 +335,21 @@ def test_a_retry_keeps_the_slot_its_job_held(pool):
 
 # --- who is told that a slot is free ---------------------------------------------
 
+def test_held_p0_leaves_the_reserved_slot_for_another_p0(tmp_path, monkeypatch):
+    monkeypatch.setattr(recruit.time, "time", lambda: NOW)
+    policy = _pol(2, 1)
+    held = _ticket(tmp_path, "it-held", 0, NOW, "a" * 12)
+    with eph.lock(tmp_path):
+        eph.release(tmp_path, held["id"], held="main is red", not_before=NOW + 60)
+    _ticket(tmp_path, "it-ready", 0, NOW, "b" * 12)
+    assert recruit.free_slots(tmp_path, policy) == 1
+    assert recruit.harness_room(tmp_path, policy, "claude") == 1
+    assert _claim(tmp_path, policy) == "it-ready"
+    monkeypatch.setattr(recruit.time, "time", lambda: NOW + 60)
+    assert recruit.free_slots(tmp_path, policy) == 0
+    assert recruit.harness_room(tmp_path, policy, "claude") == 0
+
+
 def test_ordinary_work_never_sees_a_reserved_slot_as_free(tmp_path):
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 10\npriority_slots = 2\n")
     policy = config.load(tmp_path).ephemeral

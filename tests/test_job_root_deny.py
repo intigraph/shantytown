@@ -712,7 +712,7 @@ def test_a_ticket_with_allow_root_the_controller_did_not_grant_is_refused_at_dra
     capsys.readouterr()
     _st(root, "--drain")
     err = capsys.readouterr().err
-    assert (f"{ticket['id']} carries --allow-root, but the controller has no record that "
+    assert (f"{ticket['id']} requests root, but the controller has no record that "
             "the administrator queued it with root") in err
     assert len(launched) == 1 and eph.tickets(root) == []
     assert not any(r.get("allow_root") for r in eph.records(root))
