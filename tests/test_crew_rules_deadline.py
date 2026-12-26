@@ -3,7 +3,6 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import subprocess
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +22,7 @@ def endpoint(tmp_path, monkeypatch):
 
     def start(mode, body=BODY):
         state = SimpleNamespace(started=threading.Event(), finished=threading.Event(),
-                                release=threading.Event(), headers=None)
+                                release=threading.Event(), progress=threading.Event(), headers=None)
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -34,30 +33,29 @@ def endpoint(tmp_path, monkeypatch):
                 state.headers = dict(self.headers)
                 state.started.set()
                 try:
+                    if mode == "stall_headers":
+                        state.release.wait(30)
+                        return
                     if mode == "slow_headers":
-                        header = (b"HTTP/1.0 200 OK\r\nContent-Length: "
-                                  + str(len(body)).encode() + b"\r\n\r\n")
-                        for byte in header:
-                            self.connection.sendall(bytes([byte]))
-                            if state.release.wait(.01):
-                                return
+                        self.wfile.write(b"HTTP/1.0 200 OK\r\nX-Test: ")
                     else:
-                        if mode == "stall_headers":
-                            state.release.wait(2)
                         self.send_response(206 if mode == "partial" else 200)
-                        self.send_header("Content-Length", str(len(body)))
+                        if mode != "slow_body":
+                            self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                     if mode == "stall_body":
-                        state.release.wait(2)
-                    if mode == "slow_body":
-                        for byte in body:
-                            self.wfile.write(bytes([byte]))
+                        state.release.wait(30)
+                        return
+                    if mode.startswith("slow"):
+                        # Keep the header or JSON prefix in progress until
+                        # cancellation, even if the parent is descheduled.
+                        while not state.release.wait(.01):
+                            self.wfile.write(b" ")
                             self.wfile.flush()
-                            if state.release.wait(.01):
-                                return
-                    else:
-                        self.wfile.write(body)
-                        self.wfile.flush()
+                            state.progress.set()
+                        return
+                    self.wfile.write(body)
+                    self.wfile.flush()
                 except OSError:
                     pass  # Expiry closes the child's socket.
                 finally:
@@ -90,22 +88,13 @@ def test_ordinary_response_preserves_attribution_and_json(tmp_path, endpoint):
     assert state.headers["Authorization"] == "Bearer fixture-only"
 
 
-@pytest.mark.parametrize("mode", ["slow_body", "slow_headers"])
-def test_slow_progress_cannot_extend_total_deadline(tmp_path, endpoint, mode):
-    state = endpoint(mode)
-    budget = .2
-    start = time.monotonic()
-    with pytest.raises(TimeoutError):
-        crew_rules.ask(tmp_path, "fixture", {}, timeout=budget)
-    elapsed = time.monotonic() - start
-    assert state.started.is_set(), "the progressing peer was actually contacted"
-    assert elapsed < budget + .45  # Includes process teardown and CI scheduling.
-    print(f"{mode}: deadline={budget:.3f}s; refused after {elapsed:.3f}s")
-
-
-@pytest.mark.parametrize("mode", ["stall_body", "stall_headers"])
-def test_stalled_response_is_bounded_too(tmp_path, endpoint, mode, monkeypatch):
+@pytest.mark.parametrize("mode", ["slow_body", "slow_headers", "stall_body", "stall_headers"])
+def test_slow_progress_cannot_extend_total_deadline(tmp_path, endpoint, mode, monkeypatch):
     from shantytown import _deadline_http
+    # Give the socket a generous timeout but leave only .2s of the total
+    # budget after launch. This also catches restarting the budget at wait.
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(_deadline_http, "time", SimpleNamespace(monotonic=lambda: clock.now))
     original = _deadline_http.subprocess.Popen
     children = []
     timeouts = []
@@ -114,6 +103,7 @@ def test_stalled_response_is_bounded_too(tmp_path, endpoint, mode, monkeypatch):
     def spawn(*args, **kwargs):
         child = original(*args, **kwargs)
         children.append(child)
+        clock.now = 19.8
         communicate = child.communicate
         kill = child.kill
 
@@ -121,7 +111,14 @@ def test_stalled_response_is_bounded_too(tmp_path, endpoint, mode, monkeypatch):
             timeout = kwargs.get("timeout")
             timeouts.append(timeout)
             if len(timeouts) == 1:
-                assert timeout is not None and 0 < timeout <= .2
+                assert timeout == pytest.approx(.2)
+                # Start the real HTTP exchange before counting down the wait.
+                child.stdin.write(kwargs.pop("input"))
+                child.stdin.close()
+                child.stdin = None
+                assert state.started.wait(20)
+                if mode.startswith("slow"):
+                    assert state.progress.wait(20)
             else:
                 assert kills, "cleanup must kill before draining the pipes"
                 kwargs["timeout"] = 5
@@ -136,10 +133,11 @@ def test_stalled_response_is_bounded_too(tmp_path, endpoint, mode, monkeypatch):
         return child
 
     monkeypatch.setattr(_deadline_http.subprocess, "Popen", spawn)
-    endpoint(mode)
+    state = endpoint(mode)
     try:
         with pytest.raises(TimeoutError):
-            crew_rules.ask(tmp_path, "fixture", {}, timeout=.2)
+            crew_rules.ask(tmp_path, "fixture", {}, timeout=20)
+        assert len(children) == 1 and children[0].returncode is not None
     finally:
         for child in children:
             if child.poll() is None:
@@ -147,33 +145,14 @@ def test_stalled_response_is_bounded_too(tmp_path, endpoint, mode, monkeypatch):
                 child.wait(timeout=5)
     assert kills == [children[0].pid]
     # Inspect the blocking wait's budget rather than runner scheduling latency.
-    assert 0 < timeouts[0] <= .2
+    assert timeouts[0] == pytest.approx(.2)
     assert timeouts[1:] == [None]
-    assert len(children) == 1 and children[0].returncode is not None
 
 
 def test_response_cap_survives_transport_change(tmp_path, endpoint):
     endpoint("ordinary", b"x" * (crew_rules.MAX_BYTES + 2))
     with pytest.raises(ValueError, match="byte cap"):
         crew_rules.ask(tmp_path, "fixture", {}, timeout=2)
-
-
-def test_expired_network_child_is_already_reaped(tmp_path, endpoint, monkeypatch):
-    from shantytown import _deadline_http
-    original = _deadline_http.subprocess.Popen
-    children = []
-
-    def spawn(*args, **kwargs):
-        child = original(*args, **kwargs)
-        children.append(child)
-        return child
-
-    monkeypatch.setattr(_deadline_http.subprocess, "Popen", spawn)
-    endpoint("stall_body")
-    with pytest.raises(TimeoutError):
-        crew_rules.ask(tmp_path, "fixture", {}, timeout=.2)
-    assert len(children) == 1
-    assert children[0].returncode is not None
 
 
 def test_credentials_and_url_use_private_stdin_not_arguments(monkeypatch):

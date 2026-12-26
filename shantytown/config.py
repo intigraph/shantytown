@@ -174,6 +174,8 @@ class Ephemeral:
     # `<word>-<6 hex>` for every kind of job. Off until every reader of job names,
     # also outside st, knows that shape. Off again is the way back.
     plain_names: bool = field(default=False, kw_only=True)
+    legacy_job_wakes: bool = field(default=False, kw_only=True)
+    paused_agents: tuple[str, ...] = field(default=(), kw_only=True)
     # An explicitly configured class-default value must still beat a pack default.
     declared_bounds: tuple = field(default=(), kw_only=True)
     lifetime_minutes: int = 60
@@ -190,6 +192,7 @@ class Ephemeral:
     unattended: bool | None = None
     require_verified_identity: bool = False
     task_publish_first: bool = True
+    board_binding: bool = False
     publication_items: dict = field(default_factory=dict)
     # The pool drain recruiting task jobs from ranked ready work when a slot
     # frees (shantytown/recruit.py). Off by default: on by default it was a
@@ -256,6 +259,9 @@ class Ephemeral:
     # queue and still waited until some ordinary job ended. Inside max_agents, so the
     # host never runs more jobs for it (ephemeral.reserved_slots). 0 = off.
     priority_slots: int = 0
+    # An ended start ticket that nothing replaced is STRANDED only after this long, so
+    # a replacement still on its way is not reported (shantytown/stranded_starts.py).
+    stranded_grace_minutes: int = 30
     # aegis-xa6w: free-space floor, in GB, on the filesystem worktrees land on
     # (shantytown/disk.py). Below it a spawn queues and the drain holds; tend
     # drains once space returns. 0 = off. disk_path overrides the watched path
@@ -277,6 +283,12 @@ class Ephemeral:
     # Claude Code's scratch folder of an ended job (shantytown/job_scratch.py):
     # off, list (report only) or remove.
     scratch_reap: str = "off"
+    scratch_parent: str = ""
+    scratch_jobs: int | str = 0
+    scratch_min_free_gb: int = 0
+    # Added to an item when its task job ends with `part`, so that a merge does not
+    # close it (shantytown/job_item_status.py). Empty = st changes no label.
+    part_label: str = ""
     # CPUWeight on each job's pane scope (systemd default 100), so crew and desktop
     # sessions win when the host is busy. 0 = leave the scope alone.
     cpu_weight: int = 0
@@ -1897,16 +1909,17 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "board_binding", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
-                   "max_agents_by_harness", "track_shares", "queue_ttl_minutes", "queue_age_limit_hours", "priority_slots",
+                   "max_agents_by_harness", "track_shares", "queue_ttl_minutes", "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
                    "disk_floor_gb", "disk_path", "tool_cache_margin_gb", "test_workers",
-                   "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
-                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "spawn_roles", "ssh_gates"}
+                   "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap",
+                   "scratch_parent", "scratch_jobs", "scratch_min_free_gb", "part_label", "cpu_weight", "build_root", "build_idle_minutes",
+                   "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "legacy_job_wakes", "paused_agents", "spawn_roles", "ssh_gates"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
 
@@ -1944,6 +1957,9 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     if type(publish_first) is not bool:
         raise ConfigError(f'{path}: ephemeral.task_publish_first must be true or false')
     values['task_publish_first'] = publish_first
+    if type(tbl.get('board_binding', False)) is not bool:
+        raise ConfigError(f'{path}: ephemeral.board_binding must be true or false')
+    values['board_binding'] = tbl.get('board_binding', False)
     if 'publication_items' in tbl:
         from . import publication_binding
         try:
@@ -2004,13 +2020,13 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         values['forge_review_token_ref'] = review_ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "queue_age_limit_hours",
-                "priority_slots", "disk_floor_gb", "tool_cache_margin_gb",
+                "priority_slots", "stranded_grace_minutes", "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb",
                 "test_workers", "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
-                             "queue_age_limit_hours", "priority_slots",
-                             "disk_floor_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight",
+                             "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
+                             "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight",
                              "lifetime_minutes",
                              "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:
@@ -2021,10 +2037,23 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f"{path}: ephemeral.priority_slots must be below max_agents "
                           f"({values['max_agents']}), or ordinary work never runs; "
                           f"got {values['priority_slots']}")
+    parent = tbl.get("scratch_parent", "")
+    if not isinstance(parent, str):
+        raise ConfigError(f"{path}: ephemeral.scratch_parent must be a string")
+    values["scratch_parent"] = parent
+    jobs = tbl.get("scratch_jobs", 0)
+    if jobs not in ("", "all") and (type(jobs) is not int or jobs < 0):
+        raise ConfigError(f"{path}: ephemeral.scratch_jobs must be empty, all or a nonnegative integer")
+    values["scratch_jobs"] = jobs or 0
     values["scratch_reap"] = tbl.get("scratch_reap", Ephemeral.scratch_reap)
     if values["scratch_reap"] not in ("off", "list", "remove"):
         raise ConfigError(f"{path}: ephemeral.scratch_reap must be off, list or remove, "
                           f"got {values['scratch_reap']!r}")
+    part_label = values["part_label"] = tbl.get("part_label", Ephemeral.part_label)
+    # A comma would make two labels in the trackers that take a comma list.
+    if (not isinstance(part_label, str) or len(part_label) > 100 or part_label != part_label.strip()
+            or any(c in part_label for c in ",\r\n\0")):
+        raise ConfigError(f"{path}: ephemeral.part_label must be one label or empty")
     if values["cpu_weight"] > 10000:
         raise ConfigError(f"{path}: ephemeral.cpu_weight must be at most 10000")
     if "foreground_signal" in tbl:
@@ -2042,6 +2071,16 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f"{path}: ephemeral.names must be a list of unique names "
                           "matching [a-z][a-z0-9]{1,15}")
     values["names"] = tuple(names)
+    legacy = tbl.get("legacy_job_wakes", False)
+    if not isinstance(legacy, bool):
+        raise ConfigError(f"{path}: ephemeral.legacy_job_wakes must be true or false")
+    values["legacy_job_wakes"] = legacy
+    paused = tbl.get("paused_agents", [])
+    if (not isinstance(paused, list)
+            or any(not isinstance(n, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", n)
+                   for n in paused)):
+        raise ConfigError(f"{path}: ephemeral.paused_agents must be a list of agent names")
+    values["paused_agents"] = tuple(paused)
     plain = tbl.get("plain_names", False)
     if not isinstance(plain, bool):
         raise ConfigError(f"{path}: ephemeral.plain_names must be true or false")

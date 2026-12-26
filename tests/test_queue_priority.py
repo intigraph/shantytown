@@ -554,6 +554,23 @@ def test_the_list_shows_how_many_tickets_run_on_p0(board, capsys):
     assert (ticket["priority"], ticket["item_priority"]) == (0, 0)
 
 
+def test_newer_listing_wins_during_blocker_resolution(tmp_path, monkeypatch):
+    monkeypatch.setattr(eph, "kick_drain", lambda root: True)
+    _ticket(tmp_path, "it-1", 2, NOW, "a" * 12)
+    log = []
+
+    def dependencies(ids):
+        cli._board_listed(tmp_path, [_row("it-1", 0)], NOW + 2, log.append)
+        return []
+
+    tracker = types.SimpleNamespace(board_dependencies=dependencies)
+    old = _row("it-1", 1, labels=["directive"], dependency_count=1)
+    cli._board_listed(tmp_path, [old], NOW + 1, log.append, tracker=tracker)
+    assert not log
+    assert lost_starts._board(tmp_path, [])[1]["it-1"]["priority"] == 0
+    assert _order(tmp_path) == [("it-1", 0)]
+
+
 def test_late_listing_cannot_replace_fallback_or_newer_claim(board):
     cli._board_listed(board.root, [_row("it-1", 2)], NOW, pytest.fail)
     cli._board_listed(board.root, [_row("it-1", 3)], NOW - 1, pytest.fail)

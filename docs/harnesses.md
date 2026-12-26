@@ -314,7 +314,11 @@ so direct `sd` calls and child tools declare the same actor as `st` writes.
 This declaration does not authenticate the agent or change signing policy.
 Existing sessions receive it on their next normal launch.
 
-When `[env] SHANTY_REMOTE_CONTROL = "true"`, the Codex harness first starts the
+[Ephemeral jobs](ephemeral-agents.md#the-session-process) ignore
+`SHANTY_REMOTE_CONTROL` for both Claude and Codex. Codex jobs skip the managed
+package check and apply the job sandbox directly to the local process.
+
+For crew with `[env] SHANTY_REMOTE_CONTROL = "true"`, Codex first starts the
 managed standalone app-server daemon idempotently, then attaches the TUI only
 when `remote-control start --json` reports `status: connected`, `timedOut: false`,
 and exits successfully. Startup checks retry every half second for at most 20

@@ -381,6 +381,10 @@ def prepare_settings(root, card, base):
     elif card.harness == "codex":
         data = tomllib.loads(source)
         data["mcp_servers"] = filter_servers(data.get("mcp_servers", {}), spec)
+        # Filtering reinstates the bound definitions in manifest form, undoing
+        # provisioning’s headers conversion just before Codex reads the file.
+        from .provision import _codex_servers
+        data["mcp_servers"].update(_codex_servers(spec.get("server_defs", {})))
         for name, tools in spec["mcp_tools"].items():
             data["mcp_servers"][name] = dict(data["mcp_servers"][name], enabled_tools=tools)
         body = codex.dumps(data)

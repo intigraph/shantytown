@@ -266,4 +266,3 @@ def lines(root, now: float) -> list[str]:
     if state.get("missing"):
         line += "; not found, so their last number counts: " + ", ".join(state["missing"][:5])
     return [line]
-

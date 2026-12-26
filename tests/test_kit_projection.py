@@ -28,6 +28,7 @@ def projected(tmp_path, monkeypatch):
     return world, card, store
 
 
+@pytest.mark.usefixtures("dead_forge_transport")
 def test_untracked_projection_passes_preflight_and_validation(projected):
     world, card, store = projected
     assert world.git('ls-files').decode().splitlines() == ['source.py']
@@ -50,6 +51,7 @@ def test_extra_or_changed_projection_refuses(projected, name):
     assert not world.writes
 
 
+@pytest.mark.usefixtures("dead_forge_transport")
 def test_projection_records_arbitrary_emitted_path_and_symlink(tmp_path):
     world = World(tmp_path)
     @record
@@ -81,6 +83,7 @@ def test_invalid_receipt_fails_closed(projected, tmp_path, kind):
         world.create()
 
 
+@pytest.mark.usefixtures("dead_forge_transport")
 def test_hook_ledger_remains_runtime_scratch(projected):
     world, _, _ = projected
     ledger = world.root / '.bobbin/metrics.jsonl'

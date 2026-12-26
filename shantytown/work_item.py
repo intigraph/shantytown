@@ -198,6 +198,13 @@ def _writer(tracker):
 
 def command(args, tracker):
     result = _command(args, tracker)
+    if not getattr(args, 'dry_run', False) and args.item_action == 'close':
+        from . import entities_used
+        # The exporter reads the stored close reason with the report parser;
+        # warn the closer now, never refuse, as the report path does.
+        if warned := entities_used.warning(entities_used.parse(result["fields"]["close_reason"]),
+                                           "close reason"):
+            print(warned, file=sys.stderr, flush=True)
     if (not getattr(args, 'dry_run', False)
             and args.item_action in ('comment', 'close')):
         from .action_handoffs import observe

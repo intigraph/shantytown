@@ -358,10 +358,11 @@ def test_not_found_refuses_to_conclude_nonexistence(tmp_path):
     assert "absence in ONE store" in msg
 
 
-def test_the_beads_tracker_lookup_carries_the_boundary(tmp_path):
+def test_the_beads_tracker_lookup_carries_the_boundary(tmp_path, monkeypatch):
     """Wired where it is actually hit: BeadsTracker.get's LookupError."""
     from shantytown.beads import BeadsTracker
 
+    monkeypatch.setenv("HOME", str(tmp_path))       # a miss lists the stores under it
     repo = _store(tmp_path / "rig")
     trk = BeadsTracker(repo=str(repo))
     trk._bd = lambda *a: type("R", (), {"returncode": 1, "stderr": "issue not found",
