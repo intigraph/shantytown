@@ -61,6 +61,12 @@ class CreateRefused(RuntimeError):
     """Seeds refused create with exit 5; no new item was written."""
 
 
+class BlockerCommandError(RuntimeError):
+    def __init__(self, returncode):
+        self.returncode = returncode
+        super().__init__(f"selected Seeds blocker operation UNKNOWN (exit {returncode})")
+
+
 class StoreUnproven(RuntimeError):
     """sd could not be shown to read the configured store."""
 
@@ -981,7 +987,7 @@ class SdTracker(BrTracker):
     def _blocker_result(self, *args):
         result = self._bd("blockers", *args, "--json")
         if result.returncode:
-            raise RuntimeError("selected Seeds blocker operation UNKNOWN")
+            raise BlockerCommandError(result.returncode)
         value = json.loads(result.stdout)
         if not isinstance(value,dict):
             raise ValueError("invalid blocker response")
