@@ -31,6 +31,7 @@ def test_review_rules_are_bound_to_the_exact_pr_and_worktree(tmp_path):
         "Bash(gh pr view 7 --repo o/n:*)", "Bash(gh pr checks 7 --repo o/n:*)",
         "Bash(gh pr diff 7 --repo o/n:*)",
         "Bash(st agent spawn --read pr-delta:*)", "Bash(st agent spawn --read pr-status)",
+        "Bash(st agent spawn --read ci-runs:*)",
         "Bash(st agent stats --begin-task it-1)",
         "Bash(st agent spawn --report:*)"]
 
@@ -39,6 +40,8 @@ def test_no_write_or_unbound_read_channel_is_allowed(tmp_path):
     """Ian's findings: git --output writes files; bare Read + a comment exfiltrates."""
     perms = _perms(tmp_path)
     joined = " ".join(perms["allow"])
+    for kind in ("ci-log", "ci-run", "commit"):
+        assert f"Bash(st agent spawn --read {kind}:*)" not in perms["allow"]
     assert "git" not in joined
     assert "gh pr comment" not in joined
     for wide in ("Read", "Grep", "Glob", "Bash", "Bash(gh:*)"):
