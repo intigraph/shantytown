@@ -393,6 +393,9 @@ class FilesTracker:
             notes = (d.get("notes") or "").rstrip()
             d["notes"] = (merge_deferral_notes(notes, reason)[0]
                           if MARKER_PREFIX.search(reason) else f"{notes}\n{reason}".strip())
+        added, removed = (tuple(fields.pop(verb + "_labels", ())) for verb in ("add", "remove"))
+        if added or removed:
+            d["labels"] = [v for v in d.get("labels") or [] if v not in {*added, *removed}] + list(added)
         d.update({k: v for k, v in fields.items() if v is not None})
         if comment is not None:
             d.setdefault('comments', []).append(dict(text=comment))

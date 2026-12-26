@@ -371,6 +371,201 @@ def test_a_statement_needs_what_is_missing_and_a_known_word():
             jis.statement(*bad)
 
 
+# --- the label of unfinished work ---------------------------------------------
+
+LABEL = "work-left"
+PARTLY = {"outcome": "part", "missing": "the second host"}
+OTHER = "eph-task-0000bb"
+
+
+@pytest.fixture
+def labelled(tmp_path, board):
+    (tmp_path / "shantytown.toml").write_text(f'[ephemeral]\npart_label = "{LABEL}"\n')
+    put(board, labels=["lane:x"])
+    return board
+
+
+def job(root, board, name=NAME, verdict="done", cause="report", **kw):
+    """One whole job on the item; returns the item's labels after it."""
+    launch(root, name=name)
+    assert attempt(root, board, name) == ""
+    end(root, verdict, cause, name=name, **kw)
+    assert attempt(root, board, name) == ""
+    return row(board).get("labels")
+
+
+def test_part_adds_the_label_in_the_one_settling_write(tmp_path, labelled, monkeypatch):
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    end(tmp_path, said=PARTLY)
+    writes, real = [], FilesTracker.update
+    monkeypatch.setattr(FilesTracker, "update", lambda self, i, **f: writes.append(f) or real(self, i, **f))
+    assert attempt(tmp_path, labelled) == ""
+    write, = writes
+    assert write["add_labels"] == [LABEL] and write["status"] == "open" and write["transition_comment"]
+    assert row(labelled)["labels"] == ["lane:x", LABEL]
+    assert last(labelled).splitlines()[0] == "Not finished: the second host"
+
+
+@pytest.mark.parametrize("said, extra, status", [
+    (WAITS, PUBLISHED, "in_review"),
+    (COMPLETES, {}, "closed"),
+    # Its comment promises that the merge of the later pull request closes the item.
+    (COMPLETES, {"end_publication": BRANCH}, "open"),
+])
+def test_a_later_job_that_finishes_takes_the_label_off(tmp_path, labelled, said, extra, status):
+    assert job(tmp_path, labelled, said=PARTLY) == ["lane:x", LABEL]
+    # The later job may run on another host: only the item can say who set the label.
+    (eph.ledger_dir(tmp_path) / f"{NAME}.json").unlink()
+    assert job(tmp_path, labelled, OTHER, said=said, **extra) == ["lane:x"]
+    assert row(labelled)["status"] == status
+
+
+@pytest.mark.parametrize("said, extra", [(WAITS, PUBLISHED), (COMPLETES, {})])
+def test_a_label_that_a_person_set_stays(tmp_path, labelled, said, extra):
+    labelled.update("it-1", labels=[LABEL])
+    assert job(tmp_path, labelled, said=PARTLY) == [LABEL]          # st added nothing
+    assert job(tmp_path, labelled, OTHER, said=said, **extra) == [LABEL]
+
+
+def test_a_label_that_a_person_set_after_st_took_its_own_off_stays(tmp_path, labelled):
+    job(tmp_path, labelled, said=PARTLY)
+    assert job(tmp_path, labelled, OTHER, said=WAITS, **PUBLISHED) == ["lane:x"]
+    labelled.update("it-1", labels=[LABEL])
+    assert job(tmp_path, labelled, "eph-task-0000cc", said=WAITS, **PUBLISHED) == [LABEL]
+
+
+def test_a_comment_that_only_quotes_st_does_not_make_the_label_its_own(tmp_path, labelled):
+    job(tmp_path, labelled, said=PARTLY)
+    quote = "> " + last(labelled) + "\nI set it myself."
+    put(labelled, "it-1", labels=[LABEL], comments=[{"text": quote}])
+    assert job(tmp_path, labelled, OTHER, said=WAITS, **PUBLISHED) == [LABEL]
+
+
+def test_two_unfinished_jobs_keep_one_label_that_st_can_still_take_off(tmp_path, labelled):
+    job(tmp_path, labelled, said=PARTLY)
+    assert job(tmp_path, labelled, OTHER, said=PARTLY) == ["lane:x", LABEL]
+    assert job(tmp_path, labelled, "eph-task-0000cc", said=COMPLETES) == ["lane:x"]
+
+
+@pytest.mark.parametrize("verdict, cause, said", [
+    ("done", "report", None), ("blocked", "report", None), ("failed", "died", None),
+    # Not the job's word that something is missing, only a ledger that does not agree.
+    ("blocked", "report", COMPLETES), ("done", "report", WAITS),
+])
+def test_an_ending_without_the_word_part_changes_no_label(tmp_path, labelled, verdict, cause, said):
+    assert job(tmp_path, labelled, verdict=verdict, cause=cause, said=said) == ["lane:x"]
+    job(tmp_path, labelled, OTHER, said=PARTLY)
+    assert job(tmp_path, labelled, "eph-task-0000cc", verdict, cause, said=said) == ["lane:x", LABEL]
+
+
+def test_a_completes_that_may_not_close_keeps_the_label(tmp_path, labelled):
+    job(tmp_path, labelled, said=PARTLY)
+    put(labelled, "it-2", parent="it-1")
+    assert job(tmp_path, labelled, OTHER, said=COMPLETES) == ["lane:x", LABEL]
+    assert "1 open child item" in last(labelled)
+
+
+def test_sts_own_label_does_not_hold_the_item_against_the_job_that_finishes(tmp_path, labelled):
+    (tmp_path / "shantytown.toml").write_text('[ephemeral]\npart_label = "hold"\n')
+    assert job(tmp_path, labelled, said=PARTLY) == ["lane:x", "hold"]
+    assert job(tmp_path, labelled, OTHER, said=COMPLETES) == ["lane:x"]
+    assert row(labelled)["status"] == "closed"
+
+
+def test_a_refused_label_write_changes_nothing_is_listed_and_retried(tmp_path, labelled, monkeypatch):
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    end(tmp_path, said=PARTLY)
+    real, before = FilesTracker.update, row(labelled)
+
+    def update(self, item_id, **fields):
+        if fields.get("add_labels"):
+            raise RuntimeError("label refused")
+        return real(self, item_id, **fields)
+
+    with monkeypatch.context() as refused:
+        refused.setattr(FilesTracker, "update", update)
+        assert "label refused" in attempt(tmp_path, labelled)
+    assert row(labelled) == before
+    shown = "\n".join(eph.render(eph.records(tmp_path), NOW + 200))
+    assert "item status of it-1 NOT written (final status): RuntimeError: label refused" in shown
+    assert jis.retry(tmp_path, lambda: labelled, now=NOW + 1000) == []
+    assert (row(labelled)["status"], row(labelled)["labels"]) == ("open", ["lane:x", LABEL])
+    assert "NOT written" not in "\n".join(eph.render(eph.records(tmp_path), NOW + 200))
+
+
+def test_a_label_write_without_an_answer_is_read_back_not_repeated(tmp_path, labelled, monkeypatch):
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    end(tmp_path, said=PARTLY)
+    real = FilesTracker.update
+
+    def update(self, item_id, **fields):
+        real(self, item_id, **fields)
+        raise subprocess.TimeoutExpired(["sd"], 15)
+
+    with monkeypatch.context() as lost:
+        lost.setattr(FilesTracker, "update", update)
+        assert "NOT written" in attempt(tmp_path, labelled)
+    landed = row(labelled)
+    assert attempt(tmp_path, labelled) == "" and row(labelled) == landed
+    assert landed["labels"] == ["lane:x", LABEL]
+
+
+@pytest.mark.parametrize("toml", ["", '[ephemeral]\npart_label = ""\n'])
+def test_without_the_key_no_label_changes_and_the_comment_is_as_before(tmp_path, labelled, toml):
+    job(tmp_path, labelled, said=PARTLY)                    # while the key was set
+    (tmp_path / "shantytown.toml").write_text(toml)
+    assert job(tmp_path, labelled, OTHER, said=COMPLETES) == ["lane:x", LABEL]
+    put(labelled, "it-3")
+    launch(tmp_path, name="eph-task-0000cc", item="it-3")
+    attempt(tmp_path, labelled, "eph-task-0000cc")
+    end(tmp_path, name="eph-task-0000cc", said=PARTLY)
+    attempt(tmp_path, labelled, "eph-task-0000cc")
+    assert "labels" not in row(labelled, "it-3")
+    assert last(labelled, "it-3") == ("Not finished: the second host\n"
+                                      + jis.marker(eph.read(tmp_path, "eph-task-0000cc")))
+
+
+@pytest.mark.parametrize("said, extra", [(PARTLY, {}), (WAITS, {"pr": 7})])
+def test_an_item_without_the_jobs_claim_keeps_its_labels(tmp_path, labelled, said, extra):
+    job(tmp_path, labelled, OTHER, said=PARTLY)
+    if said is PARTLY:
+        labelled.update("it-1", labels=["lane:x"])
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    labelled.update("it-1", assignee="lea")
+    unchanged(tmp_path, labelled, said=said, **extra)       # compares every other field
+
+
+def test_the_label_key_is_off_by_default_and_must_be_one_label(tmp_path):
+    def parse(table):
+        return config._ephemeral(tmp_path / "c.toml", table).part_label
+    assert parse({}) == "" and parse({"part_label": ""}) == "" and parse({"part_label": LABEL}) == LABEL
+    for bad in (1, None, "a,b", " a", "a\nb", "x" * 101):
+        with pytest.raises(config.ConfigError, match="part_label"):
+            parse({"part_label": bad})
+
+
+def test_seeds_sends_the_label_with_the_status_and_the_comment():
+    calls = []
+
+    class Fake(SdTracker):
+        def __init__(self):
+            self.quipu = None
+
+        def _bd_for(self, item, *args):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+    Fake().job_status("it-1", revision=3, comment="c", status="open", add_labels=["a"], remove_labels=["b"])
+    args, = calls
+    assert {"--status=open", "--if-revision=3", "--transition-comment=c",
+            "--add-label=a", "--remove-label=b"} <= set(args)
+    assert not any("labels" in arg for arg in args)
+
+
 # --- (c) never closed ---------------------------------------------------------
 
 @pytest.mark.parametrize("fields, why", [

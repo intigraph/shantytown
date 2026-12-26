@@ -857,7 +857,25 @@ read, nothing changes, and `--list` shows it as `UNKNOWN` until a retry can read
 
 An item that was in review before the job is still in review after unfinished work,
 and the merge of its earlier pull request can still close it. Move it by hand if
-that merge no longer completes it.
+that merge no longer completes it, or set `part_label`.
+
+**A label keeps unfinished work open.** What closes an item on a merge reads its
+labels, not its comments. Set `[ephemeral] part_label` to a label that your merge
+consumer leaves open, for example `post-merge-acceptance`. The default is empty, and
+st then changes no label.
+
+- `--item-outcome part` adds the label, in the same write as the status and the
+  comment. An ending without the word `part` adds none: no statement, `blocked`
+  without a statement, or a job that died.
+- A later job that ends with `completes` or `waits-for-merge` takes the label off,
+  also when all it published is a pushed branch. It stays on when st does not
+  accept that statement, for example because the item has an open child.
+- st takes off only a label that it added. The comment of that write says so, and
+  st reads it back from the item, so the later job can run on another host. A label that a person or another tool set stays. One case st
+  cannot see: a person takes st's label off and later sets the same label again.
+- A refused write leaves label, status and comment as they were. It stays in
+  `--list` and is retried, like every write below.
+- After a change of `part_label`, st no longer takes off the label with the old name.
 
 st checks the statement against its own ledger. `completes` with a known pull
 request becomes `waits-for-merge`, unless the verdict is `merged`.
@@ -2528,6 +2546,7 @@ queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays q
 queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, pauses not counted; 0 = never
 priority_slots = 0          # the last N of max_agents take only P0 jobs; must be below max_agents; 0 = off
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
+part_label = ""             # label for an item whose job ended with `part`, so a merge leaves it open; "" = off
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`
 disk_path = ""              # absolute path to watch; "" = worktree storage root, else the st root

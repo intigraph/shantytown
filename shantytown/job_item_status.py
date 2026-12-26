@@ -18,6 +18,12 @@ The item changes only while it carries this job's own claim, read from the item 
 not from the ledger. A job once closed an item that a person had taken over during
 the run, and a claim that never landed looked like nobody had taken it. Whoever
 else has the item, the job writes its result as a comment and changes nothing.
+
+A merge closed items whose own job had said that something was missing: the word was
+only in a comment, and what closes an item on a merge reads labels. With `part_label`
+set, `part` also adds that label. The comment of the same write says that st added
+it, and only such a label is st's to take off again. The item holds that fact and not
+the ledger, because the job that finishes the work may run on another host.
 """
 from __future__ import annotations
 
@@ -28,7 +34,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-from . import ephemeral as eph
+from . import config, ephemeral as eph
 from .item_status import REVIEW_WAITS
 
 COMPLETES, WAITS, PART = "completes", "waits-for-merge", "part"
@@ -52,6 +58,7 @@ SETTLE_GRACE_S = 300
 #: Verdicts that say the work itself succeeded; every other ending is `part`.
 SUCCEEDED = ("done", "merged")
 _PR_REF = re.compile(r"https?://\S+/pulls?/\d+/?|[\w.-]+/[\w.-]+#\d+")
+_MARKER = re.compile(r"Written by st when task job \S+ ended \(\S+\)\.")     # marker()
 _HOLD_LABELS = {"hold", "do-not-merge"}
 _DECISION = re.compile(r"(^|[^a-z])(decision|signature)([^a-z]|$)")
 
@@ -243,10 +250,31 @@ def marker(rec) -> str:
     return f"Written by st when task job {rec['name']} ended ({rec['result']['verdict']})."
 
 
-def decide(rec, row, *, heir="", busy=False):
+def _label_line(verb, label):
+    return f"st {verb} the label {label}."
+
+
+def own_label(row, label) -> bool:
+    """Whether the item carries `label` because st added it, by st's newest comment on it.
+
+    A person who takes st's label off and sets it again by hand is not seen here."""
+    from .ask_visibility import label_names
+    if not label or label not in label_names(row.get("labels")):
+        return False
+    added, removed = _label_line("added", label), _label_line("removed", label)
+    for comment in reversed(row.get("comments") or ()):
+        lines = str(comment.get("text") or "").splitlines() if isinstance(comment, dict) else []
+        if lines and _MARKER.fullmatch(lines[-1]) and (added in lines or removed in lines):
+            return added in lines
+    return False
+
+
+def decide(rec, row, *, heir="", busy=False, label=""):
     """The one write that settles this item, or None when there is nothing to write.
 
-    `busy`: another task job works on it. `heir`: the one that takes the claim over."""
+    `busy`: another task job works on it. `heir`: the one that takes the claim over.
+    `label`: what marks an item whose job said `part`; empty changes no label."""
+    from .ask_visibility import label_names
     status, assignee = row["status"], row.get("assignee") or ""
     mine = assignee == rec["name"]
     fields = {"assignee": heir or previous_owner(rec)} if mine else {}
@@ -255,6 +283,10 @@ def decide(rec, row, *, heir="", busy=False):
     outcome, missing = stated(rec)
     children, ref = (), pull_request(rec)
     first = f"Not finished: {missing}"
+    # The job's own word only: an ending without one never said that work is missing.
+    said_part = (rec["result"]["cause"] == "report"
+                 and (rec.get("item_statement") or {}).get("outcome") == PART)
+    finished, own = outcome != PART, own_label(row, label)
     if outcome == UNMERGED:
         outcome, first = PART, missing
     if not mine:
@@ -267,13 +299,15 @@ def decide(rec, row, *, heir="", busy=False):
         first += f"\nItem not changed: {f'{assignee} has it' if assignee else 'it does not carry the claim of this job'}."
         return dict(comment=_comment(rec, first, ref), children=())
     if outcome != PART:
-        why, children = never_close(row)
+        # st's own label must not hold the item against the job that finishes the work.
+        why, children = never_close(
+            dict(row, labels=sorted(label_names(row.get("labels")) - {label})) if own else row)
         if not why and busy:
             why = "another task job is still working on it"
         if why:
             # In review would close it on merge, so a merge cannot be promised either.
             first = f"Not closed: {why}." + (f" The work waits in {ref}." if outcome == WAITS else "")
-            outcome = PART
+            outcome, finished = PART, False
     if outcome == COMPLETES:
         fields["status"], first = "closed", "Completed: the job states that every done-line is met."
     elif outcome == WAITS:
@@ -286,16 +320,23 @@ def decide(rec, row, *, heir="", busy=False):
         fields["status"] = before(rec)["status"]
     if fields.get("status") == status:
         fields.pop("status")
-    return dict(fields, comment=_comment(rec, first, ref), children=children)
+    note = ""
+    if label and said_part and label not in label_names(row.get("labels")):
+        fields["add_labels"], note = [label], _label_line("added", label)
+    elif own and finished:
+        fields["remove_labels"], note = [label], _label_line("removed", label)
+    return dict(fields, comment=_comment(rec, first, ref, note), children=children)
 
 
-def _comment(rec, first, ref):
+def _comment(rec, first, ref, note=""):
     body = [first]
     if ref and ref not in first:
         body.append(f"Pull request: {ref}")
     evidence = (rec.get("report_evidence") or {}).get("item")
     if evidence:
         body.append(f"Evidence: {evidence}")
+    if note:
+        body.append(note)
     return "\n".join([*body, marker(rec)])
 
 
@@ -435,7 +476,9 @@ def _settle(root, rec, tracker):
         # The comment commits with the change, so it proves an unanswered write.
         return "done", f"status {row['status']}"
     others = _others(root, rec)
-    change = decide(rec, row, heir=_heir(others), busy=bool(others))
+    # Read here and not at the launch: a retry must use the label that is set now.
+    label = config.load(root).ephemeral.part_label
+    change = decide(rec, row, heir=_heir(others), busy=bool(others), label=label)
     if change is None:
         return "left", f"status {row['status']} kept"
     children, comment = change.pop("children", ()), change.pop("comment")

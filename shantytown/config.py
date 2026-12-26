@@ -275,6 +275,9 @@ class Ephemeral:
     # Claude Code's scratch folder of an ended job (shantytown/job_scratch.py):
     # off, list (report only) or remove.
     scratch_reap: str = "off"
+    # Added to an item when its task job ends with `part`, so that a merge does not
+    # close it (shantytown/job_item_status.py). Empty = st changes no label.
+    part_label: str = ""
     # CPUWeight on each job's pane scope (systemd default 100), so crew and desktop
     # sessions win when the host is busy. 0 = leave the scope alone.
     cpu_weight: int = 0
@@ -1903,7 +1906,7 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes", "queue_age_limit_hours", "priority_slots",
                    "disk_floor_gb", "disk_path", "tool_cache_margin_gb", "test_workers",
-                   "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
+                   "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "part_label", "cpu_weight", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "spawn_roles"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
@@ -2023,6 +2026,11 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     if values["scratch_reap"] not in ("off", "list", "remove"):
         raise ConfigError(f"{path}: ephemeral.scratch_reap must be off, list or remove, "
                           f"got {values['scratch_reap']!r}")
+    part_label = values["part_label"] = tbl.get("part_label", Ephemeral.part_label)
+    # A comma would make two labels in the trackers that take a comma list.
+    if (not isinstance(part_label, str) or len(part_label) > 100 or part_label != part_label.strip()
+            or any(c in part_label for c in ",\r\n\0")):
+        raise ConfigError(f"{path}: ephemeral.part_label must be one label or empty")
     if values["cpu_weight"] > 10000:
         raise ConfigError(f"{path}: ephemeral.cpu_weight must be at most 10000")
     if "foreground_signal" in tbl:
