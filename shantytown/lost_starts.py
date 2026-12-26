@@ -262,6 +262,11 @@ def save_board(root, rows, *, now=None, tracker=None) -> None:
     # closures when we see the reopening, even if no exact reads are due.
     path = directory(root) / "item-reads.json"
     with _item_cache_lock(root):
+        # Concurrent tend sweeps can finish in reverse order. A late copy
+        # would regress the fallback priority used by a new spawn.
+        previous, _ = _board(root, [])
+        if previous is not None and at < previous:
+            return
         seen = turns(path, [])
         reopened = {item for item, was in seen.items()
                     if item in items and at >= was["at"]
@@ -287,9 +292,8 @@ def _board(root, unknown: list) -> tuple[float | None, dict]:
         return None, {}
 
 
-def _parked(row: dict, now: float) -> bool:
-    """The item itself says that no job should start on it now."""
-    from .recruit import State, skip_reason
+def deferred(row: dict, now: float) -> bool:
+    """Whether the item is put off to a later date, or without one."""
     if row.get("status") == "deferred":
         return True
     until = row.get("defer_until")
@@ -300,9 +304,14 @@ def _parked(row: dict, now: float) -> bool:
             return False      # a date nobody can read parks nothing
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
-        if when.timestamp() > now:
-            return True
-    return skip_reason(dict(row, assignee=None), State()) in (
+        return when.timestamp() > now
+    return False
+
+
+def _parked(row: dict, now: float) -> bool:
+    """The item itself says that no job should start on it now."""
+    from .recruit import State, skip_reason
+    return deferred(row, now) or skip_reason(dict(row, assignee=None), State()) in (
         "held", "blocked", "parked", "decision-needed")
 
 

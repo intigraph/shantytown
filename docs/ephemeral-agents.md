@@ -434,16 +434,15 @@ refused.
   job: `--job`, `--item`, `--repo`, `--pr`, `--head`, `--checkout`, `--harness`,
   `--track`, `--summary` or `--summary-file`, `--no-pr`, `--read-only` or
   `--no-read-only`, `--quipu-node`, the apply scope (`--ref`, `--limit`, `--tags`),
-  `--dry-run`, and `--priority` 1 to 4. It may not pass:
+  `--dry-run`, and a `--priority` equal to the item's. It may not pass:
   - any `--despite-*` override (`--despite-governor`, `--despite-host`,
     `--despite-credential`, `--despite-publication`, `--despite-blocker`,
     `--despite-red-base`, `--despite-live`, `--despite-landed`, `--despite-done`),
     nor one added later: the list is read from the parser, so a new override is
     refused to these roles until someone decides otherwise;
   - `--after-report`, `--reclaim`, `--max-context-k`, `--memory-max` or `--memory-swap-max`;
-  - `--priority 0`. Its floor is P1, so P0 stays the leads' way to put a job at
-    the front. A job whose item is P0 is queued at P1 when such a role asks for it,
-    and so is the ticket that puts its launch back in the queue.
+  - a `--priority` above the item's. A job whose item is P0 is queued at P0 for such
+    a role as for anybody else: the priority of the item counts, whoever asks.
 
   The refusal names the flag and changes nothing: no job, no ticket.
 - **The result goes to the agent that queued the job**, with a live wake unless paused. That
@@ -1466,8 +1465,8 @@ st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12
 st agent spawn --list [--json]          # lost starts first (text only), then live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
 st agent spawn --list --stranded [--json]  # only start tickets nothing replaced (STRANDED) or that st cannot judge (UNKNOWN), with the next step
 st agent spawn --startup-failures [--json]   # Codex launches whose submission was not verified, once each
-st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 highest (default: the item's)
-        [--priority-reason TEXT]        # why it stands above its item; needed for P0 on a pool with priority slots
+st agent spawn --ephemeral ... --priority 0 --priority-reason TEXT   # put the job above its item, 0 highest, and
+                                        # say why; leave it out and the job follows the item's priority
 st agent spawn --ephemeral ... --track ops    # work track for queue shares: ops | short-term | roadmap | backlog (default roadmap)
 st agent spawn --drain [-n]             # launch queued tickets into free slots (the end paths run this)
 st agent spawn --drain-events FILE [-n] # one spawn per unseen chaski pr-lifecycle event (below)
@@ -1550,8 +1549,8 @@ Failed jobs and dropped or lost tickets go to their lead, with the administrator
 as fallback. A lost launch with only a grant has no known requester and
 continues to reach the administrator.
 
-**Order.** Tickets start by priority, then by board rank (ranked items first),
-then by age. A drain that claims a ticket reserves a free slot for it, so
+**Order.** Tickets start by the current priority of their item, P0 first, then by board
+rank (ranked items first), then by age. A drain that claims a ticket reserves a free slot for it, so
 concurrent drains never claim more tickets than there are slots. A reservation
 for less urgent work does not hold up a more urgent ticket, and a claimer that
 died reserves nothing.
@@ -1560,6 +1559,40 @@ A start by hand stands in the same line. When queued tickets that sort before it
 would take the free slots, it is queued behind them and a drain starts at once.
 `--retry`, scoped recruitment, workflow starts and starts exempt from host
 pressure do not wait for queued tickets.
+
+**The priority of the item counts.** A waiting ticket follows its item, up and down, and
+keeps its age. This holds for every ticket: tasks, reviews, retries, jobs that were put
+back, the recruiter's picks and bound hauls, which follow their first member. Only an
+alert's ticket stays as its signed intent froze it. A job that runs is never stopped.
+
+- **Where the number comes from.** No timer reads the board for this. Waiting jobs follow
+  priority changes on the next tend listing or the next read before a drain fills a free
+  slot. The latter is a single read of only the waiting items, at most once a minute. A full pool
+  reads nothing. The final item check before launch also sets the priority used for
+  routing and governor admission. If a demotion puts another eligible ticket first,
+  the drain returns the ticket at its new priority and tries the next one in the same
+  pass. A ticket below the governor’s priority floor stays queued.
+- **A failed read** changes nothing. The last known number counts, and `--list` says that
+  the numbers are old and since when. If a batch misses an item, its warning stays
+  until a read supplies that item’s priority or the ticket leaves the queue.
+  A job whose item was never read stands as P2, not
+  last, until it is.
+- **Above the item.** The administrator or a lead may put a job above its item with
+  `--priority N --priority-reason TEXT`. `--list` shows both numbers, who did it and why.
+  The raise is a lower limit: if the item rises above it, the item counts.
+- **Below the item** is refused. Change the item instead.
+- **A start condition beats the priority.** A task ticket is passed over while its item is
+  blocked, deferred or put off to a later date, has an open blocker, or carries a `hold`,
+  `parked` or `blocked` label. It stays in the queue, takes no slot, and `--list` says why.
+  Labels, status and dates are followed like the priority. An open blocker shows only when
+  the item itself is read, at most every five minutes. Reviews and applies are not held,
+  because the item often waits for them, and a job queued with `--despite-blocker` is not
+  held either.
+- A ticket that becomes P0, or whose item stops waiting, starts a drain when a
+  slot is free for it.
+
+`--list` begins the queue with the number of tickets that run on P0 and the age of the
+numbers.
 
 **What a start reads before it has a slot.** With a free slot, a job should be in
 it within 10 seconds. `st agent spawn` therefore parses each job record once:
@@ -1719,7 +1752,7 @@ protected-UID job, or one from before this record existed, keeps the old grace.
 queue: `--stop` and the reaper after their synchronous teardown, `--report`
 from its detached teardown once the pane is gone. The drain
 (`st agent spawn --drain`, started in its own session) claims the
-highest-priority (0 first, unranked last), oldest ticket and runs it through
+highest-priority (0 first, no priority last), oldest ticket and runs it through
 the full spawn path as its requester, so authority, governor and trust checks
 apply again at launch. A ticket whose item is closed or no longer exists is
 dropped, never launched, and kept with its reason under `queue/dropped/`; an
@@ -2702,10 +2735,11 @@ inside `max_agents`, so the host never runs more jobs.
 - A P0 that is queued while it could start kicks the drain at once.
 - The recruiter fills only ordinary slots, also when it picks a P0 item. Its P0
   ticket may then use a reserved slot like any other.
-- With slots reserved, `--priority 0` on an item that is not P0, or whose
-  priority cannot be read, needs `--priority-reason TEXT`. `--list` shows on every
-  job and ticket who raised it above its item, and why. A retry keeps the priority
-  and the raise of the job it replaces.
+- A ticket whose item becomes P0 may use a reserved slot from then on. `--priority 0` on an
+  item that is not P0 needs `--priority-reason TEXT`, and so does one whose priority
+  cannot be read while slots are reserved. `--list` shows on every job and ticket who
+  raised it above its item, and why. A retry takes the slot of the job it replaces, so
+  it starts with that job's priority and raise.
 - `--list` and `--pool status` show how many slots are reserved, how many of them
   are free, the longest wait of a P0 in the last 24 hours (time under a pause
   counts) and who raised jobs to P0 in that time. A ticket that was cancelled or

@@ -1775,10 +1775,16 @@ def foreign_forge_line(job: str, repo: str, forge: str, pr: int | None = None,
 BALANCE_HARNESSES = ("claude", "codex")
 
 
+def taking_slots(queued):
+    """The tickets that will take a free slot. One whose item may not start takes
+    none; counted, a few of them would keep slots empty for as long as they wait."""
+    return [t for t in queued if not t.get("waits_on")]
+
+
 def harness_rooms(policy, live, queued, job=None):
     """Count tickets as reservations so a burst cannot all pick the same slot.
     The room is for `job`; without one, for ordinary work."""
-    used = [*slot_holders(live), *queued]
+    used = [*slot_holders(live), *taking_slots(queued)]
     return {h: room([r for r in used if r.get("harness") == h], harness_cap(policy, h),
                     policy.priority_slots, job) for h in BALANCE_HARNESSES}
 
@@ -2216,6 +2222,11 @@ QUEUE_TTL_S = 7 * 24 * 3600
 #: Priority a ticket sorts at when neither --priority nor the item gave one:
 #: after every real tracker priority (0 is the highest, bd's convention).
 UNRANKED = 99
+#: Priority a ticket sorts at while nobody could read its item yet: the middle. A
+#: failed read must not put the work behind everything else.
+UNREAD = 2
+#: What item_state answers, before the reason, for an item that may not start yet.
+WAITS = "waits: "
 #: Item statuses that mean "nothing left to do": their tickets are dropped.
 CLOSED_STATUSES = ("closed", "tombstone")
 
@@ -2266,6 +2277,14 @@ def carry_scope(ticket, rec):
     ticket.pop("deadline", None)
     if "terminal_scope" in rec:
         ticket["terminal_scope"] = rec["terminal_scope"]
+
+
+def update_ticket_without_grant(root, ticket: dict) -> None:
+    """Store an existing ticket under the caller's lock() without touching its root grant.
+
+    A priority refresh cannot authorize root from the ticket the drain must verify.
+    """
+    _put(root, ticket)
 
 
 def enqueue(root, ticket: dict) -> None:
@@ -2334,7 +2353,14 @@ def _forget_root_grant(root, tid: str) -> None:
 
 def _priority(t: dict) -> int:
     p = t.get("priority")
-    return p if isinstance(p, int) else UNRANKED
+    return p if isinstance(p, int) else UNREAD if t.get("item_unread") else UNRANKED
+
+
+def holds_back(t: dict) -> bool:
+    """Whether a start condition of the item (a blocker, a hold or parked label, a
+    later date) keeps this ticket waiting. A task is new work on the item. A review or an
+    apply finishes work that exists, and is often what the item waits for."""
+    return t.get("job") == "task" and not (t.get("despite_blocker") or "").strip()
 
 
 def _rank(t: dict):
@@ -2773,10 +2799,12 @@ def automatic_task(ticket):
 
 
 def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
-          shares: dict, job_caps: dict | None = None, priority_slots: int = 0) -> list[dict]:
+          shares: dict, job_caps: dict | None = None, priority_slots: int = 0,
+          now: float | None = None) -> list[dict]:
     """Queued tickets that could launch NOW, best first. Pure: the caller reads
     the queue and the live jobs. Automatic tasks can use either enabled lane.
-    With only reserved slots free, that is the P0 tickets (room)."""
+    With only reserved slots free, that is the P0 tickets (room). A ticket whose item
+    may not start is passed over, whatever its priority."""
     running = slot_holders(running)
     if cap <= 0 or len(running) >= cap:
         return []
@@ -2786,9 +2814,12 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
         by_job.setdefault(r.get("job"), []).append(r)
     job_caps = job_caps or {}
     deficit = track_deficits(running, shares)
+    now = time.time() if now is None else now
     def fits(t, held, limit):
         return room(held, limit, priority_slots, t) > 0
     ready = [t for t in ts if t.get("state") == QUEUED and fits(t, running, cap)
+             # Its item may not start. Past this time the item is asked again.
+             and ((t.get("waits_on") or {}).get("until") or 0) <= now
              and any(fits(t, by_harness.get(h, []), harness_caps.get(h, cap))
                      for h in (BALANCE_HARNESSES if automatic_task(t) else (t.get("harness"),)))
              # Only a cap of its own: the pool's cap was checked above, on every job.
@@ -2804,11 +2835,11 @@ def claimable(queue: list[dict], running: list[dict], reserved: list[dict], now:
     live claim (`reserved`, see starting()) holds for a more urgent ticket is not
     free, and a ticket still waiting out its own delay does not start."""
     out = []
-    for t in route(queue, running, **routing):
+    for t in route(queue, running, now=now, **routing):
         if (t.get("not_before") or 0) > now:
             continue
         before = [c for c in reserved if _order(c) < _order(t)]
-        if not before or route([t], [*running, *before], **routing):
+        if not before or route([t], [*running, *before], now=now, **routing):
             out.append(t)
     return out
 
@@ -2920,7 +2951,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     a slot is free. The claim reserves that slot: a slot another live claim holds
     for a more urgent ticket is not free. Caller holds lock().
 
-    item_state(item) answers "open", "closed", "missing" or "unknown". Closed and
+    item_state(item) answers "open", "closed", "missing", "unknown" or WAITS and a
+    reason, which keeps a task ticket queued behind the next one. Closed and
     missing tickets are dropped, never launched, except a closed one carrying the
     requester's --despite-blocker reason; unknown ones stay queued and are
     skipped this pass, so a tracker hiccup does not lose work.
@@ -3007,6 +3039,14 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             held = True
             continue
         state = item_state(t["item"])
+        if state.startswith(WAITS):
+            if holds_back(t):
+                from .queue_priority import HOLD_S
+                why = state.removeprefix(WAITS)
+                _put(root, dict(t, waits_on={"why": why, "until": now + HOLD_S}))
+                lines.append(f"{t['id']}: passed over, item {t['item']}: {why}")
+                continue
+            state = "open"
         if state == "closed" and (t.get("despite_blocker") or "").strip():
             # The requester overrode the item's state with a recorded reason;
             # the launch re-evaluates it with that reason (--despite-blocker).
@@ -3019,6 +3059,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             continue
         claimed = dict(t, state=CLAIMED, claimed_by=os.getpid() if pid is None else pid,
                        claimed_at=now, claim_id=secrets.token_hex(16))
+        claimed.pop("waits_on", None)
         _put(root, claimed)
         return claimed, lines
     if held:
@@ -3146,13 +3187,16 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
         age = int(max(0, now - (t.get("enqueued_at") or now)) // 60)
         out.append(f"{t['id']}  queued #{n}  {t['job']:<6} {t['item']}  "
                    f"{t.get('harness', '?')}  {track_of(t)}  "
-                   f"P{p if p is not None else '?'}  by {t.get('requester')}  "
+                   f"P{p if p is not None else '?'}"
+                   + (f" (item not read yet, stands as P{UNREAD})" if t.get("item_unread")
+                      and p is None else "") + f"  by {t.get('requester')}  "
                    f"waiting {age}m" + (f"  UNKNOWN: {t['unknown']}" if t.get("unknown") else
                       "  (launching)" if t.get("state") == CLAIMED else "")
                    + ("  OVERDUE" if t.get("overdue_reported_at") else "")
                    + ("  read-only" if t.get("read_only") else "")
                    + ("  hold" if t.get("hold") else "")
                    + (f"  {why}" if (why := raised_text(t)) else "")
+                   + (f"  passed over: {t['waits_on']['why']}" if t.get("waits_on") else "")
                    + (f"  ROOT allowed: {t['allow_root']}" if t.get("allow_root") else "")
                    + (f"  {t.get('limit')}/{t.get('tags')} at {(t.get('head') or '?')[:12]}"
                       if t["job"] == "apply" else ""))
@@ -3250,7 +3294,11 @@ def raised_text(job: dict) -> str:
     raised = job.get("raised")
     if not raised:
         return ""
-    level = "?" if raised.get("from") is None else raised["from"]
+    level = job.get("item_priority", raised.get("from"))
+    if level is None:
+        level = "?"
+    elif _priority(job) >= level:
+        return ""               # the item itself has come up to it since
     return (f"P{job.get('priority')} raised by {raised.get('by')}, item is P{level}"
             + (f": {raised['reason']}" if raised.get("reason") else ""))
 
@@ -3271,11 +3319,12 @@ def priority_use(root, policy, now: float) -> dict:
     # A ticket whose launch has its record already waits no longer.
     started = {r["ticket"] for r in live_jobs(jobs) if r.get("ticket")}
     waits += [(now - _waits_since(t), t["item"], True) for t in queued
-              if urgent(t) and t["id"] not in started and now > _waits_since(t)]
+              if urgent(t) and not t.get("waits_on") and t["id"] not in started
+              and now > _waits_since(t)]
     # A ticket, its job and a retry carry one raise: count it once.
     raises = {(r["raised"].get("at"), r["raised"].get("by"), r["item"])
               for r in (*jobs, *queued)
-              if urgent(r) and r.get("raised") and (r["raised"].get("at") or 0) >= since}
+              if urgent(r) and raised_text(r) and (r["raised"].get("at") or 0) >= since}
     by = {}
     for _at, who, _item in raises:
         by[who] = by.get(who, 0) + 1
@@ -7540,6 +7589,8 @@ def _usage_ticket(rec):
                         requester=rec["spawned_by"], now=now, not_before=ready)
     ticket.update(capacity_ready_at=ready, attempt=rec.get("attempt", 1),
                   last_reason="usage limit")
+    if ticket["priority"] is None:
+        ticket["item_unread"] = True
     if "account" in rec:
         ticket["account"] = rec["account"]
     for key in ("request_id", "recruit", "main_red_event", "external_thread", "merge_queue_failure",
@@ -7550,7 +7601,8 @@ def _usage_ticket(rec):
     for key in ("despite_live", "despite_blocker"):
         if rec.get(key):
             ticket[key] = rec[key]["reason"]
-    return ticket
+    from .queue_priority import place
+    return place(ticket, rec.get("item_priority"), rec.get("item_priority_at") or 0)
 
 
 def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None,

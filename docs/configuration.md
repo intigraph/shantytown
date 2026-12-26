@@ -718,8 +718,8 @@ raise this limit. Other peers retain normal pool sizing and launch behavior.
 `lead`, `worker`, `keeper` or `administrator`; a key left out keeps the default,
 the administrator and leads. A list replaces that default, so name `lead` in it to
 keep leads. A role admitted only by this setting may not pass any `--despite-*`
-override, `--after-report`, `--max-context-k` or the memory caps, and may not queue
-at P0. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
+override, `--after-report`, `--max-context-k` or the memory caps, and may not put a job
+above the priority of its item. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
 
 ### Read gates on other hosts
 
