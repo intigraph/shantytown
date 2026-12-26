@@ -1790,7 +1790,7 @@ def cleanup_worktree(repo: Path | str, agent: str, base: str = "origin/main",
         raise WorkspaceError(
             f"{dest} is a relocated worktree (symlink to {dest.resolve()}); "
             f"--gc refuses BEFORE removing anything, because `git worktree remove` "
-            f"would delete its contents through the link (aegis-5ox). Nothing was "
+            f"would delete its contents through the link. Nothing was "
             f"changed. Retire it deliberately: remove the target with its owner, "
             f"then `git worktree prune` and the link."
         )
