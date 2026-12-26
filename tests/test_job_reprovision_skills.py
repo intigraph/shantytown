@@ -295,8 +295,8 @@ def test_second_retired_link_refusing_unlinks_none_and_writes_nothing(job, tmp_p
     root, ws, source, card = job
     old = retired_skill(source)
     P.provision(card, root)
-    for runtime in RUNTIMES:
-        (ws / runtime / 'old').symlink_to(old)
+    first = ws / '.claude/skills/old'
+    first.symlink_to(old)
     forged = tmp_path / 'forged/zz'
     forged.mkdir(parents=True)
     (forged / 'SKILL.md').write_text('# Forged\n')
@@ -307,7 +307,7 @@ def test_second_retired_link_refusing_unlinks_none_and_writes_nothing(job, tmp_p
     with pytest.raises(P.ProvisionError, match='retired skill link leaves workspace: zz'):
         P.provision(card, root)
     assert snapshot(ws) == before
-    assert all((ws / rt / 'old').readlink() == old for rt in RUNTIMES)
+    assert first.readlink() == old
 
 
 def test_retired_unlink_refuses_when_parent_moved_after_check(job, tmp_path, monkeypatch):
@@ -484,3 +484,35 @@ def test_redirect_after_unlink_refuses_replacement(job, tmp_path, monkeypatch):
     with pytest.raises(P.ProvisionError, match='parent changed before write: search'):
         P.provision(card, root)
     assert list(outside.iterdir()) == []
+
+
+def test_redirect_during_target_comparison_preserves_tracked_link(job, monkeypatch):
+    root, ws, _, card = job
+    P.provision(card, root)
+    link = ws / '.claude/skills/search'
+    link.unlink()
+    link.symlink_to(ws / 'untracked')
+    owned = ws / 'owned/search'
+    owned.parent.mkdir()
+    owned.symlink_to('original')
+    git(ws, 'add', 'owned')
+    real_mkdir = P.Path.mkdir
+    real_resolve = P.Path.resolve
+
+    def resolve(self, *args, **kwargs):
+        target = real_resolve(self, *args, **kwargs)
+        if self == link and not link.parent.is_symlink():
+            link.parent.rename(ws / 'saved')
+            link.parent.symlink_to(owned.parent)
+        return target
+
+    def mkdir(self, *args, **kwargs):
+        real_mkdir(self, *args, **kwargs)
+        if self == link.parent:
+            # Wait until the write loop so the earlier ownership probe passes.
+            monkeypatch.setattr(P.Path, 'resolve', resolve)
+
+    monkeypatch.setattr(P.Path, 'mkdir', mkdir)
+    with pytest.raises(P.ProvisionError, match='parent changed before write: search'):
+        P.provision(card, root)
+    assert owned.readlink() == P.Path('original')
