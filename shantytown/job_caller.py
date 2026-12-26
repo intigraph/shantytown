@@ -1,0 +1,247 @@
+"""Fleet writes refuse when the caller runs inside an ephemeral job.
+
+A read-only job once ran a scratch test of st. The test called the real reaper
+with an empty temporary state root, so every ended job's tree on the host looked
+like an orphan with no record, and the reaper pushed one tree's commits to a
+public repository. Three things let it through, and each shapes this check:
+
+- The test had removed $SHANTY_AGENT, so the environment of the process alone
+  proves nothing. The parent processes still carry it.
+- The state root was a temporary one, so a job looked up in the root the caller
+  names is not found. This check needs no state root to say "job".
+- The call was a Python function, not an st command, so the functions refuse
+  and not only the command line.
+
+This stops an accident, not a determined job: a job runs as the same Unix user
+as the operator and can run `git push` or edit files itself.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+
+_VARIABLE = b"SHANTY_AGENT="
+_MAX_DEPTH = 64
+
+
+def _ancestry(proc: Path):
+    """(pid, command, environment bytes) of this process and each parent, innermost
+    first. The bytes are None where this user may not read them."""
+    pid = os.getpid()
+    for _ in range(_MAX_DEPTH):
+        try:
+            stat = (proc / str(pid) / "stat").read_text(errors="replace")
+        except OSError:
+            if pid != os.getpid():      # a host without /proc fails on the first one
+                yield pid, "", None
+            return
+        # "pid (command) state ppid ...": the command may itself hold ") ".
+        head, _, tail = stat.rpartition(")")
+        try:
+            environ = (proc / str(pid) / "environ").read_bytes()
+        except OSError:
+            environ = None  # another user's process, such as a login shell's parent
+        yield pid, head.partition("(")[2], environ
+        pid = int(tail.split()[1])
+        if pid <= 1:
+            return
+
+
+def _search(proc: Path) -> tuple[str | None, str]:
+    """(the job found among the parents, the first parent that could not be read)."""
+    from .ephemeral import is_ephemeral_name
+    unread = ""
+    for pid, command, block in _ancestry(proc):
+        # Every pane descends from the tmux server, and every timer from the
+        # user's service manager. Their environment is that of whoever started
+        # them first and says nothing about the pane or the service.
+        if command.startswith("tmux") or command == "systemd":
+            break
+        if block is None:
+            unread = unread or f"{pid} ({command or 'gone'})"
+            continue
+        for entry in block.split(b"\0"):
+            if entry.startswith(_VARIABLE):
+                name = entry[len(_VARIABLE):].decode(errors="replace")
+                if is_ephemeral_name(name):
+                    return name, ""
+    return None, unread
+
+
+def current(*, environ=None, proc: Path = Path("/proc")) -> str | None:
+    """The ephemeral job this process runs inside, or None.
+
+    A host without /proc answers from the environment only."""
+    from .ephemeral import is_ephemeral_name
+    name = (os.environ if environ is None else environ).get("SHANTY_AGENT")
+    return name if is_ephemeral_name(name) else _search(proc)[0]
+
+
+def unread_parent(*, proc: Path = Path("/proc")) -> str:
+    """The parent process that may have been a job for all st can tell, or ''."""
+    return _search(proc)[1]
+
+
+def _ended(root, name: str) -> bool:
+    """Has this root's ledger recorded the job's result?
+
+    A job's own report starts its teardown and then the queue drain as children
+    of the job. Both run after the result is written, and must keep working. A
+    root that does not know the job, or cannot be read, never answers yes."""
+    if root is None:
+        return False
+    from . import ephemeral as eph
+    try:
+        return bool((eph.read(root, name) or {}).get("result"))
+    except (OSError, ValueError, eph.Refused):
+        return False
+
+
+_said_unread = False
+
+
+def refusal(root, what: str) -> str:
+    """One line saying why this process may not `what`, or ''."""
+    global _said_unread
+    name = current()
+    if name is None:
+        # Allowed: a login over ssh and a cron job always have such a parent, so
+        # refusing here would stop the crew. Said once, so it is not a silent guess.
+        if not _said_unread and (parent := unread_parent()):
+            _said_unread = True
+            print(f"  note: parent process {parent} could not be read, so st cannot tell "
+                  "whether a job started this; continuing", file=sys.stderr)
+        return ""
+    if _ended(root, name):
+        return ""
+    return f"{name} is a running job and may not {what}; nothing was changed"
+
+
+def require(root, what: str) -> None:
+    if why := refusal(root, what):
+        from .ephemeral import Refused
+        raise Refused(why)
+
+
+def drain_refusal(root) -> str:
+    """refusal() for a queue drain, which also leaves its line in the drain log:
+    a drain runs detached, so what it prints is lost."""
+    why = refusal(root, "drain the job queue")
+    if why:
+        from . import drain_log
+        drain_log.refused(root, why)
+    return why
+
+
+# --- the commands -------------------------------------------------------------
+#
+# Every st command is in one of the two tables below. A test walks the parser and
+# fails on a command that is in neither, and on one called harmless whose handler
+# reaches a stop, a start or a removal. `st agent harness X Y --now` had stopped
+# other agents past this check because nothing asked the question of it.
+
+SPAWN_REFUSED = ("ephemeral", "drain", "recruit", "drain_events", "pool", "stop",
+                 "release_slot", "clear_apply", "retry", "reap")
+#: Reads, and what a job of some kind runs as its own work.
+SPAWN_ALLOWED = ("list", "startup_failures", "draft_jobs", "live_jobs", "report", "publish",
+                 "read", "approve_workflow", "close_superseded", "merge", "recruitment_request",
+                 "recruitment_prepare", "agent_types", "run_apply")
+
+
+def _spawn(a) -> str:
+    for mode in SPAWN_REFUSED:
+        value = getattr(a, mode, None)
+        if value is None or value is False or mode == "pool" and value == ["status"]:
+            continue
+        return "change the job pool" if mode == "pool" else (
+            "run `st agent spawn --" + mode.replace("_", "-") + "`")
+    return ""
+
+
+def _when(what: str, *flags: str):
+    """`what`, when one of these flags is given; without flags always."""
+    return lambda a: what if not flags or any(getattr(a, f, None) for f in flags) else ""
+
+
+def _unless(what: str, *flags: str):
+    return lambda a: "" if any(getattr(a, f, None) for f in flags) else what
+
+
+def _to_another(what: str, *flags: str):
+    """`what`, unless the agent is this job itself or none is named."""
+    asked = _when(what, *flags)
+    return lambda a: "" if getattr(a, "agent", None) in (None, current()) else asked(a)
+
+
+#: Commands that can stop, start or remove what is not the caller's -> what the
+#: given arguments would do, or ''. A --dry-run is never refused.
+FLEET_WRITES = {
+    "spawn": _spawn,
+    # The job's own Stop hook carries out an operator's after-turn stop.
+    "stop": lambda a: "" if a.agent == current() else "stop another agent",
+    "cycle": _to_another("cycle another agent"),
+    "harness": _when("restart an agent", "now"),
+    "account": _when("restart an agent", "now"),
+    "new": _when("start an agent"),
+    "start": _when("start the crew"),
+    "attach": _unless("start an agent", "no_start"),
+    "answer": _to_another("answer for another agent"),
+    "input": _to_another("clear another agent's input", "clear", "dismiss"),
+    "failure": _when("clear an agent's failure hold", "clear"),
+    "hold-feed": _unless("change an agent's work feed", "status"),
+    # Installing the timer belongs to deployment jobs.
+    "tend": _unless("run or remove fleet supervision", "install", "status", "directives"),
+    "halt": _when("change the fleet halt", "set", "clear"),
+    "hold": _when("change a fleet hold", "set", "clear", "enable_detection",
+                  "disable_detection", "slowdown"),
+    **{f"window {step}": _when("run a maintenance window")
+       for step in ("plan", "drain", "clear", "release", "abort")},
+    "watch": _unless("restart the administrator of another host", "no_repair"),
+    "init": _when("replace the fleet's configuration", "force"),
+    "reclaim-builds": _when("remove build output", "apply"),
+    "worktree": _when("remove a worktree", "gc"),
+    "hooks unregister": _when("remove a hook bundle"),
+    # A scheduled job may be any command, and it runs past the check on st's own.
+    "jobs run": _when("run a scheduled job of the fleet"),
+}
+
+#: Why the check does not apply -> the commands.
+NOT_FLEET_WRITES = {
+    "reads only": (
+        "crew", "prime", "anchor", "help", "log", "stats", "history", "ask", "context",
+        "dashboard", "hygiene", "roles", "roles show", "hooks list", "hooks check", "jobs",
+        "jobs list", "jobs check", "jobs history", "remote list", "grant show", "grant stats",
+        "grant replay"),
+    "writes work items, messages or its own records": (
+        "item", "recheck", "repool", "defer", "task", "go", "sling", "inbox", "directive",
+        "memory", "cost", "triage", "dream", "advise", "subscribe", "grant assign",
+        "grant clear"),
+    "publishes a branch, behind its own gates": ("push", "pr"),
+    "changes a setting or installs a tool, and stops nothing": (
+        "provision", "doctor", "hooks register", "hooks apply", "jobs new", "jobs declare",
+        "roles set", "roles band", "roles sync", "remote pair"),
+    "ends the calling job itself": ("haul",),
+}
+
+_SUBCOMMAND = {"window": "window_action", "hooks": "hooks_cmd", "jobs": "jobs_sub",
+               "roles": "roles_sub", "remote": "remote_action", "grant": "grant_action"}
+
+
+def _fleet_write(a) -> str:
+    """What this st command would do to the fleet, or ''."""
+    if getattr(a, "dry_run", False):
+        return ""
+    step = getattr(a, _SUBCOMMAND.get(a.cmd, ""), None)
+    check = FLEET_WRITES.get(f"{a.cmd} {step}" if step else a.cmd)
+    return check(a) if check else ""
+
+
+def command_refusal(a) -> str:
+    """Why this st command must not run here, or ''."""
+    what = _fleet_write(a)
+    why = refusal(a.root, what) if what else ""
+    if why and a.cmd == "spawn" and a.drain:
+        from . import drain_log
+        drain_log.refused(a.root, why)
+    return why

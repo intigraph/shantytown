@@ -53,9 +53,11 @@ def inspect(tree, run):
     return observations
 
 
-def rescue(tree, owner, run):
+def rescue(tree, owner, run, *, root=None):
     """Only push existing commits, through the ordinary publication policy."""
-    from . import publication_text
+    from . import job_caller, publication_text
+    if why := job_caller.refusal(root, 'push a rescue branch'):
+        return 'refused: ' + why
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', owner):
         return 'refused: invalid rescue branch identity'
     branch = 'wt/rescue/' + owner
@@ -230,7 +232,7 @@ def _guard(root, owner, tree, *, run, rec, attempt_rescue, data, release=False):
                 if previous.get('head') == row['head'] and previous.get('rescue'):
                     row['rescue'] = previous['rescue']
                 else:
-                    row['rescue'] = rescue(tree, owner, run)
+                    row['rescue'] = rescue(tree, owner, run, root=root)
             except (ValueError, OSError, subprocess.SubprocessError) as error:
                 row['rescue'] = 'refused or UNKNOWN: ' + str(error)
             # 2026-12-11 ended jobs kept every tree holding commits, rescued or

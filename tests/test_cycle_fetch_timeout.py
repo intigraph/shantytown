@@ -52,6 +52,7 @@ def world(tmp_path, monkeypatch):
     return args, upstream, clone, card, requests, actions
 
 
+@pytest.mark.usefixtures("dead_forge_transport")
 @pytest.mark.parametrize("already_refused", [False, True])
 def test_hanging_fetch_refuses_without_mutating_state(tmp_path, monkeypatch, capsys,
                                                      already_refused):

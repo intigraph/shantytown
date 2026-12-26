@@ -3549,6 +3549,12 @@ def _main(a, argv: list[str] | None = None) -> int:
     # and none of them re-derives one. `how` rides along so a surface that needs
     # to explain an empty or surprising store can say which leg answered.
     a.root, a.root_how = resolve_root(a.root, discover=(a.cmd != "init"))
+    # Before _launch_apart: the process it starts has other parents, so the job
+    # it came from could no longer be seen there.
+    from .job_caller import command_refusal as job_refusal
+    if why := job_refusal(a):
+        print(f"  refused: {why}", file=sys.stderr)
+        return REFUSED
     if (rc := _launch_apart(a, argv)) is not None:
         return rc
     _warn_if_no_store(a)
@@ -6405,6 +6411,9 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
     from . import drain_log, ephemeral as eph
     from .events import FilesEvents
     from .job_evidence import NEVER_RAN
+    from . import job_caller
+    if name != job_caller.current():     # a job reports its own end through here
+        job_caller.require(a.root, f"end {name}")
     events = FilesEvents(Path(a.root) / "events")
     panes = _panes(a)
 
@@ -11026,8 +11035,10 @@ def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     cleared, so free slots stayed empty until the next tend tick."""
     if a.dry_run:
         return _spawn_drain_pass(a, policy, alert_readers=alert_readers)
-    from . import drain_log, queue_wake
+    from . import drain_log, job_caller, queue_wake
     from . import ephemeral as eph
+    if why := job_caller.drain_refusal(a.root):
+        raise eph.Refused(why)
     with drain_log.keep(a.root), eph.storage_once(a.root):
         rc = _spawn_drain_pass(a, policy, alert_readers=alert_readers)
         queue_wake.start_if_held(a.root)
@@ -11217,7 +11228,10 @@ def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
 
     One pass fetches each repository once, shared by the orphan walk and the
     ended-tree sweep, never once per job tree."""
+    from . import job_caller
     from .event_cleanup import one_fetch_per_repository
+    if not dry_run:     # before the mailbox and the merges, which come first in a pass
+        job_caller.require(a.root, "clean up jobs")
     with one_fetch_per_repository():
         return _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet, orphan_budget_s=orphan_budget_s)
 
@@ -11445,7 +11459,8 @@ def _pressure_reap(a, policy) -> list[str]:
     that could have launched on reclaimable space waited on a human before."""
     import subprocess
     from . import ephemeral as eph
-    from . import fleet_storage
+    from . import fleet_storage, job_caller
+    job_caller.require(a.root, "clean up the fleet's storage")
     # Pressure on the whole mount, not only job trees (aegis-wye3): below
     # floor + headroom st reaps expired and rebuildable storage it owns.
     with _measure_sweep('fleet-storage'):

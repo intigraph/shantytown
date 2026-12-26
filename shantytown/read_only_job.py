@@ -151,6 +151,52 @@ CODEX_FORBID = (
             "rescope", "ack", "comments", "label", "dep", "msg"]),
 )
 
+#: The environment that keeps every git a read-only job starts from pushing. The
+#: deny rules above see only the command the harness runs: a push started by python
+#: inside a test run went to a public repository past all of them.
+#:
+#: 1. pushInsteadOf rewrites the address of a push, by remote or in full, to one
+#:    that does not exist. The empty prefix matches any address, and the longer
+#:    ones keep pushes to local folders, which test suites need.
+#: 2. git ignores pushInsteadOf where a remote has a pushurl, and lets a longer
+#:    prefix in the checkout's own settings win. Many checkouts have an ssh
+#:    pushurl, and their pushes reached the forge. So ssh starts for git's reading
+#:    services only, whatever remote or setting the address came from.
+#: 3. An https pushurl passes both. git gets no stored login and asks for none, so
+#:    the forge refuses. Reading a private repository over https fails with it.
+_NOWHERE = "read-only-job-may-not-push:"
+_CONFIG = ((f"url.{_NOWHERE}.pushInsteadOf", ""), ("url./.pushInsteadOf", "/"),
+           ("url.file://.pushInsteadOf", "file://"), ("credential.helper", ""))
+
+
+def reading_ssh(command: str = "$(git config --get core.sshCommand || echo ssh)") -> str:
+    """`command` as a GIT_SSH_COMMAND that fetches and refuses a push.
+
+    A list of what is allowed: `git push --receive-pack=X` names its own program."""
+    return ('f() { for last; do :; done; case $last in "git-upload-pack "*|"git-upload-archive "*) '
+            f'eval "{command} \\"\\$@\\""; exit;; esac; '
+            f'echo "{_NOWHERE} this job is read-only; ssh was not started" >&2; exit 1; }}; f')
+
+
+NO_PUSH_ENV = {"GIT_CONFIG_COUNT": str(len(_CONFIG)), "GIT_SSH_COMMAND": reading_ssh(),
+               "GIT_SSH_VARIANT": "ssh", "GIT_ASKPASS": "", "GIT_TERMINAL_PROMPT": "0"}
+for _i, (_key, _value) in enumerate(_CONFIG):
+    NO_PUSH_ENV[f"GIT_CONFIG_KEY_{_i}"] = _key
+    NO_PUSH_ENV[f"GIT_CONFIG_VALUE_{_i}"] = _value
+
+
+def no_push_env(ssh: str | None = None) -> dict:
+    """NO_PUSH_ENV around the ssh command this job's git must use, if it has one."""
+    return {**NO_PUSH_ENV, "GIT_SSH_COMMAND": reading_ssh(ssh)} if ssh else dict(NO_PUSH_ENV)
+
+
+def without_no_push(env: dict) -> dict:
+    """The environment for what follows an ended read-only job, such as the drain
+    that launches the next one: that job may push."""
+    if env.get("GIT_CONFIG_KEY_0") != NO_PUSH_ENV["GIT_CONFIG_KEY_0"]:
+        return env
+    return {key: value for key, value in env.items() if key not in NO_PUSH_ENV}
+
 
 # --- the prompt ---------------------------------------------------------------
 

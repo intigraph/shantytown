@@ -289,6 +289,10 @@ def sweep(st_root, policy, *, run=subprocess.run, usage=None, log=None,
     """One pass when free space is under floor + margin; the lines it logged.
 
     Callers are the job end and the reap sweep. Neither may fail on it."""
+    from . import job_caller
+    if why := job_caller.refusal(st_root, "clean shared tool caches"):
+        print(f"  tool caches: refused: {why}", file=sys.stderr)
+        return []
     usage = usage or shutil.disk_usage
     log = log or (lambda line: print(f"  tool caches: {line}", file=sys.stderr))
     now = time.time() if now is None else now
