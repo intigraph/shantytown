@@ -4873,6 +4873,10 @@ _PASTE_TAIL = re.compile(r"^" + _label_tail())
 #: Seen live: the row 'lines]validation on later commits without --focused; ...'
 #: with no head above it, and Enter withheld on a box that held only the job.
 _PASTE_SHORT_TAIL = re.compile(r"^(?:(?:\d+ )?lines?|ines?|nes?|es?|s)?\]")
+#: A label head cut at the end of a row that carries at least its number:
+#: `[Pasted text #5`, `[Pasted text #5 +11`. Shorter heads (`[P`, `[Pasted`)
+#: say too little to be read as the label on their own.
+_PASTE_CUT_HEAD = re.compile(r"\[Pasted text #\d+(?: \+?\d*(?: l(?:i(?:n(?:es?)?)?)?)?)?$")
 SUBMIT_ATTEMPTS = 3
 LOOK_S = 0.4
 SHOW_LOOKS = 20      # ~8s for the box to show the typed job
@@ -5089,14 +5093,33 @@ def _drop_orphan_tail(piece: str, text: str) -> tuple[str, bool]:
     return piece, False
 
 
-def foreign_fragment(screen: str, text: str) -> str | None:
+def _drop_cut_head(piece: str, settled: bool) -> tuple[str, bool]:
+    """(the row without a trailing cut label head, whether it had one).
+
+    Live on the Mac: Claude Code folded the typed job into `[Pasted text #5 +11
+    lines]`, drew the row ending `[Pasted text #5 +11` and never drew the row
+    with `lines]`. The box stood still through the whole stall wait, and Enter
+    was withheld on a box that held only the job, five launches requeued.
+    While the box may still be redrawing, the head is a half-drawn frame and
+    the wait goes on. Once it has stood still for the stall wait, the head is
+    Claude Code's own label for st's typing (st typed into an EMPTY box), so it
+    is dropped and the rest of the row is still judged against the job."""
+    if not settled:
+        return piece, False
+    m = _PASTE_CUT_HEAD.search(piece)
+    if not m:
+        return piece, False
+    return piece[:m.start()], True
+
+
+def foreign_fragment(screen: str, text: str, *, settled: bool = False) -> str | None:
     """The first composer fragment st did not type, for a refusal reason.
 
     box_state answers FOREIGN without saying what it saw, and the frame is gone
     by the time anyone reads the report (aegis-za4f.2: a Claude job was refused
     "holds text that is not the job's" with nothing left to diagnose). Same
     reading as box_state; None when nothing is foreign."""
-    if box_state(screen, text) != FOREIGN:
+    if box_state(screen, text, settled=settled) != FOREIGN:
         return None
     frame = _composer(screen)
     _prompt_raw, body, _above = frame
@@ -5104,6 +5127,7 @@ def foreign_fragment(screen: str, text: str) -> str | None:
     rows = [first.strip("\xa0 \t")] + [row.strip("\xa0 \t") for row in body[1:]]
     for piece in _join_wrapped_paste_tokens(rows):
         piece, _tail = _drop_orphan_tail(piece, text)
+        piece, _head = _drop_cut_head(piece, settled)
         for rest in PASTE_TOKEN.split(piece):
             rest = rest.strip("\xa0 \t")
             if rest and rest not in text:
@@ -5111,12 +5135,14 @@ def foreign_fragment(screen: str, text: str) -> str | None:
     return None
 
 
-def box_state(screen: str, text: str) -> str:
+def box_state(screen: str, text: str, *, settled: bool = False) -> str:
     """What the composer holds, judged against the job text we typed.
 
     EMPTY (nothing, or only the dimmed suggestion), OURS (only our text and the
     job's last line is in), PARTIAL (only our text, still arriving), FOREIGN
-    (anything we did not type) or UNSEEN (no composer frame on screen)."""
+    (anything we did not type) or UNSEEN (no composer frame on screen).
+    `settled` says the box has stood still through the stall wait, so a paste
+    label head with no tail drawn is read as the label (`_drop_cut_head`)."""
     from .triage import INPUT_EMPTY, INPUT_PLACEHOLDER, input_state
     frame = _composer(screen)
     if frame is None:
@@ -5137,7 +5163,8 @@ def box_state(screen: str, text: str) -> str:
     pasted = False
     for piece in pieces:
         piece, tail = _drop_orphan_tail(piece, text)
-        pasted = pasted or tail
+        piece, head = _drop_cut_head(piece, settled)
+        pasted = pasted or tail or head
         # A paste token can land MID-ROW: Claude Code folds part of a long
         # typed job into "[Pasted text #1 +9 lines]" between two halves of a
         # line (aegis-e579 finding 4). Each side is a separate run of our text;
@@ -5232,6 +5259,7 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
         # end of the wait, and Enter is pressed only on a frame that is OURS.
         if state == OURS:
             break
+    settled = False
     if state != OURS:
         # On a loaded host a frame read mid-redraw can show half of a paste token
         # ("lines]" alone) or no box at all. One such frame proves nothing, so
@@ -5249,9 +5277,11 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
             still = still + 1 if now == rows else 0
             rows = now
             if still >= stall_looks:
+                settled = now is not None
+                state = box_state(screen, text, settled=settled)
                 break
     if state == FOREIGN:
-        seen = foreign_fragment(screen, text) or ""
+        seen = foreign_fragment(screen, text, settled=settled) or ""
         shown = seen if len(seen) <= 80 else seen[:77] + "..."
         return False, ("the composer holds text that is not the job's; Enter withheld"
                        + (f" (first foreign row: {shown!r})" if shown else ""))
@@ -5270,7 +5300,7 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
                                "not started")
             if live and turn_started(before, screen, text):
                 return True, f"turn started after {n} Enter(s)"
-        state = box_state(screen, text)
+        state = box_state(screen, text, settled=settled)
         if state != OURS:
             return False, (f"no turn started and the composer no longer holds just "
                            f"the job ({state}); Enter not pressed again")
