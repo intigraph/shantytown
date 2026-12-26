@@ -550,3 +550,26 @@ def test_invalid_drain_policy(tmp_path, extra):
     (tmp_path / "shantytown.toml").write_text(CONFIG + extra)
     with pytest.raises(config.ConfigError):
         config.load(tmp_path)
+
+
+def test_drain_defers_stop_when_plate_is_unknown(tmp_path, monkeypatch):
+    from shantytown import agent_hold, stop_event
+    f = draining(tmp_path)
+    (tmp_path / "crew").mkdir()
+    (tmp_path / "crew/team.json").write_text('{"role":"lead","harness":"claude"}')
+    f.tick(base=80)
+
+    def unavailable(*args, **kwargs):
+        assert kwargs["require_complete"]
+        raise RuntimeError("unreadable plate")
+
+    monkeypatch.setattr(stop_event, "_plate_reader", unavailable)
+    assert not agent_hold.finish_turn(tmp_path, "team")
+    assert not agent_hold.reason(tmp_path, "team")
+
+
+def test_replayed_crossing_does_not_drain(tmp_path):
+    f = draining(tmp_path)
+    f.tick(5, base=75)
+    f.tick(6, base=Reading(pct=100, at=NOW))
+    assert not f.state()["drains"] and not f.box.unread("team")

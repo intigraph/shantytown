@@ -709,6 +709,7 @@ drain_pct = { codex = 80 }
 """)
     (tmp_path / "dream-sprint.json").write_text('{"drains":{"codex":{"since":100}}}')
     f, calls = feeder(tmp_path, monkeypatch, [row("routine"), row("urgent", priority=0)])
-    f.reg = NS(get=lambda name: NS(name=name, harness="codex"))
+    from shantytown.protocols import Agent
+    f.reg = NS(get=lambda name: Agent(name, harness="codex"))
     f.sweep()
     assert calls == [("urgent", "a")]
