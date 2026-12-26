@@ -276,3 +276,24 @@ def test_dry_run_close_does_not_warn(tmp_path, capsys):
     item, _ = _close(tmp_path, "no block", dry_run=True)
     assert item.status == "open"
     assert "entities-used" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", [
+    "Was publication recorded correctly?",
+    "Long description\r\n" * 4000 + "Was publication recorded correctly?  \r\n",
+    "```text\r\npublication recorded\r\n```\r\n",
+    "publication recorded; details",
+    "Publication recorded",
+    "publication recorded\nMore text",
+])
+def test_public_text_preserves_authored_lines(text):
+    assert eu.public_text(text) == text
+
+
+@pytest.mark.parametrize("docs_only", [True, False])
+def test_public_text_removes_generated_receipt(docs_only):
+    from shantytown.publication_receipt import _delta_note
+    delta = dict(tested_head="a" * 40, published_head="b" * 40, delta_commits=2,
+                 docs_only=docs_only, delta_files=["example.md"])
+    text = "Was publication recorded correctly?\r\npublication recorded" + _delta_note(delta)
+    assert eu.public_text(text) == "Was publication recorded correctly?"

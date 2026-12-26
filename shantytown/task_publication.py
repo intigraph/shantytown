@@ -203,7 +203,7 @@ def adopt_pending_pr(rec):
             'publication_binding': {key: own[key] for key in ('repo', 'pr', 'branch', 'head')}}
 
 
-def own_published_heads(rec, workspace) -> set:
+def own_published_heads(rec, workspace, branch) -> set:
     """Heads this job itself published and read back.
 
     Two sources: the controller ledger's verified receipt, and the job's own
@@ -214,15 +214,29 @@ def own_published_heads(rec, workspace) -> set:
     heads = set()
     pub = rec.get('publication')
     if (isinstance(pub, dict) and pub.get('verified') is True and pub.get('pr') == rec.get('pr')
+            and pub.get('repo') == rec.get('repo') and pub.get('branch') == branch
             and eph._SHA.fullmatch(pub.get('head') or '')):
         heads.add(pub['head'])
     receipt = pending_receipt(rec, workspace)
-    if receipt is not None and receipt['pr'] == rec.get('pr'):
+    if receipt is not None and receipt['pr'] == rec.get('pr') and receipt['branch'] == branch:
         heads.add(receipt['head'])
     return heads
 
 
-def publish(rec, head, *, gh, git=_git, run=subprocess.run):
+def advanced_by_own_publish(rec, lease, current, *, git=_git):
+    """A receipt names a candidate. Prove the branch and local descent too."""
+    workspace = rec.get('workspace')
+    if not workspace or any(current.get(k) != lease.get(k) for k in ('repo', 'pr', 'branch')):
+        return False
+    moved = current['head']
+    if moved not in own_published_heads(rec, workspace, current['branch']):
+        return False
+    if git('-C', workspace, 'cat-file', '-e', f'{moved}^{{commit}}').returncode:
+        return False
+    return not git('-C', workspace, 'merge-base', '--is-ancestor', lease['head'], moved).returncode
+
+
+def publish(rec, head, *, gh, git=_git, run=subprocess.run, ending_public=None):
     """Publish the tested commit to this existing PR's actual in-repo head ref.
 
     A lost reply is UNKNOWN and is never retried here. The caller must inspect
@@ -274,31 +288,13 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     if not origin or (origin[0].lower() not in ('github.com', 'www.github.com')) != (rec.get('forge', 'github') == 'forgejo') or '/'.join(origin[1:]).lower() != repo.lower():
         raise eph.Refused('publication origin does not match this task job\'s forge repository')
 
-    def advanced_by_own_publish(current):
-        # aegis-n27d.8.2 P4: a job's own earlier publish (the focused runner's
-        # automatic checkpoint, or an earlier --publish) moves the PR head past
-        # the launch lease. The receipt reaches the ledger only after the
-        # supervisor merges it, so the job's next --publish refused its own
-        # push (7 jobs, 7.4 h in 3 days). Accept the move only when the branch
-        # is unchanged, the new head is one this job published, the commit is
-        # already in this workspace, and it descends from the lease.
-        moved = current.get('head')
-        if ({k: current.get(k) for k in ('repo', 'pr', 'branch')}
-                != {k: lease.get(k) for k in ('repo', 'pr', 'branch')}):
-            return False
-        if moved not in own_published_heads(rec, workspace):
-            return False
-        if git('-C', workspace, 'cat-file', '-e', f'{moved}^{{commit}}').returncode:
-            return False
-        return not git('-C', workspace, 'merge-base', '--is-ancestor', lease['head'], moved).returncode
-
     def binding(info):
         if rec.get('job') == 'triage':
             from .pr_triage import eligible
             if not eligible(info, repo, forge=rec.get("forge", "github")) or info['head']['sha'] != rec.get('head'):
                 raise eph.Refused('PR triage ownership, holds or observed head changed')
         current = pr_binding(repo, pr, info, forge=rec.get("forge", "github"))
-        if current != lease and not advanced_by_own_publish(current):
+        if current != lease and not advanced_by_own_publish(rec, lease, current, git=git):
             raise eph.Refused('PR publication binding moved since task launch; inspect and re-test before publishing')
         branch, tip = current['branch'], current['head']
         if git('-C', workspace, 'check-ref-format', '--branch', branch).returncode:
@@ -324,7 +320,9 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     item_exists = publication_text.item_checker()
     warnings = []
     try:
-        public = publication_text.public_target(gh, repo, forge=rec.get("forge", "github"))
+        public = ending_public
+        if public is None:
+            public = publication_text.public_target(gh, repo, forge=rec.get("forge", "github"))
         publication_text.commits(read, tip, head, item_exists=item_exists, public=public)
         if public:
             # Existing metadata is already public and this repair does not edit it.

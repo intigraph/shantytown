@@ -5674,22 +5674,25 @@ from its last `style` commit was released under Style. The automatic `wip(task)`
 snapshot commit never titles a PR, and neither does the checkpoint placeholder
 `chore(task): preserve source progress`, even when a commit copies that lint-valid
 subject; a job with no other conventional subject refuses with
-that reason rather than inventing a title. The body is the declared body, else the result summary. Instead of refusing, the public
-text guard redacts what it finds in the final title and body (tracker IDs, configured
-classes, credentials, digests) to `[redacted]`, re-scans the result, and records the
-redacted classes as `redacted` on `end_publication`. A job's own `--publish`
-title and body updates are sanitized the same way. A new PR is created ready
-for review, after the ending pushes the branch at the final head; an existing job PR (including one already published at this head) has
-its body replaced and is marked ready for review, then read back. A body the job
-set on that PR during its run with `--publish --pr-body-file` is kept instead:
-that `--publish` marks the PR in `.work/pr-metadata.json`, and the ending keeps
-the PR's current body and adds the summary under `## Result summary`, preceded
-by the marker line `<!-- st:result-summary -->`. A later ending replaces only the
-section that marker starts, never one inside a fenced code block, so a body that
-quotes the heading or has a report section of its own keeps it. The ending once replaced install notes
-and deployment values a job had written there. A body the job never set is
-replaced as before, and a new PR still opens with the declared body, else the
-summary. Its title is
+that reason rather than inventing a title. The ending reads repository visibility from the forge.
+Public repositories and unreadable visibility use the declared `--pr-body-file`.
+Without one, the description lists the title, changed files and
+“Tests: see the checks of this pull request”. The full job report stays in the
+item evidence. Public descriptions and review comments omit the
+`entities-used` block and publication receipt line.
+
+On an existing public PR the ending preserves authored text, including edits by
+a person. It removes an older generated section starting at the unfenced
+`<!-- st:result-summary -->` marker. Only a blank description or the checkpoint
+placeholder needs a new body. Private PRs still use the declared body or report,
+and append a marked result summary when the job set the body during its run.
+
+The public text guard redacts tracker IDs, configured classes, credentials and
+digests in new metadata, re-scans it and records the redacted classes on
+`end_publication`. A metadata update can follow a head advance on the same
+branch only with this job's verified publication receipt and local proof that
+the new commit descends from the earlier one. The controller reads the edit back.
+Its title is
 replaced only when it is the WIP placeholder or not conventional: a follow-on job
 keeps the title the PR already carries. A job's own `--publish --pr-title` on an
 existing PR obeys the same rule, and replaces a real title only with

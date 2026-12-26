@@ -5054,8 +5054,8 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
 
 def _public_review_body(rec, verdict, head, summary):
     """Only reviewer findings can cross from the private report to the forge."""
-    from . import publication_text
-    findings = summary.strip()
+    from . import entities_used, publication_text
+    findings = entities_used.public_text(summary).strip()
     # The bound job and item are private even without a deployment denylist.
     for key in ("name", "item"):
         if value := rec.get(key):

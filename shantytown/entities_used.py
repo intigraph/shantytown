@@ -107,15 +107,34 @@ def strip(summary: str) -> str:
 
     A review_scope report reads every line after its follow-ups heading as a
     finding, so a briefed block there turned a valid review into a refusal."""
-    kept, inside = [], False
-    for line in (summary or "").splitlines():
+    return "\n".join(_without_blocks((summary or "").splitlines()))
+
+
+def _without_blocks(lines):
+    inside = False
+    for line in lines:
         if inside:
             inside = not _CLOSE.match(line)
         elif _OPEN.match(line):
             inside = True
         else:
-            kept.append(line)
-    return "\n".join(kept)
+            yield line
+
+
+# Match publication_receipt.merge and its optional delta, never prose about it.
+_RECEIPT = re.compile(
+    r"publication recorded(?:; tested head [0-9a-f]{40}, published head [0-9a-f]{40}: "
+    r"[0-9]+ commit\(s\) after the tested head, (?:docs-only|UNTESTED code) delta: .+)?"
+)
+
+
+def public_text(text: str) -> str:
+    """Keep report bookkeeping off the forge, including a final receipt."""
+    lines = text.splitlines(keepends=True)
+    if lines and _RECEIPT.fullmatch(lines[-1].rstrip("\r\n")):
+        lines.pop()
+    cleaned = "".join(_without_blocks(lines))
+    return cleaned.rstrip() if cleaned != text else text
 
 
 def briefed(rec: dict) -> bool:

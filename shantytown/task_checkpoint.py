@@ -270,7 +270,7 @@ def record_body_set(rec, pr):
     A job on an existing PR wrote install notes and deployment values into the
     body with --publish --pr-body-file; its DONE ending then replaced that body
     with the report summary and the notes were lost without a word. The marker
-    tells finalize() to keep the body and add the summary below it. It is kept
+    lets private PRs keep the body and add the summary below it. It is kept
     apart from the declared body, which replaces the summary on a new PR."""
     return _write_declared(rec, {**_declared_doc(rec), 'body_set_on': pr})
 
@@ -384,7 +384,47 @@ def kept_body(current, summary):
     return f'{base}\n\n{SUMMARY_SECTION}\n\n{summary.strip()}'
 
 
-def _sanitize(api, repo, forge, fields):
+def _ending_public(api, repo, forge):
+    from . import publication_providers, publication_text
+    if not publication_providers.provider_for(forge).accepts_client(api):
+        raise eph.Refused('publication refused: target forge mismatch')
+    try:
+        return publication_text.public_target(api, repo, forge=forge)
+    except publication_text.Refused:
+        # No positive private evidence means no report or private trailer.
+        return True
+
+
+def _public_copy(text):
+    from .entities_used import public_text
+    start = _summary_start(text)
+    if start is not None:
+        text = text[:start].rstrip()
+    return public_text(text)
+
+
+def _public_body(rec, head, title):
+    """Only a declaration or the tested diff can supply new public prose."""
+    _, declared = declared_metadata(rec)
+    body = _public_copy(declared or '')
+    if body.strip():
+        return body
+    base = rec.get('worktree_base_sha') or f'{head}^'
+    paths = preflight.git(rec['workspace'], 'diff', '--name-only', base, head, '--')
+    lines = [title, '', 'Changed files', '']
+    footer = 'Tests: see the checks of this pull request'
+    remaining = METADATA_BODY_MAX - len((title + footer).encode()) - 64
+    for path in paths.splitlines():
+        line = f'- `{path}`'
+        remaining -= len(line.encode()) + 1
+        if remaining < 0:
+            lines.append('- …')
+            break
+        lines.append(line)
+    return '\n'.join([*lines, '', footer])
+
+
+def _sanitize(api, repo, forge, fields, *, public=None):
     """Redact guarded tokens from the job's own metadata instead of refusing it.
 
     Two finished jobs stayed WIP drafts because their summaries named tracker
@@ -393,7 +433,11 @@ def _sanitize(api, repo, forge, fields):
     they are replaced, and the redacted text is re-scanned before any write."""
     from . import publication_text
     try:
-        public = publication_text.public_target(api, repo, forge=forge)
+        if public is None:
+            public = publication_text.public_target(api, repo, forge=forge)
+        if public:
+            fields = [(key, _public_copy(value) if key == 'PR body' else value)
+                      for key, value in fields]
         fields, removed = publication_text.redact(
             fields, item_exists=publication_text.item_checker(), public=public)
     except publication_text.Refused as error:
@@ -441,14 +485,14 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
             raise eph.Refused(str(error)) from None
     path = f'repos/{repo}/pulls/{pr}'
 
-    def bound(info):
-        current = task_publication.pr_binding(repo, pr, info, forge=forge)
-        if current['head'] != receipt['head'] or current['branch'] != receipt['branch']:
+    info = api(path)
+    current = task_publication.pr_binding(repo, pr, info, forge=forge)
+    if current['head'] != receipt['head'] or current['branch'] != receipt['branch']:
+        if not task_publication.advanced_by_own_publish(rec, receipt, current):
             raise eph.Refused('PR head moved after publication; metadata unchanged')
-        return info
+        receipt = {**receipt, 'head': current['head']}
 
     kept = None
-    info = bound(api(path))
     was_draft = _is_draft(info, forge)
     if 'title' in patch:
         wanted = kept_title(info.get('title'), patch['title'], scope_change=scope_change)
@@ -470,7 +514,9 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
     if not patch:
         return {**receipt, 'metadata': [], **({'title_kept': kept} if kept else {})}
     api(path, patch, method='PATCH')
-    info = bound(api(path))
+    info = api(path)
+    if task_publication.pr_binding(repo, pr, info, forge=forge) != current:
+        raise eph.Refused('PR head moved after publication; metadata unchanged')
     if ('title' in patch and info.get('title') != patch['title']
             or 'body' in patch and (info.get('body') or '').strip() != patch['body'].strip()):
         raise eph.Refused('PR metadata read-back UNKNOWN; inspect the PR before retrying')
@@ -487,7 +533,7 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
             **({'title_kept': kept} if kept else {})}
 
 
-def finalize(rec, receipt, title, body, *, api):
+def finalize(rec, receipt, title, body, *, api, public=None):
     """Bring an existing job PR to its DONE state: real title/body, not draft.
 
     GitHub does not re-run checks when a draft is merely undrafted after a stale
@@ -500,8 +546,6 @@ def finalize(rec, receipt, title, body, *, api):
     """
     from . import task_publication
     repo, pr, forge = rec['repo'], receipt['pr'], rec.get('forge', 'github')
-    values, public, redacted = _sanitize(api, repo, forge, [('PR title', title), ('PR body', body)])
-    title, body = values['PR title'], values['PR body']
     path = f'repos/{repo}/pulls/{pr}'
 
     def bound(info):
@@ -511,8 +555,24 @@ def finalize(rec, receipt, title, body, *, api):
         return info
 
     info = bound(api(path))
+    # A private read before the push can be stale by the time we edit the PR.
+    if not public:
+        public = _ending_public(api, repo, forge)
     body_kept = None
-    if body_set_on(rec) == pr:
+    fields = [('PR title', title)]
+    if public:
+        existing = _public_copy(info.get('body') or '')
+        # A partial forge response cannot prove the description is blank.
+        placeholder = existing.strip().replace('\r\n', '\n')
+        if 'body' not in info or placeholder not in ('', WIP_BODY, WIP_BODY + '\n\nBead: ' + rec['item']):
+            body, body_kept = existing, 'kept authored description'
+        else:
+            body = _public_body(rec, receipt['head'], kept_title(info.get('title'), title))
+    if not body_kept:
+        fields.append(('PR body', body))
+    values, _, redacted = _sanitize(api, repo, forge, fields, public=public)
+    title, body = values['PR title'], values.get('PR body', body)
+    if not public and body_set_on(rec) == pr:
         # The job wrote this body during its run; replacing it with the summary
         # silently lost its install notes and deployment values.
         composed = kept_body(info.get('body'), body)
@@ -530,10 +590,11 @@ def finalize(rec, receipt, title, body, *, api):
     title = kept_title(info.get('title'), title)
     if parked:
         title = _draft_title(info, forge, title) or info.get('title')
-    patch = {'body': body}
+    patch = {} if public and ('body' not in info or info['body'] == body) else {'body': body}
     if info.get('title') != title:
         patch['title'] = title
-    api(path, patch, method='PATCH')
+    if patch:
+        api(path, patch, method='PATCH')
     if forge != 'forgejo' and info.get('draft') and not parked:
         node = info.get('node_id')
         if not isinstance(node, str) or not node:
@@ -543,14 +604,14 @@ def finalize(rec, receipt, title, body, *, api):
                         'variables': {'id': node}})
     info = bound(api(path))
     if (info.get('title') != title or _still_draft(info, forge) != parked
-            or (info.get('body') or '').strip() != body.strip()):
+            or 'body' in patch and (info.get('body') or '').strip() != body.strip()):
         raise eph.Refused('final publication read-back UNKNOWN; inspect the PR before retrying')
     return {**receipt, 'final': True, **({'redacted': redacted} if redacted else {}),
             **({'body_kept': body_kept} if body_kept else {}),
             **({'draft_kept': 'existing draft kept; a person un-drafts it'} if parked else {})}
 
 
-def push_branch(rec, head, *, api, git=eph._git):
+def push_branch(rec, head, *, api, git=eph._git, ending_public=None):
     """Push the job's own branch, never opening a PR (aegis-b3d9).
 
     Unfinished work must not surface as a public pull request: nine draft
@@ -573,7 +634,9 @@ def push_branch(rec, head, *, api, git=eph._git):
         raise eph.Refused('checkpoint HEAD differs from tested commit')
     try:
         preflight.verify_origin(ws, rec['repo'], api)
-        public = publication_text.public_target(api, rec['repo'], forge=rec.get('forge', 'github'))
+        public = ending_public
+        if public is None:
+            public = publication_text.public_target(api, rec['repo'], forge=rec.get('forge', 'github'))
         preflight.git(ws, 'fetch', '--no-tags', 'origin', 'refs/heads/main')
         fresh = preflight.git(ws, 'rev-parse', 'FETCH_HEAD^{commit}')
         publication_text.commits(lambda *args: preflight.git(ws, *args), fresh, head,
@@ -707,6 +770,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             raise
     else:
         title, body = WIP_TITLE, WIP_BODY
+    public = _ending_public(api, rec['repo'], rec.get('forge', 'github')) if final else None
     if not rec.get('pr') and rec.get('job') == 'task' and rec.get('workspace'):
         rec = task_publication.adopt_pending_pr(rec)
     if not rec.get('pr'):
@@ -714,13 +778,13 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             return push_branch(rec, head, api=api, git=git)
         # The branch may already be on the forge from an earlier checkpoint at an
         # older head; creation needs the forge branch to be exactly this head.
-        push_branch(rec, head, api=api, git=git)
+        push_branch(rec, head, api=api, git=git, ending_public=public)
     # aegis-n27d.8.2 P3 (adopt_pending_pr above): a job that already has its own
     # PR continues on it; the existing-PR path re-proves the branch, head,
     # ancestry and lease against the forge before it pushes.
     if rec.get('pr'):
-        receipt = task_publication.publish(rec, head, gh=api, git=git)
-        return finalize(rec, receipt, title, body, api=api) if final else receipt
+        receipt = task_publication.publish(rec, head, gh=api, git=git, ending_public=public)
+        return finalize(rec, receipt, title, body, api=api, public=public) if final else receipt
     if (rec.get('job') != 'task' or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)):
         raise eph.Refused('draft checkpoint requires a live attended task job')
@@ -737,8 +801,10 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     from .bound_haul import draft
     as_draft = not final or draft(rec)
     if final:
+        if public:
+            body = _public_body(rec, head, title)
         values, _, redacted = _sanitize(api, rec['repo'], rec.get('forge', 'github'),
-                                        [('PR title', title), ('PR body', body)])
+                                        [('PR title', title), ('PR body', body)], public=public)
         title, body = values['PR title'], values['PR body']
     reconcile_resumed_pr(rec, api)
     from . import pr_hold
@@ -752,7 +818,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
         options['hold_details'] = rec['hold_details']
     try:
         result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
-                               create=True, draft=as_draft, api=api, hold_paths=True, **options)
+                               create=True, draft=as_draft, api=api, hold_paths=True, ending_public=public, **options)
     except Exception as error:
         # The forge may have created the PR and lost only the reply: its
         # existence is UNKNOWN, never absent, until a forge read settles it.
