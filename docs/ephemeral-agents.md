@@ -272,11 +272,13 @@ not refused. A test fails when a new command is in neither list, and when a comm
 that is not refused leads to a call that stops or starts an agent.
 
 Reads and `--dry-run` still work. So does a job's own ending: once its result is in
-the ledger, its teardown and the drain that follows run as before. The result admits only
-the functions and the `st agent spawn` commands of that ending; the other commands in the
-table stay refused, with `<job> is an ended job and may not ...`. The timer and the crew
-are not affected. A refused drain leaves one line in the drain's log,
-`<root>/ephemeral/queue-drain.log`, because it has no terminal to print to.
+the ledger, its teardown and the drain that follows run as before. Of the commands in the
+table the result admits `st agent spawn --drain` and nothing else. Every other one is
+refused with `<job> is an ended job and may not ...`, also `st agent stop`, `cycle`,
+`answer` and `input` with the job's own name, and also from a shell the job left behind
+without `SHANTY_AGENT`. The timer and the crew are not affected. A refused drain leaves
+one line in the drain's log, `<root>/ephemeral/queue-drain.log`, because it has no
+terminal to print to.
 
 `st agent cycle` is the exception: inside a job, running or ended, `--dry-run` does not
 admit `--self` or `--serve-request`. Outside a job, `--self --dry-run` says what it would

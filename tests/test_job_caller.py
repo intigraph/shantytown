@@ -186,13 +186,17 @@ def test_only_a_recorded_result_lets_a_job_end_itself(tmp_path, inside):
 
 @pytest.fixture
 def parents(tmp_path, monkeypatch, _not_inside_a_job):
-    """The real detection on a made-up process tree: (own name, *names of the parents)."""
+    """The real detection on a made-up process tree: (own name, *names of the parents).
+    None is a process without the variable."""
     trees = iter(range(99))
 
     def use(own, *names):
-        monkeypatch.setenv("SHANTY_AGENT", own)
+        if own is None:
+            monkeypatch.delenv("SHANTY_AGENT", raising=False)
+        else:
+            monkeypatch.setenv("SHANTY_AGENT", own)
         proc = _proc(tmp_path / f"tree{next(trees)}", *(
-            ("sh", [f"SHANTY_AGENT={name}"]) for name in (own, *names)), ("tmux: server", []))
+            ("sh", [f"SHANTY_AGENT={name}"] if name else []) for name in (own, *names)), ("tmux: server", []))
         monkeypatch.setattr(job_caller, "current", functools.partial(_not_inside_a_job, proc=proc))
     return use
 
@@ -217,8 +221,9 @@ def test_the_name_of_a_finished_job_does_not_hide_the_job_that_runs(tmp_path, pa
         assert job_caller.refusal(tmp_path, "x")            # and so do the functions
 
 
-def test_a_finished_job_may_drain_and_clean_up_but_not_act_on_the_crew(tmp_path, parents, monkeypatch):
-    """Its result admits what its own ending runs, and no other command."""
+def test_a_finished_job_may_report_tear_down_and_drain(tmp_path, parents, monkeypatch):
+    """The whole ordinary ending: the report, then the teardown and the drain it starts.
+    test_an_ended_job_is_refused_every_command_but_its_drain has what it may not run."""
     _record(tmp_path, state="live")
     parents(JOB, JOB)
 
@@ -231,7 +236,7 @@ def test_a_finished_job_may_drain_and_clean_up_but_not_act_on_the_crew(tmp_path,
         eph.teardown(tmp_path, JOB, kill_session=_never)
 
     _record(tmp_path, **ENDED)
-    assert refusal(*report) == refusal("agent", "spawn", "--drain") == refusal("agent", "stop", JOB) == ""
+    assert refusal(*report) == refusal("agent", "spawn", "--drain") == ""
     monkeypatch.setattr(eph, "abandoned_launches", lambda root: ["one"])
     monkeypatch.setattr(eph, "_drain_environment", lambda root, source=None: {})
     started, killed = [], []
@@ -240,8 +245,6 @@ def test_a_finished_job_may_drain_and_clean_up_but_not_act_on_the_crew(tmp_path,
         assert eph.kick_drain(tmp_path) and started[0][-1] == "--drain"
     eph.teardown(tmp_path, JOB, kill_session=killed.append)
     assert killed == [f"st-{JOB}"] and eph.read(tmp_path, JOB)["state"] == eph.DONE
-    for command in (PREVIEW, ["agent", "cycle", "crewone"], ["agent", "stop", "crewone"]):
-        assert refusal(*command).startswith(f"{JOB} is an ended job and may not "), command
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the parents from /proc")
@@ -251,19 +254,21 @@ def test_a_real_child_with_the_name_of_a_finished_job_is_refused(tmp_path, _not_
     _record(root, name=OTHER, **ENDED)
     outer = _not_inside_a_job()
 
-    def drain(shell):
-        """What st says to a drain under this shell. The child runs only the check."""
+    def says(shell, *command, own=(f"SHANTY_AGENT={OTHER}",)):
+        """What st says to this command under this shell. The child runs only the check."""
         code = ("import sys; from shantytown import cli, job_caller; "
                 "print(job_caller.command_refusal(cli._parse_args(sys.argv[1:])))")
         return subprocess.run(
-            ["sh", "-c", 'env SHANTY_AGENT="$0" "$@"; exit $?', OTHER, sys.executable, "-c", code,
-             "--root", str(root), "agent", "spawn", "--drain"],
+            ["sh", "-c", 'env "$@"; exit $?', "sh", *own, sys.executable, "-c", code,
+             "--root", str(root), "agent", "spawn", *command],
             env=dict(os.environ, SHANTY_AGENT=shell, PYTHONPATH=str(Path(job_caller.__file__).parent.parent)),
             cwd=tmp_path, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
-    assert drain(JOB).startswith(f"{outer or JOB} is a running job and may not ")
+    assert says(JOB, "--drain").startswith(f"{outer or JOB} is a running job and may not ")
     if outer:                       # a job runs this suite: finished too, as far as this root knows
         _record(root, name=outer, **ENDED)
-    assert drain(OTHER) == ""
+    assert says(OTHER, "--drain") == says(OTHER, "--drain", own=("-u", "SHANTY_AGENT")) == ""
+    for own in ((f"SHANTY_AGENT={OTHER}",), ("-u", "SHANTY_AGENT")):
+        assert says(OTHER, "--stop", JOB, own=own).startswith(f"{outer or OTHER} is an ended job and may not ")
 
 
 # --- every fleet write --------------------------------------------------------
@@ -367,6 +372,50 @@ COMMANDS = [
     ["repo", "worktree", "app", "crewone", "--gc"], ["ops", "hooks", "unregister", "x"],
     ["work", "jobs", "run", "x"],
 ]
+
+
+#: The same with the name of the job that calls. A running job may do these to itself.
+OWN = [["agent", "stop", JOB], ["agent", "cycle", JOB, "-r", "x"], ["agent", "cycle", JOB, "--self", "-r", "x"],
+       ["agent", "cycle", JOB, "--serve-request"], ["agent", "answer", JOB, "1"],
+       ["agent", "input", JOB, "--clear"], ["agent", "input", JOB, "--dismiss"],
+       ["agent", "spawn", "--stop", JOB], ["agent", "spawn", "--retry", JOB],
+       ["agent", "spawn", "--release-slot", JOB]]
+DRAIN = ["agent", "spawn", "--drain"]
+#: (own name, *names of the parents) of a process that an ended job left behind.
+LEFT_BEHIND = {"with its name": (JOB, JOB), "detached, without a name": (None, None, JOB),
+               "with a crew name": ("crewone", JOB)}
+
+
+@pytest.mark.parametrize("tree", LEFT_BEHIND.values(), ids=LEFT_BEHIND)
+@pytest.mark.parametrize("command", [c for c in COMMANDS if c != DRAIN] + OWN, ids=" ".join)
+def test_an_ended_job_is_refused_every_command_but_its_drain(
+        tmp_path, parents, monkeypatch, capsys, command, tree):
+    """Every form of `st agent spawn` was admitted, so a shell that a job left behind
+    could stop, retry or start other jobs. Asked of st itself, with the real detection."""
+    _record(tmp_path, **ENDED)
+    parents(*tree)
+    monkeypatch.setattr(cli, "_launch_apart", _never)
+    monkeypatch.setattr(cli, "_run_command", _never)
+    assert cli.main(["--root", str(tmp_path), *command]) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert err.startswith(f"  refused: {JOB} is an ended job and may not ") and err.count("\n") == 1
+
+
+@pytest.mark.parametrize("tree", LEFT_BEHIND.values(), ids=LEFT_BEHIND)
+def test_an_ended_job_may_drain(tmp_path, parents, monkeypatch, tree):
+    """Without this the test above could pass because everything is refused."""
+    _record(tmp_path, **ENDED)
+    parents(*tree)
+    ran = []
+    monkeypatch.setattr(cli, "_run_command", lambda a: ran.append(a.drain) or cli.OK)
+    assert cli.main(["--root", str(tmp_path), *DRAIN]) == cli.OK and ran == [True]
+
+
+def test_the_ended_job_is_asked_about_every_refused_spawn_mode():
+    def modes(commands):
+        return {mode for command in commands if command[:2] == ["agent", "spawn"]
+                for mode in job_caller.SPAWN_REFUSED if "--" + mode.replace("_", "-") in command}
+    assert modes(COMMANDS) == set(job_caller.SPAWN_REFUSED)
 
 
 def _leaves(parser, path=()):

@@ -182,18 +182,26 @@ def _unless(what: str, *flags: str):
 
 
 def _to_another(what: str, *flags: str):
-    """`what`, unless the agent is this job itself or none is named.
+    """`what`, with the agent in place of {}, unless that is the running job itself
+    or none is named. An ended job may not do it to itself either: `st agent stop`
+    with its own name is `st agent spawn --stop` by another spelling.
 
     A command that names nobody is about the agent in the environment, and a
     scratch test may have put a crew member there."""
     asked = _when(what, *flags)
-    return lambda a: "" if (getattr(a, "agent", None) or os.environ.get("SHANTY_AGENT")
-                            or None) in (None, current(root=a.root)) else asked(a)
+
+    def check(a) -> str:
+        job = current(root=a.root)
+        if job and _ended(a.root, job):
+            return asked(a).format("an agent")
+        agent = getattr(a, "agent", None) or os.environ.get("SHANTY_AGENT") or None
+        return "" if agent in (None, job) else asked(a).format("another agent")
+    return check
 
 
 def _cycle(a) -> str:
     """Another agent's cycle, and the preview of a request for the job's own."""
-    return _to_another("cycle another agent")(a) or (
+    return _to_another("cycle {}")(a) or (
         "preview a cycle request" if getattr(a, "self_", False) and getattr(a, "dry_run", False) else "")
 
 
@@ -215,16 +223,16 @@ def _tend(a) -> str:
 #: given arguments would do, or ''. A preview (_previews) is never refused.
 FLEET_WRITES = {
     "spawn": _spawn,
-    # The job's own Stop hook carries out an operator's after-turn stop.
-    "stop": lambda a: "" if a.agent == current(root=a.root) else "stop another agent",
+    # A running job's own Stop hook carries out an operator's after-turn stop.
+    "stop": _to_another("stop {}"),
     "cycle": _cycle,
     "harness": _when("restart an agent", "now"),
     "account": _when("restart an agent", "now"),
     "new": _when("start an agent"),
     "start": _when("start the crew"),
     "attach": _unless("start an agent", "no_start"),
-    "answer": _to_another("answer for another agent"),
-    "input": _to_another("clear another agent's input", "clear", "dismiss"),
+    "answer": _to_another("answer for {}"),
+    "input": _to_another("clear the input of {}", "clear", "dismiss"),
     "failure": _when("clear an agent's failure hold", "clear"),
     "hold-feed": _unless("change an agent's work feed", "status"),
     "tend": _tend,
@@ -286,9 +294,11 @@ def command_refusal(a) -> str:
     """Why this st command must not run here, or ''."""
     what = _fleet_write(a)
     # An ending starts no st command but a drain. Any other command from an ended
-    # job is a leftover script or a borrowed name, so its result admits nothing.
-    why = refusal(a.root, what, ending=a.cmd == "spawn") if what else ""
-    if why and a.cmd == "spawn" and a.drain:
+    # job is a leftover shell or a borrowed name. All of `spawn` was admitted here
+    # once, so a detached shell of an ended job could stop or start other jobs.
+    drain = a.cmd == "spawn" and a.drain
+    why = refusal(a.root, what, ending=drain) if what else ""
+    if why and drain:
         from . import drain_log
         drain_log.refused(a.root, why)
     return why
