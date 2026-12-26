@@ -175,3 +175,28 @@ def test_failed_hold_comment_receipt_only_signals_a_retry(tmp_path):
     eph.record_publication(tmp_path, rec["name"], payload, workspace)
     retry = eph.read(tmp_path, rec["name"])["hold_retry"]
     assert retry["pr"] == 7 and "body" not in retry
+
+
+@pytest.mark.parametrize('retained', [False, True])
+def test_finish_keeps_receipt_details_out_of_checkpoint(tmp_path, monkeypatch, retained):
+    from shantytown import task_checkpoint
+    rec, _, _ = fixture(tmp_path)
+    detail = receipts._delta_note(dict(tested_head=HEAD, published_head='b' * 40,
+                                       delta_files=['one.py', 'two files.py'],
+                                       docs_only=False, delta_commits=1))
+
+    def merge(*args):
+        if retained:
+            raise eph.Refused('Verification failed.\nAdditional details.')
+        return 'publication recorded' + detail
+
+    summaries = []
+    monkeypatch.setattr(receipts, 'merge', merge)
+    monkeypatch.setattr(task_checkpoint, 'preserve',
+                        lambda *args, **kwargs: summaries.append(kwargs['summary']))
+    monkeypatch.setattr(eph, 'run_end', lambda *args: None)
+    monkeypatch.setattr(eph, 'notify', lambda *args, **kwargs: [])
+    result, _ = eph.finish(tmp_path, rec['name'], 'done', 'Fixed recovery.', 'report',
+                           persist_event=None, comment=None, schedule_teardown=lambda name: None, now=1)
+    assert ('Additional details.' if retained else detail) in result['result']['summary']
+    assert summaries == ['Fixed recovery.']

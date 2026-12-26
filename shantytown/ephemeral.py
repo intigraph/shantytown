@@ -7748,6 +7748,9 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                 summary += f'\nmerge held: proposals retained in mini {name} at head {cursor}'
             elif outcome['phase'] != 'retired':
                 verdict = 'blocked'
+    # Receipt errors and file names can contain arbitrary prose and newlines.
+    # Keep them on the evidence item without parsing them back out of PR text.
+    checkpoint_summary = summary
     from .publication_receipt import merge
     try:
         if note := merge(root, name):
@@ -7778,7 +7781,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             try:
                 if note := task_checkpoint.preserve(root, current, api_context=request,
                                                      publication_items=policy.ephemeral.publication_items,
-                                                     verdict=verdict, summary=summary):
+                                                     verdict=verdict, summary=checkpoint_summary):
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__

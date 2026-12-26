@@ -185,13 +185,19 @@ def kept_title(current, proposed, *, scope_change=False):
 
 # Receipts can share a line with the change and its test results. Match
 # their status syntax so a description of the reporting code survives.
+_GATE_NAME = (r'(?:internal gates?|deployment preflight|(?:per-job )?Shuttle key check|'
+              r'shuttle_run|task-order|hook pairing)')
+# Inline copies end at sentence boundaries. A dot inside a file name is data.
+_RECEIPT_DETAIL = r'(?:[^.;]|[.;](?=\S))+'
 _REPORT_RECEIPT = re.compile(
-    r'(?:^|[ \t])(?:'
-    r'publication recorded(?:; tested head .*)?'
-    r'|publication receipt retained: .*'
+    r'(?:(?:^|[ \t])(?:'
+    rf'publication recorded(?:; tested head [\da-f]+, published head [\da-f]+: {_RECEIPT_DETAIL})?'
+    rf'|publication receipt retained: {_RECEIPT_DETAIL}'
     r'|(?:SKIPPED|MISSING|PASSED|FAILED): (?:per-job )?Shuttle key check(?: \(source-only work\))?'
-    r'|(?:internal gates?|deployment preflight|(?:per-job )?Shuttle key check|'
-    r'shuttle_run|task-order|hook pairing):? (?:passed|failed|skipped|missing|unknown|error|ok)'
+    r')|'
+    # Without a colon, only a standalone status is distinguishable from prose.
+    rf'(?:(?:^|[ \t]){_GATE_NAME}:|(?:^|(?<=[.;]))[ \t]*{_GATE_NAME}) '
+    r'(?:passed|failed|skipped|missing|unknown|error|ok)'
     r')(?:[.;](?=\s|$)|\s*$)', re.I)
 
 

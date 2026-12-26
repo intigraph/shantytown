@@ -1039,9 +1039,10 @@ def test_repair_preserves_authored_body(source, monkeypatch, forge, draft):
 
 
 @pytest.mark.parametrize('body', [None, '', '  ', checkpoint.WIP_BODY])
-def test_repair_fills_empty_or_checkpoint_body(source, monkeypatch, body):
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_repair_fills_empty_or_checkpoint_body(source, monkeypatch, body, forge):
     _, rec, head, api, writes, _ = _existing_pr(
-        source, monkeypatch, 'github', draft=False, title=FEAT, visibility='private', body=body)
+        source, monkeypatch, forge, draft=False, title=FEAT, visibility='private', body=body)
     receipt = dict(pr=7, branch=f"wt/{rec['name']}", head=head)
     if body:
         api(f"repos/{rec['repo']}/pulls/7", {'body': body + '\n\nBead: ' + rec['item']}, method='PATCH')
@@ -1055,6 +1056,19 @@ def test_repair_fills_empty_or_checkpoint_body(source, monkeypatch, body):
 @pytest.mark.parametrize(('report', 'expected'), [
     ('Fixed recovery. 12 tests passed. SKIPPED: per-job Shuttle key check (source-only work)',
      'Fixed recovery. 12 tests passed.'),
+    ('Fixed task-order error.', 'Fixed task-order error.'),
+    ('Fixed task-order error. 12 tests passed.', 'Fixed task-order error. 12 tests passed.'),
+    ('Fixed recovery. publication receipt retained: verified. 12 tests passed.',
+     'Fixed recovery. 12 tests passed.'),
+    ('Fixed recovery. publication recorded; tested head abc, published head def: '
+     '1 commit(s) after the tested head, docs-only delta: docs/cli.md. 12 tests passed.',
+     'Fixed recovery. 12 tests passed.'),
+    ('publication receipt retained: publication receipt branch differs', 'fix(module): finish the change'),
+    ('task-order UNKNOWN. Hook pairing UNKNOWN.', 'fix(module): finish the change'),
+    ('publication recorded; tested head abc, published head def: '
+     '2 commit(s) after the tested head, UNTESTED code delta: one.py, two.py',
+     'fix(module): finish the change'),
+    ('Fixed hook pairing error handling.', 'Fixed hook pairing error handling.'),
     ('Fixed task-order reporting', 'Fixed task-order reporting'),
     ('Fixed task-order error handling.', 'Fixed task-order error handling.'),
     ('Fixed deployment preflight and internal gates.', 'Fixed deployment preflight and internal gates.'),
