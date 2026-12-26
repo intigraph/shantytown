@@ -1641,6 +1641,26 @@ def test_tree_kept_for_open_work_loses_its_validation_copy(validated):
     assert any(r['path'] == str(copy) and r['bytes'] >= 65536 for r in rows)
 
 
+def test_validation_copy_swapped_during_listing_survives(validated, monkeypatch):
+    _, _, tree = validated
+    copy = validation(tree)
+    (tree / 'source').write_text('uncommitted\n')
+    note = copy / 'notes.md'
+    iterdir = Path.iterdir
+
+    def swap_after_listing(path):
+        yield from iterdir(path)
+        if path == copy and not note.exists():
+            copy.rename(copy.with_name('original'))
+            copy.mkdir()
+            note.write_text('keep')
+
+    monkeypatch.setattr(Path, 'iterdir', swap_after_listing)
+    rows = reap(validated)
+    assert note.read_text() == 'keep'
+    assert any(r['path'] == str(copy) and r['reason'] == 'directory changed' for r in rows), rows
+
+
 def test_failed_job_loses_the_copy_inside_its_diagnosis_window(validated):
     _, _, tree = validated
     copy = validation(tree)

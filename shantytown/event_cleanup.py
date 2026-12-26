@@ -333,9 +333,11 @@ def validation_copies(tree, run=git):
     if not real_directory(parent):
         return
     for p in sorted(parent.glob('validation-*')):
-        if not real_directory(p) or not {e.name for e in p.iterdir()} <= VALIDATION_PARTS:
+        if not real_directory(p):
             continue
         identity = directory_identity(p)
+        if not {e.name for e in p.iterdir()} <= VALIDATION_PARTS:
+            continue
         tracked = run('-C', tree, 'ls-files', '-z', '--', str(p.relative_to(tree)))
         if tracked.returncode or tracked.stdout:
             continue
@@ -677,9 +679,11 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
         for target in cfg['targets']:
             p, repo = Path(target['path']), Path(target['repo'])
             if (p in registered and real_directory(p) and real_directory(repo) and p != repo
-                    and not inside(repo, p) and (p / 'CACHEDIR.TAG').is_file()
-                    and not (p / 'CACHEDIR.TAG').is_symlink()):
+                    and not inside(repo, p)):
                 identity = directory_identity(p)
+                tag = p / 'CACHEDIR.TAG'
+                if not tag.is_file() or tag.is_symlink():
+                    continue
                 refusal = guard(root, owner, repo, run=run, rec=rec)
                 if refusal:
                     rows.append(dict(path=str(p), bytes=0, reason=refusal))
