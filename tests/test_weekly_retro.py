@@ -1,3 +1,5 @@
+import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -501,7 +503,7 @@ def live_usage(tmp_path, monkeypatch):
     monkeypatch.setenv("SHANTY_HOST", "local")
     usage = SimpleNamespace(pct=80)
     gov = SimpleNamespace(policy=SimpleNamespace(max_age_seconds=300),
-                          reader=SimpleNamespace(read_all=lambda: {"seven_day": Reading(pct=usage.pct)}))
+                          reader=SimpleNamespace(read_all=lambda: {"seven_day": Reading(pct=usage.pct, at=time.time())}))
     monkeypatch.setattr(cli, "_local_governors", lambda a: (config.load(tmp_path), {"base": gov}))
     return usage
 
@@ -677,8 +679,7 @@ def test_stale_drain_cannot_stop(tmp_path, drain_stop, change, path):
         draining_config.write_text(draining_config.read_text().replace('"ops",', '"team",'))
     elif change in ("host", "harness"):
         card = f.cards.get("team")
-        setattr(card, change, "remote" if change == "host" else "codex")
-        f.cards.set(card)
+        f.cards.set(replace(card, host="remote") if change == "host" else replace(card, harness="codex"))
     elif change == "card":
         (tmp_path / "crew/team.json").unlink()
     else:
@@ -718,3 +719,26 @@ def test_drain_reconciles_release(drain_stop, monkeypatch, failure):
         assert result == 0
         assert not f.box.unread("ops")
         assert all(not f.tracker.get(item.id).assignee for item in items)
+
+
+@pytest.mark.parametrize("operator", [False, True])
+def test_drain_rechecks_after_handoff(tmp_path, drain_stop, monkeypatch, operator):
+    from shantytown import agent_hold
+
+    f = drain_stop
+    f.tracker.create("later", priority=2, assignee="team")
+    update = f.tracker.update
+
+    def release(key, **kwargs):
+        result = update(key, **kwargs)
+        f.usage.pct = None
+        if operator:
+            agent_hold.clear(tmp_path, "team")
+            agent_hold.hold(tmp_path, "team", "operator")
+        return result
+
+    monkeypatch.setattr(f.tracker, "update", release)
+    assert f.stop() != 0
+    assert f.panes.exists("team")
+    record = agent_hold.store(tmp_path).get("team")
+    assert (record.by == "operator") if operator else record is None

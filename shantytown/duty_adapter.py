@@ -111,15 +111,17 @@ def _repool(a, tracker, card, held, *, stopped=False):
     from . import dream_drain
     projection = getattr(tracker, 'stranded_rows', None)
     dream = getattr(a, '_dream_hold', None)
+    maximum = None
     if dream:
         from .config import load
         rows = dream_drain.assignments(tracker, a.agent)
-        maximum = load(a.root).dream.sprint.priority_max
-        if (agent_hold.store(a.root).get(a.agent) != dream
-                or (not stopped and dream_drain.unfinished(rows, maximum))):
-            raise ValueError('drain hold or assignments changed')
         if not stopped:
-            rows = [r for r in rows if r['status'] == 'open']
+            maximum = load(a.root).dream.sprint.priority_max
+            if (agent_hold.store(a.root).get(a.agent) != dream
+                    or dream_drain.unfinished(rows, maximum)):
+                raise ValueError('drain hold or assignments changed')
+        statuses = {'open', 'in_progress'} if stopped else {'open'}
+        rows = [r for r in rows if r['status'] in statuses]
     elif callable(projection):
         rows = projection([a.agent])
     else:
@@ -144,7 +146,7 @@ def _repool(a, tracker, card, held, *, stopped=False):
     if dream:
         # A batch can fail after a successful prefix, including on read-back.
         a._release_items = [row['id'] for row in work]
-    _release(a, tracker, card, work, projection, maximum if dream and not stopped else None)
+    _release(a, tracker, card, work, projection, maximum)
     if dream:
         a._release_items = []
 

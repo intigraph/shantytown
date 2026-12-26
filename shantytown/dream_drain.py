@@ -238,7 +238,8 @@ def authorized(root, name, record):
     try:
         args = SimpleNamespace(root=Path(root))
         cfg, governors = cli._local_governors(args)
-        readings = weekly_retro._readings(cfg, governors, time.time(), lambda _: None)
+        now = time.time()
+        readings = weekly_retro._readings(cfg, governors, now, lambda _: None)
         card = cli._registry(args).get(name)
         host = local_host(root)
         policy, drains = active(root)
@@ -248,9 +249,12 @@ def authorized(root, name, record):
                 and name not in policy.keep and not looks_like_job(name)
                 and host and card.host == host and card.name == name
                 and harness.name_for(card, root=root) == h
-                and any(kind == h and source in drain["sources"] and reading is not None
+                and any(kind == h and reading is not None
                         and reading.pct >= policy.drain_pct[h]
-                        for source, (kind, reading) in readings.items())
+                        and (reset is None or (now < reset and
+                             (reading.reset_at is None or reading.reset_at <= reset + sprint.RESET_JITTER_S)))
+                        for source, reset in drain["sources"].items()
+                        for kind, reading in [readings.get(source, (None, None))])
                 and agent_hold.store(root).get(name) == record):
             return True
     except Exception:
