@@ -6836,8 +6836,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 print(json.dumps(found, indent=2, sort_keys=True))
             else:
                 print("\n".join("  " + line for line in stranded_starts.render(found)))
-            return CANNOT_TELL if any(r["state"] == stranded_starts.UNKNOWN
-                                      for r in found["tickets"]) else OK
+            return CANNOT_TELL if stranded_starts.cannot_tell(found) else OK
         if a.list:
             recs = eph.listing(a.root, eph.records(a.root))
             queued = eph.tickets(a.root)

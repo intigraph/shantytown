@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from shantytown import cli, ephemeral as eph, governor_metrics, lost_starts as ls
-from shantytown import stop_event, stop_policy, work_item
+from shantytown import stop_event, stop_policy, stranded_starts, work_item
 from shantytown.seed_notify import NewSeedNotifier
 
 NOW = 1_790_000_000.0        # in the past: a comment is stamped with the real clock
@@ -767,14 +767,16 @@ def test_exact_read_removes_closed_task_without_a_listing(root):
     drop(root)
     (root / "items").mkdir()
     (root / "items/it-1.json").write_text('{"status":"closed"}')
-    assert lost(root) == []
+    assert ls.evaluate(root, now=NOW, reads=1)["lost"] == []
 
 
 def test_exact_read_failure_keeps_missing_task_unknown(root):
     drop(root)
     board(root, {"id": "it-9"})
-    (row,) = ls.evaluate(root, now=NOW)["lost"]
+    result = ls.evaluate(root, now=NOW, reads=1)
+    (row,) = result["lost"]
     assert row["state"] == "unknown" and "[item state UNKNOWN]" in ls.line(row, NOW)
+    assert result["items_unread"] == 0          # it was read, and the read failed
 
 
 def test_exact_reads_only_for_distinct_uncovered_candidates(root, monkeypatch):
@@ -791,7 +793,150 @@ def test_exact_reads_only_for_distinct_uncovered_candidates(root, monkeypatch):
         return SimpleNamespace(id=item, status="in_progress", priority=1)
 
     monkeypatch.setattr(work_item, "exact", exact)
-    rows = ls.evaluate(root, now=NOW)["lost"]
+    rows = ls.evaluate(root, now=NOW, reads=20)["lost"]
     assert sorted(reads) == ["it-1", "it-5"]
     assert {r["item"]: r["state"] for r in rows} == dict.fromkeys(
         ["it-1", "it-3", "it-5"], "open")
+
+
+# --- the limit on exact reads ----------------------------------------------------------------
+
+@pytest.fixture
+def exact_reads(monkeypatch):
+    """Every exact item read, answered with `answers[item]`, by default an open item."""
+    calls, answers = [], {}
+
+    def exact(tracker, item):
+        calls.append(item)
+        return SimpleNamespace(id=item, status=answers.get(item, "in_progress"), priority=1)
+    monkeypatch.setattr(work_item, "exact", exact)
+    return SimpleNamespace(calls=calls, answers=answers)
+
+
+def tend(root, now=NOW):
+    """The judgement of one tend pass, the only one that reads by itself."""
+    return stranded_starts.evaluate(root, now=now, keep=True, run=lambda *a, **k: 1 / 0)
+
+
+def test_fifty_missing_items_cost_twenty_reads_a_pass_and_all_are_read_after_three(root, exact_reads):
+    items = [f"it-{n}" for n in range(50)]
+    for n, item in enumerate(items):
+        drop(root, item, n=n, reason="launch refused: no room")
+    board(root, {"id": "it-99"})
+    left = []
+    for turn in range(3):
+        before = len(exact_reads.calls)
+        result = tend(root, NOW + 60 * turn)
+        assert len(exact_reads.calls) - before == 20
+        left.append((result["items_unread"],
+                     sum(row["state"] == "unknown" for row in result["tickets"])))
+    assert left == [(30, 30), (10, 10), (0, 0)]
+    assert set(exact_reads.calls) == set(items)
+    # The third pass had ten turns over: they went to the items read longest ago.
+    assert set(exact_reads.calls[50:]) <= set(exact_reads.calls[:20])
+
+
+def test_items_not_read_yet_are_counted_where_people_look(root, exact_reads):
+    for n in range(21):
+        drop(root, f"it-{n}", n=n)
+    tend(root)
+    assert "1 item(s) not read yet, state UNKNOWN" in "\n".join(ls.render(ls.evaluate(root, now=NOW)))
+    assert "st_eph_lost_start_unread_items 1\n" in ls.metrics(root, now=NOW)
+
+
+def test_slow_reads_end_together_at_the_time_limit_and_the_rest_come_first_next(root, monkeypatch):
+    from threading import Event
+    for n in range(3):
+        drop(root, f"it-{n}", n=n)
+    calls, release = [], Event()
+
+    def exact(tracker, item):
+        calls.append(item)
+        release.wait(20)
+        raise TimeoutError
+    monkeypatch.setattr(work_item, "exact", exact)
+    monkeypatch.setattr(ls, "ITEM_READS_SECONDS", 0.2)
+    began = time.monotonic()
+    result = ls.evaluate(root, now=NOW, reads=20)
+    took = time.monotonic() - began
+    release.set()
+    assert took < 5 and calls == ["it-0"]
+    assert [row["state"] for row in result["lost"]] == ["unknown"] * 3
+    assert result["items_unread"] == 2                     # the slow one had its turn
+    monkeypatch.setattr(work_item, "exact", lambda _t, item: calls.append(item) or 1 / 0)
+    ls.evaluate(root, now=NOW + 60, reads=2)
+    assert sorted(calls[1:]) == ["it-1", "it-2"]
+
+
+def test_no_stop_hook_metric_or_plain_list_reads_an_item(root, exact_reads, monkeypatch, capsys):
+    now = time.time()
+    drop(root, at=now - 5 * HOUR)
+    tend(root, now - 7 * 60)
+    drop(root, "it-2", at=now - 60, n=2)
+    assert exact_reads.calls == ["it-1"]
+    out = json.loads(_haul_stop(root, monkeypatch, capsys).out)
+    # The state is the saved one, with its age. The start since then has none yet.
+    assert "it-1  LOST START  P1" in out["reason"]
+    assert "Item states from the last tend pass, 7m ago" in out["reason"]
+    after = stop_policy._with_lost_starts(
+        root, "boss", stop_policy.Inputs(me="boss", role="administrator"),
+        stop_policy.Verdict(False, "", stop_policy.BY_NOTHING))
+    assert after.block and "last tend pass, 7m ago" in after.reason
+    ls.metrics(root, now=now)
+    assert cli.main(["--root", str(root), "agent", "spawn", "--list"]) == cli.OK
+    assert "[item state UNKNOWN]" in capsys.readouterr().out
+    assert exact_reads.calls == ["it-1"]
+
+
+def test_a_saved_state_is_not_used_for_ever(root, exact_reads):
+    drop(root)
+    tend(root)
+    for later, state in ((ls.BOARD_STALE_S - 1, "open"), (ls.BOARD_STALE_S + 1, "unknown")):
+        assert ls.evaluate(root, now=NOW + later)["lost"][0]["state"] == state
+
+
+def test_an_item_found_closed_is_not_read_again_until_a_newer_start_is_refused(root, exact_reads):
+    exact_reads.answers["it-1"] = "closed"
+    drop(root)
+    for later in (0, 60, 48 * HOUR):
+        assert tend(root, NOW + later)["lost"] == 0
+    assert exact_reads.calls == ["it-1"]
+    exact_reads.answers["it-1"] = "in_progress"            # reopened, and refused again
+    drop(root, at=NOW + 49 * HOUR, n=2)
+    assert tend(root, NOW + 50 * HOUR)["lost"] == 1
+    assert exact_reads.calls == ["it-1", "it-1"]
+
+
+def test_a_newer_listing_that_shows_a_closed_item_reopens_it(root, exact_reads):
+    exact_reads.answers["it-1"] = "closed"
+    drop(root)
+    tend(root)
+    board(root, {"id": "it-1"}, at=NOW - 60)               # listed before that read
+    assert lost(root) == []
+    board(root, {"id": "it-1"}, at=NOW + 60)
+    assert lost(root, NOW + 120) == ["it-1"]
+
+
+@pytest.mark.parametrize("how", ["settled", "closed"])
+def test_a_failed_job_that_is_over_is_not_carried_for_ever(root, exact_reads, how):
+    exact_reads.answers["it-1"] = "closed" if how == "closed" else "in_progress"
+    job(root, **ended("launch failed", "job not started"))
+    ls.refresh(root, now=NOW)
+    (eph.ledger_dir(root) / "eph-task-abc123.json").unlink()        # archived meanwhile
+    assert lost(root) == ["it-1"]
+    if how == "settled":
+        ls.note_comment(root, "it-1", "PARKED: later", actor="lead1", now=NOW)
+    for later in (60, 120):
+        tend(root, NOW + later)
+    assert json.loads((ls.directory(root) / "latest.json").read_text())["carried"] == []
+    assert exact_reads.calls == (["it-1"] if how == "closed" else [])
+
+
+def test_a_torn_record_of_the_reads_is_named_and_repaired(root, exact_reads):
+    drop(root)
+    tend(root)
+    (ls.directory(root) / "item-reads.json").write_text("{torn")
+    result = ls.evaluate(root, now=NOW)
+    assert result["unknown"] == ["item-reads"] and result["lost"][0]["state"] == "unknown"
+    tend(root, NOW + 60)
+    assert ls.evaluate(root, now=NOW + 60)["unknown"] == []

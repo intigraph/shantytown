@@ -155,6 +155,21 @@ def test_pull_requests_past_the_pass_budget_are_unknown_and_each_is_read_once(ro
     assert sorted(r["state"] for r in result["tickets"]) == ["stranded", "stranded", "unknown"]
 
 
+def test_the_pull_request_read_longest_ago_comes_first(root):
+    """The same first twenty had every read of every pass; the others stayed UNKNOWN."""
+    ids = [f"it-{n}" for n in range(45)]
+    board(root, *({"id": i} for i in ids))
+    for n, item in enumerate(ids):
+        drop(root, item=item, reason=APPROVED.replace("#7", f"#{100 + n}"), n=n)
+    run, stranded = gh(), set()
+    for turn in range(3):
+        result = ss.evaluate(root, now=NOW + 60 * turn, run=run)
+        assert len(run.calls) == 20 * (turn + 1)
+        stranded |= {r["item"] for r in result["tickets"] if r["state"] == "stranded"}
+    assert stranded == set(ids)
+    assert len({argv[3] for argv in run.calls[:45]}) == 45
+
+
 # --- the item -----------------------------------------------------------------------------
 
 def test_a_closed_or_deferred_item_resolves(root):
@@ -409,6 +424,16 @@ def test_list_stranded_says_so_when_there_is_none(root, capsys, monkeypatch):
     monkeypatch.setattr(ss, "evaluate", lambda r, _e=ss.evaluate, **k: _e(r, now=NOW, run=gh()))
     assert cli.main(["--root", str(root), "agent", "spawn", "--list", "--stranded"]) == 0
     assert "no stranded or UNKNOWN job start tickets (grace 30 min)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("extra", [[], ["--json"]])
+def test_list_stranded_is_not_ok_when_all_it_has_is_an_unreadable_record(root, capsys, extra):
+    place = eph.queue_dir(root) / "dropped"
+    place.mkdir()
+    (place / "q-00000000000a.json").write_text("{torn")
+    argv = ["--root", str(root), "agent", "spawn", "--list", "--stranded", *extra]
+    assert cli.main(argv) == cli.CANNOT_TELL
+    assert "q-00000000000a" in capsys.readouterr().out
 
 
 def test_the_reap_pass_judges_alerts_once_and_saves_the_judgement_for_the_gauge(root, monkeypatch):

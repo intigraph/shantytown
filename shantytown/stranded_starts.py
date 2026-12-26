@@ -33,8 +33,8 @@ STRANDED = "stranded"
 UNKNOWN = "unknown"
 #: The grace period when the deployment states none, in minutes.
 GRACE_DEFAULT_MINUTES = 30
-#: Pull requests read in one pass. The tend pass has other work, and a longer list is
-#: read on the next pass: the rest are UNKNOWN until then, never resolved.
+#: Pull requests read in one pass, those read longest ago first. The tend pass has other
+#: work, so the rest are UNKNOWN until a later pass reads them, never resolved.
 PR_READS_PER_PASS = 20
 PR_READ_TIMEOUT_S = 20
 
@@ -175,32 +175,42 @@ def judge(rows, *, now: float, grace_s: float, pulls: dict, ended: dict,
 
 def evaluate(root, *, now=None, run=subprocess.run, reads=PR_READS_PER_PASS,
              keep=False) -> dict:
-    """Judge every lost start now. Reads each named pull request once, `reads` at most.
+    """Judge every lost start now. Reads each named pull request once, `reads` at most,
+    and the items no listing shows, within the limits of `lost_starts`.
 
     `keep`: the tend pass also saves the lost-start evaluation it judged, so the pass
     evaluates once."""
     now = time.time() if now is None else now
     extras: dict = {}
-    found = (lost_starts.refresh if keep else lost_starts.evaluate)(root, now=now, extras=extras)
+    found = (lost_starts.refresh if keep else lost_starts.evaluate)(
+        root, now=now, extras=extras, reads=lost_starts.ITEM_READS_PER_PASS)
     grace = grace_seconds(root)
     rows = [*found["lost"], *extras["waited"]]
-    pulls: dict = {}
-    for row in rows:
-        named = named_pull(row["reason"])
-        if not named or now - row["at"] < grace or (named[0], named[1]) in pulls:
-            continue
-        if reads <= 0:
-            pulls[named[0], named[1]] = "not read this pass"
-            continue
-        reads -= 1
+    named = {f"{pull[0]}#{pull[1]}": pull[:2] for row in rows if now - row["at"] >= grace
+             and (pull := named_pull(row["reason"]))}
+    unknown = list(found["unknown"])
+    turns_path = directory(root) / "pull-reads.json"
+    seen = lost_starts.turns(turns_path, unknown)
+    pulls: dict = dict.fromkeys(named.values(), "not read this pass")
+    for name in lost_starts.longest_ago(named, seen)[:reads]:
+        seen[name] = {"at": now, "facts": {}}
         try:
-            pulls[named[0], named[1]] = read_pull(named[0], named[1], run=run)
+            pulls[named[name]] = seen[name]["facts"] = read_pull(*named[name], run=run)
         except Exception as error:  # noqa: BLE001 — an unread pull request is UNKNOWN
-            pulls[named[0], named[1]] = f"read failed ({type(error).__name__})"
+            pulls[named[name]] = f"read failed ({type(error).__name__})"
+    lost_starts.save_turns(root, turns_path, seen, named)
     judged = judge(rows, now=now, grace_s=grace, pulls=pulls, ended=extras["ended"],
                    hosts_unread=[*found["hosts_unread"], *extras["starts_unread"]])
     return {"at": now, "grace_s": grace, "tickets": judged,
-            "unreadable_records": found["unknown"], "lost": len(found["lost"])}
+            "unreadable_records": sorted(set(unknown)), "items_unread": found["items_unread"],
+            "lost": len(found["lost"])}
+
+
+def cannot_tell(result: dict) -> bool:
+    """Something here is UNKNOWN. An unreadable record may be a stranded ticket, so a list
+    that is empty but for such records is not a clean answer either."""
+    return bool(result["unreadable_records"] or result["items_unread"]
+                or any(row["state"] == UNKNOWN for row in result["tickets"]))
 
 
 # --- what people see ----------------------------------------------------------------------
@@ -216,6 +226,8 @@ def render(result: dict) -> list[str]:
         state = "STRANDED" if row["state"] == STRANDED else "UNKNOWN (" + "; ".join(row["why"]) + ")"
         lines.append(f"{row['ticket']}  {row['item']}  {_age(row['age_s'])}  {row['class']}  "
                      f"{state}  next: {row['next']}")
+    if result["items_unread"]:
+        lines.append(lost_starts.unread_line(result["items_unread"]))
     if result["unreadable_records"]:
         lines.append(lost_starts.unknown_line(result["unreadable_records"]))
     return lines or [f"no stranded or UNKNOWN job start tickets "

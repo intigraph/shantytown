@@ -1439,11 +1439,21 @@ counted apart instead of being called silent. A settled note silences the item t
 
 The tend pass saves its open listing in `ephemeral/lost-starts/board.json`.
 If the copy is missing, unreadable, over an hour old or omits a candidate,
-st reads that item by exact ID from the configured tracker. Each pass makes
-at most one such read per distinct candidate, including lost reviews. A closed
-item clears a lost task. A missing or failed exact read leaves the task visible
-as `[item state UNKNOWN]`, which does not block a stop. Unreadable records
-are counted separately and never block a stop.
+the tend reap pass and `--list --stranded` read that item by exact ID from the
+configured tracker:
+
+- One run reads at most 20 items and takes at most 10 seconds for all of them.
+- The item read longest ago comes first. The turns are kept in
+  `ephemeral/lost-starts/item-reads.json`, so a restart does not begin at the front.
+- An answer is used for an hour. An item found closed is not read again, until a newer
+  start for it fails or a newer listing shows it open.
+- An item that was not reached is UNKNOWN and is counted on its own line.
+
+Nothing else reads the tracker for this. The Stop hooks, the metrics and the plain
+`--list` use the states the last tend pass saved, and the stop notice says how old they
+are. A closed item clears a lost task. A missing or failed exact read leaves the task
+visible as `[item state UNKNOWN]`, which does not block a stop. Unreadable records are
+counted separately and never block a stop.
 
 Each tend pass publishes, with no item text in any label:
 
@@ -1452,6 +1462,7 @@ Each tend pass publishes, with no item text in any label:
 | `st_eph_lost_starts{priority,reason}` | lost starts; reason is `approved-head`, `done-head`, `red-base`, `limit`, `crash`, `expired`, `merged-without-review` or `other` |
 | `st_eph_lost_start_oldest_age_seconds{priority}` | age of the oldest, 0 when there is none |
 | `st_eph_lost_start_unknown_records` | records that did not read |
+| `st_eph_lost_start_unread_items` | items whose state is UNKNOWN because no pass has reached them yet |
 | `st_eph_lost_start_evaluated_timestamp_seconds` | time of the last evaluation |
 | `st_eph_lost_start_board_timestamp_seconds` | time of the board copy; absent when there is none |
 | `st_eph_silent_priority_items{priority}` | silent P0 and P1 items; absent when the board copy is over an hour old |
@@ -1485,8 +1496,10 @@ A ticket is **STRANDED** when, after `[ephemeral] stranded_grace_minutes` (defau
   without an outcome.
 
 A read that fails (the forge, an exact item lookup, a peer) makes the ticket **UNKNOWN**,
-never resolved. At most 20 pull requests are read in one pass; the rest are UNKNOWN until
-the next. A review dropped because its item closed stays on the plain list as merged
+never resolved. At most 20 pull requests are read in one pass, those read longest ago
+first; the rest are UNKNOWN until a later pass reaches them. The command exits with
+"cannot tell" when a ticket is UNKNOWN, an item was not reached or a record did not
+read, also when it lists no ticket. A review dropped because its item closed stays on the plain list as merged
 without review, and is not a stranded start.
 
 The next step comes from the class: approved head, arm auto-merge or merge at that exact
