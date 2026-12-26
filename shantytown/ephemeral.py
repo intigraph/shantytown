@@ -2835,11 +2835,11 @@ def claimable(queue: list[dict], running: list[dict], reserved: list[dict], now:
     live claim (`reserved`, see starting()) holds for a more urgent ticket is not
     free, and a ticket still waiting out its own delay does not start."""
     out = []
-    for t in route(queue, running, **routing):
+    for t in route(queue, running, now=now, **routing):
         if (t.get("not_before") or 0) > now:
             continue
         before = [c for c in reserved if _order(c) < _order(t)]
-        if not before or route([t], [*running, *before], **routing):
+        if not before or route([t], [*running, *before], now=now, **routing):
             out.append(t)
     return out
 
@@ -3029,7 +3029,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     from . import host_admission
     running = live_jobs(jobs)
     routes = dict(cap=cap, harness_caps=harness_caps or {}, shares=shares or {},
-                  job_caps=job_caps or {}, priority_slots=priority_slots, now=now)
+                  job_caps=job_caps or {}, priority_slots=priority_slots)
     reserved = starting(root, jobs, now, pid_alive=pid_alive)
     for t in claimable(queue, running, reserved, now, **routes):
         # Already tried this pass: try the next ticket, never stop the drain.
