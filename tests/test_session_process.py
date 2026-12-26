@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -106,7 +107,6 @@ def test_macos_agrees_with_ps():
     shown = subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())], text=True,
                            capture_output=True, check=True, env={"LC_ALL": "C", "TZ": "UTC"}).stdout
     import calendar
-    import time
     started = calendar.timegm(time.strptime(shown.strip(), "%a %b %d %H:%M:%S %Y"))
     assert sp.read(os.getpid())["start"] // 1_000_000 == started
 
@@ -190,8 +190,14 @@ def test_a_real_program_name_with_brackets_and_spaces(tmp_path, monkeypatch, she
     shutil.copy(shutil.which("sleep"), program)
     program.chmod(0o755)
     pid = shells([str(program), "60"])
-    # Popen returns after exec, so the kernel already shows the new name.
-    assert ") (" in Path(f"/proc/{pid}/stat").read_text()
+    # Immediately after Popen, procfs can still show the parent's Python name.
+    stat = Path(f"/proc/{pid}/stat")
+    expected = f"{pid} ({program.name}) "
+    deadline = time.monotonic() + 3
+    while not (record := stat.read_text()).startswith(expected):
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Expected {expected!r} in {stat}, got {record!r}")
+        time.sleep(0.01)
     got = _launch(tmp_path, _rec(tmp_path), monkeypatch, [str(pid)])[sp.FIELD]
     ps = subprocess.run(["ps", "-o", "etimes=", "-p", str(pid)], capture_output=True, text=True)
     uptime = float(Path("/proc/uptime").read_text().split()[0])
