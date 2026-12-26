@@ -121,10 +121,19 @@ def _without_blocks(lines):
             yield line
 
 
+# Match publication_receipt.merge and its optional delta, never prose about it.
+_RECEIPT = re.compile(
+    r"publication recorded(?:; tested head [0-9a-f]{40}, published head [0-9a-f]{40}: "
+    r"[0-9]+ commit\(s\) after the tested head, (?:docs-only|UNTESTED code) delta: .+)?"
+)
+
+
 def public_text(text: str) -> str:
-    """Keep report bookkeeping off the forge, including notes after the fence."""
-    cleaned = "".join(line for line in _without_blocks(text.splitlines(keepends=True))
-                      if "publication recorded" not in line.lower())
+    """Keep report bookkeeping off the forge, including a final receipt."""
+    lines = text.splitlines(keepends=True)
+    if lines and _RECEIPT.fullmatch(lines[-1].rstrip("\r\n")):
+        lines.pop()
+    cleaned = "".join(_without_blocks(lines))
     return cleaned.rstrip() if cleaned != text else text
 
 

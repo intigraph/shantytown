@@ -2270,7 +2270,7 @@ def test_metadata_follows_verified_own_push(source, monkeypatch):
 def test_public_report_fields_stay_private(source, monkeypatch):
     from shantytown import cli
     _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
-    text = 'Findings\n```entities-used\nInternal reused\n```\npublication recorded; details'
+    text = 'Findings\n```entities-used\nInternal reused\n```\npublication recorded'
     body = cli._public_review_body(rec, 'approve', head, text)
     assert 'Findings' in body and 'Internal' not in body and 'publication recorded' not in body
     checkpoint.update_metadata(rec, dict(rec['publication_binding'], verified=True), None, text, api=api)
@@ -2307,3 +2307,21 @@ def test_metadata_rejects_receipt_from_different_branch(source, monkeypatch):
     with pytest.raises(eph.Refused, match='head moved'):
         checkpoint.update_metadata(rec, receipt, None, BODY, api=api)
     assert writes == []
+
+
+@pytest.mark.parametrize('visibility', ['public', 'offline'])
+def test_existing_pr_rechecks_private_visibility_after_push(source, monkeypatch, visibility):
+    _, rec, head, api, writes, pushed = _existing_pr(source, monkeypatch, 'github', visibility='private')
+
+    def request(route, *args, **kwargs):
+        if route == f"repos/{rec['repo']}" and pushed:
+            if visibility == 'offline':
+                raise OSError()
+            return dict(api(route), visibility='public', private=False)
+        return api(route, *args, **kwargs)
+
+    result = checkpoint.publish(rec, head, api=request, verdict='done', summary=SUMMARY)
+    assert result['final']
+    body = writes[0][1]['body']
+    assert SUMMARY not in body and rec['item'] not in body
+    assert 'Tests: see the checks of this pull request' in body

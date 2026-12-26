@@ -546,8 +546,6 @@ def finalize(rec, receipt, title, body, *, api, public=None):
     """
     from . import task_publication
     repo, pr, forge = rec['repo'], receipt['pr'], rec.get('forge', 'github')
-    if public is None:
-        public = _ending_public(api, repo, forge)
     path = f'repos/{repo}/pulls/{pr}'
 
     def bound(info):
@@ -557,6 +555,9 @@ def finalize(rec, receipt, title, body, *, api, public=None):
         return info
 
     info = bound(api(path))
+    # A private read before the push can be stale by the time we edit the PR.
+    if not public:
+        public = _ending_public(api, repo, forge)
     body_kept = None
     fields = [('PR title', title)]
     if public:
