@@ -422,17 +422,27 @@ def _task_job(tmp_path, item, server=None):
     return rec, card, ws
 
 
-def test_a_jobs_quipu_reads_name_its_item_and_the_bound_hash_is_unchanged(tmp_path):
-    rec, card, ws = _task_job(tmp_path, "it-7")
+HTTP_ONLY = {"type": "http", "url": ANON["url"], "http_headers": ANON["headers"]}
+MIXED = dict(ANON, headers={"X-Quipu-Client": "claude", "Accept": "application/json"},
+             http_headers={"x-quipu-client": "codex", "Content-Type": "application/json"})
+MEDIA = {"Accept": "application/json", "Content-Type": "application/json"}
+
+
+@pytest.mark.parametrize("server, expected", [
+    (ANON, ANON["headers"]), (HTTP_ONLY, ANON["headers"]),
+    (MIXED, {**MEDIA, "X-Quipu-Client": "claude"}),
+])
+def test_a_jobs_quipu_reads_name_its_item_and_the_bound_hash_is_unchanged(tmp_path, server, expected):
+    rec, card, ws = _task_job(tmp_path, "it-7", server)
     templates = tmp_path / "provision"; templates.mkdir()
     (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
         "bobbin": {"type": "http", "url": "https://bobbin.example.invalid/mcp"}}}))
     provision.provision(card, tmp_path)
     kit = json.loads((ws / ".mcp.json").read_text())["mcpServers"]
     assert kit == {"quipu-read": dict(ANON, headers={
-        "X-Quipu-Client": "st-job", "X-Quipu-Agent": card.name, "X-Quipu-Task": "it-7"})}
+        **expected, "X-Quipu-Agent": card.name, "X-Quipu-Task": "it-7"})}
     stored = eph.read(tmp_path, card.name)["jobspec"]
-    assert stored == rec["jobspec"] and stored["resolved"]["server_defs"] == {"quipu-read": ANON}
+    assert stored == rec["jobspec"] and stored["resolved"]["server_defs"] == {"quipu-read": server}
     assert provision.provision(card, tmp_path) == ["quipu-read"]  # a second pass admits its own kit
 
 
@@ -1004,14 +1014,18 @@ def test_projection_cannot_publish_or_receipt_an_extra_server(tmp_path, monkeypa
     assert "kit_mcp_sha256" not in eph.read(tmp_path, rec["name"])
 
 
-def test_codex_launch_keeps_each_jobs_anonymous_read_headers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("server, expected", [
+    (ANON, ANON["headers"]), (HTTP_ONLY, ANON["headers"]),
+    (MIXED, {**MEDIA, "x-quipu-client": "codex"}),
+])
+def test_codex_launch_keeps_each_jobs_anonymous_read_headers(tmp_path, monkeypatch, server, expected):
     monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
     monkeypatch.setenv("QUIPU_AGENT", "ambient")
     monkeypatch.setenv("QUIPU_TASK", "ambient-1")
     base = tmp_path / "config.toml"
     base.write_text('model="fixture"\n')
     before = base.read_bytes(), base.stat().st_mtime_ns
-    spec = _job_server_spec()
+    spec = _job_server_spec(server)
     targets = {}
     for name in ("eph-task-example-2", "raptor-abc123"):
         ws = tmp_path / name
@@ -1025,10 +1039,10 @@ def test_codex_launch_keeps_each_jobs_anonymous_read_headers(tmp_path, monkeypat
     for name, path in targets.items():
         assert tomllib.loads(path.read_text())["mcp_servers"] == {"quipu-read": {
             "url": ANON["url"], "enabled_tools": ["quipu_query"],
-            "http_headers": {"X-Quipu-Client": "st-job", "X-Quipu-Agent": name,
+            "http_headers": {**expected, "X-Quipu-Agent": name,
                              "X-Quipu-Task": "Work-7.2"}}}
     assert (base.read_bytes(), base.stat().st_mtime_ns) == before
-    assert spec["server_defs"] == {"quipu-read": ANON}
+    assert spec["server_defs"] == {"quipu-read": server}
 
 
 @pytest.mark.parametrize("identity", [None, 7, "bad\nheader", "eph-task-other-3"])

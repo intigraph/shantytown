@@ -3661,8 +3661,10 @@ After checking the binding hash, st adds provenance only to the job's own
 record and job kind. `X-Quipu-Task` carries the exact valid item ID, so two
 jobs on the same item remain distinguishable. Missing or invalid values are
 omitted independently. Neither header grants access or changes the stored
-profile. Declaring either in `job_servers` refuses configuration. Codex launch
-writes both in the job's native `http_headers` table.
+profile. Declaring either in `job_servers` refuses configuration. Claude reads
+`headers` and Codex reads `http_headers`. If a profile supplies both, st
+merges them into the harness's native table. The native value wins when
+header names match case-insensitively.
 
 The job record keeps `launch_prompt`, measured on the first message st sends:
 

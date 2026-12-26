@@ -192,10 +192,10 @@ def selected(root, name):
         raise ValueError("job tool profile hash mismatch")
     agent = name if (rec.get("name") == name and len(name) <= 64
                      and eph.record_is_job(rec, *eph.JOBS)) else None
-    return _with_job_headers(parsed, rec.get("item"), agent)
+    return _with_job_headers(parsed, rec.get("item"), agent, harness=rec.get("harness"))
 
 
-def _with_job_headers(spec, item, agent=None):
+def _with_job_headers(spec, item, agent=None, *, harness=None):
     """Keep per-job provenance out of the hashed profile and shared kit."""
     from .task_order import valid_task
     headers = {}
@@ -203,12 +203,25 @@ def _with_job_headers(spec, item, agent=None):
         headers[TASK_HEADER] = item
     if agent:
         headers[AGENT_HEADER] = agent
-    if not spec.get("server_defs") or not headers:
+    if not spec.get("server_defs"):
         return spec
     defs = {}
     for name, server in spec["server_defs"].items():
-        key = "http_headers" if "http_headers" in server and "headers" not in server else "headers"
-        defs[name] = dict(server, **{key: {**server.get(key, {}), **headers}})
+        server = server.copy()
+        if harness in ("claude", "codex"):
+            # Each client reads only its native map. HTTP names compare
+            # case-insensitively, so keep the native spelling on collisions.
+            key, other = ("headers", "http_headers") if harness == "claude" else ("http_headers", "headers")
+            merged = {}
+            for fields in (server.pop(other, {}), server.pop(key, {}), headers):
+                for field, value in fields.items():
+                    merged[field.lower()] = (field, value)
+            if merged:
+                server[key] = dict(merged.values())
+        elif headers:
+            key = "http_headers" if "http_headers" in server and "headers" not in server else "headers"
+            server[key] = {**server.get(key, {}), **headers}
+        defs[name] = server
     return dict(spec, server_defs=defs)
 
 
