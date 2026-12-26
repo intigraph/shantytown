@@ -175,6 +175,62 @@ def test_a_failed_read_keeps_the_last_numbers_and_the_list_says_they_are_old(tmp
     assert "OLD" not in qp.lines(tmp_path, NOW + 480)[0]
 
 
+@pytest.mark.parametrize("source", ["listed", "wrote"])
+@pytest.mark.parametrize("failed", [False, True])
+def test_a_newer_unchanged_p0_supersedes_the_whole_batch(tmp_path, monkeypatch, source, failed):
+    _ticket(tmp_path, "it-1", 0, NOW - 100, "a" * 12)
+    qp.listed(tmp_path, [_row("it-1", 0)], NOW - 100, now=NOW)
+    monkeypatch.setattr(eph, "enqueue", lambda *a: pytest.fail("written again"))
+    accepted = {}
+
+    def read(items):
+        if source == "listed":
+            qp.listed(tmp_path, [_row("it-1", 0)], NOW + 1, now=NOW + 1)
+        else:
+            monkeypatch.setattr(qp.time, "time", lambda: NOW + 1)
+            qp.wrote(tmp_path, "it-1", 0)
+        accepted.update(qp._state(tmp_path))
+        if failed:
+            raise TimeoutError
+        return {"it-1": _row("it-1", 2)}
+
+    assert qp.refresh(tmp_path, POLICY, read, now=NOW)
+    assert _order(tmp_path) == [("it-1", 0)]
+    assert qp._state(tmp_path) == accepted
+    assert accepted["read_at"] == (NOW + 1 if source == "listed" else NOW - 100)
+
+
+def test_a_late_listing_preserves_the_failed_attempt_and_its_warning(tmp_path):
+    _ticket(tmp_path, "it-1", 2, NOW - 100, "a" * 12)
+    board = Board(**{"it-1": 1})
+    board.fails = True
+    assert qp.refresh(tmp_path, POLICY, board, now=NOW)
+    qp.listed(tmp_path, [_row("it-1", 0)], NOW - 50, now=NOW + 1)
+    assert _order(tmp_path) == [("it-1", 0)]
+    assert "TimeoutError" in qp.lines(tmp_path, NOW + 10)[0]
+    board.fails = False
+    for second in (10, 59):
+        assert not qp.refresh(tmp_path, POLICY, board, now=NOW + second)
+    assert qp.refresh(tmp_path, POLICY, board, now=NOW + 60)
+    assert "OLD" not in qp.lines(tmp_path, NOW + 60)[0]
+
+
+def test_a_slow_success_preserves_a_newer_failure(tmp_path):
+    _ticket(tmp_path, "it-1", 2, NOW, "a" * 12)
+    board = Board()
+    board.fails = True
+
+    def read(items):
+        assert qp.refresh(tmp_path, POLICY, board, now=NOW + 60)
+        return {"it-1": _row("it-1", 0)}
+
+    assert qp.refresh(tmp_path, POLICY, read, now=NOW)
+    assert qp._state(tmp_path)["tried_at"] == NOW + 60
+    assert "TimeoutError" in qp.lines(tmp_path, NOW + 61)[0]
+    qp.listed(tmp_path, [_row("it-1", 0)], NOW + 61, now=NOW + 62)
+    assert "OLD" not in qp.lines(tmp_path, NOW + 62)[0]
+
+
 def test_an_item_the_read_did_not_find_is_named(tmp_path):
     _ticket(tmp_path, "it-1", 1, NOW, "a" * 12)
     _ticket(tmp_path, "it-lost", 0, NOW, "b" * 12)

@@ -120,7 +120,7 @@ def follow(root, rows: dict, at: float, now: float) -> list[dict]:
                     new = dict(new, waits_on={"why": why, "until": now + HOLD_S})
             elif held and not held["why"].startswith(BLOCKER):
                 new = {k: v for k, v in new.items() if k != "waits_on"}
-        if {**new, "item_priority_at": None} == {**t, "item_priority_at": None}:
+        if not _changed(t, new):
             continue            # a pass that changes nothing writes nothing
         eph.enqueue(root, new)
         if _freed(t, new):
@@ -128,9 +128,33 @@ def follow(root, rows: dict, at: float, now: float) -> list[dict]:
     return freed
 
 
+def _changed(before: dict, after: dict) -> bool:
+    return {**before, "item_priority_at": None} != {**after, "item_priority_at": None}
+
+
 def _freed(before: dict, after: dict) -> bool:
     return not after.get("waits_on") and bool(
         before.get("waits_on") or eph.urgent(after) and not eph.urgent(before))
+
+
+def _superseded(state, at):
+    # An unchanged ticket keeps its old timestamp, so it cannot settle this race.
+    return at < max(state.get("read_at") or 0, state.get("wrote_at") or 0)
+
+
+def _accept(root, state, rows, at, now, *, wanted=None):
+    """Apply a current answer under the lock without losing a later attempt."""
+    freed = follow(root, rows, at, now)
+    state.update(read_at=at, tried_at=max(at, state.get("tried_at") or 0))
+    if at > (state.get("failed_at") or 0):
+        state.pop("failed_at", None)
+        state.pop("error", None)
+    if wanted is None:
+        state.pop("missing", None)
+    else:
+        state["missing"] = [i for i in wanted if i not in rows]
+    _save(root, state)
+    return freed
 
 
 def listed(root, rows, at: float, *, now: float | None = None) -> list[dict]:
@@ -141,11 +165,11 @@ def listed(root, rows, at: float, *, now: float | None = None) -> list[dict]:
         return []
     now = time.time() if now is None else now
     with eph.lock(root):
-        if at < (_state(root).get("read_at") or 0):
+        state = _state(root)
+        if _superseded(state, at):
             return []
-        freed = follow(root, {str(r["id"]): r for r in rows
-                              if isinstance(r, dict) and r.get("id")}, at, now)
-        _save(root, {"read_at": at, "tried_at": at})
+        items = {str(r["id"]): r for r in rows if isinstance(r, dict) and r.get("id")}
+        freed = _accept(root, state, items, at, now)
         return freed + [t for t in eph.tickets(root) if t.get("state") == eph.QUEUED
                         and t.get("waits_on") and t["waits_on"]["until"] <= now]
 
@@ -155,14 +179,21 @@ def wrote(root, item: str, level: int) -> list[dict]:
     if not any(_source(t) == item for t in eph.tickets(root)):
         return []
     with eph.lock(root):
-        now, freed = time.time(), []
+        now = time.time()
+        state = _state(root)
+        if _superseded(state, now):
+            return []
+        freed = []
         for t in eph.tickets(root):
             if _source(t) == item and t.get("state") == eph.QUEUED:
                 new = place(t, level, now)
-                eph.enqueue(root, new)
-                if _freed(t, new):
-                    freed.append(new)
-    return freed
+                if _changed(t, new):
+                    eph.enqueue(root, new)
+                    if _freed(t, new):
+                        freed.append(new)
+        # One write invalidates older answers without making a whole batch fresh.
+        _save(root, dict(state, wrote_at=now))
+        return freed
 
 
 def start_now(root, freed: list[dict]) -> bool:
@@ -190,7 +221,8 @@ def refresh(root, policy, read, *, now: float | None = None) -> bool:
     now = time.time() if now is None else now
     with eph.lock(root):
         state = _state(root)
-        if 0 <= now - max(state.get("tried_at") or 0, state.get("read_at") or 0) < READ_EVERY_S:
+        last = max(state.get("tried_at") or 0, state.get("read_at") or 0)
+        if last and now - last < READ_EVERY_S:
             return False
         waiting = [t for t in eph.tickets(root)
                    if t.get("state") == eph.QUEUED and not alert_ticket(t)]
@@ -204,12 +236,14 @@ def refresh(root, policy, read, *, now: float | None = None) -> bool:
     except Exception as failure:  # noqa: BLE001 — the last known numbers still order the queue
         rows, error = {}, type(failure).__name__
     with eph.lock(root):
+        state = _state(root)
+        if _superseded(state, now):
+            return True
         if error:
-            _save(root, dict(_state(root), failed_at=now, error=error))
+            if now > (state.get("failed_at") or 0):
+                _save(root, dict(state, failed_at=now, error=error))
         else:
-            follow(root, rows, now, now)
-            _save(root, {"read_at": now, "tried_at": now,
-                         "missing": [i for i in wanted if i not in rows]})
+            _accept(root, state, rows, now, now, wanted=wanted)
     return True
 
 
