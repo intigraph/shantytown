@@ -4732,7 +4732,7 @@ def card_for(rec: dict, *, unattended: bool) -> dict:
 
 # --- the job prompt -----------------------------------------------------------
 
-_REPORT_RULE = """Run each st agent spawn --report command alone in its own call, with no ;, &&, pipe or wrapper.
+_REPORT_RULE = """Run the report command alone in its own call, with no ;, &&, pipe or wrapper.
 Only one ACCEPTED report counts. A refused report does not count.
 If st says nothing was saved, correct the report and run the same command again.
 Never retry an accepted report or one whose delivery is uncertain."""
