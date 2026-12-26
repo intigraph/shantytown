@@ -125,7 +125,7 @@ def request_settle(rec) -> None:
 
 
 def pending_steps(rec):
-    """The request still to be written, or None. An ending replaces a late claim."""
+    """An ending replaces a late claim. The result notes can land independently."""
     box = rec.get("item_status") or {}
     if (box.get("settle") or {}).get("state") == "pending":
         yield "settle"
@@ -476,14 +476,23 @@ def _settle(root, rec, tracker):
     return "done", f"status {after['status']}"
 
 
-def _binding(rec, tracker):
+def _binding(root, rec, tracker):
     from .publication_binding import board_notes
 
-    receipt = rec.get("report_evidence") or {}
-    item = receipt.get("item")
-    if receipt.get("kind") != "child" or not item or item == rec["item"]:
-        raise RuntimeError("result child UNKNOWN")
+    settings, error = config.load_or_default(root)
+    if error:
+        raise RuntimeError("binding configuration UNKNOWN")
+    if not settings.ephemeral.board_binding:
+        return "left", "board binding disabled"
     document = rec["board_binding"]
+    if rec.get("bound_haul"):
+        item = next((member.get("result_child") for member in rec["bound_haul"]["members"]
+                     if member["id"] == document["items"][0]), None)
+    else:
+        receipt = rec.get("report_evidence") or {}
+        item = receipt.get("item") if receipt.get("kind") == "child" else None
+    if not isinstance(item, str) or not item or item == rec["item"] or item in document["items"]:
+        raise RuntimeError("result child UNKNOWN")
     notes = board_notes(document)
 
     def observed():
@@ -539,7 +548,7 @@ def attempt(root, name, tracker_of, *, acting=None, timeout=None, now=None, row=
                             tracker.timeout = min(timeout, tracker.timeout)
                         with acting(tracker, name) if acting else contextlib.nullcontext():
                             if kind == "binding":
-                                state, reason = _binding(rec, tracker)
+                                state, reason = _binding(root, rec, tracker)
                             elif kind == "claim":
                                 state, reason = _claim(root, rec, tracker, step, row)
                             else:

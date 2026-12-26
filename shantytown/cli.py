@@ -6499,13 +6499,10 @@ def _spawn_result_evidence(a):
         # Some adapters silently ignore status on create, leaving work in triage.
         if not getattr(tracker, '_supports_closed_children', False):
             raise RuntimeError('tracker cannot create closed evidence children')
-        parent = rec['item']
-        if rec.get('bound_haul') and rec.get('board_binding'):
-            parent = rec['board_binding']['items'][0]
-        exact(tracker, parent)
+        exact(tracker, rec['item'])
         # The files adapter has no command-line actor flag.
         fields = {}
-        if rec.get('board_binding') and isinstance(tracker, FilesTracker):
+        if (rec.get('board_binding') or rec.get('binding_member')) and isinstance(tracker, FilesTracker):
             fields['created_by'] = rec['name']
         # The generic read bound is too short for a loaded create; widen it
         # for this one write only.
@@ -6515,13 +6512,13 @@ def _spawn_result_evidence(a):
         try:
             with _declared_actor(tracker, rec['name']):
                 child = tracker.create(f"Ephemeral run result: {rec['name']}",
-                                       parent=parent, description=body, status='closed',
+                                       parent=rec['item'], description=body, status='closed',
                                        close_reason='Completed run evidence', **fields)
         finally:
             if isinstance(bound, (int, float)):
                 tracker.timeout = bound
         observed = exact(tracker, child.id)
-        if (child.id == parent or observed.status != 'closed'
+        if (child.id == rec['item'] or observed.status != 'closed'
                 or observed.description != body):
             raise RuntimeError('report evidence readback unproven')
         return child.id

@@ -944,8 +944,11 @@ def test_seeds_closes_and_releases_in_one_guarded_write(quipu):
 
 
 def prepare_binding(root, board, monkeypatch, *, enabled=True, haul=False, fault=None):
-    from shantytown import job_evidence, task_checkpoint
+    from shantytown import bound_haul, job_evidence, task_checkpoint
 
+    (root / "shantytown.toml").write_text(f"[ephemeral]\nboard_binding = {str(enabled).lower()}\n")
+    monkeypatch.setattr(cli, "_tracker", lambda a: board)
+    create = cli._spawn_result_evidence(types.SimpleNamespace(root=root))
     put(board)
     launch(root)
     attempt(root, board)
@@ -954,8 +957,11 @@ def prepare_binding(root, board, monkeypatch, *, enabled=True, haul=False, fault
                                         head="a" * 40, verified=True, final=True),
                end_publication=dict(state="published", final=True, pr=245, head="a" * 40))
     if haul:
-        rec["bound_haul"] = dict(members=[dict(id=i, outcome="done") for i in ("it-2", "it-3")])
-        put(board, "it-2")
+        rec["bound_haul"] = dict(members=[dict(id=i, outcome="done", summary="done")
+                                          for i in ("it-2", "it-3")])
+        for member in rec["bound_haul"]["members"]:
+            put(board, member["id"])
+            bound_haul.result(root, rec, member, create, lambda *_: None)
     if fault == "review":
         rec["job"] = "review"
     elif fault == "refusal":
@@ -969,9 +975,9 @@ def prepare_binding(root, board, monkeypatch, *, enabled=True, haul=False, fault
     eph.write(root, rec)
     task_checkpoint._save(root, rec, publication_items={}, board_binding=enabled)
     end(root, said=WAITS)
-    monkeypatch.setattr(cli, "_tracker", lambda a: board)
-    saved = job_evidence.deliver(root, NAME, create=cli._spawn_result_evidence(types.SimpleNamespace(root=root)),
-                                 comment=lambda *_: None)
+    saved = job_evidence.deliver(root, NAME, create=create, comment=lambda *_: None)
+    if haul:
+        return saved["bound_haul"]["members"][0]["result_child"]
     return saved["report_evidence"]["item"]
 
 
@@ -1001,6 +1007,7 @@ def test_board_binding_retry(tmp_path, board, monkeypatch, haul):
     assert observed["parent"] == expected["items"][0]
     if haul:
         assert expected["items"] == ["it-2", "it-3"]
+        assert [p.stem for p in board.root.glob("*.json") if row(board, p.stem).get("notes")] == [child]
     key, payload = observed["notes"].split("\n")
     assert key == "binding-v1 github:o/n#245;" and "github:o/n#24;" not in key
     assert json.loads(payload) == expected
@@ -1059,3 +1066,41 @@ def test_board_binding_config(tmp_path):
     assert config._ephemeral(tmp_path, {"board_binding": True}).board_binding
     with pytest.raises(config.ConfigError, match="board_binding"):
         config._ephemeral(tmp_path, {"board_binding": "true"})
+
+
+def test_board_binding_rollback_stops_retry(tmp_path, board, monkeypatch):
+    child = prepare_binding(tmp_path, board, monkeypatch)
+    board.update(child, status="open")
+    assert "binding" in attempt(tmp_path, board)
+    board.update(child, status="closed")
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nboard_binding = false\n")
+    assert jis.retry(tmp_path, lambda: board) == []
+    assert not row(board, child).get("notes")
+    assert not jis.open_step(eph.read(tmp_path, NAME))
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_board_binding_at_report(tmp_path, board, monkeypatch, enabled):
+    from shantytown import task_checkpoint
+
+    put(board)
+    head = _source_job(tmp_path, board, monkeypatch, tmp_path)
+    rec = eph.read(tmp_path, NAME)
+    rec.pop("no_pr")
+    eph.write(tmp_path, rec)
+    if enabled:
+        (tmp_path / "shantytown.toml").write_text("[ephemeral]\nboard_binding = true\n")
+
+    def publish(job, sha, **kwargs):
+        assert sha == head and kwargs["verdict"] == "done"
+        return dict(repo=job["repo"], head=sha, branch=f"wt/{NAME}", pr=245, final=True, verified=True)
+
+    monkeypatch.setattr(task_checkpoint, "publish", publish)
+    assert _report_completes(tmp_path)["final"]
+    saved = eph.read(tmp_path, NAME)
+    child = row(board, saved["report_evidence"]["item"])
+    assert child["description"] == eph.report_text(saved)
+    if enabled:
+        assert child["notes"].startswith("binding-v1 github:o/n#245;\n")
+    else:
+        assert "notes" not in child and "board_binding" not in saved
