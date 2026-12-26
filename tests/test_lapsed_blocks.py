@@ -135,7 +135,7 @@ def test_failed_due_read_preserves_unrelated_receipts(tmp_path):
 
 
 class StaleBoard:
-    """Pending unlocks whose items are open with every gate lapsed."""
+    """Pending unlocks whose items are closed with every gate lapsed."""
 
     def __init__(self, tmp_path, monkeypatch, count=37):
         self.root, self.exact, self.batches, self.logs = tmp_path, [], [], []
@@ -147,7 +147,7 @@ class StaleBoard:
             kind="unlock", id=f"lab-{n}", episode=f"seeds:unlock:lab-{n}:1",
             recipient="bob", observed_at=at) for n in range(count)}
         self.rows = {key: dict(
-            id=key, assignee="bob", status="open", priority=1, revision=4,
+            id=key, assignee="bob", status="closed", priority=1, revision=4,
             gates=dict(status="exact", gates=[dict(state="lapsed", recheck_at=at)]))
             for key in self.events}
         self.tracker._bd = self.show
@@ -175,28 +175,56 @@ class StaleBoard:
 def test_unchanged_stale_unlocks_do_not_repeat_every_exact_read(tmp_path, monkeypatch):
     board = StaleBoard(tmp_path, monkeypatch)
     assert board.sweep() == [] and len(board.exact) == 37 and not board.batches
-    assert "UNKNOWN (ValueError: open item with lapsed gates), ACK held" in board.logs[0]
-    seen = []
-    for _ in range(8):
+    assert "closed item with lapsed gates" in board.logs[0]
+    for _ in range(5):
         assert board.sweep() == []
-        assert len(board.exact) == lapse.HELD_REREADS and len(board.batches) == 1
-        assert "unlock UNKNOWN for 32 unchanged items" in board.logs[0]
-        assert "ACK held" in board.logs[0]
-        seen += board.exact
-    # The rotation reaches every item, so no verdict is held forever.
-    assert set(seen) == set(board.events)
+        assert not board.exact and len(board.batches) == 1
+        assert "unlock UNKNOWN for 37 unchanged items" in board.logs[0]
+
+
+@pytest.mark.parametrize("up", [True, False])
+def test_legacy_open_hold_delivers_and_acks_once(tmp_path, monkeypatch, up):
+    board = StaleBoard(tmp_path, monkeypatch, count=36)
+    board.sweep()
+    path = tmp_path / "notify" / "unlock-held.json"
+    held = json.loads(path.read_text())
+    for key, row in board.rows.items():
+        row["status"] = "open"
+        held[key]["reason"] = "open item with lapsed gates"
+    path.write_text(json.dumps(held))
+    tracker = board.tracker
+    tracker.reconcile_blockers = lambda: None
+    tracker.unlock_events = lambda *a, **kw: Answer.complete_read(
+        list(board.events.values()), how="pending")
+    receipts = {}
+    tracker.unlock_receipt = lambda key, episode: receipts.get(episode)
+
+    def ack(key, episode, receipt):
+        assert episode == board.events[key]["episode"] and episode not in receipts
+        receipts[episode] = receipt
+        del board.events[key]
+
+    tracker.ack_unlock = ack
+    sent = []
+    assert sweep(tmp_path, tracker, up, sent) == ["bob" if up else "admin"]
+    assert "36 unlocked" in sent[0][2]
+    assert list(receipts.values()) == ["receipt-1"] * 36
+    assert not json.loads(path.read_text()) and not lapse.digest(tmp_path)[0]
+    board.exact.clear()
+    for _ in range(5):
+        assert sweep(tmp_path, tracker, up, sent) == []
+    assert not board.exact and len(sent) == 1
 
 
 def test_changed_revision_or_generation_is_read_in_the_same_sweep(tmp_path, monkeypatch):
     board = StaleBoard(tmp_path, monkeypatch)
     board.sweep(), board.sweep()
-    # These two were just re-read, so the rotation alone would not pick them.
-    ready, replayed = board.exact[:2]
-    board.rows[ready].update(revision=5, gates=dict(status="exact", gates=[]))
+    ready, replayed = list(board.events)[:2]
+    board.rows[ready].update(status="open", revision=5, gates=dict(status="exact", gates=[]))
     board.events[replayed]["episode"] = f"seeds:unlock:{replayed}:2"
     assert board.sweep() == [ready]
     assert {ready, replayed} <= set(board.exact)
-    assert len(board.exact) == lapse.HELD_REREADS + 2
+    assert len(board.exact) == 2
     assert ready not in json.loads((tmp_path / "notify" / "unlock-held.json").read_text())
 
 

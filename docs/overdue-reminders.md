@@ -55,6 +55,11 @@ projection, using an approved overdue control item.
 With `external_unlocks=true`, the same admitted sweep reconciles the selected
 Seeds producer before reading persistent pending events. An uncertain reconcile
 write leaves a retained fence and does not repeat the write automatically.
+The sweep logs the exception class in `notify/unlock-reconcile.json` without
+command arguments or credentials. A legacy unknown fence has no recorded
+cause. Review the producer outcome and scheduler logs before operator recovery.
+Pending events remain readable while fenced. A remote store proof failure
+before reconciliation leaves the fence untouched.
 Known overdue work can still notify when unlock evaluation is unknown.
 If the due read fails or is incomplete, the sweep processes only pending unlock
 events. It preserves overdue receipts and leaves mixed delivery attempts for
@@ -62,16 +67,25 @@ reconciliation after recovery. A confirmed lapse appears in the owner's anchor
 or in administrator ranking when the owner is down. No
 legacy/foreign backend is substituted.
 
-Each pending unlock needs an exact read of its item. An item that matches
-neither a ready item nor a lapsed block stays UNKNOWN and its ACK stays held;
-the log names the state found, such as `open item with lapsed gates`. That
-verdict is kept in `notify/unlock-held.json` with the event generation and the
-item's revision. Later sweeps read the revisions of all held items in one query
-per 50 items. A changed revision or a new generation gets an exact read in the
-same sweep. Up to five unchanged items, oldest read first, are also read
-exactly each sweep, so a held verdict expires without a revision change. If the
-revision query fails, only that rotation runs. Held verdicts never route or
-acknowledge an event. Failed reads and items with an active gate are not held.
+On native remote boards a bounded read checks the main and ephemeral Seeds
+event ledgers first. If all gates have recorded lapse generations, all events
+have receipts and no external conditions remain, the sweep can skip both
+producer commands. An unobserved lapse, pending receipt or unsupported ledger
+keeps the normal Seeds path. The projection cannot create a duty or ACK.
+
+An open item may retain lapsed gates after it has been reopened. When all
+gates lapsed by the event time, the sweep delivers a ready notice and uses
+its verified receipt to acknowledge that generation. A blocked item with the
+same gates still creates a re-check duty. Older holds for the open case are
+read again once.
+
+A pending unlock that matches neither case stays UNKNOWN with its ACK held.
+The sweep retains that verdict in `notify/unlock-held.json` with the generation
+and item revision. Later sweeps read revisions in one query per 50 items.
+Changed revisions and new generations get exact reads in the same sweep.
+An unchanged revision skips the exact read while the hold is valid (one day).
+Only a failed revision query rotates five exact reads, oldest first.
+Failed reads and items with an active gate are not held.
 Set `ST_UNLOCK_READ_HOLD=0` to read every pending item exactly on every sweep.
 The held file can be deleted at any time; the next sweep reads the items again.
 

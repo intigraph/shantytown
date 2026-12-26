@@ -14,12 +14,7 @@ import time
 from .files import write_json_atomic
 
 
-# An open item whose gates have all lapsed keeps its unlock event pending, yet
-# matches neither the lapse shape (blocked) nor the ready shape (no gates). 37
-# of them each cost one exact read on every sweep, and re-reading an unchanged
-# item cannot change that verdict. Hold the verdict at the item's revision, and
-# re-read only this many unchanged items per sweep, oldest first, so a wrong
-# hold still expires. ST_UNLOCK_READ_HOLD=0 restores an exact read every sweep.
+# Only rotate when the batch cannot prove which items changed.
 HELD_REREADS = 5
 
 
@@ -61,7 +56,7 @@ def _state(tracker, identifier):
 
 
 def _lapse(row, gates):
-    if row["status"] == "blocked" and gates and all(g["state"] == "lapsed" for g in gates):
+    if gates and all(g["state"] == "lapsed" for g in gates):
         return max(_time(g["recheck_at"]) for g in gates)
     return None
 
@@ -75,8 +70,9 @@ def _held(root):
         return {key: row for key, row in rows.items()
                 if type(row["revision"]) is int and isinstance(row["episode"], str)
                 and isinstance(row["reason"], str) and type(row["read_at"]) is float
-                # Rotation refreshes a pending item well within a day. An older
-                # row belongs to a retired event, or must be read again anyway.
+                # Earlier readers held ready events indefinitely. Revalidate
+                # those once before allowing receipt-backed acknowledgement.
+                and row["reason"] != "open item with lapsed gates"
                 and 0 <= time.time() - row["read_at"] < 86400}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}
@@ -97,10 +93,9 @@ def _unchanged(tracker, latest, held, log):
     except Exception as exc:
         # Not a proof of change either. The rotation below still reads some.
         log(f"unlock revisions UNKNOWN ({type(exc).__name__}); rotating exact reads only")
-        current = {key: held[key]["revision"] for key in same}
-    same = sorted((key for key in same if current.get(key) == held[key]["revision"]),
-                  key=lambda key: (held[key]["read_at"], key))
-    return set(same[HELD_REREADS:])
+        same.sort(key=lambda key: (held[key]["read_at"], key))
+        return set(same[HELD_REREADS:])
+    return {key for key in same if current.get(key) == held[key]["revision"]}
 
 
 def project(root, tracker, events, reg, panes, log):
@@ -130,7 +125,7 @@ def project(root, tracker, events, reg, panes, log):
         try:
             row, gates = _state(tracker, key)
             at = _lapse(row, gates)
-            if at:
+            if at and row["status"] in ("blocked", "open"):
                 if at > _time(event["observed_at"]) or type(row["priority"]) is not int:
                     raise NotCurrent("lapse does not match its event")
                 owner = row["assignee"]
@@ -141,9 +136,15 @@ def project(root, tracker, events, reg, panes, log):
                     except LookupError:
                         pass
                 recipient = owner if card and card.pane and panes.exists(card.pane) else None
-                duties[key] = dict(episode=event["episode"], owner=owner,
-                                   priority=row["priority"], at=at.isoformat())
-                routed.append(dict(event, recipient=recipient, lapsed=True))
+                if row["status"] == "open":
+                    # Reopening preserves gate history. Deliver the unlock so
+                    # the producer can retire it against a real inbox receipt.
+                    duties.pop(key, None)
+                    routed.append(dict(event, recipient=recipient))
+                else:
+                    duties[key] = dict(episode=event["episode"], owner=owner,
+                                       priority=row["priority"], at=at.isoformat())
+                    routed.append(dict(event, recipient=recipient, lapsed=True))
             elif row["status"] == "open" and not gates:
                 duties.pop(key, None)
                 routed.append(event)
@@ -215,7 +216,7 @@ def recheck(root, tracker, identifier, outcome, *, who=None, reason=None, rechec
         duties = _read(root)
         row, gates = _state(tracker, identifier)
         at = _lapse(row, gates)
-        if not at or duties.get(identifier, {}).get("at") != at.isoformat():
+        if row["status"] != "blocked" or not at or duties.get(identifier, {}).get("at") != at.isoformat():
             raise ValueError("no matching current lapse")
         tracker._blocker_result(*args)
         after, current = _state(tracker, identifier)

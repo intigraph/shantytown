@@ -30,18 +30,42 @@ class UnlockReader:
     def events(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         state = json.loads(self.path.read_text()) if self.path.exists() else {"unknown":False}
-        if state != {"unknown":False} and state != {"unknown":True}:
+        from .sd import SdTracker
+        if (not isinstance(state, dict) or type(state.get("unknown")) is not bool
+                or set(state) - {"unknown", "cause"}
+                or not isinstance(state.get("cause", ""), str)):
             raise ValueError("invalid unlock reconciliation fence")
+        if state["unknown"]:
+            cause = state.get("cause", "legacy fence without recorded cause")
+            self.log(f"unlock reconciliation UNKNOWN ({cause}), operator review required")
+        if (self.identifier is None and self.registry is not None
+                and isinstance(self.tracker, SdTracker) and self.tracker.quipu):
+            from .seeds_plate import unlocks_idle
+            # Preflight precedes the write fence. A failed store proof has
+            # never attempted a mutation and must not disable future sweeps.
+            proof = self.tracker.prove_store()
+            try:
+                if self.tracker._use_remote_projection() and unlocks_idle(
+                        proof, timeout=self.tracker.timeout):
+                    return Answer.complete_read([], how="settled Seeds unlock ledgers")
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                self.log(f"unlock ledger check UNKNOWN ({type(exc).__name__}), using Seeds")
         if not state["unknown"]:
-            write_json_atomic(self.path, {"unknown":True})
-            if self.identifier is None:
-                self.tracker.reconcile_blockers()
-            else:
-                self.tracker.reconcile_blockers(self.identifier)
-            write_json_atomic(self.path, {"unknown":False})
+            write_json_atomic(self.path, {"unknown": True, "cause": "interrupted attempt"})
+            try:
+                if self.identifier is None:
+                    self.tracker.reconcile_blockers()
+                else:
+                    self.tracker.reconcile_blockers(self.identifier)
+            except Exception as exc:
+                # Avoid persisting stderr, command arguments or credentials.
+                cause = type(exc).__name__
+                write_json_atomic(self.path, {"unknown": True, "cause": cause})
+                self.log(f"unlock reconciliation UNKNOWN ({cause}), operator review required")
+                raise
+            write_json_atomic(self.path, {"unknown": False})
         # Reads never promote UNKNOWN prerequisites: only retained producer events
         # are eligible. An unknown write never authorizes another reconciliation.
-        from .sd import SdTracker
         if self.registry is not None and isinstance(self.tracker, SdTracker):
             from .lapsed_blocks import project
             from .tmux import Tmux, declared_socket
