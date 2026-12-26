@@ -101,9 +101,9 @@ def parse_spec(spec: str | None) -> tuple[str | None, str | None]:
 def _rows_from_mapping(data) -> list[dict]:
     """Accept the two obvious hand-written shapes, reject anything else.
 
-        {"ian": {"reports_to": "dearing"}, "dearing": {"reports_to": null}}
-        {"ian": "dearing", "dearing": null}
-        [{"name": "ian", "reports_to": "dearing"}, ...]
+        {"ian": {"reports_to": "lead"}, "lead": {"reports_to": null}}
+        {"ian": "lead", "lead": null}
+        [{"name": "ian", "reports_to": "lead"}, ...]
 
     `role` is deliberately IGNORED if present: role is derived, and honoring a
     hand-written role here would let a file disagree with the graph about who is
@@ -143,7 +143,7 @@ _TTL_REPORTS_TO = re.compile(r"\breports_to\b\s+(\S+)")
 
 
 def _ttl_local(term: str) -> str:
-    """`aegis:ian` / `<http://…/ian>` / `"ian"` -> `ian`."""
+    """`ex:ian` / `<http://…/ian>` / `"ian"` -> `ian`."""
     t = term.strip().strip(";.").strip()
     t = t.strip("<>").strip('"')
     if "/" in t:
@@ -156,8 +156,8 @@ def _ttl_local(term: str) -> str:
 def _rows_from_ttl(text: str) -> list[dict]:
     """MINIMAL extractor for the one shape quipu emits — not a turtle parser.
 
-        aegis:ian a aegis:CrewMember ;
-            aegis:reports_to aegis:dearing .
+        ex:ian a ex:CrewMember ;
+            ex:reports_to ex:lead .
 
     Statement-oriented: split on a `.` that ends a line, take the first token as
     the subject, then look for the CrewMember type and a reports_to object among
@@ -185,7 +185,7 @@ def _rows_from_ttl(text: str) -> list[dict]:
             rows.append({"s": subject})
     if not rows:
         raise HierarchyUnavailable(
-            "no aegis:CrewMember found — this does not look like a hierarchy "
+            "no CrewMember found — this does not look like a hierarchy "
             "file (refusing rather than projecting an empty crew)")
     return rows
 

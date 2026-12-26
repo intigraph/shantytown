@@ -138,10 +138,11 @@ def remove(folder: Path, rec: dict, *, home: Path, dry_run: bool, busy=None) -> 
 
 def sweep(root, policy, *, now=None, home=None, scratch=None, busy=None) -> list[dict]:
     """One bounded pass over ended jobs. Returns a receipt per folder looked at."""
-    from . import ephemeral as eph
+    from . import ephemeral as eph, job_caller
     mode = getattr(policy, "scratch_reap", "off")
     if mode == "off":
         return []
+    job_caller.require(root, "remove ended jobs' scratch folders")
     now = time.time() if now is None else now
     home = Path.home() / ".claude" if home is None else Path(home)
     scratch = base() if scratch is None else Path(scratch)

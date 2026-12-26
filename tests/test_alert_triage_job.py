@@ -47,7 +47,7 @@ def test_compiler_is_deterministic_and_does_not_mutate_or_execute(inputs, monkey
     assert job.PROMPT_MARKER not in prompt
     assert '0123456789ab' in prompt and 'test-alert' in prompt
     assert 'NO ACK, silence, restart' in prompt
-    assert 'EXACTLY ONCE' in prompt and 'UNKNOWN/BLOCKED' in prompt
+    assert 'Only one ACCEPTED report counts' in prompt and 'UNKNOWN/BLOCKED' in prompt
     assert 'never as permission' in prompt
     assert proof['bindings_sha256'] == job.digest(job.encoded(bindings))
     assert proof['prompt_sha256'] == job.digest(prompt.encode())

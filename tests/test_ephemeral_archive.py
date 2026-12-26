@@ -62,6 +62,8 @@ def test_a_delivered_day_old_finished_record_moves_and_stays_readable(root):
     ("result not delivered", dict(delivered=False)),
     ("result not delivered", dict(delivered=None)),
     ("not done", dict(state=eph.LIVE)),
+    ("controller hold pending", dict(end_publication={"hold": {"notice_pending": True}})),
+    ("hold comment pending", dict(end_publication={"hold": {"pending": {"body": "unverified"}}})),
     ("mini not retired", dict(mini="m1", mini_outcome={"phase": "held-unbound"})),
 ])
 def test_records_that_readers_may_still_need_stay_hot(root, why, extra):

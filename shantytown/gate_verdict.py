@@ -9,23 +9,23 @@ when Quipu's own verifier path says the record is signed by a registered key.
 
 WHAT IS WRITTEN (the chaski #49 contract, docs/github-routing.md there):
 
-    <gate>    a aegis:GateApproval ;               camayoc agent-memory-entities 1.3
-              aegis:aboutGitHubEntity <aegis:github.<PR node_id>> ;
-              aegis:commitSha  "<40-hex head the reviewer read>" ;
-              aegis:outcome    "approve" | "changes" ;
-              aegis:by         "<reviewing agent>" ;
-              aegis:recordedAt "<RFC 3339>" ;
-              aegis:authorAgent "<PR author agent>" ;   (when known)
-              aegis:evidence   "<link to the review comment>" ;
-              aegis:evidenceHash "sha256:<digest of every field above>" .
-    <verdict> a aegis:Verdict ;                    quipu governance.ttl VerdictShape
-              aegis:predicateId PREDICATE_ID ; aegis:targetRef "<gate IRI>" ;
-              aegis:outcome "satisfied" | "unsatisfied" ; aegis:tier "committed" ;
-              aegis:evidenceHash (same) ; aegis:verifier SIGNER ; aegis:signature "<hex>" .
+    <gate>    a st:GateApproval ;               camayoc agent-memory-entities 1.3
+              st:aboutGitHubEntity <st:github.<PR node_id>> ;
+              st:commitSha  "<40-hex head the reviewer read>" ;
+              st:outcome    "approve" | "changes" ;
+              st:by         "<reviewing agent>" ;
+              st:recordedAt "<RFC 3339>" ;
+              st:authorAgent "<PR author agent>" ;   (when known)
+              st:evidence   "<link to the review comment>" ;
+              st:evidenceHash "sha256:<digest of every field above>" .
+    <verdict> a st:Verdict ;                    quipu governance.ttl VerdictShape
+              st:predicateId PREDICATE_ID ; st:targetRef "<gate IRI>" ;
+              st:outcome "satisfied" | "unsatisfied" ; st:tier "committed" ;
+              st:evidenceHash (same) ; st:verifier SIGNER ; st:signature "<hex>" .
 
-Two nodes, not one, because the vocabularies disagree on `aegis:outcome`: the
+Two nodes, not one, because the vocabularies disagree on `st:outcome`: the
 GateApproval/Decision shape wants approve|changes and chaski reads those words,
-while `aegis:signature` has `rdfs:domain aegis:Verdict` and VerdictShape wants
+while `st:signature` has `rdfs:domain st:Verdict` and VerdictShape wants
 satisfied|unsatisfied. The signed Verdict is ABOUT the GateApproval (its
 targetRef), and its evidence hash covers every GateApproval field, so editing
 any of them breaks the signature.
@@ -37,7 +37,7 @@ stored fields and requires BOTH (a) a valid signature under a key pinned in
 /etc/shantytown/verdict-signers.json, a root-owned file only a human can write,
 and (b) `trusted: true` from Quipu's POST /verdict/verify with the stored
 verdict's IRI. Quipu alone is not enough: today any agent can write an
-`aegis:VerifierRegistration` and self-enroll a key (review of #408). Records
+`st:VerifierRegistration` and self-enroll a key (review of #408). Records
 are read from ONE configured graph, never any named graph. An unsigned, forged
 or self-enrolled record is simply not an approval.
 
@@ -65,7 +65,7 @@ from pathlib import Path
 from .stable_vocabulary import aliases, pattern
 
 from .deployment_values import ontology_base
-#: What the signer's VerifierRegistration must `aegis:attests`.
+#: What the signer's VerifierRegistration must `st:attests`.
 PREDICATE_ID = "github-pr-gate-approval"
 TIER = "committed"
 CLASSES = ("GateApproval", "Decision")   # Decision read through the 1.3 migration
@@ -354,21 +354,21 @@ class GateApproval:
         is all a forger without the key can honestly write."""
         self.check()
         lit = json.dumps
-        gate = ["a aegis:GateApproval", f"aegis:aboutGitHubEntity <{self.pr_iri}>",
-                f"aegis:commitSha {lit(self.head)}", f"aegis:outcome {lit(self.outcome)}",
-                f"aegis:by {lit(self.by)}", f"aegis:recordedAt {lit(self.recorded_at)}",
-                f"aegis:evidenceHash {lit(self.evidence_hash())}"]
+        gate = ["a st:GateApproval", f"st:aboutGitHubEntity <{self.pr_iri}>",
+                f"st:commitSha {lit(self.head)}", f"st:outcome {lit(self.outcome)}",
+                f"st:by {lit(self.by)}", f"st:recordedAt {lit(self.recorded_at)}",
+                f"st:evidenceHash {lit(self.evidence_hash())}"]
         if self.evidence:
-            gate.append(f"aegis:evidence {lit(self.evidence)}")
+            gate.append(f"st:evidence {lit(self.evidence)}")
         if self.author_agent:
-            gate.append(f"aegis:authorAgent {lit(self.author_agent)}")
-        out = f"@prefix aegis: <{ontology_base()}> .\n<{self.iri}> " + " ;\n    ".join(gate) + " .\n"
+            gate.append(f"st:authorAgent {lit(self.author_agent)}")
+        out = f"@prefix st: <{ontology_base()}> .\n<{self.iri}> " + " ;\n    ".join(gate) + " .\n"
         if signature is not None:
-            ver = ["a aegis:Verdict", f"aegis:predicateId {lit(PREDICATE_ID)}",
-                   f"aegis:targetRef {lit(self.iri)}",
-                   f"aegis:outcome {lit(SIGNED_OUTCOME[self.outcome])}",
-                   f"aegis:evidenceHash {lit(self.evidence_hash())}", f"aegis:tier {lit(TIER)}",
-                   f"aegis:verifier {lit(verifier)}", f"aegis:signature {lit(signature)}"]
+            ver = ["a st:Verdict", f"st:predicateId {lit(PREDICATE_ID)}",
+                   f"st:targetRef {lit(self.iri)}",
+                   f"st:outcome {lit(SIGNED_OUTCOME[self.outcome])}",
+                   f"st:evidenceHash {lit(self.evidence_hash())}", f"st:tier {lit(TIER)}",
+                   f"st:verifier {lit(verifier)}", f"st:signature {lit(signature)}"]
             out += f"<{self.verdict_iri}> " + " ;\n    ".join(ver) + " .\n"
         return out
 
@@ -595,19 +595,19 @@ def write(record: GateApproval, *, quipu, graph: str | None, seed: bytes, verifi
 
 
 def write_authorship(*, quipu, graph: str | None, node_id: str, agent: str) -> str:
-    """`<PR> aegis:authoredByAgent "<agent>"`: lets chaski and the merge gate
+    """`<PR> st:authoredByAgent "<agent>"`: lets chaski and the merge gate
     tell the PR's author agent from its reviewer under one GitHub login."""
     if not _AGENT.fullmatch(agent or ""):
         raise VerdictError("author agent must be an agent name")
     iri = pr_iri(node_id)
-    quipu.knot(f"@prefix aegis: <{ontology_base()}> .\n<{iri}> aegis:authoredByAgent {json.dumps(agent)} .\n",
+    quipu.knot(f"@prefix st: <{ontology_base()}> .\n<{iri}> st:authoredByAgent {json.dumps(agent)} .\n",
                graph)
     return iri
 
 
 # --- the trust root: human-pinned signer keys ------------------------------------
 #
-# Review #408: quipu's /verdict/verify trusts ANY `aegis:VerifierRegistration`
+# Review #408: quipu's /verdict/verify trusts ANY `st:VerifierRegistration`
 # in ROOT, and an agent can write one (measured: a reviewer enrolled its own key
 # with one unsigned write and the gate approved). So Quipu's "trusted" is never
 # enough here. The signer's public key must ALSO be pinned in a file only root
@@ -734,8 +734,9 @@ def _local(value: str | None) -> str | None:
         return None
     if value.startswith("http"):
         value = value.rstrip("/").rsplit("/", 1)[-1].rsplit("#", 1)[-1]
-    elif value.startswith("aegis:"):
-        value = value[len("aegis:"):]
+    elif re.fullmatch(r"[A-Za-z][\w-]*:[^:/]+", value):
+        # A compacted name under whatever prefix label the server chose.
+        value = value.split(":", 1)[1]
     return value.lower() or None
 
 
@@ -804,7 +805,7 @@ def verdicts_query(gates: list[str], graph: str) -> str:
 
 
 def authors_query(pr: str, graph: str) -> str:
-    return ("PREFIX aegis: <%s> SELECT ?agent WHERE { GRAPH <%s> { <%s> aegis:authoredByAgent ?agent } }"
+    return ("PREFIX st: <%s> SELECT ?agent WHERE { GRAPH <%s> { <%s> st:authoredByAgent ?agent } }"
             % (ontology_base(), _graph(graph), pr))
 
 

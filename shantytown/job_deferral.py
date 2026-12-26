@@ -1,4 +1,5 @@
 """End an elapsed task timer only at explicit queue or launch admission."""
+import re
 from datetime import datetime, timezone
 
 from . import seeds_gates
@@ -12,14 +13,21 @@ from .unblocked_events import HOLDING_LABEL, TOPIC_LABELS
 from .work_item import exact, refuse_open_admission
 
 
-def _elapsed(value, now):
+def _instant(value):
     try:
         stamp = datetime.fromisoformat(value)
+        # The tracker releases a date at the first UTC instant of that day.
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return stamp.replace(tzinfo=timezone.utc)
         if stamp.tzinfo is None:
             raise ValueError
     except (TypeError, ValueError):
         raise ValueError(f"unreadable time {value!r}, timezone required") from None
-    if stamp > now:
+    return stamp
+
+
+def _elapsed(value, now):
+    if _instant(value) > now:
         raise ValueError(f"waiting until {value}")
 
 
@@ -57,8 +65,9 @@ def _clear(item, raw, tracker, now):
     timed_park = kind == parked or parked in labels
     if timed_park:
         setter = parse_provenance(notes.strip().splitlines()[-1]) if notes.strip() else None
-        if (not setter or setter["until"] != item.defer_until or not condition
-                or condition.kind != "date" or condition.arg != item.defer_until):
+        if (not setter or not condition or condition.kind != "date"
+                or not (_instant(setter["until"]) == _instant(item.defer_until)
+                        == _instant(condition.arg))):
             raise ValueError(f"hold {parked}")
     if not markers:
         return {}

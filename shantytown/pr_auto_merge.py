@@ -319,7 +319,7 @@ def workflow_definition_guard(repo, pr, head, info, gh):
     hits = sorted({n for n in names if is_workflow_definition(n)})
     if hits:
         raise eph.Refused(
-            "workflow definition changes are never auto-merged (aegis-imr); land by hand "
+            "workflow definition changes are never auto-merged; land by hand "
             "at complete green: " + ", ".join(hits[:5]) + (" ..." if len(hits) > 5 else ""))
 
 

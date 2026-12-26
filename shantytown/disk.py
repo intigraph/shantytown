@@ -125,6 +125,8 @@ def purge_build_caches(dest, *, git, root=None, owner=None) -> list[str]:
     from .workspace_preservation import guard
     if root is None or owner is None:
         return []  # Retention observations need a durable monitoring destination.
+    from . import job_caller
+    job_caller.require(root, "remove build output of ended jobs")
     if guard(root, owner, dest, run=git):
         return []
     removed = []

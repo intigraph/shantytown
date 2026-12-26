@@ -909,9 +909,18 @@ def test_drain_rechecks_priority_before_reservation(store, monkeypatch, pin, oth
     assert ticket["harness"] == "codex"
     assert _st(root, "--stop", launched[0].name) == cli.OK
     floors.update(codex=0, claude=other)
-    assert _st(root, "--drain") == (cli.OK if expected else cli.REFUSED)
+    assert _st(root, "--drain") == cli.OK
     assert _st(root, "--drain") == cli.OK
     assert [card.harness for card in launched[1:]] == expected
+    if not expected:
+        # A floor can change between passes. The original ticket must still be runnable.
+        held, = eph.tickets(root)
+        assert held["id"] == ticket["id"]
+        assert held["enqueued_at"] == ticket["enqueued_at"]
+        assert held["priority"] == 1
+        floors["codex"] = 1
+        assert _st(root, "--drain") == cli.OK
+        assert [card.harness for card in launched[1:]] == ["codex"]
     assert not eph.tickets(root)
 
 
@@ -941,7 +950,9 @@ def test_drain_keeps_same_ticket_when_alternative_account_is_busy(store, monkeyp
     assert not launched and not eph.live(root)
     # The refused launch never started an agent, so it leaves no clock running.
     held, = eph.tickets(root)
-    assert held == dict(ticket, recoveries=0)
+    assert ticket["enqueued_at"] <= held["item_priority_at"] <= recruit.time.time()
+    assert held == dict(ticket, recoveries=0, item_priority=1,
+                        item_priority_at=held["item_priority_at"])
     monkeypatch.setattr(cli, "_account_launch_refusal", lambda a, card: "")
     assert _st(root, "--drain") == cli.OK
     assert [card.harness for card in launched] == ["claude"]

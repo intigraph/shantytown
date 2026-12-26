@@ -491,6 +491,27 @@ def _command(args, tracker):
             queue_comment = record or queue_comment
         elif override_reason is not None:
             raise ValueError("--queue-override applies only when the queue policy is enforce")
+    promotion_note = None
+    if "priority" in fields and getattr(args, "root", None):
+        from . import dream_drain
+        policy, drains = dream_drain.active(args.root)
+        if (drains and fields["priority"] <= policy.priority_max
+                and (item.priority is None or item.priority > fields["priority"])):
+            from .cli import _actor
+            from .files import FilesRegistry, FilesTracker
+            from .sd import SdTracker
+            actor = _actor()
+            try:
+                admin = FilesRegistry(Path(args.root) / "crew").get(actor).role == "administrator"
+            except LookupError:
+                admin = False
+            if not admin:
+                raise ValueError("dream drain: raising priority requires the administrator")
+            if queue_comment or not isinstance(tracker, (SdTracker, FilesTracker)):
+                raise ValueError("dream drain: use a separate audited Seeds or files update")
+            promotion_note = f"Dream drain: {actor} raised priority from {item.priority} to {fields['priority']}"
+            if expected_revision is None:
+                expected_revision = item.revision
     labels_only = fields.keys() == {"labels"}
     if labels_only and fields["labels"] == item.labels:
         return {"id": item.id, "fields": fields, "result": "planned" if args.dry_run else "verified"}
@@ -503,8 +524,8 @@ def _command(args, tracker):
         options = {"replace_text": True} if replace_text and isinstance(tracker, BrTracker) else {}
         if expected_revision is not None:
             options["if_revision"] = expected_revision
-        if queue_comment is not None:
-            options['transition_comment'] = queue_comment
+        if queue_comment or promotion_note:
+            options['transition_comment'] = queue_comment or promotion_note
         from .sd import SdTracker
         if isinstance(tracker,SdTracker) and fields.get("status") == "in_progress":
             session = getattr(args,"session",None)

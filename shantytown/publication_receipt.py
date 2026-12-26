@@ -12,7 +12,7 @@ from . import ephemeral as eph
 
 FILE = '.work/publication-receipt.json'
 KEYS = frozenset({'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only',
-                  'authorship'})
+                  'authorship', 'hold_missing'})
 
 
 def receipt_of(result):
@@ -21,7 +21,10 @@ def receipt_of(result):
     The result also reports metadata outcomes (title_kept, redacted, ...). Two
     corrected --publish calls in a row were refused as an invalid receipt,
     though the push succeeded, because a kept-title note rode into the receipt."""
-    return {key: value for key, value in result.items() if key in KEYS}
+    receipt = {key: value for key, value in result.items() if key in KEYS}
+    if (result.get("hold") or {}).get("pending"):
+        receipt["hold_missing"] = True
+    return receipt
 
 
 def _bound_api(rec):

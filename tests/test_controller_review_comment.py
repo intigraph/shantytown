@@ -91,7 +91,8 @@ def test_only_a_forgejo_job_with_the_reference_is_routed_to_the_controller():
 
 # --- the job never holds the controller credential ----------------------------
 
-def test_the_job_environment_lacks_the_controller_credential(tmp_path, monkeypatch):
+@pytest.mark.parametrize("job", ["review", "task"])
+def test_the_job_environment_lacks_the_controller_credential(tmp_path, monkeypatch, job):
     job_file = tmp_path / "job-token"
     job_file.write_text(JOB_TOKEN + "\n")
     controller_file = tmp_path / "controller-token"
@@ -99,7 +100,7 @@ def test_the_job_environment_lacks_the_controller_credential(tmp_path, monkeypat
     tmp_path.joinpath("shantytown.toml").write_text(
         '[env]\nSHANTY_FORGE_URL = "https://forge.example"\n[ephemeral]\n'
         f'forge_token_ref = "file:{job_file}"\nforge_review_token_ref = "file:{controller_file}"\n')
-    rec = dict(name="eph-review-abc123", repo="example/project", workspace=str(tmp_path))
+    rec = dict(name=f"eph-{job}-abc123", repo="example/project", workspace=str(tmp_path))
 
     def run(argv, **kwargs):
         assert argv[0] == "git", "only the job reference may be resolved"

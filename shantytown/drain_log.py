@@ -1,6 +1,6 @@
 """Keep what a queue drain prints to stderr in a bounded, owner-only log.
 
-# arming: library; the queue drain in cli.py is the only caller.
+# arming: library; the queue drain in cli.py and a refused drain call it.
 
 A drain runs detached with its stderr on the null device. The launcher's reasons
 for a queued launch (a refused trust guard, a prompt st does not recognise) were
@@ -190,6 +190,15 @@ def keep(root):
     finally:
         tee.finish()
         _active = before
+
+
+def refused(root, why: str) -> None:
+    """Keep the one line of a drain that was refused before it began.
+
+    A root without a ledger has no queue, and a refusal must not create one."""
+    from .ephemeral import ledger_dir
+    if ledger_dir(root).is_dir():
+        _Tee(root, sys.stderr).record(f"drain refused: {why}")
 
 
 def failure(subject: str, cause: str) -> str:

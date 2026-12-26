@@ -5,13 +5,15 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat as stat_mode
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from shantytown import cli, ephemeral as eph, job_launch, macos_processes, mcp_limits
+from shantytown import cli, ephemeral as eph, job_launch, job_scope, macos_processes, mcp_limits
 from shantytown import session_process as sp
 from shantytown.protocols import Agent
 from tests.test_ephemeral import _rec
@@ -106,7 +108,6 @@ def test_macos_agrees_with_ps():
     shown = subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())], text=True,
                            capture_output=True, check=True, env={"LC_ALL": "C", "TZ": "UTC"}).stdout
     import calendar
-    import time
     started = calendar.timegm(time.strptime(shown.strip(), "%a %b %d %H:%M:%S %Y"))
     assert sp.read(os.getpid())["start"] // 1_000_000 == started
 
@@ -136,8 +137,13 @@ def _launch(root, rec, monkeypatch, pids, *, reuse=False,
         raise _Started
 
     pids = iter(pids)
-    panes = SimpleNamespace(new_session=lambda *a, **kw: None, respawn=lambda *a, **kw: None,
-                            pane_pid=lambda session: next(pids))
+    # Both recorders inspect the same pane until tmux replaces it.
+    def new_pane(*a, **kw):
+        panes.pid = next(pids)
+
+    panes = SimpleNamespace(new_session=new_pane, respawn=new_pane,
+                            pane_pid=lambda session: panes.pid)
+    monkeypatch.setattr(job_scope, "observe", lambda pid: {"scope": None, "reason": "test pane"})
     runtime = SimpleNamespace(compose=lambda *a: "never executed", start=start)
     with pytest.raises(_Started):
         cli._launch_admitted(SimpleNamespace(root=root),
@@ -160,21 +166,59 @@ def shells():
         process.wait()
 
 
+def test_unversioned_record_stays_readable_without_migration(tmp_path):
+    rec = _rec(tmp_path)
+    path = eph.record_path(tmp_path, rec["name"])
+    rec.pop("identity_version")
+    original = json.dumps(rec)
+    path.write_text(original)
+    assert eph.read(tmp_path, rec["name"]) == json.loads(original)
+    assert path.read_text() == original
+
+
+def _published_identity(path, name, state):
+    for entry, mode in ((path, 0o600), (path.parent, 0o700)):
+        info = entry.stat()
+        assert info.st_uid == os.geteuid()
+        assert stat_mode.S_IMODE(info.st_mode) == mode
+    record = json.loads(path.read_text())
+    assert type(record["identity_version"]) is int
+    assert record["identity_version"] == 1
+    assert record["name"] == name
+    assert record["state"] == state
+    return record
+
+
 def test_a_launch_names_the_real_process_before_the_agent_starts(tmp_path, monkeypatch, shells):
     rec, pid = _rec(tmp_path), shells()
+    name = rec["name"]
+    path = tmp_path / "ephemeral" / f"{name}.json"
+    _published_identity(path, name, "launching")
     at_start = _launch(tmp_path, rec, monkeypatch, [str(pid)])
-    assert at_start["state"] == eph.LAUNCHING
-    got = at_start[sp.FIELD]
+    got = _published_identity(path, name, "launching")["session_process"]
+    assert at_start["session_process"] == got
+    assert isinstance(got, dict)
+    assert type(got["pid"]) is int
+    assert type(got["start"]) is int
+    assert isinstance(got["boot"], str)
     assert got["pid"] == pid
     if sys.platform.startswith("linux"):        # read again here, by another route
         stat = Path(f"/proc/{pid}/stat").read_text()
         assert got["start"] == int(stat[stat.rindex(")") + 2:].split()[19])
         assert got["boot"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    if sys.platform != "darwin":
+        assert at_start.pop("process_scope") == {"scope": None, "reason": "test pane"}
     # The rest of the record is untouched, and the job goes live with the field.
     assert {k: v for k, v in at_start.items() if k != sp.FIELD} == json.loads(json.dumps(rec))
     monkeypatch.setattr(eph, "run_step", lambda *a, **kw: None)
     eph.mark_live(tmp_path, rec["name"])
-    assert eph.read(tmp_path, rec["name"])[sp.FIELD] == got
+    live = _published_identity(path, name, "live")
+    assert live["session_process"] == got
+    live.pop("identity_version")
+    eph.write(tmp_path, dict(live, state=eph.ENDING))
+    assert _published_identity(path, name, "ending")["session_process"] == got
+    eph.write(tmp_path, dict(live, state=eph.DONE))
+    _published_identity(path, name, "done")
 
 
 @pytest.mark.linux_only("/proc process inspection")
@@ -183,8 +227,14 @@ def test_a_real_program_name_with_brackets_and_spaces(tmp_path, monkeypatch, she
     shutil.copy(shutil.which("sleep"), program)
     program.chmod(0o755)
     pid = shells([str(program), "60"])
-    # Popen returns after exec, so the kernel already shows the new name.
-    assert ") (" in Path(f"/proc/{pid}/stat").read_text()
+    # Immediately after Popen, procfs can still show the parent's Python name.
+    stat = Path(f"/proc/{pid}/stat")
+    expected = f"{pid} ({program.name}) "
+    deadline = time.monotonic() + 3
+    while not (record := stat.read_text()).startswith(expected):
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Expected {expected!r} in {stat}, got {record!r}")
+        time.sleep(0.01)
     got = _launch(tmp_path, _rec(tmp_path), monkeypatch, [str(pid)])[sp.FIELD]
     ps = subprocess.run(["ps", "-o", "etimes=", "-p", str(pid)], capture_output=True, text=True)
     uptime = float(Path("/proc/uptime").read_text().split()[0])
