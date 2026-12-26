@@ -6574,7 +6574,7 @@ def test_done_worktree_sweep_preserves_only_unverified_work(tmp_path, monkeypatc
 
     monkeypatch.setattr(ew, 'inventory', lambda: iter(trees.values()))
     monkeypatch.setattr(event_cleanup, 'in_use', lambda _: False)
-    monkeypatch.setattr('shantytown.workspace_preservation.rescue', lambda *a: 'offline')
+    monkeypatch.setattr('shantytown.workspace_preservation.rescue', lambda *a, **_: 'offline')
     assert sum(tree.exists() for tree in trees.values()) == 8
     rows = ew.reap_worktrees(tmp_path, pane_alive=lambda _: False, budget_s=60)
     kept = {case for case, tree in trees.items() if tree.exists()}
@@ -7053,8 +7053,11 @@ def test_usage_limit_drain_after_report(store, monkeypatch):
     eph.teardown(root, rec["name"], kill_session=lambda _: None)
     other = _rec(root, item="it-2", state=eph.LIVE, harness="codex", account=None, now=now - 3)
     eph.record_result(root, other["name"], "done", "finished", "report", now - 2)
+    from shantytown import job_caller
+    monkeypatch.setattr(job_caller, "current", lambda **kw: other["name"])
     eph.teardown(root, other["name"], kill_session=lambda _: None)
     assert _st(root, "--drain") == cli.OK
+    assert job_caller.refusal(root, "reap")
     assert len(launched) == 1
     replacement, = eph.live(root)
     assert replacement["item"] == rec["item"]

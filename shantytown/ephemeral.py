@@ -2939,7 +2939,8 @@ def _drain_environment(root, source=None) -> dict | None:
                 # for the existing controller drain; never guess a bus address.
                 return None
     env.pop("SHANTY_AGENT", None)
-    return env
+    from .read_only_job import without_no_push
+    return without_no_push(env)
 
 
 def _recruits(root) -> bool:
@@ -2967,6 +2968,10 @@ def kick_drain(root, *, source=None) -> bool:
     # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
     # next queued job fails containment before its runtime starts (za4f.12).
+    from . import job_caller
+    if why := job_caller.drain_refusal(root, source=source):
+        print(f"queue drain: {why}", file=sys.stderr)
+        return False
     env = _drain_environment(root, source)
     if env is None:
         print("queue drain: controller runtime environment unavailable; tickets remain queued",
@@ -2997,7 +3002,11 @@ def account_slot_released(root, *, source=None):
     """Fan out a release event to configured hosts, without a timer or retry loop."""
     import shlex
 
-    from . import config
+    from . import config, job_caller
+    # Before the peers too: each of them would start a drain of its own.
+    if why := job_caller.drain_refusal(root, source=source):
+        print(f"queue drain: {why}", file=sys.stderr)
+        return
     if source is None:
         kick_drain(root)
     else:
@@ -3788,6 +3797,10 @@ def reapply_attended_settings(root, name) -> Path | None:
     else:
         cfg["permissions"] = {"allow": list(job["permissions"]["allow"]),
                               "deny": sorted(set(deny) | set(job["permissions"]["deny"]))}
+    from . import read_only_job
+    if read_only_job.enabled(rec):
+        given = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+        cfg["env"] = {**given, **read_only_job.NO_PUSH_ENV}
     body = json.dumps(cfg, indent=2, sort_keys=True) + "\n"
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     emitted = body.encode("utf-8")
@@ -4188,12 +4201,14 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
     args = ["-c", 'sandbox_mode="workspace-write"',
             "-c", "sandbox_workspace_write.network_access=true",
             "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots)]
-    if ssh_env := codex_job_ssh_env(rec):
-        for key, value in ssh_env.items():
-            args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
-    elif ssh := codex_job_ssh_command():
-        args += ["-c", "shell_environment_policy.set.GIT_SSH_COMMAND=" + json.dumps(ssh)]
-    for key, value in codex_job_tool_env(rec).items():
+    env = dict(codex_job_ssh_env(rec))
+    if not env and (ssh := codex_job_ssh_command()):
+        env["GIT_SSH_COMMAND"] = ssh
+    env.update(codex_job_tool_env(rec))
+    if rec.get("read_only"):
+        from .read_only_job import no_push_env
+        env.update(no_push_env(env.get("GIT_SSH_COMMAND")))
+    for key, value in env.items():
         args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
     return args
 
@@ -4591,6 +4606,17 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
                           r'|shell_environment_policy\.set\.XDG_RUNTIME_DIR="/tmp/stj-[0-9a-f]{16}/run"')
 
 
+def _no_push_arg(arg: str) -> bool:
+    """Exactly what read_only_job.no_push_env gives, around an ssh _SANDBOX_ARG
+    admits. The rest of it can only take a push away, never run a command."""
+    from .read_only_job import NO_PUSH_ENV, no_push_env
+    key, _, value = arg.removeprefix("shell_environment_policy.set.").partition("=")
+    if key not in NO_PUSH_ENV or not arg.startswith("shell_environment_policy.set."):
+        return False
+    ssh = re.search(r"ssh -F /[A-Za-z0-9_./-]+", value)
+    return value in (json.dumps(NO_PUSH_ENV[key]), json.dumps(no_push_env(ssh and ssh[0])[key]))
+
+
 def codex_job_build_args() -> list:
     """Bound Rust build resources; explicit operator values win."""
     args = []
@@ -4625,7 +4651,7 @@ def codex_daemon_sandbox_args(name: str, home: Path) -> list:
     args = data.get("args") if isinstance(data, dict) else None
     if (data.get("name") != name or not isinstance(args, list) or len(args) % 2
             or any(args[i] != "-c" or not isinstance(args[i + 1], str)
-                   or not _SANDBOX_ARG.fullmatch(args[i + 1]) for i in range(0, len(args), 2))):
+                   or not (_SANDBOX_ARG.fullmatch(args[i + 1]) or _no_push_arg(args[i + 1])) for i in range(0, len(args), 2))):
         raise Refused(f"{path} is not an st job sandbox; refusing to launch with it")
     return build_args + args
 
@@ -7239,6 +7265,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
              requeue: dict | None = None, session_exists=None) -> dict:
     """Card first, then pane, then worktree. In that order so a tend pass that
     lands mid-teardown finds no card for the dead pane and cannot respawn it."""
+    from . import job_caller
+    job_caller.require(root, f"tear down {name}", owner=name)
     rec = read(root, name)
     if rec is None:
         raise Refused(f"no ledger entry for {name}")
@@ -7658,7 +7686,8 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     PRESSURE_HEADROOM_GB every ended tree is a candidate, trees on the pressured
     filesystem first, until space is back or PRESSURE_BUDGET_S has passed.
     Returns one receipt per reaped job."""
-    from . import disk
+    from . import disk, job_caller
+    job_caller.require(root, "clean up ended jobs' trees")
     now = time.time() if now is None else now
     deadline = time.monotonic() + PRESSURE_BUDGET_S
     ended = sorted((r for r in records(root, ended=True)
@@ -7785,6 +7814,9 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     `prompting(pane)` says whether the pane waits on an approval prompt (True),
     does not (False) or cannot tell (None). A prompt seen on two ticks at least
     `prompt_wait_s` apart ends the job as blocked instead of idling to TTL."""
+    if not dry_run:
+        from . import job_caller
+        job_caller.require(root, "clean up jobs")
     from .ephemeral_worktrees import reap_worktrees
     from .sweep_rotation import measure
     with measure("orphan-trees", enabled=not dry_run):

@@ -757,39 +757,40 @@ def test_census_failure_names_bounded_stage_and_keeps_last_complete_values(
     from shantytown.feed_check import PaneUnknown
     exc = exc or (PartialAnswer('capped') if stage == 'anchors' else PaneUnknown('x'))
     clock = {'t': 100.0}
-    monkeypatch.setattr(idle_work.time, 'time', lambda: clock['t'])
-    for stamp in (100, 1100):
-        idle_work.observe(tmp_path, {'worker': 'old'}, None, None,
-                          push=None, log=None, now=stamp)
-    path = tmp_path / 'notify/idle-work.json'
-    previous = path.read_bytes()
-    alerter, panes = _hauling_world(tmp_path, monkeypatch)
-    monkeypatch.setattr('shantytown.feed_check.haul_governor_verdict', lambda *a: None)
-    monkeypatch.setattr('shantytown.feed_check.admitted_haul',
-                        lambda candidates, *a, **k: candidates)
-    real_observe = idle_work.observe
-    if target.startswith('_'):
-        setattr(alerter, target, _raise(exc))
-    else:
-        monkeypatch.setattr(target, _raise(exc))
-    failure = 'shantytown_crew_idle_ready_census_failure_timestamp_seconds'
-    for now in (1200.0, 1100.0 + idle_work.MAX_GAP + 1):
-        clock['t'] = now
-        with pytest.raises(idle_work.CensusIncomplete) as raised:
-            alerter.sweep([], census_only=True)
-        assert (raised.value.stage, raised.value.reason) == (stage, reason)
-        assert str(raised.value) == f'stage={stage} reason={reason}'
-        idle_work.record_failure(tmp_path, raised.value.stage, raised.value.reason)
-        assert path.read_bytes() == previous
-        published = idle_work.metrics(tmp_path, now=now)
-        assert 'idle_ready_timestamp_seconds 1100\n' in published
-        assert 'idle_ready_over_15m 1\n' in published
-        assert f'{failure}{{stage="{stage}",reason="{reason}"}} {now}\n' in published
-        assert 'secret' not in published and 'Error' not in published
-    assert 'coverage_seconds_24h' not in published  # stale past freshness
-    assert panes.sent == []
+    # Not monkeypatch.undo(): that would also take the suite's guards away.
+    with pytest.MonkeyPatch.context() as first:
+        first.setattr(idle_work.time, 'time', lambda: clock['t'])
+        for stamp in (100, 1100):
+            idle_work.observe(tmp_path, {'worker': 'old'}, None, None,
+                              push=None, log=None, now=stamp)
+        path = tmp_path / 'notify/idle-work.json'
+        previous = path.read_bytes()
+        alerter, panes = _hauling_world(tmp_path, first)
+        first.setattr('shantytown.feed_check.haul_governor_verdict', lambda *a: None)
+        first.setattr('shantytown.feed_check.admitted_haul',
+                      lambda candidates, *a, **k: candidates)
+        real_observe = idle_work.observe
+        if target.startswith('_'):
+            setattr(alerter, target, _raise(exc))
+        else:
+            first.setattr(target, _raise(exc))
+        failure = 'shantytown_crew_idle_ready_census_failure_timestamp_seconds'
+        for now in (1200.0, 1100.0 + idle_work.MAX_GAP + 1):
+            clock['t'] = now
+            with pytest.raises(idle_work.CensusIncomplete) as raised:
+                alerter.sweep([], census_only=True)
+            assert (raised.value.stage, raised.value.reason) == (stage, reason)
+            assert str(raised.value) == f'stage={stage} reason={reason}'
+            idle_work.record_failure(tmp_path, raised.value.stage, raised.value.reason)
+            assert path.read_bytes() == previous
+            published = idle_work.metrics(tmp_path, now=now)
+            assert 'idle_ready_timestamp_seconds 1100\n' in published
+            assert 'idle_ready_over_15m 1\n' in published
+            assert f'{failure}{{stage="{stage}",reason="{reason}"}} {now}\n' in published
+            assert 'secret' not in published and 'Error' not in published
+        assert 'coverage_seconds_24h' not in published  # stale past freshness
+        assert panes.sent == []
 
-    monkeypatch.undo()
     alerter, panes = _hauling_world(tmp_path, monkeypatch)
     monkeypatch.setattr('shantytown.feed_check.haul_governor_verdict', lambda *a: None)
     monkeypatch.setattr('shantytown.feed_check.admitted_haul',
