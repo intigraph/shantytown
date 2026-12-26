@@ -228,7 +228,7 @@ def append_index(root, rec: dict, month: str, *, previous=None) -> None:
 
 def move(root, rec: dict) -> Path:
     """Index, then rename. Caller holds the ledger lock and re-read `rec`."""
-    from .ephemeral import _ledger_directory, _path
+    from .ephemeral import _ledger_directory, _path, review_target_path
     ended = _ended(rec) or time.time()
     month = time.strftime("%Y-%m", time.gmtime(ended))
     dest_dir = archive_dir(root) / month
@@ -238,6 +238,8 @@ def move(root, rec: dict) -> Path:
           _ledger_directory(root, dest_dir, create=True) as target):
         append_index(root, rec, month)
         os.rename(hot.name, dest.name, src_dir_fd=source, dst_dir_fd=target)
+    # keep_reason held the record until its verdict comment was settled.
+    review_target_path(root, rec["name"]).unlink(missing_ok=True)
     return dest
 
 
