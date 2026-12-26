@@ -143,7 +143,8 @@ def test_notify_record_is_immediate(world, enabled):
     assert len(events.pending("boss")) == int(not enabled)
 
 
-def test_config_and_hooks(tmp_path):
+def test_config_and_hooks(tmp_path, monkeypatch):
+    monkeypatch.setattr("shantytown.runtime._hook_interpreter", lambda: "python")
     from shantytown.runtime import notice_prompt_hooks
     assert config.load(tmp_path).notice_bundle == notices.Policy()
     assert not notice_prompt_hooks([], "lead", tmp_path)
