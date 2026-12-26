@@ -186,7 +186,7 @@ def test_external_targets_require_owner_and_keep_newest(repo):
     older, newer, foreign = [tree.parent / n for n in ('old-target', 'new-target', 'foreign')]
     for p in (older, newer, foreign):
         p.mkdir()
-        (p / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55')
+        (p / 'CACHEDIR.TAG').write_bytes(c.CACHEDIR_SIGNATURE)
         (p / 'output').write_bytes(b'x' * 4096)
     os.utime(older, (1, 1))
     data = {'version': 1, 'owners': {'worker': {'targets': [
@@ -1665,10 +1665,22 @@ def test_validation_copy_stays_when_live_in_use_or_not_ours(validated):
     assert copy.exists() and outside.exists()
 
 
+def cache_job(tree, harness='claude'):
+    from shantytown import ephemeral
+    rec = dict(name='worker', workspace=str(tree), harness=harness, job='task')
+    ephemeral.record_job_uv_cache(tree.parent / 'state', rec, unattended=False)
+    return rec
+
+
 def uv_cache(tree):
     cache = tree / '.work/job-env/uv-cache'
     (cache / 'archive-v0/env').mkdir(parents=True)
     (cache / 'archive-v0/env/blob').write_bytes(b'x' * 65536)
+    (cache / 'CACHEDIR.TAG').write_bytes(c.CACHEDIR_SIGNATURE)
+    wheel = cache / 'wheels-v5/pypi/sample/1.0-py3-none-any'
+    wheel.parent.mkdir(parents=True)
+    wheel.symlink_to('../../../archive-v0/env', target_is_directory=True)
+    assert wheel.is_dir()
     return cache
 
 
@@ -1676,30 +1688,35 @@ def uv_cache(tree):
 def test_a_kept_tree_loses_the_job_uv_cache(validated, held):
     # A new job gets a new worktree, so no later job reads this cache.
     _, _, tree = validated
+    rec = cache_job(tree)
     cache = uv_cache(tree)
     window = {}
     if held == 'work':
         (tree / 'source').write_text('uncommitted\n')
     else:
         window = dict(retain_until=time.time() + 3600)
-    rows = reap(validated, **window)
+    rows = reap(validated, rec=rec, **window)
     assert tree.exists() and not cache.exists(), rows
+    if held == 'work':
+        assert (tree / 'source').read_text() == 'uncommitted\n'
     assert any(r['path'] == str(cache) and r['reason'] == 'job tool cache' for r in rows)
 
 
 def test_a_clean_tree_goes_with_its_job_uv_cache(validated):
     _, _, tree = validated
+    rec = cache_job(tree, 'codex')
     uv_cache(tree)
-    reap(validated)
+    reap(validated, rec=rec)
     assert not tree.exists()
 
 
 def test_job_uv_cache_stays_for_a_cycle_in_use_or_through_a_link(validated):
     _, _, tree = validated
     window = dict(retain_until=time.time() + 3600)
+    rec = cache_job(tree)
     cache = uv_cache(tree)
-    reap(validated, trigger='cycle', **window)
-    reap(validated, busy=lambda p: True, **window)
+    reap(validated, rec=rec, trigger='cycle', **window)
+    reap(validated, rec=rec, busy=lambda p: True, **window)
     assert cache.exists()
     outside = tree.parent / 'outside-cache'
     outside.mkdir()
@@ -1707,5 +1724,64 @@ def test_job_uv_cache_stays_for_a_cycle_in_use_or_through_a_link(validated):
     import shutil
     shutil.rmtree(cache)
     cache.symlink_to(outside)
-    reap(validated, **window)
+    reap(validated, rec=rec, **window)
     assert (outside / 'kept').exists()
+
+
+@pytest.mark.parametrize('case', [
+    'tracked', 'override', 'tracked-override', 'unknown', 'unmarked', 'no-job', 'existing',
+])
+def test_held_tree_preserves_unproven_uv_cache(validated, case):
+    root, _, tree = validated
+    cache = tree / '.work/job-env/uv-cache'
+    if case in ('override', 'tracked-override'):
+        root.mkdir(exist_ok=True)
+        (root / 'shantytown.toml').write_text('[env]\nUV_CACHE_DIR = "/operator/uv"\n')
+    if case == 'existing':
+        cache.mkdir(parents=True)
+    rec = cache_job(tree)
+    cache.mkdir(parents=True, exist_ok=True)
+    note = cache / 'notes'
+    note.write_text('original')
+    if case != 'unmarked':
+        (cache / 'CACHEDIR.TAG').write_bytes(c.CACHEDIR_SIGNATURE)
+    if case in ('tracked', 'tracked-override'):
+        git('-C', tree, 'add', '-f', note)
+    note.write_text('edited')
+    (tree / 'source').write_text('uncommitted')
+
+    def run(*args):
+        if case == 'unknown' and args[-2:] == ('--', '.work/job-env/uv-cache'):
+            return subprocess.CompletedProcess(args, 1, '', 'unreadable')
+        return c.git(*args)
+
+    reap(validated, rec=None if case == 'no-job' else rec, run=run)
+    assert note.read_text() == 'edited'
+
+
+def test_uv_cache_links_are_unlinked_without_following_targets(validated):
+    _, _, tree = validated
+    rec = cache_job(tree)
+    cache = uv_cache(tree)
+    outside = tree.parent / 'outside'
+    outside.mkdir()
+    (outside / 'kept').write_text('untouched')
+    (cache / 'external').symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match='nested link'):
+        c.allocated(tree)
+    reap(validated, rec=rec, retain_until=time.time() + 3600)
+    assert tree.exists() and not cache.exists()
+    assert (outside / 'kept').read_text() == 'untouched'
+
+
+@pytest.mark.parametrize('component', ['.work', '.work/job-env'])
+def test_held_uv_cache_refuses_linked_ancestor(validated, component):
+    _, _, tree = validated
+    rec = cache_job(tree)
+    cache = uv_cache(tree)
+    ancestor = tree / component
+    outside = tree.parent / 'outside'
+    ancestor.rename(outside)
+    ancestor.symlink_to(outside, target_is_directory=True)
+    reap(validated, rec=rec, retain_until=time.time() + 3600)
+    assert (outside / cache.relative_to(ancestor) / 'archive-v0/env/blob').is_file()

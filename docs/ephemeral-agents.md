@@ -4305,7 +4305,10 @@ from st's tool-shell environment above, independent of the Claude override.
 uv keys editable environments by project path, so a shared cache kept a
 separate environment for every worktree. With the default per-job path,
 removing the worktree removes the cache. Cleanup also removes `uv-cache/`
-from retained trees unless a process is using it.
+from retained trees only when the job recorded a fresh default path before
+launch, the cache tag is present, Git confirms no tracked files, and the
+cache is idle. Cleanup unlinks wheel links without following their targets.
+Pre-existing directories and Claude overrides are excluded from this cleanup.
 
 With uv 0.10.2, the first `uv run --no-project --with-editable . --with '.[test]'`
 for this repository's tests took 1.2 seconds and wrote about 80 MB to an empty

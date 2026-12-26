@@ -3898,6 +3898,28 @@ def job_uv_cache_dir(rec: dict) -> Path | None:
     return path
 
 
+def record_job_uv_cache(root, rec: dict, *, unattended: bool) -> None:
+    """Remember only a fresh default path, before Codex creates tool dirs.
+
+    Cleanup may run long after the operator has changed the Claude override.
+    An existing directory belongs to the checkout, even if uv later uses it.
+    """
+    if rec.get("harness") == "claude":
+        from .config import load_or_default
+        config, error = load_or_default(root)
+        if error or config.env.get("UV_CACHE_DIR"):
+            return
+    elif (rec.get("harness") != "codex" or unattended or rec.get("uid_binding")
+          or not source_job(rec) or not codex_job_tool_env(rec)):
+        return
+    path = job_uv_cache_dir(rec)
+    if path is not None:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            rec["job_uv_cache"] = str(path)
+
+
 def job_uv_cache_env(root, rec: dict) -> dict:
     """UV_CACHE_DIR for a Claude job's launch line; {} for a job with no worktree.
 

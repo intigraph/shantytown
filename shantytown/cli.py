@@ -8265,6 +8265,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
             scratch.mkdir(parents=True, exist_ok=True)
             rec["workspace"] = str(scratch)
+        if shared is not None and not uid_launch:
+            eph.record_job_uv_cache(a.root, rec, unattended=unattended)
         from .mini_dispatch import enroll
         try:
             if not read_only:

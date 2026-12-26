@@ -131,11 +131,12 @@ def projected_skill_links(tree):
                      if (tree / harness / 'skills' / name).is_symlink())
 
 
-def allocated(path, links=frozenset()):
+def allocated(path, links=frozenset(), *, uv_cache=False):
     """Allocated bytes, matching du; never follow links or cross mounts.
 
     `links` are proven projected kit links: counted as links, not followed.
-    Any other directory link or mount point refuses."""
+    A verified uv cache also contains wheel links to archive directories.
+    Elsewhere any other directory link or mount point refuses."""
     device = path.stat().st_dev
     seen = set()
     total = 0
@@ -152,7 +153,7 @@ def allocated(path, links=frozenset()):
                 seen.add(key)
         for d in dirs:
             p = Path(folder) / d
-            if p in links and p.is_symlink():
+            if (uv_cache or p in links) and p.is_symlink():
                 st = p.lstat()
                 if (st.st_dev, st.st_ino) not in seen:
                     total += st.st_blocks * 512
@@ -328,16 +329,33 @@ def validation_copies(tree, run=git):
         yield p
 
 
-def job_tool_caches(tree):
-    """The job's own uv cache under `.work/job-env`, which st set for the job.
+CACHEDIR_SIGNATURE = b'Signature: 8a477f597d28d172789f06886806bc55'
 
-    Git lists an ignored `.work/` as one entry, so `ignored_directories` never
-    names it; and a tree held for work or diagnosis would otherwise keep a
-    cache that no later job reads (a new job gets a new worktree)."""
+
+def job_tool_caches(tree, owner, rec, run):
+    """A fresh job path and a cache tag prove more than a directory name.
+
+    Git can collapse the ignored .work tree to one entry even when an
+    individual file below it has since been added to the index.
+    """
     from .ephemeral import JOB_TOOL_ENV
-    p = Path(tree) / '.work' / 'job-env' / JOB_TOOL_ENV['UV_CACHE_DIR']
-    if real_directory(p):       # never through a symlinked component
-        yield p
+    path = tree / '.work' / 'job-env' / JOB_TOOL_ENV['UV_CACHE_DIR']
+    if (not rec or rec.get('name') != owner or rec.get('workspace') != str(tree)
+            or rec.get('job_uv_cache') != str(path) or not real_directory(path)):
+        return
+    tag = path / 'CACHEDIR.TAG'
+    try:
+        if tag.is_symlink() or not tag.is_file():
+            return
+        with tag.open('rb') as stream:
+            if stream.read(len(CACHEDIR_SIGNATURE)) != CACHEDIR_SIGNATURE:
+                return
+        tracked = run('-C', tree, 'ls-files', '-z', '--', str(path.relative_to(tree)))
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError('job cache inventory unreadable') from error
+    if tracked.returncode or tracked.stdout != '':
+        raise ValueError('job cache tracked or inventory unreadable')
+    yield path
 
 
 # Beside held work only output whose name or mark proves it is a cache: `build`
@@ -598,6 +616,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
 
         blocked = set()
         candidates = []
+        job_caches = set()
         for tree in trees:
             if real_directory(tree):
                 listing = run('-C', tree, 'worktree', 'list', '--porcelain')
@@ -627,14 +646,17 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     if trigger not in ENDED:
                         continue
                 try:
-                    candidates.extend((p, 'ignored build output')
-                                      for p in ignored_directories(tree, run)
-                                      if tree not in blocked or held_rebuildable(p))
+                    found = [(p, 'ignored build output') for p in ignored_directories(tree, run)
+                             if tree not in blocked or held_rebuildable(p)]
                     if trigger in ENDED:
-                        candidates.extend((p, 'validation copy') for p in validation_copies(tree, run))
-                        candidates.extend((p, 'job tool cache') for p in job_tool_caches(tree))
+                        found.extend((p, 'validation copy') for p in validation_copies(tree, run))
+                        for cache in job_tool_caches(tree, owner, rec, run):
+                            job_caches.add(cache)
+                            found.append((cache, 'job tool cache'))
+                    candidates.extend(found)
                 except ValueError as error:
-                    # One unreadable inventory must not stop other trees.
+                    # Whole-tree removal must not bypass an unknown inventory.
+                    blocked.add(tree)
                     rows.append(dict(path=str(tree), bytes=0, reason=str(error)))
         for target in cfg['targets']:
             p, repo = Path(target['path']), Path(target['repo'])
@@ -681,7 +703,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 rows.append(dict(path=str(path), bytes=0, reason='in use' if use else 'process state unknown'))
                 continue
             try:
-                size = allocated(path)
+                size = allocated(path, uv_cache=path in job_caches)
             except (OSError, ValueError) as error:
                 # A refused nested link/mount must not stop independent paths.
                 rows.append(dict(path=str(path), bytes=0,
