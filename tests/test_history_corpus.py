@@ -116,7 +116,9 @@ def test_optional_sync_publishes_only_after_projection(tmp_path):
     rsync.write_text(
         "#!/bin/sh\n"
         f"printf '%s\\n' \"$@\" > {calls}\n"
-        "test -f \"${4}agent/session.md\"\n"
+        'echo unchecked > "$ST_HISTORY_CORPUS_DIR/agent/session.md"\n'
+        'echo unchecked > "$ST_HISTORY_CORPUS_DIR/agent/new.md"\n'
+        f'cp -R "$4" "{tmp_path}/sent"\n'
     )
     rsync.chmod(0o755)
     # The sync asks the capture's masking record first; give it a store of its
@@ -150,6 +152,10 @@ def test_optional_sync_publishes_only_after_projection(tmp_path):
             "HOME": str(home),
         },
     )
+    sent = tmp_path / "sent" / "agent"
+    assert (tmp_path / "corpus/agent/session.md").read_text() == "unchecked\n"
+    assert "kept dialogue" in (sent / "session.md").read_text()
+    assert not (sent / "new.md").exists()
     args = calls.read_text()
     assert "--delete" in args
     assert "sync-target/" in args

@@ -730,11 +730,11 @@ def test_every_doubt_in_the_sync_gate_means_nothing_is_sent(tmp_path):
     assert gate.returncode == 2 and 'cannot scan' in gate.stdout, gate.stdout
 
 
-@pytest.mark.skipif(shutil.which('rsync') is None, reason='the sync needs rsync')
-def test_refuse_archive_resolve_sync_leaves_no_token_at_the_destination(tmp_path):
+@pytest.mark.parametrize('resolution', ['original', 'operator', 'stop', 'gone'])
+def test_refuse_archive_resolve_sync_leaves_no_token_at_the_destination(tmp_path, resolution):
     # (c) end to end through the real history scripts: refuse, archive,
     # resolve, sync. The synthetic token has no shape the history scrubber
-    # knows, so only the value-aware cleanup keeps it from the destination.
+    # knows, so a scan under another identity cannot detect it.
     root, home, _agent, _ = _fixture(tmp_path, lambda shared: {})
     claude = tmp_path / 'claude-projects' / 'crew-fixture-agent'
     claude.mkdir(parents=True)
@@ -743,9 +743,22 @@ def test_refuse_archive_resolve_sync_leaves_no_token_at_the_destination(tmp_path
         '{"type": "user", "message": {"content": "here is %s in dialogue"}}\n'
         '{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", '
         '"input": {"command": "echo %s"}}]}}\n' % (SYNTH, SYNTH))
-    env = _refuse(root, home, transcript)
+    env = _hook_env(home)
+    env['SHANTY_AGENT'] = 'fixture-agent'
+    if resolution != 'original':
+        # Only the shared identity is available to the later cleanup.
+        (root / 'shantytown.toml').write_text(
+            f'[env]\nQUIPU_AUTH_TOKEN_FILE = "{tmp_path / "shared-token"}"\n')
+        agent_token = tmp_path / 'unavailable-agent-token'
+        agent_token.write_text(SYNTH + '\n')
+        env['QUIPU_AUTH_TOKEN_FILE'] = str(agent_token)
+        agent_token.unlink()
+    assert _refusal_lines(_run_capture(root, home, transcript, env))
+    env.pop('QUIPU_AUTH_TOKEN_FILE', None)
     bins = tmp_path / 'bin'
     bins.mkdir()
+    (bins / 'rsync').write_text('#!/bin/sh\nmkdir -p "$5" && cp -R "$4." "$5"\n')
+    (bins / 'rsync').chmod(0o755)
     (bins / 'python3').write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
     (bins / 'python3').chmod(0o755)
     dest = tmp_path / 'off-host'
@@ -773,13 +786,26 @@ def test_refuse_archive_resolve_sync_leaves_no_token_at_the_destination(tmp_path
     for d in ('history', 'history-scrubbed', 'history-corpus'):
         assert any(SYNTH.encode() in f.read_bytes() for f in (root / d).rglob('*')
                    if f.is_file()), d
-    _covered(root, tmp_path)
-    done = _gate(root, home, '--transcript', str(transcript), cmd='masking-resolve')
-    assert done.returncode == 0 and 'rescrubbed' in done.stdout, done.stdout
+    if resolution == 'original':
+        _covered(root, tmp_path)
+    if resolution == 'gone':
+        transcript.unlink()
+    if resolution == 'stop':
+        assert _run_capture(root, home, transcript, env, event='Stop').returncode == 0
+    else:
+        done = _gate(root, home, '--transcript', str(transcript), cmd='masking-resolve')
+        assert done.returncode == 0, done.stdout
+        assert ('gone' if resolution == 'gone' else 'rescrubbed') in done.stdout
+    (claude / 'clean.jsonl').write_text('{"type":"user","message":{"content":"safe"}}\n')
     capture, scrub, sync = archive_and_sync()
-    assert sync.returncode == 0, sync.stderr
-    assert list(dest.rglob('*.md')), 'the clean projection reached the destination'
-    _no_token_under(dest, root / 'history', root / 'history-scrubbed', root / 'history-corpus')
+    assert capture.returncode == scrub.returncode == sync.returncode == 0, sync.stderr
+    assert list(dest.rglob('clean.md')), 'the clean projection reached the destination'
+    _no_token_under(dest)
+    if resolution == 'original':
+        _no_token_under(root / 'history', root / 'history-scrubbed', root / 'history-corpus')
+    else:
+        assert not list(dest.rglob('e2e-session.md'))
+        assert _scan_gate(root, home, root / 'history-corpus').returncode == 1
 
 
 # A source that is readable but holds no value is not coverage, and the values

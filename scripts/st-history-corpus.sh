@@ -151,15 +151,19 @@ chmod -R go-rwx "$OUT" 2>/dev/null || true
 if [ -n "${ST_HISTORY_CORPUS_SYNC_DEST:-}" ]; then
     # No --root: st's own resolution (SHANTY_ROOT, walk-up, the root pointer).
     source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    # Projectors can replace or add files while rsync runs. Only the gate
+    # writes this private tree, and it finishes before rsync starts.
+    staging=$(mktemp -d) || exit 1
+    trap 'rm -rf -- "$staging"' EXIT
     verdict=$(PYTHONPATH="$source_dir${PYTHONPATH:+:$PYTHONPATH}" \
-        python3 -m shantytown.stats masking-refusals --scan "$OUT" 2>&1)
+        python3 -m shantytown.stats masking-refusals --scan "$OUT" --snapshot "$staging/records" 2>&1)
     rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "corpus: sync to $ST_HISTORY_CORPUS_SYNC_DEST SKIPPED: $(printf '%s' "$verdict" | tr '\n' ';') (see st ops hooks check)" >&2
         exit 1
     fi
     rsync -a --delete --chmod=Du=rwx,Dgo=,Fu=rw,Fgo= \
-        "$OUT/" "$ST_HISTORY_CORPUS_SYNC_DEST/"
+        "$staging/records/" "$ST_HISTORY_CORPUS_SYNC_DEST/" || exit 1
     echo "corpus: synced projected records -> $ST_HISTORY_CORPUS_SYNC_DEST"
 fi
 exit 0

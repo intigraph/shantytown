@@ -965,7 +965,7 @@ def _scrub_failed(conn, payload, agent, now) -> None:
 
 
 def _close_after_cleanup(root, conn, key: str, now: float, transcript=None) -> None:
-    """Close an open refusal only after every copy of the transcript is clean.
+    """Close a local refusal after cleaning copies with the currently known values.
 
     The values are read once here and that one set verifies the transcript
     and cleans its copies: the coverage check at the start of the firing is an
@@ -1504,7 +1504,7 @@ def main(argv=None) -> int:
     return 0
 
 
-def _scan_for_known_tokens(root, dirs) -> int:
+def _scan_for_known_tokens(root, dirs, snapshot: Path | None = None) -> int:
     """0 when no known token value is in any file under dirs, 1 on a hit, 2 unproven.
 
     The last check before a transfer, on the bytes that would leave: a copy a
@@ -1521,6 +1521,13 @@ def _scan_for_known_tokens(root, dirs) -> int:
         for line in e.args[0]:
             print(line.replace("stats capture:", "masking UNKNOWN: cannot scan:"))
         return 2
+    # Neither Stop nor manual cleanup can reconstruct the original credentials
+    # from the ledger. Even a closed row must exclude rebuilt and stale copies.
+    conn = sqlite3.connect((Path(root) / "stats.sqlite").as_uri() + "?mode=ro", uri=True)
+    try:
+        excluded = [key for key, in conn.execute("SELECT transcript FROM masking_refusals")]
+    finally:
+        conn.close()
     hits = []
     for d in dirs:
         base = Path(d)
@@ -1528,10 +1535,18 @@ def _scan_for_known_tokens(root, dirs) -> int:
             print("masking UNKNOWN: a directory to scan is missing")
             return 2
         for f in _walk_files(base):
-            if f.is_file():
-                data = f.read_bytes()
-                if any(secret in data for secret in secrets):
-                    hits.append(str(f.relative_to(base)))
+            if f.is_symlink() or not f.is_file():
+                raise ValueError("cannot verify a non-regular corpus entry")
+            relative = f.relative_to(base)
+            if any(_is_copy_of(f, key) for key in excluded):
+                if base != snapshot:
+                    print(f"masking REFUSED: previously refused transcript in {relative}")
+                    return 1
+                f.unlink()
+                continue
+            data = f.read_bytes()
+            if any(secret in data for secret in secrets):
+                hits.append(str(relative))
     for name in hits:
         print(f"masking REFUSED: a known token is in {name}")
     return 1 if hits else 0
@@ -1539,6 +1554,8 @@ def _scan_for_known_tokens(root, dirs) -> int:
 
 def _masking_refusals_main(argv) -> int:
     """`python -m shantytown.stats masking-refusals [--root <shanty>] [--scan <dir>]...`.
+
+    With --snapshot, check one private copy and exclude past refusals there.
 
     The gate a transcript-derived transfer off the host asks first: exit 0 when
     no transcript is open as refused, scrub-failed or unknown, at least one
@@ -1554,7 +1571,16 @@ def _masking_refusals_main(argv) -> int:
         ap = argparse.ArgumentParser(prog="shantytown.stats masking-refusals")
         ap.add_argument("--root")
         ap.add_argument("--scan", action="append", default=[])
+        ap.add_argument("--snapshot", type=Path)
         a = ap.parse_args(argv)
+        if a.snapshot is not None:
+            import shutil
+            if len(a.scan) != 1 or a.snapshot.resolve().is_relative_to(Path(a.scan[0]).resolve()):
+                ap.error("--snapshot needs one scan directory and a separate new destination")
+            # Freeze the projection before reading the ledger. Never follow
+            # links into live files or reuse a snapshot from an earlier run.
+            shutil.copytree(a.scan[0], a.snapshot, symlinks=True)
+            a.scan = [a.snapshot]
         from .deployment import resolve_root
         root = resolve_root(a.root)[0]
         records = recorded_token_sources(root)
@@ -1578,7 +1604,7 @@ def _masking_refusals_main(argv) -> int:
             return 1
         if unknown:
             return 2
-        return _scan_for_known_tokens(root, a.scan) if a.scan else 0
+        return _scan_for_known_tokens(root, a.scan, a.snapshot) if a.scan else 0
     except SystemExit:
         return 2
     except Exception as e:  # noqa: BLE001 -- any doubt stops the transfer
@@ -1594,9 +1620,9 @@ def _masking_resolve_main(argv) -> int:
     token values are what every copy is cleaned of. A transcript still on disk
     is scrubbed again in full; one gone from disk is recorded as gone. Either
     way its archived, scrubbed and corpus copies are cleaned first (see
-    clean_transcript_copies), so a closed refusal never leaves a copy holding
-    the token for the sync to send. There is deliberately no form that closes
-    more than the transcript it names. Exit 0 closed, 1 refused or nothing
+    clean_transcript_copies). Closure never restores export eligibility because
+    the original sources may differ from those known here. Only the named
+    transcript can be closed. Exit 0 closed, 1 refused or nothing
     open, 2 error (the refusal stays open).
     """
     try:

@@ -175,7 +175,7 @@ way, and on the `Stop` path too, every copy of that transcript is cleaned BEFORE
 the refusal closes: the archived copy under `ST_HISTORY_DIR` is scrubbed in place
 with the known token values, and the copies under `ST_HISTORY_SCRUBBED_DIR` and
 `ST_HISTORY_CORPUS_DIR` (with the scrub record) are scrubbed and removed, so the
-next scrub and projection rebuild them from the clean archive. Each directory is
+next scrub and projection rebuild them from the local archive. Each directory is
 read from its variable when set and from `<root>/history`, `history-scrubbed`
 and `history-corpus` beside it. The token values are read once per operation,
 and that one validated set decides coverage and cleans and verifies every copy:
@@ -191,9 +191,14 @@ whose source lookup failed). With `--scan` it then reads every file under each
 directory and exits 1, naming the file, when one holds a known token value, and
 2 when masking is not covered in its own process, a directory is missing, or a
 file or subdirectory under it cannot be read.
-`scripts/st-history-corpus.sh` asks it with `--scan` on the projected records
-before syncing to `ST_HISTORY_CORPUS_SYNC_DEST` and, unless it exits 0, skips the
-transfer off the host and says so.
+Local cleanup proves coverage only for the credentials available at cleanup.
+The ledger cannot prove that these include every original source, so even a
+closed refusal permanently excludes matching transcript copies from export.
+A plain scan refuses such copies. `scripts/st-history-corpus.sh` uses
+`--scan <projection> --snapshot <new-directory>` to make a private copy,
+remove excluded records and check the remaining files. Only that checked
+snapshot is synced to `ST_HISTORY_CORPUS_SYNC_DEST`. If validation fails,
+the script skips the transfer and reports why.
 
 ### Lead mini lifecycle
 
