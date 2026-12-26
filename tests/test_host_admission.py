@@ -471,3 +471,75 @@ def test_config_refuses_a_bad_weight(tmp_path, bad):
     (tmp_path / "shantytown.toml").write_text(f"[ephemeral]\ncpu_weight = {bad}\n")
     with pytest.raises(config.ConfigError, match="cpu_weight"):
         config.load(tmp_path)
+
+
+@pytest.mark.parametrize("bad", ["-1", "true", "1.5", '"500"'])
+def test_config_refuses_a_bad_quota(tmp_path, bad):
+    (tmp_path / "shantytown.toml").write_text(f"[ephemeral]\ncpu_quota_percent = {bad}\n")
+    with pytest.raises(config.ConfigError, match="cpu_quota_percent"):
+        config.load(tmp_path)
+
+
+@pytest.mark.parametrize("setting", ["", "cpu_quota_percent = 0"])
+def test_cpu_controls_off_make_no_call(pool, monkeypatch, setting):
+    (pool.root / "shantytown.toml").write_text(f"[ephemeral]\n{setting}\n")
+    assert config.load(pool.root).ephemeral.cpu_quota_percent == 0
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(panemem, "quota_job", lambda *args: pytest.fail("quota called"))
+    monkeypatch.setattr(panemem, "weigh_job", lambda *args: pytest.fail("weight called"))
+    card = Agent("eph-task-example-1")
+    assert eph.is_ephemeral_name(card.name)
+    cli._weigh_job(pool, card, SimpleNamespace(), "s")
+
+
+@pytest.mark.parametrize("shown, ok", [
+    ("5s", True), ("5000ms", True), ("5000000us", True),
+    ("4s", False), ("infinity", False), ("", False), ("invalid", False),
+])
+def test_job_quota_without_weight(pool, monkeypatch, capsys, shown, ok):
+    assert _st(pool.root, *TASK, "it-1") == cli.OK
+    (rec,) = eph.live(pool.root)
+    (pool.root / "shantytown.toml").write_text("[ephemeral]\ncpu_quota_percent = 500\n")
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout=shown + "\n", stderr="")
+
+    monkeypatch.setattr(panemem, "resolve_pane_scope", lambda pid: ("s.scope", ""))
+    monkeypatch.setattr(panemem.subprocess, "run", run)
+    panes = SimpleNamespace(pane_pid=lambda session: "7")
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    cli._weigh_job(pool, Agent(rec["name"]), panes, "s")
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    cli._weigh_job(pool, Agent("worker"), panes, "s")
+    assert not calls
+    cli._weigh_job(pool, Agent(rec["name"]), panes, "s")
+    assert calls == [
+        ["systemctl", "--user", "set-property", "--runtime", "s.scope", "CPUQuota=500%"],
+        ["systemctl", "--user", "show", "s.scope", "-p", "CPUQuotaPerSecUSec", "--value"],
+    ]
+    result = eph.read(pool.root, rec["name"])["cpu_quota_percent"]
+    if ok:
+        assert result == 500
+    else:
+        assert result.startswith("not applied:")
+        assert "CPUQuota=500% NOT applied" in capsys.readouterr().err
+
+
+def test_weight_failure_does_not_skip_quota(pool, monkeypatch):
+    assert _st(pool.root, *TASK, "it-1") == cli.OK
+    (rec,) = eph.live(pool.root)
+    (pool.root / "shantytown.toml").write_text(
+        "[ephemeral]\ncpu_weight = 20\ncpu_quota_percent = 125\n")
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(panemem, "resolve_pane_scope", lambda pid: ("s.scope", ""))
+
+    def run(argv, **kwargs):
+        return SimpleNamespace(returncode=int("CPUWeight=20" in argv), stdout="1s 250ms", stderr="failed")
+
+    monkeypatch.setattr(panemem.subprocess, "run", run)
+    cli._weigh_job(pool, Agent(rec["name"]), SimpleNamespace(pane_pid=lambda s: "7"), "s")
+    job = eph.read(pool.root, rec["name"])
+    assert "set-property failed" in job["cpu_weight"]
+    assert job["cpu_quota_percent"] == 125

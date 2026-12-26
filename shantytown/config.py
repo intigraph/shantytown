@@ -293,6 +293,7 @@ class Ephemeral:
     # CPUWeight on each job's pane scope (systemd default 100), so crew and desktop
     # sessions win when the host is busy. 0 = leave the scope alone.
     cpu_weight: int = 0
+    cpu_quota_percent: int = 0
     build_root: str = ""
     build_idle_minutes: int = 30
     build_stuck_minutes: int = 30
@@ -1919,7 +1920,7 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes", "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
                    "disk_floor_gb", "disk_path", "tool_cache_margin_gb", "test_workers",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap",
-                   "scratch_parent", "scratch_jobs", "scratch_min_free_gb", "part_label", "cpu_weight", "build_root", "build_idle_minutes",
+                   "scratch_parent", "scratch_jobs", "scratch_min_free_gb", "part_label", "cpu_weight", "cpu_quota_percent", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "legacy_job_wakes", "paused_agents", "spawn_roles", "ssh_gates"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
@@ -2035,12 +2036,12 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "queue_age_limit_hours",
                 "priority_slots", "stranded_grace_minutes", "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb",
-                "test_workers", "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
+                "test_workers", "cpu_weight", "cpu_quota_percent", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
                              "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
-                             "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight",
+                             "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight", "cpu_quota_percent",
                              "lifetime_minutes",
                              "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:

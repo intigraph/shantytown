@@ -12837,20 +12837,30 @@ def _record_job_scope(a, card, panes, session) -> None:
 
 
 def _weigh_job(a, card, panes, session) -> None:
-    """[ephemeral] cpu_weight on a job's scope. A miss is reported, never fatal."""
+    """Apply each requested CPU control independently. A miss never blocks launch."""
     from . import ephemeral as eph, panemem
     if not eph.is_ephemeral_name(card.name) or sys.platform == "darwin":
         return
     cfg, _err = config.load_or_default(Path(a.root))
-    if not (weight := cfg.ephemeral.cpu_weight):
+    weight = cfg.ephemeral.cpu_weight
+    quota = cfg.ephemeral.cpu_quota_percent
+    if not (weight or quota):
         return
-    applied = panemem.weigh_job(panes.pane_pid(session), weight)
-    if not applied:
-        print(f"  ⚠ {card.name}: CPUWeight={weight} NOT applied: {applied.reason}",
-              file=sys.stderr)
+    pid = panes.pane_pid(session)
+    results = {}
+
+    def record(key, value, setting, applied):
+        if not applied:
+            print(f"  ⚠ {card.name}: {setting} NOT applied: {applied.reason}", file=sys.stderr)
+        results[key] = value if applied else f"not applied: {applied.reason}"
+
+    if weight:
+        record("cpu_weight", weight, f"CPUWeight={weight}", panemem.weigh_job(pid, weight))
+    if quota:
+        record("cpu_quota_percent", quota, f"CPUQuota={quota}%", panemem.quota_job(pid, quota))
     with eph.lock(a.root):
         if job := eph.read(a.root, card.name):
-            job["cpu_weight"] = weight if applied else f"not applied: {applied.reason}"
+            job.update(results)
             eph.write(a.root, job)
 
 

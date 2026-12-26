@@ -2881,6 +2881,14 @@ pane scope. The systemd default is 100, so 20 lets crew and desktop sessions win
 busy host, and an idle host still gives the job every CPU. A weight that does not read
 back is reported and does not stop the job.
 
+`[ephemeral] cpu_quota_percent` sets a separate ceiling on each new job's systemd
+pane scope, even on an idle host. Use a nonnegative integer. Each 100 allows one
+CPU thread's worth of time across all processes in the scope. The default `0`
+leaves the quota untouched. Work outside the scope, such as containers and
+separate systemd units, escapes this ceiling. Neither CPU setting applies to
+crew sessions or on macOS. The job record shows each requested setting or its
+failure reason. A failed set or read-back warns and lets the job continue.
+
 Teardown that **keeps** a job's worktree because it holds work still removes the
 tree's git-ignored, untracked caches (a cargo-marked `target/`, `node_modules/`
 and the others in [event cleanup](event-cleanup.md); never a symlink,
