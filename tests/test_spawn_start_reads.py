@@ -6,6 +6,7 @@ the reads stay few, and every check whose read moved can still say no.
 """
 import contextlib
 import json
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -69,6 +70,9 @@ def test_a_record_is_parsed_once_for_many_questions(tmp_path, settled, parsed):
 def test_a_changed_ledger_is_seen_at_the_next_question(tmp_path, settled, change):
     _job(tmp_path, "eph-task-aaa", "it-1", eph.LIVE)
     path = eph.record_path(tmp_path, "eph-task-aaa")
+    if change == "in place":
+        # settled disables the same-tick safeguard and live and done have equal length.
+        os.utime(path, (1, 1))
     with eph.parse_once():
         assert eph.task_holders(tmp_path, "it-1") == ["eph-task-aaa (live)"]
         if change == "replaced":
@@ -118,6 +122,16 @@ def test_damage_is_reported_the_same_way_inside_the_block(tmp_path, settled):
                 eph.records(tmp_path, strict=True)
     with eph.parse_once():
         assert eph.records(tmp_path / "no-such-root") == []
+
+
+@pytest.mark.parametrize("block", [eph.parse_once, contextlib.nullcontext])
+@pytest.mark.parametrize("include_archive", [False, True])
+def test_a_list_name_does_not_hide_a_live_job(tmp_path, settled, block, include_archive):
+    job = _job(tmp_path, "eph-task-live", "it-1", eph.LIVE)
+    eph.record_path(tmp_path, "eph-task-bad").write_text('{"name": []}')
+    with block():
+        assert job in eph.records(tmp_path, include_archive=include_archive)
+        assert eph.live(tmp_path) == [job]
 
 
 def test_an_archived_twin_never_stands_in_for_a_hot_record(tmp_path, settled):
@@ -206,7 +220,7 @@ def _peer_census(root, tmp_path, item):
                        admission_owner="desktop", root=peer)
 
 
-def test_the_census_runs_while_the_forge_answers(store, tmp_path, monkeypatch):
+def test_balance_only_census_runs_while_the_forge_answers(store, tmp_path, monkeypatch):
     root, _panes, launched = store
     collecting, calls = threading.Event(), []
 
@@ -221,8 +235,36 @@ def test_the_census_runs_while_the_forge_answers(store, tmp_path, monkeypatch):
 
     _with_peer(root, monkeypatch, collect)
     monkeypatch.setattr(cli, "_gh_json", forge)
-    assert _task(root, "it-1") == cli.OK and len(launched) == 1
+    assert _task(root, "it-1", "--despite-live", "parallel slice") == cli.OK and len(launched) == 1
     assert calls == [["laptop"]], "one start asks its peers once"
+
+
+def test_peer_takes_item_while_forge_answers(store, tmp_path, monkeypatch, capsys):
+    root, _panes, launched = store
+    holding = False
+    start = cli._spawn_start_census
+
+    def collect(peers):
+        return [(_peer_census(root, tmp_path, "it-1" if holding else "it-other"), "")]
+
+    def finish_early_read(*args):
+        # Force the schedule where any speculative read finishes before the forge.
+        started = start(*args)
+        if started is not None:
+            started.result()
+        return started
+
+    def forge(*args):
+        nonlocal holding
+        holding = True
+        raise RuntimeError("offline fixture")
+
+    _with_peer(root, monkeypatch, collect)
+    monkeypatch.setattr(cli, "_spawn_start_census", finish_early_read)
+    monkeypatch.setattr(cli, "_gh_json", forge)
+    assert _task(root, "it-1") == cli.REFUSED
+    assert "laptop eph-task-peer (live)" in capsys.readouterr().err
+    assert not launched and not eph.records(root) and not eph.tickets(root)
 
 
 def test_an_item_a_peer_holds_is_still_refused(store, tmp_path, monkeypatch, capsys):
@@ -234,8 +276,7 @@ def test_an_item_a_peer_holds_is_still_refused(store, tmp_path, monkeypatch, cap
     assert not launched and not eph.live(root) and not eph.tickets(root)
 
 
-def test_a_census_that_fails_early_is_read_again_and_reported(store, monkeypatch, capsys):
-    # The early read swallows its error; the check that needs it must not.
+def test_a_failed_holder_census_is_reported_and_retried_for_balance(store, monkeypatch, capsys):
     root, _panes, launched = store
     calls = []
 
@@ -251,11 +292,12 @@ def test_a_census_that_fails_early_is_read_again_and_reported(store, monkeypatch
 
 
 @pytest.mark.parametrize("job,harness,despite,early", [
-    ("task", None, None, True), ("task", "claude", None, True), ("review", None, None, True),
+    ("task", None, None, False), ("task", "claude", None, False), ("triage", None, None, False),
+    ("task", None, "parallel slice", True), ("review", None, None, True),
     # These read no census before the slot, so an early one would only be older.
     ("task", "claude", "a parallel slice", False), ("review", "claude", None, False),
     ("review", "opencode", None, False)])
-def test_only_a_start_that_needs_the_census_before_its_slot_starts_it(
+def test_only_balance_without_a_holder_check_starts_the_census_early(
         monkeypatch, job, harness, despite, early):
     done = threading.Event()
     monkeypatch.setattr(cli, "_governors", lambda a: done.set())

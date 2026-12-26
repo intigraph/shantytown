@@ -6089,19 +6089,21 @@ def _spawn_administrator(files, cfg) -> tuple[str | None, bool]:
     return None, False
 
 
-def _spawn_start_census(a, req, cfg):
-    """Start the fleet census while the forge answers, or None.
+def _checks_peer_holder(req, despite):
+    return (req.job == "task" or req.job == "triage" and req.pr) and not despite
 
-    It was the longest read before a job had its slot. Only for a launch that
-    needs it before the slot: for any other, the governor check after the slot
-    would get an older count than it reads by itself."""
+
+def _spawn_start_census(a, req, cfg):
+    """Overlap balance with the forge only when no holder check needs fresh peers."""
     from . import ephemeral as eph
     if not cfg.host_peers or getattr(a, "local", False):
         return None
+    # The holder gate shares its census with balance. Starting it here misses
+    # a peer taking the item while the forge answers, even if we join it later.
+    if _checks_peer_holder(req, getattr(a, "despite_live", None)):
+        return None
     if req.harness or eph.harness_for(req, cfg.ephemeral) not in eph.BALANCE_HARNESSES:
-        # Not routed by usage. Then only the search for a peer's job needs it.
-        if req.job != "task" or getattr(a, "despite_live", None) is not None:
-            return None
+        return None
 
     def read():
         try:
@@ -7756,11 +7758,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             nonlocal req, group
             # Avoid a tracker read for duplicates and preserve the original lane
             # when a sibling prevents retry. Admission repeats this under lock.
-            if (req.job == "task" or req.job == "triage" and req.pr) and not despite:
+            if _checks_peer_holder(req, despite):
                 with eph.lock(a.root):
                     check_holders()
-                if census is not None:
-                    census.result()
                 # Before a worktree or ticket exists; the launch checks again
                 # under the admission lock. Outside the ledger lock: SSH.
                 recruit_pick = bool(recruitment is not None or recruiter_scope is not None

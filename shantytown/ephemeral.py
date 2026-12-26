@@ -797,7 +797,8 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
     files that can match are opened; hot records are all returned, or those that
     `only(record)` accepts. `only` must not change the record it is shown.
     `unreadable`, when given, receives the name of each hot record left out."""
-    out, hot, shared = [], set(), _PARSED.get() is not None and not ended
+    out, shared = [], _PARSED.get() is not None and not ended
+    hot = set() if include_archive else None
     for p, rec, error in _hot_records(root, ended):
         if error is not None:
             if strict:
@@ -808,17 +809,21 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
             if ended:
                 _skip_record(p, error)
         elif isinstance(rec, dict):
-            hot.add(rec.get("name"))
+            if hot is not None and isinstance(name := rec.get("name"), str):
+                hot.add(name)
             if only is None or only(rec):
                 out.append(copy.deepcopy(rec) if shared else rec)
         elif strict and not ended:
             raise ValueError("invalid ledger record")
         elif unreadable is not None:
             unreadable.append(p.stem)
-    if include_archive:
+    if hot is not None:
         from .ephemeral_archive import archived_records
-        out.extend(r for r in archived_records(root, where) if r.get("name") not in hot
-                   and (only is None or only(r)))
+        for rec in archived_records(root, where):
+            if isinstance(name := rec.get("name"), str) and name in hot:
+                continue
+            if only is None or only(rec):
+                out.append(rec)
     return out
 
 
