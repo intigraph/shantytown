@@ -265,3 +265,103 @@ def test_stalled_send_does_not_block_stop_batch(tmp_path, monkeypatch):
             release.set()
         assert live.result(timeout=2)
     assert not events.drain("lead")
+
+
+@pytest.mark.parametrize("damage,error", [
+    ("missing", "FileNotFoundError"),
+    ("truncated", "JSONDecodeError"),
+    ("busy", "FileNotFoundError"),
+])
+def test_damaged_neighbor_during_claim(tmp_path, capsys, monkeypatch, damage, error):
+    import fcntl
+
+    store = FilesEvents(tmp_path)
+    healthy = store.persist("lead", "first", "ephemeral-result", False)
+    broken = store.persist("lead", "second", "ephemeral-result", False)
+    path = tmp_path / f"{broken.id}.json"
+    flock = fcntl.flock
+
+    def contend(stream, flags):
+        if stream.name == str(path):
+            path.unlink()
+            raise BlockingIOError
+        return flock(stream, flags)
+
+    def accept(event):
+        if event == broken:
+            if damage == "busy":
+                monkeypatch.setattr(fcntl, "flock", contend)
+            elif damage == "missing":
+                path.unlink()
+            else:
+                path.write_text('{"private":')
+        return True
+
+    assert store.drain("lead", accept) == [healthy]
+    warning = capsys.readouterr().err
+    assert path.name in warning and error in warning and "private" not in warning
+    assert store.drain("lead") == []
+    if damage == "truncated":
+        assert path.read_text() == '{"private":'
+    else:
+        assert not path.exists()
+
+
+@pytest.mark.parametrize("contents", [
+    None, "[]", '{"to":"lead","frm":"job","ts":"private"}',
+    '{"to":"lead","frm":"job","delivered":"private"}',
+])
+def test_invalid_receipt_is_not_proof(tmp_path, capsys, contents):
+    store = FilesEvents(tmp_path)
+    event = store.persist("lead", "job", None, False)
+    path = tmp_path / f"{event.id}.json"
+    if contents is None:
+        path.unlink()
+    else:
+        path.write_text(contents)
+        assert store.pending("lead") == []
+        warning = capsys.readouterr().err
+        assert path.name in warning and "private" not in warning
+    assert store.deliver_once(event, lambda: pytest.fail("invalid receipt")) is False
+    assert path.name in capsys.readouterr().err
+
+
+def test_partial_claim_render_failure_keeps_healthy_result(tmp_path, capsys, monkeypatch):
+    from shantytown import stop_event
+
+    store = FilesEvents(tmp_path)
+    store.persist("lead", "first", "ephemeral-result", False, item="one", detail="DONE")
+    other = store.persist("lead", "second", "ephemeral-result", False, item="two")
+    compose = stop_event._compose_reason
+
+    def render(batch, *args, **kwargs):
+        if len(batch) == 1:
+            raise ValueError("private")
+        store.drain("lead", lambda event: event == other)
+        return compose(batch, *args, **kwargs)
+
+    monkeypatch.setattr(stop_event, "_compose_reason", render)
+    stop_event._drain(store, "lead")
+    captured = capsys.readouterr()
+    reason = json.loads(captured.out)["reason"]
+    assert "one" in reason and "DONE" in reason and "two" not in reason
+    assert "ValueError" in captured.err and "private" not in captured.err
+    assert store.drain("lead") == []
+
+
+def test_failed_claim_write_leaves_only_that_event_pending(tmp_path, monkeypatch, capsys):
+    store = FilesEvents(tmp_path)
+    first = store.persist("lead", "first", None, False)
+    second = store.persist("lead", "second", None, False)
+    write = store._write_json
+
+    def fail_second(path, data):
+        if path.stem == second.id:
+            raise OSError("private")
+        write(path, data)
+
+    monkeypatch.setattr(store, "_write_json", fail_second)
+    assert store.drain("lead") == [first]
+    warning = capsys.readouterr().err
+    assert f"{second.id}.json" in warning and "OSError" in warning and "private" not in warning
+    assert FilesEvents(tmp_path).drain("lead") == [second]

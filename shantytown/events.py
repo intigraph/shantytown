@@ -50,6 +50,7 @@ therefore computed at DRAIN time, by the reader, against a live pane
 from __future__ import annotations
 import fcntl
 import json
+import math
 import os
 import sys
 import tempfile
@@ -61,6 +62,14 @@ from typing import Callable, Protocol, runtime_checkable
 
 ALREADY_DELIVERED = object()
 _BUSY = object()
+_FILE_ERRORS = (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError)
+
+
+def _warn_event(path, exc):
+    # Conversion errors can include private event text in their message.
+    print(f"events: SKIPPING {path.name} ({type(exc).__name__})", file=sys.stderr)
+
+
 # Allow the normal half-second pane settle, but never wait for an unbounded
 # send-keys subprocess. All contended events share this stop-hook budget.
 _DRAIN_WAIT = 0.8
@@ -265,11 +274,34 @@ class FilesEvents:
             with os.fdopen(fd, "w") as stream:
                 json.dump(d, stream, indent=2, sort_keys=True)
             os.replace(tmp, path)
-        finally:
+        except BaseException:
             Path(tmp).unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _load(p: Path) -> dict:
+        # Validate before either trusting a receipt or feeding a malformed
+        # sender, timestamp or detail into the hook's batch renderer.
+        d = json.loads(p.read_text())
+        if not isinstance(d, dict) or not isinstance(d["to"], str) or not isinstance(d["frm"], str):
+            raise TypeError
+        for field in ("delivered", "rose"):
+            if not isinstance(d.get(field, False), bool):
+                raise TypeError
+        for field in ("reason", "item", "item_status", "detail", "kind", "error",
+                      "error_details", "last_assistant_message"):
+            if d.get(field) is not None and not isinstance(d[field], str):
+                raise TypeError
+        if d.get("shells") is not None and not isinstance(d["shells"], int):
+            raise TypeError
+        if d.get("context_k") is not None and not math.isfinite(d["context_k"]):
+            raise ValueError
+        if not math.isfinite(float(d.get("ts", 0.0))):
+            raise ValueError
+        return d
 
     def _read(self, p: Path) -> StopEvent:
-        d = json.loads(p.read_text())
+        d = self._load(p)
         # shells defaults to None for events written before q73g — an old event
         # genuinely did not report one, so the default IS the correct reading.
         return StopEvent(id=p.stem, to=d["to"], frm=d["frm"], reason=d.get("reason"),
@@ -299,10 +331,8 @@ class FilesEvents:
         for p in sorted(self.root.glob("ev-*.json"), key=lambda q: self._n(q.stem)):
             try:
                 ev = self._read(p)
-            except (OSError, ValueError, KeyError) as e:
-                print(f"events: SKIPPING corrupt {p.name} ({type(e).__name__}: {e}) "
-                      f"— quarantine or delete it; it cannot be delivered",
-                      file=sys.stderr)
+            except _FILE_ERRORS as exc:
+                _warn_event(p, exc)
                 continue
             if ev.to == me and not ev.delivered:
                 mine.append(ev)
@@ -322,7 +352,7 @@ class FilesEvents:
         for p in self.root.glob("ev-*.json"):
             try:
                 ev = self._read(p)
-            except (OSError, ValueError, KeyError):
+            except _FILE_ERRORS:
                 continue
             if ev.ts and ev.ts > latest.get(ev.frm, 0.0):
                 latest[ev.frm] = ev.ts
@@ -336,11 +366,20 @@ class FilesEvents:
         # call, or "I looked" and "I took delivery" become the same act.
         mine = [ev for ev in self.pending(me) if accept is None or accept(ev)]
         deadline = time.monotonic() + _DRAIN_WAIT
-        outcomes = {ev.id: self._deliver(ev, lambda: True, wait=False) for ev in mine}
+        outcomes = {ev.id: self._claim(ev, wait=False) for ev in mine}
         for ev in mine:
             if outcomes[ev.id] is _BUSY:
-                outcomes[ev.id] = self._deliver(ev, lambda: True, deadline=deadline)
+                outcomes[ev.id] = self._claim(ev, deadline=deadline)
         return [ev for ev in mine if outcomes[ev.id] is True]
+
+    def _claim(self, event, **options):
+        # A failed receipt write must not discard earlier committed claims.
+        # Live callers still need the exception if a send already took place.
+        try:
+            return self._deliver(event, lambda: True, **options)
+        except _FILE_ERRORS as exc:
+            _warn_event(self.root / f"{event.id}.json", exc)
+            return False
 
     def deliver_once(self, event: StopEvent, send: Callable):
         """Serialize a live send with a stop drain of the same event.
@@ -353,24 +392,19 @@ class FilesEvents:
 
     def _deliver(self, event, send, *, wait=True, deadline=None):
         path = self.root / f"{event.id}.json"
-        with path.open() as stream:
-            if wait and deadline is None:
-                fcntl.flock(stream, fcntl.LOCK_EX)
-            else:
-                while True:
-                    try:
-                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if not wait:
-                            return _BUSY
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            # Only a drain can time out. Prefer a duplicate to
-                            # losing the fallback if the sender never returns.
-                            break
-                        time.sleep(min(0.01, remaining))
-            data = json.loads(path.read_text())
+        try:
+            stream = path.open()
+        except OSError as exc:
+            _warn_event(path, exc)
+            return False
+        with stream:
+            try:
+                if not self._lock(stream, wait, deadline):
+                    return _BUSY
+                data = self._load(path)
+            except _FILE_ERRORS as exc:
+                _warn_event(path, exc)
+                return False
             if (data["to"] != event.to or data["frm"] != event.frm
                     or data.get("reason") != event.reason or data.get("item") != event.item):
                 return False
@@ -381,6 +415,25 @@ class FilesEvents:
                 data["delivered"] = True
                 self._write_json(path, data)
             return confirmed
+
+    @staticmethod
+    def _lock(stream, wait, deadline):
+        if wait and deadline is None:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            return True
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                if not wait:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    # Only a drain can time out. Prefer a duplicate to
+                    # losing the fallback if the sender never returns.
+                    return True
+                time.sleep(min(0.01, remaining))
 
 
 class NullEvents:
