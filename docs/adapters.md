@@ -504,7 +504,7 @@ admission tier; fresh/read-consistency requirements still apply.
 ### Owner-read cache consistency
 
 Complete owner displays have a separate invalidation generation from generic
-stale reads. A successful native `sd msg send` or `sd msg read` invalidates
+stale reads. A successful native `sd msg send`, `sd msg read` or `sd msg ack` invalidates
 generic and mailbox observations while preserving the bounded board-owner
 display: message windows are outside that board. Board writes, unknown commands,
 failed commands and uncertain outcomes invalidate both generations. This does

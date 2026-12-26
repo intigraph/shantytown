@@ -6,7 +6,7 @@ from pathlib import Path
 from . import ephemeral as eph, pr_preflight as preflight
 
 
-def _save(root, rec, *, publication_items=None):
+def _save(root, rec, *, publication_items=None, board_binding=False):
     with eph.lock(root):
         current = eph.read(root, rec['name'])
         if current is None:
@@ -14,11 +14,21 @@ def _save(root, rec, *, publication_items=None):
         for key in ('end_publication', 'publication', 'pr', 'publication_binding', 'branch_checkpoint'):
             if key in rec:
                 current[key] = rec[key]
+        # A restarted ending must earn its own snapshot even if an earlier
+        # checkpoint reached the forge before the process died.
+        current.pop('board_binding', None)
+        current.pop('board_binding_intent', None)
         eph.write(root, current)
         if publication_items is not None:
             from . import publication_binding
             try:
-                publication_binding.publish(root, current, publication_items)
+                document = publication_binding.publish(root, current, publication_items,
+                                                       board_binding=board_binding)
+                if board_binding and document:
+                    # Repairs replace the branch file. Retries need this publisher's snapshot.
+                    current.pop('board_binding_intent', None)
+                    current['board_binding'] = document
+                    eph.write(root, current)
             except (OSError, ValueError, eph.Refused, TypeError, AttributeError) as error:
                 # A failed private projection cannot undo a verified forge write.
                 return f'private publication binding UNKNOWN ({type(error).__name__})'
@@ -817,7 +827,8 @@ def _take_over_hold(root, rec):
         return f'hold takeover UNKNOWN ({type(error).__name__}); check the hold label after an approve'
 
 
-def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='', publication_items=None):
+def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
+             publication_items=None, board_binding=False):
     """One attempt per ending; a refusal remains evidence, never a retry route."""
     if rec.get('read_only'):
         return ''  # Not even the snapshot commit; ephemeral.finish records the ending.
@@ -938,7 +949,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
         outcome['checkpoint'] = dict(saved)
     rec['end_publication'] = outcome
     final = verdict == 'done' and outcome.get('final') is True and outcome['state'] == 'published'
-    warning = _save(root, rec, publication_items=(publication_items or {}) if final else None)
+    warning = _save(root, rec, publication_items=(publication_items or {}) if final else None,
+                    board_binding=board_binding)
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
     if outcome.get('branch_only'):

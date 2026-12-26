@@ -14,13 +14,6 @@ import pytest
 HOOK = Path(__file__).resolve().parents[1] / 'scripts/st-history-stop-hook.sh'
 
 
-def wait_for(path):
-    deadline = time.monotonic() + 4
-    while not path.exists():
-        assert time.monotonic() < deadline, str(path)
-        time.sleep(.02)
-
-
 def test_detached_worker_does_not_hold_harness_pipes_and_is_single_flight(tmp_path):
     hook = tmp_path / HOOK.name
     shutil.copy2(HOOK, hook)
@@ -40,23 +33,23 @@ exit 2
     scrub.chmod(0o700)
     raw = tmp_path / 'raw'
     env = dict(os.environ, SHANTY_AGENT='tester', ST_HISTORY_DIR=str(raw))
-    start = time.monotonic()
+    # The release file holds capture open until every caller returns.
+    # Timeouts only guard against deadlock, as in the other hook tests.
     try:
-        result = subprocess.run([str(hook)], env=env, capture_output=True, timeout=1)
-        assert time.monotonic() - start < 1
+        result = subprocess.run([str(hook)], env=env, capture_output=True, timeout=20)
         assert result.returncode == 0 and result.stdout == b''
-        wait_for(raw / 'started')
+        until(lambda: lines(raw / 'started'), 'capture did not start')
         assert not (raw / 'hook.log').exists()  # positive slow-worker control
         # Worker lock remains live after the parent exits; overlapping stops
         # don't enqueue an expensive rescan each.
         for _ in range(3):
             subprocess.run([str(hook), '--worker'], env=env, capture_output=True,
-                           check=True, timeout=1)
+                           check=True, timeout=20)
         assert (raw / 'started').read_text().splitlines() == ['--agent tester']
     finally:
         raw.mkdir(exist_ok=True)
         (raw / 'release').touch()
-    wait_for(raw / 'hook.log')
+    until(lambda: lines(raw / 'hook.log'), 'worker did not finish')
     # Three stops during the capture become ONE further capture, which sees their
     # records, and one scrub covers both.
     assert len((raw / 'hook.log').read_text().splitlines()) == 1

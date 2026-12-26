@@ -243,6 +243,18 @@ def _close_diagnostic(text: str) -> str:
 _TIMING = re.compile(r"sd [a-z-]+: \w*phase_span ")
 
 
+def _unknown_msg_ack(result) -> bool:
+    # A server can quote the parser error in either stream. Only clap's own
+    # usage failure proves that no write ran, before _failure_reason extracts
+    # JSON messages or truncates the diagnostic.
+    return (result.returncode == 2 and not result.stdout
+            and re.fullmatch(
+                r"error: unrecognized subcommand 'ack'"
+                r"(?:\n\nUsage: sd msg (?:\[OPTIONS\] )?<COMMAND>"
+                r"\n\nFor more information, try '--help'\.)?\n?",
+                result.stderr) is not None)
+
+
 def _failure_reason(r) -> str:
     """The human reason a br call failed.
 
