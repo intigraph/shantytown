@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 
 from . import classifier_currency
@@ -269,6 +270,52 @@ def _read_back(repo, pr, head, request, why, *, refused=False):
     raise LandingSettled(LANDING_UNKNOWN, detail)
 
 
+_PAUSE = 'classifier-paused-since'
+
+
+def _pause_since(records):
+    try:
+        since = int((records / _PAUSE).read_text())
+        if since <= 0:
+            raise ValueError('invalid pause timestamp')
+        return since
+    except FileNotFoundError:
+        return 0
+
+
+def landing_metrics(root):
+    from .pr_events import ledger_path
+    try:
+        since = _pause_since(ledger_path(root).parent / 'pr-risk-records')
+    except (OSError, ValueError):
+        return '# forge landing pause UNKNOWN\n'
+    name = 'st_forge_landing_paused_since_seconds'
+    return f'# TYPE {name} gauge\n{name}{{reason="classifier-currency"}} {since}\n'
+
+
+def _check_currency(records):
+    from .files import write_json_atomic
+    revision, currency = classifier_currency.read(_helper())
+    marker = records / _PAUSE
+    try:
+        if revision is not None:
+            marker.unlink(missing_ok=True)
+            return
+        # The event lock serializes drains. Repeated attempts, even for
+        # different PRs, must not restart the clock for the same classifier.
+        if not _pause_since(records):
+            write_json_atomic(marker, int(time.time()))
+    except (OSError, ValueError) as error:
+        raise MergeHeld(f'classifier-currency: pause state UNKNOWN ({error})', unreadable=True) from error
+    raise MergeHeld(f'classifier-currency: {currency}', unreadable=True)
+
+
+def refresh_pause(records):
+    # The original PR may have closed before the execution copy caught up.
+    if (records / _PAUSE).exists() and classifier_currency.read(_helper())[0] is not None:
+        (records / _PAUSE).unlink(missing_ok=True)
+
+
 def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=None,
                   run=subprocess.run, environ=None):
     """The deterministic ci-green lane: classify, dry merge, execute; no agent.
@@ -290,9 +337,7 @@ def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=N
     record.parent.mkdir(parents=True, exist_ok=True)
     # A tier from an old classifier is no tier. Not a refusal either: that would
     # expire the landing while the host waits for its refresh.
-    revision, currency = classifier_currency.read(_helper())
-    if revision is None:
-        raise MergeHeld(currency, unreadable=True)
+    _check_currency(record.parent)
     helper = [sys.executable, str(_helper())]
     classified = run([*helper, 'classify', '--forge', 'forgejo', '--repo', repo, '--pr', str(pr),
                       '--checkout', str(checkout), '--output', str(record), '--author', author],

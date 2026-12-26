@@ -2330,7 +2330,13 @@ incomplete, the original stays open.
   configuration match `origin/main`, have no local changes, and that `main` was
   fetched in the last two hours. Other commits do not matter. If any of this is
   not proved, the landing prints `held` with an UNKNOWN reason, settles nothing,
-  and is offered again; the drain exits 2. Jobs ask the same question with
+  and is offered again. The drain exits 2 with reason `classifier-currency`.
+  Governor telemetry exports
+  `st_forge_landing_paused_since_seconds{reason="classifier-currency"}`
+  as the Unix time of the first pause across all PRs. A later live drain
+  clears it to zero once currency is proved, even if the PR has closed.
+  Alert when the value is positive and at least two hours old.
+  Jobs ask the same question with
   `python -m shantytown.classifier_currency` (exit 0 current, exit 2 UNKNOWN) and
   report the tier as UNKNOWN when it does not pass. No other copy is used.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets

@@ -765,6 +765,8 @@ def publish(root, lanes, *, agents=None, now=None, url=None, instance=None,
         body += cleanup_metrics(root)
         from .launch_health import metrics as launch_metrics
         body += launch_metrics(root)
+        from .forge_lifecycle import landing_metrics
+        body += landing_metrics(root)
         from .recruit import metrics as pool_metrics
         body += pool_metrics(root)
         from .feed_check import haul_metrics
