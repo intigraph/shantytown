@@ -1101,7 +1101,8 @@ def test_hold_existing_rechecks_after_disarm(existing, monkeypatch, fault):
     assert "NOT HELD" in pr_hold.line(held)
 
 
-@pytest.mark.parametrize("fault", ["ok", "refused", "missing", "moved", "lost", "partial", "unlisted", "single", "interrupted"])
+@pytest.mark.parametrize("fault", ["ok", "refused", "missing", "moved", "lost", "partial", "unlisted",
+                                    "single", "interrupted", "ready", "prefix"])
 def test_controller_adds_only_configured_labels_to_verified_draft(ending, source, monkeypatch, fault):
     from shantytown import config
     root, ws, _ = source
@@ -1129,6 +1130,10 @@ def test_controller_adds_only_configured_labels_to_verified_draft(ending, source
     eph.write(root, rec)
     if fault == "moved":
         fake.pull["head"]["sha"] = "d" * 40
+    if fault == "ready":
+        fake.pull["draft"] = False
+    if fault == "prefix":
+        del fake.pull["draft"]
     calls, labels, notices = [], [], []
 
     def request(path, body=None, *, method=None):
@@ -1163,7 +1168,7 @@ def test_controller_adds_only_configured_labels_to_verified_draft(ending, source
     assert token not in json.dumps(saved)
     held = saved["end_publication"]["hold"]
     assert held["draft"] is True
-    assert held["set"] is (fault in ("ok", "lost", "single"))
+    assert held["set"] is (fault in ("ok", "lost", "single", "prefix"))
     assert saved["result"]["verdict"] == "done"
     assert len(notices) == int(not held["set"])
     if notices:
@@ -1171,7 +1176,7 @@ def test_controller_adds_only_configured_labels_to_verified_draft(ending, source
     writes = [(path, body, method) for path, body, method in calls if body or method]
     if fault in ("unlisted", "interrupted"):
         assert not calls
-    elif fault == "moved":
+    elif fault in ("moved", "ready"):
         assert not writes
     else:
         assert writes == [("repos/owner/repo/issues/7/labels", {"labels": [n]}, "POST")
@@ -1196,5 +1201,17 @@ def test_only_missing_forgejo_label_keeps_done_with_setting_off(tmp_path, monkey
                           schedule_teardown=lambda name: None)
     assert ended["result"]["verdict"] == expected
     if expected == "done":
+        from shantytown import job_evidence
+        assert "hold missing" in job_evidence.summary(ended, "evidence")
         assert "hold missing" in ended["result"]["summary"]
         assert len(events) == 1 and "hold missing" in events[0]["detail"]
+
+
+@pytest.mark.parametrize("labels", ['[]', '["other"]', '["hold", "HOLD"]', '["hold", "a", "b"]'])
+def test_controller_label_configuration_requires_hold_and_at_most_one_extra(tmp_path, labels):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        f'[ephemeral.forge_hold_labels]\n"owner/repo" = {labels}\n')
+    cfg, error = config.load_or_default(tmp_path)
+    assert "forge_hold_labels" in error
+    assert not cfg.ephemeral.forge_hold_labels

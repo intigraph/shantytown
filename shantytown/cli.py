@@ -11996,6 +11996,9 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                 problems.append(f"{rec['name']}: mailbox/lifecycle unproved ({type(error).__name__})")
         try:
             problems.extend(_spawn_post_queued_holds(a, reap_cfg))
+        except (eph.Refused, OSError, ValueError) as error:
+            problems.append(f"queued draft holds unproved ({type(error).__name__})")
+        try:
             problems.extend(_spawn_post_queued_review_comments(a, reap_cfg))
         except (eph.Refused, OSError, ValueError) as error:
             problems.append(f"queued verdict comments unproved ({type(error).__name__})")

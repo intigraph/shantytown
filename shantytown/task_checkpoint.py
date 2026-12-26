@@ -757,6 +757,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                                               forge=rec.get('forge', 'github'))
         if binding['head'] != head or binding['branch'] != branch:
             raise eph.Refused('draft publication read-back UNKNOWN')
+        if result.get('hold') and rec.get('forge') == 'forgejo':
+            result['hold']['draft'] = pr_hold.forgejo_draft(info)
     except Exception as error:
         if (result.get('hold') or {}).get('set') is False:
             error.needs_hold = True

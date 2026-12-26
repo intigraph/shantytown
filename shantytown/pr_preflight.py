@@ -1007,7 +1007,7 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
         from . import pr_hold
         if queue_hold and forge == "forgejo":
             # A direct report runs in the job. Only reap may resolve the controller token.
-            review["hold"] = {"set": False, "draft": result.get("draft"), "controller": "queued",
+            review["hold"] = {"set": False, "draft": pr_hold.forgejo_draft(result), "controller": "queued",
                               **({"because": because} if because else {})}
         else:
             review["hold"] = pr_hold.settle_new(api, repo, result["number"], forge=forge,

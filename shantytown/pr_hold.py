@@ -148,11 +148,11 @@ def ensure(api, repo, number, *, forge="github"):
     return now, datetime.now(timezone.utc)
 
 
-def _state(api, repo, number):
+def _state(api, repo, number, *, forge="github"):
     """(label shown, draft flag or None) from one fresh read."""
     try:
         info = api(f"repos/{repo}/pulls/{number}")
-        draft = info.get("draft")
+        draft = forgejo_draft(info) if forge == "forgejo" else info.get("draft")
         return labelled(info), draft if type(draft) is bool else None
     except Exception:  # noqa: BLE001 - an unread state is UNKNOWN, never a pass
         return False, None
@@ -171,7 +171,7 @@ def settle_new(api, repo, number, *, forge, because="", details=None):
         comment = explain(api, repo, number, prepare(details, interval), forge=forge)
     except Exception as error:  # noqa: BLE001 - reported, and the draft stays
         why = _why(error)
-    held, is_draft = _state(api, repo, number)
+    held, is_draft = _state(api, repo, number, forge=forge)
     if not why and not held:
         why = "the label is not on the final read-back"
     if not why and is_draft is not True:
@@ -227,6 +227,17 @@ def line(held):
     return f"{LABEL.upper()} LABEL NOT PROVEN{why}; {left}; set the label by hand" + because
 
 
+def forgejo_draft(info):
+    """Some Forgejo versions signal drafts only in the title."""
+    from .task_checkpoint import _still_draft
+    draft = info.get("draft")
+    if type(draft) is bool:
+        return draft
+    if draft is None and _still_draft(info, "forgejo"):
+        return True
+    return None
+
+
 def _controller_labels(api, repo, number, labels):
     """Each write adds a single repository label. A lost reply may have committed."""
     from .pr_preflight import pages
@@ -264,7 +275,7 @@ def _apply_queued(rec, sender, repositories):
         return "repository not configured for controller holds"
     api = sender(rec)
     info = api(f"repos/{repo}/pulls/{number}")
-    if info.get("draft") is not True or pr_binding(repo, number, info, forge="forgejo") != binding:
+    if forgejo_draft(info) is not True or pr_binding(repo, number, info, forge="forgejo") != binding:
         return "draft or head changed"
     return _controller_labels(api, repo, number, repositories[repo])
 
@@ -290,7 +301,7 @@ def settle_queued(root, name, sender, repositories):
             current = eph.read(root, name)
             outcome = {"controller": "settled", "set": not reason}
             if reason:
-                outcome["reason"] = reason
+                outcome["reason"] = "hold missing: " + reason
             for field in ("end_publication", "publication"):
                 current[field]["hold"].update(outcome)
             eph.write(root, current)
