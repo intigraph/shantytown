@@ -488,6 +488,9 @@ def _binding(root, rec, tracker):
     if rec.get("bound_haul"):
         item = next((member.get("result_child") for member in rec["bound_haul"]["members"]
                      if member["id"] == document["items"][0]), None)
+        if not item:
+            # Enabling midway cannot retroactively capture a member's receipt.
+            return "left", "no result child recorded for first completed haul member"
     else:
         receipt = rec.get("report_evidence") or {}
         item = receipt.get("item") if receipt.get("kind") == "child" else None

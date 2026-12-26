@@ -46,7 +46,7 @@ def _final(rec, name, repo, pr, branch):
             and end.get('state') == 'published' and end.get('final') is True)
 
 
-def publish(root, rec, additional):
+def publish(root, rec, additional, *, board_binding=False):
     """Caller holds the ledger lock and just saved this DONE checkpoint."""
     pub = rec['publication']
     branch = pub.get('branch')
@@ -85,8 +85,31 @@ def publish(root, rec, additional):
     document = dict(version=1, forge='github', repo=repo, pr=pr, branch=branch,
                     head=pub['head'], owner_job=owner, publisher_job=publisher,
                     items=linked, verified=True, final=True)
+    if board_binding:
+        # A crash after the branch file is replaced must leave enough evidence
+        # to distinguish this publication from a later repair, even at the same head.
+        rec['board_binding_intent'] = document
+        eph.write(root, rec)
     eph._write_record(root, eph.ledger_dir(root) / (owner + eph.BINDING_SUFFIX), document)
     return document
+
+
+def recover(root, rec):
+    """Consume an interrupted intent under the result commit's ledger lock."""
+    document = rec.pop('board_binding_intent', None)
+    if not document:
+        return
+    try:
+        owner = document['owner_job']
+        if (not eph.name_fits(owner, 'task') or document['publisher_job'] != rec['name']
+                or document['head'] != rec['end_publication']['head']):
+            return
+        path = eph.ledger_dir(root) / (owner + eph.BINDING_SUFFIX)
+        if eph._read_record(root, path, trusted=True) == document:
+            rec['board_binding'] = document
+    except (OSError, ValueError, eph.Refused, TypeError, KeyError):
+        # An unreadable local record proves nothing and cannot prevent ending.
+        return
 
 
 def board_notes(document):

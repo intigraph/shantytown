@@ -959,7 +959,10 @@ def prepare_binding(root, board, monkeypatch, *, enabled=True, haul=False, fault
     if haul:
         rec["bound_haul"] = dict(members=[dict(id=i, outcome="done", summary="done")
                                           for i in ("it-2", "it-3")])
-        for member in rec["bound_haul"]["members"]:
+        for index, member in enumerate(rec["bound_haul"]["members"]):
+            if fault == "late":
+                (root / "shantytown.toml").write_text(
+                    f"[ephemeral]\nboard_binding = {str(index > 0).lower()}\n")
             put(board, member["id"])
             bound_haul.result(root, rec, member, create, lambda *_: None)
     if fault == "review":
@@ -973,11 +976,35 @@ def prepare_binding(root, board, monkeypatch, *, enabled=True, haul=False, fault
     elif fault == "owner":
         rec["publication"]["branch"] = "wt/eph-task-0000bb"
     eph.write(root, rec)
-    task_checkpoint._save(root, rec, publication_items={}, board_binding=enabled)
+    if fault in ("interrupt", "repair", "changed_head", "missing"):
+        from shantytown import publication_binding
+
+        publish = publication_binding.publish
+
+        def interrupt(*args, **kwargs):
+            publish(*args, **kwargs)
+            raise SystemExit
+
+        with monkeypatch.context() as patch:
+            patch.setattr(publication_binding, "publish", interrupt)
+            with pytest.raises(SystemExit):
+                task_checkpoint._save(root, rec, publication_items={}, board_binding=enabled)
+        path = eph.ledger_dir(root) / (NAME + eph.BINDING_SUFFIX)
+        document = json.loads(path.read_text())
+        if fault == "repair":
+            document["publisher_job"] = "eph-task-0000bb"
+        if fault == "changed_head":
+            document["head"] = "b" * 40
+        if fault == "missing":
+            path.unlink()
+        elif fault != "interrupt":
+            eph._write_record(root, path, document)
+    else:
+        task_checkpoint._save(root, rec, publication_items={}, board_binding=enabled)
     end(root, said=WAITS)
     saved = job_evidence.deliver(root, NAME, create=create, comment=lambda *_: None)
     if haul:
-        return saved["bound_haul"]["members"][0]["result_child"]
+        return saved["bound_haul"]["members"][0].get("result_child")
     return saved["report_evidence"]["item"]
 
 
@@ -1104,3 +1131,26 @@ def test_board_binding_at_report(tmp_path, board, monkeypatch, enabled):
         assert child["notes"].startswith("binding-v1 github:o/n#245;\n")
     else:
         assert "notes" not in child and "board_binding" not in saved
+
+
+@pytest.mark.parametrize("fault", ["interrupt", "repair", "changed_head", "missing"])
+def test_board_binding_interrupted_checkpoint(tmp_path, board, monkeypatch, fault):
+    child = prepare_binding(tmp_path, board, monkeypatch, fault=fault)
+    assert attempt(tmp_path, board) == ""
+    notes = row(board, child).get("notes")
+    if fault == "interrupt":
+        path = eph.ledger_dir(tmp_path) / (NAME + eph.BINDING_SUFFIX)
+        assert notes and json.loads(notes.split("\n")[1]) == json.loads(path.read_text())
+    else:
+        assert not notes
+        assert "binding" not in eph.read(tmp_path, NAME)["item_status"]
+
+
+def test_board_binding_enabled_mid_haul(tmp_path, board, monkeypatch):
+    assert prepare_binding(tmp_path, board, monkeypatch, haul=True, fault="late") is None
+    assert attempt(tmp_path, board) == ""
+    saved = eph.read(tmp_path, NAME)
+    step = saved["item_status"]["binding"]
+    assert step["state"] == "left" and "first completed" in step["reason"]
+    assert not jis.open_step(saved)
+    assert not any(row(board, p.stem).get("notes") for p in board.root.glob("*.json"))

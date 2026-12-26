@@ -881,7 +881,10 @@ the same document as the local file in compact JSON. A bound haul uses one
 existing result child of its first completed item. The controller checks the creator and
 revision before updating notes. Failed writes appear in `st agent spawn --list`
 and retry on the normal tick. Turning the switch off also stops pending retries.
-Existing different notes are never replaced.
+Existing different notes are never replaced. After an interrupted checkpoint,
+the controller recovers the pending document only if the local file still
+matches it. If sharing was off when the first completed haul member reported,
+the controller records the missing receipt and skips sharing for that haul.
 
 To link additional items, set a private controller table before the DONE report.
 Each quoted key combines the repository and original item. The ordered list

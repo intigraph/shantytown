@@ -6658,6 +6658,9 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 if evidence is not None:
                     rec['terminal_reconciliation'] = evidence
             from .job_item_status import request_settle
+            if rec.get("board_binding_intent"):
+                from .publication_binding import recover
+                recover(root, rec)
             request_settle(rec)
             write(root, rec)
     return rec

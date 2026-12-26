@@ -17,13 +17,16 @@ def _save(root, rec, *, publication_items=None, board_binding=False):
         # A restarted ending must earn its own snapshot even if an earlier
         # checkpoint reached the forge before the process died.
         current.pop('board_binding', None)
+        current.pop('board_binding_intent', None)
         eph.write(root, current)
         if publication_items is not None:
             from . import publication_binding
             try:
-                document = publication_binding.publish(root, current, publication_items)
+                document = publication_binding.publish(root, current, publication_items,
+                                                       board_binding=board_binding)
                 if board_binding and document:
                     # Repairs replace the branch file. Retries need this publisher's snapshot.
+                    current.pop('board_binding_intent', None)
                     current['board_binding'] = document
                     eph.write(root, current)
             except (OSError, ValueError, eph.Refused, TypeError, AttributeError) as error:
