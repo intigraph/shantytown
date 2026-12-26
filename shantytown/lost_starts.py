@@ -860,7 +860,8 @@ def notice(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
     if administrator and result["silent"]:
         head += f"; {len(result['silent'])} silent P0/P1 directive item(s)"
     urgent = sorted((r for r in rows if r["priority"] in (0, 1)), key=lambda r: -r["at"])
-    lines = [head + f". Item states from the last tend pass, {age}. The full list and how to settle one: `st agent spawn --list`"]
+    lines = [head + f". Item states from the last tend pass, {age}. "
+             "The full list and how to settle one: `st agent spawn --list`"]
     lines += [line(row, result["at"]) for row in urgent[:NOTICE_NEWEST]]
     return "\n".join(lines + [unread] * bool(unread)), unread
 
