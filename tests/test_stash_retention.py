@@ -741,6 +741,9 @@ def settings_only(root, primary, tree):
     ('missing', 'job directory'),
     ('link', 'job directory'),
     ('race', 'settings changed'),
+    ('late-edit', 'settings changed'),
+    ('duplicate', 'settings changed'),
+    ('active', 'worktree in use'),
 ])
 def test_recordless_sweep(recordless, monkeypatch, case, reason):
     root, primary, tree = recordless
@@ -762,6 +765,23 @@ def test_recordless_sweep(recordless, monkeypatch, case, reason):
         folder.rmdir()
         if case == 'link':
             folder.symlink_to(primary)
+    if case == 'active':
+        monkeypatch.setattr(event_cleanup, 'in_use', lambda _: True)
+    if case == 'duplicate':
+        settings.write_text('{"permissions": "notes", "permissions":{"allow": [], "deny": []}}')
+    if case == 'late-edit':
+        from shantytown import workspace_preservation
+        guard = workspace_preservation.guard
+        calls = []
+
+        def edit(*args, **kwargs):
+            result = guard(*args, **kwargs)
+            calls.append(result)
+            if len(calls) == 2:
+                settings.write_text('{"permissions":{"allow":["private"],"deny":[]}}')
+            return result
+
+        monkeypatch.setattr(workspace_preservation, 'guard', edit)
     if case == 'race':
         claim = ew._claim
 

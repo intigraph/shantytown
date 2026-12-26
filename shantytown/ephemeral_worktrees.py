@@ -99,9 +99,15 @@ def _orphan_settings(root, tree, run, now):
         raise ValueError('unsafe settings path')
     # The repository, PR and item used by attended_settings died with
     # the ledger. Accept only the initial permissions document it emits.
+    def unique_keys(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('duplicate key')
+        return obj
+
     body = path.read_bytes()
     try:
-        data = json.loads(body)
+        data = json.loads(body, object_pairs_hook=unique_keys)
     except (ValueError, RecursionError) as error:
         raise ValueError('settings changed (invalid JSON)') from error
     permissions = data.get('permissions') if isinstance(data, dict) else None
@@ -415,11 +421,12 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             if refusal:
                 raise ValueError(refusal)
             from .stash_retention import retain_stashes
+
             def inspect():
                 return inspect_tree(tree, rec, orphan=orphan, root=root, now=now)
 
             proof = inspect()
-            primary, _, stashes, _ = proof
+            primary, _, stashes, settings_hash = proof
             if (use := event_cleanup.in_use(tree)) is not False:
                 raise ValueError('worktree in use' if use else 'worktree process state unknown')
             if dry_run:
@@ -441,6 +448,14 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
             refusal = guard(root, tree.name, tree, run=event_cleanup.git, rec=rec, attempt_rescue=False)
             if refusal:
                 raise ValueError(refusal)
+            if orphan:
+                # Even without --force, Git discards ignored files. The
+                # preservation check above can take time and ignores them.
+                if _orphan_settings(root, tree, event_cleanup.git, now) != settings_hash:
+                    raise ValueError('settings changed during sweep')
+                if (use := event_cleanup.in_use(tree)) is not False:
+                    raise ValueError('worktree in use' if use else 'worktree process state unknown')
+                _claim(root, tree.name, orphan)
             force = () if orphan else ('--force',)
             result = event_cleanup.git('-C', primary, 'worktree', 'remove', *force, tree)
             if result.returncode or tree.exists():
