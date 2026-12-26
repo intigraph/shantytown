@@ -1375,7 +1375,8 @@ slot, also none from recruitment:
 | Reason | Tried again |
 |---|---|
 | a required check on the default branch is red | after the interval; one read answers for every waiting task of that repository |
-| the usage governor holds the lane, or its answer cannot be read | after the interval |
+| a full stop or a freeze of the usage governor, or an answer nobody could read | after the interval; the same drain tries no other ticket of that harness |
+| the priority floor of a usage tier | after the interval; it holds this task only, and other tickets of the harness still launch |
 | the forge, a peer host or the item's comments cannot be read | after the interval |
 | the launch crashed in st itself | once, by a fresh process |
 

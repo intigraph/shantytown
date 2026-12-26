@@ -4712,11 +4712,13 @@ def _spawn_drop_landed_resume(rec, *, cfg=None):
     the strict binding. An unreadable state keeps the PR and its refusal."""
     from .task_publication import read_refusal
     from .ephemeral import Refused
+    import subprocess
     if not rec.get('resumed_from'):
         return
     try:
         info = _spawn_api(rec, cfg)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
-    except (RuntimeError, ValueError, OSError) as error:
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        # A forge slower than the read's time limit is an unread PR, not a crash of st.
         raise read_refusal(error) from error
     if (isinstance(info, dict) and info.get('number') == rec['pr']
             and (info.get('state') == 'closed' or info.get('merged') is True)):
@@ -6160,13 +6162,17 @@ def _spawn_governor_refusal(a, card) -> str:
                                   rec["spawned_at"] + cfg.governor.dream.lifetime_minutes * 60)
         elif item is not None and rec.get("job") == "task":
             why = verdict.admits(item, card.name)
-            from .spawn_preflight import GovernorExclusion, GovernorHold
+            from .spawn_preflight import FloorHold, GovernorExclusion, GovernorHold
             if not why:
                 return ""
             # The item's class refuses this harness at any usage; the rest is the tier.
             of_class = getattr(verdict, "_class_refusal", None)
             lasting = of_class is None or why == of_class(item, card.name)
-            return (GovernorExclusion if lasting else GovernorHold)("governor: " + why)
+            if lasting:
+                return GovernorExclusion("governor: " + why)
+            # A freeze and a full stop hold the lane. What is left is the floor.
+            hold = GovernorHold if verdict.frozen or verdict.drains else FloorHold
+            return hold("governor: " + why)
         return ""
     except Exception as exc:  # noqa: BLE001
         from .ephemeral import PassingText
@@ -8134,7 +8140,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if isinstance(refusal, spawn_preflight.GovernorExclusion):
                 said = str(refusal) + "; --despite-governor REASON"
                 if isinstance(refusal, eph.PassingText):
-                    raise eph.Passing(said, reason=str(refusal), lane=rec["harness"])
+                    raise eph.Passing(said, reason=str(refusal), lane=(
+                        None if isinstance(refusal, spawn_preflight.FloorHold) else rec["harness"]))
                 raise eph.Refused(said)
             from .fleet_governor import CapacityWait
             if (isinstance(refusal, CapacityWait) and a.ephemeral and not a.retry

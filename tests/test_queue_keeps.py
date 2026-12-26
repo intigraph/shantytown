@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from shantytown import ci_red_notify, cli, recruit, spawn_preflight, task_publication
+from shantytown import ci_red_notify, cli, governor, recruit, spawn_preflight, task_publication
 from shantytown import ephemeral as eph
 from shantytown.pr_preflight import GitHubError
 from test_ephemeral import BASE, _forge, _st, _task, store  # noqa: F401
@@ -180,6 +180,41 @@ def test_a_closed_pull_request_is_refused_at_the_request_but_an_unread_one_is_qu
     assert [t["item"] for t in eph.tickets(pull.root)] == ["it-1"]
 
 
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired(["gh", "api"], 60),
+                                   subprocess.SubprocessError("no answer")])
+def test_a_resumed_pull_request_nobody_could_read_is_queued_and_then_kept(pull, monkeypatch, capsys, error):
+    # Nobody named the PR: it is the one the item's last job published.
+    eph.write(pull.root, {
+        "name": "eph-task-prior-1", "job": "task", "item": "it-1", "repo": "o/n", "forge": "github",
+        "state": eph.DONE, "spawned_at": 1.0, "ended_at": 2.0,
+        "result": {"verdict": "failed", "cause": "report", "summary": "s"},
+        "publication": {"verified": True, "pr": 41, "head": pull.head}})
+    answer, down = cli._spawn_api({}), [True]
+
+    def api(path, *a, **k):
+        if down and path == "repos/o/n/pulls/41":
+            raise error
+        return answer(path, *a, **k)
+    monkeypatch.setattr(cli, "_spawn_api", lambda rec, cfg=None: api)
+    assert _task(pull.root, "it-1") == cli.OK
+    assert "the launch checks the pull request again" in capsys.readouterr().err
+    asked = _one(pull.root)
+    _resume(pull.root)
+    # At launch an unread PR is no crash of st: the drain ends well and hands over to nobody.
+    pull.kicks.clear()
+    assert _st(pull.root, "--drain") == cli.OK
+    kept = _one(pull.root)
+    assert "binding refused" in kept["held"] and kept.get("recoveries", 0) == 0
+    assert (kept["id"], kept["enqueued_at"]) == (asked["id"], asked["enqueued_at"])
+    assert pull.launched == [] and eph.live(pull.root) == [] and pull.kicks == []
+    assert eph.dropped(pull.root, time.time()) == []
+    down.clear()
+    _due(pull.root)
+    assert _st(pull.root, "--drain") == cli.OK
+    (job,) = eph.live(pull.root)
+    assert (job["pr"], job["resumed_from"]) == (41, "eph-task-prior-1")
+
+
 def test_an_approved_head_in_conflict_still_gets_its_job(pull, monkeypatch):
     monkeypatch.setattr(cli, "_spawn_task_approval", lambda *a: True)
     rec = {"repo": "o/n", "pr": 41, "forge": "github"}
@@ -278,6 +313,59 @@ def test_a_governor_answer_keeps_the_ticket_only_while_it_can_change(q, monkeypa
     assert q.launched == [] and eph.records(q.root) == []
     assert [t["held"] for t in eph.tickets(q.root)] == ([str(answer)] if kept else [])
     assert len(eph.dropped(q.root, time.time())) == (0 if kept else 1)
+
+
+def _usage(monkeypatch, **verdict):
+    """The real admission over a usage reading, for items that are all P2."""
+    monkeypatch.setattr(cli, "_account_launch_refusal", lambda *a: "")
+    monkeypatch.setattr(cli, "_governors", lambda a: (cli.config.load_or_default(a.root)[0], {"base": object()}))
+    said = governor.Verdict(reading=governor.Reading(source="test"), **verdict)
+    monkeypatch.setattr(cli, "_governor_for", lambda *a: (
+        "base", SimpleNamespace(evaluate=lambda **kw: said), None))
+
+    def read(a, item):
+        a._spawn_item_snapshot = SimpleNamespace(id=item, priority=2)
+        return ""
+    monkeypatch.setattr(cli, "_spawn_item_context", read)
+
+
+def _review(root, item):
+    ticket = eph.ticket_for(eph.Request("review", item, repo="o/n", pr=7), harness="claude",
+                            priority=3, requester="boss", now=time.time())
+    with eph.lock(root):
+        eph.enqueue(root, ticket)
+    return ticket
+
+
+FLOOR = governor.Tier(at=50, min_priority=1)
+STOP = governor.Tier(at=95, action=governor.DRAIN)
+
+
+def test_a_priority_floor_holds_its_task_and_not_the_review_behind_it(q, monkeypatch):
+    _usage(monkeypatch, pct=60.0, tier=FLOOR, engaged=(FLOOR,))
+    tasks = [_queue(q.root, "it-1", priority=2), _queue(q.root, "it-2", priority=2)]
+    review = _review(q.root, "it-3")
+    assert _st(q.root, "--drain") == cli.OK                 # one drain, one harness, one free slot
+    (job,) = eph.live(q.root)
+    assert (job["job"], job["ticket"], job["harness"]) == ("review", review["id"], "claude")
+    kept = {t["id"]: t for t in eph.tickets(q.root)}
+    # Each task was asked and holds only itself, so the next drain does not start with it again.
+    assert set(kept) == {t["id"] for t in tasks}
+    assert all("50% tier" in t["held"] and t["not_before"] > time.time() for t in kept.values())
+    assert eph.dropped(q.root, time.time()) == []
+
+
+@pytest.mark.parametrize("verdict,says", [
+    (dict(pct=96.0, tier=STOP, engaged=(FLOOR, STOP)), "FULL STOP"),
+    (dict(signal_lost=True, frozen=True, why="no reading"), "FROZEN")])
+def test_a_full_stop_or_a_freeze_still_holds_the_whole_lane(q, monkeypatch, verdict, says):
+    _usage(monkeypatch, **verdict)
+    task, review = _queue(q.root, "it-1", priority=2), _review(q.root, "it-3")
+    assert _st(q.root, "--drain") == cli.OK
+    assert q.launched == [] and eph.live(q.root) == []
+    kept = {t["id"]: t for t in eph.tickets(q.root)}
+    assert set(kept) == {task["id"], review["id"]}
+    assert says in kept[task["id"]]["held"] and "held" not in kept[review["id"]]
 
 
 # --- a crash of st itself ---------------------------------------------------------------

@@ -19,6 +19,12 @@ class GovernorHold(GovernorExclusion, PassingText):
     """An exclusion by the usage tier: it ends when usage falls."""
 
 
+class FloorHold(GovernorHold):
+    """A priority floor's answer. It judges one item, so it says nothing about
+    the next ticket of the harness: a floor-held task used to close the lane for
+    a review that the governor admits."""
+
+
 GATES = ('credential', 'publication', 'governor')
 
 
