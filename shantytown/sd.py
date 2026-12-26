@@ -1046,6 +1046,12 @@ class SdTracker(BrTracker):
         if "tx" not in value or (value["tx"] is not None and type(value["tx"]) is not int):
             raise ValueError("unlock ACK result UNKNOWN")
 
+    def board_dependencies(self, ids):
+        """One bounded detail read for links the open listing only counts."""
+        result = self._bd("show", *ids, "--comments-limit", "0", "--json")
+        result.check_returncode()
+        return json.loads(result.stdout)
+
     def blocked_alert_snapshot(self):
         """Keep dependency evidence local to one sweep. A correction can run between sweeps."""
         if not self._use_remote_projection():

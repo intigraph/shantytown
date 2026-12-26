@@ -1796,9 +1796,14 @@ nothing has replaced. It is shown until it is solved.
 
 **Silent priority work** is a P0 or P1 item with the label `directive` or an operator
 directive label that is open and has no job, no ticket, no job that ended in the last
-4 hours and no stated blocker. It is on the same list. The board listing counts an
-item's dependencies without naming them, so an item that may have an open blocker is
-counted apart instead of being called silent. A settled note silences the item too.
+4 hours and no stated blocker. It is on the same list. A settled note silences the item too.
+
+The Seeds listing counts links. A parent alone needs no further read. When tend
+renews the board copy, it checks up to 125 ambiguous priority items in one
+batch without comments and saves whether each has an open blocking dependency.
+Closed blockers, family links and plain relations do not block work. Missing,
+incomplete or unreadable answers and items beyond the batch limit count as
+unread. Stop hooks and metrics use only the saved evidence.
 
 The tend pass saves its open listing in `ephemeral/lost-starts/board.json`.
 If the copy is missing, unreadable, over an hour old or omits a candidate,
