@@ -466,20 +466,40 @@ def _runtime_parent(value):
     return parent
 
 
+def _private_runtime_parent(value, short_root="/tmp"):
+    """Return (parent, owned) for the session's socket fixtures.
+
+    A set XDG_RUNTIME_DIR must still pass `_runtime_parent`: a shared or foreign
+    directory is refused, not worked around. An UNSET one is the normal state on
+    macOS, which has no per-user runtime directory, and there every test in the
+    suite errored in this fixture before running. In its place the suite makes a
+    private 0700 directory of its own under a short root and removes it at the
+    end (`owned` is True). The root is /tmp, not TMPDIR: macOS's
+    /var/folders/.../T/ is long enough that the socket paths below it pass the
+    104-byte sun_path limit.
+    """
+    import os, tempfile
+    if value:
+        return _runtime_parent(value), False
+    root = os.path.realpath(short_root)
+    return _runtime_parent(tempfile.mkdtemp(prefix="stxdg", dir=root)), True
+
+
 @pytest.fixture(scope="session")
 def _xdg_runtime_base():
     """Use an empty private child of the validated native runtime directory.
 
     Socket fixtures need a short path while remaining separate from live cards.
-    No production temporary root, privileged provisioning or fallback is used.
+    Without a native runtime directory the parent is a private one this session
+    makes and removes; no production temporary root is shared.
     """
     import os, shutil, tempfile
-    parent = _runtime_parent(os.environ.get("XDG_RUNTIME_DIR"))
+    parent, owned = _private_runtime_parent(os.environ.get("XDG_RUNTIME_DIR"))
     base = Path(tempfile.mkdtemp(prefix="stx", dir=parent))
     try:
         yield base
     finally:
-        shutil.rmtree(base)
+        shutil.rmtree(parent if owned else base)
 
 
 _XDG_SEQ = itertools.count()
