@@ -6838,8 +6838,10 @@ def _spawn_report_end(a, name, verdict, summary, *, retry_safe=False, **kw):
         pane_pid = _panes(a).pane_pid(f"st-{name}")
     except (AttributeError, OSError, RuntimeError, ValueError):
         pane_pid = None
+    entered = False
     try:
         with eph.reporting(a.root, name, pane_pid):
+            entered = True
             return _spawn_end(a, name, verdict, summary, "report", detached=True, **kw)
     except (eph.Refused, OSError) as error:
         import errno
@@ -6853,7 +6855,9 @@ def _spawn_report_end(a, name, verdict, summary, *, retry_safe=False, **kw):
             current = eph.read(a.root, name)
         except (OSError, ValueError, eph.Refused):
             current = None
-        if not current or "result" not in current or current["result"] is not None:
+        if (not current or "result" not in current or current["result"] is not None
+                or (entered and not current.get("read_only") and (
+                    current.get("end_publication") or current.get("bound_haul") or current.get("mini")))):
             if isinstance(error, OSError):
                 raise eph.Refused(str(error)) from error
             raise
@@ -7573,7 +7577,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_record_landing(a.root, me, a.head, field="reviewed_head")
             rec, problems = _spawn_report_end(
                 a, me, a.verdict, summary, statement=said,
-                retry_safe=job.get("harness") == "codex" and not recover_work
+                retry_safe=job.get("harness") == "codex" and (not recover_work or job.get("read_only"))
                 and job.get("job") != "review")
             if problem:
                 problems = [problem, *problems]

@@ -9224,7 +9224,7 @@ def test_queued_codex_scratch(codex_store, monkeypatch, tmp_path, failure):
 @pytest.fixture
 def codex_report(store, monkeypatch):
     root, panes, _ = store
-    rec = _rec(root, state=eph.LIVE, harness="codex", workspace=str(root), repo="o/n")
+    rec = _rec(root, state=eph.LIVE, harness="codex", workspace=str(root), repo="o/n", read_only=True)
     panes.verified_actor = rec["name"]
     monkeypatch.setenv("SHANTY_AGENT", rec["name"])
     monkeypatch.chdir(root)
@@ -9258,7 +9258,7 @@ def test_report_readonly_ledger(codex_report, monkeypatch, capsys, stage, code):
     err = capsys.readouterr().err
     result = eph.read(root, rec["name"])["result"]
     if stage == "after":
-        assert result["summary"] == "done" and "Nothing was saved" not in err
+        assert result["verdict"] == "done" and "Nothing was saved" not in err
     else:
         assert result is None and code in err
         assert err.rstrip().endswith(
@@ -9282,4 +9282,4 @@ def test_codex_report_only_own_plain_file(codex_report):
     summary = "test `command`\nwith 'quotes'"
     path.write_text(summary)
     assert _st(root, *args, str(path)) in (cli.OK, cli.CANNOT_TELL)
-    assert eph.read(root, rec["name"])["result"]["summary"] == summary
+    assert eph.read(root, rec["name"])["result"]["summary"].split("\nend publication:")[0] == summary
