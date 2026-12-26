@@ -4456,6 +4456,50 @@ labels, so the pull request stood open and unheld until a person set the label.
 st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
 ```
 
+When st adds the label it also posts a one-line `hold-v1` comment. The owner
+is the role `lead`. With just `--hold`, the kind is `review`, the reason is
+"waits for an independent review" and the deadline is 24 hours from labelling,
+rounded down to a UTC minute. To change these details, give all three options.
+
+```bash
+st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold \
+  --hold-kind order --hold-reason "lands after the change below" --hold-until 'example/widget#12'
+```
+
+The kind can be `order`, `window`, `review`, `security`, `permissions`,
+`credentials`, `workflow` or `decision`. Use one public sentence up to 200
+characters, without names, hosts or tracker IDs. The end condition is a
+pull request to merge, a future UTC minute (`YYYY-MM-DDTHH:MMZ`) within
+24 hours, or `decision` for a decision hold. A PR dependency becomes overdue
+after 24 hours. Tickets and retries keep these options.
+
+An existing label and its comment are left alone. To explain or renew an
+existing hold, preview the comment below and remove `--dry-run` to post it.
+Use `--forge forgejo` for Forgejo. This command never changes labels.
+The preview says whether st would post or skip. It skips an identical comment
+only if st wrote it during the current hold and less than 24 hours ago.
+
+```bash
+st repo pr example/widget --renew-hold 15 --dry-run \
+  --hold-kind decision --hold-reason "needs a maintainer decision" --hold-until decision
+```
+
+If the comment cannot be verified, the label stays. The job result reports
+the missing comment even if withdrawing auto-merge or pushing failed.
+Before the first post and each retry, st checks for a single application
+of the label by its own account during the recorded interval. A replacement
+label or a newer trusted explanation supersedes the pending comment.
+Immediately before pushing to a held PR, st reads the label again. A missing
+or unreadable label stops the push. On GitHub, only
+comments from the posting account, owners, members and collaborators count.
+On Forgejo the posting account counts. For other authors st ignores a
+`hold-v1` comment only when the repository confirms read-only or no access.
+If permissions are unreadable, st leaves the comment alone. Automatic path
+holds use the same retry process. A successful retry clears only the comment
+warning and preserves any label or auto-merge failure.
+Retries expire locally at the deadline or
+after 24 hours, even if the forge is offline. Renew with a new reason then.
+
 - **New pull request.** No forge creates a pull request with a label in one
   step, so st opens it as a draft, sets the label, and reads the label and the
   draft state back. This applies to the job's DONE ending and to `st repo pr`.
@@ -4466,7 +4510,8 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
   make the draft ready; a person does.
 - **Existing pull request** (`--pr`, or one the job adopted). st makes sure that
   the label is there before it pushes. On GitHub it also withdraws a merge that
-  was already armed, because an armed merge does not read labels again. On
+  was already armed before attempting the comment, because an armed merge
+  does not read labels again. On
   Forgejo an auto-merge that is already scheduled is NOT withdrawn: cancel it by
   hand. Without a proven
   label the push is refused and the result says that the pull request is not
