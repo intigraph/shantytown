@@ -545,7 +545,14 @@ def _dropped(root, **fields):
     return ticket["id"]
 
 
-def test_requeue_carries_the_text_and_the_earlier_overrides(q):
+def test_requeue_carries_the_text_and_the_earlier_overrides(q, monkeypatch):
+    from shantytown.protocols import WorkItem
+
+    def context(a, item):
+        a._spawn_item_snapshot = WorkItem(item, priority=1)
+        return "context"
+
+    monkeypatch.setattr(cli, "_spawn_item_context", context)
     tid = _dropped(q.root, task_brief=BRIEF, despite_blocker="known", hold=True,
                    preflight_overrides={"red-base": "a doc"})
     with eph.lock(q.root):

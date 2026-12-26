@@ -11942,8 +11942,11 @@ def _spawn_requeue(a, caller: str) -> int:
         raise eph.Refused(f"a {ticket.get('job')} ticket of this kind comes only from its own event")
     # Root is allowed by the flag of one spawn only: this command must say it.
     argv = _spawn_ticket_argv(a.root, dict(ticket, allow_root=None))
-    if ticket.get("priority") is not None:
-        argv += ["--priority", str(ticket["priority"])]
+    # The effective priority may be stale or may have masked a recorded raise.
+    # Only the raise was a request. Let normal admission check it for this caller.
+    if raised := ticket.get("raised"):
+        target = raised.get("to", ticket.get("priority"))
+        argv += ["--priority", str(target), "--priority-reason=" + (raised.get("reason") or "")]
     if a.dry_run:
         argv.append("--dry-run")
     ns = _parse_args(argv)
