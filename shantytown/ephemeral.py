@@ -1876,7 +1876,9 @@ QUEUED, CLAIMED = "queued", "claimed"
 MAX_RECOVERIES = 1
 #: How long a dropped ticket stays on --list.
 DROPPED_VISIBLE_S = 24 * 3600
-QUEUE_TTL_S = 24 * 3600
+#: Default of [ephemeral] queue_age_limit_hours. It was one day: shorter than a weekend
+#: pause or a deep queue, so tickets that only waited for a slot were thrown away.
+QUEUE_TTL_S = 7 * 24 * 3600
 #: Priority a ticket sorts at when neither --priority nor the item gave one:
 #: after every real tracker priority (0 is the highest, bd's convention).
 UNRANKED = 99
@@ -2409,6 +2411,20 @@ def routing(policy) -> dict:
                          if isinstance(b, dict) and b.get("max_concurrent") is not None}}
 
 
+def _waits_since(t: dict) -> float:
+    return t.get("capacity_ready_at", t["enqueued_at"])
+
+
+def _credit_hold(root, since: float, now: float) -> None:
+    """Take the pause or drain that began at `since` out of each ticket's age.
+    Caller holds lock()."""
+    from .investigate_alert import alert_ticket
+    for t in tickets(root):
+        held = now - max(since, _waits_since(t))
+        if held > 0 and not alert_ticket(t):
+            _put(root, dict(t, held_s=t.get("held_s", 0) + held))
+
+
 def release_usage_holds(queue, jobs, now):
     """Update the drain snapshot and return changed tickets for the locked claim."""
     held = [t for t in queue if t.get("state") == QUEUED and t.get("harness") == "codex"
@@ -2443,7 +2459,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                harness_caps: dict | None = None, shares: dict | None = None,
                job_caps: dict | None = None,
                disk_hold: str = "", host_hold: str = "", skip=(),
-               alert_ids=None) -> tuple[dict | None, list[str]]:
+               alert_ids=None, age_limit_s: float = QUEUE_TTL_S) -> tuple[dict | None, list[str]]:
     """Recover interrupted claims, then claim the best routed ticket (priority,
     track share, rank, age; within its harness's capacity) whose item is open, if
     a slot is free. The claim reserves that slot: a slot another live claim holds
@@ -2495,20 +2511,22 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             else:
                 release(root, t["id"], recovered=True)
                 lines.append(f"{t['id']}: claimer gone before launch; back in the queue")
-    for t in tickets(root):
-        # Alert tickets age from their last passing recheck, not from enqueue:
-        # the spawn drain sweeps them (investigate_alert.stale_reason).
-        if not selected(t) or alert_ids is not None:
-            continue
-        if t.get("state") == QUEUED and now - t.get("capacity_ready_at", t["enqueued_at"]) >= QUEUE_TTL_S:
-            lines.append(drop(root, t["id"], f"queue age limit: waited {QUEUE_TTL_S // 3600}h "
-                              "without launching", now))
     pool = pool_state(root)
     if pool["paused"] or pool["draining"]:
         return None, lines + [pool_refusal(pool) + "; nothing launched"]
     if disk_hold:
         # Claiming would only bounce off plan()'s disk gate and requeue.
         return None, lines + [disk_hold + "; nothing launched"]
+    # Only past the holds above: while one is on, a ticket's wait says nothing about it.
+    for t in tickets(root):
+        # Alert tickets age from their last passing recheck, not from enqueue:
+        # the spawn drain sweeps them (investigate_alert.stale_reason).
+        if not age_limit_s or not selected(t) or alert_ids is not None:
+            continue
+        if t.get("state") == QUEUED and now - _waits_since(t) - t.get("held_s", 0) >= age_limit_s:
+            # Lost, not ended: nothing starts this work again, so the item must hear it.
+            lines.append(drop(root, t["id"], f"queue age limit: waited {age_limit_s / 3600:g}h "
+                              "without launching", now, lost=True))
     # Disabling alerts must also hold existing claims and queued tickets.
     queue = [t for t in tickets(root) if selected(t)]
     for ticket in release_usage_holds(queue, jobs, now):
@@ -2721,10 +2739,14 @@ def _with_halt(root, out: dict) -> dict:
 
 def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
     """Caller holds lock(). `size=None` returns the pool to the config's cap."""
-    state = {**_pool_file_state(root), **changes}
+    before = _pool_file_state(root)
+    state = {**before, **changes}
     if "size" in changes:
         state.update(size_by=actor or "operator", size_at=now)
     if "paused" in changes or "draining" in changes:
+        # `at` moves on each change, so a pause that turns into a drain is credited in two parts.
+        if (before["paused"] or before["draining"]) and isinstance(before.get("at"), (int, float)):
+            _credit_hold(root, before["at"], now)
         state.update(by=actor or "operator", at=now)
     p = pool_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)

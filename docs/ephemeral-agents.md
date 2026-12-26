@@ -1309,7 +1309,8 @@ or polling loop. Each launch rechecks account admission under its normal lock,
 for which it waits in line; a launch that takes the last account slot first
 leaves the ticket queued. Transport
 failure leaves remote tickets for the next release event or explicit drain.
-A queued ticket expires after 24 hours at the next drain. The requester receives
+A queued ticket expires at the next drain after `[ephemeral] queue_age_limit_hours`
+(see **Queue age limit**). The requester receives
 one durable start or drop event and one live notice attempt; uncertain notice
 submissions are never resent. An unverified startup submission is torn down and
 queued once in a fresh pane, ahead of its priority peers. A second unverified
@@ -2158,6 +2159,14 @@ TTL makes a stuck queue visible and never throws work away. If neither report
 leg lands, the ticket stays unmarked and the next sweep tries again, so a
 breach is never silent.
 
+**Queue age limit.** `[ephemeral] queue_age_limit_hours` (default 168, 7 days;
+`0` = never). A ticket that waited that long is dropped at the next drain. Time
+under a pool pause or drain does not count, and nothing is dropped for its age
+while the pool is paused or draining or the disk floor holds it. Such a drop is
+lost work, because nothing starts it again: the ticket is marked `lost`, and its
+item gets a comment. Alert tickets keep their own limit, 24 hours without a
+passing recheck.
+
 **Scratch folders.** Claude Code gives each session a folder
 `/tmp/claude-<uid>/s/<12 digits>/`, separate from the TMPDIR that st makes for a job.
 `[ephemeral] scratch_reap` (default `"off"`) decides what happens to it once the
@@ -2388,6 +2397,7 @@ unattended_uid_ready = false # unattended gate: OFF until distinct job UID isola
 recruitment_launch_ready = false # separate signed-controller gate; no runtime wiring
 # [ephemeral.apply] attended = false # apply jobs under this account; see "Attended apply jobs"
 queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
+queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, pauses not counted; 0 = never
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`
@@ -4924,9 +4934,9 @@ Zero requests the ceiling. A shorter broker limit still applies. The lifetime
 starts when the job launches, not when its ticket is queued: a launch handed
 back to the queue before its agent started leaves no deadline on the ticket,
 so a ticket that waits behind a full pool still launches with a full
-lifetime. Waiting is bounded separately by the queue age limit (24 hours): a
-ticket queued that long is dropped with `queue age limit: waited 24h without
-launching`. A task's terminal verification window still ends its deadline,
+lifetime. Waiting is bounded separately by the queue age limit (7 days by
+default): a ticket queued that long is dropped with `queue age limit: waited 168h
+without launching`. A task's terminal verification window still ends its deadline,
 and a launch after that window is refused with `job deadline expired:
 terminal verification window ended ...`. Zero `max_turns` disables the turn limit.
 Existing jobs retain their recorded limits. Context limits,

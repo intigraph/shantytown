@@ -247,6 +247,9 @@ class Ephemeral:
     # administrator and on its item, once, by the tend reap sweep. It stays
     # queued: the TTL makes a stuck queue visible, it never discards work. 0 = off.
     queue_ttl_minutes: int = 240
+    # A ticket that waited this long, pauses and drains not counted, is dropped as
+    # lost work. 0 = never.
+    queue_age_limit_hours: int = 168
     # aegis-xa6w: free-space floor, in GB, on the filesystem worktrees land on
     # (shantytown/disk.py). Below it a spawn queues and the drain holds; tend
     # drains once space returns. 0 = off. disk_path overrides the watched path
@@ -1891,7 +1894,7 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
-                   "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
+                   "max_agents_by_harness", "track_shares", "queue_ttl_minutes", "queue_age_limit_hours",
                    "disk_floor_gb", "disk_path", "tool_cache_margin_gb",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "spawn_roles"}
@@ -1991,11 +1994,13 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
                               'forge_token_ref (the job can read its own credential)')
         values['forge_review_token_ref'] = review_ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
-                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb", "tool_cache_margin_gb",
+                "merge_spacing_minutes", "queue_ttl_minutes", "queue_age_limit_hours",
+                "disk_floor_gb", "tool_cache_margin_gb",
                 "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
+                             "queue_age_limit_hours",
                              "disk_floor_gb", "tool_cache_margin_gb", "cpu_weight",
                              "lifetime_minutes",
                              "max_turns") else 1
