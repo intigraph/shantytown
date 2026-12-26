@@ -3568,10 +3568,10 @@ def _main(a, argv: list[str] | None = None) -> int:
             if not (os.geteuid() == 0 and a.cmd in {"new", "start", "cycle"}):
                 authenticated_actor()
             # Needs the store resolved above to find the job's record.
-            from .read_only_job import command_refusal
+            from .read_only_job import asks_status, command_refusal
             if why := command_refusal(a):
                 print(f"  refused: {why}", file=sys.stderr)
-                return REFUSED
+                return CANNOT_TELL if asks_status(a) else REFUSED
             a.registry = _registry_choice(a)
             return _run_command(a)
         except IdentityError as e:

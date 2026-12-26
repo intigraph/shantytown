@@ -4033,6 +4033,11 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --no-pr \
   may write, from that job. Its ending makes no snapshot commit, pushes no branch
   and opens no PR. Cleanup never pushes its commits to a rescue branch. Anything
   it wrote stays in the worktree and the result names it.
+- Reading a hold stays allowed, because build wrappers ask before every build:
+  `st fleet hold NAME`, bare or with `--status`, `--launch-status` or
+  `--builds-status`. Every other hold option is refused, also next to one of
+  these. A refused status question exits 2 (could not tell), never 1, which
+  would read as "held".
 - Its verdicts are `done`, `blocked` and `failed`. The result never counts as
   finishing the item: it does not hold later task jobs or recommend closure.
 - Claude jobs lose the edit tools and the usual `git`, `gh`, `st` and `sd` write
