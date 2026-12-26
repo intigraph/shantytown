@@ -63,6 +63,46 @@ def folders(rec: dict, home: Path, root: Path) -> list[Path]:
     return found
 
 
+def _usage(folder: Path, timeout: float) -> dict:
+    row = dict(path=str(folder), bytes="unknown")
+    if timeout <= 0:
+        return row
+    try:
+        # A partial total from an unreadable subtree can hide a large leftover.
+        result = subprocess.run(["du", "-skx", str(folder)], check=True,
+                                capture_output=True, timeout=timeout)
+        size = int(result.stdout.split()[0]) * 1024
+    except (OSError, subprocess.SubprocessError, IndexError, ValueError):
+        return row
+    return dict(path=str(folder), bytes=size, over_500_mib=size > 500 * 1024**2)
+
+
+def observe(root, *, home=None, scratch=None) -> None:
+    """Snapshot leftovers once after delivery, independently of cleanup policy."""
+    from . import ephemeral as eph, ephemeral_archive
+
+    home = Path.home() / ".claude" if home is None else Path(home)
+    scratch = base() if scratch is None else Path(scratch)
+    deadline = time.monotonic() + 5
+    for rec in eph.records(root, ended=True):
+        if time.monotonic() >= deadline:
+            break
+        if (rec.get("state") != eph.DONE or not rec.get("result") or "scratch_usage" in rec
+                or not ephemeral_archive.result_event_delivered(root, rec["name"])):
+            continue
+        paths = folders(rec, home, scratch)
+        # The launcher's separate TMPDIR can also survive a refused teardown.
+        tmp = eph.job_tmpdir(rec)
+        if tmp and not tmp.is_symlink() and tmp.is_dir():
+            paths.append(tmp)
+        rows = [_usage(path, min(2, deadline - time.monotonic())) for path in paths]
+        with eph.lock(root):
+            current = eph.read(root, rec["name"])
+            if current and current.get("state") == eph.DONE and "scratch_usage" not in current:
+                current["scratch_usage"] = dict(at=time.time(), folders=rows)
+                eph.write(root, current)
+
+
 def live_folders(home: Path) -> set[str]:
     """Folder names of sessions whose process may still run; raises if a record is unreadable."""
     live = set()

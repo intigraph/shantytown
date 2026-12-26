@@ -12041,6 +12041,14 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                     comment=_spawn_item_comment(a))
     except Exception as error:  # noqa: BLE001 — a TTL read must never stop the reap
         problems.append(f"queue TTL check unproved ({type(error).__name__})")
+    # Keep size probes off the low-disk spawn path and ahead of optional cleanup.
+    if not dry_run:
+        from . import job_scratch
+        try:
+            with _measure_sweep('scratch-usage'):
+                job_scratch.observe(a.root)
+        except (OSError, ValueError, eph.Refused) as error:
+            problems.append(f"scratch usage unknown ({type(error).__name__})")
     # Ended trees: the hourly sweep, plus the pressure reap below the floor.
     # Here and not in front of every spawn, which waited on its git I/O.
     if not dry_run:

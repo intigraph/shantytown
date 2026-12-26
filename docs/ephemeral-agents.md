@@ -2731,7 +2731,19 @@ lost work, because nothing starts it again: the ticket is marked `lost`, and its
 item gets a comment. Alert tickets keep their own limit, 24 hours without a
 passing recheck.
 
-**Scratch folders.** Claude Code gives each session a folder
+**Scratch folders.** Jobs should keep at most two test trees in their own scratch
+folder, using `git worktree add --detach` or `git clone --shared` and linking
+`node_modules` read-only. Before reporting, remove only your own disposable trees.
+Keep uncommitted or unpushed work, review logs and small results.
+
+Once the job ends and its result event is delivered, the tend pass records
+remaining session folders and any leftover job TMPDIR under `scratch_usage.folders`
+in the job record, even with cleanup off. Each entry gives the path and allocated
+bytes, with `over_500_mib` true above 500 MiB. An unreadable folder or a scan
+exceeding two seconds (five seconds per pass) gives `"unknown"` for bytes.
+Measurement leaves the contents untouched.
+
+Claude Code gives each session a folder
 `/tmp/claude-<uid>/s/<12 digits>/`, separate from the TMPDIR that st makes for a job.
 `[ephemeral] scratch_reap` (default `"off"`) decides what happens to it once the
 job has ended; `"list"` only reports, `"remove"` deletes. The tend reap pass does it,
