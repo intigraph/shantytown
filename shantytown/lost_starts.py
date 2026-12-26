@@ -8,10 +8,11 @@ stood still for hours. A refusal is an event, but a lost start is a STATE: it la
 until the work starts again, or somebody closes or parks the item. So it is derived
 here from st's own files each time it is asked for, and shown until it is over.
 
-Nothing here reads a tracker. The item facts come from `board.json`, a copy of the
-complete open listing that the new-seeds sweep reads on every tend pass anyway. An
-item missing from a listing taken after the failed start is closed. An item no
-listing has covered yet is shown with its state UNKNOWN, never dropped.
+The tend sweep saves its open listing in board.json. Only lost candidates missing
+from a fresh listing need an exact tracker read. Absence alone cannot prove closure.
+Dropped tickets are kept, so that list only grows: unbounded, each evaluation read every
+old item again, also in the Stop hooks. So only a caller that passes `reads` reads the
+tracker, a limited number at a time, and everybody else uses what it saved.
 
 A lost REVIEW is different: merging the pull request closes the item, and that is how a
 queued review came to be dropped with nobody told that the change went in unread. So a
@@ -22,12 +23,14 @@ leaves no ticket and no job, and that caller has the refusal in hand.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import shlex
 import time
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -48,6 +51,11 @@ _HANDED_ON = ("launch requeued", "retried")
 QUIET_AFTER_JOB_S = 4 * 3600
 #: Past this age the board copy no longer proves that priority work is silent.
 BOARD_STALE_S = 3600
+# A missed reopening must never silence a ticket indefinitely.
+CLOSURE_TTL_S = 6 * 3600
+#: Exact item reads of one run, and the seconds all of them may take together.
+ITEM_READS_PER_PASS = 20
+ITEM_READS_SECONDS = 10.0
 #: Lost starts one stop notice names; its first line counts them all.
 NOTICE_NEWEST = 5
 #: How long a shown notice excuses the stop that answers it.
@@ -60,6 +68,12 @@ _SOLVED = re.compile(
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _BOARD_KEYS = ("status", "priority", "labels", "defer_until", "issue_type", "title",
                "parent", "dependency_count", "open_blockers", "blocked_by")
+
+
+def ended_with_outcome(rec: dict) -> bool:
+    """An ended job that worked: neither a start that never ran nor one handed on."""
+    result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+    return result.get("cause") not in (*NEVER_RAN, *_CRASHED, *_HANDED_ON)
 
 
 def directory(root) -> Path:
@@ -83,7 +97,7 @@ def classify(reason: str, *, crashed: bool = False) -> str:
     text = (reason or "").lower()
     if crashed or "launch crashed" in text or "claimer died" in text:
         return "crash"
-    if "queue age limit" in text or text.startswith("expired"):
+    if "queue age limit" in text or text.startswith("expired") or "deadline expired" in text:
         return "expired"
     if "has an approved head" in text:
         return "approved-head"
@@ -189,13 +203,73 @@ def _from_grant(found: dict) -> dict:
 
 # --- the item facts, copied from a read st makes anyway ------------------------
 
-def save_board(root, rows, *, now=None) -> None:
+@contextmanager
+def _item_cache_lock(root):
+    """Serialize local updates only. Tracker calls can take the whole read budget."""
+    with eph._lock_file(root, ".lost-start-items.lock") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def _resolve_blockers(root, items, now, tracker):
+    from .item_status import ITEM_STATUSES
+
+    read = getattr(tracker, "board_dependencies", None)
+    if read is None:
+        return
+    _, unread = _silent(root, items, set(), now, [])
+    ids = [r["item"] for r in unread if eph._ITEM.fullmatch(r["item"])][:125]
+    if not ids:
+        return
+    try:
+        details = read(ids)
+    except Exception:  # A failed detail read must not cost the complete listing.
+        return
+    if not isinstance(details, list):
+        return
+    seen = set()
+    for row in details:
+        if not isinstance(row, dict) or (item := row.get("id")) not in ids:
+            continue
+        facts = items[item]
+        if item in seen:
+            facts.pop("has_open_blocker", None)
+            continue
+        seen.add(item)
+        deps = row.get("dependencies")
+        if (row.get("status") != "open" or not isinstance(deps, list)
+                or row.get("dependency_count") != len(deps)
+                or facts.get("dependency_count") != len(deps)):
+            continue
+        if any(not isinstance(d, dict) or not d.get("dependency_type")
+               or (d["dependency_type"] == "blocks" and
+                   (d.get("status") not in ITEM_STATUSES or not d.get("id")
+                    or str(d["id"]).startswith("external:"))) for d in deps):
+            continue
+        # Keep this evidence separate from the fields used for job admission.
+        facts["has_open_blocker"] = any(
+            d["dependency_type"] == "blocks" and d["status"] != "closed" for d in deps)
+
+
+def save_board(root, rows, *, now=None, tracker=None) -> None:
     """Keep the open listing a tend sweep just read. Only a COMPLETE listing may be
-    passed: an item missing from it is taken as closed."""
+    passed so the silent priority count covers the whole board."""
     items = {str(row["id"]): {key: row[key] for key in _BOARD_KEYS if row.get(key) is not None}
              for row in rows if isinstance(row, dict) and row.get("id")}
-    _write(root, directory(root) / "board.json",
-           {"at": time.time() if now is None else now, "items": items})
+    at = time.time() if now is None else now
+    _resolve_blockers(root, items, at, tracker)
+    # A listing can disappear before the next evaluation. Forget superseded
+    # closures when we see the reopening, even if no exact reads are due.
+    path = directory(root) / "item-reads.json"
+    with _item_cache_lock(root):
+        seen = turns(path, [])
+        reopened = {item for item, was in seen.items()
+                    if item in items and at >= was["at"]
+                    and was["facts"].get("status") in eph.CLOSED_STATUSES
+                    and items[item].get("status") not in eph.CLOSED_STATUSES}
+        if reopened:
+            save_turns(root, path, seen, seen.keys() - reopened)
+        _write(root, directory(root) / "board.json", {"at": at, "items": items})
 
 
 def _board(root, unknown: list) -> tuple[float | None, dict]:
@@ -230,6 +304,97 @@ def _parked(row: dict, now: float) -> bool:
             return True
     return skip_reason(dict(row, assignee=None), State()) in (
         "held", "blocked", "parked", "decision-needed")
+
+
+# --- the exact reads, a limited number at a time ---------------------------------
+
+def turns(path: Path, unknown: list) -> dict[str, dict]:
+    """name -> {"at": when it was last read, "facts": what that found}. Kept on disk, because a turn
+    counted in memory starts at the front of the list again after every restart."""
+    try:
+        rows = json.loads(path.read_text())
+        if not all(_number(row["at"]) is not None and isinstance(row["facts"], dict)
+                   for row in rows.values()):
+            raise ValueError("malformed")
+        return rows
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        unknown.append(path.stem)
+        return {}
+
+
+def longest_ago(names, seen: dict) -> list:
+    """The names in the order to read them. A fixed order gave the first ones every read
+    of every pass, and the rest were never read at all."""
+    return sorted(names, key=lambda name: seen.get(name, {"at": 0.0})["at"])
+
+
+def save_turns(root, path: Path, seen: dict, keep) -> None:
+    """Keep only names that still matter. Two runs at once can lose each other's turn;
+    that costs one more read and nothing else."""
+    if eph.ledger_dir(root).is_dir():
+        _write(root, path, {name: row for name, row in seen.items() if name in keep})
+
+
+def _merge_item_reads(root, path, before, answers, now, unknown):
+    """A concurrent listing may have cleared a closure while another item was read."""
+    with _item_cache_lock(root):
+        current = turns(path, unknown)
+        listed_at, listing = _board(root, unknown)
+        for item, facts in answers.items():
+            previous = current.get(item)
+            if previous and previous["at"] > now:
+                continue
+            if facts.get("status") in eph.CLOSED_STATUSES:
+                if previous is None and item in before:
+                    continue  # A listing removed this closure during the read.
+                if (listed_at is not None and listed_at >= now and item in listing
+                        and listing[item].get("status") not in eph.CLOSED_STATUSES):
+                    continue
+            current[item] = {"at": now, "facts": facts}
+        _write(root, path, current)
+        return current
+
+
+def _read_items(root, items: list) -> dict[str, dict]:
+    """item -> its facts now, or {} when its read failed or did not end in time.
+
+    An item without an answer here was not reached. One read can start several child
+    processes, each with the tracker's own timeout, so the limit is kept by a thread
+    that is left behind, not by adding timeouts up."""
+    from contextvars import copy_context
+    from threading import Thread
+    from types import SimpleNamespace
+    from . import cli, work_item
+    from .item_status import KNOWN_STATUSES
+    deadline = time.monotonic() + ITEM_READS_SECONDS
+    answers: dict[str, dict] = {}
+
+    def read():
+        try:
+            tracker = cli._raw_tracker(SimpleNamespace(root=Path(root)))
+        except (Exception, SystemExit):  # backend selection can refuse with SystemExit
+            return
+        for item in items:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            answers[item] = {}           # it had its turn, also when it never answers
+            try:
+                if hasattr(tracker, "timeout"):
+                    tracker.timeout = min(tracker.timeout, left)
+                found = work_item.exact(tracker, item)
+                if found.status not in KNOWN_STATUSES:
+                    raise ValueError("unreadable item status")
+                answers[item] = {k: getattr(found, k) for k in _BOARD_KEYS
+                                 if getattr(found, k, None) is not None}
+            except (Exception, SystemExit):
+                pass
+    worker = Thread(target=copy_context().run, args=(read,), daemon=True)
+    worker.start()
+    worker.join(ITEM_READS_SECONDS)
+    return answers.copy()
 
 
 # --- a holder says it is settled ------------------------------------------------
@@ -301,11 +466,20 @@ def _previous(root, unknown: list) -> list[dict]:
         return []
 
 
-def evaluate(root, *, now=None) -> dict:
-    """Every lost start and every silent priority item, from local files only.
+def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> dict:
+    """Every lost start and every silent priority item.
+
+    `reads`: how many items no fresh listing shows may be read from the tracker now. At 0,
+    the default, their state is the one saved by the last run that was allowed to read.
 
     The queue is read before the ledger: a launch moves its ticket into the ledger in
-    one locked step, so work in flight is seen in at least one of the two."""
+    one locked step, so work in flight is seen in at least one of the two.
+
+    `extras`, when given, receives what the stranded-ticket judge needs and the saved
+    evaluation does not keep: `ended` (item -> newest end of a job that worked, on any
+    host), `waited` (starts refused because a job already held the item, which nobody
+    replaced and whose holder ended without an outcome) and `starts_unread` (hosts
+    whose later starts are UNKNOWN)."""
     from .ephemeral_archive import archived_records
     from .investigate_alert import alert_ticket
     now = time.time() if now is None else now
@@ -318,10 +492,15 @@ def evaluate(root, *, now=None) -> dict:
     unknown += unreadable
 
     failed: dict[str, dict] = {}
+    waited: dict[str, dict] = {}            # item -> newest start refused for a holder
     reviews: dict[str, dict] = {}           # pull request, or item -> newest lost review
     def failure(row):
         if re.search("already has a (task job|review)", row["reason"]):
-            return             # refused because the work was running: nothing was lost
+            # Refused because the work was running: nothing was lost while it runs. If
+            # that holder then ended without an outcome, the item stood still anyway.
+            if not row.get("closed") and row["at"] > waited.get(row["item"], {"at": -1})["at"]:
+                waited[row["item"]] = dict(row, **{"class": "live-elsewhere"})
+            return
         if row["job"] == "review" and row["at"] > reviews.get(_key(row), {"at": -1})["at"]:
             reviews[_key(row)] = row
         if row.get("closed"):
@@ -406,6 +585,8 @@ def evaluate(root, *, now=None) -> dict:
     # Archived jobs can only matter as a LATER run of an item that has a failed start,
     # or as the verdict on a pull request whose review was lost.
     first = {item: row["at"] for item, row in failed.items()}
+    for item, row in waited.items():
+        first[item] = min(first.get(item, row["at"]), row["at"])
     def later(rec):
         return rec.get("item") in first and (rec.get("spawned_at") or 0) > first[rec["item"]]
     def reviewed(rec):
@@ -415,40 +596,110 @@ def evaluate(root, *, now=None) -> dict:
             job(rec)
         verdict(rec)
 
+    # Any start on another host, whatever its kind or ending, is a later start there.
+    starts, starts_unread, since = _peer_starts(root, now)
+    # Local failures outlive the rolling peer census. Keep positive evidence
+    # only for those items, so a newer failure can still outrun the replacement.
+    path = directory(root) / "peer-starts.json"
+    remembered = turns(path, unknown)
+    latest = {item: row for item, row in remembered.items()
+              if item in first and row["at"] > first[item]}
+    done_at = {item: ended for item, (_began, ended) in ran.items()}
+    for _host, row in starts:
+        item = row["item"]
+        if item in first and row["started_at"] > latest.get(item, {"at": first[item]})["at"]:
+            latest[item] = {"at": row["started_at"], "facts": {}}
+        if row.get("done_at") is not None:
+            done_at[item] = max(done_at.get(item, 0.0), row["done_at"])
+    if latest != remembered:
+        save_turns(root, path, latest, first)
+    for item, row in latest.items():
+        began, ended = ran.get(item, (0.0, 0.0))
+        ran[item] = (max(began, row["at"]), ended)
     board_at, board = _board(root, unknown)
     fresh = board_at is not None and now - board_at <= BOARD_STALE_S
-    def closed(row):
-        """A listing newer than the failed start lacks the item, or says it is closed."""
-        facts = board.get(row["item"])
-        return (facts.get("status") in eph.CLOSED_STATUSES if facts is not None
-                else board_at is not None and board_at > row["at"])
+
+    seen_path = directory(root) / "item-reads.json"
+    seen = turns(seen_path, unknown)
+
+    def over(row):
+        """Only a recent closure observed since this start can save a read."""
+        was = seen.get(row["item"])
+        return bool(was and was["facts"].get("status") in eph.CLOSED_STATUSES
+                    and was["at"] >= row["at"] and 0 <= now - was["at"] < CLOSURE_TTL_S
+                    and not (fresh and row["item"] in board and board_at > was["at"]))
+
+    def facts_for(row):
+        """What st knows of the item, {} when that is nothing recent."""
+        item, was = row["item"], seen.get(row["item"])
+        if over(row):
+            facts = was["facts"]
+        elif fresh and item in board:
+            facts = board[item]
+        elif (was and now - was["at"] <= BOARD_STALE_S
+              and was["facts"].get("status") not in eph.CLOSED_STATUSES):
+            facts = was["facts"]
+        else:
+            facts = {}
+        row["priority"] = facts.get("priority", row["priority"])
+        return facts
+
+    def is_closed(row):
+        return facts_for(row).get("status") in eph.CLOSED_STATUSES
+
+    def candidate(row):
+        facts = facts_for(row)
+        if is_closed(row) or (facts and _parked(facts, now)):
+            return None
+        return dict(row, state="open" if facts else "unknown")
+
+    def decided(row):
+        """Somebody settled this start, or took a later ticket out on purpose."""
+        item = row["item"]
+        return max(settled.get(item, 0), _solved_at(root, item, unknown)) >= row["at"]
+
+    def replaced(row):
+        return row["item"] in held or ran.get(row["item"], (0.0, 0.0))[0] > row["at"]
+
     for row in (*failed.values(), *reviews.values()):
         row["priority"] = board.get(row["item"], {}).get("priority", row["priority"])
-    lost = []
-    for item, row in failed.items():
-        if (item in held or ran.get(item, (0.0, 0.0))[0] > row["at"]
-                or max(settled.get(item, 0), _solved_at(root, item, unknown)) >= row["at"]):
-            continue
-        facts = board.get(item)
-        if closed(row) or (facts is not None and _parked(facts, now)):
-            continue
-        # An old listing still has items that were closed since, and only the host that
-        # owns the fleet sweep writes one. So the item is open by a fresh listing alone.
-        lost.append(dict(row, state="open" if facts is not None and fresh else "unknown"))
+    tasks = [row for row in failed.values() if not replaced(row) and not decided(row)]
     # While its item is open, a lost review is one more failed start of that item. Once
     # the item is closed nothing starts it again, so only a verdict or a holder ends it.
     unread = {key: row for key, row in reviews.items() if key not in reviewing
               and not _has_verdict(row, verdicts.get(key, ()))
               and _solved_at(root, row["item"], unknown) < row["at"]}
+    waiting = [row for item, row in waited.items() if extras is not None
+               and item not in failed and not replaced(row) and not decided(row)
+               and done_at.get(item, 0.0) <= row["at"]]
+    # Each item once, though a review can also be the latest failed task.
+    uncovered = [row for row in (*tasks, *(r for r in unread.values() if not r.get("closed")),
+                                 *waiting)
+                 if not (fresh and row["item"] in board) and not over(row)]
+    if reads > 0:
+        # longest_ago is stable. Break equal read times by the oldest start,
+        # then by item, so directory order cannot decide who gets the last read.
+        uncovered.sort(key=lambda r: (r["at"], r["item"]))
+        order = longest_ago(dict.fromkeys(row["item"] for row in uncovered), seen)[:reads]
+        if order:
+            answers = _read_items(root, order)
+            seen = _merge_item_reads(root, seen_path, seen, answers, now, unknown)
+    # Not reached yet, which is not the same as a read that failed. Both are UNKNOWN.
+    unreached = {row["item"] for row in uncovered if not facts_for(row) and not (
+        row["item"] in seen and not seen[row["item"]]["facts"]
+        and now - seen[row["item"]]["at"] <= BOARD_STALE_S)}
+
+    lost = [found for row in tasks if (found := candidate(row))]
     for row in unread.values():
-        if row.get("closed") or closed(row):
+        if row.get("closed") or is_closed(row):
             start = row["start"]
             if "--ephemeral" in start and "--despite-blocker" not in start:
                 start += " --despite-blocker 'WHY'"     # a closed item refuses without it
-            # st's own refusal said that the item is closed, or a fresh listing does.
-            state = "closed" if row.get("closed") or fresh else "unknown"
-            lost.append(dict(row, state=state, start=start, **{"class": UNREVIEWED}))
+            lost.append(dict(row, state="closed", start=start, **{"class": UNREVIEWED}))
     lost.sort(key=lambda r: (_priority(r["priority"]), r["at"], r["item"]))
+    if extras is not None:
+        extras.update(ended=done_at, starts_unread=starts_unread, starts_since=since,
+                      waited=[found for row in waiting if (found := candidate(row))])
     silent, unseen = (None, None)
     if fresh:
         skip = held | {r["item"] for r in lost} | {
@@ -456,10 +707,14 @@ def evaluate(root, *, now=None) -> dict:
         silent, unseen = _silent(root, board, skip, now, unknown)
     return {"at": now, "board_at": board_at, "lost": lost, "silent": silent,
             "silent_unread": unseen, "unknown": sorted(set(unknown)), "hosts_unread": unread_hosts,
+            "items_unread": len(unreached),
             "carried": [r for r in from_jobs
                         if (r["job"] == "review" and unread.get(_key(r)) is r)
                         or (failed.get(r["item"]) is r
-                            and ran.get(r["item"], (0.0, 0.0))[0] <= r["at"] and not closed(r))]}
+                            and ran.get(r["item"], (0.0, 0.0))[0] <= r["at"]
+                            # A settled start is never judged again, so nothing would
+                            # ever notice that its item closed and let it go.
+                            and not decided(r) and not is_closed(r))]}
 
 
 def _key(row: dict) -> str:
@@ -502,12 +757,24 @@ def _peers(root, now) -> tuple[list, list, list]:
     return rows, reports, missing + unreported
 
 
+def _peer_starts(root, now) -> tuple[list, list, float]:
+    """(start rows as (host, row), unread hosts, earliest covered time)."""
+    from . import config, peer_items
+    try:
+        peers = config.load_or_default(root)[0].host_peers
+        if not peers:
+            return [], [], 0.0
+        rows, missing = peer_items.cached_starts(root, peers, now=now)
+        return rows, missing, peer_items.starts_since(now)
+    except Exception as error:  # noqa: BLE001 — this host's own starts are still known
+        return [], [f"every peer ({type(error).__name__})"], 0.0
+
+
 def _silent(root, board, skip, now, unknown) -> tuple[list, list]:
     """(P0 and P1 directive items nobody works on, those whose blockers st cannot see).
 
-    The listing counts an item's links and does not name them, and the link to its
-    parent is one of them. More links than that may be an open blocker, so such an
-    item is counted as unread and not called silent."""
+    A parent link alone needs no detail read. Other links need evidence
+    from the same board refresh before we can call the item silent."""
     from .feed_check import dispatchable
     from . import operator_policy
     labels = {"directive", *operator_policy.current(root).directive_labels}
@@ -520,14 +787,17 @@ def _silent(root, board, skip, now, unknown) -> tuple[list, list]:
             continue
         links = facts.get("dependency_count")
         row = {"item": item, "priority": facts["priority"]}
-        known = type(links) is int and links <= (1 if facts.get("parent") else 0)
+        if facts.get("has_open_blocker") is True:
+            continue
+        known = (facts.get("has_open_blocker") is False
+                 or type(links) is int and 0 <= links <= (1 if facts.get("parent") else 0))
         (silent if known else unread).append(row)
     return silent, unread
 
 
-def refresh(root, *, now=None) -> dict:
+def refresh(root, *, now=None, extras: dict | None = None, reads: int = 0) -> dict:
     """Evaluate and keep the result, for the Stop hooks and the next pass."""
-    result = evaluate(root, now=now)
+    result = evaluate(root, now=now, extras=extras, reads=reads)
     _write(root, directory(root) / "latest.json", result)
     return result
 
@@ -581,9 +851,16 @@ def render(result: dict) -> list[str]:
                      "st cannot see here whether their dependencies are open")
     if lines and result["hosts_unread"]:
         lines.append(_one_line("jobs on other host(s) UNKNOWN: " + ", ".join(result["hosts_unread"])))
+    if result["items_unread"]:
+        lines.append(unread_line(result["items_unread"]))
     if result["unknown"]:
         lines.append(unknown_line(result["unknown"]))
     return lines
+
+
+def unread_line(count: int) -> str:
+    return (f"{count} item(s) not read yet, state UNKNOWN: a tend pass reads at most "
+            f"{ITEM_READS_PER_PASS}, those read longest ago first")
 
 
 def unknown_line(names: list) -> str:
@@ -601,7 +878,9 @@ SETTLE = ("A lost start stays until its item has a later job or is closed or par
 
 
 def metrics(root, *, now=None) -> str:
-    """Evaluated when published, so a start that ran again is gone from the next sample."""
+    """Evaluated when published, so a start that ran again is gone from the next sample.
+
+    Without a tracker read of its own: the reap of the same tend pass has just made them."""
     if not eph.ledger_dir(root).is_dir():
         return ""
     now = time.time() if now is None else now
@@ -619,6 +898,7 @@ def metrics(root, *, now=None) -> str:
         lines += [f'st_eph_lost_start_oldest_age_seconds{{priority="{p}"}} {age:.0f}'
                   for p, age in oldest.items()]
         lines += [f"st_eph_lost_start_unknown_records {len(result['unknown'])}",
+                  f"st_eph_lost_start_unread_items {result['items_unread']}",
                   f"st_eph_lost_start_evaluated_timestamp_seconds {now:.0f}"]
         if result["board_at"] is not None:
             lines.append(f"st_eph_lost_start_board_timestamp_seconds {result['board_at']:.0f}")
@@ -643,10 +923,14 @@ def notice(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
     old refusal lost again and held each stop.
 
     The administrator, who schedules the jobs, sees every lost start; anyone else sees
-    those they asked for. The last tend evaluation only says whether to look: the
-    lines come from a new one, so work started since then is not reported as lost."""
+    those they asked for. The last tend evaluation says whether to look. The lines come
+    from a new one over st's own files, so work started since then is not reported as
+    lost. It reads no tracker: a stop must not wait for one, so the item states are those
+    the last tend pass saved, and the notice says how old they are."""
     if eph.is_ephemeral_name(me):
         return "", ""
+    now = time.time() if now is None else now
+    age = "UNKNOWN"
     def mine(result):
         return [r for r in result["lost"] if administrator or r.get("requester") == me]
     try:
@@ -655,6 +939,7 @@ def notice(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
             return "", ""
         if not mine(last) and not administrator:
             return "", unknown_line(last["unknown"])
+        age = f"{_age(now - last['at'])} ago"
     except FileNotFoundError:
         return "", ""
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -666,7 +951,7 @@ def notice(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
     counted = f"{len(rows)} (" + ", ".join(f"{p} {n}" for p, n in sorted(counts.items())) + ")"
     if all(row["state"] == "unknown" for row in rows):
         aside = [f"lost starts with item state UNKNOWN: {counted}, no fresh listing shows the "
-                 "item; see `st agent spawn --list`"] * bool(rows)
+                 f"item; last tend pass: {age}; see `st agent spawn --list`"] * bool(rows)
         return "", "\n".join(aside + [unread] * bool(unread))
     # One line with the counts, then the newest urgent ones. The first day found dozens
     # of old cases, and a wall of lines at every stop is what people learn to skip.
@@ -674,7 +959,8 @@ def notice(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
     if administrator and result["silent"]:
         head += f"; {len(result['silent'])} silent P0/P1 directive item(s)"
     urgent = sorted((r for r in rows if r["priority"] in (0, 1)), key=lambda r: -r["at"])
-    lines = [head + ". The full list and how to settle one: `st agent spawn --list`"]
+    lines = [head + f". Item states from the last tend pass, {age}. "
+             "The full list and how to settle one: `st agent spawn --list`"]
     lines += [line(row, result["at"]) for row in urgent[:NOTICE_NEWEST]]
     return "\n".join(lines + [unread] * bool(unread)), unread
 

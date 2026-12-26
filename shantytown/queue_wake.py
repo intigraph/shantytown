@@ -45,7 +45,10 @@ def state(root) -> str:
 
 
 def start(root) -> None:
-    from . import ephemeral as eph
+    from . import ephemeral as eph, job_caller
+    if why := job_caller.drain_refusal(root):
+        print(f"  queue: {why}", file=sys.stderr)
+        return
     env = eph._drain_environment(root)
     if env is None:
         return      # as for a drain: never guess the controller's environment

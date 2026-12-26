@@ -124,6 +124,14 @@ def _bd_failure(what: str, r, tool: str = "bd") -> RuntimeError:
     return RuntimeError(f"{what} failed: {detail}")
 
 
+def is_open_blocker(dep: dict) -> bool:
+    """Share the spawn gate's edge direction and placeholder exclusions."""
+    return (dep.get("dependency_type") == "blocks"
+            and dep.get("status") != "closed"
+            and bool(dep.get("id"))
+            and not _is_placeholder_dep(dep))
+
+
 def _is_placeholder_dep(dep: dict) -> bool:
     """Is this dependency row a PLACEHOLDER rather than a bead we can read?
 
@@ -333,12 +341,8 @@ class BeadsTracker:
             # target is unfinished or merely elsewhere; so we WARN via
             # unreadable_deps below and do not gate (aegis-kt7jr).
             open_blockers=tuple(
-                dep.get("id")
-                for dep in (d.get("dependencies") or [])
-                if dep.get("dependency_type") == "blocks"
-                and (dep.get("status") or "") != "closed"
-                and dep.get("id")
-                and not _is_placeholder_dep(dep)
+                dep["id"] for dep in (d.get("dependencies") or [])
+                if is_open_blocker(dep)
             ),
             # HOW MANY DEPENDENCY ROWS ARE STAND-INS RATHER THAN READABLE BEADS.
             #

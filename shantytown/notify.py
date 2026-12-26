@@ -1614,6 +1614,59 @@ def _idle_fleet_message(free: list[str], newly: list[str], ready,
         f"(auto-alert from st fleet tend; you were not asked to sweep.)")
 
 
+def _stall_blocked(row: dict) -> bool | None:
+    """True for a proven blocker, False for clear, None for unreadable."""
+    from .beads import _is_placeholder_dep, is_open_blocker
+    from .item_status import KNOWN_STATUSES
+
+    blockers = row.get("open_blockers", ())
+    unknown = bool(row.get("unreadable_deps"))
+    if isinstance(blockers, (tuple, list)):
+        if any(isinstance(item, str) and item.strip() for item in blockers):
+            return True
+        unknown |= bool(blockers)
+    else:
+        unknown = True
+    edges = row.get("dependencies", ())
+    if not isinstance(edges, (list, tuple)):
+        return None
+    for dep in edges:
+        if not isinstance(dep, dict):
+            unknown = True
+        elif dep.get("dependency_type") == "blocks":
+            if (not dep.get("id") or dep.get("status") not in KNOWN_STATUSES
+                    or _is_placeholder_dep(dep)):
+                unknown = True
+            elif is_open_blocker(dep):
+                return True
+    return None if unknown else False
+
+
+def _stall_due(ids, rows, root, reg, log):
+    """Only hydrate thin list rows when a notice would actually go out."""
+    from .feed_check import bd_show
+    from .work_item import opaque_id
+
+    by_id = {row.get("id"): row for row in rows}
+    result = []
+    for item in ids:
+        row = by_id.get(item, {})
+        try:
+            if ("open_blockers" not in row and "dependencies" not in row
+                    and not row.get("unreadable_deps") and row.get("dependency_count") != 0):
+                row = bd_show(None, opaque_id(item), root=root, reg=reg)
+                if row.get("id") != item:
+                    raise ValueError("wrong item")
+            blocked = _stall_blocked(row)
+        except Exception:
+            blocked = None
+        if blocked is None:
+            log(f"stalled: {item} dependencies unreadable, keeping item in notice")
+        if not blocked:
+            result.append(item)
+    return result
+
+
 class StalledAlerter:
     """STALLED (aegis-e01l): an agent parked idle while HOLDING an in_progress
     item, with no pane change or item change for the
@@ -1737,7 +1790,7 @@ class StalledAlerter:
             held: dict[str, list[dict]] = {}
             for b in self._bd_in_progress():
                 w = (b.get("assignee") or "").split("/")[-1]
-                if w and not self._blocked_on_decision(b):
+                if w and not self._blocked_on_decision(b) and not _stall_blocked(b):
                     held.setdefault(w, []).append(b)
         except Exception:
             return {"nudged": [], "escalated": []}   # bd hiccup -> fail open
@@ -1785,19 +1838,35 @@ class StalledAlerter:
                     continue
                 stage = ep.get("stage")
                 mins = (now - ep["since"]) / 60
-                if stage is None and now - ep["since"] >= self._threshold_s:
+                nudge = stage is None and now - ep["since"] >= self._threshold_s
+                escalate = (stage == "nudged" and now - ep.get("nudged_at", ep["since"])
+                            >= self._escalate_after_s)
+                if not (nudge or escalate):
+                    continue
+                items = _stall_due(items, beads, self._root, self._reg, self._log)
+                if not items:
+                    store.pop(ag.name, None)
+                    continue
+                if escalate:
+                    # A thin row may have been blocked at nudge time and since
+                    # cleared. Never reclaim work the worker wasn't asked about.
+                    warned = ep.get("warned", items)
+                    items = [item for item in items if item in warned]
+                    if not items:
+                        store.pop(ag.name, None)
+                        continue
+                if nudge:
                     # STAGE 1: self-heal nudge to the agent's OWN pane.
                     if self._deliver_agent(ag, self._nudge_message(
                             items, mins, job_first.hint(self._root, ag, items[0]))):
                         ep["stage"] = "nudged"
                         ep["nudged_at"] = now
+                        ep["warned"] = items
                         nudged.append(ag.name)
                     else:
                         self._log(f"stalled: {ag.name} pane unreachable for the "
                                   f"self-heal nudge — not advanced, will retry")
-                elif stage == "nudged" and (
-                        now - ep.get("nudged_at", ep["since"])
-                        >= self._escalate_after_s):
+                else:
                     # STAGE 2: the nudge did not land -> escalate to coordinator.
                     admin = self._push(
                         self._reg, self._panes,
@@ -1831,8 +1900,9 @@ class StalledAlerter:
         return (f"⚠ st fleet tend (self-heal) — you are idle holding {', '.join(items)} "
                 f"with no progress for {mins:.0f}m. An in_progress item DAMS your "
                 f"haul until you resolve it. {jobs + ' ' if jobs else ''}If it is DONE: "
-                f"`st work item close {one} --reason-file <reason>`. If "
-                f"it is blocked or gated (nobody should work it yet): put why on "
+                f"`st work item close {one} --reason-file <reason>`. For a CI, review or merge "
+                f"wait, stay in_progress, record the exact wake on the item and add a "
+                f"dependency edge for any prerequisite. For other deferrable blockers, put why on "
                 f"the item, then `st work defer {one} "
                 f"<kind> --reason-file <file>` — "
                 f"that records the blocker kind and takes it OUT of the ready "
@@ -1986,9 +2056,9 @@ class LeadStallAlerter:
         import hashlib
         from .runtime import asks_a_question, auth_expired
         from .stop_event import _assigned_to
-        anchors = sorted(
-            b.get("id", "?") for b in _assigned_to(ag.name, active)
-            if not StalledAlerter._blocked_on_decision(b))
+        current = [b for b in _assigned_to(ag.name, active)
+                   if not StalledAlerter._blocked_on_decision(b) and not _stall_blocked(b)]
+        anchors = sorted(b.get("id", "?") for b in current)
         verdict = self._verdict_for(ag) if self._verdict_for is not None else None
         # A tier that excludes this lead by role (not only per item) means it
         # may not run at all; "Wake <lead>" would contradict the tier.
@@ -2002,7 +2072,7 @@ class LeadStallAlerter:
                 mine, ag, verdict,
                 lambda msg: self._log(f"lead-stalled: {msg}"),
                 root=self._root)
-        held = sorted(b.get("id", "?") for b in mine)
+        held = sorted(b.get("id", "?") for b in mine if not _stall_blocked(b))
         if (not anchors or not held or ag.name in waiting_on_job
                 or not self._panes.exists(ag.pane)):
             store.pop(ag.name, None)
@@ -2023,6 +2093,12 @@ class LeadStallAlerter:
             store[ag.name] = {"key": key, "since": now, "noticed": False}
             return False
         if ep.get("noticed") or now - ep["since"] < self._threshold_s:
+            return False
+        anchors = _stall_due(anchors, current, self._root, self._reg, self._log)
+        if anchors:
+            held = _stall_due(held, mine, self._root, self._reg, self._log)
+        if not anchors or not held:
+            store.pop(ag.name, None)
             return False
         mins = (now - ep["since"]) / 60
         if self._push(self._reg, self._panes,

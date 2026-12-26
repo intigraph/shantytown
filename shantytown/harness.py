@@ -97,6 +97,16 @@ class Unsupported(Exception):
     """
 
 
+def _bound_job(record, name, harness):
+    """Only a current ledger binding distinguishes a job from a crew launch."""
+    from . import ephemeral as eph
+    return (isinstance(record, dict)
+            and record.get("name") == name
+            and record.get("harness") == harness
+            and record.get("job") in eph.JOBS
+            and record.get("state") in (eph.LAUNCHING, eph.LIVE))
+
+
 def _crew_launch_identity(card, root):
     """Carry a selected CLI credential path, never its contents, into either process."""
     from .crew_credentials import cli_environment, cli_launch_enabled
@@ -540,7 +550,7 @@ class ClaudeHarness:
         if profile is not None:
             if not profile["skills"]:
                 flags += " --disable-slash-commands"
-        if self._remote_control(root):
+        if not _bound_job(job, card.name, self.name) and self._remote_control(root):
             flags += f" --remote-control {card.name}"
         # --dangerously-skip-permissions is OPT-IN per agent (card.dangerous), never
         # global — a crew worker that must act without prompts sets it on its own
@@ -604,6 +614,10 @@ class ClaudeHarness:
         carried_env += "".join(f"{key}={shlex.quote(value)} "
                                for key, value in grant_environment(root, card.name).items())
         root_env = f"SHANTY_ROOT={Path(root).resolve()} " if root else ""
+        # A job's uv cache leaves with its worktree (ephemeral.job_uv_cache_env).
+        if job:
+            root_env += "".join(f"{key}={shlex.quote(value)} "
+                                for key, value in ephemeral.job_uv_cache_env(root, job).items())
         # Carry the same declared actor for Seeds and the legacy tracker.
         # This is attribution, not an authenticated signing identity.
         # BEADS_ACTOR is WHO the tracker records for a create/close/reassign
@@ -1185,12 +1199,8 @@ class CodexHarness:
             job_record = eph.read(root, card.name) if root and eph.is_ephemeral_name(card.name) else None
         except (OSError, ValueError, TypeError) as error:
             raise Unsupported("job launch identity unreadable") from error
-        no_prompt = (isinstance(job_record, dict)
-                     and job_record.get("name") == card.name
-                     and job_record.get("harness") == "codex"
-                     and job_record.get("job") in eph.JOBS
-                     and job_record.get("state") in (eph.LAUNCHING, eph.LIVE))
-        if no_prompt:
+        bound_job = _bound_job(job_record, card.name, self.name)
+        if bound_job:
             flags += ' -c approval_policy="never"'
         daemon_start = ""
         from .session_storage import configured, Storage
@@ -1198,7 +1208,9 @@ class CodexHarness:
             session_storage = configured(root)
         except ValueError as error:
             raise Unsupported(str(error)) from error
-        remote_control = self._remote_control(root)
+        # Hooks spawned by a detached app-server lose the pane ancestry
+        # that proves they belong to the recorded job session.
+        remote_control = not bound_job and self._remote_control(root)
         if session_storage is not None and not remote_control:
             raise Unsupported("mount-required session storage needs an installed managed remote-control daemon; refusing local fallback")
         if remote_control:
@@ -1339,7 +1351,7 @@ class CodexHarness:
             #
             # Same contract as the TUI flag: opt-in on ONE card, never a default.
             # A card without `dangerous` keeps codex's sandbox exactly as before.
-            daemon_sandbox = '-c approval_policy="never" ' if no_prompt else ""
+            daemon_sandbox = ""
             if card.dangerous:
                 daemon_sandbox = ("-c sandbox_mode=\"danger-full-access\" "
                                   "-c approval_policy=\"never\" ")
@@ -1349,7 +1361,7 @@ class CodexHarness:
                 # roots, written by the spawner into this card's own daemon
                 # home. Every other card reads nothing here.
                 from .ephemeral import codex_daemon_sandbox_args
-                job_args = codex_daemon_sandbox_args(card.name, daemon_home)
+                job_args = codex_daemon_sandbox_args(card.name, daemon_home, job_record)
                 if job_args:
                     daemon_sandbox += " ".join(shlex.quote(x) for x in job_args) + " "
 
@@ -1436,7 +1448,7 @@ class CodexHarness:
             # StoreUnproven, the same no-network failure the profile fixes.
             from .ephemeral import codex_daemon_sandbox_args
             from .codex_daemon import runtime_home
-            job_args = codex_daemon_sandbox_args(card.name, runtime_home(card.name))
+            job_args = codex_daemon_sandbox_args(card.name, runtime_home(card.name), job_record)
             if job_args:
                 flags += " " + " ".join(shlex.quote(x) for x in job_args)
         # HONOUR THE CARD'S MODEL AT LAUNCH (GitHub #17/#9), same as claude.

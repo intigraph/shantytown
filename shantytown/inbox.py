@@ -47,7 +47,7 @@ import hashlib
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
@@ -67,6 +67,9 @@ class Message:
     body: str
     frm: str | None = None
     read: bool = False
+    # Where a native inbox row is stored, so its acknowledgment needs no lookup.
+    # Not identity: the same message read by ID carries no window.
+    window: str | None = field(default=None, compare=False, repr=False)
 
 
 # The marker a TRACKER-backed message carries, and the ONE place the shape of it
@@ -926,6 +929,7 @@ class MessageGraphInbox:
         self._legacy_read = legacy_read
         self._legacy = legacy
         self._tracker = tracker
+        self._inbox_rows: dict[str, Message] = {}  # rows seen with their window
 
     @staticmethod
     def _is_window(msg_id: str) -> bool:
@@ -933,7 +937,8 @@ class MessageGraphInbox:
 
     def _as_message(self, me: str, v: dict) -> Message:
         return Message(id=v["id"], to=v.get("to") or me, body=v.get("text", ""),
-                       frm=v.get("from"), read=v.get("read_at") is not None)
+                       frm=v.get("from"), read=v.get("read_at") is not None,
+                       window=v.get("window"))
 
     def _window_unread(self, me: str) -> list[Message]:
         name = me.split("/")[-1]
@@ -1043,6 +1048,7 @@ class MessageGraphInbox:
         rows = reader(me, legacy_read, fetch) if callable(reader) else fetch()
         parts = ([Message(**row) for row in rows['legacy']],
                  [Message(**row) for row in rows['window']])
+        self._inbox_rows.update((m.id, m) for m in parts[1] if m.window)
         return (*parts, rows.get('total', len(parts[1])), rows.get('has_more', False)) if counted else parts
 
     def unread(self, me: str) -> list[Message]:
@@ -1153,9 +1159,48 @@ class MessageGraphInbox:
                 window.append(self._as_message(name, row))
         return window
 
+    def _ack_rows(self, me: str, wanted: list[str], marked: list[Message]) -> list[Message]:
+        """Add to `marked` the messages whose window an inbox row named.
+
+        One `sd msg ack` each: the recipient and unread guards run inside that
+        update, so the usual case needs no read. The first error stops the
+        batch: against a store that is not answering, each further ID would
+        wait out its own timeout.
+        """
+        name = me.split("/")[-1]
+        for at, i in enumerate(wanted):
+            row = self._inbox_rows[i]
+            try:
+                answer = self._tracker.ack_message(i, to=name, window=row.window)
+                if answer is None:  # this sd has no `msg ack`; nothing was written
+                    return marked + self._read_rows(self._window_to_mark(me, wanted[at:]))
+                if answer:
+                    marked.append(replace(row, read=True))
+                # `marked: false` does not say why. One exact read separates
+                # already read (quiet) from absent or foreign (refused).
+                elif self._window_to_mark(me, [i]):
+                    raise RuntimeError(f"inbox acknowledgment of {i} UNKNOWN: "
+                                       "not marked, but its receipt is still unread")
+            except Exception as error:
+                if not marked:
+                    raise
+                # Bodies already consumed must still reach the reader.
+                raise MarkReadIncomplete(marked, [
+                    (row, f"{type(error).__name__}: {str(error)[:120]}"),
+                    *((self._inbox_rows[j], "not attempted after the error above")
+                      for j in wanted[at + 1:])]) from error
+        return marked
+
+    def _read_rows(self, window: list[Message]) -> list[Message]:
+        if not window:
+            return []
+        self._tracker.read_messages([m.id for m in window], all_windows=True).exact()
+        return [replace(m, read=True) for m in window]
+
     def mark_read(self, me: str, ids: list[str] | None = None) -> list[Message]:
         from .inbox_snapshot import invalidate
         invalidate()
+        direct: list[str] = []
         if ids is None:
             window = self._window_unread(me)
             marked = self._legacy.mark_read(me, None) if self._legacy_read else []
@@ -1164,12 +1209,15 @@ class MessageGraphInbox:
             if legacy_ids and not self._legacy_read:
                 raise RuntimeError("legacy inbox is drained; seed IDs cannot be marked read")
             wanted = [i for i in dict.fromkeys(ids) if self._is_window(i)]
-            window = self._window_to_mark(me, wanted) if wanted else []
+            if callable(getattr(self._tracker, "ack_message", None)):
+                direct = [i for i in wanted if i in self._inbox_rows]
+            # IDs that need a lookup go first: one refusal there still refuses
+            # the whole selection before anything is marked.
+            lookup = [i for i in wanted if i not in direct]
+            window = self._window_to_mark(me, lookup) if lookup else []
             marked = self._legacy.mark_read(me, legacy_ids) if legacy_ids else []
-        if window:
-            self._tracker.read_messages([m.id for m in window], all_windows=True).exact()
-            marked += [Message(id=m.id, to=m.to, body=m.body, frm=m.frm, read=True) for m in window]
-        return marked
+        marked += self._read_rows(window)
+        return self._ack_rows(me, direct, marked)
 
 
 def validate_delivery_key(key):

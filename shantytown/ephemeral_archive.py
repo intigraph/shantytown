@@ -173,9 +173,12 @@ def keep_reason(root, rec: dict, now: float) -> str | None:
     if not finalized(rec):
         # Reap retries the final check from the hot directory only.
         return "final terminal verification pending"
+    from .terminal_reconciliation import enabled
     outbox = rec.get("terminal_reconciliation")
-    if isinstance(outbox, dict) and outbox.get("state") in ("pending", "unknown"):
+    if isinstance(outbox, dict) and outbox.get("state") in ("pending", "unknown") and enabled(root):
         return "terminal reconciliation pending"
+    if ((rec.get("end_publication") or {}).get("hold") or {}).get("pending"):
+        return "hold comment pending"
     from .job_item_status import open_step
     if open_step(rec):
         # The tick retries item status writes from the hot directory only.

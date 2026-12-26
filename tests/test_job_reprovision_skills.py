@@ -157,7 +157,9 @@ def test_refusal_names_the_card(job, tmp_path, capsys):
     link.symlink_to(elsewhere)
     assert run(root) != 0
     output = capsys.readouterr()
-    assert not output.out
+    receipt = json.loads(output.out)
+    assert 'agents' not in receipt
+    assert receipt['refused'] == {'name': JOB, 'reason': 'skill destination leaves workspace: search'}
     assert f'registration refused for {JOB}: skill destination leaves workspace: search' in output.err
 
 

@@ -186,7 +186,7 @@ def test_external_targets_require_owner_and_keep_newest(repo):
     older, newer, foreign = [tree.parent / n for n in ('old-target', 'new-target', 'foreign')]
     for p in (older, newer, foreign):
         p.mkdir()
-        (p / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55')
+        (p / 'CACHEDIR.TAG').write_bytes(c.CACHEDIR_SIGNATURE)
         (p / 'output').write_bytes(b'x' * 4096)
     os.utime(older, (1, 1))
     data = {'version': 1, 'owners': {'worker': {'targets': [
@@ -1436,12 +1436,13 @@ def test_publish_keeps_stale_evidence_without_waiting_for_refresh(repo, monkeypa
 
 
 def test_sweep_bounds_a_stalled_path_probe(repo, monkeypatch):
+    import sys
     root, _, _ = repo
     preservation = _held(repo, monkeypatch)
-    popen = subprocess.Popen
 
-    def stalled_worker(argv, **kwargs):
-        code = """
+    # Start the sweep clock only once the probe stalls. Interpreter startup
+    # can otherwise consume the entire refresh allowance before the first probe.
+    code = """
 import sys, time
 from pathlib import Path
 from shantytown import workspace_preservation as p
@@ -1450,16 +1451,25 @@ def stall(path):
     (root / 'probing').touch()
     time.sleep(10)
 p._gone = stall
-p._sweep_worker(root, float(sys.argv[2]))
+p._sweep_worker(root, time.monotonic() + 60)
 """
-        return popen([argv[0], '-c', code, *argv[-2:]], **kwargs)
+    worker = subprocess.Popen([sys.executable, '-c', code, str(root)])
+    try:
+        ready_by = time.monotonic() + 60
+        while not (root / 'probing').exists():
+            assert worker.poll() is None
+            assert time.monotonic() < ready_by, 'worker never entered the probe'
+            time.sleep(0.01)
 
-    monkeypatch.setattr(subprocess, 'Popen', stalled_worker)
-    started = time.monotonic()
-    assert not preservation.sweep(root, budget_s=1.5)
-    assert (root / 'probing').exists()
-    assert time.monotonic() - started < 3
-    assert ' 1000' in c.metrics(root)
+        monkeypatch.setattr(subprocess, 'Popen', lambda argv, **kwargs: worker)
+        started = time.monotonic()
+        assert not preservation.sweep(root, budget_s=1.5)
+        assert worker.wait(timeout=1) < 0
+        assert 1.4 <= time.monotonic() - started < 3
+        assert ' 1000' in c.metrics(root)
+    finally:
+        worker.kill()
+        worker.wait()
 
 
 def test_refresh_skips_busy_write_lock(repo, monkeypatch):
@@ -1641,6 +1651,26 @@ def test_tree_kept_for_open_work_loses_its_validation_copy(validated):
     assert any(r['path'] == str(copy) and r['bytes'] >= 65536 for r in rows)
 
 
+def test_validation_copy_swapped_during_listing_survives(validated, monkeypatch):
+    _, _, tree = validated
+    copy = validation(tree)
+    (tree / 'source').write_text('uncommitted\n')
+    note = copy / 'notes.md'
+    iterdir = Path.iterdir
+
+    def swap_after_listing(path):
+        yield from iterdir(path)
+        if path == copy and not note.exists():
+            copy.rename(copy.with_name('original'))
+            copy.mkdir()
+            note.write_text('keep')
+
+    monkeypatch.setattr(Path, 'iterdir', swap_after_listing)
+    rows = reap(validated)
+    assert note.read_text() == 'keep'
+    assert any(r['path'] == str(copy) and r['reason'] == 'directory changed' for r in rows), rows
+
+
 def test_failed_job_loses_the_copy_inside_its_diagnosis_window(validated):
     _, _, tree = validated
     copy = validation(tree)
@@ -1663,3 +1693,175 @@ def test_validation_copy_stays_when_live_in_use_or_not_ours(validated):
     (tree / '.work/validation-link').symlink_to(outside)
     reap(validated, **window)
     assert copy.exists() and outside.exists()
+
+
+def cache_job(tree, harness='claude'):
+    from shantytown import ephemeral
+    rec = dict(name='worker', workspace=str(tree), harness=harness, job='task')
+    ephemeral.record_job_uv_cache(tree.parent / 'state', rec, unattended=False)
+    return rec
+
+
+def uv_cache(tree):
+    cache = tree / '.work/job-env/uv-cache'
+    (cache / 'archive-v0/env').mkdir(parents=True)
+    (cache / 'archive-v0/env/blob').write_bytes(b'x' * 65536)
+    (cache / 'CACHEDIR.TAG').write_bytes(c.CACHEDIR_SIGNATURE)
+    wheel = cache / 'wheels-v5/pypi/sample/1.0-py3-none-any'
+    wheel.parent.mkdir(parents=True)
+    wheel.symlink_to('../../../archive-v0/env', target_is_directory=True)
+    assert wheel.is_dir()
+    return cache
+
+
+@pytest.mark.parametrize('held', ['work', 'diagnosis'])
+def test_a_kept_tree_loses_the_job_uv_cache(validated, held):
+    # A new job gets a new worktree, so no later job reads this cache.
+    _, _, tree = validated
+    rec = cache_job(tree)
+    cache = uv_cache(tree)
+    window = {}
+    if held == 'work':
+        (tree / 'source').write_text('uncommitted\n')
+    else:
+        window = dict(retain_until=time.time() + 3600)
+    rows = reap(validated, rec=rec, **window)
+    assert tree.exists() and not cache.exists(), rows
+    if held == 'work':
+        assert (tree / 'source').read_text() == 'uncommitted\n'
+    assert any(r['path'] == str(cache) and r['reason'] == 'job tool cache' for r in rows)
+
+
+def test_a_clean_tree_goes_with_its_job_uv_cache(validated):
+    _, _, tree = validated
+    rec = cache_job(tree, 'codex')
+    uv_cache(tree)
+    reap(validated, rec=rec)
+    assert not tree.exists()
+
+
+def test_job_uv_cache_stays_for_a_cycle_in_use_or_through_a_link(validated):
+    _, _, tree = validated
+    window = dict(retain_until=time.time() + 3600)
+    rec = cache_job(tree)
+    cache = uv_cache(tree)
+    reap(validated, rec=rec, trigger='cycle', **window)
+    reap(validated, rec=rec, busy=lambda p: True, **window)
+    assert cache.exists()
+    outside = tree.parent / 'outside-cache'
+    outside.mkdir()
+    (outside / 'kept').write_text('not the job\'s\n')
+    import shutil
+    shutil.rmtree(cache)
+    cache.symlink_to(outside)
+    reap(validated, rec=rec, **window)
+    assert (outside / 'kept').exists()
+
+
+@pytest.mark.parametrize('case', [
+    'tracked', 'override', 'tracked-override', 'unknown', 'unmarked', 'no-job', 'existing',
+])
+def test_held_tree_preserves_unproven_uv_cache(validated, case):
+    root, _, tree = validated
+    cache = tree / '.work/job-env/uv-cache'
+    if case in ('override', 'tracked-override'):
+        root.mkdir(exist_ok=True)
+        (root / 'shantytown.toml').write_text('[env]\nUV_CACHE_DIR = "/operator/uv"\n')
+    if case == 'existing':
+        cache.mkdir(parents=True)
+    rec = cache_job(tree)
+    cache.mkdir(parents=True, exist_ok=True)
+    note = cache / 'notes'
+    note.write_text('original')
+    if case != 'unmarked':
+        (cache / 'CACHEDIR.TAG').write_bytes(c.CACHEDIR_SIGNATURE)
+    if case in ('tracked', 'tracked-override'):
+        git('-C', tree, 'add', '-f', note)
+    note.write_text('edited')
+    (tree / 'source').write_text('uncommitted')
+
+    def run(*args):
+        if case == 'unknown' and args[-2:] == ('--', '.work/job-env/uv-cache'):
+            return subprocess.CompletedProcess(args, 1, '', 'unreadable')
+        return c.git(*args)
+
+    reap(validated, rec=None if case == 'no-job' else rec, run=run)
+    assert note.read_text() == 'edited'
+
+
+def test_uv_cache_links_are_unlinked_without_following_targets(validated):
+    _, _, tree = validated
+    rec = cache_job(tree)
+    cache = uv_cache(tree)
+    outside = tree.parent / 'outside'
+    outside.mkdir()
+    (outside / 'kept').write_text('untouched')
+    (cache / 'external').symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match='nested link'):
+        c.allocated(tree)
+    reap(validated, rec=rec, retain_until=time.time() + 3600)
+    assert tree.exists() and not cache.exists()
+    assert (outside / 'kept').read_text() == 'untouched'
+
+
+@pytest.mark.parametrize('component', ['.work', '.work/job-env'])
+def test_held_uv_cache_refuses_linked_ancestor(validated, component):
+    _, _, tree = validated
+    rec = cache_job(tree)
+    cache = uv_cache(tree)
+    ancestor = tree / component
+    outside = tree.parent / 'outside'
+    ancestor.rename(outside)
+    ancestor.symlink_to(outside, target_is_directory=True)
+    reap(validated, rec=rec, retain_until=time.time() + 3600)
+    assert (outside / cache.relative_to(ancestor) / 'archive-v0/env/blob').is_file()
+
+
+@pytest.mark.parametrize('case', [
+    'held-swap', 'clean-swap', 'build-swap', 'staged', 'untagged', 'unknown', 'inventory-swap',
+])
+def test_cleanup_preserves_changed_candidate(validated, case):
+    _, _, tree = validated
+    rec = cache_job(tree)
+    if case in ('held-swap', 'build-swap'):
+        (tree / 'source').write_text('uncommitted')
+    if case == 'build-swap':
+        path = tree / 'node_modules'
+        path.mkdir()
+    else:
+        path = uv_cache(tree)
+        # A nested link would independently block whole-tree removal.
+        (path / 'wheels-v5/pypi/sample/1.0-py3-none-any').unlink()
+    note = path / 'notes'
+
+    def replace():
+        path.rename(tree.parent / 'original')
+        path.mkdir()
+        if case != 'build-swap':
+            (path / 'CACHEDIR.TAG').write_bytes(c.CACHEDIR_SIGNATURE)
+        note.write_text('keep')
+
+    def busy(p):
+        if p == path and not note.exists():
+            if case.endswith('-swap'):
+                replace()
+            else:
+                note.write_text('keep')
+                if case == 'staged':
+                    git('-C', tree, 'add', '-f', note)
+                elif case == 'untagged':
+                    (path / 'CACHEDIR.TAG').unlink()
+        return False
+
+    def run(*args):
+        if args[-2:] == ('--', '.work/job-env/uv-cache'):
+            if case == 'unknown' and note.exists():
+                return subprocess.CompletedProcess(args, 1, '', 'unreadable')
+            if case == 'inventory-swap' and not note.exists():
+                replace()
+        return c.git(*args)
+
+    rows = reap(validated, rec=rec, busy=busy, run=run)
+    assert note.read_text() == 'keep'
+    assert any(row['bytes'] == 0 and ('changed' in row['reason'] or 'inventory' in row['reason'])
+               for row in rows), rows

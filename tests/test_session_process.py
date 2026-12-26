@@ -7,11 +7,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from shantytown import cli, ephemeral as eph, job_launch, macos_processes, mcp_limits
+from shantytown import cli, ephemeral as eph, job_launch, job_scope, macos_processes, mcp_limits
 from shantytown import session_process as sp
 from shantytown.protocols import Agent
 from tests.test_ephemeral import _rec
@@ -106,7 +107,6 @@ def test_macos_agrees_with_ps():
     shown = subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())], text=True,
                            capture_output=True, check=True, env={"LC_ALL": "C", "TZ": "UTC"}).stdout
     import calendar
-    import time
     started = calendar.timegm(time.strptime(shown.strip(), "%a %b %d %H:%M:%S %Y"))
     assert sp.read(os.getpid())["start"] // 1_000_000 == started
 
@@ -136,8 +136,13 @@ def _launch(root, rec, monkeypatch, pids, *, reuse=False,
         raise _Started
 
     pids = iter(pids)
-    panes = SimpleNamespace(new_session=lambda *a, **kw: None, respawn=lambda *a, **kw: None,
-                            pane_pid=lambda session: next(pids))
+    # Both recorders inspect the same pane until tmux replaces it.
+    def new_pane(*a, **kw):
+        panes.pid = next(pids)
+
+    panes = SimpleNamespace(new_session=new_pane, respawn=new_pane,
+                            pane_pid=lambda session: panes.pid)
+    monkeypatch.setattr(job_scope, "observe", lambda pid: {"scope": None, "reason": "test pane"})
     runtime = SimpleNamespace(compose=lambda *a: "never executed", start=start)
     with pytest.raises(_Started):
         cli._launch_admitted(SimpleNamespace(root=root),
@@ -170,6 +175,8 @@ def test_a_launch_names_the_real_process_before_the_agent_starts(tmp_path, monke
         stat = Path(f"/proc/{pid}/stat").read_text()
         assert got["start"] == int(stat[stat.rindex(")") + 2:].split()[19])
         assert got["boot"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    if sys.platform != "darwin":
+        assert at_start.pop("process_scope") == {"scope": None, "reason": "test pane"}
     # The rest of the record is untouched, and the job goes live with the field.
     assert {k: v for k, v in at_start.items() if k != sp.FIELD} == json.loads(json.dumps(rec))
     monkeypatch.setattr(eph, "run_step", lambda *a, **kw: None)
@@ -183,8 +190,14 @@ def test_a_real_program_name_with_brackets_and_spaces(tmp_path, monkeypatch, she
     shutil.copy(shutil.which("sleep"), program)
     program.chmod(0o755)
     pid = shells([str(program), "60"])
-    # Popen returns after exec, so the kernel already shows the new name.
-    assert ") (" in Path(f"/proc/{pid}/stat").read_text()
+    # Immediately after Popen, procfs can still show the parent's Python name.
+    stat = Path(f"/proc/{pid}/stat")
+    expected = f"{pid} ({program.name}) "
+    deadline = time.monotonic() + 3
+    while not (record := stat.read_text()).startswith(expected):
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Expected {expected!r} in {stat}, got {record!r}")
+        time.sleep(0.01)
     got = _launch(tmp_path, _rec(tmp_path), monkeypatch, [str(pid)])[sp.FIELD]
     ps = subprocess.run(["ps", "-o", "etimes=", "-p", str(pid)], capture_output=True, text=True)
     uptime = float(Path("/proc/uptime").read_text().split()[0])

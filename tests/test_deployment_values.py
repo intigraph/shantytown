@@ -65,3 +65,65 @@ def test_aliases_warn_and_neutral_names_win(tmp_path, caplog):
         'SHANTY_SECRET_COMMAND': 'example-secret {reference}'}, run=lambda *a, **k:
         SimpleNamespace(returncode=0, stdout='example-payload')) == 'example-payload'
     assert 'use secret:' in caplog.text
+
+
+def test_metric_prefix_is_neutral_until_a_deployment_declares_one(tmp_path, monkeypatch):
+    from shantytown import fleet_storage, gaming, quiet_notice, quiet_time
+    from shantytown.deployment_values import metrics_prefix
+    assert metrics_prefix(tmp_path) == 'shantytown'
+    assert gaming.metrics(gaming.Status()).startswith('# HELP shantytown_gaming_')
+    # A deployment keeps the series its alert rules already query by naming the prefix.
+    tmp_path.joinpath('shantytown.toml').write_text('[env]\nSHANTY_METRICS_PREFIX = "example"\n')
+    monkeypatch.setenv('SHANTY_ROOT', str(tmp_path))
+    for text in (quiet_time.metrics(quiet_time.read(tmp_path)), quiet_notice.metrics(tmp_path),
+                 fleet_storage.metrics(tmp_path)):
+        series = [line.split()[0] for line in text.splitlines() if line and not line.startswith('#')]
+        assert series and all(name.startswith('example_') for name in series), text
+
+
+@pytest.mark.parametrize('declared', ['', '9example', 'ex-ample', 'example prefix'])
+def test_an_invalid_metric_prefix_falls_back_to_the_neutral_one(tmp_path, declared):
+    from shantytown.deployment_values import metrics_prefix
+    tmp_path.joinpath('shantytown.toml').write_text(f'[env]\nSHANTY_METRICS_PREFIX = "{declared}"\n')
+    assert metrics_prefix(tmp_path) == 'shantytown'
+
+
+def _series_writers(root):
+    from shantytown import fleet_storage, gaming, quiet_notice, quiet_time
+    return (gaming.metrics(gaming.Status()), quiet_time.metrics(quiet_time.read(root)),
+            quiet_notice.metrics(root), fleet_storage.metrics(root))
+
+
+def test_an_unset_prefix_is_said_once_per_process(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('SHANTY_ROOT', str(tmp_path))
+    _series_writers(tmp_path)
+    _series_writers(tmp_path)
+    err = capsys.readouterr().err.splitlines()
+    assert err == ["st: SHANTY_METRICS_PREFIX is not set; metric series use the fallback prefix "
+                   "'shantytown', so alerts and dashboards keyed on another prefix will not see them"]
+
+
+def test_an_invalid_prefix_is_said_as_invalid(tmp_path, monkeypatch, capsys):
+    tmp_path.joinpath('shantytown.toml').write_text('[env]\nSHANTY_METRICS_PREFIX = "le-gacy"\n')
+    monkeypatch.setenv('SHANTY_ROOT', str(tmp_path))
+    _series_writers(tmp_path)
+    err = capsys.readouterr().err.splitlines()
+    assert len(err) == 1 and 'SHANTY_METRICS_PREFIX is not a valid metric name' in err[0]
+
+
+def test_a_declared_prefix_says_nothing(tmp_path, monkeypatch, capsys):
+    tmp_path.joinpath('shantytown.toml').write_text('[env]\nSHANTY_METRICS_PREFIX = "legacy"\n')
+    monkeypatch.setenv('SHANTY_ROOT', str(tmp_path))
+    _series_writers(tmp_path)
+    assert capsys.readouterr().err == ''
+
+
+def test_the_quiet_time_textfile_command_says_it_once(tmp_path, monkeypatch, capsys):
+    from shantytown import cli, quiet_time
+    monkeypatch.setenv('SHANTY_ROOT', str(tmp_path))
+    # Only the textfile write is under test; the sweep never reads this host.
+    monkeypatch.setattr(quiet_time, 'probe', lambda root, **k: quiet_time.read(root))
+    out = tmp_path / 'textfile' / 'quiet.prom'
+    cli.main(['--root', str(tmp_path), 'hold', 'gaming', '--probe', '--metrics', str(out)])
+    err = [line for line in capsys.readouterr().err.splitlines() if 'SHANTY_METRICS_PREFIX' in line]
+    assert len(err) == 1 and out.read_text().startswith('# HELP shantytown_')

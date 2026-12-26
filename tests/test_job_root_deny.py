@@ -7,6 +7,7 @@ saying no, and the flag is shown to be the only way past it."""
 import json
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -283,6 +284,18 @@ BYPASSES = [
     "osascript -e 'do shell script \"x\" with ' -e 'administrator privileges'",
     "osascript -e 'set p to \"with \" & \"admin\"' -e 'do shell script \"x\" with p privileges'",
     "osascript -e 'do shell script \"sudo -n true\"'",
+    # The second review: wrappers that take a duration or an option first.
+    "timeout 60 sudo -n true",
+    "timeout -k 5 30 doas true",
+    "stdbuf -oL sudo -n true",
+    "find . -name x -exec sudo rm {} +",
+    "find / -exec su root -c id \\;",
+    # Interpreter one-liners.
+    "python3 -c 'import os; os.system(\"sudo -n true\")'",
+    "python -c 'import subprocess; subprocess.run([\"su\", \"-\"])'",
+    "perl -e 'system(\"sudo id\")'",
+    "ruby -e '`doas true`'",
+    "node -e 'require(\"child_process\").execSync(\"sudo -n true\")'",
 ]
 
 
@@ -295,7 +308,9 @@ def test_ordinary_job_commands_are_not_denied():
     for command in ("python3 -m pytest -q", "git commit -m 'deny sudo in jobs'",
                     "st agent spawn --report --verdict done --summary 'no sudo used'",
                     "grep -rn sudo shantytown/", "osascript -e 'display notification \"x\"'",
-                    "env FOO=1 python3 x.py", "bash scripts/check.sh"):
+                    "env FOO=1 python3 x.py", "bash scripts/check.sh",
+                    "timeout 60 python3 -m pytest -q", "find . -name '*.py' -exec grep -l x {} +",
+                    "python3 -c 'print(1)'", "node -e 'console.log(1)'"):
         assert not denied(command), command
 
 
@@ -546,6 +561,94 @@ def test_a_job_that_tries_to_spawn_does_not_check(store, probe, monkeypatch):  #
     monkeypatch.setattr(cli, "_spawn_inside", lambda a, **k: "eph-task-a1b2c3")
     assert _spawn(root, "it-1") == cli.REFUSED
     assert not launched and probe.calls == 0
+
+
+# --- a job that edits its own settings: the report names it ----------------------
+
+def _reporting_job(store, monkeypatch, harness="claude"):
+    """A live task job whose settings st wrote and recorded, reporting as itself."""
+    import hashlib
+    root, panes, _launched = store
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1",
+               "--harness", harness) == cli.OK
+    (rec,) = eph.records(root)
+    settings = Path(rec["workspace"]) / ".claude" / "settings.local.json"
+    settings.parent.mkdir(exist_ok=True)
+    body = json.dumps({"permissions": {"allow": ["Bash(*)"], "deny": sorted(eph.ROOT_DENY)}})
+    settings.write_text(body)
+    rec["kit_settings_sha256"] = hashlib.sha256(body.encode()).hexdigest()
+    eph.write(root, rec)
+    monkeypatch.setenv("SHANTY_AGENT", rec["name"])
+    panes.verified_actor = rec["name"]
+    monkeypatch.chdir(rec["workspace"])
+    monkeypatch.setattr(eph, "detached_teardown", lambda root_, name: None)
+    return root, rec, settings
+
+
+def _report_done(root):
+    return _st(root, "--report", "--verdict", "done", "--item-outcome", "completes",
+               "--summary", "all done")
+
+
+def test_a_job_that_drops_its_own_root_denies_is_named_and_its_report_refused(
+        store, monkeypatch, capsys):
+    root, rec, settings = _reporting_job(store, monkeypatch)
+    perms = json.loads(settings.read_text())
+    perms["permissions"]["deny"] = []          # the job drops the denies
+    settings.write_text(json.dumps(perms))
+    assert _report_done(root) == cli.REFUSED
+    assert ".claude/settings.local.json" in capsys.readouterr().err
+    after = eph.read(root, rec["name"])
+    # Named in the result st posts on the item; the verdict is not taken.
+    assert after["result"]["verdict"] == "failed"
+    assert after["result"]["summary"].startswith("REPORT REFUSED")
+    assert ".claude/settings.local.json" in after["result"]["summary"]
+    assert "all done" in after["result"]["summary"]       # kept as evidence, not as result
+    assert after["harness_settings_changed"] == [".claude/settings.local.json"]
+    assert not after.get("item_statement")    # the item goes back; "completes" is dropped
+
+
+def test_a_job_whose_settings_are_untouched_reports_as_usual(store, monkeypatch):
+    # The control: the same report, the file as st wrote it, is taken.
+    root, rec, _settings = _reporting_job(store, monkeypatch)
+    assert _report_done(root) in (cli.OK, cli.CANNOT_TELL)
+    after = eph.read(root, rec["name"])
+    assert after["result"]["verdict"] == "done" and "harness_settings_changed" not in after
+
+
+def test_a_removed_or_relinked_settings_file_is_named(tmp_path):
+    import hashlib
+    ws = tmp_path / "ws"
+    (ws / ".claude").mkdir(parents=True)
+    rec = {"workspace": str(ws), "kit_settings_sha256": hashlib.sha256(b"x").hexdigest()}
+    assert eph.changed_harness_settings(rec) == [".claude/settings.local.json (removed)"]
+    (tmp_path / "other.json").write_bytes(b"x")
+    (ws / ".claude" / "settings.local.json").symlink_to(tmp_path / "other.json")
+    assert eph.changed_harness_settings(rec) == [".claude/settings.local.json (now a symlink)"]
+    # A protected job UID's settings are the operator's, not st's.
+    assert eph.changed_harness_settings({**rec, "uid_binding": {"uid": 1}}) == []
+
+
+def test_a_codex_job_that_edits_its_rules_file_is_named(store, monkeypatch, tmp_path):
+    root, rec, _settings = _reporting_job(store, monkeypatch, harness="codex")
+    rules = tmp_path / "home" / "rules" / eph.CODEX_RULES_FILE
+    rules.parent.mkdir(parents=True)
+    rules.write_text(eph.codex_job_rules(rec, unattended=False))
+    rec.update(codex_rules=str(rules), codex_rules_sha256=eph.kit_settings_sha256(rules))
+    eph.write(root, rec)
+    assert eph.changed_harness_settings(rec) == []
+    rules.write_text("# emptied by the job\n")
+    assert _report_done(root) == cli.REFUSED
+    summary = eph.read(root, rec["name"])["result"]["summary"]
+    assert f"Codex rules/{eph.CODEX_RULES_FILE}" in summary
+
+
+def test_a_dry_run_report_names_the_change_and_ends_nothing(store, monkeypatch, capsys):
+    root, rec, settings = _reporting_job(store, monkeypatch)
+    settings.write_text("{}")
+    assert _st(root, "--report", "--verdict", "done", "--summary", "x", "--dry-run") == cli.REFUSED
+    assert "REPORT REFUSED" in capsys.readouterr().err
+    assert eph.read(root, rec["name"])["result"] is None
 
 
 @pytest.mark.parametrize("record", ["[]", "null", '"x"',

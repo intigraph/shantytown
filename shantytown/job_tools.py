@@ -396,13 +396,12 @@ def prepare_settings(root, card, base):
         options.setdefault("hooks", {}).setdefault("PreToolUse", []).append(_gate_hook(root, card))
         body = json.dumps(data, indent=2) + "\n"
     elif card.harness == "codex":
-        from .provision import _codex_servers
         data = tomllib.loads(source)
-        servers = filter_servers(data.get("mcp_servers", {}), spec)
-        # Filtering reinstates canonical job definitions, undoing Codex's
-        # headers -> http_headers translation on the final launch pass.
-        servers.update(_codex_servers(spec.get("server_defs", {})))
-        data["mcp_servers"] = servers
+        data["mcp_servers"] = filter_servers(data.get("mcp_servers", {}), spec)
+        # Filtering reinstates the bound definitions in manifest form, undoing
+        # provisioning’s headers conversion just before Codex reads the file.
+        from .provision import _codex_servers
+        data["mcp_servers"].update(_codex_servers(spec.get("server_defs", {})))
         for name, tools in spec["mcp_tools"].items():
             data["mcp_servers"][name] = dict(data["mcp_servers"][name], enabled_tools=tools)
         body = codex.dumps(data)
