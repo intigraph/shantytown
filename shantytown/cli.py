@@ -24631,15 +24631,6 @@ def _tend_once(a, quiet: bool = False) -> int:
             print(f"  ⚠ raised {len(lead_stalled)} stalled lead(s) holding ready "
                   f"work to the administrator: {', '.join(lead_stalled)}",
                   file=sys.stderr)
-        # A lead's young turn end is left pending, not blocked on; once it is
-        # past the quiet time nothing but the administrator's next stop would
-        # deliver it. This pass is the wake for it: no timer of its own.
-        from .stop_policy import QuietStopWake
-        woken = _sweep("quiet-stop-wake", lambda: QuietStopWake(
-            Path(a.root), _registry(a), panes, runtime, log=_log).sweep())
-        if woken:
-            print(f"  ⚠ woke the administrator for {len(woken)} pending turn end(s) "
-                  "past the quiet time", file=sys.stderr)
         # THE DRAIN (aegis-hdqej). Ask every live agent the tier excludes to
         # commit, push, report what went up, and stop itself. Deduped per drain
         # EPISODE, so a five-minute heartbeat does not re-broadcast every pass —

@@ -136,11 +136,12 @@ that cannot finish. Three rules, all read at the stop:
   an item a job could start in a free slot now. The quiet time is the idle time
   of the `idle-with-ready` directive check: a deployment that binds it
   (`[directives.<key>] check = "idle-with-ready:idle_minutes=N"`) sets it, and
-  15 minutes is only the default. The event stays pending. Past the quiet time,
-  the next `st fleet tend` pass pushes the administrator's pane once for it (the
-  `quiet-stop-wake` sweep, read from the local event store only), and the stop
-  that follows delivers it. A busy administrator is not pushed: its own stop
-  delivers it. A failed push is retried at the next pass.
+  15 minutes is only the default. The event stays pending and is never dropped:
+  the next stop the administrator's hook handles after the quiet time, from any
+  sender or its own, delivers it. Nothing wakes the administrator for it in
+  between, so with no later stop it waits; it is late, not lost. Deciding this
+  reads the sender's plate from the tracker, the sender's card, the job pool and
+  the unlabelled ledger, at the stop only.
 - **Notices.** A queue ticket past `[ephemeral] queue_ttl_minutes` is a notice
   (`tier.is_notice`). It blocks nothing by itself, rides the next block and is
   shown there once, under "Notices", never as "decide". A ticket dropped at the

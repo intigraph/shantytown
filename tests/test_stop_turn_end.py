@@ -307,44 +307,6 @@ class _Runtime:
         return False
 
 
-def _wake(root, now, sent, *, delivered=True, held=REPO_ITEM):
-    def push(reg, panes, text):
-        sent.append(text)
-        return "boss" if delivered else None
-    return sp.QuietStopWake(root, FilesRegistry(root / "crew"), NullPanes(), _Runtime(),
-                            push=push, now=now, log=lambda m: None,
-                            plate=lambda who: held, spawnable=lambda: 0).sweep()
-
-
-def test_tend_wakes_the_administrator_once_for_a_quiet_turn_end_past_its_time(
-        tmp_path, monkeypatch):
-    root = _crew(tmp_path)
-    monkeypatch.setattr(se, "_liveness", lambda *a, **k: "idle")
-    ev = FilesEvents(root / "events").persist(
-        to="boss", frm="lee", reason=None, rose=False,
-        item=REPO_ITEM.id, item_status=REPO_ITEM.status)
-    ts = FilesEvents(root / "events").pending("boss")[0].ts
-    sent = []
-    assert _wake(root, ts + 5 * 60, sent) == [] and sent == []        # still quiet
-    assert _wake(root, ts + 16 * 60, sent, delivered=False) == []     # push failed
-    assert len(sent) == 1
-    woke = _wake(root, ts + 16 * 60, sent)                            # retried
-    assert len(woke) == 1 and len(sent) == 2 and "lee" in sent[-1]
-    assert _wake(root, ts + 21 * 60, sent) == [] and len(sent) == 2   # once per event
-    assert FilesEvents(root / "events").pending("boss")             # never consumed
-    del ev
-
-
-def test_tend_does_not_wake_a_busy_administrator(tmp_path, monkeypatch):
-    root = _crew(tmp_path)
-    monkeypatch.setattr(se, "_liveness", lambda *a, **k: "busy")
-    FilesEvents(root / "events").persist(to="boss", frm="lee", reason=None, rose=False,
-                                         item=REPO_ITEM.id, item_status=REPO_ITEM.status)
-    ts = FilesEvents(root / "events").pending("boss")[0].ts
-    sent = []
-    assert _wake(root, ts + 16 * 60, sent) == [] and sent == []
-
-
 def test_a_worker_whose_lead_is_down_stays_on_the_administrators_list(tmp_path, capsys):
     root = _crew(tmp_path)
     events = FilesEvents(root / "events")

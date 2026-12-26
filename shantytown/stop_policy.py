@@ -1152,8 +1152,8 @@ def quiet_stops(root, reg, pending, busy=(), *, now=None, plate=None,
     quiet       event id -> why. Left pending, so a later block delivers it:
                 - a LEAD's turn end younger than quiet_turn_minutes(root)
                   whose plate has not changed since, unless a free slot could
-                  start its item now. Once older it blocks; tend's
-                  quiet-stop wake makes sure that is not left to the next stop.
+                  start its item now. Once older it blocks, but only at the
+                  next stop the administrator's hook sees: nothing wakes for it.
                 - a turn end on an item lacking a repository label, when the
                   administrator was already shown that holder, item and status.
     unlabelled  event id -> (holder, "item|status") for an item lacking a
@@ -1227,93 +1227,6 @@ def quiet_stops(root, reg, pending, busy=(), *, now=None, plate=None,
         quiet[e.id] = (f"{e.frm} ended a turn {int(age // 60)}m ago, plate "
                        f"unchanged (under {limit:g} min)")
     return standing, quiet, unlabelled
-
-
-def overdue_quiet_stops(root, reg, pending, *, now=None, limit=None, **kw) -> list:
-    """Pending ordinary turn ends of a LEAD at least quiet_turn_minutes old that
-    would block now. They were quiet at their own stop, and nothing but the
-    administrator's next stop delivers them, so `st fleet tend` wakes it for
-    them (QuietStopWake). Reads fail the way quiet_stops does: toward a wake."""
-    import time
-    now = time.time() if now is None else now
-    limit = quiet_turn_minutes(root) if limit is None else limit
-    _standing, quiet, _unlabelled = quiet_stops(root, reg, pending, now=now,
-                                                limit=limit, **kw)
-    out = []
-    for e in pending:
-        if (is_governance(e.reason) or is_notice(e.reason) or e.rose
-                or e.id in quiet or e.id in _standing or not e.ts
-                or now - e.ts < limit * 60):
-            continue
-        try:
-            if reg.get(e.frm).role != "lead":
-                continue
-        except Exception:  # noqa: BLE001 — unknown sender: not ours to wake for
-            continue
-        out.append(e)
-    return out
-
-
-class QuietStopWake:
-    """Push the administrator's pane once per overdue quiet turn end.
-
-    A lead's young turn end is left pending (quiet_stops) and blocks only at a
-    later stop. With no later stop, nothing showed it: a lead idle at minute
-    16 waited for somebody else's turn to end. This rides `st fleet tend`, the
-    one thing that already ticks, and reads only the local event store.
-
-    An event is pushed once (ledger `notify/quiet_stop_wake.json`, pruned to
-    pending ids); a failed push is not recorded, so the next pass retries. A
-    busy administrator is not pushed: its own stop delivers the event."""
-
-    def __init__(self, root, reg, panes, runtime, *, push=None, events=None,
-                 now=None, log=None, **kw):
-        from pathlib import Path
-        self.root, self.reg, self.panes, self.runtime = Path(root), reg, panes, runtime
-        self.path = self.root / "notify" / "quiet_stop_wake.json"
-        if push is None:
-            from .notify import push_to_admin
-            push = push_to_admin
-        self._push = push
-        self._events = events if events is not None else FilesEvents(self.root / "events")
-        self._now = now
-        self._log = log or (lambda msg: print(msg, file=sys.stderr))
-        self._kw = kw
-
-    def sweep(self) -> list[str]:
-        """The event ids a push was delivered for on this pass."""
-        import time
-        from .tier import find_role_recipient
-        admin = find_role_recipient(self.reg, "administrator")
-        if not admin:
-            return []
-        now = time.time() if self._now is None else self._now
-        # Read only: tend must not consume what the administrator's stop owns.
-        pending = list(self._events.pending(admin))
-        try:
-            sent = json.loads(self.path.read_text()).get("sent", [])
-        except (OSError, ValueError, AttributeError):
-            sent = []
-        sent = [i for i in sent if i in {e.id for e in pending}]
-        due = [e for e in overdue_quiet_stops(self.root, self.reg, pending, now=now,
-                                              **self._kw)
-               if e.id not in sent]
-        if due:
-            if stop_event._liveness(self.reg, self.panes, self.runtime.shows_ready_ui,
-                                    admin) == triage.BUSY:
-                return []
-            names = ", ".join(sorted({e.frm for e in due}))
-            text = (f"{len(due)} turn end(s) waited past the quiet time and are still "
-                    f"pending ({names}). End this turn to read them.")
-            if self._push(self.reg, self.panes, text):
-                sent += [e.id for e in due]
-            else:
-                self._log("quiet-stop wake: push NOT delivered, retried next pass")
-                due = []
-        from .files import write_json_atomic
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(self.path, {"sent": sent})
-        return [e.id for e in due]
 
 
 def _lead_of(reg, name: str) -> str:
