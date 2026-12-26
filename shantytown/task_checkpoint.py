@@ -915,10 +915,10 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
         if pr_hold.wanted(rec) or getattr(error, 'needs_hold', False):
             outcome['hold'] = {'set': False, 'reason': 'publication failed'}
     retry = rec.get('hold_retry')
-    if retry and retry['pr'] == outcome.get('pr') and not (outcome.get('hold') or {}).get('reason'):
+    if retry and retry['pr'] == outcome.get('pr') and not (outcome.get('hold') or {}).get('comment_reason'):
         from datetime import datetime, timezone
         outcome['hold'] = {**outcome.get('hold', {'set': True}),
-                           'reason': 'hold-v1 comment missing or unverified, retry pending',
+                           'comment_reason': 'hold-v1 comment missing or unverified, retry pending',
                            'pending': {'since': datetime.fromtimestamp(rec['spawned_at'], timezone.utc).isoformat(),
                                        'through': datetime.fromtimestamp(retry['through'], timezone.utc).isoformat()}}
     if left:

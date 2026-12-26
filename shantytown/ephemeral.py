@@ -6662,7 +6662,7 @@ def record_publication(root, name, receipt, workspace):
                 or not _SHA.fullmatch(receipt.get("head") or "")
                 or receipt.get("verified") is not True):
             raise Refused("publication receipt is not bound to a live source-job checkout")
-        if receipt.get("hold_missing") is True and rec.get("hold"):
+        if receipt.get("hold_missing") is True and receipt.get("pr"):
             # The job may signal a missed write, never supply its public body.
             rec["hold_retry"] = {"pr": receipt["pr"], "through": time.time()}
         rec["publication"] = receipt

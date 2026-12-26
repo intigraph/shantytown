@@ -127,12 +127,12 @@ def _why(error):
     return f"{type(error).__name__}: {' '.join(str(error).split())}"[:200]
 
 
-def ensure(api, repo, number, *, forge="github", details=None):
-    """Add the label if it is missing; refuse unless a fresh read shows it."""
+def ensure(api, repo, number, *, forge="github"):
+    """Return the label application interval, or None for an existing label."""
     path = f"repos/{repo}/pulls/{number}"
     info = api(path)
     if labelled(info):
-        return {}
+        return None
     if not isinstance(info.get("labels"), list) or not all(
             isinstance(row, dict) and isinstance(row.get("name"), str) for row in info["labels"]):
         raise eph.Refused("current labels unreadable")
@@ -145,8 +145,7 @@ def ensure(api, repo, number, *, forge="github", details=None):
     if not labelled(api(path)):
         raise eph.Refused(f"{LABEL} label read-back failed"
                           + (f" after the label call failed ({failed})" if failed else ""))
-    from .hold_comment import explain
-    return explain(api, repo, number, details, now, forge=forge)
+    return now, datetime.now(timezone.utc)
 
 
 def _state(api, repo, number):
@@ -167,7 +166,9 @@ def settle_new(api, repo, number, *, forge, because="", details=None):
     why = ""
     comment = {}
     try:
-        comment = ensure(api, repo, number, forge=forge, details=details)
+        from .hold_comment import explain
+        interval = ensure(api, repo, number, forge=forge)
+        comment = explain(api, repo, number, details, interval, forge=forge)
     except Exception as error:  # noqa: BLE001 - reported, and the draft stays
         why = _why(error)
     held, is_draft = _state(api, repo, number)
@@ -184,25 +185,30 @@ def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_o
 
     An armed merge does not look at labels again, so the label alone does not
     stop it. Never raises; for endings that publish nothing."""
-    comment = {}
+    from .hold_comment import explain
     try:
-        comment = ensure(api, repo, number, forge=forge, details=details)
-        if forge == "github":
+        interval = ensure(api, repo, number, forge=forge)
+    except Exception as error:
+        return {"set": _state(api, repo, number)[0], "reason": _why(error)}
+    held = {"set": True}
+    if forge == "github":
+        try:
             from .pr_auto_merge import disarm
             head = (api(f"repos/{repo}/pulls/{number}").get("head") or {}).get("sha")
             state, _ = disarm(repo, number, head, gh=api, reason="merge hold", **disarm_options)
             if state != "unarmed":
-                return {"set": True, **comment, "disarm": f"auto-merge is {state}, not withdrawn"}
-    except Exception as error:  # noqa: BLE001 - an ending must still record its result
-        return {"set": _state(api, repo, number)[0], **comment, "reason": _why(error)}
-    return {"set": True, **comment}
+                held["disarm"] = f"auto-merge is {state}, not withdrawn"
+        except Exception as error:
+            held["disarm"] = "auto-merge withdrawal unverified: " + _why(error)
+    held.update(explain(api, repo, number, details, interval, forge=forge))
+    return held
 
 
 def line(held):
     """One plain clause for the job's result; "" when no hold was asked for."""
     if not held:
         return ""
-    problems = [held[key] for key in ("reason", "disarm") if held.get(key)]
+    problems = [held[key] for key in ("reason", "disarm", "comment_reason") if held.get(key)]
     why = f" ({'; '.join(problems)})" if problems else ""
     because = f"; held because {held['because']}" if held.get("because") else ""
     if held.get("set"):

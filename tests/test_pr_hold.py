@@ -781,17 +781,21 @@ def test_retry_only_on_original_hold(ending, forge):
     assert not fake.comments
 
 
-def test_retry_ledger_clears_only_after_success(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", ["hold-v1 comment missing", "head unreadable"])
+def test_retry_ledger_clears_only_after_success(tmp_path, monkeypatch, reason):
     from contextlib import nullcontext
     pending = {"through": datetime.now(timezone.utc).isoformat()}
     rec = _rec(tmp_path, result={"verdict": "done"}, state=eph.DONE,
-               end_publication={"hold": {"set": True, "pending": pending}})
+               end_publication={"hold": {"set": True, "pending": pending, "reason": reason}})
     monkeypatch.setattr(hold_comment, "retry_one", lambda *a: 1 / 0)
     assert hold_comment.retry(tmp_path, lambda rec: nullcontext(None))
     assert eph.read(tmp_path, rec["name"])["end_publication"]["hold"]["pending"] == pending
     monkeypatch.setattr(hold_comment, "retry_one", lambda *a: "verified")
     assert not hold_comment.retry(tmp_path, lambda rec: nullcontext(None))
-    assert eph.read(tmp_path, rec["name"])["end_publication"]["hold"] == {"set": True, "comment": "verified"}
+    expected = {"set": True, "comment": "verified"}
+    if reason == "head unreadable":
+        expected["reason"] = reason
+    assert eph.read(tmp_path, rec["name"])["end_publication"]["hold"] == expected
 
 
 def test_hold_private_metadata_refused(store, monkeypatch):  # noqa: F811
@@ -849,13 +853,22 @@ def test_retry_respects_trusted_comments(held, association):
     fake, rec, pending, at = held
     fake.comments.append(dict(id=1, user={"login": "other"}, author_association=association,
                               body="hold-v1 unreadable", created_at=at.isoformat()))
-    if fake.forge == "github" and association == "NONE":
-        assert hold_comment.retry_one(fake, rec, pending) == "verified"
+    calls = []
+
+    def request(path, body=None):
+        if path == "repos/o/n/collaborators/other/permission":
+            calls.append(path)
+            return {"permission": "none" if association == "NONE" else "write"}
+        return fake(path, body)
+
+    if association == "NONE":
+        assert hold_comment.retry_one(request, rec, pending) == "verified"
         assert len(fake.comments) == 2
     else:
         with pytest.raises(eph.Refused):
-            hold_comment.retry_one(fake, rec, pending)
+            hold_comment.retry_one(request, rec, pending)
         assert not fake.log
+    assert len(calls) == int(fake.forge == "forgejo")
 
 
 @pytest.mark.parametrize("age", ["same-second", "previous", "overdue"])
@@ -896,3 +909,97 @@ def test_retry_expiry_before_forge_access(tmp_path, held, deadline):
     else:
         assert not calls and not problems
         assert "pending" not in state and state["comment"] == "expired"
+
+
+@pytest.mark.parametrize("push", [False, True])
+def test_disarm_before_comment_timeout(existing, push):
+    observed = []
+
+    def request(path, body=None, **kwargs):
+        if path == "user":
+            observed.append(list(existing.order))
+        if body and path.endswith("/comments"):
+            raise TimeoutError()
+        return existing.gh(path, body, **kwargs)
+
+    if push:
+        held = pub.publish(existing.rec, existing.head, gh=request, git=existing.git)["hold"]
+    else:
+        held = pr_hold.hold_existing(request, "o/n", 7)
+    assert observed == [["label", "disarm"]]
+    assert held["set"] and held["pending"]
+
+
+@pytest.mark.parametrize("permission", ["none", "read", "write", "admin", "owner", "", None])
+def test_forgejo_comment_permissions(permission):
+    fake = Forge("o/n", "branch", HEAD, HEAD, forge="forgejo", exists=True)
+    calls = []
+
+    def request(path, body=None):
+        if "/collaborators/" in path:
+            calls.append(path)
+            if permission is None:
+                raise OSError()
+            return {"permission": permission}
+        return fake(path, body)
+
+    for i, login in enumerate(["visitor", "writer", "Other", "other"]):
+        fake.comments.append(dict(id=i, user={"login": login}, body="hold-v1 ?" if i else "hello",
+                                  created_at=datetime.now(timezone.utc).isoformat()))
+    row = hold_comment.newest(request, "repos/o/n/issues/7/comments", "writer", "forgejo")
+    assert calls == ["repos/o/n/collaborators/Other/permission"]
+    assert row["id"] == (1 if permission in ("read", "none") else 3)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_guard_hold_finish_and_reap(source, monkeypatch, missing):
+    from contextlib import nullcontext
+    root, ws, rec = source
+    (ws / "module.py").write_text("finished\n")
+    head = task_checkpoint.snapshot(rec)
+    branch = f"wt/{rec['name']}"
+    fake = Forge(rec["repo"], branch, head, HEAD, exists=True,
+                 faults=["comment-refused"] if missing else [])
+    fake.pull["draft"] = True
+    fake.events.append(hold_event("github", datetime.now(timezone.utc)))
+    held = pr_hold.settle_new(fake, rec["repo"], 7, forge="github", because="protected path")
+    receipt = dict(repo=rec["repo"], pr=7, head=head, branch=branch, verified=True,
+                   hold_missing=bool(held.get("pending")))
+    eph.record_publication(root, rec["name"], receipt, ws)
+    monkeypatch.setattr(eph, "run_end", lambda *a: None)
+    monkeypatch.setattr(eph, "notify", lambda *a, **k: [])
+    monkeypatch.setattr(task_checkpoint, "publish", lambda *a, **k: receipt)
+    job, _ = eph.finish(root, rec["name"], "done", SUMMARY, "report",
+                        persist_event=lambda **k: None, comment=lambda *a: None,
+                        schedule_teardown=lambda *a: None, now=2)
+    assert bool((job["end_publication"].get("hold") or {}).get("pending")) == missing
+    fake.faults.clear()
+    assert not hold_comment.retry(root, lambda rec: nullcontext(fake))
+    assert len(fake.comments) == 1
+    assert parse_hold(fake.comments[0]["body"])["kind"] == "review"
+
+
+def test_comment_retry_preserves_disarm_error(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    fake = Forge("o/n", "branch", HEAD, HEAD, exists=True, faults=["comment-refused"])
+    reads = []
+
+    def request(path, body=None):
+        if path.endswith("/pulls/7"):
+            reads.append(path)
+            if len(reads) == 3:
+                raise OSError("head unreadable")
+        return fake(path, body)
+
+    monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **k: pytest.fail("no head"))
+    held = pr_hold.hold_existing(request, "o/n", 7)
+    assert "head unreadable" in pr_hold.line(held)
+    assert "hold-v1 comment missing" in pr_hold.line(held)
+    job = _rec(tmp_path, result={"verdict": "done"}, state=eph.DONE, repo="o/n",
+               end_publication={"pr": 7, "hold": held})
+    fake.events.append(hold_event("github", datetime.fromisoformat(held["pending"]["since"])))
+    fake.faults.clear()
+    assert not hold_comment.retry(tmp_path, lambda rec: nullcontext(fake))
+    saved = eph.read(tmp_path, job["name"])["end_publication"]["hold"]
+    assert saved["comment"] == "verified" and "head unreadable" in pr_hold.line(saved)
+    assert "hold-v1 comment" not in pr_hold.line(saved)

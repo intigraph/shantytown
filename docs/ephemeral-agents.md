@@ -4149,7 +4149,12 @@ the missing comment. Reap checks the label history and existing comments
 before retrying. It requires a single application of the label during the
 recorded interval and no later removal or replacement. On GitHub, only
 comments from the posting account, owners, members and collaborators count.
-On Forgejo all comments count. Retries expire locally at the deadline or
+On Forgejo the posting account counts. For other authors st ignores a
+`hold-v1` comment only when the repository confirms read-only or no access.
+If permissions are unreadable, st leaves the comment alone. Automatic path
+holds use the same retry process. A successful retry clears only the comment
+warning and preserves any label or auto-merge failure.
+Retries expire locally at the deadline or
 after 24 hours, even if the forge is offline. Renew with a new reason then.
 
 - **New pull request.** No forge creates a pull request with a label in one
@@ -4162,7 +4167,8 @@ after 24 hours, even if the forge is offline. Renew with a new reason then.
   make the draft ready; a person does.
 - **Existing pull request** (`--pr`, or one the job adopted). st makes sure that
   the label is there before it pushes. On GitHub it also withdraws a merge that
-  was already armed, because an armed merge does not read labels again. On
+  was already armed before attempting the comment, because an armed merge
+  does not read labels again. On
   Forgejo an auto-merge that is already scheduled is NOT withdrawn: cancel it by
   hand. Without a proven
   label the push is refused and the result says that the pull request is not

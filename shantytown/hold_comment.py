@@ -5,6 +5,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 import re
+from urllib.parse import quote
 
 from . import ephemeral as eph, publication_text
 
@@ -66,16 +67,35 @@ def render(values, now):
                                         until=condition(values["kind"], until, now)), separators=(",", ":"))
 
 
-def newest(api, path, login, forge):
+def _trusted(api, path, row, login, forge, permissions):
+    author = row["user"]["login"]
+    key = author.casefold()
+    if key == login.casefold():
+        return True
+    if forge != "forgejo":
+        return row.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
+    if key not in permissions:
+        repo = path.partition("/issues/")[0]
+        try:
+            info = api(f"{repo}/collaborators/{quote(author, safe='')}/permission")
+            permissions[key] = info.get("permission")
+        except Exception:
+            # An unreadable permission must never let us overwrite a security hold.
+            permissions[key] = None
+    return permissions[key] not in ("read", "none")
+
+
+def newest(api, path, login, forge, permissions=None):
     from .pr_preflight import pages
     candidates = []
+    if permissions is None:
+        permissions = {}
     for row in pages(api, path):
-        if (forge != "forgejo" and row.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR")
-                and row["user"]["login"].casefold() != login.casefold()):
+        if not row["body"].startswith("hold-v1"):
             continue
-        body = row["body"]
-        if body.startswith("hold-v1"):
-            candidates.append((datetime.fromisoformat(row["created_at"]), row["id"], row))
+        if not _trusted(api, path, row, login, forge, permissions):
+            continue
+        candidates.append((datetime.fromisoformat(row["created_at"]), row["id"], row))
     return max(candidates, key=lambda entry: entry[:2])[2] if candidates else None
 
 
@@ -110,31 +130,33 @@ def current(row, start):
     return row is not None and datetime.fromisoformat(row["created_at"]) >= start.replace(microsecond=0)
 
 
-def write(api, repo, number, body, *, forge, start, login):
+def write(api, repo, number, body, *, forge, start, login, permissions=None):
     from .pr_hold import labelled
     path = f"repos/{repo}/issues/{number}/comments"
     try:
         api(path, {"body": body})
     except Exception:  # A lost reply can still leave a readable comment.
         pass
-    row = newest(api, path, login, forge)
+    row = newest(api, path, login, forge, permissions)
     if not matches(row, login, body) or not current(row, start):
         raise eph.Refused("hold-v1 comment missing or unverified")
     if not labelled(api(f"repos/{repo}/pulls/{number}")):
         raise eph.Refused("hold label no longer verified")
 
 
-def explain(api, repo, number, values, now, *, forge):
+def explain(api, repo, number, values, interval, *, forge):
     from .review_hold import _own_login
+    if interval is None:
+        return {}
+    now, through = interval
     try:
         body = render(values, now)
     except eph.Refused:
-        return {"reason": "hold-v1 comment missing, deadline expired before publication"}
-    through = datetime.now(timezone.utc)
+        return {"comment_reason": "hold-v1 comment missing, deadline expired before publication"}
     try:
         write(api, repo, number, body, forge=forge, start=now, login=_own_login(api))
     except Exception:
-        return {"reason": "hold-v1 comment missing or unverified, retry pending",
+        return {"comment_reason": "hold-v1 comment missing or unverified, retry pending",
                 "pending": {"body": body, "since": now.isoformat(),
                             "through": through.isoformat()}}
     return {}
@@ -151,7 +173,8 @@ def renew(api, repo, number, values, *, forge="github", dry_run=False):
     if not added:
         raise eph.Refused("hold history ends with a removal")
     login = _own_login(api)
-    row = newest(api, f"repos/{repo}/issues/{number}/comments", login, forge)
+    permissions = {}
+    row = newest(api, f"repos/{repo}/issues/{number}/comments", login, forge, permissions)
     now = datetime.now(timezone.utc)
     body = render(values, now)
     skip = (matches(row, login, body) and current(row, start)
@@ -159,7 +182,7 @@ def renew(api, repo, number, values, *, forge="github", dry_run=False):
     if dry_run:
         return body + ("\nwould skip" if skip else "\nwould post")
     if not skip:
-        write(api, repo, number, body, forge=forge, start=start, login=login)
+        write(api, repo, number, body, forge=forge, start=start, login=login, permissions=permissions)
     return body
 
 
@@ -200,12 +223,13 @@ def retry_one(api, rec, pending):
     if datetime.now(timezone.utc) >= at + DAY:
         return "expired"
     body = pending.get("body") or render(rec.get("hold_details"), at)
-    row = newest(api, f"repos/{repo}/issues/{number}/comments", login, forge)
+    permissions = {}
+    row = newest(api, f"repos/{repo}/issues/{number}/comments", login, forge, permissions)
     if current(row, at):
         if not matches(row, login, body):
             raise eph.Refused("a newer hold comment needs inspection")
     else:
-        write(api, repo, number, body, forge=forge, start=at, login=login)
+        write(api, repo, number, body, forge=forge, start=at, login=login, permissions=permissions)
     return "verified"
 
 
@@ -234,9 +258,12 @@ def retry(root, request):
                     if state.get("pending") == pending:
                         del state["pending"]
                         state["comment"] = result
-                        state.pop("reason", None)
+                        state.pop("comment_reason", None)
+                        # Older records shared this field with label and disarm failures.
+                        if state.get("reason", "").startswith("hold-v1 comment"):
+                            del state["reason"]
                         if result != "verified":
-                            state["reason"] = "hold-v1 comment missing, " + result
+                            state["comment_reason"] = "hold-v1 comment missing, " + result
                         eph.write(root, current)
         except Exception as error:  # Unproved reads must never stop other job endings.
             problems.append(f"{name}: hold-v1 comment missing or unverified ({type(error).__name__})")

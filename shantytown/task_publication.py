@@ -346,7 +346,8 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     # Keep hooks and push the immutable tested commit only once.
     if read('rev-parse', 'HEAD') != head:
         raise eph.Refused('local HEAD moved before publication')
-    from . import pr_hold
+    from . import pr_hold, hold_comment
+    forge = rec.get("forge", "github")
     held = pr_hold.wanted(rec)
     if not held and branch == f"wt/{name}":
         # A PR this job opened earlier: a listed file may have come after that.
@@ -355,20 +356,21 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
         # Before the push: a new head must never reach a pull request that was
         # to wait and does not show it.
         try:
-            comment = pr_hold.ensure(gh, repo, pr, forge=rec.get("forge", "github"),
-                                     details=rec.get("hold_details"))
+            interval = pr_hold.ensure(gh, repo, pr, forge=forge)
         except Exception as error:
             refused = eph.Refused(f"PR #{pr} is NOT HELD: {error}; nothing was pushed; "
                                   "set the hold label by hand")
             refused.needs_hold = True
             raise refused from error
     # A merge armed before the label does not read labels again: withdraw it too.
-    if rec.get("forge", "github") == "github" and (head != tip or held):
+    if forge == "github" and (head != tip or held):
         from .pr_auto_merge import disarm
         state, _ = disarm(repo, pr, tip, gh=gh, run=run,
                           reason="publication moves the reviewed head")
         if state != "unarmed":
             raise eph.Refused("publication disarm is unproved: " + state)
+    if held:
+        comment = hold_comment.explain(gh, repo, pr, rec.get("hold_details"), interval, forge=forge)
     try:
         result = git('-C', workspace, 'push',
                      f'--force-with-lease=refs/heads/{branch}:{tip}',
