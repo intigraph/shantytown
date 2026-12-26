@@ -8817,6 +8817,11 @@ def test_stop_report_reminder(tmp_path, monkeypatch, capsys, harness, reported):
     panes = types.SimpleNamespace(capture=lambda _: "· 1 shell ·" if busy else "ready")
     monkeypatch.setattr(codex_shells, "count", lambda *_: int(busy))
     if harness == "codex":
+        from shantytown import codex_daemon
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        directory = codex_daemon.runtime_home(name) / "app-server-daemon"
+        directory.mkdir(parents=True)
+        (directory / "daemon.pid").touch()
         panes.capture = lambda _: "ready"
 
     def stop():
@@ -8861,7 +8866,8 @@ def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatc
     args = types.SimpleNamespace(report=True, root=tmp_path, verdict="done", dry_run=False,
                                  summary="x" * 1501)
     assert cli._cmd_spawn(args) == cli.REFUSED
-    assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)
+    refusal = capsys.readouterr().err
+    assert "1500 characters" in refusal and refusal.rstrip().endswith(cli._REPORT_RETRY)
     assert not sent
     args.summary = "finished"
     assert cli._cmd_spawn(args) == cli.REFUSED
@@ -9017,3 +9023,110 @@ def test_stop_winning_after_persist_reports_no_delivery_problem(tmp_path, monkey
     monkeypatch.setattr(events, "deliver_once", race)
     assert not eph.notify(rec, persist_event=events.persist, comment=lambda *a: None,
                           card_of=cards, is_up=up, wake=lambda *a: pytest.fail("duplicate"))
+
+
+@pytest.mark.parametrize("case", ["idle", "busy", "reported", "stale", "helper", "duplicate", "daemon",
+                                  "release", "outside", "sandbox", "script", "script_env", "script_busy",
+                                  "script_split", "script_split_busy"])
+def test_local_codex_reminder(tmp_path, case):
+    """A real runtime child launches the hook through a wrapper while its sibling runs."""
+    import sys
+    from shantytown import codex_daemon, notify
+
+    rec = _rec(tmp_path, harness="codex", state=eph.LIVE, now=time.time())
+    name = rec["name"]
+    if case == "reported":
+        eph.record_result(tmp_path, name, "done", "finished", "report", time.time())
+    if case == "daemon":
+        directory = codex_daemon.runtime_home(name, tmp_path) / "app-server-daemon"
+        directory.mkdir(parents=True)
+        (directory / "daemon.pid").write_text("invalid")
+    (tmp_path / "config.toml").write_text('[mcp_servers.example]\ncommand="sleep"\nargs=["30"]\n')
+    runtime = tmp_path / "codex"
+    import shutil
+    if case in ("release", "outside", "sandbox"):
+        runtime = tmp_path / "releases" / "version" / "bin" / "codex"
+        runtime.parent.mkdir(parents=True)
+        (runtime.parent.parent / "lib").symlink_to(Path(sys.base_prefix) / "lib")
+        shutil.copy(sys.executable, runtime)
+        folder = tmp_path if case == "outside" else runtime.parent
+        child = "codex-linux-sandbox" if case == "sandbox" else "codex-code-mode-host"
+        shutil.copy(shutil.which("sh"), folder / child)
+    else:
+        runtime.symlink_to(sys.executable)
+    if case.startswith("script"):
+        server = tmp_path / "server"
+        interpreter = "/usr/bin/env sh" if case == "script_env" else "/bin/sh"
+        if case.startswith("script_split"):
+            interpreter = "/usr/bin/env -S sh -e"
+        server.write_text(f"#!{interpreter}\nread line\n")
+        server.chmod(0o700)
+        (tmp_path / "config.toml").write_text(f'[mcp_servers.example]\ncommand="{server}"\nargs=["private"]\n')
+    hook = tmp_path / "hook.py"
+    hook.write_text("""
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from shantytown import stop_event
+reg = SimpleNamespace(get=lambda _: SimpleNamespace(pane="job"))
+panes = SimpleNamespace(capture=lambda _: "ready")
+assert stop_event._send(reg, None, panes, sys.argv[1], Path.cwd()) == 0
+""")
+    program = """
+import os, subprocess, sys
+from pathlib import Path
+from shantytown import ephemeral, session_process
+root = Path.cwd()
+name, case, python = sys.argv[1:]
+rec = ephemeral.read(root, name)
+rec["session_process"] = session_process.read(os.getpid())
+if case == "stale":
+    rec["session_process"]["start"] += 1
+ephemeral.write(root, rec)
+children = []
+try:
+    if case.startswith("script"):
+        children.append(subprocess.Popen([root / "server", "private"], stdin=subprocess.PIPE))
+    if case in ("release", "outside", "sandbox"):
+        folder = root if case == "outside" else root / "releases" / "version" / "bin"
+        child = "codex-linux-sandbox" if case == "sandbox" else "codex-code-mode-host"
+        children.append(subprocess.Popen([folder / child, "-c", "read private"],
+                                         stdin=subprocess.PIPE, start_new_session=case == "release"))
+    if case in ("busy", "script_busy", "script_split_busy"):
+        children.append(subprocess.Popen(["sh", "-c", "read private\\n"],
+                                         stdin=subprocess.PIPE, start_new_session=True))
+    if case in ("helper", "duplicate"):
+        children.append(subprocess.Popen(["sleep", "30"]))
+    if case == "duplicate":
+        children.append(subprocess.Popen(["sleep", "30"]))
+    for _ in range(2 if case in ("idle", "helper", "release", "script", "script_env", "script_split") else 1):
+        subprocess.run(["sh", "-c", '"$1" hook.py "$2"; exit $?', "sh", python, name], check=True)
+finally:
+    for child in children:
+        child.terminate()
+        child.wait()
+"""
+    result = subprocess.run([runtime, "-c", program, name, case, sys.executable], cwd=tmp_path,
+                            env=dict(os.environ, XDG_RUNTIME_DIR=str(tmp_path), CODEX_HOME=str(tmp_path),
+                                     PYTHONPATH=str(Path(eph.__file__).resolve().parents[1])),
+                            capture_output=True, text=True, check=True, timeout=25)
+    if case in ("idle", "helper", "release", "script", "script_env", "script_split"):
+        assert json.loads(result.stdout)["decision"] == "block"
+        assert notify.unattended_shell_block("ready", "codex", agent=name, root=tmp_path)
+    else:
+        assert not result.stdout
+    if case in ("stale", "duplicate"):
+        assert len(result.stderr.splitlines()) == 1
+        assert ("stale or missing session" if case == "stale" else "ambiguous tool server") in result.stderr
+    elif case == "outside":
+        assert len(result.stderr.splitlines()) == 1
+        assert "codex-code-mode-host" in result.stderr
+        assert "private" not in result.stderr and str(tmp_path) not in result.stderr
+    elif case != "daemon":
+        assert not result.stderr
+
+
+def test_report_parser_retry(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        _st(tmp_path, "--report", "--summary")
+    assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)
