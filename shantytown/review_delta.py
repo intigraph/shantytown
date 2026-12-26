@@ -1,4 +1,5 @@
 """Two-tree review evidence from controller-bound commit objects."""
+import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ from . import ephemeral as eph, forge_lifecycle, pr_events, pr_preflight
 from .job_reads import bounded_output
 
 LIMIT = pr_preflight.DIFF_LIMIT
+PART_SIZE = 4000
 FETCH_LIMIT = 64 * 1024 * 1024
 
 
@@ -25,7 +27,8 @@ def fetch(directory, env, deadline, remote, missing):
     # Python in preexec_fn in a potentially threaded controller. Keep even
     # small transfers packed so loose objects cannot each use the allowance.
     setup = (
-        'import os, resource, signal, sys\n'
+        'import json
+import os, resource, signal, sys\n'
         'size = int(sys.argv[1])\n'
         'resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))\n'
         'signal.signal(signal.SIGXFSZ, signal.SIG_DFL)\n'
@@ -70,7 +73,7 @@ def earlier_heads(rec, root):
     return heads
 
 
-def compare(rec, info, old, new, *, root):
+def compare(rec, info, old, new, *, root, part=0):
     main = info['base'].get('sha')
     if info['base'].get('ref') != 'main' or not eph._SHA.fullmatch(main or ''):
         raise eph.Refused('PR main identity unproved')
@@ -84,7 +87,17 @@ def compare(rec, info, old, new, *, root):
     known_old = old in prior and prior[old][0] < cutoff
     try:
         with tempfile.TemporaryDirectory() as directory:
-            return render(rec, directory, old, new, main, known_old)
+            result = render(rec, directory, old, new, main, known_old)
+            if not part:
+                return result
+            count = (len(result) + PART_SIZE - 1) // PART_SIZE
+            if part > count:
+                raise eph.Refused(f'PR delta has only {count} parts')
+            start = (part - 1) * PART_SIZE
+            page = f'Part {part}/{count} (main {main})\n' + result[start:start + PART_SIZE]
+            if len(page.encode()) > LIMIT:
+                raise eph.Refused('forge diff exceeds read bound; response UNKNOWN')
+            return page
     except (OSError, UnicodeError, subprocess.SubprocessError, pr_preflight.Refused):
         raise eph.Refused('PR delta unavailable; response UNKNOWN') from None
 
@@ -137,14 +150,52 @@ def render(rec, directory, old, new, main, known_old):
     if new in common:
         raise eph.Refused('NEW is already in main; response UNKNOWN')
     options = ('--no-ext-diff', '--no-textconv', '--no-color')
+    def changed(left, right):
+        # Compare both sides of renames independently, including mode changes.
+        names = git('diff-tree', '-r', '--no-commit-id', '--no-renames', '--name-only',
+                    '-z', '--ignore-submodules=none', left, right, '--')
+        return set(names.split('\0')) - {''}
+
+    paths = changed(old, new)
+    omitted = paths.copy()
+    for base in common:
+        omitted.difference_update(changed(base, new))
+    kept = paths - omitted
+    note = ''
+    if omitted:
+        note = f'{len(omitted)} files omitted (content and mode match every main merge base).\n'
+        old_bases = git('merge-base', '--all', main, old, allow_exit_one=True)
+        restored = set()
+        if old_bases is None:
+            note += 'OLD has no common base with main. Omitted paths: '
+            restored = omitted
+        else:
+            for base in old_bases.splitlines():
+                restored.update(omitted & changed(base, old))
+            if restored:
+                note += 'OLD changed, now matches main: '
+        if restored:
+            note += ', '.join(map(json.dumps, sorted(restored))) + '\n'
+
+    def diff(*flags):
+        if not kept:
+            return ''
+        # Never interpret a repository filename as pathspec magic.
+        specs = [':(literal)' + name for name in sorted(kept)] if omitted else []
+        return git('diff', *options, '--ignore-submodules=none', *flags, old, new, '--', *specs)
+
+    incoming = (*common, '^' + old, '--')
+    total = git('rev-list', '--count', *incoming).strip()
     parts = [
-        ('Files', git('diff', *options, '--name-status', old, new, '--')),
-        ('Incoming main commits', git('log', '--format=%H %s', *common, '^' + old, '--')),
+        ('Files', diff('--name-status')),
+        ('Incoming main commits', f'{total} total (newest 20 at most)\n'
+         + git('log', '-20', '--format=%H %s', *incoming)),
         ('Merge resolutions', git('log', *options, '--merges', '--remerge-diff', '-p',
                                   '--format=%H %s', new, '^' + old, '^' + main, '--')),
-        ('Patch', git('diff', *options, old, new, '--')),
+        ('Patch', diff()),
     ]
-    result = f'{old}..{new}\n' + ''.join(f'\n## {title}\n{escape_controls(text)}' for title, text in parts)
+    result = f'{old}..{new}\n{note}' + ''.join(
+        f'\n## {title}\n{escape_controls(text)}' for title, text in parts)
     if len(result.encode()) > LIMIT:
         raise eph.Refused('forge diff exceeds read bound; response UNKNOWN')
     return result

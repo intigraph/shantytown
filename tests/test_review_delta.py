@@ -240,3 +240,105 @@ def test_main_advanced_past_new(review, tmp_path):
         ['git', 'rev-parse', 'main'], cwd=tmp_path, text=True).strip()
     with pytest.raises(eph.Refused, match='NEW is already in main.*UNKNOWN'):
         delta(review, old, new)
+
+
+def advance(review, tmp_path):
+    rec, info, *_ = review
+
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=tmp_path, text=True).strip()
+
+    info['base']['sha'] = git('rev-parse', 'main')
+    rec['head'] = info['head']['sha'] = git('rev-parse', 'HEAD')
+    return rec['head']
+
+
+def test_large_merge_keeps_repairs_and_merge_edits(review, tmp_path):
+    def git(*args):
+        subprocess.run(['git', *args], cwd=tmp_path, check=True)
+
+    git('switch', 'main')
+    for n in range(150):
+        (tmp_path / f'upstream-{n}').write_text('incoming only\n' * 200)
+    git('add', '.')
+    git('commit', '-qm', 'oldest incoming')
+    for n in range(21):
+        git('commit', '--allow-empty', '-qm', f'incoming number {n}')
+    git('switch', 'topic')
+    git('merge', '--no-commit', 'main')
+    (tmp_path / 'upstream-1').write_text('merge edit\n')
+    git('commit', '-qam', 'merge')
+    (tmp_path / 'added').write_text('small repair\n')
+    git('add', '.')
+    git('commit', '-qm', 'fix')
+    new = advance(review, tmp_path)
+    result = delta(review, review[3], new)
+    assert len(result) < 16000
+    assert '149 files omitted' in result and 'upstream-149' not in result
+    assert '22 total' in result and 'oldest incoming' not in result
+    assert result.count('incoming number') == 20 and 'incoming number 20' in result
+    patch = result.split('## Patch')[1]
+    assert '+merge edit' in patch and '+small repair' in patch
+
+
+def test_reverted_path_named_and_tree_changes_kept(review, tmp_path):
+    def git(*args):
+        subprocess.run(['git', *args], cwd=tmp_path, check=True)
+
+    git('switch', 'main')
+    for name in ('remove', 'before', 'mode', 'plain'):
+        (tmp_path / name).write_text(name + '\n')
+    git('add', '.')
+    git('commit', '-qm', 'incoming')
+    git('switch', 'topic')
+    git('merge', '-qm', 'sync', 'main')
+    old = advance(review, tmp_path)
+    git('restore', '--source=main', 'file')
+    git('rm', 'remove')
+    git('mv', 'before', 'after')
+    (tmp_path / 'mode').chmod(0o755)
+    git('commit', '-qam', 'repair')
+    result = delta(review, old, advance(review, tmp_path))
+    assert 'OLD changed, now matches main: "file"' in result
+    patch = result.split('## Patch')[1]
+    assert 'a/file' not in patch and 'deleted file mode' in patch
+    assert 'rename to after' in patch and 'new mode 100755' in patch
+
+
+def test_numbered_parts_preserve_evidence_and_head_checks(review, monkeypatch):
+    _, _, old, new, foreign = review
+    monkeypatch.setattr(review_delta, 'PART_SIZE', 120, raising=False)
+    full = delta(review, old, new)
+    count = (len(full) + 119) // 120
+    pieces = []
+    for n in range(1, count + 1):
+        header, piece = delta(review, old, new + f':{n}').split('\n', 1)
+        assert f'Part {n}/{count}' in header
+        pieces.append(piece)
+    assert ''.join(pieces) == full
+    with pytest.raises(eph.Refused, match='part'):
+        delta(review, old, new + f':{count + 1}')
+    with pytest.raises(eph.Refused, match='NEW'):
+        delta(review, old, foreign + ':1')
+
+
+def test_criss_cross_keeps_difference_from_either_base(review, tmp_path):
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=tmp_path, text=True).strip()
+
+    _, _, old, _, other = review
+    # Both tips merge the same siblings, choosing opposite resolutions.
+    main = git('commit-tree', old + '^{tree}', '-p', old, '-p', other, '-m', 'left')
+    new = git('commit-tree', other + '^{tree}', '-p', other, '-p', old, '-m', 'right')
+    git('branch', '-f', 'main', main)
+    git('reset', '--hard', new)
+    assert set(git('merge-base', '--all', main, new).splitlines()) == {old, other}
+    assert '+unrelated' in delta(review, old, advance(review, tmp_path)).split('## Patch')[1]
+
+
+def test_linear_repair(review):
+    _, _, _, new, _ = review
+    old = subprocess.check_output(['git', 'rev-parse', 'HEAD^'],
+                                  cwd=review[0]['workspace'], text=True).strip()
+    result = delta(review, old, new)
+    assert 'M\tfile' in result and '-resolved\n+repair' in result
