@@ -7110,7 +7110,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if choose_scratch:
                 from . import job_tmp
                 job_tmp.reserve(a.root, rec, policy)
-            eph.write(a.root, rec)
+            else:
+                eph.write(a.root, rec)
             expected_launch = json.loads(json.dumps(rec))
 
     if recruitment is not None:

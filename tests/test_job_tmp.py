@@ -14,7 +14,6 @@ def reserve(root, parent="", jobs=0, minimum=0, name="eph-task-aaaaaa"):
     rec = dict(name=name, job="task", harness="codex", workspace=str(root / name), state=eph.LAUNCHING)
     with eph.lock(root):
         job_tmp.reserve(root, rec, policy)
-        eph.write(root, rec)
     return rec
 
 
@@ -70,14 +69,15 @@ def test_two_slots_and_teardown(tmp_path, monkeypatch):
     assert Path(launch("d")["scratch_tmpdir"]).parent == parent
 
 
-def test_sandbox_roundtrip(tmp_path):
+def test_sandbox_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     parent = tmp_path / "disk"
     parent.mkdir(mode=0o700)
     rec = reserve(tmp_path, parent, "all")
     Path(rec["workspace"]).mkdir()
     home = tmp_path / "home"
     sandbox = eph.write_codex_job_sandbox(rec, home, unattended=False, cache_home=tmp_path)
-    args = eph.codex_daemon_sandbox_args(rec["name"], home)
+    args = eph.codex_daemon_sandbox_args(rec["name"], home, eph.read(tmp_path, rec["name"]))
     roots = json.loads(next(a.split("=", 1)[1] for a in args if a.startswith("sandbox_workspace_write.writable_roots=")))
     path = Path(rec["scratch_tmpdir"])
     assert str(path) in roots and str(parent) not in roots
@@ -85,7 +85,7 @@ def test_sandbox_roundtrip(tmp_path):
     assert eph.codex_job_tool_env(rec)["XDG_RUNTIME_DIR"] == str(eph.job_tmpdir(rec) / "run")
     sandbox.write_text(sandbox.read_text().replace(f"TMPDIR=\\\"{path}", f"TMPDIR=\\\"/other/{path.name}"))
     with pytest.raises(eph.Refused):
-        eph.codex_daemon_sandbox_args(rec["name"], home)
+        eph.codex_daemon_sandbox_args(rec["name"], home, eph.read(tmp_path, rec["name"]))
 
 
 @pytest.mark.parametrize("swap", ["link", "replacement", "mode"])
@@ -103,3 +103,66 @@ def test_uncertain_cleanup_keeps_files(tmp_path, swap):
     (path / "keep").touch()
     assert job_tmp.remove(rec).startswith("kept")
     assert (path / "keep").exists()
+
+
+def test_failed_identity_rolls_back(tmp_path, monkeypatch):
+    parent = tmp_path / "disk"
+    parent.mkdir(mode=0o700)
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise OSError("stat failed")
+        patch.setattr(job_tmp, "_identity", fail)
+        rec = reserve(tmp_path, parent, 1)
+    assert "stat failed" in rec["scratch_fallback"]
+    assert not list(parent.iterdir())
+    assert reserve(tmp_path, parent, 1, name="eph-task-bbbbbb")["scratch_identity"]
+
+
+def test_readonly_cache(tmp_path):
+    rec = reserve(tmp_path, tmp_path, "all")
+    path = Path(rec["scratch_tmpdir"])
+    cache = path / "cache"
+    cache.mkdir()
+    (cache / "module").touch()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").touch()
+    (cache / "link").symlink_to(outside)
+    outside.chmod(0o555)
+    cache.chmod(0o555)
+    try:
+        assert job_tmp.remove(rec) == "removed"
+        assert not path.exists()
+        assert outside.stat().st_mode & 0o777 == 0o555
+        assert (outside / "keep").exists()
+    finally:
+        outside.chmod(0o700)
+        if cache.exists():
+            cache.chmod(0o700)
+
+
+@pytest.mark.parametrize("event", ["disappears", "denied", "silent"])
+def test_verify_removal(tmp_path, monkeypatch, event):
+    rec = reserve(tmp_path, tmp_path, "all")
+    path = Path(rec["scratch_tmpdir"])
+    (path / "child").touch()
+    unlink = os.unlink
+
+    def remove_child(name, **kwargs):
+        if event == "denied":
+            raise PermissionError("busy cache")
+        unlink(name, **kwargs)
+        raise FileNotFoundError(name)
+
+    with monkeypatch.context() as patch:
+        if event == "silent":
+            patch.setattr(os, "rmdir", lambda *args, **kwargs: None)
+        else:
+            patch.setattr(os, "unlink", remove_child)
+        result = job_tmp.remove(rec)
+    if event != "disappears":
+        assert result.startswith("kept") and path.exists()
+        assert ("busy cache" if event == "denied" else "still exists") in result
+        result = job_tmp.remove(rec)
+    assert result == "removed" and not path.exists()
+    assert job_tmp.remove(rec) == "none"

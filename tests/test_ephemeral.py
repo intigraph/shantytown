@@ -9130,3 +9130,51 @@ def test_report_parser_retry(tmp_path, capsys):
     with pytest.raises(SystemExit):
         _st(tmp_path, "--report", "--summary")
     assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)
+
+
+@pytest.mark.parametrize("failure", [None, "write", "provision"])
+def test_queued_codex_scratch(codex_store, monkeypatch, tmp_path, failure):
+    root, _, launched, _, _ = codex_store
+    disk = tmp_path / "disk"
+    disk.mkdir(mode=0o700)
+    config = root / "shantytown.toml"
+    config.write_text(config.read_text().replace(
+        "[ephemeral]", f'[ephemeral]\nscratch_parent = "{disk}"\nscratch_jobs = 1'))
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    assert _st(root, "--pool", "pause") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert len(eph.tickets(root)) == 1 and not launched
+    assert _st(root, "--pool", "resume") == cli.OK
+    seen = []
+    write = eph.write
+    sandbox = eph.write_codex_job_sandbox
+
+    def persist(root, rec, **kwargs):
+        if failure == "write" and rec.get("scratch_identity") and not seen:
+            seen.append(rec["scratch_tmpdir"])
+            raise OSError("ledger unavailable")
+        return write(root, rec, **kwargs)
+
+    def provision(rec, *args, **kwargs):
+        seen.append(eph.read(root, rec["name"])["scratch_tmpdir"])
+        if failure == "provision":
+            raise OSError("sandbox unavailable")
+        return sandbox(rec, *args, **kwargs)
+
+    monkeypatch.setattr(eph, "write", persist)
+    monkeypatch.setattr(eph, "write_codex_job_sandbox", provision)
+    _st(root, "--drain")
+    assert len(seen) == 1 and Path(seen[0]).parent == disk
+    if failure:
+        assert not launched and not eph.live(root) and not list(disk.iterdir())
+        return
+    (rec,) = eph.live(root)
+    assert launched and rec["state"] == eph.LIVE and rec["scratch_tmpdir"] == seen[0]
+    sandbox_file = Path(rec["codex_sandbox"])
+    assert f'shell_environment_policy.set.TMPDIR="{seen[0]}"' in json.loads(sandbox_file.read_text())["args"]
+    eph.codex_daemon_sandbox_args(rec["name"], sandbox_file.parent, rec)
+    sandbox_file.write_text(sandbox_file.read_text().replace(str(disk), "/other"))
+    with pytest.raises(eph.Refused):
+        eph.codex_daemon_sandbox_args(rec["name"], sandbox_file.parent, rec)

@@ -4816,7 +4816,7 @@ def codex_job_build_args() -> list:
     return args
 
 
-def codex_daemon_sandbox_args(name: str, home: Path) -> list:
+def codex_daemon_sandbox_args(name: str, home: Path, job_record=None) -> list:
     """The job's build defaults and recorded overrides; [] for other cards.
 
     Only an ephemeral card reads the file, and only the declared tool keys pass:
@@ -4836,10 +4836,14 @@ def codex_daemon_sandbox_args(name: str, home: Path) -> list:
         raise Refused(f"{path} is unreadable; refusing to guess the job sandbox") from None
     from . import job_tmp
     args = data.get("args") if isinstance(data, dict) else None
-    if (data.get("name") != name or not isinstance(args, list) or len(args) % 2
+    if job_record and job_record.get("scratch_identity"):
+        if (job_record.get("name") != name or not isinstance(args, list)
+                or args != codex_job_sandbox(job_record, unattended=False)):
+            raise Refused(f"{path} differs from the recorded job sandbox")
+    if (not isinstance(data, dict) or data.get("name") != name or not isinstance(args, list) or len(args) % 2
             or any(args[i] != "-c" or not isinstance(args[i + 1], str)
                    or not (_SANDBOX_ARG.fullmatch(args[i + 1]) or _no_push_arg(args[i + 1])
-                           or job_tmp.sandbox_arg(args[i + 1], args, JOB_TMP_PARENT))
+                           or job_tmp.sandbox_arg(args[i + 1], args, job_record))
                    for i in range(0, len(args), 2))):
         raise Refused(f"{path} is not an st job sandbox; refusing to launch with it")
     return build_args + args
