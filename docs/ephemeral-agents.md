@@ -2740,7 +2740,9 @@ Once the job ends and its result event is delivered, the tend pass records
 remaining session folders and any leftover job TMPDIR under `scratch_usage.folders`
 in the job record, even with cleanup off. Each entry gives the path and allocated
 bytes, with `over_500_mib` true above 500 MiB. An unreadable folder or a scan
-exceeding two seconds (five seconds per pass) gives `"unknown"` for bytes.
+exceeding two seconds gives `"unknown"` for bytes. If the five-second pass
+has less than two seconds left, st saves completed rows in `scratch_usage_progress`
+and resumes on the next pass. It writes `scratch_usage` once all scans finish.
 Measurement leaves the contents untouched.
 
 Claude Code gives each session a folder

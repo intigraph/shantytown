@@ -30,6 +30,7 @@ RETRY_S = 3600
 BATCH = 8
 BUDGET_S = 60
 GIT_S = 60
+USAGE_TIMEOUT_S = 2
 _SESSION = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -65,8 +66,6 @@ def folders(rec: dict, home: Path, root: Path) -> list[Path]:
 
 def _usage(folder: Path, timeout: float) -> dict:
     row = dict(path=str(folder), bytes="unknown")
-    if timeout <= 0:
-        return row
     try:
         # A partial total from an unreadable subtree can hide a large leftover.
         result = subprocess.run(["du", "-skx", str(folder)], check=True,
@@ -95,12 +94,33 @@ def observe(root, *, home=None, scratch=None) -> None:
         tmp = eph.job_tmpdir(rec)
         if tmp and not tmp.is_symlink() and tmp.is_dir():
             paths.append(tmp)
-        rows = [_usage(path, min(2, deadline - time.monotonic())) for path in paths]
+        previous = rec.get("scratch_usage_progress", [])
+        rows = previous.copy()
+        measured = {row["path"] for row in rows}
+        complete = True
+        for path in paths:
+            if str(path) in measured:
+                continue
+            # A short pass budget says nothing about the folder's readability.
+            if deadline - time.monotonic() < USAGE_TIMEOUT_S:
+                complete = False
+                break
+            rows.append(_usage(path, USAGE_TIMEOUT_S))
+        if not complete and rows == previous:
+            break
         with eph.lock(root):
             current = eph.read(root, rec["name"])
-            if current and current.get("state") == eph.DONE and "scratch_usage" not in current:
+            if (not current or current.get("state") != eph.DONE or "scratch_usage" in current
+                    or current.get("scratch_usage_progress", []) != previous):
+                continue
+            if complete:
+                current.pop("scratch_usage_progress", None)
                 current["scratch_usage"] = dict(at=time.time(), folders=rows)
-                eph.write(root, current)
+            else:
+                current["scratch_usage_progress"] = rows
+            eph.write(root, current)
+        if not complete:
+            break
 
 
 def live_folders(home: Path) -> set[str]:
