@@ -3536,6 +3536,7 @@ def _attended_rules(rec: dict) -> dict | None:
     allow = ["Read(./**)", f"Bash(gh pr view {target}:*)", f"Bash(gh pr checks {target}:*)"]
     if job == "review":
         allow.append(f"Bash(gh pr diff {target}:*)")
+        allow.extend(["Bash(st agent spawn --read pr-delta:*)", "Bash(st agent spawn --read pr-status)"])
     else:
         allow.append("Bash(st agent spawn --merge:*)")
     if _ITEM.fullmatch(str(rec.get("item") or "")):
@@ -3606,6 +3607,8 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
                      "decision=\"allow\", justification=\"st job: declare its own session task\")")
     if rec.get("forge") == "forgejo" and rec.get("job") == "review":
         lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read"], decision="allow", justification="st job: bound forge PR reads")')
+    elif rec.get("job") == "review":
+        lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read", ["pr-delta", "pr-status"]], decision="allow", justification="st job: bound PR comparison and checks")')
     if not report_only and rec.get("forge") != "forgejo":
         lines.append(f"prefix_rule(pattern=[\"gh\", \"pr\", {q(reads)}, {q(pr)}, \"--repo\", {q(repo)}], "
                      "decision=\"allow\", justification=\"st job: read its own PR\")")
@@ -5256,6 +5259,13 @@ Never push, merge or edit the branch. Report with --head <reviewed-sha> and --ve
 The controller posts the verdict. Landing uses the native forge helper, which independently verifies readiness."""
     if rec["job"] == "review":
         from . import review_scope
+        if attended_review(rec):
+            job_prompt += """
+For a repaired pull request, use st agent spawn --read pr-delta --read-id <OLD_SHA>..<NEW_SHA>
+with full commit IDs. Inspect the files, patch, incoming main commits and merge resolutions.
+Use st agent spawn --read pr-status to check the hold label. A red hold-gate alone while held
+and checks still running are no reason for BLOCKED. Report them and give a review verdict.
+Other failures still count. Never lift a hold."""
         fields["scope_brief"] = review_scope.prompt(rec)
         fields["boundary_read"] = _boundary_read(rec)
         job_prompt += "\n\n" + _STACK_BOUNDARY_REVIEW + "{scope_brief}"

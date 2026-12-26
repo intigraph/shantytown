@@ -14,7 +14,7 @@ CI_RETRY_DELAYS = (1, 3)
 CI_STDERR_BYTES = 2048
 CI_SUCCESS_JOB_LIMIT = 50
 
-KINDS = ('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log', 'pr-diff', 'pr-commits', 'pr-status')
+KINDS = ('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log', 'pr-diff', 'pr-commits', 'pr-status', 'pr-delta')
 
 
 def get(path):
@@ -69,7 +69,9 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
     """Bind every request to fresh forge evidence, including the CI job's run."""
     import json
     event = main_red_binding(rec)
-    if (not rec or not (eph.source_job(rec) or rec.get('forge') == 'forgejo' and eph.attended_review(rec)) or rec.get('uid_binding')
+    review_read = rec and eph.attended_review(rec) and (
+        rec.get('forge') == 'forgejo' or kind in ('pr-delta', 'pr-status'))
+    if (not rec or not (eph.source_job(rec) or review_read) or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', str(rec.get('repo', '')))
             or not (event or type(rec.get('pr')) is int and rec['pr'] >= 1)):
@@ -85,6 +87,9 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
         if not eph._SHA.fullmatch(identifier or ''):
             raise eph.Refused(f'{kind} requires a full main-red head SHA' if event else
                               f'{kind} requires a full PR head SHA')
+    elif kind == 'pr-delta':
+        if not re.fullmatch(r'[0-9a-f]{40}\.\.[0-9a-f]{40}', identifier or ''):
+            raise eph.Refused('pr-delta requires full OLD_SHA..NEW_SHA')
     elif identifier is not None:
         raise eph.Refused('this read takes no identifier')
     if rec.get('forge', 'github') == 'forgejo':
@@ -147,12 +152,14 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
                         pr_branch=head.get('ref') if not event else None)
     if kind == 'pr':
         return body
-    if kind in ('pr-diff', 'pr-commits', 'pr-status'):
+    if kind == 'pr-delta':
+        from .review_delta import compare
+        return compare(rec, info, *identifier.split('..'), root=root)
+    if kind == 'pr-status':
+        return pr_status(rec, info, request, counted)
+    if kind in ('pr-diff', 'pr-commits'):
         if rec.get('forge') != 'forgejo':
             raise eph.Refused('native PR evidence requires a self-hosted forge job')
-        if kind == 'pr-status':
-            from .forge_lifecycle import commit_status
-            return json.dumps(commit_status(repo, head['sha'], counted))
         path = {'pr-diff': f'{prefix}/pulls/{pr}.diff',
                 'pr-commits': f'{prefix}/pulls/{pr}/commits?limit=100'}[kind]
         return request(path)
@@ -198,6 +205,31 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
                 'review-comments': f'{prefix}/pulls/{pr}/comments',
                 'reviews': f'{prefix}/pulls/{pr}/reviews'}[kind]
     return request(path)
+
+
+def pr_status(rec, info, request, counted):
+    import json
+    from .forge_lifecycle import commit_status
+    repo, sha = rec['repo'], info['head']['sha']
+    if rec.get('forge') == 'forgejo':
+        status = commit_status(repo, sha, counted)
+        checks = [(row['context'], row['status']) for row in status['statuses']]
+    else:
+        path = f'repos/{repo}/commits/{sha}/check-runs?per_page=100'
+        body = json.loads((bounded_get if request is get else request)(path))
+        rows = body.get('check_runs') if isinstance(body, dict) else None
+        if (not isinstance(rows, list) or len(rows) != body.get('total_count')
+                or any(not isinstance(row, dict) or row.get('head_sha') != sha for row in rows)):
+            raise eph.Refused('incomplete or unbound PR checks')
+        status = dict(sha=sha, check_runs=[
+            {k: row.get(k) for k in ('name', 'status', 'conclusion')} for row in rows])
+        checks = [(row['name'], row['conclusion']) for row in status['check_runs']]
+    held = any(label.get('name') == 'hold' for label in info.get('labels') or [])
+    status['held'] = held
+    if held and any(name == 'hold-gate' and state == 'failure' for name, state in checks):
+        status['hold_gate_note'] = ('The hold label keeps hold-gate red to prevent merging. '
+                                    'This alone does not block a review verdict.')
+    return json.dumps(status)
 
 
 def forge_review_comments(prefix, pr, request):
@@ -530,6 +562,8 @@ def classify_runs(runs):
 
 
 def metadata_fields(path):
+    if '/check-runs?' in path:
+        return 'check_runs', ('head_sha', 'name', 'status', 'conclusion')
     if '/actions/runs?' in path:
         return 'workflow_runs', ('id', 'head_sha', 'repository', 'head_repository',
                                  'pull_requests', 'event', 'head_branch', 'status', 'conclusion',
@@ -606,9 +640,6 @@ def bounded_get(path):
 
 def _bounded_attempt(path, deadline, kind):
     """Drain both pipes without letting diagnostics block stdout or grow memory."""
-    import os
-    import selectors
-    import time
     argv = ['gh', 'api', '--method', 'GET', path]
     key, fields = metadata_fields(path)
     if key:
@@ -620,11 +651,18 @@ def _bounded_attempt(path, deadline, kind):
             selected = selected.replace('pull_requests', 'pull_requests: [.pull_requests[] | {number}]')
         projection = '{total_count, ' + key + ': [.' + key + '[] | {' + selected + '}]}'
         argv.extend(['--jq', projection])
+    return bounded_output(argv, deadline, f'CI discovery {kind}', CI_REQUEST_BYTES)
+
+
+def bounded_output(argv, deadline, operation, limit, **options):
+    import os
+    import selectors
+    import time
     try:
-        child = subprocess.Popen(argv,
+        child = subprocess.Popen(argv, **options,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError:
-        raise eph.Refused(f'CI discovery {kind} transport unavailable; response UNKNOWN') from None
+        raise eph.Refused(f'{operation} transport unavailable; response UNKNOWN') from None
     data, diagnostic = bytearray(), bytearray()
     try:
         with selectors.DefaultSelector() as selector:
@@ -633,29 +671,29 @@ def _bounded_attempt(path, deadline, kind):
             while selector.get_map():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+                    raise subprocess.TimeoutExpired(argv[0], CI_REQUEST_SECONDS)
                 events = selector.select(remaining)
                 if not events:
-                    raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+                    raise subprocess.TimeoutExpired(argv[0], CI_REQUEST_SECONDS)
                 for key, _ in events:
                     part = os.read(key.fileobj.fileno(), 8192)
                     if not part:
                         selector.unregister(key.fileobj)
                     elif key.fileobj is child.stdout:
                         data.extend(part)
-                        if len(data) > CI_REQUEST_BYTES:
-                            raise eph.Refused(f'CI discovery {kind} transport byte bound exhausted; response UNKNOWN')
+                        if len(data) > limit:
+                            raise eph.Refused(f'{operation} transport byte bound exhausted; response UNKNOWN')
                     else:
                         diagnostic.extend(part[:max(0, CI_STDERR_BYTES - len(diagnostic))])
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+            raise subprocess.TimeoutExpired(argv[0], CI_REQUEST_SECONDS)
         code = child.wait(timeout=remaining)
         return code, data, ' '.join(diagnostic.decode('utf-8', errors='replace').split())
     except subprocess.TimeoutExpired:
-        raise eph.Refused(f'CI discovery {kind} transport deadline exhausted; response UNKNOWN') from None
+        raise eph.Refused(f'{operation} transport deadline exhausted; response UNKNOWN') from None
     except OSError:
-        raise eph.Refused(f'CI discovery {kind} transport failed (HTTP status UNKNOWN); response UNKNOWN') from None
+        raise eph.Refused(f'{operation} transport failed (HTTP status UNKNOWN); response UNKNOWN') from None
     finally:
         child.stdout.close()
         child.stderr.close()
