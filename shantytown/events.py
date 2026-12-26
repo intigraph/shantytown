@@ -48,6 +48,7 @@ therefore computed at DRAIN time, by the reader, against a live pane
 (stop_event._drain). Here we store only facts that are true when written.
 """
 from __future__ import annotations
+import fcntl
 import json
 import os
 import sys
@@ -321,14 +322,26 @@ class FilesEvents:
         # so a caller can look without consuming — the two halves must not be one
         # call, or "I looked" and "I took delivery" become the same act.
         mine = [ev for ev in self.pending(me) if accept is None or accept(ev)]
-        for ev in mine:
-            # BLOCK-ONCE: mark delivered NOW, so the next stop drains empty and
-            # the destination can idle instead of re-blocking every turn.
-            p = self.root / f"{ev.id}.json"
-            d = json.loads(p.read_text())
-            d["delivered"] = True
-            self._write_json(p, d)   # atomic — see persist()
-        return mine
+        return [ev for ev in mine if self.deliver_once(ev, lambda: True) is True]
+
+    def deliver_once(self, event: StopEvent, send):
+        """Serialize a live send with a stop drain of the same event.
+
+        Lock the pending inode and re-read the path after waiting. The atomic
+        replacement ends contention because the new inode is already delivered.
+        A crash before confirmation releases the lock with the fallback intact.
+        """
+        path = self.root / f"{event.id}.json"
+        with path.open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            data = json.loads(path.read_text())
+            if data.get("delivered") or data["to"] != event.to or data["frm"] != event.frm:
+                return False
+            confirmed = send()
+            if confirmed is True:
+                data["delivered"] = True
+                self._write_json(path, data)
+            return confirmed
 
 
 class NullEvents:

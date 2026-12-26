@@ -366,7 +366,7 @@ def _route(cards, up):
 
 def test_a_leads_job_result_goes_to_the_lead_not_the_administrator(tmp_path):
     """aegis-0dh5 replay: ellie spawned the job, sattler administers. The DONE
-    must reach ellie's events AND pane; sattler must not get it."""
+    must reach the lead once and leave a delivery receipt."""
     rec = _rec(tmp_path, spawned_by="ellie")
     eph.record_result(tmp_path, rec["name"], "done", "PR #9", "report", NOW)
     events = FilesEvents(tmp_path / "events")
@@ -376,8 +376,9 @@ def test_a_leads_job_result_goes_to_the_lead_not_the_administrator(tmp_path):
                           comment=lambda *a: None, card_of=card_of, is_up=is_up,
                           wake=lambda name, text: woke.append((name, text)) or True)
     assert problems == []
-    got = events.pending("ellie")
-    assert len(got) == 1 and "DONE" in got[0].detail and not got[0].rose
+    assert events.pending("ellie") == []
+    from shantytown.ephemeral_archive import result_event_delivered
+    assert result_event_delivered(tmp_path, rec["name"])
     assert events.pending("boss") == []
     assert len(woke) == 1 and woke[0][0] == "ellie" and "DONE" in woke[0][1] and "PR #9" not in woke[0][1]
 
@@ -469,7 +470,7 @@ def test_a_lead_still_hears_what_needs_its_decision(tmp_path, job, verdict, fiel
     """The routing must be able to say yes: a task's DONE or BLOCKED, the cap,
     and a refusal still reach the lead with its live wake."""
     problems, events, woke, _ = _lifecycle_notify(tmp_path, job, verdict, **fields)
-    assert len(events.pending("ellie")) == 1 and woke == ["ellie"]
+    assert events.pending("ellie") == [] and woke == ["ellie"]
     assert events.pending("boss") == []
 
 
@@ -521,8 +522,7 @@ def test_an_automation_job_result_goes_to_the_items_live_assignee(tmp_path):
                           comment=lambda *a: None, card_of=card_of, is_up=is_up,
                           wake=lambda n, t: woke.append(n) or True, assignee_of=assignee_of)
     assert problems == [] and asked == ["it-7"] and woke == ["owner"]
-    (ev,) = events.pending("owner")
-    assert not ev.rose
+    assert events.pending("owner") == []
     assert events.pending("boss") == []
 
 
@@ -598,7 +598,7 @@ def test_the_live_wake_never_carries_the_agents_summary(tmp_path):
                wake=lambda name, text: woke.append(text) or True)
     assert len(woke) == 1 and hostile not in woke[0]
     assert "DONE" in woke[0] and rec["item"] in woke[0]
-    assert hostile in events.pending("ellie")[0].detail
+    assert hostile in json.loads(next(events.root.glob("ev-*.json")).read_text())["detail"]
 
 
 def test_an_unverified_wake_is_not_called_undelivered(tmp_path):
@@ -627,7 +627,7 @@ def test_a_second_ending_never_types_the_wake_twice(tmp_path):
                    card_of=card_of, is_up=is_up,
                    wake=lambda name, text: woke.append(name) or True)
     assert woke == ["ellie"]
-    assert len(events.pending("ellie")) == 1
+    assert events.pending("ellie") == []
 
 
 class _WakePanes:
@@ -4193,9 +4193,9 @@ def test_account_capacity_queues_and_release_starts_priority_once(store, monkeyp
     eph.account_slot_released(root)
     assert [c.name for c in launched] == [eph.live(root)[0]['name']]
     assert eph.live(root)[0]['item'] == 'it-b'
-    assert len(notices) == 1 and 'started ' in notices[0][1]
+    assert not notices
     assert _st(root, '--drain') == cli.OK
-    assert len(notices) == 1 and len(launched) == 1
+    assert not notices and len(launched) == 1
 
 
 def test_the_suite_starts_no_real_queue_drain(store, monkeypatch):
@@ -8864,3 +8864,100 @@ def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatc
     assert cli._cmd_spawn(args) == cli.REFUSED
     assert sent == ["finished"]
     assert capsys.readouterr().err.strip() == "refused: protected job report unproved (OSError)"
+
+
+@pytest.mark.parametrize("answer", [True, False, None, 1, OSError()])
+def test_result_delivery_survives_restart_and_repeated_ending(tmp_path, answer):
+    from shantytown.stop_event import pending_for_stop
+
+    rec = _rec(tmp_path, spawned_by="requester")
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    sent = []
+
+    def wake(name, text):
+        sent.append(name)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    path = tmp_path / "events"
+    # A separate recipient's copy must survive a confirmed requester wake.
+    FilesEvents(path).persist("boss", rec["name"], eph.RESULT_REASON, False, item=rec["item"])
+    for _ in range(2):
+        eph.finish(tmp_path, rec["name"], "done", "result", "report", now=NOW,
+                   persist_event=FilesEvents(path).persist, comment=lambda *a: None,
+                   schedule_teardown=lambda n: None, card_of=cards, is_up=up, wake=wake)
+    assert sent == ["requester"]
+    for name, count in (("requester", int(answer is not True)), ("boss", 1)):
+        events = FilesEvents(path)
+        assert len(pending_for_stop(tmp_path, events, name, cards(name).role if cards(name)
+                                    else "administrator")) == count
+        assert len(events.drain(name)) == count
+        assert FilesEvents(path).drain(name) == []
+
+
+@pytest.mark.parametrize("verdict", ["done", "failed"])
+def test_paused_requester_waits_without_a_pane_or_escalates_failure(tmp_path, verdict):
+    (tmp_path / "shantytown.toml").write_text('[ephemeral]\npaused_agents = ["requester"]\n')
+    rec = _rec(tmp_path, spawned_by="requester")
+    worker = _Card("requester", "worker")
+    worker.reports_to = "supervisor"
+    cards, up = _route({"requester": worker, "supervisor": _Card("supervisor", "lead")},
+                       {"supervisor"})
+    sent, comments = [], []
+    path = tmp_path / "events"
+    eph.finish(tmp_path, rec["name"], verdict, "result", "report", now=NOW,
+               persist_event=FilesEvents(path).persist, comment=lambda *a: comments.append(a),
+               schedule_teardown=lambda n: None, card_of=cards, is_up=up,
+               wake=lambda name, text: sent.append(name) or True)
+    assert comments and eph.read(tmp_path, rec["name"])["result"]["verdict"] == verdict
+    assert sent == (["supervisor"] if verdict == "failed" else [])
+    assert len(FilesEvents(path).drain("requester")) == int(verdict == "done")
+    assert not FilesEvents(path).drain("requester")
+    assert not FilesEvents(path).drain("supervisor")
+
+
+def test_legacy_job_wakes_restore_start_and_stop(tmp_path, monkeypatch):
+    (tmp_path / "shantytown.toml").write_text('[ephemeral]\nlegacy_job_wakes = true\n')
+    sent = []
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    def wake(name, text):
+        sent.append(name)
+        return True
+    monkeypatch.setattr(cli, "_panes", lambda a: None)
+    monkeypatch.setattr(cli, "_spawn_result_route", lambda *a: (cards, up, wake))
+    cli._spawn_queue_notice(types.SimpleNamespace(root=tmp_path),
+                            dict(requester="requester", id="ticket", job="task"),
+                            "started job", started=True)
+    rec = _rec(tmp_path, spawned_by="requester")
+    events = FilesEvents(tmp_path / "events")
+    eph.finish(tmp_path, rec["name"], "done", "result", "report", now=NOW,
+               persist_event=events.persist, comment=lambda *a: None,
+               schedule_teardown=lambda n: None, card_of=cards, is_up=up, wake=wake)
+    assert sent == ["requester", "requester"]
+    assert len(events.drain("requester")) == 1
+
+
+def test_paused_lost_start_wakes_lead(tmp_path, monkeypatch):
+    (tmp_path / "shantytown.toml").write_text('[ephemeral]\npaused_agents = ["requester"]\n')
+    worker = _Card("requester", "worker")
+    worker.reports_to = "supervisor"
+    cards, up = _route({"requester": worker, "supervisor": _Card("supervisor", "lead")},
+                       {"supervisor"})
+    sent = []
+    monkeypatch.setattr(cli, "_panes", lambda a: None)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: lambda *args: None)
+    monkeypatch.setattr(cli, "_spawn_result_route",
+                        lambda *a: (cards, up, lambda name, text: sent.append(name)))
+    cli._spawn_queue_notice(types.SimpleNamespace(root=tmp_path),
+                            dict(requester="requester", id="ticket", job="task",
+                                 item="work", lost=True, reason="lost"), "dropped")
+    assert sent == ["supervisor"]
+
+
+@pytest.mark.parametrize("bad", ['paused_agents = "agent"', 'paused_agents = [1]',
+                                 'legacy_job_wakes = 1'])
+def test_refuse_invalid_job_wake_settings(tmp_path, bad):
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\n" + bad)
+    with pytest.raises(config.ConfigError):
+        config.load(tmp_path)
