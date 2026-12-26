@@ -4674,7 +4674,8 @@ def prompt(rec: dict) -> str:
                      "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")
     if rec.get("hold"):
         metadata += ("\nMERGE HOLD: st sets the hold label on this job's pull request and reads it "
-                     "back before anything can arm a merge. You have no command for labels: do not try "
+                     "back before anything can arm a merge. A new one opens as a draft and stays "
+                     "one until a person lifts the hold. You have no command for labels: do not try "
                      "to set or remove one, and do not report it as missing. Never open the pull "
                      "request with `gh pr create`; it would open without the hold.")
     if rec.get("resume_branch"):
@@ -6900,6 +6901,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
+            held = (current.get('end_publication') or {}).get('hold') or {}
+            if verdict == 'done' and held.get('set') is False:
+                # First, so that a shortened summary still says why.
+                from . import pr_hold
+                verdict = 'blocked'
+                summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
         if current and not current.get("result"):
             group = current.get("bound_haul") or {}
             if (group.get("started") or group.get("start_pending")) and not group.get("ending"):

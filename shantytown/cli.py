@@ -2498,9 +2498,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "pushes the job branch only; without it a task job adopts the "
                          "item's unique open linked PR and says so")
     sp.add_argument("--hold", action="store_true",
-                    help="with --job task: st sets the hold label on the job's pull request and "
-                         "reads it back before a merge can be armed; if it cannot, the pull "
-                         "request stays a draft and the result says so")
+                    help="with --job task: the job's pull request opens as a draft with the hold "
+                         "label, read back; if the label fails, the result is BLOCKED. The same "
+                         "happens without the flag when the item or the brief says \"opens with "
+                         "hold\", or a changed file is in the repository's .github/hold-paths.txt")
     sp.add_argument("--read-only", action=argparse.BooleanOptionalAction, default=None,
                     help="with --job task and --summary: the job may only read and report; st refuses "
                          "its publication and work-item writes and publishes nothing when it ends. "
@@ -5458,6 +5459,20 @@ def _spawn_item_context(a, item) -> str:
         return ""
 
 
+def _spawn_asks_hold(a, group) -> bool:
+    """Whether this launch's item, a haul member or the brief asks for a held PR.
+
+    Read from the whole item: the text in the job's prompt is shortened."""
+    from .job_context import acceptance_field
+    from .pr_hold import asked
+    found = getattr(a, "_spawn_item_snapshot", None)
+    _, raw = getattr(a, "_spawn_item_shown", None) or (None, {})
+    rows = (group or {}).get("members") or []
+    return asked(getattr(a, "_task_brief", None), getattr(found, "title", None),
+                 getattr(found, "description", None), acceptance_field(raw),
+                 *(row.get(key) for row in rows for key in ("title", "description", "acceptance")))
+
+
 def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     """Only complete item/comment reads can establish a unique implicit PR."""
     from dataclasses import replace
@@ -7664,6 +7679,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise eph.Refused("grouped ready read UNKNOWN") from error
                 if not any(r["id"] == req.item and "bound_members" not in r for r in ready):
                     raise eph.Refused("item no longer independently ready")
+            if (req.job == "task" and not getattr(a, "hold", False) and not read_only
+                    and not getattr(a, "no_pr", False) and _spawn_asks_hold(a, group)):
+                if why := pr_hold.refusal(req.job, unattended=unattended):
+                    raise eph.Refused("the work item or the brief says \"opens with hold\": " + why)
+                a.hold = True
+                print("  hold: the work item or the brief says \"opens with hold\"")
             return context
 
         # Signed requests are rechecked byte-for-byte. Ordinary spawns pin

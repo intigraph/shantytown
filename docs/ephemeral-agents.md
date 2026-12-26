@@ -3900,8 +3900,19 @@ from that branch lands. See
 
 #### A pull request that must wait: `--hold`
 
-`--hold` on a task launch makes st set the label `hold` on the job's pull
-request. A brief that said "label hold" did not work: a job has no command for
+A new held pull request opens as a draft with the label `hold` and stays a draft:
+nothing can arm a merge on it. A person lifts the label and marks it ready. st
+holds the pull request of a task job when one of these is true:
+
+- The job was launched with `--hold`.
+- The work item (title, text or acceptance criteria), a member of its haul or
+  the `--summary` brief says "opens with hold". st reads this at launch.
+  Comments on the item are not read for it. With `--no-pr` or a read-only job
+  it has no effect.
+- The job changes a file that the repository lists in `.github/hold-paths.txt`.
+  See "The list of held paths" below.
+
+A brief that said "label hold" did not work: a job has no command for
 labels, so the pull request stood open and unheld until a person set the label.
 
 ```bash
@@ -3909,14 +3920,13 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
 ```
 
 - **New pull request.** No forge creates a pull request with a label in one
-  step, so st opens it as a draft, sets the label, reads it back, and only then
-  marks it ready. This applies to the job's DONE ending and to `st repo pr`.
+  step, so st opens it as a draft, sets the label, and reads the label and the
+  draft state back. This applies to the job's DONE ending and to `st repo pr`.
   CI that must run on the ready state needs the `ready_for_review` event.
 - **The label is not proven.** If the label call or the read-back fails, the
-  pull request stays a draft and the job's result says `HOLD LABEL NOT PROVEN`
-  with the reason. If the label is set but the draft cannot be made ready, it
-  stays a held draft and the result says that. A later job does not make either
-  draft ready; a person does.
+  pull request stays a draft. A DONE result is recorded as `blocked` and starts
+  with `BLOCKED: HOLD LABEL NOT PROVEN` and the reason. A later job does not
+  make the draft ready; a person does.
 - **Existing pull request** (`--pr`, or one the job adopted). st makes sure that
   the label is there before it pushes. On GitHub it also withdraws a merge that
   was already armed, because an armed merge does not read labels again. On
@@ -3935,8 +3945,8 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
 - The job gets no command to set or remove a label. Its prompt says that st does
   it.
 - If `st repo pr` runs under a job name that has no ledger record, st cannot tell
-  whether `--hold` was given. It says so and opens the pull request without the
-  label.
+  whether `--hold` was given. It says so, and only the list of held paths
+  decides.
 - The ledger keeps `hold: true`, `--list` shows `hold`, and a queued ticket, a
   requeued launch and a retry keep it. A new job for the same item does not
   inherit it: pass `--hold` again.
@@ -3945,6 +3955,23 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
   does not go through st.
 - On Forgejo the repository must define a label named `hold`; an organization
   label is not found, and the pull request then stays a draft.
+
+##### The list of held paths
+
+`.github/hold-paths.txt` names the files whose pull requests wait for a person:
+one pattern per line, with the rules of `.gitignore`, and `#` for comments.
+
+- st compares it with the changed files when a task job's pull request opens,
+  and again when the job pushes to a pull request on its own branch.
+  A rename counts for the old and the new name. A crew member's own `st repo pr`
+  is not affected.
+- st reads the list from the base branch. A pull request cannot take its own
+  files off the list, and the one that adds the list is not held by it.
+- A repository without the file has no path rule. A list that is there but has
+  no pattern or cannot be read, and changed files that cannot be read, hold the
+  pull request.
+- A repair job that pushes to somebody else's pull request does not add the
+  label by this rule.
 
 #### Task briefs and read-only jobs
 
