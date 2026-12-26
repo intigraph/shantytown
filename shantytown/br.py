@@ -426,7 +426,51 @@ def plate_reader(tracker: BrTracker, *, require_complete: bool = False, owners=N
     return read
 
 
-def _select_plate(tracker, agent, seen, failures, read_ready, warn):
+def resume_plate(tracker: BrTracker, agent: str, held: list) -> WorkItem | None:
+    """The item a context cycle may put back on the hook.
+
+    The plate answers "what does this agent hold", and in-hand work always wins.
+    A cycle asks "what may run now": resuming an in-hand item whose gate is not
+    due restarted work that was waiting for a person. Each in-hand item passed
+    over is appended to `held` as one line, so it stays visible to the agent.
+
+    Only the Seeds projection carries gates in its plate rows. Any other
+    transport keeps the strict plate answer rather than paying a read per item.
+    """
+    if not callable(getattr(tracker, "plate_rows", None)):
+        return plate_reader(tracker, require_complete=True)(agent)
+    answer = tracker.plate_rows(agent, readiness=True)
+    if not answer.complete:
+        raise RuntimeError(answer.note())
+    rows = answer.exact()
+
+    def read_ready():
+        if all("ready" in row for row in rows):
+            return {row["id"] for row in rows if row["ready"]}
+        return tracker.plate_ready_ids(agent).exact()
+
+    return _select_plate(tracker, agent, rows, [], read_ready, None, held=held)
+
+
+def _drop_held(mine, held):
+    """(rows no future gate holds, {id: why its gate state is UNKNOWN})."""
+    from . import seeds_gates
+    from .plate_capacity import future_gate
+    free, unknown = [], {}
+    for row in mine:
+        gate = None
+        try:
+            gate = future_gate(row)
+        except ValueError as error:
+            unknown[row.get("id")] = str(error)
+        if gate is None:
+            free.append(row)
+        elif row.get("status") in _PLATE_RANK:
+            held.append(f"{row['id']} stays open but is not resumed: {seeds_gates.describe(gate)}")
+    return free, unknown
+
+
+def _select_plate(tracker, agent, seen, failures, read_ready, warn, *, held=None):
     annotate = getattr(tracker, 'directive_rows', None)
     if callable(annotate):
         seen = annotate(seen)
@@ -443,6 +487,9 @@ def _select_plate(tracker, agent, seen, failures, read_ready, warn):
         and not is_ops_record(row) and not is_ask(row)   # aegis-8dda.1
         and not is_unworkable(row)   # the ROW: deferral is a FIELD on br (aegis-vyc3aa)
     ]
+    unknown = {}
+    if held is not None:
+        mine, unknown = _drop_held(mine, held)
     if not mine:
         return None
     # Readiness is read from the SAME tracker the rows came from, and a failure
@@ -462,6 +509,11 @@ def _select_plate(tracker, agent, seen, failures, read_ready, warn):
                                         created_at=row.get("created_at"),
                                         lane=row.get("lane"), directive=bool(row.get("directive_links"))))
     row = mine[0]
+    if row.get("id") in unknown:
+        # Neither "held" nor "free" is proven. Only a loser may be ignored.
+        reason = f"{row['id']} gate state UNKNOWN ({unknown[row['id']]})"
+        held.append(f"{reason}; read its exact gates before resuming it")
+        raise RuntimeError(reason)
     revision, tx = row.get("revision"), row.get("tx")
     item = WorkItem(id=row.get("id", ""), title=row.get("title", ""),
                     status=row.get("status", "open"),
@@ -471,7 +523,8 @@ def _select_plate(tracker, agent, seen, failures, read_ready, warn):
                     tx=tx if type(tx) is int and 0 <= tx < 2**64 else None)
     # Same rule as beads.plate: a blocked plate must name its blocker. One extra
     # read, only in the case that would otherwise burn a whole turn.
-    if is_blocked(row.get("status"), row.get("id", ""), ready_ids):
+    # A resume skips it: the dispatcher reads that item, and names it, anyway.
+    if held is None and is_blocked(row.get("status"), row.get("id", ""), ready_ids):
         item = name_the_blocker(tracker, item)
     return item
 

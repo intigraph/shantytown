@@ -69,7 +69,7 @@ STALE_AFTER_S = 24 * 60 * 60
 
 def compose(agent: str, checkpoint: str = "", checkpoint_bead: str = "",
             quipu_nodes=(), item: str = "", docs=(), suggested: str = "",
-            process_replaced=False) -> str:
+            process_replaced=False, held=()) -> str:
     """The brief itself. Pure text from facts the cycle already holds.
 
     ORDER IS THE POINT. The first line says what just happened, because a session
@@ -106,6 +106,8 @@ def compose(agent: str, checkpoint: str = "", checkpoint_bead: str = "",
     if item:
         pointers.append(f"  on your plate: {item} — it was re-dispatched to you "
                         f"as part of the cycle.")
+    for line in held[:5]:
+        pointers.append(f"  held: {line}")
     for node in quipu_nodes:
         pointers.append(f"  graph context: {node} — ask quipu about it before "
                         f"you re-derive anything.")

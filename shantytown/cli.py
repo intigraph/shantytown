@@ -502,10 +502,15 @@ def _tracker_rows(trk):
     return beads_mod.rows(trk)
 
 
-def _tracker_plate(trk, who, *, require_complete=False):
-    """Plate reader paired with ``trk`` for non-CLI call sites."""
-    from .br import BrTracker, plate as br_plate, plate_reader
+def _tracker_plate(trk, who, *, require_complete=False, held=None):
+    """Plate reader paired with ``trk`` for non-CLI call sites.
+
+    A ``held`` list asks for work a cycle may RESUME: gated work is passed over
+    and named in that list (see br.resume_plate)."""
+    from .br import BrTracker, plate as br_plate, plate_reader, resume_plate
     if isinstance(trk, BrTracker):
+        if held is not None:
+            return resume_plate(trk, who, held)
         if require_complete:
             return plate_reader(trk, require_complete=True)(who)
         return br_plate(trk, who)
@@ -20500,11 +20505,13 @@ def _write_resume_brief(a, card, agent_name: str, checkpoint: str) -> str:
     handoff would leave it degrading with its context full. Loud on stderr so the
     operator knows this one lands without a briefing.
     """
-    item = ""
+    item, held = "", []
     try:
         trk = _tracker(a)
-        held = _tracker_plate(trk, agent_name)
-        item = held.id if held is not None else ""
+        # The same selection the re-dispatch makes, or the brief would tell the
+        # fresh session to work an item the dispatch deliberately passed over.
+        plate = _tracker_plate(trk, agent_name, held=held)
+        item = plate.id if plate is not None else ""
     except Exception:  # noqa: BLE001 — the tracker is not on this critical path
         item = ""
     docs = []
@@ -20530,7 +20537,7 @@ def _write_resume_brief(a, card, agent_name: str, checkpoint: str) -> str:
         text = resume_brief_mod.compose(
             agent_name, checkpoint=checkpoint,
             checkpoint_bead=getattr(a, "checkpoint_bead", "") or "",
-            quipu_nodes=nodes, item=item, docs=docs, suggested=suggested,
+            quipu_nodes=nodes, item=item, docs=docs, suggested=suggested, held=held,
             process_replaced=bool(getattr(a, "no_in_place", False)))
         warnings = getattr(a, '_cycle_warnings', [])
         if warnings:
@@ -21093,22 +21100,23 @@ def _redispatch_after_cycle(a, agent_name: str, checkpoint_bead: str = "",
         cycle_advice.clear(a.root, agent_name)
     except OSError:
         pass
+    held: list[str] = []
     try:
         tracker = _tracker(a)
-        item = _tracker_plate(tracker, agent_name, require_complete=True)
+        item = _tracker_plate(tracker, agent_name, require_complete=True, held=held)
     except Exception as e:  # noqa: BLE001 — a tracker fault must not fail the cycle
         print(f"  note: {agent_name}'s plate UNKNOWN after cycle ({e}).",
               file=sys.stderr)
         item = None
     if item is None:
-        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes)
+        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes, held)
         return
     try:
         d = _wire(a)
     except Exception as e:  # noqa: BLE001 — no dispatch was attempted yet
         print(f"  note: cycle dispatcher unavailable for {agent_name}: {e}",
               file=sys.stderr)
-        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes)
+        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes, held)
         return
     try:
         # reassign=True: the item is ALREADY assigned to this agent — that is the
@@ -21118,7 +21126,7 @@ def _redispatch_after_cycle(a, agent_name: str, checkpoint_bead: str = "",
                            else " checkpoint is on the stop record.")
         d.go(item.id, agent_name, reassign=True,
              note="resumed after a context cycle — your" + checkpoint_note
-                  + "\n" + _cycle_anchor_summary(a, agent_name, item, card))
+                  + _held_note(held) + "\n" + _cycle_anchor_summary(a, agent_name, item, card))
         print(f"  re-dispatched {item.id} -> {agent_name}")
     except (DispatchedButUntracked, SendUnverified) as e:
         # Both exceptions happen AFTER sending. Never append a second kickoff
@@ -21130,7 +21138,7 @@ def _redispatch_after_cycle(a, agent_name: str, checkpoint_bead: str = "",
     except (TriageRefused, AlreadyAssigned, Blocked, Closed, HasOpenBlocker) as e:
         print(f"  note: {agent_name} is UP but {item.id} was not re-dispatched "
               f"({e}). Trying an anchor/resume kickoff.", file=sys.stderr)
-        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes)
+        _kickoff_after_cycle(a, agent_name, checkpoint_bead, card, panes, held)
     except Exception as e:  # noqa: BLE001
         # An arbitrary transport/audit failure can occur after sending. Without
         # a stage-specific verdict, a second prompt could duplicate the turn.
@@ -21138,8 +21146,14 @@ def _redispatch_after_cycle(a, agent_name: str, checkpoint_bead: str = "",
               "no duplicate kickoff attempted.", file=sys.stderr)
 
 
+def _held_note(held) -> str:
+    """Name the in-hand work a cycle did not resume, bounded for one prompt."""
+    lines = list(held[:5]) + ([f"and {len(held) - 5} more"] if len(held) > 5 else [])
+    return "".join(f"\nHELD: {line}" for line in lines)
+
+
 def _kickoff_after_cycle(a, agent_name: str, checkpoint_bead: str,
-                         card=None, panes=None) -> None:
+                         card=None, panes=None, held=()) -> None:
     """Start a fresh turn without guessing or mutating an unreadable plate."""
     import uuid
     marker = f"[resume-id:{uuid.uuid4().hex}]"
@@ -21150,6 +21164,7 @@ def _kickoff_after_cycle(a, agent_name: str, checkpoint_bead: str,
     if checkpoint_bead:
         text += (f" Checkpoint pointer: {checkpoint_bead}; confirm its current "
                  "status and assignment before resuming it.")
+    text += _held_note(held)
     try:
         # The fallback starts a new turn too. Admit it conservatively as a
         # lowest-priority status prompt, never borrowing a checkpoint's priority
