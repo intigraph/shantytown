@@ -1,5 +1,5 @@
 # Render with python3 scripts/publish_repository_share.py --render-query queries/repository-share-shantytown.rq
-PREFIX aegis: <${SHANTY_ONTO_NS}>
+PREFIX onto: <${SHANTY_ONTO_NS}>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX dct: <http://purl.org/dc/terms/>
@@ -11,7 +11,7 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 # into ROOT, so graph/group selectors cannot see it. Keep this predicate list
 # aligned with Bobbin's generate_chunk_turtle output: selecting every outgoing
 # edge also pulls private operational literals into a public release artifact.
-# Public entity identity (aegis-ro425e.18): the selection below reads the
+# Public entity identity: the selection below reads the
 # producer store's internal names unchanged; the outer CONSTRUCT republishes
 # every entity under https://w3id.org/intigraph/<repo>/id/. Former internal
 # names are not published, including owl:sameAs aliases (quipu #1254).
@@ -32,19 +32,19 @@ WHERE {
     )
     VALUES ?p {
       rdf:type rdfs:label
-      aegis:filePath aegis:repo aegis:language
-      aegis:inDocument aegis:chunkOrder aegis:nextChunk aegis:mentions
-      aegis:name aegis:definedIn aegis:symbolKind
-      aegis:heading aegis:headingDepth
+      onto:filePath onto:repo onto:language
+      onto:inDocument onto:chunkOrder onto:nextChunk onto:mentions
+      onto:name onto:definedIn onto:symbolKind
+      onto:heading onto:headingDepth
       rdfs:comment rdfs:seeAlso prov:wasDerivedFrom dct:modified dct:isReplacedBy
-      aegis:knowledgeKind aegis:interfaceKind aegis:publicName aegis:status
-      aegis:supersessionStatus aegis:startHereOrder aegis:glossaryTerm
-      aegis:reviewAfter aegis:maxAge aegis:depends_on aegis:sourceHash
+      onto:knowledgeKind onto:interfaceKind onto:publicName onto:status
+      onto:supersessionStatus onto:startHereOrder onto:glossaryTerm
+      onto:reviewAfter onto:maxAge onto:depends_on onto:sourceHash
     }
     # Bobbin emits weak mention names as strings. Quipu may additionally
     # resolve those names to IRIs under the same predicate in its local store;
     # those derived edges do not satisfy the shipped string-valued shape.
-    FILTER(?p != aegis:mentions || isLiteral(?o))
+    FILTER(?p != onto:mentions || isLiteral(?o))
   }
   UNION
   {
@@ -63,9 +63,9 @@ WHERE {
     # Only reviewed public rule IRIs and their label/regex/tier; a rule IRI that
     # also appears in the producer's private policy graph is left out entirely,
     # so a private regex can never ride along and the receiver fails closed.
-    ?s a aegis:InternalIdentifierPattern ; ?p ?o .
+    ?s a onto:InternalIdentifierPattern ; ?p ?o .
     FILTER(STRSTARTS(STR(?s), "https://quipu.dev/knowledge/publication-policy/"))
-    VALUES ?p { rdf:type rdfs:label aegis:regex aegis:enforcementTier }
+    VALUES ?p { rdf:type rdfs:label onto:regex onto:enforcementTier }
     FILTER NOT EXISTS {
       GRAPH <urn:quipu:private-release-policy> { ?s ?privatePredicate ?privateValue }
     }
@@ -73,15 +73,15 @@ WHERE {
   UNION
   {
     VALUES ?s {
-      aegis:repo_shantytown
+      onto:repo_shantytown
     }
     ?s ?p ?o .
   }
   # The crew instruction is operational evidence, not repository payload.
   # Carrying it without its private tracker/policy links fails receiver SHACL;
   # leave both the instruction and references to it in the producer store.
-  FILTER(?s != aegis:repo-embedded-knowledge-databases-directive-2026-09-03)
-  FILTER(?o != aegis:repo-embedded-knowledge-databases-directive-2026-09-03)
+  FILTER(?s != onto:repo-embedded-knowledge-databases-directive-2026-09-03)
+  FILTER(?o != onto:repo-embedded-knowledge-databases-directive-2026-09-03)
   # Versioned crew memory is internal source, including references attached to
   # otherwise public context nodes. Internal backups use a separate explicit scope.
   FILTER(!STRSTARTS(STR(?s), "urn:quipu:memory:"))

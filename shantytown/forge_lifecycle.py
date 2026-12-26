@@ -8,6 +8,7 @@ import subprocess
 import sys
 from urllib.parse import urlsplit
 
+from . import classifier_currency
 from . import ephemeral as eph
 from .pr_preflight import ForgejoAPI
 from .pr_events import LANDING_REFUSED, LANDING_UNKNOWN
@@ -106,8 +107,9 @@ def outstanding_change_request(repo, pr, head, request):
 
 
 class MergeHeld(eph.Refused):
-    """An operator hold stops this landing for now. It is never a settled
-    outcome: the caller offers the same landing again once the hold is lifted."""
+    """An operator hold, or a classifier not proved current, stops this landing
+    for now. It is never a settled outcome: the caller offers the same landing
+    again once the hold is lifted."""
 
     def __init__(self, reason, *, unreadable=False):
         super().__init__(reason)
@@ -277,7 +279,8 @@ def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=N
     never retried; an execute without a verified merge is read back and
     recorded, never retried. Infrastructure faults (no checkout, a failed
     fetch or classify) raise plain Refused and stay pending. An operator hold
-    raises MergeHeld at any step before the execute, and settles nothing.
+    raises MergeHeld at any step before the execute, and settles nothing. So
+    does a classifier that is not proved current, before it is asked.
     """
     author = landing_author(environ)
     request = request or api({'forge': 'forgejo'}, None)
@@ -287,6 +290,11 @@ def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=N
     checkout = _checkout(repo, checkout, request, info, run)
     record = Path(records) / f'{repo.replace("/", "__")}-{pr}-{head}.json'
     record.parent.mkdir(parents=True, exist_ok=True)
+    # A tier from an old classifier is no tier. Not a refusal either: that would
+    # expire the landing while the host waits for its refresh.
+    revision, currency = classifier_currency.read(_helper())
+    if revision is None:
+        raise MergeHeld(currency, unreadable=True)
     helper = [sys.executable, str(_helper())]
     classified = run([*helper, 'classify', '--forge', 'forgejo', '--repo', repo, '--pr', str(pr),
                       '--checkout', str(checkout), '--output', str(record), '--author', author],

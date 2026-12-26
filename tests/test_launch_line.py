@@ -110,19 +110,26 @@ def test_the_line_lets_the_most_urgent_launch_in_first(tmp_path):
     order, threads = [], []
 
     def go(entry):
-        with launch_line.turn(tmp_path, entry, time.monotonic() + 30):
+        with launch_line.turn(tmp_path, entry, time.monotonic() + 120):
             order.append(entry["id"])
 
-    with launch_line.turn(tmp_path, _entry(3, 0), time.monotonic() + 30):
+    # The wait for arrivals used to run out silently: in a serial whole-suite run
+    # q-4 was not in line yet when the front came free, q-3 took it, and the
+    # line's order was blamed for a slow arrival. Each waiter is now in line
+    # before the next starts, and one that never arrives fails as that.
+    with launch_line.turn(tmp_path, _entry(3, 0), time.monotonic() + 120):
         for entry in (_entry(2, 1), _entry(1, 2), _entry(1, 3, "5"), _entry(0, 4)):
             threads.append(threading.Thread(target=go, args=(entry,)))
             threads[-1].start()
-        until = time.monotonic() + 20
-        while len(launch_line.waiting(tmp_path)) < 5 and time.monotonic() < until:
-            time.sleep(0.02)
+            until = time.monotonic() + 60
+            while (entry["id"] not in [e["id"] for e in launch_line.waiting(tmp_path)]
+                   and time.monotonic() < until):
+                time.sleep(0.02)
+            assert entry["id"] in [e["id"] for e in launch_line.waiting(tmp_path)], \
+                f"{entry['id']} never got in line"
         assert order == []
     for t in threads:
-        t.join(30)
+        t.join(120)
     assert order == ["q-4", "q-3", "q-2", "q-1"]
     assert not list(launch_line.line_dir(tmp_path).glob("place-*"))
 
@@ -143,6 +150,90 @@ def test_a_killed_launcher_gives_up_its_place_and_the_front(tmp_path):
     os.waitpid(child, 0)
     with launch_line.turn(tmp_path, _entry(1, 2), time.monotonic() + 10):
         assert [e["id"] for e in launch_line.waiting(tmp_path)] == ["q-2"]
+
+
+@pytest.fixture
+def pause(monkeypatch):
+    """Run `then` between a launch's first look at the line and its try for the
+    front, where a slow launch used to miss a more urgent one that joined."""
+    def arm(then):
+        real, looks = launch_line.waiting, []
+
+        def waiting(root):
+            seen = real(root)
+            looks.append(1)
+            if len(looks) == 1:
+                then()
+            return seen
+        monkeypatch.setattr(launch_line, "waiting", waiting)
+    return arm
+
+
+def test_a_paused_launch_does_not_pass_a_more_urgent_one(tmp_path, pause):
+    order, urgent = [], _entry(0, 2)
+    place = launch_line._place(tmp_path, urgent)
+    pause(place.__enter__)
+
+    def say(ahead):
+        # The paused launch still waits here, so this proves the front is free.
+        assert ahead == 1
+        with launch_line.turn(tmp_path, urgent, time.monotonic() - 1):
+            order.append("q-2")
+        place.__exit__(None, None, None)
+
+    with launch_line.turn(tmp_path, _entry(1, 1), time.monotonic() + 30, say=say):
+        order.append("q-1")
+    assert order == ["q-2", "q-1"]
+
+
+def test_a_paused_launch_that_steps_back_keeps_its_time_limit(tmp_path, pause):
+    place = launch_line._place(tmp_path, _entry(0, 2))
+    pause(place.__enter__)
+    with pytest.raises(fg.AdmissionBusy, match=r"1 launch\(es\) still ahead; retry after"):
+        with launch_line.turn(tmp_path, _entry(1, 1), time.monotonic() - 1):
+            pytest.fail("passed a more urgent launch")
+    place.__exit__(None, None, None)
+
+
+@pytest.mark.parametrize("mine, other", [
+    (_entry(1, 1), _entry(1, 1)),       # the same key
+    (_entry(1, 1), {"id": "q-2"}),      # no priority or age to read
+    (_entry(1, 1), ["no ticket"]),
+    ({}, {}),                           # neither can be read
+])
+def test_a_paused_launch_steps_back_only_for_a_more_urgent_one(tmp_path, pause, mine, other):
+    # The limit has passed, so one step back would already be a refusal.
+    place = launch_line._place(tmp_path, other)
+    pause(place.__enter__)
+    with launch_line.turn(tmp_path, mine, time.monotonic() - 1):
+        pass
+    place.__exit__(None, None, None)
+
+
+def test_a_launcher_killed_after_it_joined_in_the_pause_gives_up_its_place(tmp_path, pause):
+    ready, tell = os.pipe()
+    children, said = [], []
+
+    def join():
+        children.append(os.fork())
+        if children[-1] == 0:                      # pragma: no cover - child
+            try:
+                with launch_line._place(tmp_path, _entry(0, 2)):
+                    os.write(tell, b"x")
+                    time.sleep(60)
+            finally:
+                os._exit(0)
+        os.read(ready, 1)
+
+    def say(ahead):
+        said.append(ahead)
+        os.kill(children[0], signal.SIGKILL)
+        os.waitpid(children[0], 0)
+
+    pause(join)
+    with launch_line.turn(tmp_path, _entry(1, 1), time.monotonic() + 10, say=say):
+        assert [e["id"] for e in launch_line.waiting(tmp_path)] == ["q-1"]
+    assert said == [1]
 
 
 def test_the_wait_fits_inside_the_launch_grace():

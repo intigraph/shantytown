@@ -1,4 +1,5 @@
 """Serial admission is driven by receipts, never by approval alone."""
+import base64
 import json
 from subprocess import CompletedProcess
 
@@ -137,17 +138,20 @@ def test_waiting_head_does_not_reenter_drain_without_manual_go(store, tmp_path, 
 
 
 @pytest.mark.parametrize('fault', ['clear', 'queued', 'armed', 'missing-arms', 'unserved', 'young', 'stale',
-                                 'ambiguous', 'moved', 'hold', 'partial', 'credential', 'restart', 'rounding', 'future'])
+                                 'ambiguous', 'moved', 'hold', 'partial', 'credential', 'restart', 'rounding', 'future',
+                                 'no-user'])
 def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
     if fault in ("armed", "missing-arms"):
         monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
     home = tmp_path
-    credential = home / '.config/aegis/pushgateway_password'
+    credential = home / '.config/example/pushgateway_password'
     credential.parent.mkdir(parents=True)
     credential.write_text('fixture-only' if fault != 'credential' else '')
     monkeypatch.setenv('QUIPU_SERVER', 'http://service.example')
     monkeypatch.setenv('SHANTY_SERIAL_METRICS_URL', 'http://metrics.example')
     monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE', str(credential))
+    if fault != 'no-user':
+        monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_USER', 'example-reader')
     monkeypatch.setenv('SHANTY_SERIAL_HOLD_FILE', str(home / '.local/state/quipu-merge-hold'))
     if fault == 'hold':
         hold = home / '.local/state/quipu-merge-hold'
@@ -161,6 +165,8 @@ def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
     reads = []
     metrics = []
     def get(url, **kw):
+        if kw.get('authorization'):
+            assert kw['authorization'] == 'Basic ' + base64.b64encode(b'example-reader:fixture-only').decode()
         if url.endswith('/metrics'):
             return dict(process_start_time_seconds=clock-100 if fault=='young' else clock-3000)
         if url.endswith('/version'):
@@ -181,7 +187,7 @@ def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
                 if fault == "armed" else []),
             mergeQueue=dict(entries=dict(nodes=nodes, totalCount=len(nodes),
             pageInfo=dict(hasNextPage=fault=='partial'))))))), '')
-    if fault in ('missing-arms', 'stale', 'ambiguous', 'moved', 'partial', 'credential', 'restart', 'future'):
+    if fault in ('missing-arms', 'stale', 'ambiguous', 'moved', 'partial', 'credential', 'restart', 'future', 'no-user'):
         with pytest.raises(ValueError):
             serial.machine_read(gh=gh, run=run, get=get, now=lambda: clock, home=home,
                                         witness=dict(git_sha=MERGE, since=clock-2500, start=clock-3000))
@@ -227,6 +233,7 @@ def test_recent_restart_hidden_by_previous_scrape_must_not_arm(tmp_path, monkeyp
     monkeypatch.setenv('QUIPU_SERVER','http://service.example')
     monkeypatch.setenv('SHANTY_SERIAL_METRICS_URL','http://metrics.example')
     monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE',str(password))
+    monkeypatch.setenv("ST_GOVERNOR_PUSHGATEWAY_USER", "example-reader")
     monkeypatch.setenv('SHANTY_SERIAL_HOLD_FILE',str(tmp_path/'no-hold'))
     def gh(path):
         if path.endswith('/commits/main'):return {'sha':merge}
@@ -271,6 +278,7 @@ def test_same_sha_restart_with_existing_witness_must_not_arm(tmp_path, monkeypat
     monkeypatch.setenv('QUIPU_SERVER','http://service.example')
     monkeypatch.setenv('SHANTY_SERIAL_METRICS_URL','http://metrics.example')
     monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE',str(password))
+    monkeypatch.setenv("ST_GOVERNOR_PUSHGATEWAY_USER", "example-reader")
     monkeypatch.setenv('SHANTY_SERIAL_HOLD_FILE',str(tmp_path/'no-hold'))
     def gh(path):
         if path.endswith('/commits/main'):return {'sha':merge}
@@ -477,6 +485,7 @@ def test_drain_machine_failure_is_bounded_and_retains_heads(tmp_path, monkeypatc
     monkeypatch.setenv("QUIPU_SERVER", "https://service.example")
     monkeypatch.setenv("SHANTY_SERIAL_METRICS_URL", "https://metrics.example")
     monkeypatch.setenv("ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE", "private-path")
+    monkeypatch.setenv("ST_GOVERNOR_PUSHGATEWAY_USER", "example-reader")
     if fault != "missing":
         monkeypatch.setenv("SHANTY_SERIAL_HOLD_FILE", str(tmp_path / "hold"))
     for pr in (7, 8):

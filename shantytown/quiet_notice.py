@@ -76,13 +76,15 @@ def metrics(root, *, now=None):
     pending = sum(count for count, _ in reasons.values())
     starts = [oldest for _, oldest in reasons.values() if oldest is not None]
     oldest = max(0, int(now - min(starts))) if starts else 0
-    lines = ['# TYPE aegis_quiet_time_notice_pending gauge',
-             f'aegis_quiet_time_notice_pending {pending}',
-             '# HELP aegis_quiet_time_notice_pending_oldest_seconds Age of the oldest undelivered quiet-time notice.',
-             '# TYPE aegis_quiet_time_notice_pending_oldest_seconds gauge',
-             f'aegis_quiet_time_notice_pending_oldest_seconds {oldest}',
-             '# TYPE aegis_quiet_time_notice_pending_by_reason gauge']
-    lines += [f'aegis_quiet_time_notice_pending_by_reason{{reason="{reason}"}} {count}'
+    from .deployment_values import metrics_prefix
+    p = metrics_prefix(root)
+    lines = [f'# TYPE {p}_quiet_time_notice_pending gauge',
+             f'{p}_quiet_time_notice_pending {pending}',
+             f'# HELP {p}_quiet_time_notice_pending_oldest_seconds Age of the oldest undelivered quiet-time notice.',
+             f'# TYPE {p}_quiet_time_notice_pending_oldest_seconds gauge',
+             f'{p}_quiet_time_notice_pending_oldest_seconds {oldest}',
+             f'# TYPE {p}_quiet_time_notice_pending_by_reason gauge']
+    lines += [f'{p}_quiet_time_notice_pending_by_reason{{reason="{reason}"}} {count}'
               for reason, (count, _) in sorted(reasons.items())]
     return '\n'.join(lines) + '\n'
 

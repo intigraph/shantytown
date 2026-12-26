@@ -73,14 +73,15 @@ st work                       the item and the board
                               unsigned observe-only job grants; see grants.md
 st agent                      one agent
   new <agent>                 create an agent from a card
-  spawn --pool <status|size N|config|pause|drain|resume>
-                              see and manage the ephemeral pool: runtime size, pause (spawns queue),
+  spawn --pool <status|size N|config|priority-slots N|config|pause|drain|resume>
+                              see and manage the ephemeral pool: runtime size, the slots only P0 may
+                              use, pause (spawns queue),
                               drain (spawns refused, live jobs finish), resume. docs/ephemeral-agents.md
   spawn --ephemeral --job apply --item <id> --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS
   spawn --run-apply  # inside an apply job only: its one recorded request, once
   spawn --clear-apply NAME --reason TEXT  # allow applies again on the group NAME left with an unknown outcome
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
-        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold] [--allow-root REASON]
+        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold [--hold-kind KIND --hold-reason SENTENCE --hold-until END]] [--allow-root REASON]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead
                               (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
@@ -89,13 +90,19 @@ st agent                      one agent
                               that the job end paths drain, routed by harness cap and --track
                               share. Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
+                              --priority 0 on an item that is not P0 needs --priority-reason TEXT
+                              when the pool has slots only for P0.
                               Jobs are denied sudo, su, doas and admin osascript in their harness
                               settings; --allow-root REASON (administrator only) lifts that.
-                              --list ends with whether this host gives jobs root (`sudo -n true`,
-                              probed once per host and again after a day).
+                              --reclaim REASON marks the job sent to free disk: one such job at a
+                              time may launch below [ephemeral] disk_floor_gb (docs/ephemeral-agents.md).
+                              --list and --pool status say when this host gives jobs root, or that
+                              it is UNKNOWN (`sudo -n true`, run by st at a launch, kept for a day).
+                              A job whose harness settings differ at --report from what st wrote
+                              ends failed, its item unfinished, the changed files named on it.
                               A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
-                              nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME
+                              nothing is queued or launched. --list (lost starts first) · --list --stranded [--json] · --stop NAME|TICKET · --retry NAME
                               · --startup-failures (unverified Codex launches, once each)
                               · --report (by the agent) · --reap (tend) · --drain
                               · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)
@@ -189,6 +196,7 @@ st repo                       a shared project repo
   push <repo> [agent] --branch <destination>  push wt/<agent> to EVERY remote; requires explicit destination
   context <query>             what code should I be looking at? (bobbin)
   pr <owner/repo> --bead <id>  advisory overlap inventory; --create opens ready unless --draft
+  pr <owner/repo> --renew-hold N [--forge github|forgejo] [--dry-run]  explain a held PR
 st ops                        the installation
   hygiene [paths ...] [--roots] [--json]  inspect repository coverage and unpushed work
   doctor [--install]          what's installed, stale, missing (out-of-box)
@@ -212,13 +220,11 @@ class (the refusal text with its numbers collapsed, so a count or a time in it
 does not notify on every drain); an expired refusal is not offered again. A failure whose only failed
 steps are PR-metadata steps (`Conventional squash title`) that the PR's
 current title now passes is settled `title-fixed-awaiting-event`: no job is
-rerun (a rerun replays the old title) and none is recruited. No lead is
-notified: the next edited/synchronize event re-runs CI, and nothing needs a
-decision. A title that still fails gets the usual
-repair. Every drain re-reads that head's latest runs: the title step runs
-first, so the tests behind it never ran, and a later run that fails outside
-metadata steps (or a title that fails again) reopens the event and recruits
-the usual repair once. A recheck the reads cannot prove leaves the settlement
+rerun (a rerun replays the old title) and none is recruited. The next edit or synchronization reruns the separate
+`pr-title` check. A title that still fails gets the usual repair. Every drain
+reads the latest runs for that head. The suite runs independently, so a
+failure outside the metadata steps (or a title that fails again) reopens
+the event and recruits the usual repair once. A recheck the reads cannot prove leaves the settlement
 standing and the drain reports UNKNOWN. A new head or changed failing set is eligible again. Old `ci-red` triage events in the stream
 cannot override the current check state. Age and conflict triage keep their
 separate discovery rules.
@@ -488,6 +494,17 @@ session opens small and knows where to look rather than opening large. It is
 delivered exactly once: a brief that survived its own delivery would be re-read
 at every later session start, telling an agent to resume work it finished two
 sessions ago.
+
+**What a cycle does not resume.** An in-hand item whose Seeds gate has a recheck
+date in the future is not put back on the hook. The cycle dispatches the next
+eligible item instead, and the brief and the prompt both name the held item, who
+holds it and until when. The item, its gate and its checkpoint are not changed.
+The brief names a provisional choice. Dispatch checks the plate again, so a
+checkpoint that becomes due between reads can resume instead. If the gate state of the
+item that would resume cannot be read, the cycle reports it as UNKNOWN and submits
+a status prompt, not a dispatch. The gates come from the plate read the cycle
+already makes; a board read through the `sd` command line does not carry them, and
+keeps the earlier behaviour.
 
 Before accepting a self-cycle, optional Jev advice checks the checkpoint's exact
 next step, landed versus local work, and decisions made. Configure
@@ -1154,8 +1171,10 @@ priority; no setting is added to crew panes or shell profiles.
   The counting test models two consumers at 60 stops/hour: previously 120 inbox
   observations/hour, now 60 watermark requests/hour on unchanged snapshots.
   This is a synthetic rate, not a production measurement. Durable sends retain
-  their single SDK send; named acknowledgments retain exact ownership reads plus
-  the SDK mark-read call. Their internal server call budgets are unchanged.
+  their single SDK send. Acknowledging a message that the same command listed from
+  the native page is one `sd msg ack`, which checks recipient and unread state in
+  that update. Any other named ID, or an `sd` without that verb, retains the exact
+  ownership read plus the SDK mark-read call.
   The status-bar `--count` TTL cache remains separate.
 - Codex haul continuation backoff is keyed by anchor and item revision. During
   backoff, a lightweight revision probe replaces full active-item hydration.
@@ -1200,6 +1219,32 @@ Review and task jobs use controller-bound
 `SHANTY_FORGEJO_URL`. Forgejo `ci-run` and `ci-log` reads bind run/task
 identities through repository-scoped head-SHA lookup, bounded task pagination and
 fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
+On GitHub and Forgejo, attended reviewers can run
+`st agent spawn --read pr-delta --read-id OLD_SHA..NEW_SHA` with two full
+commit IDs. The file list and OLD-to-NEW patch omit paths whose content and
+mode in NEW match every merge base of main and NEW. The controller counts
+these omissions and names paths OLD changed against its own main merge bases
+that now match main. If a repair undoes an incoming change so OLD and NEW
+match, Files and Patch show the merge-base-to-NEW difference under
+`incoming change taken back`. The controller reports the incoming commit count and newest 20
+commits, and shows merge resolutions independently of the path filter.
+If the terminal cuts the output, append `:1` to the read ID and read through
+the last numbered part, restarting if the displayed main SHA changes.
+Each part contains up to 16,000 characters plus a header. The controller
+checks the heads on every request and can reuse the completed comparison
+from a bounded cache while the job, commits and head evidence still match.
+The complete comparison still has a 4 MiB limit. NEW must
+be the current pinned head or a head verified by an earlier review of this PR.
+OLD must be its ancestor or an earlier verified head, even after a force push.
+If main already contains NEW, the comparison returns UNKNOWN because the
+current history cannot distinguish incoming commits from repairs. The controller
+escapes control characters except tabs and newlines and limits missing-object
+fetches to 64 MiB per file within the 60-second comparison deadline.
+Run `st agent spawn --read pr-status` on each review to record the pinned head
+for later comparisons. A red `hold-gate` while the PR carries `hold` and
+checks still running do not by themselves block a review verdict. Merge
+requirements still apply.
+
 Forgejo landing is synchronous through the installed native `pr-risk.py merge
 --forge forgejo --expected-head` helper after a successful, nonempty combined
 status. Shantytown runs the helper with its Python interpreter, so a
@@ -1233,11 +1278,15 @@ This local measurement excludes initialization and does not establish fleet-wide
 request rates or the one-hour acceptance target.
 
 
+A task launched with `--read-only` can inspect a red default branch or an item
+with a merged PR link without an override, including after a queue wait. A
+brief alone cannot select this mode. Omit `--pr` for a post-merge check.
+
 Ephemeral spawn readiness overrides accept a nonempty reason:
 `--despite-credential`, `--despite-publication`, `--despite-governor`,
 `--despite-red-base`, `--despite-landed` and `--despite-done`. `--despite-landed`
-allows a follow-up task after a no-change report, a merged PR or approval of the
-current PR head. `--despite-done` allows a task job on a still-open PR whose head
+allows a follow-up task after a no-change report, a report that left only a pushed
+branch, a merged PR or approval of the current PR head. `--despite-done` allows a task job on a still-open PR whose head
 is the one the item's latest task report called done. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
 for the checked declarations, UNKNOWN results, retained boundaries and ledger
 attribution. An override changes readiness admission, not the job's authority.

@@ -62,6 +62,7 @@ def test_a_delivered_day_old_finished_record_moves_and_stays_readable(root):
     ("result not delivered", dict(delivered=False)),
     ("result not delivered", dict(delivered=None)),
     ("not done", dict(state=eph.LIVE)),
+    ("hold comment pending", dict(end_publication={"hold": {"pending": {"body": "unverified"}}})),
     ("mini not retired", dict(mini="m1", mini_outcome={"phase": "held-unbound"})),
 ])
 def test_records_that_readers_may_still_need_stay_hot(root, why, extra):
@@ -364,3 +365,21 @@ def test_archive_skips_unsafe_before_batch_and_repairs_only_on_move(root, capsys
     assert bad.exists() and not old.exists()
     assert eph.record_path(root, "eph-review-old").stat().st_mode & 0o777 == 0o644
     assert bad.name in capsys.readouterr().err
+
+
+def test_disabled_backlog_preserves_recent_listing_and_five_job_histories(root):
+    for i in range(5):
+        _job(root, f"eph-review-old{i}", ticket=f"ticket-{i}",
+             terminal_reconciliation={"state": "pending"})
+        _job(root, f"eph-review-new{i}", ended=NOW - i)
+
+    def listing():
+        return eph.render(eph.listing(root, eph.records(root)), NOW)
+
+    def history():
+        return {r["name"]: r for r in eph.records(root, include_archive=True)}
+
+    before, shown = history(), listing()
+    assert arc.archive_pass(root, NOW) == ["ledger archive: moved 5 finished records"]
+    assert listing() == shown
+    assert history() == before

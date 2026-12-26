@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from shantytown import job_launch as jobs
+from shantytown import ephemeral as eph, job_launch as jobs
 from shantytown.actor_identity import IdentityError
 from shantytown.ephemeral import Request
 
@@ -197,6 +197,44 @@ def test_unbound_shared_or_partial_capability_refuses(capability, change):
     save(dict(spec, **change))
     with pytest.raises(IdentityError):
         jobs.load(spec['principal'])
+
+
+@pytest.mark.parametrize('harness, args', [
+    ('codex', ['--remote', 'unix:///example']),
+    ('codex', ['--remote=unix:///example']),
+    ('codex', ['remote-control', 'start']),
+    ('claude', ['--remote-control', 'example']),
+    ('claude', ['--remote-control=example']),
+    ('claude', ['--rc']),
+    ('claude', ['--rc=example']),
+    ('claude', ['--remote']),
+    ('claude', ['--remote=example']),
+    ('claude', ['remote-control']),
+    ('claude', ['rc']),
+    ('claude', ['bridge']),
+])
+def test_remote_job_manifest_refused_before_probe(capability, monkeypatch, harness, args):
+    import hashlib
+    spec, save, path = capability
+    save(dict(spec, harness=harness, argv=['/usr/bin/' + harness, *args]))
+    slots = jobs.BASE / "slots.json"
+    plan = json.loads(slots.read_text())
+    plan["slots"][spec["principal"]]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    slots.write_text(json.dumps(plan))
+    monkeypatch.setattr(jobs.subprocess, 'run', lambda *a, **kw: pytest.fail('started helper'))
+    with pytest.raises(IdentityError, match='Remote Control'):
+        jobs.select(Request('task', 'item-1', harness=harness),
+                    root=spec['controller_root'], harness=harness, used=set())
+
+
+@pytest.mark.parametrize('harness, switch', [('codex', '--remote'), ('claude', '--remote-control')])
+def test_local_job_manifest_preserves_prompt(capability, harness, switch):
+    spec, save, _ = capability
+    for args in ([], ['Explain --remote and --remote-control'], ['--', switch],
+                 ['--', 'remote-control'], [switch + '-example']):
+        argv = ['/usr/bin/' + harness, *args]
+        save(dict(spec, harness=harness, argv=argv))
+        assert jobs.load(spec['principal'])[0]['argv'] == argv
 
 
 @pytest.mark.parametrize('fault', ['used', 'wrong-request', 'wrong-controller', 'duplicate-uid',
@@ -966,3 +1004,37 @@ def test_renderer_slot_refuses_other_names(capability, name):
     with pytest.raises(IdentityError, match='invalid renderer slot reservation'):
         run()
     assert not output.exists()
+
+
+def test_renderer_refuses_a_plain_slot_name(capability):
+    # Its file is not one of the eph-* manifests, so the plan and the files differ.
+    *_, output, run = render_fixture(capability, 1, names=['raptor-3f9a1c'])
+    with pytest.raises(IdentityError, match='differ from reviewed inventory'):
+        run()
+    assert not output.exists()
+
+
+def test_a_plain_name_is_never_a_protected_slot(capability, monkeypatch):
+    """The reviewed slot plan names its jobs; the plain_names setting does not."""
+    import hashlib
+    spec, _, path = capability
+    assert [row['principal'] for row, _ in jobs.inventory()] == [spec['principal']]
+    plain = 'raptor-3f9a1c'
+    root = Path(spec['controller_root'])
+    card = SimpleNamespace(name=plain, dangerous=True, workspace=spec['workspace'], harness='codex')
+    # Without a slot, and with a binding copied from one, the launch refuses.
+    monkeypatch.setattr(eph, 'read', lambda *args: dict(name=plain, job='task'))
+    with pytest.raises(IdentityError, match='no protected launch binding'):
+        jobs.for_card(root, card)
+    binding = dict(uid=spec['uid'], sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    monkeypatch.setattr(eph, 'read', lambda *args: dict(name=plain, job='task', uid_binding=binding))
+    with pytest.raises(IdentityError, match='invalid registered job principal'):
+        jobs.for_card(root, card)
+    row = json.loads(path.read_text().replace(spec['principal'], plain))
+    with pytest.raises(IdentityError, match='invalid registered job principal'):
+        jobs.validate_manifest(row, plain)
+    plan = json.loads((jobs.BASE/'slots.json').read_text())
+    plan['slots'][plain] = dict(uid=51002, sha256='a' * 64)
+    (jobs.BASE/'slots.json').write_text(json.dumps(plan))
+    with pytest.raises(IdentityError, match='slot reservation'):
+        jobs.inventory()

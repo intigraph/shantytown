@@ -940,14 +940,14 @@ def test_drain_keeps_same_ticket_when_alternative_account_is_busy(store, monkeyp
     eph.enqueue(root, ticket)
     assert _st(root, "--drain") == cli.OK
     assert not launched and not eph.live(root)
-    # The refused launch started the clock; waiting for capacity never resets it.
+    # The refused launch never started an agent, so it leaves no clock running.
     held, = eph.tickets(root)
-    deadline = held["deadline"]
-    assert held == dict(ticket, recoveries=0, deadline=deadline)
+    assert held == dict(ticket, recoveries=0)
     monkeypatch.setattr(cli, "_account_launch_refusal", lambda a, card: "")
     assert _st(root, "--drain") == cli.OK
     assert [card.harness for card in launched] == ["claude"]
-    assert eph.live(root)[0]["deadline"] == deadline
+    rec, = eph.live(root)
+    assert rec["deadline"] > rec["spawned_at"] + 60
     assert not eph.tickets(root)
 
 

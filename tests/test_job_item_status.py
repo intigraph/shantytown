@@ -79,6 +79,9 @@ def run(root, board, *args, **kw):
 
 COMPLETES, WAITS = {"outcome": "completes"}, {"outcome": "waits-for-merge"}
 PUBLISHED = {"pr": 7, "end_publication": {"state": "published", "pr": 7, "head": "b" * 40}}
+CHECKPOINT = {"repo": "o/n", "branch": f"wt/{NAME}", "head": "b" * 40}
+BRANCH = {"state": "pushed", "branch": f"wt/{NAME}", "head": "b" * 40, "branch_only": True}
+NOT_MERGED = f"Not merged: branch wt/{NAME}, head {'b' * 40}, needs a pull request."
 
 
 # --- (a) the claim ------------------------------------------------------------
@@ -336,8 +339,19 @@ def test_no_statement_is_part_even_when_the_job_reports_done(tmp_path, board):
     (COMPLETES, PUBLISHED, "merged", "closed", "Completed"),
     (COMPLETES, {}, "blocked", "open", "Not finished: the job reported blocked"),
     (WAITS, {}, "done", "open", "Not finished: the job waits for a merge, but no pull request"),
-    (COMPLETES, {"end_publication": {"state": "pushed", "branch": "wt/x"}}, "done", "open",
-     "Not finished: the work is on branch wt/x"),
+    (WAITS, {"end_publication": BRANCH}, "done", "open", NOT_MERGED),
+    (COMPLETES, {"end_publication": BRANCH}, "merged", "open", NOT_MERGED),
+    # The newest push counts, also when the ending itself found nothing more to push.
+    (COMPLETES, {"end_publication": {"state": "no-work", "head": "a" * 40}, "branch_checkpoint": CHECKPOINT},
+     "done", "open", NOT_MERGED),
+    (COMPLETES, {"branch_checkpoint": CHECKPOINT}, "done", "open", NOT_MERGED),
+    (COMPLETES, {"end_publication": {"state": "unpublished", "reason": "Refused: remote SHA unverified"},
+                 "branch_checkpoint": CHECKPOINT}, "done", "open",
+     "Not finished: the job's last commits were not published: Refused: remote SHA unverified"),
+    (COMPLETES, {"end_publication": {"state": "some-later-state"}}, "done", "open",
+     "Not finished: the job's last commits were not published"),
+    (COMPLETES, {"publication_receipt_error": "origin unreadable"}, "done", "open",
+     "Not finished: what the job published is UNKNOWN, its receipt could not be verified: origin unreadable"),
     (WAITS, {"pr": 7, "end_publication": {"state": "local", "pr": 7}}, "done", "open",
      "Not finished: the job's last commits were not published"),
 ])
@@ -355,6 +369,226 @@ def test_a_statement_needs_what_is_missing_and_a_known_word():
                 ("part", "x" * 301)):
         with pytest.raises(eph.Refused):
             jis.statement(*bad)
+
+
+# --- the label of unfinished work ---------------------------------------------
+
+LABEL = "work-left"
+PARTLY = {"outcome": "part", "missing": "the second host"}
+OTHER = "eph-task-0000bb"
+
+
+@pytest.fixture
+def labelled(tmp_path, board):
+    (tmp_path / "shantytown.toml").write_text(f'[ephemeral]\npart_label = "{LABEL}"\n')
+    put(board, labels=["lane:x"])
+    return board
+
+
+def job(root, board, name=NAME, verdict="done", cause="report", **kw):
+    """One whole job on the item; returns the item's labels after it."""
+    launch(root, name=name)
+    assert attempt(root, board, name) == ""
+    end(root, verdict, cause, name=name, **kw)
+    assert attempt(root, board, name) == ""
+    return row(board).get("labels")
+
+
+def test_part_adds_the_label_in_the_one_settling_write(tmp_path, labelled, monkeypatch):
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    end(tmp_path, said=PARTLY)
+    writes, real = [], FilesTracker.update
+    monkeypatch.setattr(FilesTracker, "update", lambda self, i, **f: writes.append(f) or real(self, i, **f))
+    assert attempt(tmp_path, labelled) == ""
+    write, = writes
+    assert write["add_labels"] == [LABEL] and write["status"] == "open" and write["transition_comment"]
+    assert row(labelled)["labels"] == ["lane:x", LABEL]
+    assert last(labelled).splitlines()[0] == "Not finished: the second host"
+
+
+@pytest.mark.parametrize("said, extra, status", [
+    (WAITS, PUBLISHED, "in_review"),
+    (COMPLETES, {}, "closed"),
+])
+def test_a_later_job_that_finishes_takes_the_label_off(tmp_path, labelled, said, extra, status):
+    assert job(tmp_path, labelled, said=PARTLY) == ["lane:x", LABEL]
+    assert job(tmp_path, labelled, OTHER, said=said, **extra) == ["lane:x"]
+    assert row(labelled)["status"] == status
+
+
+@pytest.mark.parametrize("said, extra", [(WAITS, PUBLISHED), (COMPLETES, {})])
+def test_finished_job_removes_only_the_reserved_label_without_history(tmp_path, labelled, said, extra, monkeypatch):
+    labelled.update("it-1", labels=["manual-review", LABEL])
+    launch(tmp_path)
+    assert attempt(tmp_path, labelled) == ""
+    end(tmp_path, said=said, **extra)
+    reads, real = [], jis.read_row
+    monkeypatch.setattr(jis, "read_row", lambda *a: reads.append(a) or real(*a))
+    assert attempt(tmp_path, labelled) == ""
+    assert len(reads) == 2  # The usual revision read and write verification.
+    assert row(labelled)["labels"] == ["manual-review"]
+
+
+@pytest.mark.parametrize("said", [COMPLETES, WAITS])
+@pytest.mark.parametrize("guard", [None, "child", "hold"])
+def test_a_pushed_branch_keeps_the_label(tmp_path, labelled, said, guard):
+    labels = job(tmp_path, labelled, said=PARTLY)
+    assert labels == ["lane:x", LABEL]
+    if guard == "child":
+        put(labelled, "it-2", parent="it-1")
+    elif guard == "hold":
+        labels = [*labels, "hold"]
+        labelled.update("it-1", labels=labels)
+    assert job(tmp_path, labelled, OTHER, said=said, end_publication=BRANCH) == labels
+    assert row(labelled)["status"] == "open"
+    assert last(labelled).startswith(NOT_MERGED)
+    assert "its merge closes" not in last(labelled)
+
+
+def test_unreadable_config_does_not_prevent_settlement(tmp_path, board):
+    put(board)
+    (tmp_path / "shantytown.toml").mkdir()
+    assert not job(tmp_path, board, said=PARTLY)
+    assert row(board)["status"] == "open"
+    assert last(board).startswith("Not finished: the second host")
+
+
+def test_two_unfinished_jobs_keep_one_label_that_st_can_still_take_off(tmp_path, labelled):
+    job(tmp_path, labelled, said=PARTLY)
+    assert job(tmp_path, labelled, OTHER, said=PARTLY) == ["lane:x", LABEL]
+    assert job(tmp_path, labelled, "eph-task-0000cc", said=COMPLETES) == ["lane:x"]
+
+
+@pytest.mark.parametrize("verdict, cause, said", [
+    ("done", "report", None), ("blocked", "report", None), ("failed", "died", None),
+    # Not the job's word that something is missing, only a ledger that does not agree.
+    ("blocked", "report", COMPLETES), ("done", "report", WAITS),
+])
+def test_an_ending_without_the_word_part_changes_no_label(tmp_path, labelled, verdict, cause, said):
+    assert job(tmp_path, labelled, verdict=verdict, cause=cause, said=said) == ["lane:x"]
+    job(tmp_path, labelled, OTHER, said=PARTLY)
+    assert job(tmp_path, labelled, "eph-task-0000cc", verdict, cause, said=said) == ["lane:x", LABEL]
+
+
+def test_a_completes_that_may_not_close_keeps_the_label(tmp_path, labelled):
+    job(tmp_path, labelled, said=PARTLY)
+    put(labelled, "it-2", parent="it-1")
+    assert job(tmp_path, labelled, OTHER, said=COMPLETES) == ["lane:x", LABEL]
+    assert "1 open child item" in last(labelled)
+
+
+@pytest.mark.parametrize("stored", ["hold, lane:x", ["hold", "lane:x"]])
+def test_part_preserves_a_hold_that_blocks_later_completion(tmp_path, labelled, stored):
+    labelled.update("it-1", labels=stored)
+    expected = ["hold", "lane:x", LABEL]
+    assert job(tmp_path, labelled, said=PARTLY) == expected
+    assert job(tmp_path, labelled, OTHER, said=COMPLETES) == expected
+    assert row(labelled)["status"] == "open"
+    assert "on hold or blocked" in last(labelled)
+
+
+@pytest.mark.parametrize("said, extra", [(WAITS, PUBLISHED), (COMPLETES, {})])
+def test_a_separate_hold_still_blocks_settlement(tmp_path, labelled, said, extra):
+    labelled.update("it-1", labels=["hold", LABEL])
+    assert job(tmp_path, labelled, said=said, **extra) == ["hold", LABEL]
+    assert row(labelled)["status"] == "open"
+    assert "on hold or blocked" in last(labelled)
+
+
+def test_a_refused_label_write_changes_nothing_is_listed_and_retried(tmp_path, labelled, monkeypatch):
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    end(tmp_path, said=PARTLY)
+    real, before = FilesTracker.update, row(labelled)
+
+    def update(self, item_id, **fields):
+        if fields.get("add_labels"):
+            raise RuntimeError("label refused")
+        return real(self, item_id, **fields)
+
+    with monkeypatch.context() as refused:
+        refused.setattr(FilesTracker, "update", update)
+        assert "label refused" in attempt(tmp_path, labelled)
+    assert row(labelled) == before
+    shown = "\n".join(eph.render(eph.records(tmp_path), NOW + 200))
+    assert "item status of it-1 NOT written (final status): RuntimeError: label refused" in shown
+    assert jis.retry(tmp_path, lambda: labelled, now=NOW + 1000) == []
+    assert (row(labelled)["status"], row(labelled)["labels"]) == ("open", ["lane:x", LABEL])
+    assert "NOT written" not in "\n".join(eph.render(eph.records(tmp_path), NOW + 200))
+
+
+def test_a_label_write_without_an_answer_is_read_back_not_repeated(tmp_path, labelled, monkeypatch):
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    end(tmp_path, said=PARTLY)
+    real = FilesTracker.update
+
+    def update(self, item_id, **fields):
+        real(self, item_id, **fields)
+        raise subprocess.TimeoutExpired(["sd"], 15)
+
+    with monkeypatch.context() as lost:
+        lost.setattr(FilesTracker, "update", update)
+        assert "NOT written" in attempt(tmp_path, labelled)
+    landed = row(labelled)
+    assert attempt(tmp_path, labelled) == "" and row(labelled) == landed
+    assert len(landed["comments"]) == 1
+    assert landed["labels"] == ["lane:x", LABEL]
+    assert job(tmp_path, labelled, OTHER, said=WAITS, **PUBLISHED) == ["lane:x"]
+
+
+@pytest.mark.parametrize("toml", ["", '[ephemeral]\npart_label = ""\n'])
+def test_without_the_key_no_label_changes_and_the_comment_is_as_before(tmp_path, labelled, toml):
+    job(tmp_path, labelled, said=PARTLY)                    # while the key was set
+    (tmp_path / "shantytown.toml").write_text(toml)
+    assert job(tmp_path, labelled, OTHER, said=COMPLETES) == ["lane:x", LABEL]
+    put(labelled, "it-3")
+    launch(tmp_path, name="eph-task-0000cc", item="it-3")
+    attempt(tmp_path, labelled, "eph-task-0000cc")
+    end(tmp_path, name="eph-task-0000cc", said=PARTLY)
+    attempt(tmp_path, labelled, "eph-task-0000cc")
+    assert "labels" not in row(labelled, "it-3")
+    assert last(labelled, "it-3") == ("Not finished: the second host\n"
+                                      + jis.marker(eph.read(tmp_path, "eph-task-0000cc")))
+
+
+@pytest.mark.parametrize("said, extra", [(PARTLY, {}), (WAITS, {"pr": 7})])
+def test_an_item_without_the_jobs_claim_keeps_its_labels(tmp_path, labelled, said, extra):
+    job(tmp_path, labelled, OTHER, said=PARTLY)
+    if said is PARTLY:
+        labelled.update("it-1", labels=["lane:x"])
+    launch(tmp_path)
+    attempt(tmp_path, labelled)
+    labelled.update("it-1", assignee="lea")
+    unchanged(tmp_path, labelled, said=said, **extra)       # compares every other field
+
+
+def test_the_label_key_is_off_by_default_and_must_be_one_label(tmp_path):
+    def parse(table):
+        return config._ephemeral(tmp_path / "c.toml", table).part_label
+    assert parse({}) == "" and parse({"part_label": ""}) == "" and parse({"part_label": LABEL}) == LABEL
+    for bad in (1, None, "a,b", " a", "a\nb", "x" * 101):
+        with pytest.raises(config.ConfigError, match="part_label"):
+            parse({"part_label": bad})
+
+
+def test_seeds_sends_the_label_with_the_status_and_the_comment():
+    calls = []
+
+    class Fake(SdTracker):
+        def __init__(self):
+            self.quipu = None
+
+        def _bd_for(self, item, *args):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+    Fake().job_status("it-1", revision=3, comment="c", status="open", add_labels=["a"], remove_labels=["b"])
+    args, = calls
+    assert {"--status=open", "--if-revision=3", "--transition-comment=c",
+            "--add-label=a", "--remove-label=b"} <= set(args)
+    assert not any("labels" in arg for arg in args)
 
 
 # --- (c) never closed ---------------------------------------------------------
@@ -533,6 +767,88 @@ def test_an_ending_settles_the_item_before_the_teardown(tmp_path, board, monkeyp
     # The detached teardown kills the pane that runs this code.
     assert seen == ["closed"] and row(board)["assignee"] == "lea"
     assert "Evidence: st-" in last(board)
+
+
+def _source_job(root, board, monkeypatch, tmp_path, *, commit=True, **fields):
+    """A live --no-pr job in a real checkout; returns its head."""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(ws), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               *args], check=True, capture_output=True, text=True).stdout.strip()
+    ws = tmp_path / "checkout"
+    ws.mkdir()
+    git("init", "-q", "-b", f"wt/{NAME}")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    if commit:
+        (ws / "change.txt").write_text("finished\n")
+        git("add", "change.txt")
+        git("commit", "-qm", "fix(module): finish the change")
+    (root / "shantytown.toml").write_text("[ephemeral]\ntask_publish_first = true\n")
+    monkeypatch.setattr(cli, "_tracker", lambda a: board)
+    monkeypatch.setattr(cli, "_panes", lambda a: NullPanes())
+    monkeypatch.setattr(eph, "detached_teardown", lambda root, name: None)
+    launch(root, workspace=str(ws), worktree_base_sha=base, no_pr=True, **fields)
+    assert attempt(root, board) == ""
+    return git("rev-parse", "HEAD")
+
+
+def _report_completes(root):
+    cli._spawn_end(_args(root), NAME, "done", "before -> after", "report", detached=True, statement=COMPLETES)
+    return eph.read(root, NAME)["end_publication"]
+
+
+def _push_lands(monkeypatch):
+    from shantytown import task_checkpoint
+    monkeypatch.setattr(task_checkpoint, "push_branch", lambda rec, head, **k: {
+        "repo": rec["repo"], "branch": f"wt/{rec['name']}", "head": head,
+        "verified": True, "pr": None, "branch_only": True})
+
+
+def test_a_pushed_branch_stays_open_until_its_pull_request_is_merged(tmp_path, board, monkeypatch):
+    """Two items were closed by the word `completes` while their work was only on a branch."""
+    put(board)
+    head = _source_job(tmp_path, board, monkeypatch, tmp_path)
+    _push_lands(monkeypatch)
+    assert _report_completes(tmp_path)["branch_only"] is True
+    after = row(board)
+    assert after["status"] == "open" and not after.get("assignee")
+    first, how = last(board).splitlines()[:2]
+    assert first == f"Not merged: branch wt/{NAME}, head {head}, needs a pull request."
+    assert "sd update it-1 --status in_review --external-ref URL" in how
+
+    # Somebody opens the pull request; its squash merge has another head than the branch.
+    def ticks():
+        assert attempt(tmp_path, board) == ""
+        assert jis.retry(tmp_path, lambda: board, now=NOW * 2) == []
+    board.update("it-1", status="in_review", external_ref=PR)
+    waiting = row(board)
+    ticks()
+    assert row(board) == waiting
+    board.update("it-1", status="closed", close_reason=f"merged: {PR}")      # the merge consumer
+    closed = row(board)
+    ticks()
+    assert row(board) == closed
+
+
+def test_a_job_that_published_nothing_still_closes(tmp_path, board, monkeypatch):
+    put(board)
+    _source_job(tmp_path, board, monkeypatch, tmp_path, commit=False)
+    assert _report_completes(tmp_path)["state"] == "no-work"
+    assert row(board)["status"] == "closed"
+
+
+def test_a_failed_push_does_not_close(tmp_path, board, monkeypatch):
+    from shantytown import task_checkpoint
+    put(board)
+    _source_job(tmp_path, board, monkeypatch, tmp_path)
+
+    def push(*args, **kwargs):
+        raise eph.Refused("branch publication UNKNOWN; remote SHA unverified")
+    monkeypatch.setattr(task_checkpoint, "push_branch", push)
+    assert _report_completes(tmp_path)["state"] == "unpublished"
+    assert row(board)["status"] == "open"
+    assert last(board).startswith("Not finished: the job's last commits were not published: ")
+    assert "remote SHA unverified" in last(board).splitlines()[0]
 
 
 def test_the_result_is_routed_to_the_owner_behind_the_claim(tmp_path, board, monkeypatch):

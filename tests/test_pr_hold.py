@@ -2,34 +2,42 @@
 
 Every forge here is an in-memory fake; no test reaches a real one."""
 import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from shantytown import cli, ephemeral as eph, pr_auto_merge, pr_hold, pr_preflight
+from shantytown import hold_comment, cli, ephemeral as eph, pr_auto_merge, pr_hold, pr_preflight
 from shantytown import publication_text, review_hold, task_checkpoint, task_publication as pub
 from forge_fixtures import FORGEJO, GITHUB
-from test_ephemeral import _st, _task, _two_slots, store  # noqa: F401 - fixture
+from test_ephemeral import _rec, _st, _task, _two_slots, store  # noqa: F401 - fixture
 from test_review_changes_binding import HEAD, JOB, ReviewForge
 from test_task_checkpoint import git, source  # noqa: F401 - fixture
 from test_task_publication import repair  # noqa: F401 - fixture
 
 SUMMARY = "Finished the module change; focused tests pass."
 TITLE = "fix(module): finish the change"
+HOLD_LIST = (Path(__file__).resolve().parent.parent / pr_hold.LIST).read_text()
+#: The changed paths of the pull request that was armed before anybody read it.
+GUARD_CHANGE = ["shantytown/cli.py", "shantytown/provision.py", "shantytown/workspace_kit.py",
+                "tests/test_job_reprovision_skills.py"]
 
 
 class Forge:
     """One repository and at most one pull request, with every write in order.
 
     `faults`: label-call (refused), label-lost (applied, reply lost),
-    label-ignored (acknowledged, never shown), ready (refused), create-lost."""
+    label-ignored (acknowledged, never shown), create-lost."""
     base = "http://forge.example"
 
     def __init__(self, repo, branch, head, base_sha, *, forge="github", faults=(), exists=False):
         self.repo, self.branch, self.forge, self.faults = repo, branch, forge, set(faults)
         self.shas = {"main": base_sha, branch: head}
         self.log, self.pull = [], None
+        self.comments = []
+        self.events = []
         if exists:
             self._open(TITLE, False)
 
@@ -55,13 +63,23 @@ class Forge:
 
     def __call__(self, path, body=None, *, method=None, **_):
         tail = urlsplit(path).path.removeprefix(f"repos/{self.repo}").strip("/")
-        if path == "graphql":
-            if "ready" in self.faults:
-                raise pr_preflight.GitHubError("POST", path, 1, 502, "bad gateway")
-            assert "markPullRequestReadyForReview" in body["query"]
-            self.pull["draft"] = False
-            self._write("ready")
-            return {"data": {}}
+        if path == "user":
+            return {"login": "writer"}
+        if tail == ("issues/7/timeline" if self.forge == FORGEJO else "issues/7/events"):
+            return self.events if "page=1" == path.split("&")[-1] else []
+        if tail == "issues/7/comments":
+            if body is None:
+                return self.comments[:] if "page=1" == path.split("&")[-1] else []
+            if "comment-refused" in self.faults:
+                raise OSError()
+            self._write("comment")
+            row = dict(body, id=len(self.comments)+1, user={"login": "writer"},
+                       created_at=datetime.now(timezone.utc).isoformat())
+            if "comment-ignored" not in self.faults:
+                self.comments.append(row)
+            if "comment-lost" in self.faults:
+                raise OSError()
+            return row
         if body is None:
             return self._get(tail, path)
         if tail == "pulls":
@@ -78,18 +96,13 @@ class Forge:
                 raise pr_preflight.GitHubError("POST", path, 1, 403, "forbidden")
             if "label-ignored" not in self.faults:
                 self.pull["labels"].append({"name": "hold"})
+                self.events.append(hold_event(self.forge, datetime.now(timezone.utc)))
             self._write("label")
             if "label-lost" in self.faults:
                 raise OSError("reply lost")
             return self.pull["labels"]
-        assert tail == "pulls/7" and method == "PATCH", (path, method)
-        if "ready" in self.faults and "title" in body:
-            raise pr_preflight.GitHubError("PATCH", path, 1, 502, "bad gateway")
-        self.pull.update(body)
-        if self.forge == FORGEJO:
-            self.pull["draft"] = self.pull["title"].startswith("WIP:")
-        self._write("patch")
-        return dict(self.pull)
+        # Nothing marks a held pull request ready: a person does.
+        raise AssertionError((path, method))
 
     def _get(self, tail, path):
         if tail == "":
@@ -122,13 +135,28 @@ def ending(source, monkeypatch):  # noqa: F811
     monkeypatch.setattr(publication_text, "item_checker", lambda: None)
     monkeypatch.setattr(pr_preflight, "record_authorship", lambda *a, **k: "recorded")
 
-    def end(*, forge="github", faults=(), hold=True, verdict="done"):
-        (ws / "module.py").write_text("finished\n")
-        git(ws, "commit", "-qam", TITLE)
+    def write(name, text):
+        (ws / name).parent.mkdir(parents=True, exist_ok=True)
+        (ws / name).write_text(text)
+
+    def end(*, forge="github", faults=(), hold=True, details=None, verdict="done", listed=None,
+            files=("module.py",), before=lambda: None):
+        if listed is not None:
+            write(pr_hold.LIST, listed)
+            git(ws, "add", "-A")
+            git(ws, "commit", "-qm", "chore: base")
+            rec["worktree_base_sha"] = git(ws, "rev-parse", "HEAD")
+        for name in files:
+            write(name, "finished\n")
+        git(ws, "add", "-A")
+        git(ws, "commit", "-qm", TITLE)
+        before()
         head, branch = git(ws, "rev-parse", "HEAD"), f"wt/{rec['name']}"
         rec.update(item="project-new", forge=forge)
         if hold:
             rec["hold"] = True
+            if details:
+                rec["hold_details"] = details
         eph.write(root, rec)
         fake = (Forge if forge == GITHUB else ForgejoForge)(
             rec["repo"], branch, head, rec["worktree_base_sha"], forge=forge, faults=faults)
@@ -157,12 +185,11 @@ def ending(source, monkeypatch):  # noqa: F811
 @pytest.mark.parametrize("forge", ["github", "forgejo"])
 def test_the_label_is_read_back_before_a_merge_can_be_armed(ending, forge):
     fake, note, rec = ending(forge=forge)
-    assert [kind for kind, _ in fake.log] == ["create", "label", "ready" if forge == GITHUB else "patch"]
-    assert not any(armable for _, armable in fake.log), fake.log
-    assert fake.names == ["keep", "hold"] and fake.pull["draft"] is False
-    assert fake.pull["title"] == TITLE
-    assert rec["end_publication"]["hold"] == {"set": True, "draft": False}
-    assert note.endswith("hold label set and read back"), note
+    assert fake.log == [("create", False), ("label", False), ("comment", False)]
+    assert fake.names == ["keep", "hold"] and fake.pull["draft"] is True
+    assert fake.pull["title"] == (TITLE if forge == GITHUB else "WIP: " + TITLE)
+    assert rec["end_publication"]["hold"] == {"set": True, "draft": True}
+    assert "hold label set and read back; the PR is a draft until a person" in note, note
 
 
 @pytest.mark.parametrize("forge", ["github", "forgejo"])
@@ -179,7 +206,6 @@ def test_without_the_option_the_same_ending_opens_ready_and_unlabelled(ending, f
 def test_an_unproven_label_leaves_a_draft_and_says_so(ending, forge, fault):
     fake, note, rec = ending(forge=forge, faults=[fault])
     assert fake.pull["draft"] is True and not fake.armable()
-    assert not any(kind in ("ready", "patch") for kind, _ in fake.log)
     assert "HOLD LABEL NOT PROVEN" in note and "the PR stays a draft" in note
     assert rec["pr"] == 7 and rec["end_publication"]["hold"]["set"] is False
 
@@ -191,22 +217,92 @@ def test_a_forgejo_repository_without_the_label_leaves_a_draft(ending):
 
 def test_a_lost_label_reply_is_settled_by_the_read_back(ending):
     fake, note, _ = ending(faults=["label-lost"])
-    assert fake.pull["draft"] is False and "hold" in fake.names
-    assert "NOT PROVEN" not in note
-
-
-@pytest.mark.parametrize("forge", ["github", "forgejo"])
-def test_a_held_pr_that_cannot_be_made_ready_is_reported(ending, forge):
-    fake, note, rec = ending(forge=forge, faults=["ready"])
     assert fake.pull["draft"] is True and "hold" in fake.names
-    assert "hold label set; the PR stays a draft (" in note, note
-    assert rec["end_publication"]["hold"]["set"] is True
+    assert "NOT PROVEN" not in note
 
 
 def test_a_lost_create_reply_never_leaves_an_unheld_ready_pr(ending):
     fake, note, _ = ending(faults=["create-lost"])
     assert not any(armable for _, armable in fake.log)
     assert fake.names == ["keep", "hold"] or "HOLD LABEL NOT PROVEN" in note
+
+
+# --- a changed file on the repository's list ------------------------------------
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_a_guard_change_opens_as_a_held_draft_without_being_asked(ending, forge):
+    fake, note, rec = ending(forge=forge, hold=False, listed=HOLD_LIST, files=GUARD_CHANGE)
+    assert fake.log == [("create", False), ("label", False), ("comment", False)]
+    assert fake.names == ["keep", "hold"] and fake.pull["draft"] is True
+    assert "changes shantytown/provision.py and 1 more, listed in .github/hold-paths.txt" in note
+    assert rec["publication"]["hold"]["set"] is True
+
+
+def test_an_unlisted_change_opens_ready_as_before(ending):
+    """The control for the test above: the same list, other files."""
+    fake, note, rec = ending(hold=False, listed=HOLD_LIST, files=["docs/a.md", "shantytown/cli.py"])
+    assert fake.log == [("create", True)] and fake.names == ["keep"]
+    assert "hold" not in note and "hold" not in rec["publication"]
+
+
+@pytest.mark.parametrize("fault", ["label-call", "label-ignored"])
+def test_a_guard_change_whose_label_fails_stays_a_draft(ending, fault):
+    fake, note, rec = ending(hold=False, listed=HOLD_LIST, files=GUARD_CHANGE, faults=[fault])
+    assert not any(armable for _, armable in fake.log) and fake.pull["draft"] is True
+    assert "HOLD LABEL NOT PROVEN" in note and rec["end_publication"]["hold"]["set"] is False
+
+
+def test_a_change_cannot_take_itself_off_the_list(ending):
+    fake, note, _ = ending(hold=False, listed=HOLD_LIST, files=[pr_hold.LIST, *GUARD_CHANGE])
+    assert "hold" in fake.names and fake.pull["draft"] is True
+    assert "changes .github/hold-paths.txt" in note
+
+
+@pytest.mark.parametrize("listed", ["", "# only a comment\n"])
+def test_a_list_that_cannot_be_used_holds_the_pull_request(ending, listed):
+    fake, note, _ = ending(hold=False, listed=listed, files=["docs/a.md"])
+    assert "hold" in fake.names and fake.pull["draft"] is True
+    assert "could not be used" in note
+
+
+def test_a_matcher_that_fails_holds_the_pull_request(ending, monkeypatch):
+    def broken(*_a):
+        raise OSError("no git")
+    fake, note, _ = ending(hold=False, listed=HOLD_LIST, files=["docs/a.md"],
+                           before=lambda: monkeypatch.setattr(pr_hold, "_matching", broken))
+    assert "hold" in fake.names and "could not be used (OSError: no git)" in note
+
+
+def test_the_list_is_read_with_the_rules_of_gitignore(tmp_path, monkeypatch):
+    # An inherited GIT_DIR, as in a git hook, must not send the matcher elsewhere.
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere"))
+    files = ["a/x_auth.py", "a/b/x_auth.py", "guards/deep/one", "keep.py", ":(top)odd", "-n"]
+    assert pr_hold._matching("/a/*_auth.py\nguards/\n# keep.py\n", files) == [
+        "a/x_auth.py", "guards/deep/one"]
+    assert pr_hold._matching("*\n!keep.py\n", files) == [f for f in files if f != "keep.py"]
+
+
+# --- the verdict of a job whose hold failed --------------------------------------
+
+@pytest.mark.parametrize("held,verdict", [
+    ({"set": False, "draft": True, "reason": "forbidden"}, "blocked"),
+    ({"set": True, "draft": True}, "done"),
+    (None, "done"),
+])
+def test_an_unproven_hold_turns_done_into_blocked(tmp_path, monkeypatch, held, verdict):
+    rec = _rec(tmp_path, repo="o/n", workspace=str(tmp_path))
+
+    def preserve(_root, current, **_k):
+        current["end_publication"] = {"state": "published", "pr": 7, **({"hold": held} if held else {})}
+        return "end publication: published"
+    monkeypatch.setattr(task_checkpoint, "preserve", preserve)
+    ended, _problems = eph.finish(tmp_path, rec["name"], "done", SUMMARY, "report", now=5,
+                                  persist_event=lambda *a, **k: "event", comment=lambda *a, **k: None,
+                                  schedule_teardown=lambda name: None)
+    assert ended["result"]["verdict"] == verdict
+    said = ended["result"]["summary"]
+    assert said.startswith("BLOCKED: HOLD LABEL NOT PROVEN (forbidden)") is (verdict == "blocked")
+    assert SUMMARY in said
 
 
 def test_an_open_unheld_pr_is_named_loudly():
@@ -227,7 +323,11 @@ def existing(repair, monkeypatch):  # noqa: F811
     monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **k: order.append("disarm") or ("unarmed", ""))
     info["labels"] = [{"name": "keep"}]
 
+    comments = Forge("o/n", "branch", head, base)
+
     def gh(path, body=None, **_):
+        if path == "user" or "/comments" in path or "/events?" in path:
+            return comments(path, body)
         if body is None:
             return json.loads(json.dumps(info))
         assert path == "repos/o/n/issues/7/labels" and body == {"labels": ["hold"]}
@@ -236,6 +336,7 @@ def existing(repair, monkeypatch):  # noqa: F811
             raise OSError("forbidden")
         if "ignore" not in order:
             info["labels"].append({"name": "hold"})
+            comments.events.append(hold_event("github", datetime.now(timezone.utc)))
         return info["labels"]
 
     def push(*args):
@@ -243,13 +344,14 @@ def existing(repair, monkeypatch):  # noqa: F811
             order.append("push")
         return run(*args)
 
-    return SimpleNamespace(rec=rec, head=head, info=info, gh=gh, git=push, order=order)
+    return SimpleNamespace(rec=rec, head=head, info=info, gh=gh, git=push, order=order, forge=comments)
 
 
 def test_existing_pr_is_labelled_and_disarmed_before_the_push(existing):
     result = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
     assert existing.order == ["label", "disarm", "push"]
     assert result["hold"] == {"set": True}
+    assert len(existing.forge.comments) == 1
     assert existing.info["labels"] == [{"name": "keep"}, {"name": "hold"}]
 
 
@@ -281,6 +383,31 @@ def test_existing_pr_without_the_option_gets_no_label(existing):
     del existing.rec["hold"]
     result = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
     assert existing.order == ["disarm", "push"] and "hold" not in result
+
+
+@pytest.mark.parametrize("listed,order", [(True, ["label", "disarm", "push"]), (False, ["disarm", "push"])])
+def test_a_listed_file_added_after_the_job_opened_its_pr_is_held(existing, listed, order):
+    rec, ws = existing.rec, existing.rec["workspace"]
+    del rec["hold"]
+    branch = f"wt/{rec['name']}"
+
+    def commit(name, text):
+        Path(ws, name).parent.mkdir(parents=True, exist_ok=True)
+        Path(ws, name).write_text(text)
+        git(ws, "add", "-A")
+        git(ws, "commit", "-qm", "fix: next")
+        return git(ws, "rev-parse", "HEAD")
+
+    git(ws, "switch", "-q", "main")
+    commit(pr_hold.LIST, HOLD_LIST)
+    git(ws, "push", "-q", "origin", "main")
+    git(ws, "switch", "-q", branch)
+    git(ws, "push", "-q", "origin", branch)
+    existing.info["head"].update(ref=branch, sha=existing.head)
+    rec["publication_binding"].update(branch=branch, head=existing.head)
+    head = commit("shantytown/workspace_kit.py" if listed else "docs/a.md", "x")
+    result = pub.publish(rec, head, gh=existing.gh, git=existing.git)
+    assert existing.order == order and ("hold" in result) is listed
 
 
 @pytest.mark.parametrize("fault", [None, "refuse"])
@@ -413,10 +540,34 @@ def test_hold_reaches_the_record_the_prompt_and_the_list(store, monkeypatch, cap
     assert held["hold"] is True and "hold" not in plain
     assert "MERGE HOLD: st sets the hold label" in eph.prompt(held)
     assert "MERGE HOLD" not in eph.prompt(plain)
-    capsys.readouterr()
+    assert "waits for an independent review" in capsys.readouterr().out
     assert _st(root, "--list") == cli.OK
     rows = {line.split()[2]: line for line in capsys.readouterr().out.splitlines() if "eph-task-" in line}
     assert " · hold" in rows["it-1"] and " · hold" not in rows["it-2"]
+
+
+@pytest.mark.parametrize("title,description,extra,held", [
+    ("t", "The change is small.\nThe pull request opens with hold.", [], True),
+    ("t", "x" * 5000 + " Opens  with\nhold", [], True),       # past the prompt's cut
+    ("t", "d", ["--summary", "Do it; it opens with hold", "--no-read-only"], True),
+    ("t", "It opens with a holding page.", [], False),
+    ("t", "It opens with hold.", ["--no-pr"], False),
+])
+def test_the_item_or_the_brief_can_ask_for_the_hold(store, monkeypatch, title, description, extra, held):  # noqa: F811
+    root, _panes, _launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    real = cli._spawn_item_context
+
+    def read(a, item):
+        text = real(a, item)
+        a._spawn_item_snapshot = SimpleNamespace(id=item, title=title, description=description,
+                                                 issue_type="task", status="open", assignee=None,
+                                                 priority=1, labels=(), revision=1)
+        return text
+    monkeypatch.setattr(cli, "_spawn_item_context", read)
+    assert _task(root, "it-1", *extra) == cli.OK
+    (rec,) = eph.live(root)
+    assert (rec.get("hold") is True) is held
 
 
 def test_a_queued_ticket_keeps_the_hold(store, monkeypatch, capsys):  # noqa: F811
@@ -483,7 +634,7 @@ def test_repo_pr_takes_the_hold_from_the_job_record(tmp_path, monkeypatch, capsy
                            base="main", bead="it-1", title="t", bead_family=[], create=True,
                            draft=False, dry_run=False, root=tmp_path)
     assert pr_preflight.command(args) == 0
-    assert seen.get("hold", False) is held
+    assert seen.get("hold", False) is held and seen["hold_paths"] is True
 
 
 def test_repo_pr_refuses_when_the_job_record_is_unreadable(tmp_path, monkeypatch, capsys):
@@ -519,3 +670,433 @@ def test_repo_pr_by_a_caller_that_is_no_job_is_unchanged(tmp_path, monkeypatch, 
                            draft=False, dry_run=False, root=tmp_path)
     assert pr_preflight.command(args) == 0
     assert len(seen) == 1 and "hold" not in seen[0]
+
+
+def test_hold_details_survive_drain(store, monkeypatch):  # noqa: F811
+    root, _, _ = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-2", "--hold", "--hold-kind", "order", "--hold-reason",
+                 "lands after the change below", "--hold-until", "example/widget#12") == cli.OK
+    ticket, = eph.tickets(root)
+    expected = {"kind": "order", "reason": "lands after the change below",
+                "until": "example/widget#12"}
+    assert ticket["hold_details"] == expected
+    _two_slots(root)
+    assert _st(root, "--drain") == cli.OK
+    assert next(r for r in eph.live(root) if r["item"] == "it-2")["hold_details"] == expected
+
+
+@pytest.mark.parametrize("kind,reason,until", [
+    ("deployment", "needs approval", "example/widget#12"),
+    ("order", "needs approval", "decision"),
+    ("decision", "a" * 201, "decision"),
+    ("decision", "first. second", "decision"),
+    ("decision", "first\nsecond", "decision"),
+    ("window", "needs approval", "2099-01-02T10:00Z"),
+    ("order", "needs approval", "example/widget#0"),
+    ("order", "needs approval", "item"),
+])
+def test_bad_hold_never_queues(store, monkeypatch, kind, reason, until):  # noqa: F811
+    root, _, _ = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-2", "--hold", "--hold-kind", kind, "--hold-reason", reason,
+                 "--hold-until", until) == cli.REFUSED
+    assert not eph.tickets(root)
+
+
+def parse_hold(body):
+    def unique(pairs):
+        assert len(dict(pairs)) == len(pairs)
+        return dict(pairs)
+    prefix, raw = body.splitlines()[0].split(" ", 1)
+    assert prefix == "hold-v1"
+    data = json.loads(raw, object_pairs_hook=unique)
+    assert set(data) == {"owner", "kind", "reason", "until"}
+    assert data["owner"] in {"lead", "author", "administrator"}
+    assert 0 < len(data["reason"]) <= 200 and len(data["until"]) == 1
+    return data
+
+
+def test_order_example(ending):
+    values = dict(kind="order", reason="lands after the change below", until="example/widget#12")
+    fake, _, _ = ending(details=values)
+    body = fake.comments[0]["body"]
+    assert body == 'hold-v1 {"owner":"lead","kind":"order","reason":"lands after the change below","until":{"pr":"example/widget#12"}}'
+    assert parse_hold(body)["until"] == {"pr": values["until"]}
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_default_comment_lost_reply(ending, forge):
+    start = datetime.now(timezone.utc)
+    fake, note, _ = ending(forge=forge, faults=["comment-lost"])
+    row, = fake.comments
+    data = parse_hold(row["body"])
+    assert data["kind"] == "review" and data["reason"] == "waits for an independent review"
+    posted = datetime.fromisoformat(row["created_at"])
+    deadline = datetime.fromisoformat(data["until"]["time"])
+    assert start + timedelta(hours=23, minutes=59) < deadline <= posted + timedelta(days=1)
+    assert "missing" not in note
+
+
+@pytest.mark.parametrize("fault", ["comment-refused", "comment-ignored"])
+def test_missing_comment_keeps_label(ending, fault):
+    fake, note, rec = ending(faults=[fault])
+    assert "hold" in fake.names and "hold-v1 comment missing" in note
+    assert rec["end_publication"]["hold"]["pending"]
+
+
+def test_renew_comment_only_for_held_pr():
+    fake = Forge("o/n", "branch", HEAD, HEAD, exists=True)
+    values = dict(kind="decision", reason="needs a decision", until="decision")
+    with pytest.raises(eph.Refused):
+        hold_comment.renew(fake, "o/n", 7, values)
+    fake.pull["labels"].append({"name": "hold"})
+    fake.events.append(hold_event("github", datetime.now(timezone.utc)))
+    body = hold_comment.renew(fake, "o/n", 7, values, dry_run=True)
+    assert not fake.log and parse_hold(body)["until"] == {"decision": True}
+    for _ in range(2):
+        hold_comment.renew(fake, "o/n", 7, values)
+    assert fake.log == [("comment", False)]
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_retry_only_on_original_hold(ending, forge):
+    fake, _, rec = ending(forge=forge, faults=["comment-refused"])
+    pending = rec["end_publication"]["hold"]["pending"]
+    fake.faults.clear()
+    event = {"id": 10, "type": "label", "event": "labeled", "label": {"name": "hold"},
+             "user": {"login": "writer"}, "actor": {"login": "writer"},
+             "created_at": pending["since"]}
+
+    def request(path, body=None):
+        if "/events?" in path or "/timeline?" in path:
+            return [event]
+        return fake(path, body)
+
+    assert hold_comment.retry_one(request, rec, pending) == "verified"
+    assert hold_comment.retry_one(request, rec, pending) == "verified"
+    assert len(fake.comments) == 1
+    fake.comments.clear()
+    event.update(user={"login": "other"}, actor={"login": "other"})
+    assert hold_comment.retry_one(request, rec, pending) == "superseded"
+    assert not fake.comments
+
+
+@pytest.mark.parametrize("reason", ["hold-v1 comment missing", "head unreadable"])
+def test_retry_ledger_clears_only_after_success(tmp_path, monkeypatch, reason):
+    from contextlib import nullcontext
+    pending = {"through": datetime.now(timezone.utc).isoformat()}
+    rec = _rec(tmp_path, result={"verdict": "done"}, state=eph.DONE,
+               end_publication={"hold": {"set": True, "pending": pending, "reason": reason}})
+    monkeypatch.setattr(hold_comment, "retry_one", lambda *a: 1 / 0)
+    assert hold_comment.retry(tmp_path, lambda rec: nullcontext(None))
+    assert eph.read(tmp_path, rec["name"])["end_publication"]["hold"]["pending"] == pending
+    monkeypatch.setattr(hold_comment, "retry_one", lambda *a: "verified")
+    assert not hold_comment.retry(tmp_path, lambda rec: nullcontext(None))
+    expected = {"set": True, "comment": "verified"}
+    if reason == "head unreadable":
+        expected["reason"] = reason
+    assert eph.read(tmp_path, rec["name"])["end_publication"]["hold"] == expected
+
+
+def test_hold_private_metadata_refused(store, monkeypatch):  # noqa: F811
+    root, _, _ = store
+    monkeypatch.setattr(publication_text, "policy", lambda: SimpleNamespace(
+        publication_denylist={"private": "private"}, publication_item_prefix=""))
+    for reason, until in [("private", "example/widget#12"), ("needs approval", "private/widget#12")]:
+        with pytest.raises(eph.Refused, match="metadata"):
+            hold_comment.details(SimpleNamespace(root=root, hold_kind="order", hold_until=until, hold_reason=reason))
+
+
+def test_renew_command_dry_run(store, monkeypatch, capsys):  # noqa: F811
+    root, _, _ = store
+    fake = Forge("o/n", "branch", HEAD, HEAD, exists=True)
+    fake.pull["labels"].append({"name": "hold"})
+    fake.events.append(hold_event("github", datetime.now(timezone.utc)))
+    monkeypatch.setattr(pr_preflight, "github", fake)
+    assert cli.main(["--root", str(root), "repo", "pr", "o/n", "--renew-hold", "7",
+                     "--hold-kind", "decision", "--hold-until", "decision",
+                     "--hold-reason", "needs a decision", "--dry-run"]) == cli.OK
+    assert not fake.log and parse_hold(capsys.readouterr().out)["kind"] == "decision"
+
+
+def hold_event(forge, at, number=1, removed=False):
+    row = dict(id=number, created_at=at.isoformat(), label={"name": "hold"})
+    if forge == GITHUB:
+        return dict(row, event="unlabeled" if removed else "labeled", actor={"login": "writer"})
+    return dict(row, type="label", body="" if removed else "1", user={"login": "writer"})
+
+
+@pytest.fixture(params=["github", "forgejo"])
+def held(request):
+    forge = request.param
+    fake = Forge("o/n", "branch", HEAD, HEAD, forge=forge, exists=True)
+    fake.pull["labels"].append({"name": "hold"})
+    at = (datetime.now(timezone.utc) - timedelta(minutes=1)).replace(microsecond=500000)
+    fake.events.append(hold_event(forge, at))
+    pending = dict(since=at.isoformat(), through=(at + timedelta(seconds=2)).isoformat())
+    rec = dict(repo="o/n", forge=forge, end_publication={"pr": 7, "hold": {"pending": pending}})
+    return fake, rec, pending, at
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+def test_retry_rejects_removal_or_shared_login_replacement(held, replacement):
+    fake, rec, pending, at = held
+    fake.events.append(hold_event(fake.forge, at, 2, removed=True))
+    if replacement:
+        fake.events.append(hold_event(fake.forge, at + timedelta(seconds=1), 3))
+    assert hold_comment.retry_one(fake, rec, pending) == "superseded"
+    assert not fake.log
+
+
+@pytest.mark.parametrize("association", ["NONE", "OWNER", "MEMBER", "COLLABORATOR"])
+def test_retry_respects_trusted_comments(held, association):
+    fake, rec, pending, at = held
+    fake.comments.append(dict(id=1, user={"login": "other"}, author_association=association,
+                              body="hold-v1 unreadable", created_at=at.isoformat()))
+    calls = []
+
+    def request(path, body=None):
+        if path == "repos/o/n/collaborators/other/permission":
+            calls.append(path)
+            return {"permission": "none" if association == "NONE" else "write"}
+        return fake(path, body)
+
+    if association == "NONE":
+        assert hold_comment.retry_one(request, rec, pending) == "verified"
+        assert len(fake.comments) == 2
+    else:
+        assert hold_comment.retry_one(request, rec, pending) == "superseded"
+        assert not fake.log
+    assert len(calls) == int(fake.forge == FORGEJO)
+
+
+@pytest.mark.parametrize("age", ["same-second", "previous", "overdue"])
+def test_renew_current_interval(held, age):
+    fake, _, _, at = held
+    values = dict(kind="order", reason="waits for dependency", until="o/n#3")
+    if age == "overdue":
+        at -= timedelta(days=1)
+        fake.events = [hold_event(fake.forge, at)]
+    posted = at.replace(microsecond=0) - timedelta(seconds=int(age == "previous"))
+    fake.comments.append(dict(id=1, user={"login": "writer"}, body=hold_comment.render(values, at),
+                              created_at=posted.isoformat()))
+    preview = hold_comment.renew(fake, "o/n", 7, values, forge=fake.forge, dry_run=True)
+    assert not fake.log
+    assert ("would skip" if age == "same-second" else "would post") in preview
+    hold_comment.renew(fake, "o/n", 7, values, forge=fake.forge)
+    assert len(fake.comments) == (1 if age == "same-second" else 2)
+
+
+@pytest.mark.parametrize("deadline", ["through", "time", "live"])
+def test_retry_expiry_before_forge_access(tmp_path, held, deadline):
+    _, rec, pending, at = held
+    if deadline == "through":
+        pending["through"] = (at - timedelta(days=1)).isoformat()
+    if deadline == "time":
+        rec["hold_details"] = dict(hold_comment.DEFAULT, until=at.strftime("%Y-%m-%dT%H:%MZ"))
+    job = _rec(tmp_path, result={"verdict": "done"}, state=eph.DONE, **rec)
+    calls = []
+
+    def offline(current):
+        calls.append(current)
+        raise OSError()
+
+    problems = hold_comment.retry(tmp_path, offline)
+    state = eph.read(tmp_path, job["name"])["end_publication"]["hold"]
+    if deadline == "live":
+        assert problems and calls and state["pending"] == pending
+    else:
+        assert not calls and not problems
+        assert "pending" not in state and state["comment"] == "expired"
+
+
+@pytest.mark.parametrize("push", [False, True])
+def test_disarm_before_comment_timeout(existing, push):
+    observed = []
+
+    def request(path, body=None, **kwargs):
+        if path == "user":
+            observed.append(list(existing.order))
+        if body and path.endswith("/comments"):
+            raise TimeoutError()
+        return existing.gh(path, body, **kwargs)
+
+    if push:
+        held = pub.publish(existing.rec, existing.head, gh=request, git=existing.git)["hold"]
+    else:
+        held = pr_hold.hold_existing(request, "o/n", 7)
+    assert observed == [["label", "disarm"]]
+    assert held["set"] and held["pending"]
+    assert existing.order.count("push") == int(push)
+
+
+@pytest.mark.parametrize("permission", ["none", "read", "write", "admin", "owner", "", None])
+def test_forgejo_comment_permissions(permission):
+    fake = Forge("o/n", "branch", HEAD, HEAD, forge="forgejo", exists=True)
+    calls = []
+
+    def request(path, body=None):
+        if "/collaborators/" in path:
+            calls.append(path)
+            if permission is None:
+                raise OSError()
+            return {"permission": permission}
+        return fake(path, body)
+
+    for i, login in enumerate(["visitor", "writer", "Other", "other"]):
+        fake.comments.append(dict(id=i, user={"login": login}, body="hold-v1 ?" if i else "hello",
+                                  created_at=datetime.now(timezone.utc).isoformat()))
+    row = hold_comment.newest(request, "repos/o/n/issues/7/comments", "writer", "forgejo")
+    assert calls == ["repos/o/n/collaborators/Other/permission"]
+    assert row["id"] == (1 if permission in ("read", "none") else 3)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_guard_hold_finish_and_reap(source, monkeypatch, missing):
+    from contextlib import nullcontext
+    root, ws, rec = source
+    (ws / "module.py").write_text("finished\n")
+    head = task_checkpoint.snapshot(rec)
+    branch = f"wt/{rec['name']}"
+    fake = Forge(rec["repo"], branch, head, HEAD, exists=True,
+                 faults=["comment-refused"] if missing else [])
+    fake.pull["draft"] = True
+    held = pr_hold.settle_new(fake, rec["repo"], 7, forge="github", because="protected path")
+    receipt = dict(repo=rec["repo"], pr=7, head=head, branch=branch, verified=True,
+                   hold_missing=bool(held.get("pending")))
+    eph.record_publication(root, rec["name"], receipt, ws)
+    monkeypatch.setattr(eph, "run_end", lambda *a: None)
+    monkeypatch.setattr(eph, "notify", lambda *a, **k: [])
+    monkeypatch.setattr(task_checkpoint, "publish", lambda *a, **k: receipt)
+    job, _ = eph.finish(root, rec["name"], "done", SUMMARY, "report",
+                        persist_event=lambda **k: None, comment=lambda *a: None,
+                        schedule_teardown=lambda *a: None, now=2)
+    assert bool((job["end_publication"].get("hold") or {}).get("pending")) == missing
+    fake.faults.clear()
+    assert not hold_comment.retry(root, lambda rec: nullcontext(fake))
+    assert len(fake.comments) == 1
+    assert parse_hold(fake.comments[0]["body"])["kind"] == "review"
+
+
+def test_comment_retry_preserves_disarm_error(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    fake = Forge("o/n", "branch", HEAD, HEAD, exists=True, faults=["comment-refused"])
+    reads = []
+
+    def request(path, body=None):
+        if path.endswith("/pulls/7"):
+            reads.append(path)
+            if len(reads) == 3:
+                raise OSError("head unreadable")
+        return fake(path, body)
+
+    monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **k: pytest.fail("no head"))
+    held = pr_hold.hold_existing(request, "o/n", 7)
+    assert "head unreadable" in pr_hold.line(held)
+    assert "hold-v1 comment missing" in pr_hold.line(held)
+    job = _rec(tmp_path, result={"verdict": "done"}, state=eph.DONE, repo="o/n",
+               end_publication={"pr": 7, "hold": held})
+    fake.faults.clear()
+    assert not hold_comment.retry(tmp_path, lambda rec: nullcontext(fake))
+    saved = eph.read(tmp_path, job["name"])["end_publication"]["hold"]
+    assert saved["comment"] == "verified" and "head unreadable" in pr_hold.line(saved)
+    assert "hold-v1 comment" not in pr_hold.line(saved)
+
+
+@pytest.mark.parametrize("fault", ["removed", "unreadable"])
+def test_hold_must_survive_comment(existing, fault):
+    def request(path, body=None, **kwargs):
+        if existing.forge.comments and path.endswith("/pulls/7"):
+            if fault == "unreadable":
+                raise OSError()
+            existing.info["labels"].clear()
+        return existing.gh(path, body, **kwargs)
+
+    with pytest.raises(eph.Refused, match="NOT HELD.*nothing was pushed"):
+        pub.publish(existing.rec, existing.head, gh=request, git=existing.git)
+    assert existing.order == ["label", "disarm"]
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+def test_first_comment_respects_newer_hold(existing, monkeypatch, replacement):
+    def disarm(*args, **kwargs):
+        now = datetime.now(timezone.utc)
+        if replacement:
+            event = hold_event("github", now, 2)
+            event["actor"]["login"] = "other"
+            existing.forge.events.append(event)
+        else:
+            existing.forge.comments.append(dict(id=1, user={"login": "other"},
+                author_association="OWNER", body='hold-v1 {"kind":"security"}', created_at=now.isoformat()))
+        return "unarmed", ""
+
+    monkeypatch.setattr(pr_auto_merge, "disarm", disarm)
+    result = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert result["hold"]["comment"] == "superseded"
+    assert len(existing.forge.comments) == int(not replacement)
+
+
+@pytest.mark.parametrize("fault", ["unknown", "raises", "push"])
+def test_failed_publication_keeps_explanation(existing, monkeypatch, tmp_path, fault):
+    from contextlib import nullcontext
+
+    def disarm(*args, **kwargs):
+        if fault == "raises":
+            raise OSError("disarm interrupted")
+        return ("unarmed" if fault == "push" else "unknown"), ""
+
+    monkeypatch.setattr(pr_auto_merge, "disarm", disarm)
+    monkeypatch.setattr(task_checkpoint, "final_metadata", lambda *a: (TITLE, SUMMARY))
+    if fault == "push":
+        existing.forge.faults.add("comment-refused")
+
+    def git_call(*args):
+        if args[2] == "push":
+            assert fault == "push"
+            return SimpleNamespace(returncode=1)
+        return existing.git(*args)
+
+    publish = pub.publish
+    monkeypatch.setattr(pub, "publish",
+                        lambda rec, head, gh, git: publish(rec, head, gh=gh, git=git_call))
+    rec = {**existing.rec, "item": "it-1", "spawned_at": 1}
+    eph.write(tmp_path, rec)
+    task_checkpoint.preserve(tmp_path, rec, api=existing.gh, verdict="done")
+    outcome = rec["end_publication"]
+    assert outcome["state"] == "unpublished"
+    assert ("push refused" if fault == "push" else "disarm") in outcome["reason"]
+    assert set(outcome["hold"]["pending"]) == {"body", "since", "through"}
+    assert not existing.forge.comments
+    rec.update(result={"verdict": "blocked"}, state=eph.DONE)
+    eph.write(tmp_path, rec)
+    existing.forge.faults.clear()
+    for _ in range(2):
+        assert not hold_comment.retry(tmp_path, lambda rec: nullcontext(existing.gh))
+    assert len(existing.forge.comments) == 1
+    saved = eph.read(tmp_path, rec["name"])["end_publication"]
+    assert saved["reason"] == outcome["reason"]
+
+
+@pytest.mark.parametrize("fault", ["removed", "unreadable"])
+def test_hold_existing_rechecks_after_disarm(existing, monkeypatch, fault):
+    def disarm(*args, **kwargs):
+        existing.order.append("disarm")
+        if fault == "removed":
+            existing.info["labels"].clear()
+        return "unarmed", ""
+
+    def request(path, body=None, **kwargs):
+        if fault == "unreadable" and "disarm" in existing.order and path.endswith("/pulls/7"):
+            raise OSError()
+        return existing.gh(path, body, **kwargs)
+
+    monkeypatch.setattr(pr_auto_merge, "disarm", disarm)
+    held = pr_hold.hold_existing(request, "o/n", 7)
+    assert existing.order == ["label", "disarm"]
+    assert held["set"] is False
+    assert "final read-back" in held["reason"]
+    assert "NOT HELD" in pr_hold.line(held)

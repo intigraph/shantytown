@@ -18,6 +18,10 @@ The item changes only while it carries this job's own claim, read from the item 
 not from the ledger. A job once closed an item that a person had taken over during
 the run, and a claim that never landed looked like nobody had taken it. Whoever
 else has the item, the job writes its result as a comment and changes nothing.
+
+A merge closed items whose own job had said that something was missing: the word was
+only in a comment, and what closes an item on a merge reads labels. With `part_label`
+set, st reserves that label for explicit reports of unfinished work.
 """
 from __future__ import annotations
 
@@ -28,11 +32,13 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-from . import ephemeral as eph
+from . import config, ephemeral as eph
 from .item_status import REVIEW_WAITS
 
 COMPLETES, WAITS, PART = "completes", "waits-for-merge", "part"
 OUTCOMES = (COMPLETES, WAITS, PART)
+#: Not a word a job can say: its work is on a pushed branch that no pull request holds.
+UNMERGED = "unmerged"
 MISSING_MAX = 300
 #: A claim replaces only these. Blocked and deferred items are held on purpose:
 #: `in_progress` would erase the hold, and the ending could not put it back.
@@ -95,7 +101,8 @@ def instructions(rec) -> str:
     if not applies(rec):
         return ""
     return (f"Add ONE of these to that same report command. It decides the status of {rec['item']}:\n"
-            "  --item-outcome completes          every done-line is met and no pull request is open; st closes the item\n"
+            "  --item-outcome completes          every done-line is met and no pull request is open, also when you only "
+            "pushed a branch; st closes the item, or keeps it open itself until that branch is merged\n"
             "  --item-outcome waits-for-merge    the work is in your pull request (also one that opens when you report done)\n"
             "  --item-outcome part --missing '<what is not done yet>'    anything else; the item goes back to the status it had\n"
             "Without a statement the item goes back as unfinished. Never state completes by guess.\n")
@@ -168,7 +175,9 @@ def pull_request(rec) -> str:
 
 
 def stated(rec):
-    """(outcome, what is missing or '') that the job's words AND its ledger support."""
+    """(outcome, text) that the job's words AND its ledger support.
+
+    The text says what is missing for `part`, and is the whole comment for `unmerged`."""
     result, said = rec["result"], rec.get("item_statement") or {}
     if result["cause"] != "report":
         return PART, f"the job ended {result['verdict']} ({result['cause']}) before it reported a result"
@@ -178,12 +187,21 @@ def stated(rec):
         return PART, f"the job reported {result['verdict']}: {_one_line(result['summary'], 200)}"
     if not said:
         return PART, "the job did not state whether the item is complete"
+    # Two items were closed while their work was only on a branch. Closing stays with
+    # the merge of a pull request, found by its number: a squash merge never contains
+    # the head, so no test by ancestry could ever see that this branch landed.
+    if branch := eph.unmerged_branch(rec):
+        return UNMERGED, (f"Not merged: branch {branch[0]}, head {branch[1]}, needs a pull request.\n"
+                          "Whoever opens the pull request puts its address on the item (sd update "
+                          f"{rec['item']} --status in_review --external-ref URL). Existing holds still apply.")
     ending, pr = rec.get("end_publication") or {}, pull_request(rec)
     # Commits that no pull request holds are neither complete nor waiting for one.
-    if ending.get("state") in ("local", "unpublished"):
-        return PART, "the job's last commits were not published to a pull request"
-    if ending.get("state") == "pushed" and not ending.get("branch_only"):
-        return PART, f"the work is on branch {ending.get('branch')} without a pull request"
+    if ending.get("state") not in (None, "no-work", "published"):
+        why = _one_line(ending.get("reason"), 200)
+        return PART, "the job's last commits were not published" + (f": {why}" if why else " to a pull request")
+    if rec.get("publication_receipt_error") and not pr:
+        return PART, ("what the job published is UNKNOWN, its receipt could not be verified: "
+                      + _one_line(rec["publication_receipt_error"], 200))
     if said["outcome"] == WAITS:
         return (WAITS, "") if pr else (PART, "the job waits for a merge, but no pull request is recorded for it")
     # `completes` means no pull request is open. The ledger knows of one, and
@@ -229,10 +247,12 @@ def marker(rec) -> str:
     return f"Written by st when task job {rec['name']} ended ({rec['result']['verdict']})."
 
 
-def decide(rec, row, *, heir="", busy=False):
+def decide(rec, row, *, heir="", busy=False, label=""):
     """The one write that settles this item, or None when there is nothing to write.
 
-    `busy`: another task job works on it. `heir`: the one that takes the claim over."""
+    `busy`: another task job works on it. `heir`: the one that takes the claim over.
+    `label`: what marks an item whose job said `part`; empty changes no label."""
+    from .ask_visibility import label_names
     status, assignee = row["status"], row.get("assignee") or ""
     mine = assignee == rec["name"]
     fields = {"assignee": heir or previous_owner(rec)} if mine else {}
@@ -241,6 +261,8 @@ def decide(rec, row, *, heir="", busy=False):
     outcome, missing = stated(rec)
     children, ref = (), pull_request(rec)
     first = f"Not finished: {missing}"
+    if outcome == UNMERGED:
+        outcome, first = PART, missing
     if not mine:
         # Before every outcome. No status and no external reference either: those
         # are what a later merge would close the item by.
@@ -270,6 +292,14 @@ def decide(rec, row, *, heir="", busy=False):
         fields["status"] = before(rec)["status"]
     if fields.get("status") == status:
         fields.pop("status")
+    if label:
+        present = label in label_names(row.get("labels"))
+        # A failed check can also yield PART. Only the job's own statement adds a label.
+        if (not present and rec["result"]["cause"] == "report"
+                and (rec.get("item_statement") or {}).get("outcome") == PART):
+            fields["add_labels"] = [label]
+        elif present and outcome in (COMPLETES, WAITS):
+            fields["remove_labels"] = [label]
     return dict(fields, comment=_comment(rec, first, ref), children=children)
 
 
@@ -419,7 +449,11 @@ def _settle(root, rec, tracker):
         # The comment commits with the change, so it proves an unanswered write.
         return "done", f"status {row['status']}"
     others = _others(root, rec)
-    change = decide(rec, row, heir=_heir(others), busy=bool(others))
+    # Read here and not at the launch: a retry must use the label that is set now.
+    # An unreadable optional setting must not strand the claim or change labels.
+    settings, error = config.load_or_default(root)
+    label = "" if error else settings.ephemeral.part_label
+    change = decide(rec, row, heir=_heir(others), busy=bool(others), label=label)
     if change is None:
         return "left", f"status {row['status']} kept"
     children, comment = change.pop("children", ()), change.pop("comment")

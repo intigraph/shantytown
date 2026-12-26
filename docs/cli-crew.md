@@ -507,6 +507,10 @@ At an administrator stop, a routed turn-ended agent whose pane is now at its
 prompt appears in `PRIORITIZE`: `continue <item>` when it holds work, or
 `assign work` when its plate is empty. Background shells are reported as custody
 facts; they never suppress this step, ranked haul pickup, or idle continuation
-nudges. A genuinely busy pane still prevents dispatch. Fleet stand-downs,
+nudges. The same holds when Claude Code's footer counts the work as `N shells` or
+`N background tasks` in place of the `shift+tab` hint: without `esc to interrupt`
+the turn has ended and the agent is `idle+Nsh`, and an unattended process
+replacement still waits for that work. A genuinely busy pane still prevents
+dispatch. Fleet stand-downs,
 operator stops, holds, context-cycle requirements and unreadable plates retain
 their existing gates.

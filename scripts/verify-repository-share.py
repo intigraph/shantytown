@@ -20,10 +20,26 @@ publisher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publisher)
 
 
+class IncompleteSet(ValueError):
+    """Some release assets are absent; nothing present has been judged yet."""
+
+
+def asset_names(tag):
+    archive = "shantytown-" + tag + "-repository.pendant.tar.gz"
+    return archive, archive + ".sha256", archive + ".provenance.json"
+
+
 def verify(folder, tag, revision):
     if not re.fullmatch(r"v\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.-]+)?", tag) or not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("invalid release identity")
-    archive = folder / ("shantytown-" + tag + "-repository.pendant.tar.gz")
+    # Assets are uploaded one by one, and a download that matches only some of
+    # the patterns can still exit 0. Opening an absent file then ended the wait
+    # with a bare FileNotFoundError that named neither the cause nor the rest.
+    names = asset_names(tag)
+    missing = [name for name in names if not (folder / name).is_file()]
+    if missing:
+        raise IncompleteSet("incomplete repository pendant asset set; missing: " + ", ".join(missing))
+    archive = folder / names[0]
     sha = hashlib.sha256(archive.read_bytes()).hexdigest()
     if archive.with_name(archive.name + ".sha256").read_text() != sha + "  " + archive.name + "\n":
         raise ValueError("archive checksum mismatch")
@@ -65,7 +81,6 @@ def verify(folder, tag, revision):
 def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run):
     if not re.fullmatch(r"v\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.-]+)?", tag) or not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("invalid release identity before lookup")
-    stem = "shantytown-" + tag + "-repository.pendant.tar.gz"
     last_read = "not attempted"
     for number in range(attempts):
         with tempfile.TemporaryDirectory(prefix="repository-pendant-readback-") as temp:
@@ -81,12 +96,7 @@ def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run):
                         publisher.share_repository(),
                         "--dir",
                         temp,
-                        "--pattern",
-                        stem,
-                        "--pattern",
-                        stem + ".sha256",
-                        "--pattern",
-                        stem + ".provenance.json",
+                        *(arg for name in asset_names(tag) for arg in ("--pattern", name)),
                     ],
                     capture_output=True,
                     text=True,
@@ -97,6 +107,10 @@ def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run):
                     return verify(folder, tag, revision)
             except subprocess.TimeoutExpired:
                 last_read = "read timeout"
+            except IncompleteSet as error:
+                # Only absence is worth another read. Every other refusal from
+                # verify() judged a complete set and must end the wait now.
+                last_read = str(error)
         if number + 1 < attempts:
             pause(30)
     raise ValueError("repository pendant unverified after bounded trusted-producer wait; " + last_read)

@@ -1191,12 +1191,12 @@ def test_main_red_job_launches_on_its_own_red_base_only(store,tmp_path,monkeypat
     monkeypatch.setattr(cli,"_drain_main_red_stale",lambda ev:"")
     from shantytown import pr_triage
     monkeypatch.setattr(pr_triage,"discover",lambda events,**kw: ([],[]))
-    monkeypatch.setattr(cli,"_spawn_base_ci",lambda req, cfg=None: ("main",NEWER,("Tests",)))
+    monkeypatch.setattr(cli,"_spawn_base_ci",lambda req, **_: ("main",NEWER,("Tests",)))
     path=_write(tmp_path/'main.jsonl',_main_red())
     capsys.readouterr()
     assert _st(root,"--drain-events",str(path))==cli.CANNOT_TELL
     assert launched==[] and "main is red at bbbbbbbbbbbb" in capsys.readouterr().err
-    monkeypatch.setattr(cli,"_spawn_base_ci",lambda req, cfg=None: ("main",HEAD,("Tests",)))
+    monkeypatch.setattr(cli,"_spawn_base_ci",lambda req, **_: ("main",HEAD,("Tests",)))
     assert _st(root,"--drain-events",str(path))==cli.OK
     assert len(launched)==1
     (job,)=eph.records(root)

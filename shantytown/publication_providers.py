@@ -37,6 +37,7 @@ class PublicationProvider(Protocol):
     native_landing: bool
     nested_comments: bool
     numeric_labels: bool
+    timeline_labels: bool
     queue: bool
     result_urls: bool
     short_page_terminal: bool
@@ -100,6 +101,7 @@ class GitHub:
     native_landing = False
     nested_comments = False
     numeric_labels = False
+    timeline_labels = False
     queue = True
     result_urls = True
     short_page_terminal = True
@@ -222,6 +224,7 @@ class Forgejo:
     native_landing = True
     nested_comments = True
     numeric_labels = True
+    timeline_labels = True
     queue = False
     result_urls = False
     short_page_terminal = False

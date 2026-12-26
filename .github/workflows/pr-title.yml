@@ -1,0 +1,27 @@
+name: Pull request title
+
+# Metadata edits must never supersede an in-flight test run.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-title:
+    name: pr-title
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Conventional squash title
+        env:
+          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: python scripts/check-pr-title.py

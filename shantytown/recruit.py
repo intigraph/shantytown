@@ -275,6 +275,11 @@ def metrics(root):
                  f"st_eph_pool_target {target(policy)}",
                  f"st_eph_pool_enabled {int(enabled)}",
                  f"st_eph_pool_recruit_enabled {int(policy.recruit)}"]
+        use = eph.priority_use(root, policy, time.time())
+        lines += [f"st_eph_pool_priority_slots {use['slots']}",
+                  f"st_eph_pool_priority_slots_free {use['free']}",
+                  f"st_eph_pool_priority_wait_max_seconds {use['longest'][0] if use['longest'] else 0:.0f}",
+                  f"st_eph_pool_priority_raised {sum(use['raised'].values())}"]
     except (OSError, ValueError, TypeError, AttributeError):
         return "# ephemeral pool UNKNOWN\n"
     try:
@@ -296,27 +301,32 @@ def metrics(root):
 
 
 def target(policy) -> int:
-    """Keep room for review launches even when ranked work is plentiful."""
-    return max(0, policy.max_agents - policy.recruit_reserve)
+    """Keep room for review launches even when ranked work is plentiful, and the
+    reserved slots free: the pool filling itself is never the P0 somebody waits for."""
+    return max(0, policy.max_agents - policy.recruit_reserve
+               - eph.reserved_slots(policy.max_agents, policy.priority_slots))
 
 
 def free_slots(root, policy, live=None, queued=None) -> int:
-    """target - live - queued. A count that decides needs eph.lock(). Pass the live records
+    """target - live - queued, where P0 work counts against the reserved slots
+    first. A count that decides needs eph.lock(). Pass the live records
     and tickets already read under that lock to avoid reading them again."""
     pool = eph.pool_state(root)
     if pool["paused"] or pool["draining"] or policy.max_agents <= 0:
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    return target(policy) - len(eph.slot_holders(live)) - len(queued)
+    used = [*eph.slot_holders(live), *queued]
+    return min(max(0, policy.max_agents - policy.recruit_reserve) - len(used),
+               target(policy) - sum(1 for job in used if not eph.urgent(job)))
 
 
 def harness_room(root, policy, harness, live=None, queued=None) -> int:
     """This harness's cap minus its live jobs and queued tickets. Caller holds lock()."""
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    used = sum(1 for r in [*eph.slot_holders(live), *queued] if r.get("harness") == harness)
-    return eph.harness_cap(policy, harness) - used
+    used = [r for r in [*eph.slot_holders(live), *queued] if r.get("harness") == harness]
+    return eph.room(used, eph.harness_cap(policy, harness), policy.priority_slots)
 
 
 def _live(recs) -> list[dict]:
