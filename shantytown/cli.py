@@ -3521,6 +3521,8 @@ def _launch_refused(a, why, *, quiet=False) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .job_ssh import use_peer_path
+    use_peer_path()
     a = _parse_args(argv)
     # a.cmd/a.group come from argparse choices, so they are registered verbs.
     with declared_command(a.cmd, getattr(a, "group", None), registered=True):
@@ -8445,6 +8447,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Attended jobs get their exact per-job allowlist (aegis-e579 B).
         # Git destinations already have a receipt if this step fails.
         eph.write_attended_settings(rec, unattended=unattended)
+        if policy.ssh_gates:
+            rec["ssh_gates"] = policy.ssh_gates
+        if not unattended and (gate := eph.write_claude_job_ssh(rec)):
+            rec["ssh_gate"] = str(gate)
         if rec.get("harness") == "codex":
             # The Codex spelling of the same allowlist, in the job's own
             # daemon home: without it every gh call waits on a prompt.
