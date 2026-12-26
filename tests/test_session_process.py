@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat as stat_mode
 import subprocess
 import sys
 import time
@@ -165,11 +166,41 @@ def shells():
         process.wait()
 
 
+def test_unversioned_record_stays_readable_without_migration(tmp_path):
+    rec = _rec(tmp_path)
+    path = eph.record_path(tmp_path, rec["name"])
+    rec.pop("identity_version")
+    original = json.dumps(rec)
+    path.write_text(original)
+    assert eph.read(tmp_path, rec["name"]) == json.loads(original)
+    assert path.read_text() == original
+
+
+def _published_identity(path, name, state):
+    for entry, mode in ((path, 0o600), (path.parent, 0o700)):
+        info = entry.stat()
+        assert info.st_uid == os.geteuid()
+        assert stat_mode.S_IMODE(info.st_mode) == mode
+    record = json.loads(path.read_text())
+    assert type(record["identity_version"]) is int
+    assert record["identity_version"] == 1
+    assert record["name"] == name
+    assert record["state"] == state
+    return record
+
+
 def test_a_launch_names_the_real_process_before_the_agent_starts(tmp_path, monkeypatch, shells):
     rec, pid = _rec(tmp_path), shells()
+    name = rec["name"]
+    path = tmp_path / "ephemeral" / f"{name}.json"
+    _published_identity(path, name, "launching")
     at_start = _launch(tmp_path, rec, monkeypatch, [str(pid)])
-    assert at_start["state"] == eph.LAUNCHING
-    got = at_start[sp.FIELD]
+    got = _published_identity(path, name, "launching")["session_process"]
+    assert at_start["session_process"] == got
+    assert isinstance(got, dict)
+    assert type(got["pid"]) is int
+    assert type(got["start"]) is int
+    assert isinstance(got["boot"], str)
     assert got["pid"] == pid
     if sys.platform.startswith("linux"):        # read again here, by another route
         stat = Path(f"/proc/{pid}/stat").read_text()
@@ -181,7 +212,13 @@ def test_a_launch_names_the_real_process_before_the_agent_starts(tmp_path, monke
     assert {k: v for k, v in at_start.items() if k != sp.FIELD} == json.loads(json.dumps(rec))
     monkeypatch.setattr(eph, "run_step", lambda *a, **kw: None)
     eph.mark_live(tmp_path, rec["name"])
-    assert eph.read(tmp_path, rec["name"])[sp.FIELD] == got
+    live = _published_identity(path, name, "live")
+    assert live["session_process"] == got
+    live.pop("identity_version")
+    eph.write(tmp_path, dict(live, state=eph.ENDING))
+    assert _published_identity(path, name, "ending")["session_process"] == got
+    eph.write(tmp_path, dict(live, state=eph.DONE))
+    _published_identity(path, name, "done")
 
 
 @pytest.mark.linux_only("/proc process inspection")

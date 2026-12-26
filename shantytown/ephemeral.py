@@ -781,6 +781,9 @@ def write(root, rec: dict, *, _run_update: bool = False, _apply_update: bool = F
         current = _read_record(root, p, trusted=True)
     except FileNotFoundError:
         current = None
+    # A lifecycle snapshot can predate the writer that added the version.
+    if current is not None and "identity_version" in current:
+        rec = dict(rec, identity_version=current["identity_version"])
     if not _run_update and current is not None and "shuttle_run" in current:
         rec = dict(rec, shuttle_run=current["shuttle_run"])
     if not _apply_update and current is not None and "apply_messages" in current:
@@ -2129,6 +2132,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
             ended = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(deadline))
             raise Refused(f"job deadline expired: terminal verification window ended {ended}")
     record = {
+        "identity_version": 1,
         "name": name, "job": req.job, "item": req.item, "repo": req.repo,
         "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "harness": harness,
         "model": model_for(harness, policy),
