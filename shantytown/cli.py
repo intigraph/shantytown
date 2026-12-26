@@ -2388,8 +2388,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="atomically write one chaski.live-jobs/v1 snapshot of every live and "
                               "queued job on every forge; valid for five minutes")
     sp_mode.add_argument("--pool", nargs="+", metavar="ACTION",
-                         help="manage the ephemeral pool: status | size N|config | pause | "
-                              "drain | resume")
+                         help="manage the ephemeral pool: status | size N|config | "
+                              "priority-slots N|config | pause | drain | resume")
     sp_mode.add_argument("--stop", metavar="NAME", help="end a job now: report, tear down")
     sp_mode.add_argument("--release-slot", metavar="NAME",
                          help="administrator: free the slot of an ended job whose terminal evidence "
@@ -2451,7 +2451,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--run-apply", action="store_true", help="inside an apply job: execute its one recorded request")
     sp.add_argument("--item", help="the work item this job reports on")
     sp.add_argument("--priority", type=int, default=None,
-                    help="queue priority if over cap, 0 highest (default: the item's)")
+                    help="queue priority if over cap, 0 highest (default: the item's); "
+                         "0 may also use a reserved slot")
+    sp.add_argument("--priority-reason", default=None, metavar="TEXT",
+                    help="why --priority puts this job above its item: who waits, or what "
+                         "is down. Needed for --priority 0 on a pool with reserved slots; "
+                         "--list shows it")
     sp.add_argument("--despite-live", default=None, metavar="REASON",
                     help="launch a task job although the item already has a live or "
                          "queued task job (a deliberate parallel slice); the reason is "
@@ -6841,6 +6846,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     lines = lost_starts.render(lost_starts.evaluate(a.root))
                 except Exception as error:  # noqa: BLE001 — the jobs must still be listed
                     lines = [f"lost starts UNKNOWN: evaluation failed ({type(error).__name__})"]
+                lines += eph.priority_lines(a.root, policy, time.time())
                 lines += eph.render(recs, time.time())
                 from .ephemeral_worktrees import render_operator_decisions
                 lines += render_operator_decisions(a.root)
@@ -7731,7 +7737,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # A claimed ticket precedes pending tickets in the drain order.
             # Counting them here can hide the only free live slot.
             queued = [] if ticket else eph.tickets(a.root)
-            rooms = eph.harness_rooms(policy, eph.live(a.root), queued)
+            rooms = eph.harness_rooms(policy, eph.live(a.root), queued,
+                                      _spawn_place(a, request, ticket))
             if ticket and not admitted:
                 return replace(request, harness=ticket["harness"])
             harness = eph.harness_for(request, policy, profile=profile, room=rooms,
@@ -7781,6 +7788,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # An apply cannot take an override and may be the fix for the pressure
         # itself, so host pressure never holds one, queued or not.
         host_exempt = req.job == "apply" or bool(preflight_overrides.get("host"))
+        # Before a retried original ends: a refusal after that would lose the work.
+        a._raised = None
+        if ticket is not None:
+            a._raised = ticket.get("raised")
+        elif not group and not (a.retry and _spawn_keep_priority(a, old)):
+            a._raised = _spawn_raise(a, policy, req.item, actor)
         if a.retry and not host_exempt:
             if busy := _host_verdict(cfg).refusal:
                 raise eph.Refused(f"{busy}; the original job is unchanged. Retry when it "
@@ -7925,7 +7938,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                name=uid_launch[0]['principal'] if uid_launch else None,
                                recruiter_scope=recruiter_scope, ticket=ticket,
                                pressure="" if host_exempt else pressure.refusal,
-                               ahead=ahead, reclaim=preflight_overrides.get(eph.RECLAIM, ""))
+                               ahead=ahead, priority=a._launch_place["priority"],
+                               reclaim=preflight_overrides.get(eph.RECLAIM, ""))
             except eph.OverCap as over:
                 if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
                     # The free lane may exclude this priority but admit the
@@ -7944,7 +7958,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or recruitment is not None or workflow is not None):
                     raise
                 rc = _spawn_enqueue(a, req, policy, actor, over)
-                if not a.dry_run and (ahead or eph.abandoned_launches(a.root)):
+                if not a.dry_run and (ahead or eph.abandoned_launches(a.root)
+                                      or _spawn_urgent_now(a, policy)):
                     # A slot may be free, or held by a launcher that died. No job
                     # end is sure to come and start the tickets in this line.
                     eph.kick_drain(a.root)
@@ -7954,16 +7969,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if pressure.active:
                 rec["host_admission"] = pressure.wire()
             if rec["harness"] == "codex":
-                # A usage-limit requeue copies this into its ticket.
-                priority = _floored(a, (ticket or {}).get("priority", a.priority))
-                if priority is not None:
-                    rec["priority"] = priority
+                # A usage-limit requeue copies these into its ticket.
                 for flag in ("automatic_pr", "auto_harness"):
                     if getattr(a, "_" + flag, False) or (ticket or {}).get(flag):
                         rec[flag] = True
             if group:
                 rec["bound_haul"] = group
                 rec["priority"] = _floored(a, a._bound_first.priority)
+            if a._raised:
+                # Shown on --list for as long as the job is.
+                rec["raised"] = dict(a._raised)
+            if ticket is not None:
+                rec["queued_since"] = eph._waits_since(ticket)
             if task_brief:
                 rec["task_brief"] = task_brief
             if read_only:
@@ -8568,12 +8585,58 @@ def _spawn_place(a, req, ticket) -> dict:
                 rank=_spawn_rank(a, req.item), enqueued_at=time.time())
 
 
+def _spawn_raise(a, policy, item, actor) -> dict | None:
+    """Who puts this job above its item's priority, and why; None when nobody does.
+
+    P0 decides who gets a reserved slot. Taken without a word, every job becomes
+    P0 and a slot is worth nothing, so there it needs a reason that --list shows."""
+    reason = " ".join((getattr(a, "priority_reason", None) or "").split())[:200]
+    if a.priority is None:
+        if reason:
+            from . import ephemeral as eph
+            raise eph.Refused("--priority-reason needs --priority")
+        return None
+    snapshot = getattr(a, "_spawn_item_snapshot", None)
+    level = snapshot.priority if getattr(snapshot, "id", None) == item else None
+    if level is not None and a.priority >= level or level is None and a.priority > 0:
+        return None
+    if policy.priority_slots > 0 and a.priority <= 0 and not reason:
+        from . import ephemeral as eph
+        shown = "of UNKNOWN priority" if level is None else f"P{level}"
+        raise eph.Refused(f"{item} is {shown} and --priority {a.priority} may take a slot kept for "
+                          "urgent work; say why with --priority-reason TEXT (a person waits, an "
+                          "outage, an order with a time). Nothing was launched or queued")
+    return {"from": level, "by": actor or "operator", "at": time.time(),
+            **({"reason": reason} if reason else {})}
+
+
+def _spawn_keep_priority(a, old) -> bool:
+    """A retry stands no lower than the job it replaces. As ordinary work it
+    could find no slot, after the original in a reserved one had ended."""
+    snapshot = getattr(a, "_spawn_item_snapshot", None)
+    kept, level = old.get("priority"), getattr(snapshot, "priority", None)
+    if a.priority is not None or kept is None or (level is not None and kept >= level):
+        return False
+    a.priority, a._raised = kept, old.get("raised")
+    return True
+
+
+def _spawn_urgent_now(a, policy) -> bool:
+    """Whether a P0 that was just queued could start: then a drain starts now, and
+    does not wait for a job end or a tend pass."""
+    from . import ephemeral as eph, queue_wake
+    return (policy.priority_slots > 0 and eph.urgent(a._launch_place)
+            and queue_wake.state(a.root) == queue_wake.CLEAR)
+
+
 def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
     """The queue ticket that asks for exactly what this launch was asked for."""
     from . import ephemeral as eph
     replacement = eph.ticket_for(req, harness=rec["harness"], priority=priority,
                                  requester=actor, now=time.time())
     replacement["rank"] = _spawn_rank(a, req.item)
+    if rec.get("raised"):
+        replacement["raised"] = dict(rec["raised"])
     if getattr(a, "_auto_harness", False):
         replacement["auto_harness"] = True
     if ticket is not None:
@@ -8750,7 +8813,7 @@ def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip, host_hold: str
     eph.release_usage_holds(queue, jobs, now)
     candidates = eph.route(queue, eph.live_jobs(jobs), cap=r["cap"],
                            harness_caps=r["harness_caps"], shares=r["shares"],
-                           job_caps=r["job_caps"])
+                           job_caps=r["job_caps"], priority_slots=r["priority_slots"])
     for t in candidates:
         if t["id"] in skip or (t.get("not_before") or 0) > now or t["item"] in states:
             continue
@@ -8815,6 +8878,8 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
                             requester=actor, now=time.time(), despite_live=despite,
                             not_before=getattr(over, "not_before", None))
     ticket["rank"] = rank
+    if getattr(a, "_raised", None):
+        ticket["raised"] = dict(a._raised)
     if reservation is not None:
         eph.carry_scope(ticket, reservation)
     if getattr(a, "_auto_harness", False):
@@ -9034,6 +9099,14 @@ def _spawn_pool(a, cfg, actor) -> int:
             raise eph.Refused("foreground offload is limited to one job")
         change = {"size": size}
         verb = f"size {size}" if size is not None else f"size back to config ({cfg.ephemeral.max_agents})"
+    elif action == "priority-slots" and len(rest) == 1:
+        slots = None if rest[0] == "config" else int(rest[0]) if rest[0].isdecimal() else -1
+        if slots is not None and not 0 <= slots < max(1, policy.max_agents):
+            raise eph.Refused(f"--pool priority-slots takes `config` or an integer from 0 to below "
+                              f"the pool size ({policy.max_agents}), not {rest[0]!r}")
+        change = {"priority_slots": slots}
+        verb = (f"priority slots back to config ({cfg.ephemeral.priority_slots})" if slots is None
+                else f"priority slots {slots}")
     elif action == "pause" and not rest:
         change, verb = {"paused": True}, "paused: spawns queue, nothing launches"
     elif action == "drain" and not rest:
@@ -9042,14 +9115,14 @@ def _spawn_pool(a, cfg, actor) -> int:
         change, verb = {"paused": False, "draining": False}, "resumed"
     else:
         raise eph.Refused(f"unknown --pool action {' '.join(a.pool)!r}; one of status, "
-                          "size N|config, pause, drain, resume")
+                          "size N|config, priority-slots N|config, pause, drain, resume")
     if a.dry_run:
         print(f"  would set the ephemeral pool {verb}")
         return OK
     with eph.lock(a.root):
         eph.set_pool(a.root, actor=actor, now=now, **change)
     print(f"  ephemeral pool {verb} (by {actor or 'operator'})")
-    if action in ("resume", "size"):
+    if action in ("resume", "size", "priority-slots"):
         # Freed or added capacity goes to the queue now, the same kick a job
         # end gives: still no poller.
         eph.kick_drain(a.root)
@@ -11146,7 +11219,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                     eph.drop(a.root, ticket["id"], "merge jobs retired; forge auto-merge owns CI wait", time.time())
         _sweep_alert_tickets(a)
     if a.dry_run:
-        free = max(0, policy.max_agents - len(eph.slot_holders(eph.live(a.root))))
+        holders = eph.slot_holders(eph.live(a.root))
+        free = max(0, policy.max_agents - len(holders))
+        kept = eph.reserved_free(holders, policy.max_agents, policy.priority_slots)
         queued = eph.tickets(a.root)
         pool = eph.pool_state(a.root)
         from . import disk as disk_mod
@@ -11157,7 +11232,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
             if reason:
                 print(f"  {reason}")
         print(f"would drain {len(order)} of {len(queued)} queued ticket(s) "
-              f"into {free} free slot(s)")
+              f"into {free} free slot(s)" + (f", {kept} only for P0" if kept else ""))
         for ticket, line in zip(order, eph.render_tickets(order, time.time()), strict=True):
             print(f"  {line}  {eph.budget_preview(ticket, policy)}")
         return OK
@@ -11193,7 +11268,8 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
             ticket, notes = eph.claim_next(
                 a.root, cap=r["cap"], now=time.time(),
                 harness_caps=r["harness_caps"], shares=r["shares"],
-                job_caps=r["job_caps"], disk_hold=disk_hold, host_hold=host_hold,
+                job_caps=r["job_caps"], priority_slots=r["priority_slots"],
+                disk_hold=disk_hold, host_hold=host_hold,
                 # From the same reading as disk_hold: a second read could see a
                 # different floor and admit a reclaim job the hold did not judge.
                 disk_reclaim=reading.state == disk_mod.LOW,
@@ -23641,7 +23717,8 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
                 cap = verdict.max_agents
                 room[lane] = None if cap is None else cap - charged.get(gov, 0)
         return cv.lane_rows(eph.slot_holders(live), {h: eph.harness_cap(policy, h) for h in eph.BALANCE_HARNESSES},
-                            host_cap=policy.max_agents, governor_room=room,
+                            host_cap=policy.max_agents - eph.reserved_slots(
+                                policy.max_agents, policy.priority_slots), governor_room=room,
                             paused=bool(pool["paused"] or pool["draining"]))
 
     snapshot = {}
