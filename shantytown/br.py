@@ -523,8 +523,11 @@ def _select_plate(tracker, agent, seen, failures, read_ready, warn, *, held=None
                     tx=tx if type(tx) is int and 0 <= tx < 2**64 else None)
     # Same rule as beads.plate: a blocked plate must name its blocker. One extra
     # read, only in the case that would otherwise burn a whole turn.
-    # A resume skips it: the dispatcher reads that item, and names it, anyway.
-    if held is None and is_blocked(row.get("status"), row.get("id", ""), ready_ids):
+    if is_blocked(row.get("status"), row.get("id", ""), ready_ids):
+        # A resume has nothing to run when its best item is not ready. The
+        # dispatcher refuses an open dependency but not an external blocker.
+        if held is not None:
+            return None
         item = name_the_blocker(tracker, item)
     return item
 

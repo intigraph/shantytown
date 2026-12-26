@@ -176,6 +176,16 @@ def test_skipping_held_work_keeps_dependency_readiness(board):
     assert dispatched(board.cycle()[0]) == "test-next"
 
 
+def test_an_unready_replacement_is_not_dispatched_in_place_of_held_work(board):
+    iri = "https://example.test/external"
+    waiting = dict(iri=iri, graph=None, ask="ASK {}", condition="ask", state="waiting",
+                   observed_at=None, actor="owner", created_at="2029-12-01T00:00:00Z")
+    board.item("test-held", "in_progress", ledger(FUTURE))
+    board.item("test-stuck", gates=ledger(blockers={iri: waiting}))
+    text, _ = board.cycle()
+    assert dispatched(text) is None and "test-held stays open" in text
+
+
 @pytest.mark.parametrize("queued", [1, 12])
 def test_gated_and_ungated_cycles_cost_the_same_single_read(tmp_path, monkeypatch, queued):
     counts, reads = {}, []
