@@ -3770,9 +3770,9 @@ def test_merge_and_review_holders_name_live_jobs_and_tickets_per_pr_and_head(tmp
     assert eph.merge_holders(tmp_path, "o/n", 8, ticket="q-00000000000a") == []
     assert eph.merge_holders(tmp_path, "o/other", 7) == []
     _merge_ticket(tmp_path, "q-00000000000b", job="review", item="it-9", pr=9, head="h1")
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == ["q-00000000000b (queued ticket)"]
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h2") == []   # new head: new review
-    assert eph.review_holders(tmp_path, "it-8", "o/n", 9, "h1") == []
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1") == ["q-00000000000b (queued ticket)"]
+    assert eph.review_holders(tmp_path, "o/n", 9, "h2") == []   # new head: new review
+    assert eph.review_holders(tmp_path, "o/other", 9, "h1") == []
 
 
 def test_guarded_merge_of_an_already_queued_pr_reports_enqueued_and_never_merges(store, capsys):
