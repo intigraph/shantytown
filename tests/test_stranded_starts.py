@@ -351,6 +351,8 @@ def test_an_unknown_ticket_is_not_alerted_and_a_failed_write_is_tried_again(root
         "q-000000000001 stranded: message to lead1 NOT written (OSError)"]
     assert ss.alert(root, result, recipient=lambda _r: "lead1", persist_event=broken)
     assert len(calls) == 2
+    assert ss.alert(root, result, recipient=lambda _r: 1 / 0, persist_event=broken) == [
+        "q-000000000001 stranded: recipient UNKNOWN (ZeroDivisionError)"]
 
 
 # --- the gauge --------------------------------------------------------------------------------

@@ -11452,17 +11452,16 @@ def _spawn_stranded_recipient(a):
     administrator. A job's name is no inbox: the job ended with the ticket's work."""
     from . import ephemeral as eph
     files = FilesRegistry(Path(a.root) / "crew")
-    cfg, _err = config.load_or_default(Path(a.root))
-    admin, _ = _spawn_administrator(files, cfg)
 
     def recipient(requester):
+        # Read only when a ticket is stranded: most passes have nobody to tell.
         if requester and not eph.is_ephemeral_name(requester):
             try:
                 files.get(requester)
                 return requester
             except Exception:  # noqa: BLE001 — no card here: the host's lead is told
                 pass
-        return admin
+        return _spawn_administrator(files, config.load_or_default(Path(a.root))[0])[0]
     return recipient
 
 

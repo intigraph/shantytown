@@ -248,7 +248,11 @@ def alert(root, result: dict, *, recipient, persist_event, now=None) -> list[str
         marker = _alerted(root, row["ticket"])
         if marker.exists():
             continue
-        to = recipient(row.get("requester"))
+        try:
+            to = recipient(row.get("requester"))
+        except Exception as error:  # noqa: BLE001 — tried again on the next pass
+            lines.append(f"{row['ticket']} stranded: recipient UNKNOWN ({type(error).__name__})")
+            continue
         if not to:
             lines.append(f"{row['ticket']} stranded: nobody to tell (no lead card)")
             continue
