@@ -360,7 +360,7 @@ def evaluate(root, *, now=None) -> dict:
                 and result.get("verdict") in ("approve", "request-changes")):
             for key in _about(rec):
                 verdicts.setdefault(key, []).append(
-                    (rec.get("head"), _number(rec.get("spawned_at")) or 0.0))
+                    (_read_head(rec), _number(rec.get("spawned_at")) or 0.0))
     def job(rec):
         result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
         cause = result.get("cause")
@@ -416,6 +416,7 @@ def evaluate(root, *, now=None) -> dict:
         verdict(rec)
 
     board_at, board = _board(root, unknown)
+    fresh = board_at is not None and now - board_at <= BOARD_STALE_S
     def closed(row):
         """A listing newer than the failed start lacks the item, or says it is closed."""
         facts = board.get(row["item"])
@@ -431,7 +432,9 @@ def evaluate(root, *, now=None) -> dict:
         facts = board.get(item)
         if closed(row) or (facts is not None and _parked(facts, now)):
             continue
-        lost.append(dict(row, state="open" if facts is not None else "unknown"))
+        # An old listing still has items that were closed since, and only the host that
+        # owns the fleet sweep writes one. So the item is open by a fresh listing alone.
+        lost.append(dict(row, state="open" if facts is not None and fresh else "unknown"))
     # While its item is open, a lost review is one more failed start of that item. Once
     # the item is closed nothing starts it again, so only a verdict or a holder ends it.
     unread = {key: row for key, row in reviews.items() if key not in reviewing
@@ -442,10 +445,12 @@ def evaluate(root, *, now=None) -> dict:
             start = row["start"]
             if "--ephemeral" in start and "--despite-blocker" not in start:
                 start += " --despite-blocker 'WHY'"     # a closed item refuses without it
-            lost.append(dict(row, state="closed", start=start, **{"class": UNREVIEWED}))
+            # st's own refusal said that the item is closed, or a fresh listing does.
+            state = "closed" if row.get("closed") or fresh else "unknown"
+            lost.append(dict(row, state=state, start=start, **{"class": UNREVIEWED}))
     lost.sort(key=lambda r: (_priority(r["priority"]), r["at"], r["item"]))
     silent, unseen = (None, None)
-    if board_at is not None and now - board_at <= BOARD_STALE_S:
+    if fresh:
         skip = held | {r["item"] for r in lost} | {
             i for i, (_, ended) in ran.items() if now - ended < QUIET_AFTER_JOB_S}
         silent, unseen = _silent(root, board, skip, now, unknown)
@@ -460,6 +465,15 @@ def evaluate(root, *, now=None) -> dict:
 def _key(row: dict) -> str:
     """What a lost review is about: its pull request, or its item when that is not known."""
     return row.get("pull") or row["item"]
+
+
+def _read_head(rec: dict) -> str | None:
+    """The head a review job REPORTED, or None when its record does not say.
+
+    Never the head it was launched on: a pull request moves while its review waits, and
+    the reviewer reads the current head. Older records kept it only for an approval."""
+    landing = rec.get("landing")
+    return rec.get("reviewed_head") or (landing.get("head") if isinstance(landing, dict) else None)
 
 
 def _has_verdict(row: dict, verdicts) -> bool:
@@ -533,6 +547,12 @@ def _age(seconds: float) -> str:
     return f"{minutes}m" if minutes < 120 else f"{minutes // 60}h"
 
 
+def _one_line(text: str) -> str:
+    """Text a person wrote may hold a line break, and a break here is one more line at
+    every stop. Only the breaks go: a copied command keeps its other spaces."""
+    return " ".join(text.splitlines())
+
+
 def line(row: dict, now: float) -> str:
     """One line per lost start, with the one command that starts it again."""
     reason = " ".join(row["reason"].split()).removeprefix("launch refused: ")
@@ -540,11 +560,12 @@ def line(row: dict, now: float) -> str:
     if what == UNREVIEWED:
         what = (f"merged without review, {row.get('pull') or 'pull request UNKNOWN'}"
                 + (f" at {row['head'][:12]}" if row.get("head") else ""))
-    return (f"{row['item']}  LOST START  {_p(row['priority'])}  "
-            f"{row.get('job') or '?'}  {_age(now - row['at'])} ago  {what}: "
-            f"{reason[:140]}{'...' if len(reason) > 140 else ''}"
-            + ("  [item state UNKNOWN]" if row["state"] == "unknown" else "")
-            + f"  start again: {row['start']}")
+    return _one_line(
+        f"{row['item']}  LOST START  {_p(row['priority'])}  "
+        f"{row.get('job') or '?'}  {_age(now - row['at'])} ago  {what}: "
+        f"{reason[:140]}{'...' if len(reason) > 140 else ''}"
+        + ("  [item state UNKNOWN]" if row["state"] == "unknown" else "")
+        + f"  start again: {row['start']}")
 
 
 def render(result: dict) -> list[str]:
@@ -559,7 +580,7 @@ def render(result: dict) -> list[str]:
         lines.append(f"{len(result['silent_unread'])} more P0/P1 directive item(s) have no job; "
                      "st cannot see here whether their dependencies are open")
     if lines and result["hosts_unread"]:
-        lines.append("jobs on other host(s) UNKNOWN: " + ", ".join(result["hosts_unread"]))
+        lines.append(_one_line("jobs on other host(s) UNKNOWN: " + ", ".join(result["hosts_unread"])))
     if result["unknown"]:
         lines.append(unknown_line(result["unknown"]))
     return lines
@@ -568,8 +589,9 @@ def render(result: dict) -> list[str]:
 def unknown_line(names: list) -> str:
     """One line for every record that did not read."""
     more = len(names) - 5
-    return (f"lost starts UNKNOWN: {len(names)} record(s) did not read: "
-            f"{', '.join(names[:5])}{f' +{more} more' if more > 0 else ''}")
+    return _one_line(
+        f"lost starts UNKNOWN: {len(names)} record(s) did not read: "
+        f"{', '.join(names[:5])}{f' +{more} more' if more > 0 else ''}")
 
 
 SETTLE = ("A lost start stays until its item has a later job or is closed or parked; one that is "
@@ -613,10 +635,12 @@ def metrics(root, *, now=None) -> str:
 # --- every stop, until it is solved --------------------------------------------------
 
 def notice(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
-    """(what `me` is told at this stop, what st could not read), each "" when there is none.
+    """(what `me` is told at this stop, what st does not know), each "" when there is none.
 
     Only the first may hold a stop. Nobody can solve a record that does not read by
     taking a turn, so the second is a line and a metric, and never a reason to block.
+    The same goes for lost starts whose item may be closed: a missing listing made every
+    old refusal lost again and held each stop.
 
     The administrator, who schedules the jobs, sees every lost start; anyone else sees
     those they asked for. The last tend evaluation only says whether to look: the
@@ -638,13 +662,15 @@ def notice(root, me: str, *, administrator: bool, now=None) -> tuple[str, str]:
     result = evaluate(root, now=now)
     rows = mine(result)
     unread = unknown_line(result["unknown"]) if result["unknown"] else ""
-    if not rows:
-        return "", unread
+    counts = Counter(_p(row["priority"]) for row in rows)
+    counted = f"{len(rows)} (" + ", ".join(f"{p} {n}" for p, n in sorted(counts.items())) + ")"
+    if all(row["state"] == "unknown" for row in rows):
+        aside = [f"lost starts with item state UNKNOWN: {counted}, no fresh listing shows the "
+                 "item; see `st agent spawn --list`"] * bool(rows)
+        return "", "\n".join(aside + [unread] * bool(unread))
     # One line with the counts, then the newest urgent ones. The first day found dozens
     # of old cases, and a wall of lines at every stop is what people learn to skip.
-    counts = Counter(_p(row["priority"]) for row in rows)
-    head = (f"LOST STARTS, shown at every stop until solved: {len(rows)} ("
-            + ", ".join(f"{p} {n}" for p, n in sorted(counts.items())) + ")")
+    head = f"LOST STARTS, shown at every stop until solved: {counted}"
     if administrator and result["silent"]:
         head += f"; {len(result['silent'])} silent P0/P1 directive item(s)"
     urgent = sorted((r for r in rows if r["priority"] in (0, 1)), key=lambda r: -r["at"])

@@ -1405,9 +1405,11 @@ nothing has replaced. It is shown until it is solved.
 - **Merged without review.** Merging a pull request closes its item, and a review still
   in the queue is then dropped. So a closed item never solves a lost **review**: it is
   shown as `merged without review`, with the item and the pull request. A review verdict
-  at the merged head solves it, or a settling line (below). st takes the head that the
-  dropped ticket names as the merged one; when it names none, a review that started
-  after the drop counts. A review done on another host is not seen here.
+  at the merged head solves it, or a settling line (below). A verdict counts at the head
+  the reviewer reported (`--report --head`, kept as `reviewed_head` in the job record),
+  not at the head the review was launched on. st takes the head that the dropped ticket
+  names as the merged one; when it names none, a review that started after the drop
+  counts. A review done on another host is not seen here.
 - **Settled without a job.** Write a comment with
   `st work item comment ITEM --file FILE` that has a line starting `PARKED: why` or
   `DONE BY HAND: why`. A crew signature such as `boss 2026-01-31 14:05Z. ` may stand
@@ -1433,6 +1435,9 @@ that the tend pass reads for new seeds, kept in `ephemeral/lost-starts/board.jso
 A record that does not read is counted and named as UNKNOWN, never taken as zero. It is
 one line at a stop and never blocks one, since no turn of an agent can repair it. An
 item is taken as closed only when a listing newer than its failed start lacks it.
+Only the host that owns the fleet sweep writes the listing. Where it is missing, torn or
+over an hour old, or does not have the item yet, a lost start is still listed and counted,
+marked `[item state UNKNOWN]`, and does not block a stop: its item may be closed.
 
 Each tend pass publishes, with no item text in any label:
 

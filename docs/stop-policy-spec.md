@@ -105,7 +105,8 @@ turns an ALLOW into a BLOCK at every stop until it is solved, and is appended to
 BLOCK. It is not once per state like rank 2a, because one missed message is what
 let an item stand still. The one stop that answers the notice is let through. A
 stand-down and the routine-wake budget stay ALLOW and only log it. A record that st
-cannot read is logged as UNKNOWN and never turns an ALLOW into a BLOCK. For a lead the
+cannot read, or a lost start whose item no fresh listing shows, is logged as UNKNOWN and
+never turns an ALLOW into a BLOCK. For a lead the
 notice comes after the hold and the session ceiling.
 
 Rank 2 above rank 3 is the whole fix: hibernate can now only fire in a state where

@@ -3,6 +3,7 @@ import io
 import json
 import re
 import shlex
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -234,9 +235,11 @@ def closed_review(root, head=HEAD, at=NOW - 2 * HOUR, **extra):
     board(root, {"id": "it-9"})
 
 
-def verdict(root, head, spawned, say="approve", pr=7, **extra):
+def verdict(root, head, spawned, say="approve", pr=7, launched="c" * 40, **extra):
+    """A review that REPORTED `head`; the head it was launched on says something else."""
     job(root, name="eph-review-abc123", spawned=spawned, job="review", repo="o/n", pr=pr,
-        head=head, **{**ended("report", "read it", spawned + 60, say), **extra})
+        **{"head": launched, "reviewed_head": head,
+           **ended("report", "read it", spawned + 60, say), **extra})
 
 
 def test_a_review_dropped_by_the_merge_of_its_own_pull_request_is_shown(root):
@@ -267,6 +270,20 @@ def test_only_a_verdict_at_the_merged_head_settles_a_lost_review(
     closed_review(root, ticket_head)
     verdict(root, head, spawned, say)
     assert lost(root) == ([] if solved else ["it-1"])
+
+
+@pytest.mark.parametrize("merged, solved", [(OTHER, True), (HEAD, False)])
+def test_a_verdict_counts_at_the_head_the_reviewer_reported_not_the_launch_head(root, merged, solved):
+    """Launched on HEAD, the pull request moved, and OTHER is what was read."""
+    closed_review(root, merged)
+    verdict(root, OTHER, NOW - HOUR, launched=HEAD)
+    assert lost(root) == ([] if solved else ["it-1"])
+
+
+def test_an_approval_recorded_before_the_field_existed_counts_at_its_landing_head(root):
+    closed_review(root, OTHER)
+    verdict(root, None, NOW - HOUR, launched=HEAD, landing={"state": "auto-merge", "head": OTHER})
+    assert lost(root) == []
 
 
 def test_no_other_event_on_the_item_settles_a_lost_review(root):
@@ -447,7 +464,6 @@ def test_a_holders_comment_solves_it_until_the_next_failed_start(
     board(root, {"id": "it-1"})
     assert comment(root, tmp_path, body, monkeypatch, actor)["comment"] == "verified"
     assert lost(root) == ([] if solved else ["it-1"])
-    import time
     drop(root, at=time.time() + 60, n=2)
     board(root, {"id": "it-1"}, at=time.time() + 90)
     assert lost(root, time.time() + 120) == ["it-1"]
@@ -584,6 +600,21 @@ def test_the_first_day_is_one_line_of_counts_and_the_newest_five_urgent_ones(roo
     assert len(ls.render(ls.evaluate(root, now=NOW))) >= 23 + 19
 
 
+def test_a_line_break_in_free_text_does_not_add_a_line(root):
+    rows = [f"it-{n}" for n in range(6)]
+    board(root, *({"id": i} for i in rows))
+    for n, item in enumerate(rows):
+        drop(root, item, n=n, reason="launch refused:\nno\r\nroom",
+             despite_blocker="first\nsecond\r\nthird\u2028fourth", tags="a\nb")
+    drop(root, "it-0", n=9, id="q-\ntorn", dropped_at=None)
+    ls.refresh(root, now=NOW)
+    text, _aside = ls.notice(root, "boss", administrator=True, now=NOW)
+    assert len(text.splitlines()) == 7
+    assert "--despite-blocker 'first second third fourth'" in text
+    result = ls.evaluate(root, now=NOW)
+    assert all(len(line.splitlines()) == 1 for line in ls.render(result))
+
+
 def _haul_stop(root, monkeypatch, capsys, who="lead1"):
     monkeypatch.setattr(stop_event, "_haul", lambda *a, **k: 0)
     monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
@@ -596,7 +627,7 @@ def _haul_stop(root, monkeypatch, capsys, who="lead1"):
 def test_a_held_or_paused_lead_is_not_blocked(root, monkeypatch, capsys, held):
     from shantytown import agent_hold, session_budget
     from shantytown.stopped import FilesStops
-    board(root, {"id": "it-1"})
+    board(root, {"id": "it-1"}, at=time.time())
     drop(root)
     ls.refresh(root)
     with monkeypatch.context() as during:
@@ -632,8 +663,49 @@ def test_an_unreadable_record_alone_never_blocks_a_stop(root, monkeypatch, capsy
     assert "st_eph_lost_start_unknown_records 1\n" in ls.metrics(root, now=NOW)
 
 
+@pytest.mark.parametrize("listing", ["missing", "torn", "too old", "not the sweep owner"])
+def test_a_lost_start_whose_item_state_is_not_known_is_shown_and_never_blocks(
+        root, monkeypatch, capsys, listing):
+    """Its item was closed since. Without a fresh listing st cannot know, and held each stop."""
+    now = time.time()
+    path = ls.directory(root) / "board.json"
+    drop(root, at=now - 5 * HOUR)
+    if listing == "torn":
+        path.parent.mkdir()
+        path.write_text("{torn")
+    elif listing == "too old":          # it still has the item, open as it was then
+        board(root, {"id": "it-1"}, at=now - ls.BOARD_STALE_S - 60)
+    elif listing == "not the sweep owner":     # nothing here has written it since before the drop
+        board(root, {"id": "it-9"}, at=now - 9 * HOUR)
+    text = ls.metrics(root, now=now)
+    assert 'st_eph_lost_starts{priority="0",reason="approved-head"} 1\n' in text
+    (line, *_rest) = ls.render(ls.evaluate(root, now=now))
+    assert line.startswith("it-1  LOST START  P0") and "[item state UNKNOWN]" in line
+    said = "lost starts with item state UNKNOWN: 1 (P0 1)"
+    for _ in range(3):
+        after = stop_policy._with_lost_starts(
+            root, "boss", stop_policy.Inputs(me="boss", role="administrator"),
+            stop_policy.Verdict(False, "", stop_policy.BY_NOTHING))
+        assert not after.block and after.by == stop_policy.BY_NOTHING and said in after.reason
+        got = _haul_stop(root, monkeypatch, capsys)
+        assert got.out == "" and said in got.err
+    # The same start does hold a stop once a fresh listing shows its item open.
+    board(root, {"id": "it-1"}, at=now)
+    assert "it-1  LOST START" in json.loads(_haul_stop(root, monkeypatch, capsys).out)["reason"]
+
+
+def test_an_old_listing_does_not_make_an_unread_merge_block_either(root):
+    drop(root, job="review", head=HEAD, reason="queue age limit: waited 24h")
+    board(root, {"id": "it-9"}, at=NOW - 2 * HOUR)
+    ls.refresh(root, now=NOW)
+    text, aside = ls.notice(root, "boss", administrator=True, now=NOW)
+    assert text == "" and "item state UNKNOWN: 1 (P0 1)" in aside
+    board(root, {"id": "it-9"})
+    assert "merged without review" in ls.notice(root, "boss", administrator=True, now=NOW)[0]
+
+
 def test_a_lead_is_blocked_at_the_stop_and_let_go_at_the_next(root, monkeypatch, capsys):
-    board(root, {"id": "it-1"})
+    board(root, {"id": "it-1"}, at=time.time())
     drop(root)
     ls.refresh(root)
     out = json.loads(_haul_stop(root, monkeypatch, capsys).out)
@@ -642,7 +714,7 @@ def test_a_lead_is_blocked_at_the_stop_and_let_go_at_the_next(root, monkeypatch,
 
 
 def test_the_administrators_quiet_stop_becomes_a_block_and_a_stand_down_stays_quiet(root):
-    board(root, {"id": "it-1"})
+    board(root, {"id": "it-1"}, at=time.time())
     drop(root)
     ls.refresh(root)
     inp = stop_policy.Inputs(me="boss", role="administrator")
