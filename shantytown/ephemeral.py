@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import job_names, job_profiles
+from . import job_names, job_profiles, job_ssh
 from .disk import PRESSURE_HEADROOM_GB
 
 PREFIX = job_names.PREFIX
@@ -784,6 +784,46 @@ def slot_holders(jobs):
     return [r for r in jobs if not released(r)]
 
 
+def review_target_path(root, name: str) -> Path:
+    return ledger_dir(root) / "review-targets" / _path(root, name).name
+
+
+def bind_review_target(root, rec: dict) -> None:
+    """Write down which pull request this review job was launched on.
+
+    A job's own report rewrites its record, so a repo or PR read from there
+    could aim the controller's verdict comment at another pull request. Only
+    the launch writes this file. It is protected by its place, not by a
+    signature: a process of the same user can still change it.
+
+    An unusable directory is a refusal too: the launch ends a refused job, but
+    an OSError would leave it LAUNCHING until the recovery pass."""
+    try:
+        _write_record(root, review_target_path(root, rec["name"]),
+                      {"name": rec["name"], "forge": rec["forge"], "repo": rec["repo"],
+                       "pr": rec["pr"], "head": rec.get("head")})
+    except OSError as error:
+        raise Refused(f"the review target is not bound ({type(error).__name__})") from None
+
+
+def review_target(root, name: str) -> dict:
+    """The pull request the job was launched on. Refused without a whole one."""
+    try:
+        target = _read_record(root, review_target_path(root, name), trusted=True)
+    except FileNotFoundError:
+        raise Refused("no pull request was bound at launch") from None
+    except _RECORD_ERRORS as error:
+        raise Refused(f"the target bound at launch is unreadable ({type(error).__name__})") from None
+    if (not isinstance(target, dict) or target.get("name") != name
+            or not isinstance(target.get("forge"), str)
+            or not isinstance(target.get("repo"), str) or not _REPO.fullmatch(target["repo"])
+            or type(target.get("pr")) is not int or target["pr"] < 1):
+        raise Refused("the target bound at launch is malformed")
+    if not isinstance(target.get("head"), str) or not _SHA.fullmatch(target["head"]):
+        raise Refused("no head was bound at launch")
+    return target
+
+
 def unreserve(root, name: str) -> bool:
     """Drop a spawn's bare admission reservation (aegis-wye3.2). Call under lock().
 
@@ -1235,19 +1275,52 @@ def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
     return held
 
 
+def _same_review(r, item, repo, pr) -> bool:
+    return (r.get("job") == "review" and r.get("item") == item and r.get("repo") == repo
+            and str(r.get("pr")) == str(pr))
+
+
+def pinned_review_heads(root, item: str, repo, pr) -> set[str]:
+    """Heads that live reviews and queued review tickets of this PR are pinned to.
+
+    Read without lock(): it only decides whether a headless request needs the
+    PR's current head before review_holders runs under the lock."""
+    return {r["head"] for r in [*live(root), *tickets(root)]
+            if _same_review(r, item, repo, pr) and r.get("head")}
+
+
 def review_holders(root, item: str, repo, pr, head, *, ticket: str | None = None,
-                   superseded: str | None = None) -> list[str]:
+                   superseded: str | None = None, current_head: str | None = None) -> list[str]:
     """Live review jobs and queued or claimed review tickets for the same
     (item, repo#pr, head) (aegis-1jtb, sattler 2026-11-28: five duplicate review
     tickets queued for one item within two minutes). A new head is a new review
-    and does not coalesce. Caller holds lock()."""
-    def same(r):
-        return (r.get("job") == "review" and r.get("item") == item and r.get("repo") == repo
-                and str(r.get("pr")) == str(pr) and (r.get("head") or None) == (head or None))
+    and does not coalesce. Caller holds lock().
+
+    A request without a head reviews whatever head the PR has at launch, and
+    the launch pins that head onto its record. So a headless request matches a
+    review pinned to `current_head`, the PR's head now: compared exactly, a
+    queued headless ticket and a live review pinned to the current head both
+    launched (two reviews of one PR head, measured 2026-12-25). It does not
+    match a review pinned to an older head, because after the PR moves that
+    review is not this one and the new head still needs its review. With the
+    current head unread, a headless request matches only headless reviews.
+
+    An explicit head matches a headless queued ticket, which will review the
+    PR's head when it launches, but not a headless live review: that launch
+    could not pin its head, so nothing shows it is reviewing this one."""
+    head = head or None
+
+    def same(r, queued):
+        theirs = r.get("head") or None
+        if head is None:
+            matches = theirs is None or (current_head is not None and theirs == current_head)
+        else:
+            matches = theirs == head or (queued and theirs is None)
+        return _same_review(r, item, repo, pr) and matches
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
-            if same(r) and r.get("name") != superseded]
+            if same(r, False) and r.get("name") != superseded]
     held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
-             if same(t) and t.get("id") != ticket]
+             if same(t, True) and t.get("id") != ticket]
     return held
 
 
@@ -1750,14 +1823,15 @@ def _job_deadline(now: float, seconds: int, ceiling: int = 360) -> float:
 
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
          role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None, ticket=None,
-         pressure="", ahead=(), priority=None) -> dict:
+         pressure="", ahead=(), priority=None, reclaim="") -> dict:
     """Admit or refuse, and build the ledger record. Writes nothing.
 
     `priority` decides which slots this launch may use. It passes only the caps:
     pause, disk, host pressure and a harness that is off refuse a P0 as well.
 
     `ahead` are the tickets whose turn for a slot comes before this launch.
-    `pressure` is host_admission's refusal, read by the caller for THIS launch."""
+    `pressure` is host_admission's refusal, read by the caller for THIS launch.
+    `reclaim` is the --reclaim reason: such a job may launch below the disk floor."""
     validate(req)
     authority(actor, role_of, require_verified=policy.require_verified_identity,
               recruiter_scope=recruiter_scope, request=req, root=root, host=host,
@@ -1787,8 +1861,16 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     # Disk below its floor QUEUES (aegis-xa6w): the work is fine, the host just
     # has nowhere to put its worktree yet. OverCap is the queueing refusal.
     from . import disk
-    if refusal := disk.read(policy, root).refusal():
-        raise OverCap(refusal)
+    reading = disk.read(policy, root)
+    if refusal := reading.refusal():
+        # One job sent to free space may pass a LOW floor (never a LOST one:
+        # blind is held). 2026-12-25 the reclaim job itself queued behind the
+        # floor it was meant to lift, and a crew member freed space by hand.
+        if not reclaim or reading.state != disk.LOW:
+            raise OverCap(refusal)
+        if holder := reclaim_holder(records(root), tickets(root),
+                                    own_ticket=(ticket or {}).get("id")):
+            raise OverCap(f"{refusal}; {holder} is already reclaiming disk, one at a time")
     if pressure:
         # Busy host: the work is fine, so it queues, exactly as for disk.
         raise OverCap(pressure)
@@ -1987,6 +2069,64 @@ def enqueue(root, ticket: dict) -> None:
     """Caller holds lock(): the cap check that found no slot and this write are
     one step, or a slot freed in between would sit idle behind a ticket."""
     _put(root, ticket)
+    record_root_grant(root, ticket)
+
+
+#: The ticket fields a root grant binds. The drain replays allow_root under the
+#: ticket's requester, so a ticket written by hand into the queue directory,
+#: naming the administrator as requester, launched a job with root. Only
+#: enqueue() writes a grant, and only after plan() refused everyone but the
+#: administrator; the drain launches allow_root only when the grant matches.
+_ROOT_GRANT_FIELDS = ("id", "job", "item", "requester", "allow_root")
+
+
+def _root_grant_path(root, tid: str) -> Path:
+    _ticket_path(root, tid)   # the same id check: no path outside the queue
+    return queue_dir(root) / "root-grants" / f"{tid}.json"
+
+
+def record_root_grant(root, ticket: dict) -> None:
+    """Caller holds lock() and has just queued `ticket` for a launch it admitted."""
+    path = _root_grant_path(root, ticket["id"])
+    if not ticket.get("allow_root"):
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({k: ticket.get(k) for k in _ROOT_GRANT_FIELDS},
+                              indent=2, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def root_grant_refusal(root, ticket: dict) -> str | None:
+    """Why the drain must not launch this ticket's allow_root, or None.
+
+    The grant is a second file the controller writes when it queues the
+    ticket; nothing that writes only the ticket can supply it. Both live under
+    the ledger, so this is not a wall against a writer of the whole ledger: the
+    wall is still a job user without passwordless root."""
+    if not ticket.get("allow_root"):
+        return None
+    tid = ticket.get("id")
+    lead = (f"{tid} carries --allow-root, but the controller has no record that the "
+            "administrator queued it with root")
+    try:
+        grant = json.loads(_root_grant_path(root, tid).read_text())
+    except FileNotFoundError:
+        return lead + "; not launched (spawn it again with --allow-root to give it root)"
+    except (OSError, ValueError, Refused) as error:
+        return lead + f" (grant unreadable: {type(error).__name__}); not launched"
+    if not isinstance(grant, dict) or any(grant.get(k) != ticket.get(k)
+                                          for k in _ROOT_GRANT_FIELDS):
+        return lead + " (the ticket differs from its grant); not launched"
+    return None
+
+
+def _forget_root_grant(root, tid: str) -> None:
+    try:
+        _root_grant_path(root, tid).unlink(missing_ok=True)
+    except (OSError, Refused):
+        pass
 
 
 def _priority(t: dict) -> int:
@@ -2048,6 +2188,8 @@ def settle(root, tid: str) -> None:
         _ticket_path(root, tid).unlink()
     except FileNotFoundError:
         pass
+    # A requeue of the launch goes through enqueue(), which grants again.
+    _forget_root_grant(root, tid)
 
 
 def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
@@ -2173,6 +2315,7 @@ def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
                                    **({"lost": True} if lost else {})),
                               indent=2, sort_keys=True))
     _ticket_path(root, tid).unlink()
+    _forget_root_grant(root, tid)
     line = f"dropped {tid} ({t['job']} on {t['item']}): {reason}"
     from . import investigate_alert as alerts
     if alerts.alert_ticket(t):
@@ -2522,12 +2665,36 @@ def release_usage_holds(queue, jobs, now):
     return released
 
 
+#: The preflight_overrides key `--reclaim REASON` records: a job sent to free disk.
+RECLAIM = "reclaim"
+
+
+def reclaims(row) -> bool:
+    """Is this job or ticket a disk-reclaim job?"""
+    return bool(((row or {}).get("preflight_overrides") or {}).get(RECLAIM))
+
+
+def reclaim_holder(jobs, queue, *, own_ticket=None) -> str:
+    """The live job or claimed ticket already reclaiming disk, or "".
+
+    One at a time: every reclaim job provisions a worktree too, so letting
+    each one through would spend the very space the first was sent to free."""
+    for job in live_jobs(jobs):
+        if reclaims(job) and (own_ticket is None or job.get("ticket") != own_ticket):
+            return job.get("name") or "a job"
+    for t in queue:
+        if t.get("state") == CLAIMED and reclaims(t) and t.get("id") != own_ticket:
+            return t["id"]
+    return ""
+
+
 def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                pid: int | None = None, pid_alive: Callable[[int], bool] = _pid_alive,
                harness_caps: dict | None = None, shares: dict | None = None,
                job_caps: dict | None = None, priority_slots: int = 0,
                disk_hold: str = "", host_hold: str = "", skip=(),
-               alert_ids=None, age_limit_s: float = QUEUE_TTL_S) -> tuple[dict | None, list[str]]:
+               alert_ids=None, disk_reclaim: bool = False,
+               age_limit_s: float = QUEUE_TTL_S) -> tuple[dict | None, list[str]]:
     """Recover interrupted claims, then claim the best routed ticket (priority,
     track share, rank, age; within its harness's capacity) whose item is open, if
     a slot is free. The claim reserves that slot: a slot another live claim holds
@@ -2536,7 +2703,10 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     item_state(item) answers "open", "closed", "missing" or "unknown". Closed and
     missing tickets are dropped, never launched, except a closed one carrying the
     requester's --despite-blocker reason; unknown ones stay queued and are
-    skipped this pass, so a tracker hiccup does not lose work."""
+    skipped this pass, so a tracker hiccup does not lose work.
+
+    With disk_hold set only a --reclaim ticket may be claimed, and only when
+    disk_reclaim says the floor is LOW (not LOST) and no reclaim job holds."""
     from .investigate_alert import alert_ticket
     def selected(ticket):
         if alert_ids is None:
@@ -2582,11 +2752,9 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     pool = pool_state(root)
     if pool["paused"] or pool["draining"]:
         return None, lines + [pool_refusal(pool) + "; nothing launched"]
-    if disk_hold:
-        # Claiming would only bounce off plan()'s disk gate and requeue.
-        return None, lines + [disk_hold + "; nothing launched"]
-    # Only past the holds above: while one is on, a ticket's wait says nothing about it.
-    for t in tickets(root):
+    # Only with no hold on: while the pool or the disk holds, a ticket's wait says
+    # nothing about it. A disk hold does not return above: a reclaim ticket may pass.
+    for t in () if disk_hold else tickets(root):
         # Alert tickets age from their last passing recheck, not from enqueue:
         # the spawn drain sweeps them (investigate_alert.stale_reason).
         if not age_limit_s or not selected(t) or alert_ids is not None:
@@ -2597,6 +2765,12 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                               "without launching", now, lost=True))
     # Disabling alerts must also hold existing claims and queued tickets.
     queue = [t for t in tickets(root) if selected(t)]
+    if disk_hold:
+        # Claiming any other ticket would only bounce off plan()'s disk gate.
+        holder = reclaim_holder(records(root), tickets(root)) if disk_reclaim else "held"
+        queue = [] if holder else [t for t in queue if reclaims(t) and t.get("state") == QUEUED]
+        if not queue:
+            return None, lines + [disk_hold + "; nothing launched"]
     for ticket in release_usage_holds(queue, jobs, now):
         _put(root, ticket)
     held = False
@@ -2634,6 +2808,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         return claimed, lines
     if held:
         lines.append(host_hold + "; nothing launched")
+    if disk_hold:
+        lines.append(disk_hold + "; no reclaim ticket could launch")
     return None, lines
 
 
@@ -3085,7 +3261,8 @@ def _root_deny_rules() -> list:
     for osa in ("osascript", "/usr/bin/osascript"):
         rules += [f"Bash({osa} *administrator*)", f"Bash({osa} *privileges*)",
                   f"Bash({osa} *sudo*)"]
-    return list(dict.fromkeys(rules))
+    # Root on another host counts too: a login there is refused with it.
+    return list(dict.fromkeys([*rules, *job_ssh.CLAUDE_DENY]))
 
 
 ROOT_DENY = _root_deny_rules()
@@ -3096,7 +3273,7 @@ CODEX_ROOT_FORBID = tuple(
     [(path,) for paths in _ROOT_PATHS.values() for path in paths]
     + [(*wrapper.split(), word) for wrapper in _ROOT_WRAPPERS
        if wrapper not in ("exec", "time") for word in _ROOT_PATHS]
-    + [("osascript",), ("/usr/bin/osascript",)])
+    + [("osascript",), ("/usr/bin/osascript",)]) + job_ssh.CODEX_FORBID
 ROOT_REFUSED = ("Root is refused: this job's harness denies sudo, su, doas and osascript with "
                 "administrator privileges; a brief that needs root must be re-spawned by the "
                 "administrator with --allow-root REASON.\n")
@@ -3109,6 +3286,10 @@ ROOT_STOP = ("When a root command is refused, stop that step and report it. Look
 def root_denied(rec: dict) -> bool:
     """Does this job run without root? Yes unless the administrator declared it."""
     return not rec.get("allow_root")
+
+
+def _codex_root_forbid(rec: dict) -> tuple:
+    return CODEX_ROOT_FORBID + job_ssh.codex_peer_forbid(rec) if root_denied(rec) else ()
 
 
 def root_deny(rec: dict) -> list:
@@ -3151,6 +3332,13 @@ _probe_sudo = probe_sudo   # the test suite replaces this one: it never runs sud
 HOST_ROOT_TTL_S = {"passwordless": 24 * 3600, "password": 24 * 3600, "unknown": 3600}
 
 
+def _finite_time(value) -> bool:
+    # json reads NaN and Infinity, and bool is an int: each crashed the age
+    # shown by `--list` (int(nan)) or read as a time nobody recorded.
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
 def read_host_root(root) -> dict | None:
     """This host's recorded answer, or None. Runs nothing, so a job may call it."""
     from .host_identity import physical_hostname
@@ -3160,7 +3348,7 @@ def read_host_root(root) -> dict | None:
     except (OSError, ValueError):
         return None
     if (not isinstance(state, dict) or state.get("sudo") not in HOST_ROOT_TTL_S
-            or not isinstance(state.get("probed_at"), (int, float))
+            or not _finite_time(state.get("probed_at"))
             or state.get("host") != host):
         return None
     return state
@@ -3300,7 +3488,7 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
         # the root forbids: the first version wrote them for four kinds only.
         if not root_denied(rec):
             return None
-        return "\n".join(lines + [_codex_forbid(p) for p in CODEX_ROOT_FORBID]) + "\n"
+        return "\n".join(lines + [_codex_forbid(p) for p in _codex_root_forbid(rec)]) + "\n"
     repo, pr = str(rec.get("repo", "")), str(rec.get("pr", ""))
     reads = ["view", "checks", "diff"] if rec["job"] == "review" else ["view", "checks"]
     if _ITEM.fullmatch(str(rec.get("item") or "")):
@@ -3349,7 +3537,7 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
                      "decision=\"allow\", justification=\"st job: read its own item\")")
     from . import read_only_job
     for pattern in ((_CODEX_TASK_FORBID if source_job(rec) else _CODEX_FORBID)
-                    + (CODEX_ROOT_FORBID if root_denied(rec) else ())
+                    + _codex_root_forbid(rec)
                     + (read_only_job.CODEX_FORBID if read_only_job.enabled(rec) else ())):
         lines.append(_codex_forbid(pattern))
     return "\n".join(lines) + "\n"
@@ -4106,6 +4294,52 @@ def codex_job_ssh_env(rec: dict) -> dict:
             "PATH": str(base / "bin") + ":" + os.environ.get("PATH", os.defpath)}
 
 
+def _save_job_ssh(path: Path, body: str, mode: int = 0o600) -> None:
+    import stat
+    if path.is_symlink():
+        raise Refused("job ssh file is a symlink")
+    if path.exists():
+        if (path.read_text() == body and path.stat().st_uid == os.getuid()
+                and stat.S_IMODE(path.stat().st_mode) == mode):
+            return
+        raise Refused("job ssh file already exists with different content or owner")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, "w") as stream:
+        stream.write(body)
+
+
+def _job_ssh_dirs(rec: dict) -> Path:
+    make_job_tool_dirs(rec["workspace"], ["ssh"])
+    base = job_ssh.base_dir(rec)
+    parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for leaf in ("bin", "peer"):
+            os.close(_private_dir_at(parent, leaf))
+    finally:
+        os.close(parent)
+    return base
+
+
+def _write_job_ssh_files(rec: dict, config: Path | None) -> None:
+    ssh = job_ssh.real_ssh()
+    if not ssh:
+        raise Refused("ssh executable unavailable for job wrapper")
+    for name, body in job_ssh.files(rec, ssh, config).items():
+        _save_job_ssh(job_ssh.base_dir(rec) / name, body, 0o700)
+
+
+def write_claude_job_ssh(rec: dict) -> Path | None:
+    """The same gate for a Claude job, whose tool shells take PATH from the
+    launch line. No copied config: Claude runs without Codex's uid namespace,
+    so ssh can read the system's own. A host without ssh has nothing to gate."""
+    if (rec.get("harness") != "claude" or not rec.get("workspace") or rec.get("uid_binding")
+            or not job_ssh.gated(rec) or not job_ssh.real_ssh()):
+        return None
+    base = _job_ssh_dirs(rec)
+    _write_job_ssh_files(rec, None)
+    return base / "bin"
+
+
 def write_codex_job_ssh(rec: dict) -> None:
     """Copy configuration only; existing identity files and known_hosts stay in HOME."""
     import glob
@@ -4114,27 +4348,8 @@ def write_codex_job_ssh(rec: dict) -> None:
     env = codex_job_ssh_env(rec)
     if not env:
         return
-    base = Path(rec["workspace"]).absolute() / ".work" / "job-env" / "ssh"
-    make_job_tool_dirs(rec["workspace"], ["ssh"])
-    parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.close(_private_dir_at(parent, "bin"))
-    finally:
-        os.close(parent)
-
-    def save(path, body, mode=0o600):
-        import stat
-        if path.is_symlink():
-            raise Refused("job ssh file is a symlink")
-        if path.exists():
-            if (path.read_text() == body and path.stat().st_uid == os.getuid()
-                    and stat.S_IMODE(path.stat().st_mode) == mode):
-                return
-            raise Refused("job ssh file already exists with different content or owner")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
-        with os.fdopen(fd, "w") as stream:
-            stream.write(body)
-
+    base = _job_ssh_dirs(rec)
+    save = _save_job_ssh
     home = Path.home()
     counter = 0
 
@@ -4172,12 +4387,7 @@ def write_codex_job_ssh(rec: dict) -> None:
         copy_config(config, base / "config")
     else:
         save(base / "config", "")
-    # A nested launch must not capture another job's wrapper from PATH.
-    ssh = shutil.which("ssh", path=os.defpath)
-    if not ssh:
-        raise Refused("ssh executable unavailable for job wrapper")
-    save(base / "bin" / "ssh", "#!/bin/sh\nexec " + shlex.quote(ssh)
-         + " -F " + shlex.quote(str(base / "config")) + ' "$@"\n', 0o700)
+    _write_job_ssh_files(rec, base / "config")
 
 
 def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
@@ -4771,7 +4981,7 @@ def _bounds_prompt(rec: dict) -> str:
         limits.append(f"at {deadline} UTC")
     if rec["max_turns"]:
         limits.append(f"after {rec['max_turns']} turns")
-    root = (ROOT_REFUSED + ROOT_STOP if root_denied(rec) else
+    root = (ROOT_REFUSED + ROOT_STOP + job_ssh.start_text(rec) if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
     if rec.get("test_workers"):
@@ -7002,6 +7212,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 enqueue(root, requeue)
                 hold_name(root, rec)
                 _path(root, name).unlink()
+                review_target_path(root, name).unlink(missing_ok=True)
         if "terminal_scope" in rec:
             # A crash or refusal here leaves DONE without a final receipt;
             # reap replays only this check, never the disposal above.

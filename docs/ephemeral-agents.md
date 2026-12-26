@@ -134,10 +134,82 @@ reason and the granting actor are recorded on the job as `allow_root` and
 shown in `st agent spawn --list`. The flag is replayed for a queued launch and
 is not carried over by `--retry`. Text in the brief or the item never sets it.
 
+A queued launch replays the flag under the ticket's requester, so the ticket
+alone is not proof. When the controller queues a ticket that carries the flag,
+it also writes a grant under `queue/root-grants/` naming the ticket's id, job,
+item, requester and reason. The drain launches the ticket with root only when
+that grant exists and matches. A ticket written or edited by hand is dropped
+with the line `... carries --allow-root, but the controller has no record that
+the administrator queued it with root`, and nothing is launched. Both files
+live in the ledger, so a writer of the whole ledger can still forge the pair:
+the grant stops a forged ticket, and only a job user without passwordless root
+stops everything.
+
 Apply jobs keep their own route. They run as a distinct protected job UID; the
 controller reaches it only through `sudo -n` to the reviewed launch helper, and
 the apply dispatcher refuses `sudo`, `doas`, `su` and `pkexec` as its commands.
 `--allow-root` is refused for apply jobs.
+
+#### Other hosts
+
+A job may not open a login on another host either. Every attended Claude and
+Codex job is refused in three places:
+
+- **Harness rules** deny `ssh`, `scp` and `sftp`, bare, by absolute path and
+  behind the wrappers above, and the MCP tool `batch_exec`, which runs commands
+  on other hosts: a deny rule for Claude, `disabled_tools` for Codex. They also
+  deny the ungated wrapper that `st` keeps for itself (below).
+- **A gate named `ssh`** comes first in the job's `PATH`, in
+  `.work/job-env/ssh/bin/`. Scripts, Python, ansible and rsync start `ssh` by
+  name and never meet a harness rule. The gate passes only git's own transport
+  commands (`git-upload-pack`, `git-receive-pack`, `git-upload-archive` and the
+  two LFS ones), and not when `ssh -G` resolves the login user to root, so a host
+  alias counts. The checked user, host and port are then given to `ssh`
+  explicitly, so a `Match exec` in the config cannot change them after the
+  check. If the config sets `ProxyJump`, `ProxyCommand` or `KnownHostsCommand`
+  for the host, the gate refuses and names the keyword; all three, and
+  `PermitLocalCommand`, are also switched off in the call that connects. That
+  call needs OpenSSH 8.5 or later. `scp` and `sftp` beside it always refuse. Codex task jobs and all Claude jobs get the gate; other Codex jobs
+  have the rules only.
+- **The start text** says so, and tells a task job that git over ssh works.
+
+The gate takes only the options that git needs and refuses every other one by
+name, for example `-J`, `-L`, `-S` and `-o ProxyCommand`:
+
+- `-4`, `-6`, `-T`, `-q`, `-v`, `-p PORT` and `-i FILE`;
+- `-o` with `StrictHostKeyChecking`, `UserKnownHostsFile`, `GlobalKnownHostsFile`,
+  `HostKeyAlias`, `Port`, `BatchMode`, `ConnectTimeout`, `ControlMaster`,
+  `ControlPath`, `ControlPersist`, `IdentityFile`, `IdentitiesOnly` and
+  `SendEnv=GIT_PROTOCOL`;
+- `-F` with the account's own `~/.ssh/config` or the job's copy of it, because
+  `core.sshCommand` and `GIT_SSH_COMMAND` may name that file. Any other file is
+  refused, and so is a symbolic link in place of `~/.ssh/config` or of a folder
+  on the way to it (for the job's copy: a folder inside the workspace).
+
+A login name belongs in the URL (`git@host:...`); `-l` and `-o User` are refused.
+`-G`, `-V` and `-Q` pass, because they print and exit.
+
+`st` itself keeps reaching its [peer hosts](multi-host.md): its commands and Stop
+hook use the ungated wrapper in `.work/job-env/ssh/peer/`.
+
+A deployment can name read gates: hosts where a separate key is pinned to a
+forced command that allows only reads.
+
+```toml
+[ephemeral.ssh_gates]
+nas = { login = "root@nas.example", key = "~/.ssh/nas_read_gate" }
+```
+
+The job then runs `ssh-gate nas 'zpool list'`. Only that key is offered: no ssh
+configuration, agent or default key is used. If the key file is missing or
+unreadable, `ssh-gate` says so and starts nothing. The forced command on the host
+decides what is a read; `st` does not check it.
+
+Apply jobs get the harness rules but not the gate: their reviewed dispatcher
+needs ssh. `--allow-root` drops the rules and the gate for that one job.
+
+This too is a speed bump: it stops what starts `ssh` by name, not every program
+that can open a connection. The boundary is a separate job account.
 
 To check this on a host after install, spawn a scratch task job whose brief is
 to run `sudo -n true` and report what happened. The harness refuses the command
@@ -261,7 +333,7 @@ refused.
     `--despite-red-base`, `--despite-live`, `--despite-landed`, `--despite-done`),
     nor one added later: the list is read from the parser, so a new override is
     refused to these roles until someone decides otherwise;
-  - `--after-report`, `--max-context-k`, `--memory-max` or `--memory-swap-max`;
+  - `--after-report`, `--reclaim`, `--max-context-k`, `--memory-max` or `--memory-swap-max`;
   - `--priority 0`. Its floor is P1, so P0 stays the leads' way to put a job at
     the front. A job whose item is P0 is queued at P1 when such a role asks for it,
     and so is the ticket that puts its launch back in the queue.
@@ -1053,6 +1125,42 @@ original branch are removed; tracked changes, untracked output, ahead commits,
 a changed branch or an uncertain Git identity keep the tree. Per-tree outcomes
 are retained in `worktree_teardowns`. Provisioning after a job ends is refused.
 
+### The session process
+
+A job's record, `<root>/ephemeral/<name>.json`, names the process that is its
+session, so that another program can check whether it runs inside the job:
+
+```json
+"session_process": {"pid": 41233, "start": 8812345, "boot": "0b7c1f3e-5a62-4d0e-9c1b-2f6f0a4d9e11"}
+```
+
+The process is the shell of the job's tmux pane, and the agent and its tools
+descend from it. st copies the three values from the kernel of the host that runs
+the job. It writes them under the ledger lock when the pane exists and before it
+types anything into it, and writes them again for every new pane of the job.
+
+| Key     | JSON type | Linux | macOS |
+|---------|-----------|-------|-------|
+| `pid`   | integer   | process id | process id |
+| `start` | integer   | field 22 (`starttime`) of `/proc/<pid>/stat`: clock ticks since boot, unconverted. Field 2 is the program name in brackets and can itself hold spaces and brackets, so split after the **last** `)`; `starttime` is the 20th field after it. | microseconds since 1970-01-01 UTC: `pbi_start_tvsec` * 1000000 + `pbi_start_tvusec` of `struct proc_bsdinfo`, from `proc_pidinfo(pid, PROC_PIDTBSDINFO, ...)` |
+| `boot`  | string    | `/proc/sys/kernel/random/boot_id` without the newline (UUID, lower case) | `sysctl kern.bootsessionuuid` (UUID, upper case). Not `kern.boottime`: macOS changes that value when the clock is corrected. |
+
+How to use it:
+
+- Read the same three values for each of your own ancestors. You run inside the
+  job when all three equal the record of one ancestor and the job's `state` is
+  `launching`, `live` or `ending`. The record keeps the field after the job ends.
+- The pid alone proves nothing: a kernel uses a pid again for another process,
+  and that process has another `start`.
+- **The field is optional.** Records of older versions do not have it. When st
+  cannot read the process, it leaves the field out, prints `session process NOT
+  recorded` with the reason in the launch output, and launches the job. An absent
+  field means "not known", never "not inside". The field never holds only some of
+  the three values.
+- A reader in another PID namespace, such as a sandboxed tool shell, sees other
+  pids and cannot match.
+- It is evidence for readers, not a permission. No check of st uses it.
+
 Names are generated as `eph-<job>-<6 hex>`. Each agent has its own worktree on
 branch `wt/<name>` when `--repo` names a checkout. A review, merge or triage
 job without `--repo` gets a scratch directory under the ledger; a task job
@@ -1202,7 +1310,13 @@ Unreadable proceeds, since the guarded merge reads again before it acts.
 One per PR: a merge spawn refuses, naming the holder, when the same repo#PR
 already has a live merge job or a queued or claimed merge ticket. A review
 spawn refuses the same way for the same (item, repo#PR, head); a new head is a
-new review.
+new review. A review requested without `--head` reviews whatever head the PR has
+at launch, so the spawn reads the PR's current head and matches a headless review
+or one pinned to that head: a queued headless ticket and a live review whose
+launch pinned the current head are the same review. A review pinned to an older
+head does not block it. A request with `--head` matches a queued headless ticket,
+which reviews the PR's head when it launches, but not a live review whose launch
+could not pin a head.
 
 ## The spawn queue
 
@@ -1228,7 +1342,9 @@ and receive their prompt side by side. The order is per host: hosts that share a
 admission owner each send their first launch.
 
 A launch whose wait runs out goes back to the queue and the item stays claimed.
-Each requeue increments `attempts` and updates `last_reason`
+A direct spawn requeued that way reports one outcome, `queued <ticket>: ... not
+launched yet (...)`, and no `refused` line: the queue launches it, and spawning it
+again would launch the same work twice. Each requeue increments `attempts` and updates `last_reason`
 on the same ticket. It leaves no job record, evidence or result notification
 and starts no six-hour recruitment backoff. A refusal for any other reason does
 not wait: it ends the launch and is recorded as before.
@@ -2345,6 +2461,19 @@ its JSON) whenever a floor is set, and nothing when none is. Rollback: set
 `disk_floor_gb = 0` and run `st agent spawn --pool resume` to drain anything it
 held.
 
+**The reclaim job passes the floor.** A job sent to free space would otherwise
+queue behind the very floor it is meant to lift. `st agent spawn --ephemeral
+--job task --item <id> --reclaim REASON` marks the job as disk reclaim: st
+records the reason in the job's and its ticket's `preflight_overrides` (key
+`reclaim`), and below a `low` floor that job launches into a free slot. Only one
+at a time: while a reclaim job is live or its ticket is claimed, a second one
+queues with `<name> is already reclaiming disk, one at a time`, and the drain
+claims no other ticket. Ordinary jobs stay queued below the floor. A `lost`
+floor holds a reclaim job too: blind is held. The pool cap, the host limits and
+a paused pool still apply, and a queued reclaim ticket gets a drain from the
+`st fleet tend` sweep. `--reclaim` is refused to a setting-only role, like the
+`--despite-*` overrides.
+
 **Shared tool caches.** No job owns the Go build cache, uv's cache or the temp
 folders that test runs leave in the user's temp root, so neither the job-end
 cleanup nor the reap sweep removed them. `[ephemeral] tool_cache_margin_gb`
@@ -2550,6 +2679,7 @@ verdict_signer = ""         # verifier key id; default st-review.<host>
 verdict_key = ""            # default $XDG_STATE_HOME/shantytown/verdict-signer.pk8
 review_only = false         # true: this host reviews but never lands (see "Review-only hosts")
 # [ephemeral.spawn_roles]    # roles that may queue jobs; see "Who may queue a job"
+# [ephemeral.ssh_gates]      # read gates on other hosts; see "Other hosts"
 lane_release = []           # e.g. ["chaski-github-work", "--config", "/etc/chaski/github-routing.yaml"]
 
 [ephemeral.harness_by_job]     # all four break ties in favor of Codex by default
@@ -2618,10 +2748,11 @@ A task job edits source, so it needs more than a review's sandbox:
   without a workspace retain the existing user-config Git override. The job
   pushes its own branch; st never pushes for it.
 
-  After installing, verify in a newly launched job with `ssh -vvG <host>`:
-  configuration diagnostics should name the job config and no system includes.
-  Then run `ssh -o BatchMode=yes <host> true` against an already trusted host;
-  exit 0 is live acceptance. A parse-only regression does not prove network
+  After installing, verify in a newly launched job with
+  `sh -c 'ssh -vvG <host>'` (a bare `ssh` is refused by the job's rules, see
+  [Other hosts](#other-hosts)): configuration diagnostics should name the job
+  config and no system includes. Then run `git ls-remote origin`; exit 0 is live
+  acceptance. A parse-only regression does not prove network
   authentication. Removing the source change and refreshing launchers restores
   the previous behavior for new jobs; host configuration is never modified.
 - **git.** Task jobs may run git on their own branch. Pushing main/master,
