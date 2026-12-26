@@ -1772,8 +1772,10 @@ st agent spawn --requeue q-3f9a1c2b4d5e [--despite-done REASON ...]
 
 It is a new request by the caller with the ticket's text, priority and overrides,
 and passes every check now. Overrides given on the command are added. Permission
-for root is not carried over; the message shows the `--allow-root` to repeat. It
-takes a cancelled ticket too, and each ticket once.
+for root requires a fresh administrator decision. A dropped or cancelled ticket
+can be requeued once. A refusal releases the claim. If the process stops before
+recording the outcome, the claim stays in the kept file to prevent a duplicate.
+Check `st agent spawn --list` for the job or ticket.
 
 **The drain's log.** A drain is detached, so nobody sees what it prints. Every
 `--drain` therefore also appends its stderr lines to

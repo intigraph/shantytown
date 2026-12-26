@@ -6,9 +6,12 @@ under a running drain. And a reason known at once is said at once, not after
 hours in the queue."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -567,13 +570,65 @@ def test_requeue_runs_the_checks_of_a_new_request(q, monkeypatch, capsys):
     assert _st(q.root, "--requeue", tid) == cli.OK and len(q.launched) == 1   # not marked by the refusal
 
 
-def test_requeue_does_not_carry_root_but_the_message_names_it(q, monkeypatch):
-    tid = _dropped(q.root, allow_root="it's a mount")
-    (gone,) = eph.dropped(q.root, time.time())
-    assert "--allow-root 'it'\"'\"'s a mount'" in eph.requeue_hint(q.root, gone)
+def test_requeue_claim_excludes_a_second_caller(q, monkeypatch):
+    tid = _dropped(q.root)
+    started, release = Event(), Event()
+
+    def spawn(ns):
+        assert not started.is_set()
+        started.set()
+        assert release.wait(10)
+        return cli.OK
+
+    monkeypatch.setattr(cli, "_cmd_spawn", spawn)
+    args = SimpleNamespace(root=q.root, requeue=tid, dry_run=False)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(cli._spawn_requeue, args, "first")
+        try:
+            assert started.wait(10)
+            claim = json.loads(eph.kept_path(q.root, tid).read_text())["requeue_claim"]
+            assert claim["caller"] == "first" and claim["at"] > 0
+            with pytest.raises(eph.Refused, match="claimed"):
+                cli._spawn_requeue(args, "second")
+        finally:
+            release.set()
+        assert first.result() == cli.OK
+
+
+def test_crash_after_queueing_leaves_the_claim(q, monkeypatch, capsys):
+    tid = _dropped(q.root)
+    with eph.lock(q.root):
+        eph.set_pool(q.root, actor="boss", now=time.time(), paused=True)
+    spawn = cli._cmd_spawn
+
+    def crash(ns):
+        assert spawn(ns) == cli.OK
+        raise RuntimeError("after admission")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "_cmd_spawn", crash)
+        with pytest.raises(RuntimeError, match="after admission"):
+            cli._spawn_requeue(SimpleNamespace(root=q.root, requeue=tid, dry_run=False), "boss")
+    new = _one(q.root)
+    assert _st(q.root, "--requeue", tid) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "outcome unknown" in err and "st agent spawn --list" in err
+    assert _one(q.root)["id"] == new["id"]
+
+
+def test_requeue_does_not_carry_root_or_suggest_repeating_it(q, monkeypatch):
+    ticket = _queue(q.root)
+    tid = ticket["id"]
+    with eph.lock(q.root):
+        eph._put(q.root, dict(ticket, allow_root="unverified reason"))
+    _st(q.root, "--drain")
+    notice = q.notices[-1]
+    assert "no record" in notice and f"--requeue {tid}" in notice
+    assert "the ticket asked for root; the administrator decides that again" in notice.lower()
+    assert "--allow-root" not in notice and "unverified reason" not in notice
     asked = []
     monkeypatch.setattr(cli, "_cmd_spawn", lambda a: asked.append(a) or cli.REFUSED)
-    cli._spawn_requeue(SimpleNamespace(root=q.root, requeue=tid, dry_run=False))
+    cli._spawn_requeue(SimpleNamespace(root=q.root, requeue=tid, dry_run=False), "boss")
     assert asked[0].allow_root is None
 
 

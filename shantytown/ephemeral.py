@@ -30,7 +30,6 @@ import os
 import math
 import re
 import secrets
-import shlex
 import shutil
 import stat
 import subprocess
@@ -2350,12 +2349,12 @@ def root_grant_refusal(root, ticket: dict) -> str | None:
     if not ticket.get("allow_root"):
         return None
     tid = ticket.get("id")
-    lead = (f"{tid} carries --allow-root, but the controller has no record that the "
+    lead = (f"{tid} requests root, but the controller has no record that the "
             "administrator queued it with root")
     try:
         grant = json.loads(_root_grant_path(root, tid).read_text())
     except FileNotFoundError:
-        return lead + "; not launched (spawn it again with --allow-root to give it root)"
+        return lead + "; not launched"
     except (OSError, ValueError, Refused) as error:
         return lead + f" (grant unreadable: {type(error).__name__}); not launched"
     if not isinstance(grant, dict) or any(grant.get(k) != ticket.get(k)
@@ -2620,22 +2619,16 @@ def requeue_hint(root, ticket: dict) -> str:
     if path is None or ticket.get("job") == "merge" or alerts.alert_ticket(ticket):
         return ""
     command = f"st agent spawn --requeue {ticket['id']}"
-    if ticket.get("allow_root"):
-        # Root is allowed by the flag of one spawn only, so the command says it.
-        command += f" --allow-root {shlex.quote(ticket['allow_root'])}"
-    return (f"Kept at {path}. Queue it again with its text and overrides: {command} "
+    note = " The ticket asked for root; the administrator decides that again." if ticket.get("allow_root") else ""
+    return (f"Kept at {path}.{note} Queue it again with its text and overrides: {command} "
             "(add the --despite-... option named above if one applies)")
 
 
-def mark_requeued(root, tid: str, now: float) -> None:
-    """The kept file stays as the log; its ticket is not to be queued twice."""
-    with lock(root):
-        path = kept_path(root, tid)
-        if path is not None:
-            tmp = path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(dict(json.loads(path.read_text()), requeued_at=now),
-                                      indent=2, sort_keys=True))
-            os.replace(tmp, path)
+def write_kept(path: Path, ticket: dict) -> None:
+    """Replace under the ledger lock so a crash leaves either complete record."""
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(ticket, indent=2, sort_keys=True))
+    os.replace(tmp, path)
 
 
 def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:

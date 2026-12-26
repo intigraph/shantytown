@@ -7695,7 +7695,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 print('packaged AgentType projected and read back')
             return OK
         if getattr(a, "requeue", None):
-            return _spawn_requeue(a)      # the request it builds passes every check itself
+            return _spawn_requeue(a, actor or "operator")  # the request it builds passes every check itself
         workflow = None
         workflow_run = getattr(a, 'workflow_run', None)
         if workflow_run:
@@ -11806,7 +11806,7 @@ def _spawn_ticket_argv(root, ticket) -> list[str]:
     return argv
 
 
-def _spawn_requeue(a) -> int:
+def _spawn_requeue(a, caller: str) -> int:
     """`--requeue q-...`: ask again for what a dropped or cancelled ticket asked for.
 
     A fresh request by the caller, so every check of a new spawn runs now and
@@ -11820,6 +11820,9 @@ def _spawn_requeue(a) -> int:
         ticket = json.loads(path.read_text())
     except (OSError, ValueError) as error:
         raise eph.Refused(f"{path} cannot be read ({type(error).__name__})") from None
+    if "requeue_claim" in ticket:
+        raise eph.Refused(f"{a.requeue} already claimed for requeue, outcome unknown. "
+                          "Check `st agent spawn --list` before taking further action")
     if ticket.get("requeued_at"):
         raise eph.Refused(f"{a.requeue} was already queued again; `st agent spawn --list` shows the queue")
     if ticket.get("job") == "merge" or investigate_alert.alert_ticket(ticket):
@@ -11844,9 +11847,23 @@ def _spawn_requeue(a) -> int:
                       ("merge_queue_failure", "_merge_queue_failure")):
         if ticket.get(key) is not None:
             setattr(ns, attr, ticket[key])
+    if a.dry_run:
+        return _cmd_spawn(ns)
+
+    # Spawn takes the ledger lock itself. Persist ownership across that gap
+    # and across a crash after admission but before we record success.
+    with eph.lock(a.root):
+        if json.loads(path.read_text()) != ticket:
+            raise eph.Refused(f"{a.requeue} changed during requeue. Check `st agent spawn --list`")
+        claimed = dict(ticket, requeue_claim={"at": time.time(), "caller": caller})
+        eph.write_kept(path, claimed)
     rc = _cmd_spawn(ns)
-    if rc == OK and not a.dry_run:
-        eph.mark_requeued(a.root, a.requeue, time.time())
+    if rc in (OK, REFUSED):
+        with eph.lock(a.root):
+            if json.loads(path.read_text()) == claimed:
+                if rc == OK:
+                    ticket["requeued_at"] = time.time()
+                eph.write_kept(path, ticket)
     return rc
 
 
