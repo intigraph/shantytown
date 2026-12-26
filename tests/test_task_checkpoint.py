@@ -1288,7 +1288,7 @@ def test_failed_pr_write_after_the_done_push_names_the_new_head(source, monkeypa
     monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
     monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
     monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
-    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs, **kw: (dict(pairs), None, []))
 
     def refuse(*a, **k):
         raise checkpoint.preflight.Refused('PR create refused')
@@ -1322,7 +1322,7 @@ def test_candidate_refusal_before_any_create_keeps_both_reads_and_no_pr(source, 
     monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
     monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
     monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
-    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs, **kw: (dict(pairs), None, []))
     (ws / 'module.py').write_text('final\n')
     git(ws, 'commit', '-qam', 'fix(module): finish the change')
     first = {'head': 'a' * 40, 'head_ref': f"wt/{rec['name']}", 'base': 'b' * 40,
@@ -1383,7 +1383,7 @@ def test_lost_create_reply_is_unknown_and_a_respawn_never_opens_a_second_pr(sour
     monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
     monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
     monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
-    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs, **kw: (dict(pairs), None, []))
     forge = {}          # head branch -> PR number, the server's real state
     creates = []
 
@@ -1437,7 +1437,7 @@ def test_created_pr_with_failed_read_back_is_unverified_and_reconciled_once(sour
     monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
     monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
     monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
-    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs, **kw: (dict(pairs), None, []))
     forge = {}          # head branch -> PR number, the server's real state
     creates = []
 
@@ -1543,7 +1543,7 @@ def test_multi_hop_resume_reconciles_every_earlier_branch(source, monkeypatch, n
     monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
     monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
     monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
-    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs, **kw: (dict(pairs), None, []))
     forge, creates = {}, []
 
     def create(ws_, repo, base, item, body, title, decisions, **kwargs):
@@ -2227,7 +2227,7 @@ def test_without_no_pr_a_done_ending_still_opens_its_pr(source, monkeypatch):
         created.append(kwargs.get('create'))
         raise Created
     monkeypatch.setattr(checkpoint.preflight, 'run', run)
-    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, values:
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, values, **kw:
                         (dict(values), True, []))
     with pytest.raises(Created):
         checkpoint.publish(rec, head, api=lambda *a, **k: [], verdict='done', summary=SUMMARY)
@@ -2276,3 +2276,34 @@ def test_public_report_fields_stay_private(source, monkeypatch):
     checkpoint.update_metadata(rec, dict(rec['publication_binding'], verified=True), None, text, api=api)
     assert writes[0][1]['body'] == 'Findings'
     assert '--pr-body-file' in eph.task_pr_metadata(dict(rec, publication_public=True))
+
+
+@pytest.mark.parametrize('current', [None, ' ', checkpoint.WIP_BODY + '\r\n\r\nBead: project-sample'])
+def test_public_placeholder_uses_declaration(source, monkeypatch, current):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
+    api(f"repos/{rec['repo']}/pulls/7", {'body': current}, method='PATCH')
+    writes.clear()
+    checkpoint.declare_metadata(rec, None, NOTES)
+    checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert writes == [('patch', {'body': NOTES})]
+
+
+def test_missing_body_field_does_not_authorize_replacement(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
+
+    def partial(*args, **kwargs):
+        info = api(*args, **kwargs)
+        info.pop('body', None)
+        return info
+
+    checkpoint.publish(rec, head, api=partial, verdict='done', summary=SUMMARY)
+    assert writes == []
+
+
+def test_metadata_rejects_receipt_from_different_branch(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    _pending(source[1], rec, head=head, branch='another')
+    receipt = dict(rec['publication_binding'], head=rec['worktree_base_sha'], verified=True)
+    with pytest.raises(eph.Refused, match='head moved'):
+        checkpoint.update_metadata(rec, receipt, None, BODY, api=api)
+    assert writes == []

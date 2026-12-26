@@ -270,7 +270,7 @@ def record_body_set(rec, pr):
     A job on an existing PR wrote install notes and deployment values into the
     body with --publish --pr-body-file; its DONE ending then replaced that body
     with the report summary and the notes were lost without a word. The marker
-    tells finalize() to keep the body and add the summary below it. It is kept
+    lets private PRs keep the body and add the summary below it. It is kept
     apart from the declared body, which replaces the summary on a new PR."""
     return _write_declared(rec, {**_declared_doc(rec), 'body_set_on': pr})
 
@@ -386,9 +386,9 @@ def kept_body(current, summary):
 
 def _ending_public(api, repo, forge):
     from . import publication_providers, publication_text
+    if not publication_providers.provider_for(forge).accepts_client(api):
+        raise eph.Refused('publication refused: target forge mismatch')
     try:
-        if not publication_providers.provider_for(forge).accepts_client(api):
-            raise eph.Refused('publication refused: target forge mismatch')
         return publication_text.public_target(api, repo, forge=forge)
     except publication_text.Refused:
         # No positive private evidence means no report or private trailer.
@@ -561,7 +561,9 @@ def finalize(rec, receipt, title, body, *, api, public=None):
     fields = [('PR title', title)]
     if public:
         existing = _public_copy(info.get('body') or '')
-        if existing.strip() and existing.strip() != WIP_BODY:
+        # A partial forge response cannot prove the description is blank.
+        placeholder = existing.strip().replace('\r\n', '\n')
+        if 'body' not in info or placeholder not in ('', WIP_BODY, WIP_BODY + '\n\nBead: ' + rec['item']):
             body, body_kept = existing, 'kept authored description'
         else:
             body = _public_body(rec, receipt['head'], kept_title(info.get('title'), title))
@@ -587,7 +589,7 @@ def finalize(rec, receipt, title, body, *, api, public=None):
     title = kept_title(info.get('title'), title)
     if parked:
         title = _draft_title(info, forge, title) or info.get('title')
-    patch = {} if public and info.get('body') == body else {'body': body}
+    patch = {} if public and ('body' not in info or info['body'] == body) else {'body': body}
     if info.get('title') != title:
         patch['title'] = title
     if patch:
@@ -601,7 +603,7 @@ def finalize(rec, receipt, title, body, *, api, public=None):
                         'variables': {'id': node}})
     info = bound(api(path))
     if (info.get('title') != title or _still_draft(info, forge) != parked
-            or (info.get('body') or '').strip() != body.strip()):
+            or 'body' in patch and (info.get('body') or '').strip() != body.strip()):
         raise eph.Refused('final publication read-back UNKNOWN; inspect the PR before retrying')
     return {**receipt, 'final': True, **({'redacted': redacted} if redacted else {}),
             **({'body_kept': body_kept} if body_kept else {}),
