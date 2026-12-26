@@ -1099,3 +1099,159 @@ def test_hold_existing_rechecks_after_disarm(existing, monkeypatch, fault):
     assert held["set"] is False
     assert "final read-back" in held["reason"]
     assert "NOT HELD" in pr_hold.line(held)
+
+
+@pytest.mark.parametrize("fault", ["ok", "refused", "missing", "moved", "lost", "partial", "unlisted",
+                                    "single", "interrupted", "ready", "prefix", "other_draft",
+                                    "no_hold", "two_hold", "no_wait", "two_wait", "stop", "retry"])
+def test_controller_adds_only_configured_labels_to_verified_draft(ending, source, monkeypatch, fault):
+    from shantytown import config
+    root, ws, _ = source
+    token = f"fixture-{ws.parent.name}"
+    ref = root / "credential"
+    ref.write_text(token)
+    (root / "shantytown.toml").write_text(
+        f'[ephemeral]\nforge_review_token_ref = "file:{ref}"\n'
+        '[ephemeral.forge_hold_labels]\n"owner/repo" = ["hold", "wait"]\n')
+    cfg, error = config.load_or_default(root)
+    assert not error
+    fake, note, rec = ending(forge="forgejo")
+    assert fake.log == [("create", False)]
+    assert "queued" in note
+    assert rec["end_publication"]["hold"]["set"] is False
+    assert token not in json.dumps(rec)
+    assert not any(token.encode() in f.read_bytes() for f in ws.rglob("*") if f.is_file())
+    if fault == "other_draft":
+        fake.pull["number"] = rec["pr"] = rec["publication_binding"]["pr"] = rec["end_publication"]["pr"] = 8
+        fake.pull["base"]["ref"] = "release"
+        assert rec["publication"]["pr"] == 7
+    if fault == "unlisted":
+        cfg.ephemeral.forge_hold_labels.clear()
+    if fault == "single":
+        cfg.ephemeral.forge_hold_labels["owner/repo"] = ("hold",)
+    if fault == "interrupted":
+        rec["end_publication"]["hold"]["controller"] = "posting"
+    rec.update(result={"verdict": "done"}, spawned_by="boss", administrator="boss")
+    eph.write(root, rec)
+    if fault == "moved":
+        fake.pull["head"]["sha"] = "d" * 40
+    if fault == "ready":
+        fake.pull["draft"] = False
+    if fault == "prefix":
+        del fake.pull["draft"]
+    calls, labels, notices, credentials, attempts = [], [], [], [], []
+    inventory = [{"id": 81, "name": "hold"}, {"id": 90, "name": "wait"}]
+    if fault.startswith("no_"):
+        inventory = [row for row in inventory if row["name"] != fault[3:]]
+    if fault.startswith("two_"):
+        inventory.append({"id": 99, "name": fault[4:]})
+
+    def request(path, body=None, *, method=None):
+        calls.append((path, body, method))
+        if path == f"repos/owner/repo/pulls/{rec['pr']}":
+            return fake.pull
+        if path.startswith("repos/owner/repo/labels?"):
+            return inventory
+        assert path == "repos/owner/repo/issues/7/labels"
+        if body is None:
+            return labels
+        if fault in ("refused", "stop", "retry"):
+            raise PermissionError(token)
+        for row in [{"id": 81, "name": "hold"}, {"id": 90, "name": "wait"}]:
+            if row["id"] in body["labels"] and fault != "missing" and not (
+                    fault == "partial" and row["id"] == 90):
+                labels.append(row)
+        if fault == "lost":
+            raise OSError(token)
+
+    from shantytown import forge_lifecycle
+
+    def controller_api(record, github, *, environ):
+        credentials.append(True)
+        assert environ["SHANTY_FORGE_TOKEN"] == token
+        return request
+
+    monkeypatch.setattr(forge_lifecycle, "api", controller_api)
+    monkeypatch.setattr(cli, "_spawn_api", lambda rec, cfg: request)
+
+    def persist(**kw):
+        attempts.append(kw["key"])
+        if len(attempts) == 1:
+            if fault == "stop":
+                raise SystemExit
+            if fault == "retry":
+                raise OSError
+        notices.append(kw)
+
+    monkeypatch.setattr(cli, "FilesEvents", lambda path: SimpleNamespace(persist=persist))
+    args = SimpleNamespace(root=root)
+    if fault == "stop":
+        with pytest.raises(SystemExit):
+            cli._spawn_post_queued_holds(args, cfg)
+    elif fault == "retry":
+        assert cli._spawn_post_queued_holds(args, cfg)
+    if fault in ("stop", "retry"):
+        pending = eph.read(root, rec["name"])["end_publication"]["hold"]
+        assert pending["notice_pending"] and pending["controller"] == "settled"
+    for _ in range(2):
+        assert not cli._spawn_post_queued_holds(args, cfg)
+    saved = eph.read(root, rec["name"])
+    assert token not in json.dumps(saved)
+    held = saved["end_publication"]["hold"]
+    assert held["draft"] is True
+    assert held["set"] is (fault in ("ok", "lost", "single", "prefix"))
+    assert saved["result"]["verdict"] == "done"
+    assert "notice_pending" not in held
+    assert len(notices) == int(not held["set"])
+    if fault in ("stop", "retry"):
+        assert attempts == [f"ephemeral:{rec['name']}:hold"] * 2
+    if fault in ("no_wait", "two_wait"):
+        assert "wait" in notices[0]["detail"]
+    if notices:
+        assert notices[0]["to"] == "boss" and "hold missing" in notices[0]["detail"]
+    writes = [(path, body, method) for path, body, method in calls if body or method]
+    if fault in ("unlisted", "interrupted", "other_draft"):
+        assert not credentials
+        assert not calls
+    elif fault in ("moved", "ready"):
+        assert not credentials
+        assert not writes
+    elif fault in ("no_hold", "two_hold"):
+        assert not writes
+    else:
+        assert writes == [("repos/owner/repo/issues/7/labels", {"labels": [n]}, "POST")
+                          for n in ([81] if fault in ("refused", "missing", "single", "no_wait", "two_wait", "stop", "retry") else [81, 90])]
+        assert calls[-1] == ("repos/owner/repo/issues/7/labels", None, None)
+
+
+@pytest.mark.parametrize("draft,final,expected", [(True, True, "done"), (False, True, "blocked"),
+                                                  (True, False, "blocked")])
+def test_only_missing_forgejo_label_keeps_done_with_setting_off(tmp_path, monkeypatch, draft, final, expected):
+    rec = _rec(tmp_path, repo="o/n", workspace=str(tmp_path), forge="forgejo")
+    events = []
+
+    def preserve(root, current, **kwargs):
+        current["end_publication"] = dict(state="published", pr=7, final=final,
+                                          hold={"set": False, "draft": draft, "reason": "forbidden"})
+        eph.write(root, current)
+
+    monkeypatch.setattr(task_checkpoint, "preserve", preserve)
+    ended, _ = eph.finish(tmp_path, rec["name"], "done", SUMMARY, "report", now=5,
+                          persist_event=lambda **kw: events.append(kw), comment=lambda *a: None,
+                          schedule_teardown=lambda name: None)
+    assert ended["result"]["verdict"] == expected
+    if expected == "done":
+        from shantytown import job_evidence
+        assert "hold missing" in job_evidence.summary(ended, "evidence")
+        assert "hold missing" in ended["result"]["summary"]
+        assert len(events) == 1 and "hold missing" in events[0]["detail"]
+
+
+@pytest.mark.parametrize("labels", ['[]', '["other"]', '["hold", "HOLD"]', '["hold", "a", "b"]'])
+def test_controller_label_configuration_requires_hold_and_at_most_one_extra(tmp_path, labels):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        f'[ephemeral.forge_hold_labels]\n"owner/repo" = {labels}\n')
+    cfg, error = config.load_or_default(tmp_path)
+    assert "forge_hold_labels" in error
+    assert not cfg.ephemeral.forge_hold_labels

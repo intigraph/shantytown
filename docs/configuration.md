@@ -403,6 +403,14 @@ listed in `ignore_handles`
 (for a crew name or a generic word such as `needs-review`); it exits 2 when the
 store or `[operator]` cannot be read.
 
+On each host with governor publication enabled, a local `st fleet tend` sweep
+checks both sets of spellings in one board query at most once every 24 hours.
+The next governor push and subsequent pushes include
+`st_unread_stored_spellings` for that instance. Zero means every stored spelling
+was recognized. A positive value can indicate a missing or incomplete
+`[operator]` table. Run `st ops doctor` for the individual spellings.
+A failed, incomplete, expired or missing observation produces no sample.
+
 The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
 the `directive_label` parameter. Reload the stored queries before installing a
 shantytown that passes it.
@@ -718,8 +726,8 @@ raise this limit. Other peers retain normal pool sizing and launch behavior.
 `lead`, `worker`, `keeper` or `administrator`; a key left out keeps the default,
 the administrator and leads. A list replaces that default, so name `lead` in it to
 keep leads. A role admitted only by this setting may not pass any `--despite-*`
-override, `--after-report`, `--max-context-k` or the memory caps, and may not queue
-at P0. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
+override, `--after-report`, `--max-context-k` or the memory caps, and may not put a job
+above the priority of its item. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
 
 ### Read gates on other hosts
 
@@ -810,8 +818,23 @@ Any job token is readable by the job: pair it with branch protection so it can o
 PRs without pushing the default branch. Configure and verify that protection before
 enabling the reference.
 
+To let the controller add labels to new Forgejo task drafts, set
+`forge_review_token_ref` and list each allowed repository under
+`[ephemeral.forge_hold_labels]`. The list defaults to empty. Each entry names
+`hold` first and optionally one more required repository label.
+
+```toml
+[ephemeral.forge_hold_labels]
+"example/project" = ["hold"]
+"example/library" = ["hold", "do-not-merge"]
+```
+
+With the controller credential configured, task endings queue new holds for
+the next reap pass. An unlisted repository gets no controller write. Without
+the credential, the existing job-token path remains in use.
+
 `[ephemeral] forge_review_token_ref` optionally names a second credential, the
-controller's own, for a review job's Forgejo verdict comment. It is unset by
+controller's own, for Forgejo review verdicts and new draft holds. It is unset by
 default, and then the review job posts the comment with its own token, as before.
 When it is set, a Forgejo review job posts nothing. The controller posts the
 comment with this credential and reads it back. For a verified verdict in the

@@ -1809,10 +1809,16 @@ def foreign_forge_line(job: str, repo: str, forge: str, pr: int | None = None,
 BALANCE_HARNESSES = ("claude", "codex")
 
 
+def taking_slots(queued):
+    """The tickets that will take a free slot. One whose item may not start takes
+    none; counted, a few of them would keep slots empty for as long as they wait."""
+    return [t for t in queued if not t.get("waits_on")]
+
+
 def harness_rooms(policy, live, queued, job=None):
     """Count tickets as reservations so a burst cannot all pick the same slot.
     The room is for `job`; without one, for ordinary work."""
-    used = [*slot_holders(live), *queued]
+    used = [*slot_holders(live), *taking_slots(queued)]
     return {h: room([r for r in used if r.get("harness") == h], harness_cap(policy, h),
                     policy.priority_slots, job) for h in BALANCE_HARNESSES}
 
@@ -2254,6 +2260,11 @@ QUEUE_TTL_S = 7 * 24 * 3600
 #: Priority a ticket sorts at when neither --priority nor the item gave one:
 #: after every real tracker priority (0 is the highest, bd's convention).
 UNRANKED = 99
+#: Priority a ticket sorts at while nobody could read its item yet: the middle. A
+#: failed read must not put the work behind everything else.
+UNREAD = 2
+#: What item_state answers, before the reason, for an item that may not start yet.
+WAITS = "waits: "
 #: Item statuses that mean "nothing left to do": their tickets are dropped.
 CLOSED_STATUSES = ("closed", "tombstone")
 
@@ -2304,6 +2315,14 @@ def carry_scope(ticket, rec):
     ticket.pop("deadline", None)
     if "terminal_scope" in rec:
         ticket["terminal_scope"] = rec["terminal_scope"]
+
+
+def update_ticket_without_grant(root, ticket: dict) -> None:
+    """Store an existing ticket under the caller's lock() without touching its root grant.
+
+    A priority refresh cannot authorize root from the ticket the drain must verify.
+    """
+    _put(root, ticket)
 
 
 def enqueue(root, ticket: dict) -> None:
@@ -2372,7 +2391,14 @@ def _forget_root_grant(root, tid: str) -> None:
 
 def _priority(t: dict) -> int:
     p = t.get("priority")
-    return p if isinstance(p, int) else UNRANKED
+    return p if isinstance(p, int) else UNREAD if t.get("item_unread") else UNRANKED
+
+
+def holds_back(t: dict) -> bool:
+    """Whether a start condition of the item (a blocker, a hold or parked label, a
+    later date) keeps this ticket waiting. A task is new work on the item. A review or an
+    apply finishes work that exists, and is often what the item waits for."""
+    return t.get("job") == "task" and not (t.get("despite_blocker") or "").strip()
 
 
 def _rank(t: dict):
@@ -2869,10 +2895,12 @@ def automatic_task(ticket):
 
 
 def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
-          shares: dict, job_caps: dict | None = None, priority_slots: int = 0) -> list[dict]:
+          shares: dict, job_caps: dict | None = None, priority_slots: int = 0,
+          now: float | None = None) -> list[dict]:
     """Queued tickets that could launch NOW, best first. Pure: the caller reads
     the queue and the live jobs. Automatic tasks can use either enabled lane.
-    With only reserved slots free, that is the P0 tickets (room)."""
+    With only reserved slots free, that is the P0 tickets (room). A ticket whose item
+    may not start is passed over, whatever its priority."""
     running = slot_holders(running)
     if cap <= 0 or len(running) >= cap:
         return []
@@ -2882,9 +2910,12 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
         by_job.setdefault(r.get("job"), []).append(r)
     job_caps = job_caps or {}
     deficit = track_deficits(running, shares)
+    now = time.time() if now is None else now
     def fits(t, held, limit):
         return room(held, limit, priority_slots, t) > 0
     ready = [t for t in ts if t.get("state") == QUEUED and fits(t, running, cap)
+             # Its item may not start. Past this time the item is asked again.
+             and ((t.get("waits_on") or {}).get("until") or 0) <= now
              and any(fits(t, by_harness.get(h, []), harness_caps.get(h, cap))
                      for h in (BALANCE_HARNESSES if automatic_task(t) else (t.get("harness"),)))
              # Only a cap of its own: the pool's cap was checked above, on every job.
@@ -2900,11 +2931,11 @@ def claimable(queue: list[dict], running: list[dict], reserved: list[dict], now:
     live claim (`reserved`, see starting()) holds for a more urgent ticket is not
     free, and a ticket still waiting out its own delay does not start."""
     out = []
-    for t in route(queue, running, **routing):
+    for t in route(queue, running, now=now, **routing):
         if (t.get("not_before") or 0) > now:
             continue
         before = [c for c in reserved if _order(c) < _order(t)]
-        if not before or route([t], [*running, *before], **routing):
+        if not before or route([t], [*running, *before], now=now, **routing):
             out.append(t)
     return out
 
@@ -3016,7 +3047,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     a slot is free. The claim reserves that slot: a slot another live claim holds
     for a more urgent ticket is not free. Caller holds lock().
 
-    item_state(item) answers "open", "closed", "missing" or "unknown". Closed and
+    item_state(item) answers "open", "closed", "missing", "unknown" or WAITS and a
+    reason, which keeps a task ticket queued behind the next one. Closed and
     missing tickets are dropped, never launched, except a closed one carrying the
     requester's --despite-blocker reason; unknown ones stay queued and are
     skipped this pass, so a tracker hiccup does not lose work.
@@ -3103,6 +3135,14 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             held = True
             continue
         state = item_state(t["item"])
+        if state.startswith(WAITS):
+            if holds_back(t):
+                from .queue_priority import HOLD_S
+                why = state.removeprefix(WAITS)
+                _put(root, dict(t, waits_on={"why": why, "until": now + HOLD_S}))
+                lines.append(f"{t['id']}: passed over, item {t['item']}: {why}")
+                continue
+            state = "open"
         if state == "closed" and (t.get("despite_blocker") or "").strip():
             # The requester overrode the item's state with a recorded reason;
             # the launch re-evaluates it with that reason (--despite-blocker).
@@ -3115,6 +3155,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             continue
         claimed = dict(t, state=CLAIMED, claimed_by=os.getpid() if pid is None else pid,
                        claimed_at=now, claim_id=secrets.token_hex(16))
+        claimed.pop("waits_on", None)
         _put(root, claimed)
         return claimed, lines
     if held:
@@ -3242,7 +3283,9 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
         age = int(max(0, now - (t.get("enqueued_at") or now)) // 60)
         out.append(f"{t['id']}  queued #{n}  {t['job']:<6} {t['item']}  "
                    f"{t.get('harness', '?')}  {track_of(t)}  "
-                   f"P{p if p is not None else '?'}  by {t.get('requester')}  "
+                   f"P{p if p is not None else '?'}"
+                   + (f" (item not read yet, stands as P{UNREAD})" if t.get("item_unread")
+                      and p is None else "") + f"  by {t.get('requester')}  "
                    f"waiting {age}m" + (f"  UNKNOWN: {t['unknown']}" if t.get("unknown") else
                       "  (launching)" if t.get("state") == CLAIMED else "")
                    + (f"  KEPT, next try after {time.strftime('%H:%MZ', time.gmtime(t['not_before']))}: "
@@ -3253,6 +3296,7 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
                    + ("  read-only" if t.get("read_only") else "")
                    + ("  hold" if t.get("hold") else "")
                    + (f"  {why}" if (why := raised_text(t)) else "")
+                   + (f"  passed over: {t['waits_on']['why']}" if t.get("waits_on") else "")
                    + (f"  ROOT allowed: {t['allow_root']}" if t.get("allow_root") else "")
                    + (f"  {t.get('limit')}/{t.get('tags')} at {(t.get('head') or '?')[:12]}"
                       if t["job"] == "apply" else ""))
@@ -3350,7 +3394,11 @@ def raised_text(job: dict) -> str:
     raised = job.get("raised")
     if not raised:
         return ""
-    level = "?" if raised.get("from") is None else raised["from"]
+    level = job.get("item_priority", raised.get("from"))
+    if level is None:
+        level = "?"
+    elif _priority(job) >= level:
+        return ""               # the item itself has come up to it since
     return (f"P{job.get('priority')} raised by {raised.get('by')}, item is P{level}"
             + (f": {raised['reason']}" if raised.get("reason") else ""))
 
@@ -3371,11 +3419,12 @@ def priority_use(root, policy, now: float) -> dict:
     # A ticket whose launch has its record already waits no longer.
     started = {r["ticket"] for r in live_jobs(jobs) if r.get("ticket")}
     waits += [(now - _waits_since(t), t["item"], True) for t in queued
-              if urgent(t) and t["id"] not in started and now > _waits_since(t)]
+              if urgent(t) and not t.get("waits_on") and t["id"] not in started
+              and now > _waits_since(t)]
     # A ticket, its job and a retry carry one raise: count it once.
     raises = {(r["raised"].get("at"), r["raised"].get("by"), r["item"])
               for r in (*jobs, *queued)
-              if urgent(r) and r.get("raised") and (r["raised"].get("at") or 0) >= since}
+              if urgent(r) and raised_text(r) and (r["raised"].get("at") or 0) >= since}
     by = {}
     for _at, who, _item in raises:
         by[who] = by.get(who, 0) + 1
@@ -3765,6 +3814,7 @@ def _attended_rules(rec: dict) -> dict | None:
     if job == "review":
         allow.append(f"Bash(gh pr diff {target}:*)")
         allow.extend(["Bash(st agent spawn --read pr-delta:*)", "Bash(st agent spawn --read pr-status)"])
+        allow.append("Bash(st agent spawn --read ci-runs:*)")
     else:
         allow.append("Bash(st agent spawn --merge:*)")
     if _ITEM.fullmatch(str(rec.get("item") or "")):
@@ -3837,6 +3887,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
         lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read"], decision="allow", justification="st job: bound forge PR reads")')
     elif rec.get("job") == "review":
         lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read", ["pr-delta", "pr-status"]], decision="allow", justification="st job: bound PR comparison and checks")')
+        if rec.get("forge", "github") == "github":
+            lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read", "ci-runs"], decision="allow", '
+                         'justification="st job: bound CI verdict read")')
     if not report_only and rec.get("forge") != "forgejo":
         lines.append(f"prefix_rule(pattern=[\"gh\", \"pr\", {q(reads)}, {q(pr)}, \"--repo\", {q(repo)}], "
                      "decision=\"allow\", justification=\"st job: read its own PR\")")
@@ -5188,11 +5241,13 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
 2. If you (or the agent identity you run as) authored any commit on it, report --verdict blocked: a review must be independent.
    The commit authors are in the `commits` field of step 1's output; that is the command for them (never git).
 3. Review for correctness, tests that can fail, security and scope. Check CI with
-   `gh pr checks {pr} --repo {repo} --json name,workflow,state,bucket,startedAt,link`. It lists a CANCELLED job as a
-   failure. A cancelled run with a NEWER run of the same workflow and check name on the same head (later startedAt,
-   higher run id in its link), whatever state that newer run is in, is SUPERSEDED: report it as superseded and
-   never block or request changes on it. Only a non-cancelled failure, or a cancelled run nothing replaced, on the
-   current head counts against CI; a pending newer run is pending, not red.
+   `st agent spawn --read ci-runs --read-id <the head SHA from step 1>`. Its `ci_state` (red, pending or green) is
+   the CI line: never judge CI from `gh pr checks`, which lists checks of superseded runs too. Every check in a
+   `superseded_run_ids` run (a cancelled run with a newer run of the same workflow on the same head) is listed in
+   `superseded_job_ids`, whatever its own conclusion, FAILURE included: report it as superseded and never block or
+   request changes on it. Only `blocking_run_ids` and `blocking_job_ids` count against CI; `pending_job_ids` or a
+   newer run still running is pending, not red. Report `hold` separately from CI.
+   If the read is refused, CI is UNKNOWN: say so, never guess it.
 4. Post ONE verdict comment on the PR naming the exact head SHA, headed APPROVE or REQUEST CHANGES with numbered
    findings: `gh pr comment {pr} --repo {repo} --body-file -`. (One shared forge account: a forge approval is
    impossible and does not count. The approval that counts is the signed verdict record st writes in step 5.)
@@ -5205,11 +5260,13 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
 2. If you (or the agent identity you run as) authored any commit on it, report --verdict blocked: a review must be independent.
    The commit authors are in the `commits` field of step 1's output; that is the command for them (never git).
 3. Review for correctness, tests that can fail, security and scope. Check CI with
-   `gh pr checks {pr} --repo {repo} --json name,workflow,state,bucket,startedAt,link`. It lists a CANCELLED job as a
-   failure. A cancelled run with a NEWER run of the same workflow and check name on the same head (later startedAt,
-   higher run id in its link), whatever state that newer run is in, is SUPERSEDED: report it as superseded and
-   never block or request changes on it. Only a non-cancelled failure, or a cancelled run nothing replaced, on the
-   current head counts against CI; a pending newer run is pending, not red.
+   `st agent spawn --read ci-runs --read-id <the head SHA from step 1>`. Its `ci_state` (red, pending or green) is
+   the CI line: never judge CI from `gh pr checks`, which lists checks of superseded runs too. Every check in a
+   `superseded_run_ids` run (a cancelled run with a newer run of the same workflow on the same head) is listed in
+   `superseded_job_ids`, whatever its own conclusion, FAILURE included: report it as superseded and never block or
+   request changes on it. Only `blocking_run_ids` and `blocking_job_ids` count against CI; `pending_job_ids` or a
+   newer run still running is pending, not red. Report `hold` separately from CI.
+   If the read is refused, CI is UNKNOWN: say so, never guess it.
 4. Do NOT comment on the PR, push, merge or edit anything: your permissions allow only the commands above.
    st posts your summary as the ONE verdict comment on the PR.
 5. Report with the summary as ONE quoted argument (never a file), headed APPROVE or REQUEST CHANGES with numbered findings:
@@ -5597,9 +5654,10 @@ with full commit IDs. Inspect the files, patch, incoming main commits and merge 
 Files unchanged from main are intentionally omitted. This is complete evidence and no reason for BLOCKED.
 If output is cut, append :1 to the read ID, then read every numbered part through the displayed total.
 Restart if the main SHA changes between parts.
-Use st agent spawn --read pr-status to check the hold label. A red hold-gate alone while held
+Use st agent spawn --read pr-status for the hold label and plain check list. On GitHub only ci_state
+from ci-runs decides CI. A failed hold-gate in the Hold gate workflow while held
 and checks still running are no reason for BLOCKED. Report them and give a review verdict.
-Other failures still count. Never lift a hold."""
+Never lift a hold."""
         fields["scope_brief"] = review_scope.prompt(rec)
         fields["boundary_read"] = _boundary_read(rec)
         job_prompt += "\n\n" + _STACK_BOUNDARY_REVIEW + "{scope_brief}"
@@ -7644,6 +7702,8 @@ def _usage_ticket(rec):
                         requester=rec["spawned_by"], now=now, not_before=ready)
     ticket.update(capacity_ready_at=ready, attempt=rec.get("attempt", 1),
                   last_reason="usage limit")
+    if ticket["priority"] is None:
+        ticket["item_unread"] = True
     if "account" in rec:
         ticket["account"] = rec["account"]
     for key in ("request_id", "recruit", "main_red_event", "external_thread", "merge_queue_failure",
@@ -7654,7 +7714,8 @@ def _usage_ticket(rec):
     for key in ("despite_live", "despite_blocker"):
         if rec.get(key):
             ticket[key] = rec[key]["reason"]
-    return ticket
+    from .queue_priority import place
+    return place(ticket, rec.get("item_priority"), rec.get("item_priority_at") or 0)
 
 
 def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None,
@@ -7914,8 +7975,14 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             if verdict == 'done' and held.get('set') is False:
                 # First, so that a shortened summary still says why.
                 from . import pr_hold
-                verdict = 'blocked'
-                summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
+                ending = current['end_publication']
+                if (current.get('forge') == 'forgejo' and ending.get('state') == 'published'
+                        and ending.get('final') is True and ending.get('pr') and held.get('draft') is True):
+                    if held.get('controller') != 'queued':
+                        summary = f"hold missing on PR #{ending['pr']}, still a draft\n" + summary
+                else:
+                    verdict = 'blocked'
+                    summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
         if current and not current.get("result"):
             group = current.get("bound_haul") or {}
             if (group.get("started") or group.get("start_pending")) and not group.get("ending"):

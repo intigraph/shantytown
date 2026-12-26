@@ -165,6 +165,7 @@ class Ephemeral:
     # also opens the issue label routes and a job could take a hold off a PR.
     # Unset keeps the old behaviour: the job posts with its own token.
     forge_review_token_ref: str | None = None
+    forge_hold_labels: dict = field(default_factory=dict, kw_only=True)
     max_agents: int = 2
     # True only when the file sets something in [ephemeral]. The defaults above
     # allow a spawn anywhere, so they cannot say whether a deployment runs a pool.
@@ -815,7 +816,8 @@ _HOST_KEYS = {"name", "peers", "min_sync_version", "admission_owner",
 _HOST_PEER_KEYS = {"ssh", "root"}
 _DREAM_KEYS = {"lead_stop", "priority", "lanes", "class_label", "enabled", "interval_minutes", "min_headroom_pct", "domains", "sprint"}
 _SPRINT_KEYS = {"enabled", "provider", "window", "pct", "length_hours", "lanes", "administrator",
-                "weekly", "codex_pct", "claude_pct", "podcast_to"}
+                "weekly", "codex_pct", "claude_pct", "podcast_to", "drain_pct",
+                "keep", "retro", "priority_max", "retro_wait_minutes", "drain_notice_hours"}
 _CYCLE_ADVICE_KEYS = set(CycleAdvicePolicy.__dataclass_fields__)
 
 
@@ -1286,7 +1288,26 @@ def _dream_sprint(path: Path, tbl) -> "SprintPolicy":
         if type(value) not in (int, float) or not 0 < value <= 100:
             raise ConfigError(f"{path}: dream.sprint.{key} must be a number in (0, 100]")
         thresholds[key] = float(value)
-    return SprintPolicy(weekly=weekly, podcast_to=podcast.strip(), **thresholds,
+    drain = tbl.get("drain_pct", {})
+    if (not isinstance(drain, dict) or drain.keys() - {"codex", "claude"}
+            or any(type(v) not in (int, float) or not 0 < v <= 100 for v in drain.values())
+            or (drain and not weekly)):
+        raise ConfigError(f"{path}: dream.sprint.drain_pct needs weekly and harness percentages in (0, 100]")
+    for key in ("keep", "retro"):
+        names = tbl.get(key, [])
+        if (not isinstance(names, list) or any(not isinstance(n, str) or not n.strip()
+                or "/" in n or n != n.strip() for n in names)):
+            raise ConfigError(f"{path}: dream.sprint.{key} must be an array of names")
+        thresholds[key] = tuple(dict.fromkeys(names))
+    hours = tbl.get("drain_notice_hours", d.drain_notice_hours)
+    if type(hours) is not int or hours < 1:
+        raise ConfigError(f"{path}: dream.sprint.drain_notice_hours must be a positive integer")
+    maximum = tbl.get("priority_max", d.priority_max)
+    wait = tbl.get("retro_wait_minutes", d.retro_wait_minutes)
+    if type(maximum) is not int or maximum not in range(5) or type(wait) is not int or wait < 1:
+        raise ConfigError(f"{path}: dream.sprint needs priority_max 0..4 and positive retro_wait_minutes")
+    return SprintPolicy(drain_notice_hours=hours, drain_pct=drain, priority_max=maximum, retro_wait_minutes=wait,
+                        weekly=weekly, podcast_to=podcast.strip(), **thresholds,
                         enabled=enabled, provider=tbl.get("provider", d.provider).strip(),
                         window=tbl.get("window", d.window).strip(), pct=float(pct),
                         length_hours=length, lanes=tuple(x.strip() for x in lanes),
@@ -1909,7 +1930,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "board_binding", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "forge_hold_labels", "publication_items", "board_binding", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
@@ -2000,6 +2021,19 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             or kind not in ('github', 'forgejo') for repo, kind in forges.items())):
         raise ConfigError(f"{path}: ephemeral.forge_by_repo requires owner/name = github or forgejo")
     values['forge_by_repo'] = dict(forges)
+    holds = tbl.get('forge_hold_labels', {})
+    if not isinstance(holds, dict):
+        raise ConfigError(f"{path}: ephemeral.forge_hold_labels must be a repository table")
+    for repo, labels in holds.items():
+        if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+                or any(part in (".", "..") for part in repo.split("/"))
+                or not isinstance(labels, list) or len(labels) not in (1, 2) or labels[0] != "hold"
+                or not isinstance(labels[-1], str) or not labels[-1].strip()
+                or labels[-1] != labels[-1].strip() or not labels[-1].isprintable()
+                or len(labels) == 2 and labels[1].casefold() == "hold"):
+            raise ConfigError(f"{path}: ephemeral.forge_hold_labels requires owner/name "
+                              "and an array of hold and optionally one other label")
+    values['forge_hold_labels'] = {repo: tuple(labels) for repo, labels in holds.items()}
     values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
     review_ref = tbl.get('forge_review_token_ref')

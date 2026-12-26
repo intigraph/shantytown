@@ -743,7 +743,12 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     reconcile_resumed_pr(rec, api)
     from . import pr_hold
     options = {'hold': True} if pr_hold.wanted(rec) else {}
-    if options and rec.get('hold_details'):
+    if root and rec.get('forge') == 'forgejo':
+        from . import config
+        policy, _ = config.load_or_default(Path(root))
+        if policy.ephemeral.forge_review_token_ref:
+            options['queue_hold'] = True
+    if pr_hold.wanted(rec) and rec.get('hold_details'):
         options['hold_details'] = rec['hold_details']
     try:
         result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
@@ -762,6 +767,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                                               forge=rec.get('forge', 'github'))
         if binding['head'] != head or binding['branch'] != branch:
             raise eph.Refused('draft publication read-back UNKNOWN')
+        if result.get('hold') and rec.get('forge') == 'forgejo':
+            result['hold']['draft'] = pr_hold.forgejo_draft(info)
     except Exception as error:
         if (result.get('hold') or {}).get('set') is False:
             error.needs_hold = True
@@ -772,7 +779,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': unverified_pr(number)}
         raise
     receipt = {**binding, 'verified': True, 'url': result['created']}
-    if options or result.get('hold'):
+    if pr_hold.wanted(rec) or result.get('hold'):
         receipt['hold'] = result.get('hold') or {'set': False, 'reason': 'no hold outcome'}
     if redacted:
         receipt['redacted'] = redacted

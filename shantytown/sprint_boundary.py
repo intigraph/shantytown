@@ -97,7 +97,7 @@ def _participants(roster, policy, stopped):
             raise ValueError(f"weekly retro owner {admin} missing or stopped")
         if any(name not in cards or cards[name].role != "lead" for name in leads):
             raise ValueError("weekly retro lane missing or not a lead")
-    if not leads:
+    if not leads and not (policy.weekly and policy.drain_pct):
         raise ValueError("sprint lanes UNKNOWN: no lead cards and none configured")
     return leads, admin
 
@@ -210,6 +210,8 @@ def produce(root, cfg, reg, tracker, event, *, digest=None, now=None, participan
                 dream.Plan(lead, "", 0, "dream", REPORT_LABEL, title, description, labels),
                 item.id, now, event="sprint-boundary", event_id=event["key"])
         listing = "\n".join(f"- {lead}: {ident}" for lead, ident in created.items())
+        if event.get("parts"):
+            listing += "\n" + "\n".join(event["parts"])
         instructions = ""
         if policy.weekly:
             instructions = (
@@ -235,6 +237,8 @@ def produce(root, cfg, reg, tracker, event, *, digest=None, now=None, participan
         if not compile_item.id or owner_name(compile_item.assignee) != admin:
             raise ValueError("sprint compile receipt UNKNOWN")
         if policy.weekly:
+            state.pop("parts_due", None)
+            state.pop("parts_since", None)
             state["last_start"] = now
             state["spent"] = False
             state.pop("crossing", None)
