@@ -27,8 +27,7 @@ def fetch(directory, env, deadline, remote, missing):
     # Python in preexec_fn in a potentially threaded controller. Keep even
     # small transfers packed so loose objects cannot each use the allowance.
     setup = (
-        'import json
-import os, resource, signal, sys\n'
+        'import os, resource, signal, sys\n'
         'size = int(sys.argv[1])\n'
         'resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))\n'
         'signal.signal(signal.SIGXFSZ, signal.SIG_DFL)\n'
