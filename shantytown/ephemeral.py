@@ -5346,7 +5346,8 @@ def task_pr_metadata(rec: dict) -> str:
                 "a second refusal, or an uncertain acknowledgement remain blocked. "
                 "Use a `type(scope): description` PR title with no tracker ID. "
                 "The private job record carries the item binding; the PR body must not "
-                "contain the item ID or other private operational details.")
+                "contain the item ID or other private operational details.\n"
+                "On a public repository, --pr-body-file is what the world reads. Your report stays on the item.")
     return ("Use a `type(scope): description` PR title with no tracker ID; "
             "put the item ID in the PR body.")
 
@@ -5429,7 +5430,7 @@ def prompt(rec: dict) -> str:
                      "Continue broad validation on later commits without --focused; each --publish pushes "
                      "the same branch. The PR opens only when you report done, with the title and body you "
                      "last gave --publish --pr-title/--pr-body-file, else titled from your own "
-                     "conventional commit and described by your summary; never open a PR yourself. "
+                     "conventional commit. Never open a PR yourself. "
                      "On every ending the controller commits unfinished source and pushes the branch; "
                      "the result comment on the item names the branch and head, and the next job for the "
                      "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")

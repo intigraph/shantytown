@@ -388,8 +388,8 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     else:
         monkeypatch.setattr(p.ForgejoAPI, '__call__', lambda self, *a, **kw: request(*a, **kw))
     monkeypatch.setattr(eph, 'run_end', lambda *a: None)
-    comments, events = [], []
-    denied = (visibility == 'unknown' or payload == 'secret'
+    comments, events, evidence = [], [], []
+    denied = (visibility == 'unknown' and not done or payload == 'secret'
               or (visibility == 'public' and payload in ('tracker', 'digest')))
 
     def publish():
@@ -398,7 +398,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
             result, _ = eph.finish(root, rec['name'], verdict, SUMMARY if done else '', 'report',
                                    persist_event=lambda **event: events.append(event),
                                    comment=lambda *a: comments.append(a),
-                                   create_evidence=lambda *a: 'run-1',
+                                   create_evidence=lambda job, text: evidence.append(text) or 'run-1',
                                    schedule_teardown=lambda *a: None, now=2)
             assert result['result']['verdict'] == verdict
             if fault in (None, 'existing') and not denied:
@@ -461,9 +461,16 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     # A DONE ending pushes the branch itself first, so the PR opens on that exact head.
     assert remote_head() == head
     assert writes[0]['draft'] is False and writes[0]['base'] == 'main'
-    assert (('Bead: ' + item) in writes[0]['body']) == (visibility != 'public')
+    assert (('Bead: ' + item) in writes[0]['body']) == (visibility in ('private', 'internal'))
     assert writes[0]['title'] == 'fix(module): finish the change'
-    assert writes[0]['body'].startswith(SUMMARY)
+    if visibility in ('public', 'unknown'):
+        assert SUMMARY not in writes[0]['body']
+        assert 'module.py' in writes[0]['body']
+        assert writes[0]['title'] in writes[0]['body']
+        assert 'Tests: see the checks of this pull request' in writes[0]['body']
+        assert SUMMARY in evidence[0] and 'Evidence: run-1' in comments[0][1]
+    else:
+        assert writes[0]['body'].startswith(SUMMARY)
     assert result['end_publication'].get('final') is True
     if receipt.get('authorship', '').startswith('NOT recorded:'):
         assert 'auto-merge will refuse' in events[0]['detail']
@@ -512,7 +519,7 @@ def test_checkpoint_and_finish_visibility_secret_matrix(source, monkeypatch, for
 
 @pytest.mark.parametrize('forge', ['github', 'forgejo'])
 @pytest.mark.parametrize('fault', [None, 'existing'])
-@pytest.mark.parametrize('visibility', ['private', 'public'])
+@pytest.mark.parametrize('visibility', ['private', 'public', 'unknown'])
 def test_done_ending_without_pr_creates_final_conventional_pr(source, monkeypatch, forge, fault, visibility):
     test_checkpoint_real_preflight_preserves_binding_and_transport(
         source, monkeypatch, forge, True, 'project-new', fault, (visibility, 'clean'), done=True)
@@ -677,7 +684,8 @@ def test_done_ending_updates_existing_wip_draft(source, monkeypatch, forge):
     note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
     assert note == 'end publication: published', note
     assert pushed == [head]
-    assert writes[0] == ('patch', {'title': 'fix(module): finish the change', 'body': SUMMARY})
+    assert writes[0][1]['title'] == 'fix(module): finish the change'
+    assert 'module.py' in writes[0][1]['body'] and SUMMARY not in writes[0][1]['body']
     if forge == 'github':
         # The ready_for_review event is what reruns CI on the final title.
         assert writes[1][0] == 'graphql' and 'markPullRequestReadyForReview' in writes[1][1]['query']
@@ -767,7 +775,8 @@ def test_done_body_with_tracker_id_is_sanitized_not_refused(source, monkeypatch,
     root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge)
     rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
     eph.write(root, rec)
-    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary='Fixed example-ticket today.')
+    checkpoint.declare_metadata(rec, None, 'Fixed example-ticket today.')
+    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
     assert note == 'end publication: published', note
     patch = writes[0][1]
     assert patch['title'] == 'fix(module): finish the change'
@@ -941,14 +950,14 @@ def _job_set_body(source, monkeypatch, forge='github', body=NOTES, visibility='p
 
 
 @pytest.mark.parametrize('forge', ['github', 'forgejo'])
-def test_done_ending_keeps_a_body_the_job_set_and_adds_the_summary(source, monkeypatch, forge):
+def test_done_ending_keeps_a_body_the_job_set_without_the_summary(source, monkeypatch, forge):
     """A job wrote deployment values into its existing PR's body; the DONE
     ending replaced the whole body with the report summary and they were lost."""
     root, rec, head, api, writes = _job_set_body(source, monkeypatch, forge)
     note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
     assert note == 'end publication: published', note
-    want = f'{NOTES}\n\n{checkpoint.SUMMARY_SECTION}\n\n{SUMMARY}'
-    assert writes == [('patch', {'body': want})]
+    want = NOTES
+    assert writes == []
     assert api(f"repos/{rec['repo']}/pulls/7")['body'] == want
     assert 'body_kept' in eph.read(root, rec['name'])['publication']
 
@@ -1019,14 +1028,14 @@ def test_kept_body_on_a_private_target_carries_one_item_link(source, monkeypatch
     assert body.count('Bead: ') == 1 and body.endswith(SUMMARY + '\n\nBead: ' + rec['item'])
 
 
-def test_unchanged_body_on_an_existing_pr_is_still_replaced_by_the_summary(source, monkeypatch):
+def test_placeholder_on_an_existing_pr_gets_a_file_list(source, monkeypatch):
     """Without the job's own body write there is nothing of its to keep."""
     root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
     rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
     eph.write(root, rec)
     assert checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY) == (
         'end publication: published')
-    assert writes == [('patch', {'body': SUMMARY})]
+    assert 'module.py' in writes[0][1]['body'] and SUMMARY not in writes[0][1]['body']
 
 
 def test_a_body_marker_for_another_pr_does_not_keep_this_body(source, monkeypatch):
@@ -1034,7 +1043,7 @@ def test_a_body_marker_for_another_pr_does_not_keep_this_body(source, monkeypatc
     checkpoint.record_body_set(rec, 8)
     receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
     checkpoint.finalize(rec, receipt, FEAT, SUMMARY, api=api)
-    assert writes == [('patch', {'body': SUMMARY})]
+    assert 'module.py' in writes[0][1]['body'] and SUMMARY not in writes[0][1]['body']
 
 
 def test_a_new_pr_still_opens_with_the_summary_despite_a_body_marker(source):
@@ -1735,7 +1744,7 @@ def test_follow_on_done_publication_leaves_a_feat_title_unchanged(source, monkey
     eph.write(root, rec)
     note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
     assert note == 'end publication: published', note
-    assert writes == [('patch', {'body': SUMMARY})]
+    assert 'module.py' in writes[0][1]['body'] and SUMMARY not in writes[0][1]['body']
     assert api(f"repos/{rec['repo']}/pulls/7")['title'] == FEAT
 
 
@@ -1748,7 +1757,8 @@ def test_done_publication_never_undrafts_a_parked_draft(source, monkeypatch, for
     eph.write(root, rec)
     note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
     assert note == 'end publication: published; PR kept as a draft (parked before this job)', note
-    assert writes == [('patch', {'body': SUMMARY})]                # no retitle, no ready-for-review
+    assert [set(w[1]) for w in writes] == [{'body'}]
+    assert 'module.py' in writes[0][1]['body'] and SUMMARY not in writes[0][1]['body']
     pull = api(f"repos/{rec['repo']}/pulls/7")
     assert pull['draft'] is True
     assert pull['title'] == ('WIP: ' if forge == 'forgejo' else '') + FEAT
@@ -1828,7 +1838,7 @@ def test_forgejo_done_publication_keeps_a_custom_draft_marker(source, monkeypatc
     eph.write(root, rec)
     note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
     assert note == 'end publication: published; PR kept as a draft (parked before this job)', note
-    assert writes == [('patch', {'body': SUMMARY})]
+    assert 'module.py' in writes[0][1]['body'] and SUMMARY not in writes[0][1]['body']
     pull = api(f"repos/{rec['repo']}/pulls/7")
     assert pull['title'] == 'Draft: ' + FEAT and pull['draft'] is True
 
@@ -2222,3 +2232,47 @@ def test_without_no_pr_a_done_ending_still_opens_its_pr(source, monkeypatch):
     with pytest.raises(Created):
         checkpoint.publish(rec, head, api=lambda *a, **k: [], verdict='done', summary=SUMMARY)
     assert pushed == [head] and created == [True]
+
+
+@pytest.mark.parametrize('visibility', ['public', 'unknown', 'offline'])
+@pytest.mark.parametrize('suffix', ['', '\n\n' + checkpoint.SUMMARY_SECTION + '\n\nprivate'])
+def test_public_ending_respects_persons_body(source, monkeypatch, visibility, suffix):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', draft=False,
+                                               title=FEAT, visibility=visibility)
+    path = f"repos/{rec['repo']}/pulls/7"
+    api(path, {'body': NOTES + suffix}, method='PATCH')
+    writes.clear()
+    reads = []
+
+    def request(route, *args, **kwargs):
+        if route == f"repos/{rec['repo']}":
+            reads.append(route)
+            if visibility == 'offline':
+                raise OSError()
+        return api(route, *args, **kwargs)
+
+    checkpoint.declare_metadata(rec, None, 'Other text')
+    checkpoint.publish(rec, head, api=request, verdict='done', summary=SUMMARY)
+    assert len(reads) == 1
+    assert api(path)['body'] == NOTES
+    assert writes == ([('patch', {'body': NOTES})] if suffix else [])
+
+
+def test_metadata_follows_verified_own_push(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    _pending(source[1], rec, head=head)
+    receipt = dict(rec['publication_binding'], head=rec['worktree_base_sha'], verified=True)
+    result = checkpoint.update_metadata(rec, receipt, None, BODY, api=api)
+    assert result['head'] == head
+    assert writes == [('patch', {'body': BODY})]
+
+
+def test_public_report_fields_stay_private(source, monkeypatch):
+    from shantytown import cli
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    text = 'Findings\n```entities-used\nInternal reused\n```\npublication recorded; details'
+    body = cli._public_review_body(rec, 'approve', head, text)
+    assert 'Findings' in body and 'Internal' not in body and 'publication recorded' not in body
+    checkpoint.update_metadata(rec, dict(rec['publication_binding'], verified=True), None, text, api=api)
+    assert writes[0][1]['body'] == 'Findings'
+    assert '--pr-body-file' in eph.task_pr_metadata(dict(rec, publication_public=True))
