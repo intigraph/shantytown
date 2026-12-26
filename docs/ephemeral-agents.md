@@ -4497,8 +4497,9 @@ The limit applies separately to preparation and checks for each checkout.
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
 item description, notes, full comments, or item briefing. Repeated links count
-once. Closed, unmerged PRs are ignored. A merged link or approval of the
-current open head holds the task unless the launcher gives
+once. Closed, unmerged PRs are ignored. A `--read-only` task also ignores a
+merged link. Otherwise a merged link holds the task. Approval of the
+current open head holds even a read-only task. Either hold can be lifted with
 `--despite-landed REASON`. Several open PRs refuse implicit adoption. Use
 `--pr N` to select deliberately. A link to a PR in another repository or forge
 is not this job's PR: it is skipped and the task starts a fresh branch.
@@ -5300,7 +5301,8 @@ not scan historical ancestors or the private item prompt as new public content.
 The usage governor already runs before launch. A measured usage exclusion can be
 explicitly overridden; unknown accounting, account identity and capacity waits
 retain their existing handling. The existing red-default-branch CI check also runs
-on retries and queue drains, before releasing the retried job. Unknown CI is
+on retries and queue drains, before releasing the retried job. A red result
+does not block an explicit `--read-only` task. Unknown CI is
 reported, not called green. Dry runs perform local presence and publication
 readiness checks but retain the existing no-base-CI-query behavior.
 
@@ -5338,8 +5340,12 @@ The refusal names the branch and its full head. A later crew comment or
 job works on the pull request that somebody opened. A PR that spawn only found in
 the item's text does not lift it.
 
-A task also refuses a merged PR found through item links or a resumed
-publication, and an open PR with approval on its current head. The latter
+An ordinary task also refuses a merged PR found through item links or a resumed
+publication. A `--read-only` task can check the item after a merge without an
+override. The queue preserves this flag. A brief alone cannot grant the
+exception, and an unreadable linked PR still refuses launch.
+
+Both modes refuse an open PR with approval on its current head. This
 check covers explicit, adopted and resumed PRs. It recognizes trusted verdict
 comments, verified signed approvals and native reviews. An old head's approval
 does not count. Unreadable review history is UNKNOWN. A closed, unmerged PR
