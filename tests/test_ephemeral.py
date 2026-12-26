@@ -8347,3 +8347,47 @@ def test_a_queued_no_pr_ticket_ends_with_the_branch_only(store, monkeypatch):
     (drained,) = [r for r in eph.live(root) if r.get("no_pr")]
     ending = _no_pr_done_ending(root, drained, monkeypatch)
     assert ending["state"] == "pushed" and ending["branch_only"] is True
+
+
+def test_report_retry_examples_and_finality(store, monkeypatch, capsys):
+    from shantytown import review_scope
+    root, rec = _attended_review(store, monkeypatch)
+    rec["review_scope"] = "Save data"
+    eph.write(root, rec)
+    prompt = eph.prompt(rec)
+    assert "one ACCEPTED report" in prompt
+    examples = prompt.split("Example with findings:")[1].split("```")
+    changes, approval = examples[1].strip(), examples[3].strip()
+    review_scope.validate("request-changes", changes)
+    review_scope.validate("approve", approval)
+    posted = []
+    monkeypatch.setattr(cli, "_spawn_post_review_comment",
+                        lambda *args: (posted.append(args) or "", "posted"))
+    monkeypatch.setattr(cli, "_spawn_request_changes", lambda *a, **k: ([], ""))
+
+    def report(summary):
+        return _st(root, "--report", "--verdict", "request-changes", "--head", "a" * 40,
+                   "--summary", summary)
+
+    assert report(changes.replace("|", "")) == cli.REFUSED
+    assert capsys.readouterr().err.rstrip().endswith(
+        "Nothing was saved, correct this and run the same command again.")
+    assert not posted and eph.read(root, rec["name"])["result"] is None
+    assert report(changes) in (cli.OK, cli.CANNOT_TELL)
+    result = eph.read(root, rec["name"])["result"]
+    assert result["verdict"] == "request-changes"
+    report(changes)
+    assert len(posted) == 1 and eph.read(root, rec["name"])["result"] == result
+
+
+def test_report_retry_never_promised_after_comment(store, monkeypatch, capsys):
+    root, _ = _attended_review(store, monkeypatch)
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a: ("", "posted"))
+
+    def refuse(*args):
+        raise eph.Refused("signature unproved")
+
+    monkeypatch.setattr(cli, "_spawn_write_verdict", refuse)
+    assert _st(root, "--report", "--verdict", "approve", "--head", "a" * 40,
+               "--summary", "APPROVE") == cli.REFUSED
+    assert capsys.readouterr().err.rstrip().endswith("refused: signature unproved")
