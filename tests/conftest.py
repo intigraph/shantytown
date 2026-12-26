@@ -104,6 +104,7 @@ class FleetGuard:
         self.storage = {str(p) for p in storage}    # folders that hold only worktrees
         self.parents = {str(p) for p in parents}    # folders that hold <repo>-wt containers
         self.allowed = {str(p) for p in allowed}    # the checkout under test
+        self.fake_ssh = None
         self.armed = False
         self.touched = []
 
@@ -146,6 +147,9 @@ class FleetGuard:
             return f"a command that names {hit}"
         if (words and os.path.basename(words[0]) == "git" and "push" in words
                 and env.get("GIT_ALLOW_PROTOCOL") != "file"):
+            if (self.fake_ssh and env.get("GIT_ALLOW_PROTOCOL") == "file:ssh"
+                    and env.get("GIT_SSH_COMMAND") == self.fake_ssh):
+                return ""
             return "git push without GIT_ALLOW_PROTOCOL=file, so it could reach a real remote"
         # A child st walks up from its working directory to find a state root.
         if (any("shantytown" in w or os.path.basename(w) == "st" for w in words[:3])
@@ -213,6 +217,25 @@ def _no_real_fleet(_guard_directories, _no_ambient_operator_env, monkeypatch):
     touched, _FLEET.touched = _FLEET.touched, []
     if touched:
         pytest.fail("this test reached the host's real fleet: " + "; ".join(touched))
+
+
+@pytest.fixture(autouse=True)
+def _local_ssh_gate(request, monkeypatch, _no_real_fleet):
+    """Git must reach the gate to test it. Only the gate backed by the local
+    recorder may carry a push, even if another test enables the ssh protocol."""
+    if (request.node.path.name != "test_job_ssh_gate.py" or request.node.originalname not in (
+            "test_each_git_form_reaches_the_forge", "test_a_real_git_push_reaches_the_forge_through_the_gate")):
+        return
+    import shlex
+    from shantytown import ephemeral, job_ssh
+    box = request.getfixturevalue("box")
+    assert job_ssh.real_ssh() == str(request.getfixturevalue("tmp_path") / "real-ssh")
+    gate = ephemeral.write_claude_job_ssh(box.rec) / "ssh"
+    monkeypatch.setattr(_no_real_fleet, "fake_ssh", shlex.quote(str(gate)))
+    monkeypatch.setenv("GIT_SSH_COMMAND", _no_real_fleet.fake_ssh)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 @pytest.fixture

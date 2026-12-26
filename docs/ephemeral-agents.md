@@ -285,7 +285,7 @@ admit `--self` or `--serve-request`. Outside a job, `--self --dry-run` says what
 request, records nothing, sends no message and starts no process. `--serve-request
 --dry-run` has no preview, so `st` refuses it there too.
 
-The caller is a job when `SHANTY_AGENT` names one in this process or in any parent
+The caller is a job when `SHANTY_AGENT` names one in this process or in any living parent
 process up to the tmux server or the user's service manager, so `env -u SHANTY_AGENT`
 does not hide it. When these processes name more than one job, the outermost one without
 a recorded result decides. So a script in a running job that sets `SHANTY_AGENT` to a
@@ -299,7 +299,8 @@ parent.
 
 - A process with no `SHANTY_AGENT`, or with the name of a finished job, whose parents
   have exited, or that a service started for the job (tmux, `systemd-run`, cron). Nothing
-  links it to the job.
+  links it to the job. Once the service manager adopts an unnamed shell, the check
+  sees the same ancestry as an ordinary shell.
 - A process in a new PID namespace. The parents outside are not visible there.
 - On a host without `/proc` (macOS), a process that removed the variable, or set it to a
   crew member or to a finished job.

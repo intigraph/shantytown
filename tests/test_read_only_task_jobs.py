@@ -291,18 +291,21 @@ def test_provisioning_cannot_silently_drop_the_claude_denies(tmp_path):
     assert {"AskUserQuestion", "Edit", "Bash(git push:*)"} <= set(perms["deny"])
 
 
-def _launch_env(tmp_path, harness, **rec):
+def _launch_env(tmp_path, harness, *, gated=False, **rec):
     """The git settings a real launch gives this job's commands."""
     ws = tmp_path / f"ws-{harness}-{len(rec)}"
     subprocess.run(["git", "init", "-q", str(ws)], check=True)
     rec = dict(name="eph-task-abc123", job="task", item="it-1", harness=harness, workspace=str(ws),
                worktree_of=str(ws), state=eph.LAUNCHING, **rec)
     if harness == "codex":
+        if gated:
+            eph.write_codex_job_ssh(rec)
         args = eph.codex_job_sandbox(rec, unattended=False, cache_home=tmp_path / "cache")
         assert all(eph._SANDBOX_ARG.fullmatch(a) or eph._no_push_arg(a) for a in args[1::2])
         assert not any(eph._no_push_arg(a[:-1] + ';id"') for a in args[1::2])
         pairs = (a.removeprefix("shell_environment_policy.set.").split("=", 1) for a in args[1::2]
-                 if a.startswith("shell_environment_policy.set.GIT_"))
+                 if a.startswith("shell_environment_policy.set.GIT_")
+                 or (gated and a.startswith("shell_environment_policy.set.PATH=")))
         return {key: json.loads(value) for key, value in pairs}
     path = ws / ".claude" / "settings.local.json"
     path.parent.mkdir()
@@ -312,6 +315,8 @@ def _launch_env(tmp_path, harness, **rec):
     eph.reapply_attended_settings(tmp_path, rec["name"])
     env = json.loads(path.read_text())["env"]
     assert env.pop("KEPT") == "1"
+    if gated:
+        env["PATH"] = f"{eph.write_claude_job_ssh(rec)}:{os.environ['PATH']}"
     return env
 
 
@@ -325,12 +330,18 @@ def forge(tmp_path, monkeypatch):
     tools.mkdir()
     seen.touch()
     (tools / "ssh").write_text(f'#!/bin/sh\nfor last; do :; done\n'
+                               'case " $* " in *" -G "*) echo "user git"; echo "hostname fixture.invalid"; '
+                               'echo "port 22"; exit 0;; esac\n'
+                               f'echo "$@" >> {tools}/calls\n'
                                f'echo "$last" >> {seen}\nexec sh -c "$last"\n')
     (tools / "ssh").chmod(0o755)
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
     subprocess.run(["git", "init", "-q", "-b", "main", str(tree)], check=True)
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
     # Nothing but the fake ssh and local files can carry anything.
+    for key in ("GIT_SSH_COMMAND", "GIT_SSH", "GIT_SSH_VARIANT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
 
@@ -345,6 +356,49 @@ def forge(tmp_path, monkeypatch):
                               check=True, capture_output=True, text=True).stdout.split()
     assert run("commit", "-q", "--allow-empty", "-m", "x", env={}).returncode == 0
     return run, f"git@fixture.invalid:{bare}", lambda: seen.read_text().splitlines(), refs
+
+
+@pytest.fixture(params=["claude", "codex"])
+def gated_job(request, tmp_path, forge, monkeypatch):
+    job_ssh = pytest.importorskip("shantytown.job_ssh")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(job_ssh, "real_ssh", lambda: str(tmp_path / "tools" / "ssh"))
+
+    def launch(read_only):
+        env = _launch_env(tmp_path, request.param, gated=True, read_only=read_only)
+        assert env["PATH"].split(":")[0].endswith("/.work/job-env/ssh/bin")
+        return env
+    return launch
+
+
+@pytest.mark.parametrize("read_only", [False, True], ids=["ordinary", "read-only"])
+def test_git_through_the_job_gate(tmp_path, forge, gated_job, read_only):
+    run, address, commands, refs = forge
+    env = gated_job(read_only)
+    # An explicit pushurl reaches the ssh check even with pushInsteadOf set.
+    run("remote", "add", "origin", address, env={}).check_returncode()
+    run("remote", "set-url", "--push", "origin", address, env={}).check_returncode()
+    fetched = run("fetch", "origin", env=env)
+    assert fetched.returncode == 0, fetched.stderr
+    pushed = run("push", "origin", "main", env=env)
+    if read_only:
+        assert pushed.returncode and ro._NOWHERE in pushed.stderr
+        assert refs() == []
+    else:
+        pushed.check_returncode()
+        assert refs() == ["main"]
+    expected = ["git-upload-pack"] if read_only else ["git-upload-pack", "git-receive-pack"]
+    assert [c.split()[0] for c in commands()] == expected
+    assert all("HostName=fixture.invalid" in line for line in (tmp_path / "tools/calls").read_text().splitlines())
+
+
+@pytest.mark.parametrize("read_only", [False, True], ids=["ordinary", "read-only"])
+def test_job_gate_refuses_a_login(forge, gated_job, read_only):
+    env = gated_job(read_only)
+    result = subprocess.run(["ssh", "user@fixture.invalid", "id"], env={**os.environ, **env},
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 255 and "refused" in result.stderr
+    assert forge[2]() == []
 
 
 DEAD = "https://fixture.invalid/o/n"

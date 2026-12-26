@@ -382,8 +382,17 @@ OWN = [["agent", "stop", JOB], ["agent", "cycle", JOB, "-r", "x"], ["agent", "cy
        ["agent", "spawn", "--release-slot", JOB]]
 DRAIN = ["agent", "spawn", "--drain"]
 #: (own name, *names of the parents) of a process that an ended job left behind.
-LEFT_BEHIND = {"with its name": (JOB, JOB), "detached, without a name": (None, None, JOB),
+LEFT_BEHIND = {"with its name": (JOB, JOB), "unnamed, with a marked grandparent": (None, None, JOB),
                "with a crew name": ("crewone", JOB)}
+
+
+@pytest.mark.parametrize("own", [None, "crewone"], ids=["reparented without a name", "crew"])
+def test_no_job_is_detected_after_the_last_marked_parent_exits(tmp_path, parents, own):
+    _record(tmp_path, **ENDED)
+    parents(own, None)
+    assert job_caller.current(root=tmp_path) is None
+    args = cli._parse_args(["--root", str(tmp_path), "agent", "spawn", "--reap"])
+    assert job_caller.command_refusal(args) == ""
 
 
 @pytest.mark.parametrize("tree", LEFT_BEHIND.values(), ids=LEFT_BEHIND)
@@ -729,6 +738,7 @@ def test_what_counts_as_the_hosts_fleet(tmp_path, monkeypatch, _no_real_fleet):
     assert command("git", "-C", "/gt/app-wt/x", "status")
     assert command("git", "status", cwd="/pool/app-wt/other")
     assert command("git", "push", "origin", "main")
+    assert command("git", "push", "origin", "main", GIT_ALLOW_PROTOCOL="file:ssh", GIT_SSH_COMMAND="ssh")
     assert not command("git", "push", "origin", "main", GIT_ALLOW_PROTOCOL="file")
     home = str(tmp_path / "home")
     assert command("python", "-m", "shantytown.cli", "crew", cwd=home)
