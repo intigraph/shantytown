@@ -11,7 +11,7 @@ from functools import wraps
 from datetime import datetime, timezone
 import re
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -328,6 +328,44 @@ def comment_landed(proof, identifier: str, index: int, body: str, *,
         return Answer.complete_read(same, how=how)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return Answer.capped(False, how=how, caveat=f"comment unreadable: {error}")
+
+
+@declared_read_operation("pull-request-records")
+def pull_request_records(proof, address: str, job: str | None = None, *,
+                         timeout: int = 30) -> list[dict]:
+    """What st wrote on items about one pull request; raises when unreadable.
+
+    `waiting`: the "Waiting for merge" comments on the items whose external
+    reference is exactly `address`. `run`: the result record of `job`, the job
+    whose branch the pull request is from. The caller decides which of them
+    prove anything. Both are exact lookups, never a text search of the board.
+    """
+    branches = []
+    for graph in (proof.graph, proof.graph + "#seeds-ephemeral"):
+        first = json.dumps(f"Waiting for merge: {address}\n")
+        branches.append(
+            f"{{ GRAPH {_iri(graph)} {{ ?i <{SEEDS}ontology/externalRef> {json.dumps(address)} . "
+            f"?c <{SCHEMA}parentItem> ?i ; <{SCHEMA}author> ?a ; <{SCHEMA}text> ?text . "
+            f'FILTER(STRSTARTS(STR(?text), {first})) }} BIND("waiting" AS ?kind) }}')
+        if job:
+            branches.append(
+                f"{{ GRAPH {_iri(graph)} {{ ?r <{SCHEMA}name> {json.dumps('Ephemeral run result: ' + job)} ; "
+                f"<{SCHEMA}creator> ?a ; <{SCHEMA}isPartOf> ?i ; <{SCHEMA}description> ?text }} "
+                f'BIND("run" AS ?kind) }}')
+    rows = _query(proof, "SELECT ?kind (STR(?i) AS ?item) (STR(?a) AS ?author) ?text WHERE { "
+                  + " UNION ".join(branches) + " } LIMIT 200", timeout)["rows"]
+    if len(rows) >= 200:
+        raise ValueError("pull request record row budget reached")
+    records = []
+    for row in rows:
+        if (row.get("kind") not in ("waiting", "run")
+                or not all(isinstance(row.get(key), str) for key in ("item", "author", "text"))
+                or not row["item"].startswith(SEEDS + "item/")):
+            raise ValueError("unexpected pull request record")
+        records.append(dict(kind=row["kind"], text=row["text"],
+                            item=unquote(row["item"].removeprefix(SEEDS + "item/")),
+                            author=unquote(row["author"].removeprefix(SEEDS + "principal/"))))
+    return records
 
 
 @declared_read_operation("closed-statuses")

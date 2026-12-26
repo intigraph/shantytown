@@ -1741,6 +1741,22 @@ incomplete, the original stays open.
   to report on. A refusal is not dropped: the first one is dated in the ledger.
   A task event for an item that already has a live or queued task job is
   pending too (aegis-bmu3), and it runs once that job ends.
+- **Which item**: this host's job records first, then the item that the PR's own
+  title or body names. If neither knows it, the drain reads what st wrote on
+  the shared Seeds board (GitHub PRs only), because a job on another host keeps
+  its record there and a public PR must not name its item. Two records count:
+  the `Waiting for merge: <address>` comment on an item whose external reference
+  is exactly the PR's address, and the result record of the job whose `wt/<job>`
+  branch the PR is from, when it names this repository and branch. Each must be
+  written under the name of the job it names, so a comment typed by a crew
+  member binds nothing. The item is never written to the forge. If the records
+  name two items, or cannot be read, the event stays pending with that reason;
+  after one failed read the drain asks no more until the next drain. The daily
+  item-less count includes both.
+- **Already reviewed** (settled as superseded): a review event whose exact head a
+  finished review job on this host has approved, for example one started by hand.
+  No second review starts and an armed merge stays armed. The merge step still
+  needs its own evidence.
 - **Expired** (settled): still pending 24h after its first refusal
   (`pr_events.PENDING_TTL_S`). It is printed and recorded, then never offered
   again, so a permanent refusal (a pin mismatch, a closed PR) cannot hold exit 2
@@ -2071,7 +2087,7 @@ the following:
 * a trusted author who is not a bot or a skipped author, on a
   non-skipped branch of the same repository;
 * no hold label, and labels readable in full (20 at most);
-* a work item, from the line or the job ledger;
+* a work item, from the line, the job ledger or the shared records;
 * no approval at the head, armed auto-merge or crew claim;
 * no live job or queued ticket on the PR or its item, of any kind;
 * room in the caps: two finishers per drain and six per rolling hour.
