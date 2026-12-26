@@ -1273,6 +1273,7 @@ Stop count still governs the turn budget.
 ```
 st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12 [--checkout PATH]
 st agent spawn --list [--json]          # lost starts first (text only), then live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
+st agent spawn --list --stranded [--json]  # only start tickets nothing replaced (STRANDED) or that st cannot judge (UNKNOWN), with the next step
 st agent spawn --startup-failures [--json]   # Codex launches whose submission was not verified, once each
 st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 highest (default: the item's)
         [--priority-reason TEXT]        # why it stands above its item; needed for P0 on a pool with priority slots
@@ -1578,14 +1579,25 @@ directive label that is open and has no job, no ticket, no job that ended in the
 item's dependencies without naming them, so an item that may have an open blocker is
 counted apart instead of being called silent. A settled note silences the item too.
 
-st reads only its own files for this. The item facts are a copy of the open listing
-that the tend pass reads for new seeds, kept in `ephemeral/lost-starts/board.json`.
-A record that does not read is counted and named as UNKNOWN, never taken as zero. It is
-one line at a stop and never blocks one, since no turn of an agent can repair it. An
-item is taken as closed only when a listing newer than its failed start lacks it.
-Only the host that owns the fleet sweep writes the listing. Where it is missing, torn or
-over an hour old, or does not have the item yet, a lost start is still listed and counted,
-marked `[item state UNKNOWN]`, and does not block a stop: its item may be closed.
+The tend pass saves its open listing in `ephemeral/lost-starts/board.json`.
+If the copy is missing, unreadable, over an hour old or omits a candidate,
+the tend reap pass and `--list --stranded` read that item by exact ID from the
+configured tracker:
+
+- One run reads at most 20 items and takes at most 10 seconds for all of them.
+- The item read longest ago comes first. The turns are kept in
+  `ephemeral/lost-starts/item-reads.json`, so a restart does not begin at the front.
+- Open answers last an hour. A closure saves reads for at most six hours.
+  A newer failed start or a listing showing the item open ends that wait early.
+  Once the closure expires, the item is UNKNOWN until checked again within
+  the same oldest-first read budget.
+- An item that was not reached is UNKNOWN and is counted on its own line.
+
+Nothing else reads the tracker for this. The Stop hooks, the metrics and the plain
+`--list` use the states the last tend pass saved, and the stop notice says how old they
+are. A closed item clears a lost task. A missing or failed exact read leaves the task
+visible as `[item state UNKNOWN]`, which does not block a stop. Unreadable records are
+counted separately and never block a stop.
 
 Each tend pass publishes, with no item text in any label:
 
@@ -1594,6 +1606,7 @@ Each tend pass publishes, with no item text in any label:
 | `st_eph_lost_starts{priority,reason}` | lost starts; reason is `approved-head`, `done-head`, `red-base`, `limit`, `crash`, `expired`, `merged-without-review` or `other` |
 | `st_eph_lost_start_oldest_age_seconds{priority}` | age of the oldest, 0 when there is none |
 | `st_eph_lost_start_unknown_records` | records that did not read |
+| `st_eph_lost_start_unread_items` | items whose state is UNKNOWN because no pass has reached them yet |
 | `st_eph_lost_start_evaluated_timestamp_seconds` | time of the last evaluation |
 | `st_eph_lost_start_board_timestamp_seconds` | time of the board copy; absent when there is none |
 | `st_eph_silent_priority_items{priority}` | silent P0 and P1 items; absent when the board copy is over an hour old |
@@ -1601,6 +1614,66 @@ Each tend pass publishes, with no item text in any label:
 
 An alert needs the evaluation time as well as the counts: when the evaluation
 fails, no count is published.
+
+### Stranded start tickets
+
+A lost start says that nothing replaced a start. It does not say whether the refusal
+still stands: of 13 failed tickets checked by hand, 8 needed nothing because the pull
+request the refusal named had merged in the meantime, or a later job held the item on
+another host. `st agent spawn --list --stranded` judges each lost start again
+(`shantytown/stranded_starts.py`) and shows only those that still need someone, one line
+each: ticket, item, age, class and the next step.
+
+A ticket is **STRANDED** when, after `[ephemeral] stranded_grace_minutes` (default 30):
+
+- no later ticket or job of any kind exists for its item, on this host or on any peer.
+  Peer censuses carry the latest start per item from the last 48 hours (`item_starts`).
+  A replacement seen there stays recorded while the earlier local failure remains.
+  If no replacement is known and the ticket predates that window or a peer's list
+  is unreadable, the ticket is UNKNOWN. This also applies when the missing history
+  could contain a report a withdrawal is waiting for.
+- the item is not closed and not parked or deferred;
+- when the refusal names a pull request, that pull request is open and auto-merge is
+  not armed at the head the refusal names. One merged or closed since is resolved;
+- for a withdrawn ticket (`withdrawn by NAME: ...`), its reason names no requeue
+  condition that is still unmet. `requeue after ITEM reports` is met when a job on that
+  item ends with an outcome; a shorter item name takes the ticket's prefix. Any other
+  requeue condition cannot be read, and the ticket is UNKNOWN;
+- a start refused because another job held the item counts once that holder ended
+  without an outcome.
+
+A read that fails (the forge, an exact item lookup, a peer) makes the ticket **UNKNOWN**,
+never resolved. At most 20 pull requests are read in one pass, those read longest ago
+first; the rest are UNKNOWN until a later pass reaches them. The command exits with
+"cannot tell" when a ticket is UNKNOWN, an item was not reached or a record did not
+read, also when it lists no ticket. A review dropped because its item closed stays on the plain list as merged
+without review, and is not a stranded start.
+
+The next step comes from the class: approved head, arm auto-merge or merge at that exact
+head; reported done, review or merge the pull request; red base, fix the base or requeue
+with `--despite-red-base`; a limit, requeue after it resets; an expired deadline or a
+failed launch, requeue; a holder that ended without an outcome, requeue.
+
+**Where it runs.** In the tend reap pass (`st agent spawn --reap`), after the lost-start
+evaluation it already made, so there is no loop of its own. When a ticket first becomes
+STRANDED, the crew member who queued it is told once through the durable inbox (reason
+`ephemeral-stranded-start`); a requester with no crew card here, or a job, means this
+host's administrator is told. A ticket is marked told only when the message is on the
+store. The event key keeps a retry from arriving twice. The judgement is saved in
+`ephemeral/lost-starts/stranded/latest.json`, and the governor push reads it, so the
+push never waits on the forge:
+
+| Metric | Meaning |
+|---|---|
+| `PREFIX_eph_stranded_tickets{host}` | STRANDED tickets |
+| `PREFIX_eph_stranded_oldest_age_seconds{host}` | age of the oldest, 0 when there is none |
+| `PREFIX_eph_stranded_unknown_tickets{host}` | tickets st cannot judge |
+| `PREFIX_eph_stranded_evaluated_timestamp_seconds{host}` | time of the judgement |
+
+`PREFIX` is the deployment's `SHANTY_METRICS_PREFIX`, else `st`, the prefix of the
+series pushed beside it. Without a saved judgement, or one that does not read, no count
+is published. An alert rule fires when `PREFIX_eph_stranded_tickets` stays above 0 for
+the grace period; the rule belongs to the deployment.
 
 ## The pool recruits from ready work
 
@@ -2682,6 +2755,7 @@ recruitment_launch_ready = false # separate signed-controller gate; no runtime w
 queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
 queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, pauses not counted; 0 = never
 priority_slots = 0          # the last N of max_agents take only P0 jobs; must be below max_agents; 0 = off
+stranded_grace_minutes = 30 # an ended start ticket nothing replaced is STRANDED only after this long; 0 = at once
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`

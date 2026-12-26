@@ -100,7 +100,7 @@ st agent                      one agent
                               it is UNKNOWN (`sudo -n true`, run by st at a launch, kept for a day).
                               A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
-                              nothing is queued or launched. --list (lost starts first) · --stop NAME|TICKET · --retry NAME
+                              nothing is queued or launched. --list (lost starts first) · --list --stranded [--json] · --stop NAME|TICKET · --retry NAME
                               · --startup-failures (unverified Codex launches, once each)
                               · --report (by the agent) · --reap (tend) · --drain
                               · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)

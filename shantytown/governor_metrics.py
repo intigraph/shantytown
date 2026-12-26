@@ -771,6 +771,8 @@ def publish(root, lanes, *, agents=None, now=None, url=None, instance=None,
         body += haul_metrics(root)
         from .lost_starts import metrics as lost_metrics
         body += lost_metrics(root, now=now)
+        from .stranded_starts import metrics as stranded_metrics
+        body += stranded_metrics(root, instance, now=now)
         from .owner_plate_metrics import metrics as owner_metrics
         body += owner_metrics(supplied_time)
         if not body.strip():
