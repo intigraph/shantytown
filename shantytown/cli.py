@@ -5034,7 +5034,7 @@ def _spawn_queue_review_comment(root, name, verdict, head, summary):
         rec = eph.read(root, name)
         if rec is None:
             raise eph.Refused(f"no ephemeral job named {name}")
-        if (rec.get("review_comment") or {}).get("state") not in (None, "queued"):
+        if _spawn_review_entry(rec).get("state") not in (None, "queued"):
             # A second report must not post a second verdict over the first.
             return "", "forge verdict comment already handed to the st controller"
         rec["review_comment"] = {"state": "queued", "verdict": verdict, "head": head,
@@ -5092,51 +5092,143 @@ def _spawn_review_comment_sender(a, cfg, *, environ=None):
     return (lambda rec: forge_lifecycle.api(rec, _gh_json, environ=env)), ""
 
 
-def _spawn_review_entry_refusal(rec, entry):
-    """Why a queued verdict comment is not one the controller may post, or "".
+_REVIEW_ENTRY_STATES = ("queued", "posting", "posted", "unknown", "refused")
+
+
+def _spawn_review_entry(rec):
+    """The record's verdict comment entry, {} without one. Anything st never
+    writes there reads as state "malformed" instead of raising in a pass."""
+    entry = rec.get("review_comment")
+    if not entry:
+        return {}
+    if not isinstance(entry, dict) or entry.get("state") not in _REVIEW_ENTRY_STATES:
+        return {"state": "malformed"}
+    return entry
+
+
+def _spawn_entry_time(value, now):
+    """A posting time as a float, or None for one st cannot have written.
+
+    NaN and a far future time never grow stale, so they count as malformed:
+    the entry would otherwise stay "posting" for ever."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    # False for NaN as well.
+    return value if 0 <= value <= now + REVIEW_COMMENT_STALE_S else None
+
+
+def _spawn_mark_review_entry(root, name, rec, entry, outcome, now=None):
+    """Replace the entry by its outcome. The caller holds the ledger lock.
+
+    The file name is the job: a record that names another job must not be
+    written over that job's record."""
+    from . import ephemeral as eph
+    kept = {key: entry[key] if isinstance(entry.get(key), str) else None
+            for key in ("verdict", "head")}
+    rec = dict(rec, name=name, review_comment={
+        **kept, **outcome, "at": time.time() if now is None else now})
+    eph.write(root, rec)
+    return rec
+
+
+def _spawn_review_entry_refusal(root, name, rec, entry):
+    """(why this queued entry may not be posted or "", the target bound at launch).
 
     A same-user job can write its own record, so without this the controller
     credential would post whatever body and target an entry names."""
+    from . import ephemeral as eph
+    if rec.get("name") != name:
+        return "the record names another job", None
     if rec.get("job") != "review":
-        return f"not a review job ({rec.get('job')!r})"
+        return f"not a review job ({rec.get('job')!r})", None
     if rec.get("forge") != "forgejo":
-        return f"not a Forgejo job ({rec.get('forge')!r})"
+        return f"not a Forgejo job ({rec.get('forge')!r})", None
     if entry.get("verdict") not in ("approve", "request-changes"):
-        return f"unknown verdict ({str(entry.get('verdict'))[:40]!r})"
-    return ""
+        return f"unknown verdict ({str(entry.get('verdict'))[:40]!r})", None
+    if (not isinstance(entry.get("head"), str) or not eph._SHA.fullmatch(entry["head"])
+            or not isinstance(entry.get("summary"), str)
+            or "at" in entry and _spawn_entry_time(entry["at"], time.time()) is None):
+        return "malformed entry", None
+    try:
+        target = eph.review_target(root, name)
+    except eph.Refused as error:
+        return str(error), None
+    for key, value in (("forge", rec.get("forge")), ("repo", rec.get("repo")),
+                       ("pr", rec.get("pr")), ("head", entry["head"])):
+        # True == 1 in Python, so the type is compared as well.
+        if type(value) is not type(target[key]) or value != target[key]:
+            return f"{key} is not the one bound at launch", None
+    return "", target
+
+
+#: Why a comment stays queued although its credential and target are good.
+REVIEW_COMMENT_CHANGED = ("forge verdict comment kept queued: its record changed while "
+                          "the comment was built")
+
+#: What the public body and its address come from. Other steps of the pass write
+#: other fields of the record meanwhile, and those must not hold a comment back.
+_REVIEW_BODY_FIELDS = ("name", "item", "job", "forge", "repo", "pr")
+
+
+def _spawn_review_entry_view(root, name):
+    """(record, entry, refusal, target) as the ledger has them now."""
+    from . import ephemeral as eph
+    rec = eph.read(root, name) or {}
+    entry = _spawn_review_entry(rec)
+    if entry.get("state") != "queued":
+        return rec, entry, "", None
+    return rec, entry, *_spawn_review_entry_refusal(root, name, rec, entry)
 
 
 def _spawn_post_review_entry(a, name, sender):
     """Post one queued verdict comment. Returns (state, note); state is
     posted, unknown, refused (not a review verdict the controller may post),
-    or None when the entry was no longer queued.
+    queued when the record changed under it (a later pass posts it), or None
+    when the entry was no longer queued.
 
-    The body is built here by _public_review_body from the job's queued report,
-    so it is the same text the job would have posted. A request that was sent
-    and not acknowledged is UNKNOWN and is never sent again: a retry could post
-    a second verdict."""
+    It goes only to the pull request bound at launch, never to one the record
+    names. The body is built here by _public_review_body from the job's queued
+    report, so it is the same text the job would have posted. A request that
+    was sent and not acknowledged is UNKNOWN and is never sent again: a retry
+    could post a second verdict."""
     from . import ephemeral as eph
+    # Outside the ledger lock, which every spawn and report takes: the redaction
+    # reads the tracker, and a slow tracker would stall all of them per comment.
+    rec, entry, refusal, target = _spawn_review_entry_view(a.root, name)
+    if entry.get("state") != "queued":
+        return None, ""
+    body, unbuilt = None, ""
+    if not refusal:
+        try:
+            # Before "posting": a body that cannot be built was never sent.
+            body = _public_review_body(rec, entry["verdict"], entry["head"], entry["summary"])
+        except Exception as error:  # noqa: BLE001 - a record field of the wrong type
+            unbuilt = f"malformed record ({type(error).__name__})"
+    built_from = [rec.get(key) for key in _REVIEW_BODY_FIELDS], entry, target
     with eph.lock(a.root):
-        rec = eph.read(a.root, name)
-        entry = (rec or {}).get("review_comment") or {}
+        # Only what is read here decides; the body above may be out of date.
+        rec, entry, refusal, target = _spawn_review_entry_view(a.root, name)
         if entry.get("state") != "queued":
             return None, ""
-        refusal = _spawn_review_entry_refusal(rec, entry)
+        if not refusal:
+            if built_from != ([rec.get(key) for key in _REVIEW_BODY_FIELDS], entry, target):
+                return "queued", REVIEW_COMMENT_CHANGED
+            refusal = unbuilt
         if refusal:
-            # The record is writable by the job's own user, so the controller
-            # credential posts only what a review job could have reported.
-            rec["review_comment"] = {"verdict": entry.get("verdict"), "head": entry.get("head"),
-                                     "state": "refused", "error": refusal, "at": time.time()}
-            eph.write(a.root, rec)
+            _spawn_mark_review_entry(a.root, name, rec, entry,
+                                     {"state": "refused", "error": refusal})
             return "refused", "forge verdict comment refused: " + refusal
         rec["review_comment"] = {**entry, "state": "posting", "at": time.time()}
         eph.write(a.root, rec)
-    body = _public_review_body(rec, entry["verdict"], entry["head"], entry["summary"])
     try:
         send = sender(rec)
-        result = send(f"repos/{rec['repo']}/issues/{int(rec['pr'])}/comments", {"body": body})
+        result = send(f"repos/{target['repo']}/issues/{target['pr']}/comments", {"body": body})
         comment_id = int(result["id"])
-        back = send(f"repos/{rec['repo']}/issues/comments/{comment_id}")
+        back = send(f"repos/{target['repo']}/issues/comments/{comment_id}")
         if back.get("body") != body:
             raise ValueError("verdict comment read back differs")
         url = str(result.get("html_url") or "")
@@ -5146,10 +5238,7 @@ def _spawn_post_review_entry(a, name, sender):
         outcome = {"state": "unknown", "error": type(error).__name__}
         note = "forge verdict comment acknowledgement UNKNOWN: " + type(error).__name__
     with eph.lock(a.root):
-        current = eph.read(a.root, name) or rec
-        current["review_comment"] = {"verdict": entry["verdict"], "head": entry["head"],
-                                     **outcome, "at": time.time()}
-        eph.write(a.root, current)
+        _spawn_mark_review_entry(a.root, name, eph.read(a.root, name) or rec, entry, outcome)
     return outcome["state"], note
 
 
@@ -5157,12 +5246,12 @@ def _spawn_controller_review_comment(a, cfg, name, verdict, head, summary, *, en
     """Post a verified mailbox verdict now, before any landing step reads the PR.
 
     Returns (state, note): posted, unknown, or queued when the credential
-    cannot be read; a queued entry is posted by a later pass, and the caller
-    runs no landing step on it."""
+    cannot be read or the record changed meanwhile; a queued entry is posted
+    by a later pass, and the caller runs no landing step on it."""
     _url, queued = _spawn_queue_review_comment(a.root, name, verdict, head, summary)
     if queued != REVIEW_COMMENT_QUEUED:
         from . import ephemeral as eph
-        entry = (eph.read(a.root, name) or {}).get("review_comment") or {}
+        entry = _spawn_review_entry(eph.read(a.root, name) or {})
         if (entry.get("state") == "posted" and entry.get("verdict") == verdict
                 and entry.get("head") == head):
             return "posted", f"forge verdict comment already posted {entry.get('url') or ''}".rstrip()
@@ -5174,6 +5263,47 @@ def _spawn_controller_review_comment(a, cfg, name, verdict, head, summary, *, en
     return state or "handed", note
 
 
+def _spawn_settle_review_entry(root, name, now):
+    """(state, record, note) of one job's entry; note is "" unless this call
+    marked an entry that no pass may send: malformed, or left by a stopped pass."""
+    from . import ephemeral as eph
+
+    def outcome(entry):
+        if entry.get("state") == "malformed":
+            return {"state": "refused", "error": "malformed entry"}
+        if entry.get("state") == "posting":
+            at = _spawn_entry_time(entry.get("at"), now)
+            # It may have been sent, so it is UNKNOWN and not refused.
+            if at is None:
+                return {"state": "unknown", "error": "malformed time"}
+            if now - at > REVIEW_COMMENT_STALE_S:
+                return {"state": "unknown", "error": "interrupted"}
+        return None
+
+    try:
+        rec = eph.read(root, name)
+    except eph._RECORD_ERRORS:
+        return None, {}, ""             # as eph.records(): not a readable record
+    if not isinstance(rec, dict):
+        return None, {}, ""
+    entry = _spawn_review_entry(rec)
+    if outcome(entry) is None:
+        return entry.get("state"), rec, ""
+    with eph.lock(root):
+        rec = eph.read(root, name) or {}
+        entry = _spawn_review_entry(rec)
+        marked = outcome(entry)         # a pass may have settled it meanwhile
+        if marked is None:
+            return entry.get("state"), rec, ""
+        rec = _spawn_mark_review_entry(root, name, rec, entry, marked, now)
+    return marked["state"], rec, {
+        "malformed entry": "forge verdict comment refused: malformed entry",
+        "malformed time": ("forge verdict comment acknowledgement UNKNOWN: the posting "
+                           "time is malformed; not sent again"),
+        "interrupted": ("forge verdict comment acknowledgement UNKNOWN: a pass stopped while "
+                        "posting; not sent again")}[marked["error"]]
+
+
 def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, now=None):
     """Post every queued Forgejo verdict comment with the controller's credential.
 
@@ -5182,29 +5312,23 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
     no landing step: an APPROVE posted here waits for a lead. A credential
     that cannot be read sends nothing, so the comment stays queued for the next
     pass. An entry a stopped pass left "posting" may have been sent, so it is
-    UNKNOWN and never sent again."""
+    UNKNOWN and never sent again. One bad entry never stops the others."""
     from . import ephemeral as eph
     if not getattr(cfg.ephemeral, "forge_review_token_ref", None):
         return []
     now = time.time() if now is None else now
-    problems, notes = [], []
-    for rec in eph.records(a.root):
-        entry = rec.get("review_comment") or {}
-        if entry.get("state") == "posting" and now - float(entry.get("at") or 0) > REVIEW_COMMENT_STALE_S:
-            with eph.lock(a.root):
-                current = eph.read(a.root, rec["name"]) or {}
-                stale = current.get("review_comment") or {}
-                if stale.get("state") != "posting" or stale.get("at") != entry.get("at"):
-                    continue
-                current["review_comment"] = {"verdict": stale.get("verdict"), "head": stale.get("head"),
-                                             "state": "unknown", "error": "interrupted", "at": now}
-                eph.write(a.root, current)
-            note = ("forge verdict comment acknowledgement UNKNOWN: a pass stopped while "
-                    "posting; not sent again")
-            problems.append(f"{rec['name']}: {note}")
-            notes.append((current, note))
-    pending = [r["name"] for r in eph.records(a.root)
-               if (r.get("review_comment") or {}).get("state") == "queued"]
+    problems, notes, pending = [], [], []
+    for name in sorted(eph.hot_names(a.root)):
+        try:
+            state, rec, note = _spawn_settle_review_entry(a.root, name, now)
+        except Exception as error:  # noqa: BLE001 - reported, the pass continues
+            problems.append(f"{name}: forge verdict comment entry not settled ({type(error).__name__})")
+            continue
+        if note:
+            problems.append(f"{name}: {note}")
+            notes.append((name, rec, note))
+        elif state == "queued":
+            pending.append(name)
     if pending:
         if request is not None:
             sender = lambda rec: request  # noqa: E731
@@ -5216,21 +5340,28 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
                 problems.append(problem)
                 pending = []
         for name in pending:
-            state, note = _spawn_post_review_entry(a, name, sender)
-            if state is None:
+            try:
+                state, note = _spawn_post_review_entry(a, name, sender)
+                if state is None:
+                    continue
+                if state != "posted":
+                    problems.append(f"{name}: {note}")
+                if state == "queued":
+                    continue            # not settled: the next pass notes the outcome
+                rec = eph.read(a.root, name) or {}
+            except Exception as error:  # noqa: BLE001 - reported, the pass continues
+                problems.append(f"{name}: forge verdict comment entry not settled "
+                                f"({type(error).__name__})")
                 continue
-            if state != "posted":
-                problems.append(f"{name}: {note}")
-            rec = eph.read(a.root, name) or {}
-            if (rec.get("review_comment") or {}).get("verdict") == "approve":
+            if state != "refused" and _spawn_review_entry(rec).get("verdict") == "approve":
                 note += "; " + REVIEW_COMMENT_QUEUED_APPROVE
-            notes.append((rec, note))
-    for rec, note in notes:
+            notes.append((name, rec, note))
+    for name, rec, note in notes:
         if rec.get("item"):
             try:
-                _spawn_item_comment(a, actor=rec["name"])(rec["item"], note)
+                _spawn_item_comment(a, actor=name)(rec["item"], note)
             except Exception as error:  # noqa: BLE001 - the forge outcome is on the record
-                problems.append(f"{rec['name']}: verdict comment note not on the item "
+                problems.append(f"{name}: verdict comment note not on the item "
                                 f"({type(error).__name__})")
     return problems
 
@@ -8394,6 +8525,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             tx=getattr(snapshot, "tx", None), mini=rec.get("mini"))
         with eph.lock(a.root):
             check_launch()
+            # Before the write: a refusal here must still find the record that
+            # admission wrote, or nothing ends the launch and it keeps its slot.
+            if req.job == "review" and rec.get("forge") == "forgejo":
+                eph.bind_review_target(a.root, rec)
             eph.write(a.root, rec)
             expected_launch = None
             if ticket is not None:
