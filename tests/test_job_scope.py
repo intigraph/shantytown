@@ -454,6 +454,7 @@ def test_only_a_recorded_private_scope_is_ever_read_or_signalled(monkeypatch, en
 
 def _fake_scope(monkeypatch, pids):
     monkeypatch.setattr(job_scope, "_left", lambda path: list(pids))
+    monkeypatch.setattr(job_scope, "_protected", lambda *args: False)
     for name in ("SETTLE_S", "TERM_WAIT_S", "KILL_WAIT_S"):
         monkeypatch.setattr(job_scope, name, 0.1)
     return {"state": eph.ENDING, "result": {"verdict": "done"},
@@ -462,8 +463,11 @@ def _fake_scope(monkeypatch, pids):
 
 def test_a_process_that_survives_is_reported_and_not_called_stopped(monkeypatch):
     rec = _fake_scope(monkeypatch, [4242])
-    monkeypatch.setattr(job_scope, "_signal", lambda pid, path, sig: False)
+    monkeypatch.setattr(job_scope, "started", lambda pid: "1")
+    monkeypatch.setattr(job_scope, "_describe", lambda pid: "sleep")
+    monkeypatch.setattr(job_scope, "_signal", lambda pid, path, sig, start: False)
     receipt = job_scope.stop_left_over(rec)
+    assert receipt["left_count"] == 1
     assert (receipt["result"], receipt["left"], receipt["count"]) == ("still running", [4242], 0)
 
 
@@ -627,3 +631,106 @@ def test_scope_read_and_stat_both_fail(monkeypatch, code, expected):
         "state": eph.ENDING, "result": {"verdict": "done"},
         "process_scope": {"scope": GOOD, "cgroup": _path(GOOD)}})
     assert calls and receipt["result"] == expected
+
+
+def test_unreadable_process_is_named_and_spared(monkeypatch):
+    rec = _fake_scope(monkeypatch, [4242])
+    monkeypatch.setattr(job_scope, "started", lambda pid: "")
+    monkeypatch.setattr(job_scope, "_signal", lambda *args: pytest.fail("signalled"))
+    receipt = job_scope.stop_left_over(rec)
+    assert receipt["result"] == "unknown"
+    assert receipt["unknown"] == [4242] and receipt["unknown_count"] == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+def test_detached_server_and_grandchild_without_scope(tmp_path):
+    rec = _rec(tmp_path, workspace=str(tmp_path / "checkout"), state=eph.ENDING,
+               process_scope={"scope": None, "reason": "no private scope"},
+               result={"verdict": "done", "summary": "saved", "at": 1.0})
+    env = dict(os.environ, SHANTY_AGENT=rec["name"], TMPDIR=str(eph.job_tmpdir(rec)))
+    program = """
+import http.server, subprocess, sys
+with http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler) as server:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                             start_new_session=True)
+    print(child.pid, flush=True)
+    server.serve_forever()
+"""
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                             env=dict(env, SHANTY_AGENT=rec["name"] + "2"))
+    server = subprocess.Popen([sys.executable, "-c", program], env=env, start_new_session=True,
+                              stdout=subprocess.PIPE, text=True)
+    child = None
+    try:
+        child = int(server.stdout.readline())
+        assert os.getsid(child) == child and os.getsid(server.pid) == server.pid
+        # Teardown runs beside the job, so its own descendant exclusion stays real.
+        subprocess.run([sys.executable, "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+from shantytown import ephemeral as eph
+from pathlib import Path
+root, name, parent = sys.argv[2:]
+eph.JOB_TMP_PARENT = Path(parent)
+eph._stop_left_over(root, name, eph.read(root, name))
+""", SOURCE, str(tmp_path), rec["name"], str(eph.JOB_TMP_PARENT)], check=True, timeout=30)
+        after = eph.read(tmp_path, rec["name"])
+        assert after["result"] == rec["result"]
+        receipt, = after["scope_stops"]
+        assert {p["pid"] for p in receipt["processes"]} == {server.pid, child}, receipt
+        assert server.wait(timeout=3) == -signal.SIGTERM and not _alive(child)
+        assert other.poll() is None
+    finally:
+        if child and _alive(child):
+            os.kill(child, signal.SIGKILL)
+        for proc in (server, other):
+            proc.kill()
+            proc.wait()
+        server.stdout.close()
+
+
+def test_kill_requires_ten_seconds_after_term(monkeypatch):
+    assert job_scope.TERM_WAIT_S == 10
+    rec = _fake_scope(monkeypatch, [4242])
+    monkeypatch.setattr(job_scope, "TERM_WAIT_S", 10)
+    monkeypatch.setattr(job_scope, "started", lambda pid: "1")
+    monkeypatch.setattr(job_scope, "_describe", lambda pid: "sleep")
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda seconds: setattr(clock, "now", clock.now + seconds)
+    monkeypatch.setattr(job_scope, "time", SimpleNamespace(time=time.time, monotonic=clock.monotonic,
+                                                         sleep=clock.sleep))
+    sent = []
+
+    def send(pid, path, sig, start):
+        sent.append((sig, clock.now))
+        return True
+
+    monkeypatch.setattr(job_scope, "_signal", send)
+    job_scope.stop_left_over(rec)
+    assert [sig for sig, _ in sent] == [signal.SIGTERM, signal.SIGKILL]
+    assert sent[1][1] - sent[0][1] >= 10
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+def test_reused_pid_in_same_scope_does_not_inherit_kill(monkeypatch):
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: _path(GOOD))
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda *args: pytest.fail("signalled"))
+    assert not job_scope._signal(os.getpid(), _path(GOOD), signal.SIGKILL, "old")
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+def test_active_report_excluded_from_scope(tmp_path, held, monkeypatch):
+    rec, process = held
+    rec.update(process_scope={"scope": GOOD, "cgroup": _path(GOOD)})
+    monkeypatch.setattr(job_scope, "_left", lambda path: [process.pid])
+    # The fixture is also our child. Exercise report protection on its own.
+    protected = job_scope._protected
+    monkeypatch.setattr(job_scope, "_protected",
+                        lambda pid, spared: protected(pid, spared - {os.getpid()}))
+    monkeypatch.setattr(job_scope, "_signal", lambda *args: pytest.fail("signalled reporter"))
+    eph._stop_left_over(tmp_path, rec["name"], rec)
+    after = eph.read(tmp_path, rec["name"])
+    assert after["result"] == rec["result"]
+    assert after["scope_stops"][0]["reporter"]["pid"] == process.pid
+    assert process.poll() is None
