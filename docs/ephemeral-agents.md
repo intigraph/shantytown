@@ -756,7 +756,15 @@ the inline allowance, the prompt keeps the notices and points to the text in
 the job's private temporary directory.
 
 Inside the job, begin each member when you reach it. Work on it, commit,
-test and record the result before moving on.
+test and record the result before moving on. Run each `st agent spawn --report`
+and `st haul handoff` command alone in its own call. Codex cannot grant ledger
+access through a wrapper, pipe, `;` or `&&`. If st says the ledger is read-only
+and nothing was saved, run the same command again by itself.
+
+If you still cannot begin the first member, use `st haul handoff --reason blocked`
+with one `--note ID "nothing started" "what is left"` per member. This records
+one blocked result and leaves every member open. No push is required before
+the first member begins.
 
 ```sh
 st agent spawn --report --member example-one --begin-member

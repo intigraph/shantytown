@@ -7567,6 +7567,67 @@ def _handoff(root, reason, *notes):
     return cli.main(["--root", str(root), "haul", "handoff", "--reason", reason, *notes])
 
 
+def test_bound_haul_standalone(running_haul):
+    from shantytown import bound_haul
+    _, rec, _ = running_haul
+    instructions = bound_haul.instructions(rec)
+    for text in (instructions, eph._REPORT_RULE):
+        assert "alone in its own call" in text
+        assert "no ;, &&, pipe or wrapper" in text
+    assert "st haul handoff --reason blocked" in instructions
+
+
+@pytest.mark.parametrize("operation", ["member", "report", "handoff"])
+def test_report_read_only(running_haul, monkeypatch, capsys, operation):
+    import errno
+    root, rec, tracker = running_haul
+    capsys.readouterr()
+    if operation == "report":
+        for member in rec["bound_haul"]["members"]:
+            member.update(outcome="blocked", reported=True)
+        with eph.lock(root):
+            eph.write(root, rec)
+    calls = tracker.calls.copy()
+
+    def readonly(filename, directory):
+        raise OSError(errno.EROFS, "Read-only file system", filename)
+
+    monkeypatch.setattr(eph, "_create_lock", readonly)
+    if operation == "member":
+        code = _st(root, "--report", "--member", "it-a", "--begin-member")
+    elif operation == "handoff":
+        code = _handoff(root, "blocked", "--note", "it-a", "none", "all",
+                        "--note", "it-b", "none", "all")
+    else:
+        code = _st(root, "--report", "--verdict", "blocked", "--summary", "stop")
+    assert code == cli.REFUSED
+    line, = capsys.readouterr().err.splitlines()
+    assert "Nothing was saved" in line and "must stand alone" in line
+    assert "run the same command again by itself" in line
+    assert tracker.calls == calls
+    assert not eph.read(root, rec["name"]).get("result")
+
+
+@pytest.mark.parametrize("begun", [False, True])
+def test_bound_haul_nothing_started(running_haul, capsys, begun):
+    root, rec, tracker = running_haul
+    notes = ("--note", "it-a", "none", "retry", "--note", "it-b", "none", "retry")
+    if begun:
+        assert _st(root, "--report", "--member", "it-a", "--begin-member") == cli.OK
+        assert _handoff(root, "blocked", *notes) == cli.REFUSED
+        assert "may run" in capsys.readouterr().err
+        assert not eph.read(root, rec["name"]).get("result")
+        return
+    assert _handoff(root, "blocked", *notes[:4]) == cli.REFUSED
+    assert _handoff(root, "blocked", *notes) == cli.OK
+    assert _handoff(root, "blocked", *notes) == cli.REFUSED
+    result = eph.read(root, rec["name"])["result"]
+    assert result["verdict"] == "blocked" and "nothing started" in result["summary"]
+    assert [c[6] for c in tracker.calls if c[0] == "finish"] == ["blocked"]
+    assert not any(c[0] == "update" for c in tracker.calls)
+    assert tracker.actuals["members"] == [dict(id=k, outcome="not-started") for k in ("it-a", "it-b")]
+
+
 def test_bound_haul_checkpoint(running_haul, monkeypatch, capsys):
     from shantytown import bound_haul, pr_preflight
     root, rec, tracker = running_haul

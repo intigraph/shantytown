@@ -163,7 +163,10 @@ def instructions(rec):
                 + "\nPlan: " + json.dumps(group["plan"]))
     return """
 This is one bound haul. Work in order in this session and worktree, with ONE pull request.
+Run each st agent spawn --report or st haul handoff command alone in its own call, with no ;, &&, pipe or wrapper.
 Before working each member run st agent spawn --report --member ID --begin-member
+If you cannot begin the first member, run st haul handoff --reason blocked with
+--note ID "nothing started" "what is left" for every member. No push is needed.
 Finish it, make at least one commit per completed member, test, then record its result:
 st agent spawn --report --member ID --verdict done|blocked|failed --summary 'before -> after'
 Follow the boundary instruction. A yield ends the job inside that report and opens the
@@ -319,6 +322,12 @@ def handoff(root, name, tracker, reason, notes):
         if missing := unfinished - checkpoint.keys():
             raise eph.Refused("missing --note ID DONE LEFT for " + ", ".join(sorted(missing)))
         if reason == "blocked":
+            # Before the first begin there is no member work to publish or mark blocked.
+            if all("base" not in m and "outcome" not in m for m in group["members"]):
+                group.update(handoff=reason, checkpoint=checkpoint)
+                save(root, rec)
+                return "haul handoff (blocked), nothing started" + "".join(
+                    f"\n{k}: {v}" for k, v in checkpoint.items())
             for member in group["members"]:
                 if "outcome" in member:
                     continue
