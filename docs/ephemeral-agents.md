@@ -5874,7 +5874,12 @@ the existing review format applies.
 The reviewer starts the summary with `APPROVE` or `REQUEST CHANGES`, then
 uses `## In scope` and `## Out-of-scope follow-ups` in order. Each numbered
 finding includes a vertical bar and one reason for its classification.
-Leave empty sections blank. Only in-scope issues justify requesting changes.
+Put notes such as `CI unknown` under `## Out-of-scope follow-ups`, before or
+after findings. Lines starting with a digit must be findings. Other lines
+there stay in the saved report and are never filed. The in-scope section
+accepts only numbered findings. A format refusal saves nothing. Correct
+the listed errors and send the report again. Leave empty sections blank.
+Only in-scope issues justify requesting changes.
 Lost work, security holes, a broken main and mandatory stack boundary violations
 always qualify. The review preserves follow-ups for later filing and leaves
 them out of the repair prompt. The reviewer opens no items.
