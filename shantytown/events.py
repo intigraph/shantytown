@@ -65,9 +65,17 @@ _BUSY = object()
 _FILE_ERRORS = (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError)
 
 
+def warn_delivery(message):
+    # A broken diagnostic stream must never interrupt a claimed batch.
+    try:
+        print(message, file=sys.stderr)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _warn_event(path, exc):
     # Conversion errors can include private event text in their message.
-    print(f"events: SKIPPING {path.name} ({type(exc).__name__})", file=sys.stderr)
+    warn_delivery(f"events: SKIPPING {path.name} ({type(exc).__name__})")
 
 
 # Allow the normal half-second pane settle, but never wait for an unbounded
@@ -397,7 +405,7 @@ class FilesEvents:
         except OSError as exc:
             _warn_event(path, exc)
             return False
-        with stream:
+        try:
             try:
                 if not self._lock(stream, wait, deadline):
                     return _BUSY
@@ -415,6 +423,12 @@ class FilesEvents:
                 data["delivered"] = True
                 self._write_json(path, data)
             return confirmed
+        finally:
+            # Closing the lock handle cannot undo an atomic receipt replacement.
+            try:
+                stream.close()
+            except OSError as exc:
+                warn_delivery(f"events: close failed for {path.name} ({type(exc).__name__})")
 
     @staticmethod
     def _lock(stream, wait, deadline):

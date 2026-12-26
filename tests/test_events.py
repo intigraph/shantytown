@@ -9,6 +9,7 @@ so it can idle. A drain that re-returns delivered events wedges the tier.
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -326,7 +327,29 @@ def test_invalid_receipt_is_not_proof(tmp_path, capsys, contents):
     assert path.name in capsys.readouterr().err
 
 
-def test_partial_claim_render_failure_keeps_healthy_result(tmp_path, capsys, monkeypatch):
+def test_close_error_after_receipt_preserves_claim(tmp_path, monkeypatch, capsys):
+    store = FilesEvents(tmp_path)
+    event = store.persist("lead", "first", "ephemeral-result", False)
+    lock = store._lock
+
+    def lock_with_failed_close(stream, wait, deadline):
+        close = stream.close
+
+        def failed_close():
+            close()
+            raise OSError("private")
+
+        monkeypatch.setattr(stream, "close", failed_close)
+        return lock(stream, wait, deadline)
+
+    monkeypatch.setattr(store, "_lock", lock_with_failed_close)
+    assert store.drain("lead") == [event]
+    assert "OSError" in capsys.readouterr().err
+    assert store.drain("lead") == []
+
+
+@pytest.mark.parametrize("failure", ["render", "render-broken-stderr", "missing-broken-stderr"])
+def test_partial_claim_render_failure_keeps_healthy_result(tmp_path, capsys, monkeypatch, failure):
     from shantytown import stop_event
 
     store = FilesEvents(tmp_path)
@@ -340,12 +363,31 @@ def test_partial_claim_render_failure_keeps_healthy_result(tmp_path, capsys, mon
         store.drain("lead", lambda event: event == other)
         return compose(batch, *args, **kwargs)
 
-    monkeypatch.setattr(stop_event, "_compose_reason", render)
-    stop_event._drain(store, "lead")
+    claim = store._claim
+
+    def remove_before_claim(event, **options):
+        if event == other:
+            (tmp_path / f"{other.id}.json").unlink()
+        return claim(event, **options)
+
+    if failure == "missing-broken-stderr":
+        monkeypatch.setattr(store, "_claim", remove_before_claim)
+    else:
+        monkeypatch.setattr(stop_event, "_compose_reason", render)
+
+    def broken_pipe(text):
+        raise BrokenPipeError
+
+    with monkeypatch.context() as patch:
+        if failure != "render":
+            patch.setattr(sys.stderr, "write", broken_pipe)
+        stop_event._drain(store, "lead")
+        stop_event._drain(store, "lead")
     captured = capsys.readouterr()
     reason = json.loads(captured.out)["reason"]
     assert "one" in reason and "DONE" in reason and "two" not in reason
-    assert "ValueError" in captured.err and "private" not in captured.err
+    if failure == "render":
+        assert "ValueError" in captured.err and "private" not in captured.err
     assert store.drain("lead") == []
 
 
