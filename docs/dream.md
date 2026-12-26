@@ -152,6 +152,38 @@ podcast_to = "audio"
 lanes = []             # every active lead
 ```
 
+To drain standing agents before the retro, add these optional keys to the
+same table on the admission owner.
+
+```toml
+drain_pct = { codex = 80, claude = 80 }
+keep = ["editor", "coordinator"]
+retro = ["writer"]
+priority_max = 0
+retro_wait_minutes = 60
+```
+
+Each harness drains independently on a fresh weekly reading. Live agents
+outside `keep` receive one durable notice, finish held work and stop through
+the after-turn hold on an empty plate. Automatic hauls and refills for them
+admit only priorities numbered at most `priority_max` (default 0). While
+any harness drains, only an administrator can promote an item into that range
+with `st work item update`. The update records the actor in a tracker comment.
+Ephemeral jobs retain their own admission rules.
+
+Each contributor named in `retro` writes a nonempty Markdown file at the
+path in their notice under the state root's `dream-parts/` directory before
+stopping. Keep the compiler in `keep`. When the usual trigger is due, tend
+waits up to `retro_wait_minutes` (default 60) for parts. The compile item
+lists paths and marks each absent contribution `part missing: NAME`.
+The compiler can proceed even if all leads stopped.
+
+`st crew --governor` and `st_dream_drained` show each configured harness,
+the start time in Unix seconds and names still finishing. Unreadable usage
+cannot change the drain. A fresh window clears it and sends the administrator
+restart commands. Restart is manual. Remove the drain settings to disable
+the gate. Existing deliberate stops still require explicit restart.
+
 Each live pass checks fresh `seven_day` usage on configured Codex and Claude
 governors, including named accounts. Either threshold starts a report, even
 on the first reading. Starts are at least 168 hours apart across all accounts.

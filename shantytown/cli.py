@@ -1219,6 +1219,8 @@ def _crew_account_governor(a):
                               **({'host_pressure': h.wire()}
                                  if (h := _crew_host_verdict(a)) else {}))))
     else:
+        from . import dream_drain
+        dream_drain.show(a.root)
         if not governors:
             print('off' if not fleet.errors else 'lost ' + fleet.fallback())
         for name, v in verdicts.items():
@@ -18783,6 +18785,8 @@ def _crew_governor(a) -> int:
     # lying by omission.  Keep that exact line for old configs; emit one named
     # line per provider once [governor.by_harness] exists.
     cfg, _err = config.load_or_default(Path(a.root))
+    from . import dream_drain
+    dream_drain.show(a.root)
     if cfg.governor.by_harness or cfg.accounts:
         _cfg, governors = _governors(a)
         try:

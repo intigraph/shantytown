@@ -301,12 +301,17 @@ class Refiller:
             # Rotate after an attempted member, including an UNKNOWN preview;
             # otherwise a slow first member starves the rest on every tick.
             state['last_worker'] = worker
+            from . import dream_drain
+            maximum = (dream_drain.limit(self.root, self.reg.get(worker))
+                       if dream_drain.active(self.root)[1] else None)
             seen = laps.setdefault(worker, {})
             for served_lane, row in lane_sequence(rows, quota, occupied):
                 if time.monotonic() - started >= self.budget:
                     observations[worker] = {'at': self.clock(), 'state': 'budget-exhausted'}
                     break
                 item = row['id']
+                if maximum is not None and priority(row) > maximum:
+                    continue
                 if item in reserved or item in seen:
                     continue
                 if feed_check.haul_hold_reason(self.root, worker):

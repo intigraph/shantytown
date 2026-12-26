@@ -436,3 +436,96 @@ def test_unreachable_route_and_failed_alert_recover_without_new_start(fleet, mon
     assert "podcast delivery" in fleet.tick(2, codex=85, remote=unavailable)[0]
     assert any("podcast delivery" in message.body for message in fleet.box.unread("ops"))
     assert len(fleet.state()["items"]) == 1
+
+
+def draining(root):
+    (root / "shantytown.toml").write_text(CONFIG + """
+drain_pct = { claude = 80 }
+keep = ["ops", "editor"]
+retro = ["team"]
+retro_wait_minutes = 1
+""")
+    fleet = make_fleet(root)
+    for card in fleet.reg.all().exact():
+        card.harness = "codex" if card.name == "audio" else "claude"
+    return fleet
+
+
+def test_drain_once_filters_only_new_work_and_releases_on_readable_reset(tmp_path):
+    from shantytown import dream_drain, feed_check
+    from shantytown.stopped import FilesStops
+    f = draining(tmp_path)
+    reset = NOW + 500
+    f.tick(base=None)
+    assert not f.state()["drains"]
+    assert not f.tick(1, base=Reading(pct=80, at=NOW+1, reset_at=reset))
+    assert len(f.box.unread("team")) == 1
+    assert not f.box.unread("audio") and not f.box.unread("editor")
+    assert 'finishing="team"' in dream_drain.metrics(tmp_path)
+    rows = [dict(id="urgent", priority=0), dict(id="later", priority=1)]
+    for card in f.reg.all().exact():
+        assert feed_check.admitted_haul(rows, card, None, print, root=tmp_path) == (
+            rows[:1] if card.name == "team" else rows)
+    f = draining(tmp_path)
+    f.tick(2, base=70)
+    f.tick(3, base=82)
+    assert len(f.box.unread("team")) == 1
+    FilesStops(tmp_path / "stopped").record("team", NOW+4, reason="dream drain")
+    f.tick(501, base=None)
+    assert f.state()["drains"]["claude"]["since"] == NOW+1
+    f.tick(502, base=1)
+    assert not f.state()["drains"]
+    assert sum("st agent new team" in m.body for m in f.box.unread("ops")) == 1
+    assert dream_drain.metrics(tmp_path).endswith(" 0\n")
+
+
+@pytest.mark.parametrize("written", [True, False])
+def test_drain_parts_or_timeout(tmp_path, written):
+    f = draining(tmp_path)
+    assert not f.tick(base=85)
+    assert not f.state().get("reports")
+    path = tmp_path / "dream-parts" / f"{NOW}-team.md"
+    if written:
+        path.write_text("We shipped.")
+    else:
+        f.tick(59, base=85)
+        assert not f.state().get("reports")
+    f.tick(1 if written else 60, base=85)
+    report, = f.state()["reports"]
+    assert (str(path) if written else "part missing: team") in f.tracker.get(report).description
+
+
+def test_only_empty_stop_can_request_drain(tmp_path, monkeypatch):
+    from shantytown import agent_hold
+    f = draining(tmp_path)
+    (tmp_path / "crew").mkdir()
+    (tmp_path / "crew/team.json").write_text('{"role":"lead","harness":"claude"}')
+    calls = []
+    monkeypatch.setattr(agent_hold.subprocess, "Popen", lambda argv, **kw: calls.append(argv))
+    f.tick(base=80)
+    assert not calls and not agent_hold.reason(tmp_path, "team")
+    item = f.tracker.create("held", assignee="team", status="in_progress")
+    assert not agent_hold.finish_turn(tmp_path, "team")
+    assert not calls
+    f.tracker.update(item.id, status="closed")
+    assert agent_hold.finish_turn(tmp_path, "team")
+    assert len(calls) == 1 and "dream drain" in calls[0][-1]
+
+
+def test_drain_promotion_requires_audited_admin(tmp_path, monkeypatch):
+    from shantytown import work_item
+    f = draining(tmp_path)
+    f.tick(base=80)
+    (tmp_path / "crew").mkdir()
+    (tmp_path / "crew/ops.json").write_text('{"role":"administrator"}')
+    item = f.tracker.create("later", priority=2)
+    args = SimpleNamespace(item=item.id, item_action="update", root=tmp_path,
+                           dry_run=False, priority=0)
+    monkeypatch.setenv("SHANTY_AGENT", "team")
+    with pytest.raises(ValueError, match="administrator"):
+        work_item.command(args, f.tracker)
+    assert f.tracker.get(item.id).priority == 2
+    monkeypatch.setenv("SHANTY_AGENT", "ops")
+    work_item.command(args, f.tracker)
+    assert f.tracker.get(item.id).priority == 0
+    assert "ops raised priority" in (tmp_path / "items" / f"{item.id}.json").read_text()

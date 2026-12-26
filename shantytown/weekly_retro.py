@@ -225,7 +225,14 @@ def _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
         if now - state.get("checked", now) > WEEK:
             alert("missed weekly usage check, reconcile sprint history")
         state["checked"] = now
-        event = observe(state, _readings(cfg, governors, now, alert), policy, now)
+        readings = _readings(cfg, governors, now, alert)
+        event = observe(state, readings, policy, now)
+        if policy.drain_pct or "drains" in state:
+            from . import dream_drain
+            dream_drain.update(root, policy, state, readings, cards, stopped, panes,
+                               admin, inbox, now, save, alert)
+            if event and not dream_drain.ready(root, policy, state, event, now):
+                event = None
         save()
         if state.get("pending"):
             alert("pending tracker receipt, reconcile before another start")

@@ -54,6 +54,14 @@ def finish_turn(root, agent):
     """
     record = store(root).get(agent)
     if record is None:
+        from . import dream_drain
+        try:
+            dream_drain.at_stop(root, agent)
+        except Exception as error:
+            print(f"dream drain: stop deferred ({type(error).__name__})", file=sys.stderr)
+            return False
+        record = store(root).get(agent)
+    if record is None:
         return False
     log = Path(root) / "agent-holds" / f"{agent}.stop.log"
     with log.open("ab") as output:
