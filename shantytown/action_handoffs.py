@@ -45,6 +45,16 @@ class Handoffs:
         if not actor:
             return
         now = time.time() if now is None else now
+        # Require an exact envelope instruction so quoting a withdrawal in
+        # ordinary discussion cannot cancel another request.
+        withdrawal = re.fullmatch(r'withdrawn\s+(\S+)', body.strip(), re.I)
+        if target and not comment and withdrawal:
+            with self.state() as data:
+                for key, row in list(data['pending'].items()):
+                    if (row['item'] == withdrawal[1]
+                            and {actor, target} == {row['requester'], row['target']}):
+                        del data['pending'][key]
+            return
         action = ACTION.search(body)
         # Hyphenated repository, group and tag names can look like held item IDs.
         subject = body
@@ -89,7 +99,8 @@ class Handoffs:
                         target=target, action=kind, since=previous['since'] if previous else now,
                         reference=reference, **fields)
 
-    def sweep(self, agents, states, active, jobs, deliver, *, now=None, unread=None, retire=None):
+    def sweep(self, agents, states, active, jobs, deliver, *, now=None, unread=None, retire=None,
+              tracker=None, pull=None):
         """Armed by the normal tend sweep; delivery never enters the stop stream.
 
         One digest per recipient, routed to the stalled agent's lead. Fanning
@@ -114,6 +125,18 @@ class Handoffs:
             digests = data.setdefault('digest', {})
             undeliverable = data.setdefault('undeliverable', {})
             lines = {}
+            gates = {}
+            due = {}
+            active_ids = {item['id'] for item in active}
+            # A remote close removes the item from the active projection.
+            # Give missing rows the same idle, job and delivery gates, but
+            # never manufacture a stall from absence.
+            missing = {(r['requester'], r['item']) for r in data['pending'].values()
+                       if r['item'] not in active_ids and now - r['since'] >= 900
+                       and now >= r.get('check_after', 0)}
+            candidates = list(active) + [
+                dict(assignee=name, id=ident, status='in_progress')
+                for name, ident in sorted(missing)]
             # A missing pane restarts the idle clock, but cannot establish
             # recovery. Keep its last observation until we can tell.
             uncertain = set()
@@ -126,7 +149,7 @@ class Handoffs:
                     since = now
                 else:
                     since = data['idle'].setdefault(card.name, now)
-                for item in active:
+                for item in candidates:
                     if item.get('assignee') != card.name or item.get('status') != 'in_progress':
                         continue
                     if any(j.get('item') == item['id'] or j.get('requester') == card.name
@@ -136,15 +159,33 @@ class Handoffs:
                     if now - since < 900:
                         uncertain.add(pair)
                         continue
-                    line = stall_line(card.name, item, data['pending'], now - since)
+                    age = now - since
                     # A lead missing from the roster cannot act, so it counts as none.
                     lead = card.reports_to if card.reports_to in names else None
                     recipients = [lead] if lead else list(admins)
                     if lead and now - since >= ESCALATE_AFTER:
                         recipients += admins
                     for recipient in dict.fromkeys(recipients):
-                        if recipient != card.name:
-                            lines.setdefault(recipient, {})[pair] = line
+                        if recipient == card.name:
+                            continue
+                        digest = digests.get(recipient, {})
+                        previous = digest.get('at')
+                        if (not digest.get('pending')
+                                and (previous is None or now - previous >= 3600)):
+                            if recipient not in gates:
+                                gates[recipient] = drain_refusal(
+                                    recipient, states, digest.get('message'), unread)
+                            if not gates[recipient]:
+                                due[card.name, item['id']] = item
+                        if item['id'] in active_ids:
+                            lines.setdefault(recipient, {})[pair] = (card.name, item, age)
+            dropped = reconcile(data['pending'], due, tracker, pull, now)
+            for current in lines.values():
+                for pair, (name, item, age) in list(current.items()):
+                    if (name, item['id']) in dropped:
+                        del current[pair]
+                    else:
+                        current[pair] = stall_line(name, item, data['pending'], age)
             for recipient in sorted(set(lines) | set(digests)):
                 digest = digests.setdefault(recipient, {'generation': 0})
                 current = lines.get(recipient, {})
@@ -170,7 +211,7 @@ class Handoffs:
                     previous = digest.get('at')
                     if previous is not None and now - previous < 3600:
                         continue
-                    reason = drain_refusal(recipient, states, digest.get('message'), unread)
+                    reason = gates[recipient]
                     if reason:
                         undeliverable[recipient] = {'at': now, 'reason': reason,
                                                     'stalls': len(current)}
@@ -214,6 +255,64 @@ class Handoffs:
         return result
 
 
+def item_repo(item):
+    labels = {label[5:] for label in item.get('labels') or () if label.startswith('repo:')}
+    return item.get('repo') or (labels.pop() if len(labels) == 1 else None)
+
+
+def pull_closed(pull, repo, number):
+    from .ephemeral import _REPO
+    if not repo or not _REPO.fullmatch(repo) or set(repo.split('/')) & {'.', '..'}:
+        return None
+    try:
+        result = pull(repo, number)
+        if (result['number'] != number
+                or result['base']['repo']['full_name'].lower() != repo.lower()):
+            return None
+        if result['state'] in ('closed', 'merged'):
+            return True
+        if result['state'] == 'open' and not result.get('merged'):
+            return False
+    except Exception:
+        return None
+
+
+def reconcile(pending, due, tracker, pull, now):
+    """Check due waits once across all recipients, including escalation."""
+    rows = {key: row for key, row in pending.items()
+            if (row['requester'], row['item']) in due
+            and now >= row.get('check_after', 0)}
+    if not rows or tracker is None:
+        return set()
+    ids = sorted({row['item'] for row in rows.values()})
+    try:
+        read = getattr(tracker, 'handoff_statuses', None) or tracker.closed_statuses
+        statuses = read(ids).exact()
+        if not isinstance(statuses, dict):
+            statuses = {}
+    except Exception:
+        statuses = {}
+    pulls = {}
+    dropped = set()
+    for key, row in rows.items():
+        pair = row['requester'], row['item']
+        closed = statuses.get(row['item'])
+        ref = re.fullmatch(r'[!#]([1-9][0-9]*)', row['reference'])
+        if closed is False and ref:
+            repo = row.get('repo') or item_repo(due[pair])
+            address = repo, int(ref[1])
+            if address not in pulls:
+                pulls[address] = pull_closed(pull, *address)
+            closed = pulls[address]
+        if closed is True:
+            del pending[key]
+            dropped.add(pair)
+        else:
+            row['unknown'] = closed is not False
+            row['check_after'] = now + 3600
+    return dropped - {(r['requester'], r['item']) for r in pending.values()}
+
+
 def stall_line(name, item, pending, age):
     elapsed = f'{int(age // 3600)}h' if age >= 3600 else f'{int(age // 60)}m'
     body = f"STALL: {name} idle {elapsed} on {item['id']}"
@@ -226,6 +325,8 @@ def stall_line(name, item, pending, age):
     at = datetime.fromtimestamp(row['since'], timezone.utc).strftime('%H:%MZ')
     body += (f", waiting on {row['target']}: {row['action']} "
              f"{row['reference']} since {at}")
+    if row.get('unknown'):
+        return body + ' (status UNKNOWN)'
     command = remedy(row, item | {k: row[k] for k in ('repo', 'head') if row.get(k)})
     # A truncated tags list can still be a valid but different deployment.
     return body + command if len((body + command).encode()) <= DIGEST_BYTES else body
@@ -322,7 +423,7 @@ def observe(root, tracker, actor, body, **kwargs):
         print(f'  handoff observation UNKNOWN ({type(exc).__name__})', file=sys.stderr)
 
 
-def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox):
+def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox, *, pull=None):
     from . import ephemeral, inbox_count_cache
     from .notify import agent_states
     handoffs = Handoffs(root)
@@ -366,7 +467,8 @@ def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox):
         return not receipt.read
 
     return handoffs.sweep(agents, agent_states(agents, panes, runtime),
-                                active, ephemeral.live(root), deliver, unread=unread, retire=retire)
+                                active, ephemeral.live(root), deliver, unread=unread, retire=retire,
+                                tracker=tracker, pull=pull)
 
 
 def bindings(body):

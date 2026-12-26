@@ -25064,9 +25064,17 @@ def _tend_once(a, quiet: bool = False) -> int:
         _sweep("cycle-refusal-withdraw", _withdraw_refused_cycles, must_run=True)
         def _action_stalls():
             from .action_handoffs import tend_sweep
+            forge_of, _ = _recruit_forge_reader(cfg.ephemeral, cfg)
+
+            def pull(repo, number):
+                forge = forge_of(repo)
+                if forge is None:
+                    return None
+                return _spawn_api({"forge": forge}, cfg)(f"repos/{repo}/pulls/{number}")
+
             return tend_sweep(a.root, agents, panes, runtime, _tracker(a),
                               lambda: _priority_snapshot(a)[1],
-                              lambda: _inbox(a, default="beads"))
+                              lambda: _inbox(a, default="beads"), pull=pull)
         _sweep("action-stalls", _action_stalls, must_run=True)
 
         # aegis-9emo: census freshness cannot depend on rotation or slow cycles.

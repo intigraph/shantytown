@@ -1440,12 +1440,15 @@ class SdTracker(BrTracker):
         from .seeds_plate import pull_request_records
         return pull_request_records(self.prove_store(), address, job, timeout=self.timeout)
 
-    def closed_statuses(self, identifiers) -> Answer[dict[str, bool | None]] | None:
+    def handoff_statuses(self, identifiers):
+        return self.closed_statuses(identifiers, batch_size=max(1, len(identifiers)))
+
+    def closed_statuses(self, identifiers, *, batch_size=25) -> Answer[dict[str, bool | None]] | None:
         if not self._use_remote_projection():
             return None
         from .seeds_plate import closed_statuses
         return Answer.complete_read(
-            closed_statuses(self.prove_store(), identifiers, timeout=self.timeout),
+            closed_statuses(self.prove_store(), identifiers, timeout=self.timeout, batch_size=batch_size),
             how="candidate condition map; every requested target present, unknown verdicts explicit")
 
     @staticmethod
