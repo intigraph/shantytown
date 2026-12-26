@@ -165,6 +165,7 @@ class Ephemeral:
     # also opens the issue label routes and a job could take a hold off a PR.
     # Unset keeps the old behaviour: the job posts with its own token.
     forge_review_token_ref: str | None = None
+    forge_hold_labels: dict = field(default_factory=dict, kw_only=True)
     max_agents: int = 2
     # True only when the file sets something in [ephemeral]. The defaults above
     # allow a spawn anywhere, so they cannot say whether a deployment runs a pool.
@@ -1905,7 +1906,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "forge_hold_labels", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
@@ -1992,6 +1993,19 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             or kind not in ('github', 'forgejo') for repo, kind in forges.items())):
         raise ConfigError(f"{path}: ephemeral.forge_by_repo requires owner/name = github or forgejo")
     values['forge_by_repo'] = dict(forges)
+    holds = tbl.get('forge_hold_labels', {})
+    if not isinstance(holds, dict):
+        raise ConfigError(f"{path}: ephemeral.forge_hold_labels must be a repository table")
+    for repo, labels in holds.items():
+        if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+                or any(part in (".", "..") for part in repo.split("/"))
+                or not isinstance(labels, list) or len(labels) not in (1, 2) or labels[0] != "hold"
+                or not isinstance(labels[-1], str) or not labels[-1].strip()
+                or labels[-1] != labels[-1].strip() or not labels[-1].isprintable()
+                or len(labels) == 2 and labels[1].casefold() == "hold"):
+            raise ConfigError(f"{path}: ephemeral.forge_hold_labels requires owner/name "
+                              "and an array of hold and optionally one other label")
+    values['forge_hold_labels'] = {repo: tuple(labels) for repo, labels in holds.items()}
     values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
     review_ref = tbl.get('forge_review_token_ref')

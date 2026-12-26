@@ -5400,6 +5400,40 @@ def _spawn_settle_review_entry(root, name, now):
                         "posting; not sent again")}[marked["error"]]
 
 
+def _spawn_post_queued_holds(a, cfg):
+    """Only the controller's reap pass may resolve the credential for a new draft."""
+    from . import ephemeral as eph, pr_hold
+    problems = []
+
+    def sender(rec):
+        if not cfg.ephemeral.forge_review_token_ref:
+            raise eph.Refused("controller credential disabled")
+        send, problem = _spawn_review_comment_sender(a, cfg)
+        if not send:
+            raise eph.Refused(problem)
+        return send(rec)
+
+    for rec in eph.records(a.root):
+        held = (rec.get("end_publication") or {}).get("hold") or {}
+        if held.get("controller") not in ("queued", "posting") or not rec.get("result"):
+            continue
+        name = rec["name"]
+        try:
+            saved = pr_hold.settle_queued(a.root, name, sender, cfg.ephemeral.forge_hold_labels)
+            if not saved or saved["end_publication"]["hold"]["set"]:
+                continue
+            detail = f"hold missing on {saved['repo']}#{saved['pr']}, check the draft and labels"
+            to = saved.get("spawned_by")
+            if not to or to == "operator":
+                to = saved["administrator"]
+            FilesEvents(Path(a.root) / "events").persist(
+                to=to, frm=name, reason=eph.RESULT_REASON, rose=True, item=saved["item"],
+                item_status=None, detail=detail, key=f"ephemeral:{name}:hold")
+        except Exception as error:
+            problems.append(f"{name}: controller hold or notice unverified ({type(error).__name__})")
+    return problems
+
+
 def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, now=None):
     """Post every queued Forgejo verdict comment with the controller's credential.
 
@@ -11961,6 +11995,7 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             except (IdentityError, eph.Refused, OSError, ValueError, subprocess.SubprocessError) as error:
                 problems.append(f"{rec['name']}: mailbox/lifecycle unproved ({type(error).__name__})")
         try:
+            problems.extend(_spawn_post_queued_holds(a, reap_cfg))
             problems.extend(_spawn_post_queued_review_comments(a, reap_cfg))
         except (eph.Refused, OSError, ValueError) as error:
             problems.append(f"queued verdict comments unproved ({type(error).__name__})")

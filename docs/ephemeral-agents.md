@@ -4550,7 +4550,8 @@ labels, so the pull request stood open and unheld until a person set the label.
 st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
 ```
 
-When st adds the label it also posts a one-line `hold-v1` comment. The owner
+The controller's Forgejo draft path only adds labels. Other paths also
+post a one-line `hold-v1` comment when st adds the label. The owner
 is the role `lead`. With just `--hold`, the kind is `review`, the reason is
 "waits for an independent review" and the deadline is 24 hours from labelling,
 rounded down to a UTC minute. To change these details, give all three options.
@@ -4599,9 +4600,16 @@ after 24 hours, even if the forge is offline. Renew with a new reason then.
   draft state back. This applies to the job's DONE ending and to `st repo pr`.
   CI that must run on the ready state needs the `ready_for_review` event.
 - **The label is not proven.** If the label call or the read-back fails, the
-  pull request stays a draft. A DONE result is recorded as `blocked` and starts
-  with `BLOCKED: HOLD LABEL NOT PROVEN` and the reason. A later job does not
-  make the draft ready; a person does.
+  pull request stays a draft. A verified final Forgejo publication with a
+  confirmed draft keeps DONE when only the label failed. The requester gets
+  a `hold missing` warning. Other unproven holds still turn DONE into
+  `blocked`. Only a person makes the draft ready.
+- **Controller holds on Forgejo.** With `forge_review_token_ref` set, the
+  next reap pass checks the draft, repository, branch and head, then adds
+  each label from `ephemeral.forge_hold_labels` by repository label ID in a
+  separate POST. It checks the issue labels after each addition. A lost reply
+  counts only if the read confirms the labels. An interrupted write is never
+  replayed. Look in `end_publication.hold` for the controller state and result.
 - **Existing pull request** (`--pr`, or one the job adopted). st makes sure that
   the label is there before it pushes. On GitHub it also withdraws a merge that
   was already armed before attempting the comment, because an armed merge

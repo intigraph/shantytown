@@ -827,7 +827,7 @@ def run(*args, **kwargs):
 
 def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
          create=False, draft=False, dry_run=False, api=None, patch_api=None, hold=False, hold_details=None,
-         hold_paths=False, progress):
+         hold_paths=False, queue_hold=False, progress):
     from . import pr_lineage
     if api is None:
         origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
@@ -1005,8 +1005,13 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     held_note = ""
     if hold:
         from . import pr_hold
-        review["hold"] = pr_hold.settle_new(api, repo, result["number"], forge=forge,
-                                            because=because, details=hold_details)
+        if queue_hold and forge == "forgejo":
+            # A direct report runs in the job. Only reap may resolve the controller token.
+            review["hold"] = {"set": False, "draft": result.get("draft"), "controller": "queued",
+                              **({"because": because} if because else {})}
+        else:
+            review["hold"] = pr_hold.settle_new(api, repo, result["number"], forge=forge,
+                                                because=because, details=hold_details)
         held_note = "; " + pr_hold.line(review["hold"])
         if review["hold"]["draft"] is not None:
             review["draft"] = review["hold"]["draft"]

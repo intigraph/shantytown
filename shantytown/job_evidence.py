@@ -59,6 +59,8 @@ def summary(rec, evidence):
     pr = publication.get('pr') or rec.get('pr')
     head = publication.get('head') or rec.get('head')
     parts = [f"Ephemeral {rec['job']}: {result['verdict'].upper()}."]
+    if result.get("summary", "").startswith("hold missing"):
+        parts.append("hold missing, still a draft.")
     if result.get('cause') in NEVER_RAN:
         parts.append(NEVER_RAN_NOTE.format(cause=result['cause'].capitalize()))
     kept = ephemeral.work_kept(rec)

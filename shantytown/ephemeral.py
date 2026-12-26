@@ -7786,8 +7786,14 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             if verdict == 'done' and held.get('set') is False:
                 # First, so that a shortened summary still says why.
                 from . import pr_hold
-                verdict = 'blocked'
-                summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
+                ending = current['end_publication']
+                if (current.get('forge') == 'forgejo' and ending.get('state') == 'published'
+                        and ending.get('final') is True and ending.get('pr') and held.get('draft') is True):
+                    if held.get('controller') != 'queued':
+                        summary = f"hold missing on PR #{ending['pr']}, still a draft\n" + summary
+                else:
+                    verdict = 'blocked'
+                    summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
         if current and not current.get("result"):
             group = current.get("bound_haul") or {}
             if (group.get("started") or group.get("start_pending")) and not group.get("ending"):
