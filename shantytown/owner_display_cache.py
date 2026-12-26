@@ -76,7 +76,7 @@ _CANONICAL = ContextVar('owner_hook_canonical', default=None)
 _DEFAULTS = dict(feed_owners=None, active_only=False, capacity=False, include_waits=False,
                  include_deferred=False, plate_owners=None, include_messages=False,
                  shape_reads=None, decision=False, messages_only=False,
-                 include_closed=False, only_specs=False)
+                 include_closed=False, only_specs=False, readiness=False)
 
 
 def _hook_session():

@@ -399,7 +399,7 @@ def is_governance(reason: str | None) -> bool:
 
 
 # A queued ticket past `[ephemeral] queue_ttl_minutes` is a NOTICE, not an
-# escalation: the ticket keeps its place until the 24 h queue limit. It was
+# escalation: only the separate queue age limit can expire it. It was
 # written as a risen event, so it blocked the administrator's stop under "must
 # not wait" and read as "decide q-...", and three tickets that would still have
 # launched were cancelled on it in one afternoon. The old reason is kept here so

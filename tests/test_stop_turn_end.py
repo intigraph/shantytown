@@ -10,7 +10,7 @@ lead's own idle worker for the administrator to feed. A queued ticket past the
 Each check is shown saying no as well: the repository item with a free slot
 still gets its start-a-job line, an old idle lead still blocks, a worker with
 no local lead stays on the administrator's list, a risen event still blocks
-and a ticket at the 24 h limit still drops.
+and a ticket at the default age limit still drops.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import json
 
 import pytest
 
-from shantytown import ephemeral as eph
+from shantytown import config, ephemeral as eph
 from shantytown import job_first, stop_event as se, stop_policy as sp
 from shantytown import workflow as wf
 from shantytown.events import FilesEvents, StopEvent
@@ -187,19 +187,28 @@ def _ticket(root, item, priority, at, tid):
     return t
 
 
-def test_the_queue_notice_text_says_notice_and_names_the_place_and_the_real_limit(tmp_path):
+@pytest.mark.parametrize("hours, limit", [
+    (168, "168h queue age limit"),
+    (48, "48h queue age limit"),
+    (0, "no queue age limit"),
+])
+def test_the_queue_notice_text_says_notice_and_names_the_place_and_the_real_limit(
+        tmp_path, hours, limit):
     _ticket(tmp_path, "it-p0", 0, NOW, "a" * 12)
     _ticket(tmp_path, "it-p1", 1, NOW, "b" * 12)
     late = _ticket(tmp_path, "it-p2", 2, NOW - 5 * 3600, "c" * 12)
     comments, sent = [], []
     with eph.lock(tmp_path):
-        eph.report_overdue(tmp_path, "boss", 240, NOW, persist_event=lambda **kw: sent.append(kw),
+        eph.report_overdue(tmp_path, "boss", 240, NOW, age_limit_hours=hours,
+                           persist_event=lambda **kw: sent.append(kw),
                            comment=lambda i, b: comments.append((i, b)))
     text = comments[0][1]
     assert comments[0][0] == "it-p2"
     assert "Notice only" in text and "keeps its place, #3 of 3 queued" in text
     assert "2 P0/P1 ticket(s) ahead of it" in text
-    assert "until the 24h queue limit drops it" in text
+    policy = config.Ephemeral(queue_age_limit_hours=hours, queue_ttl_minutes=240)
+    assert limit in text and limit in sent[0]["detail"]
+    assert any(limit in line for line in eph.pool_status(tmp_path, policy, 3, NOW))
     assert "only if the work is no longer wanted" in text and late["id"] in text
     assert "TTL" not in text
     assert sent[0]["reason"] == QUEUE_NOTICE and sent[0]["rose"] is False
@@ -232,12 +241,12 @@ def test_events_that_must_not_wait_still_block():
     assert verdict.block and verdict.by == sp.BY_URGENT
 
 
-def test_a_ticket_at_the_24h_limit_still_drops_and_is_reported(tmp_path):
+def test_a_ticket_at_the_default_age_limit_still_drops_and_is_reported(tmp_path):
     t = _ticket(tmp_path, "it-old", 0, NOW, "d" * 12)
     claimed, notes = eph.claim_next(tmp_path, cap=0, now=NOW + eph.QUEUE_TTL_S,
                                     item_state=lambda i: pytest.fail("expired first"))
     assert claimed is None and eph.tickets(tmp_path) == []
-    assert "queue age limit: waited 24h without launching" in notes[0]
+    assert "queue age limit: waited 168h without launching" in notes[0]
     assert eph.dropped(tmp_path, NOW + eph.QUEUE_TTL_S)[0]["id"] == t["id"]
 
 
@@ -329,6 +338,25 @@ def _gather(tmp_path, monkeypatch, plate):
     reg.all = lambda: None
     return sp.gather(tmp_path, "boss", reg=reg, panes=object(), runtime=_Runtime(),
                      events=events)
+
+
+def test_quiet_stop_is_pending_until_the_next_stop_after_the_idle_window(
+        tmp_path, monkeypatch, capsys):
+    first = _gather(tmp_path, monkeypatch, lambda who: REPO_ITEM)
+    assert not sp.decide(first).block
+    events = FilesEvents(tmp_path / "events")
+    event, = events.pending("boss")
+    assert event.id in first.quiet
+
+    reg = _Reg({"boss": "administrator", "lee": "lead"})
+    reg.all = lambda: None
+    later = sp.gather(tmp_path, "boss", reg=reg, panes=object(), runtime=_Runtime(),
+                      events=events, now=event.ts + 15 * 60)
+    verdict = sp.decide(later)
+    assert verdict.block and verdict.by == sp.BY_EVENTS
+    se._drain(events, "boss", event_ids={e.id for e in later.deliverable})
+    assert REPO_ITEM.id in json.loads(capsys.readouterr().out)["reason"]
+    assert not events.pending("boss")
 
 
 def _unreadable(who):

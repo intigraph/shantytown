@@ -164,3 +164,14 @@ def test_tested_branch_still_requires_exact_remote_proof(tmp_path, monkeypatch, 
     with pytest.raises(eph.Refused, match='remote head'):
         receipts.merge(tmp_path, rec['name'], api=lambda path: info)
     assert 'publication' not in eph.read(tmp_path, rec['name'])
+
+
+def test_failed_hold_comment_receipt_only_signals_a_retry(tmp_path):
+    rec, receipt, workspace = fixture(tmp_path)
+    rec["hold"] = True
+    eph.write(tmp_path, rec)
+    payload = receipts.receipt_of({**receipt, "hold": {"pending": {"body": "untrusted"}}})
+    assert payload == {**receipt, "hold_missing": True}
+    eph.record_publication(tmp_path, rec["name"], payload, workspace)
+    retry = eph.read(tmp_path, rec["name"])["hold_retry"]
+    assert retry["pr"] == 7 and "body" not in retry

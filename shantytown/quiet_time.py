@@ -280,34 +280,36 @@ def manual(root, name, *, clear=False):
         (path / 'manual').touch()
 
 
-def metrics(status):
+def metrics(status, prefix=None):
+    from .deployment_values import metrics_prefix
+    p = prefix or metrics_prefix()
     entries = status.entries if isinstance(status, Status) else (('gaming', status),)
     probe_enabled = dict(status.probe_enabled) if isinstance(status, Status) else {}
-    text = gaming.metrics(dict(entries).get('gaming', gaming.Status()))
-    text += '# TYPE aegis_quiet_time_hold_active gauge\n'
-    text += f'aegis_quiet_time_hold_active {int(status.held)}\n'
+    text = gaming.metrics(dict(entries).get('gaming', gaming.Status()), prefix=p)
+    text += f'# TYPE {p}_quiet_time_hold_active gauge\n'
+    text += f'{p}_quiet_time_hold_active {int(status.held)}\n'
     # The build hold is its OWN gauge (aegis-nh4). Labelling the launch-hold series by
-    # effect instead made every existing `aegis_quiet_time_hold_active == 1` rule match
+    # effect instead made every existing `<prefix>_quiet_time_hold_active == 1` rule match
     # the build series too, so long-hold alerts would fire on a film. It is 1 under a
     # full hold, a throttle or an UNKNOWN builds-only detector as well, so a build gate
     # (the Yupana policy) watches this one series and fails closed.
-    text += '# HELP aegis_quiet_time_build_hold_active Heavy local builds (cargo) refused.\n'
-    text += '# TYPE aegis_quiet_time_build_hold_active gauge\n'
-    text += (f'aegis_quiet_time_build_hold_active '
+    text += f'# HELP {p}_quiet_time_build_hold_active Heavy local builds (cargo) refused.\n'
+    text += f'# TYPE {p}_quiet_time_build_hold_active gauge\n'
+    text += (f'{p}_quiet_time_build_hold_active '
              f'{int(getattr(status, "builds_held", status.held or getattr(status, "throttled", False)))}\n')
-    text += '# HELP aegis_quiet_time_throttled Crew CPU slowdown applies (a hold, or a shader compile).\n'
-    text += '# TYPE aegis_quiet_time_throttled gauge\n'
-    text += f'aegis_quiet_time_throttled {int(getattr(status, "throttled", status.held))}\n'
-    text += '# HELP aegis_quiet_time_probe_enabled Automatic detector observation is enabled.\n'
-    text += '# TYPE aegis_quiet_time_probe_enabled gauge\n'
+    text += f'# HELP {p}_quiet_time_throttled Crew CPU slowdown applies (a hold, or a shader compile).\n'
+    text += f'# TYPE {p}_quiet_time_throttled gauge\n'
+    text += f'{p}_quiet_time_throttled {int(getattr(status, "throttled", status.held))}\n'
+    text += f'# HELP {p}_quiet_time_probe_enabled Automatic detector observation is enabled.\n'
+    text += f'# TYPE {p}_quiet_time_probe_enabled gauge\n'
     for name, value in entries:
-        text += f'aegis_quiet_time_detector_active{{reason="{name}"}} {int(value.held)}\n'
+        text += f'{p}_quiet_time_detector_active{{reason="{name}"}} {int(value.held)}\n'
         detecting = probe_enabled.get(name, value.state != 'off')
-        text += f'aegis_quiet_time_probe_enabled{{reason="{name}"}} {int(detecting)}\n'
+        text += f'{p}_quiet_time_probe_enabled{{reason="{name}"}} {int(detecting)}\n'
         # OFF is an intentional setting, not failed evidence.
         # A manual hold stays visible even when its automatic reader is disabled.
         if not detecting:
             continue
-        text += f'aegis_quiet_time_probe_ok{{reason="{name}"}} {int(value.state not in {"unknown", "off"})}\n'
-        text += f'aegis_quiet_time_probe_timestamp_seconds{{reason="{name}"}} {value.observed}\n'
+        text += f'{p}_quiet_time_probe_ok{{reason="{name}"}} {int(value.state not in {"unknown", "off"})}\n'
+        text += f'{p}_quiet_time_probe_timestamp_seconds{{reason="{name}"}} {value.observed}\n'
     return text

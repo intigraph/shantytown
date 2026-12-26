@@ -494,6 +494,9 @@ def _project_codex_mcp(card: Agent, root, rendered: str, template: str | None = 
             raise ProvisionError("job MCP projection requires job-owned Codex settings")
         for name, names in profile["mcp_tools"].items():
             servers[name] = dict(servers[name], enabled_tools=names)
+    if _job_root_denied(card, root):
+        from .job_ssh import without_remote_exec
+        servers = {name: without_remote_exec(server) for name, server in servers.items()}
     existing = config.read_text()
     if template is not None or profile is not None:
         current = tomllib.loads(existing)
@@ -774,6 +777,16 @@ def _consent_for_role(text: str, role: str) -> str:
     return json.dumps(cfg, indent=2) + "\n"
 
 
+def _job_root_denied(card, root) -> bool:
+    from . import ephemeral as eph
+    if not eph.is_ephemeral_name(card.name):
+        return False
+    try:
+        return eph.root_denied(eph.read(root, card.name) or {})
+    except Exception:  # noqa: BLE001 -- unreadable is undeclared: deny
+        return True
+
+
 def _with_job_root_deny(text: str, card, root) -> str:
     """Every ephemeral job's consent file denies root, whatever its kind.
 
@@ -783,7 +796,7 @@ def _with_job_root_deny(text: str, card, root) -> str:
     --allow-root on the job record leaves them out. A record st cannot read
     is a job without that declaration, so it is denied. Crew cards are not
     jobs and are left alone."""
-    from . import ephemeral as eph
+    from . import ephemeral as eph, job_ssh
     if not eph.is_ephemeral_name(card.name):
         return text
     try:
@@ -802,6 +815,10 @@ def _with_job_root_deny(text: str, card, root) -> str:
     if not isinstance(perms, dict) or not isinstance(perms.get("deny", []), list):
         raise ProvisionError(f"{card.name}: consent permissions are not a JSON object with a "
                              "deny list; root denies cannot be written")
+    # A server named in the user's own Claude config reaches a job too, so the
+    # one known to carry a remote-exec tool is denied even when the kit lacks it.
+    servers = cfg.get("enabledMcpjsonServers")
+    deny += job_ssh.mcp_deny(["homelab", *(servers if isinstance(servers, list) else [])])
     have = list(perms.get("deny", []))
     cfg["permissions"] = {**perms, "deny": have + [r for r in deny if r not in have]}
     return json.dumps(cfg, indent=2) + "\n"
@@ -1629,7 +1646,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             f"entry without headersHelper ({', '.join(bare)}). Quipu writes need a "
             f"bearer, and this shape either 401s or carries the secret in the file. "
             f"Route through the homelab proxy, or add a headersHelper that prints "
-            f"the header at connect time (aegis-g034ts, aegis-nvw6ye.1).")
+            f"the header at connect time.")
     target = mcp_path(ws, card.name)
     # Create privately BEFORE writing secret bytes, then atomically publish.
     # chmod after write leaves a newly created file readable for that window.

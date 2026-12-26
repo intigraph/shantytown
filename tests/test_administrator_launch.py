@@ -102,9 +102,13 @@ def test_admin_lock_is_local_even_when_peer_authority_is_down(roster, monkeypatc
                           host_admission_owner='peer', host_admission_hold_seconds=45, accounts={})
     cli._launch_admission_lock(a, admin, cfg)
     cli._launch_admission_lock(a, worker, cfg)
-    assert calls[0] == ((a.root, None, {}), {'local_required': True})
+    import os
+    # Both locks record who takes them, so a busy refusal elsewhere can name it.
+    assert calls[0] == ((a.root, None, {}), {
+        'local_required': True, 'holder': f'here launch {admin.name} (pid {os.getpid()})'})
     assert calls[1][0][2] == cfg.host_peers and calls[1][1]['owner'] == 'peer'
     assert calls[1][1]['hold_seconds'] == 45
+    assert calls[1][1]['holder'] == f'here launch {worker.name} (pid {os.getpid()})'
 
 
 def test_local_admin_launch_lock_prevents_concurrent_entry(roster):

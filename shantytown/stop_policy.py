@@ -491,7 +491,7 @@ def decide(inp: Inputs) -> Verdict:
         # Name the held-back remainder IN the block line. Its absence is what
         # sent a coordinator to the events directory hunting a stuck-delivery bug
         # that was disclosed design all along (aegis-d1qko).
-        note = (f" ({held} more held back — sender(s) still mid-flight)"
+        note = (f" ({held} more held back)"
                 if held else "")
         return Verdict(True,
                        f"{len(inp.deliverable)} pending event(s) to deliver."
