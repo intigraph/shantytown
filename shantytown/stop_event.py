@@ -1407,15 +1407,30 @@ def _stop_pool(root):
     return True, (state, policy.max_agents, default, caps, policy.priority_slots)
 
 
-def _lane_decision(root, holder, item, pool):
-    # A transaction may advance for unrelated items. Only this plate and the
-    # pool (including pause/resume timestamps) should re-arm the suggestion.
-    fields = {k: v for k, v in vars(item).items() if k != "tx"}
-    fields["labels"] = sorted(item.labels)
-    snapshot = json.dumps([holder, fields, pool], sort_keys=True)
+def _lane_decision(root, holder, item):
+    # Pool availability controls advice independently of the holder's decision.
+    snapshot = json.dumps([holder, item.id, item.status, sorted(item.labels),
+                           item.assignee, item.priority, item.due_at, item.blocker_kind,
+                           sorted(item.open_blockers), item.unreadable_deps])
     key = hashlib.sha256(json.dumps([holder, item.id]).encode()).hexdigest()
     path = root / "stop-lanes" / (key + ".json")
     return path, hashlib.sha256(snapshot.encode()).hexdigest()
+
+
+def _lane_silenced(root, holder, item, now):
+    path, stamp = _lane_decision(root, holder, item)
+    try:
+        saved = json.loads(path.read_text())
+        if isinstance(saved, dict):
+            at = saved.get("at")
+            if (saved.get("stamp") == stamp and type(at) in (int, float)
+                    and now - 86400 < at <= now):
+                return True
+            # A field reverting later must not revive an expired decision.
+            path.unlink()
+    except (OSError, ValueError):
+        pass
+    return False
 
 
 def _leave_on_lane(root, reg, me, holder, ident):
@@ -1424,12 +1439,11 @@ def _leave_on_lane(root, reg, me, holder, ident):
         if reg.get(me).role != "administrator":
             raise ValueError("only the administrator can decide stop advice")
         item = _plate_reader(root, require_complete=True, owners=[holder])(holder)
-        _, pool = _stop_pool(root)
-        if not item or item.id != ident or not pool or not workflow.job_item(item):
-            raise ValueError("current plate or available pool does not match")
-        path, stamp = _lane_decision(root, holder, item, pool)
+        if not item or item.id != ident or not workflow.job_item(item):
+            raise ValueError("current plate does not match eligible work")
+        path, stamp = _lane_decision(root, holder, item)
         path.parent.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(path, stamp)
+        write_json_atomic(path, {"stamp": stamp, "at": time.time()})
     except (OSError, LookupError, ValueError, RuntimeError, CouldNotLook) as exc:
         print(f"leave-on-lane: {exc}", file=sys.stderr)
         return 1
@@ -1499,18 +1513,11 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
             except Exception:                    # noqa: BLE001
                 current_items[name] = (None, "?")
                 continue
-            if not snapshot:
+            if item and root and _lane_silenced(root, name, item, now):
+                leave.add((name, item.id))
                 continue
-            if item:
-                if not workflow.job_item(item):
-                    continue
-                path, stamp = _lane_decision(root, name, item, snapshot)
-                try:
-                    if json.loads(path.read_text()) == stamp:
-                        leave.add((name, item.id))
-                        continue
-                except (OSError, ValueError):
-                    pass
+            if not snapshot or (item and not workflow.job_item(item)):
+                continue
             suggest.add(name)
 
     def header_pool(batch):

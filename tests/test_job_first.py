@@ -360,17 +360,33 @@ def test_stop_advice_tracks_decision_item_and_pool(tmp_path, capsys, monkeypatch
     drain(False)
     drain(False)
     row["revision"] += 1
+    drain(False)
+    row["priority"] = 1
     drain(True)
+    clock = stop_event.time.time()
+    monkeypatch.setattr(stop_event.time, "time", lambda: clock)
     assert stop_event._leave_on_lane(root, reg, "boss", "ana", "x") == 0
     ephemeral.set_pool(root, actor="boss", now=1, paused=True)
     drain(False)
     ephemeral.set_pool(root, actor="boss", now=2, paused=False)
-    drain(True)
-    for cap in (0, 1):
+    drain(False)
+    for task, cap in ((1, 1), (2, 1), (2, 0), (2, 1)):
         (root / "shantytown.toml").write_text(
             "[ephemeral]\nmax_agents = 3\n[ephemeral.max_agents_by_harness]\n"
-            f"claude = 0\ncodex = {cap}\n")
-        drain(bool(cap))
+            f"claude = 0\ncodex = {cap}\n[ephemeral.limits.task]\nmax_concurrent = {task}\n")
+        drain(False)
+    clock += 86400 - 1
+    drain(False)
+    clock += 1
+    drain(True)
+    assert stop_event._leave_on_lane(root, reg, "boss", "ana", "x") == 0
+    drain(False)
+    next((root / "stop-lanes").glob("*.json")).write_text("{")
+    drain(True)
+    ephemeral.set_pool(root, actor="boss", now=3, paused=True)
+    drain(False)
+    ephemeral.set_pool(root, actor="boss", now=4, paused=False)
+    drain(True)
     row["labels"] = ["no-repo"]
     drain(False)
 
@@ -379,10 +395,14 @@ def test_lane_decision_is_scoped_to_holder_and_item(tmp_path):
     from dataclasses import replace
     first = WorkItem("x", labels=("hold", "repo:org/app"))
     def decision(holder, item):
-        return stop_event._lane_decision(tmp_path, holder, item, {})
+        return stop_event._lane_decision(tmp_path, holder, item)
     path, stamp = decision("ana", first)
     assert decision("bo", first)[0] != path
     assert decision("ana", replace(first, id="y"))[0] != path
+    for change in (dict(status="hooked"), dict(labels=()), dict(assignee="bo"),
+                   dict(priority=2), dict(due_at="2030-01-01"), dict(blocker_kind="human"),
+                   dict(open_blockers=("y",)), dict(unreadable_deps=1)):
+        assert decision("ana", replace(first, **change))[1] != stamp
     assert decision("ana", replace(first, tx=2, labels=first.labels[::-1]))[1] == stamp
 
 

@@ -515,8 +515,10 @@ itself still arrives once.
 An administrator can run
 `python -m shantytown.stop_event leave-on-lane HOLDER ITEM` from their pane
 to silence the current suggestion on this host. The decision applies to the
-current plate item until its observed fields or the pool change, including
-a pause and resume. It leaves tracker ownership and escalations intact.
+holder and item for up to 24 hours. It ends sooner if the observed status,
+labels, assignee, priority, due date or blockers change. Pool changes,
+including a pause and resume, leave the decision in effect. Tracker
+ownership and escalations stay intact.
 
 Background shells are reported as custody
 facts; they never suppress this step, ranked haul pickup, or idle continuation
