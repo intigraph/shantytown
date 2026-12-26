@@ -18,6 +18,8 @@ ITEM = re.compile(r'\b[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9_.-]+\b')
 DONE = re.compile(r'\b(applied|merged|reviewed|built|apply announce)\b', re.I)
 # A lead who has not acted on a stall this long also escalates it to administrators.
 ESCALATE_AFTER = 4 * 3600
+STALL_AFTER = 900
+NOTICE_INTERVAL = 3600
 # Pane states in which an agent works through its inbox.
 LIVE = frozenset({'busy', 'idle', 'saturated', 'queued'})
 # The beads inbox stores a message in a 500-byte title; leave room for framing.
@@ -127,16 +129,21 @@ class Handoffs:
             lines = {}
             gates = {}
             due = {}
-            active_ids = {item['id'] for item in active}
+            candidates = list(active)
+            active_ids = {item['id'] for item in candidates}
+            oldest = {}
+            for row in data['pending'].values():
+                key = row['requester'], row['item']
+                oldest[key] = min(oldest.get(key, row['since']), row['since'])
             # A remote close removes the item from the active projection.
             # Give missing rows the same idle, job and delivery gates, but
             # never manufacture a stall from absence.
             missing = {(r['requester'], r['item']) for r in data['pending'].values()
-                       if r['item'] not in active_ids and now - r['since'] >= 900
+                       if r['item'] not in active_ids and now - r['since'] >= STALL_AFTER
                        and now >= r.get('check_after', 0)}
-            candidates = list(active) + [
+            candidates.extend(
                 dict(assignee=name, id=ident, status='in_progress')
-                for name, ident in sorted(missing)]
+                for name, ident in sorted(missing))
             # A missing pane restarts the idle clock, but cannot establish
             # recovery. Keep its last observation until we can tell.
             uncertain = set()
@@ -156,7 +163,8 @@ class Handoffs:
                            or j.get('spawned_by') == card.name for j in jobs):
                         continue
                     pair = json.dumps([card.name, item['id']])
-                    if now - since < 900:
+                    wait = oldest.get((card.name, item['id']), since)
+                    if now - max(since, wait) < STALL_AFTER:
                         uncertain.add(pair)
                         continue
                     age = now - since
@@ -171,7 +179,7 @@ class Handoffs:
                         digest = digests.get(recipient, {})
                         previous = digest.get('at')
                         if (not digest.get('pending')
-                                and (previous is None or now - previous >= 3600)):
+                                and (previous is None or now - previous >= NOTICE_INTERVAL)):
                             if recipient not in gates:
                                 gates[recipient] = drain_refusal(
                                     recipient, states, digest.get('message'), unread)
@@ -208,8 +216,7 @@ class Handoffs:
                 if notice is None:
                     if not observed:
                         continue
-                    previous = digest.get('at')
-                    if previous is not None and now - previous < 3600:
+                    if recipient not in gates:
                         continue
                     reason = gates[recipient]
                     if reason:
@@ -266,7 +273,7 @@ def pull_closed(pull, repo, number):
         return None
     try:
         result = pull(repo, number)
-        if (result['number'] != number
+        if (type(result['number']) is not int or result['number'] != number
                 or result['base']['repo']['full_name'].lower() != repo.lower()):
             return None
         if result['state'] in ('closed', 'merged'):
@@ -281,6 +288,7 @@ def reconcile(pending, due, tracker, pull, now):
     """Check due waits once across all recipients, including escalation."""
     rows = {key: row for key, row in pending.items()
             if (row['requester'], row['item']) in due
+            and now - row['since'] >= STALL_AFTER
             and now >= row.get('check_after', 0)}
     if not rows or tracker is None:
         return set()
@@ -297,7 +305,9 @@ def reconcile(pending, due, tracker, pull, now):
     for key, row in rows.items():
         pair = row['requester'], row['item']
         closed = statuses.get(row['item'])
-        ref = re.fullmatch(r'[!#]([1-9][0-9]*)', row['reference'])
+        ref = re.fullmatch(r'[!#]([1-9][0-9]{0,18})', row['reference'])
+        if closed is False and row['reference'] and not ref:
+            closed = None
         if closed is False and ref:
             repo = row.get('repo') or item_repo(due[pair])
             address = repo, int(ref[1])
@@ -309,7 +319,7 @@ def reconcile(pending, due, tracker, pull, now):
             dropped.add(pair)
         else:
             row['unknown'] = closed is not False
-            row['check_after'] = now + 3600
+            row['check_after'] = now + NOTICE_INTERVAL
     return dropped - {(r['requester'], r['item']) for r in pending.values()}
 
 

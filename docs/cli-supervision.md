@@ -657,7 +657,8 @@ Either participant can withdraw a request by sending the other participant
 `st inbox -d OTHER "withdrawn ITEM"`. Use that exact message with the item ID.
 The send clears only that pair's handoff on the host observing the send.
 
-When a stall notice is due and the recipient can receive it, tend batches
+A new handoff has a 15-minute grace period even if its requester was already
+idle. When a stall notice is due and the recipient can receive it, tend batches
 the item status checks and reads each distinct pull request once. Closed
 items and merged or closed pulls silently clear their handoffs, including
 older saved requests. A request missing from the active list gets the same

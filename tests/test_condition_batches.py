@@ -45,3 +45,23 @@ def test_failure_does_not_poison_next_batch_and_duplicates_cost_nothing(monkeypa
     assert result['test-25'] is True
     assert all(result[f'test-{i}'] is None for i in range(25))
     assert len(calls) == 2
+
+
+def test_handoffs_share_one_query_beyond_normal_chunk_size(monkeypatch):
+    from shantytown.sd import SdTracker
+
+    tracker = SdTracker(quipu='https://example.test',
+                        prefix='test')
+    monkeypatch.setattr(tracker, '_use_remote_projection', lambda: True)
+    monkeypatch.setattr(tracker, 'prove_store', lambda: PROOF)
+    queries = []
+    ids = [f'test-{i}' for i in range(30)]
+
+    def query(proof, statement, timeout):
+        queries.append(statement)
+        return dict(rows=[dict(requested=i, graph=proof.graph, id=i, status='closed')
+                          for i in ids])
+
+    monkeypatch.setattr(seeds_plate, '_query', query)
+    assert tracker.handoff_statuses(ids).exact() == dict.fromkeys(ids, True)
+    assert len(queries) == 1

@@ -581,3 +581,29 @@ def test_thirty_waits_cost_nothing_until_due_then_share_reads(due_waits):
     assert len(case.tick(901)) == 1
     assert case.reads == [sorted(item['id'] for item in case.active)]
     assert case.pulls == [('org/project', 12)]
+
+
+def test_new_wait_does_not_inherit_holder_idle_age(due_waits):
+    case = due_waits
+    with case.store.state() as data:
+        next(iter(data['pending'].values()))['since'] = 800
+    assert case.tick(900) == []
+    assert not case.reads and not case.pulls
+    assert len(case.tick(1700)) == 1
+
+
+def test_missing_repository_cannot_close_by_number_alone(due_waits):
+    case = due_waits
+    case.active[0]['labels'] = ['repo:org/one', 'repo:org/two']
+    case.state = 'closed'
+    assert 'UNKNOWN' in case.tick(900)[0][1]
+    assert not case.pulls
+
+
+def test_local_status_map_distinguishes_closed_and_unreadable(tmp_path):
+    from shantytown.files import FilesTracker
+    tracker = FilesTracker(tmp_path)
+    item = tracker.create('fixture')
+    tracker.update(item.id, status='closed')
+    assert tracker.handoff_statuses([item.id, 'missing']).exact() == {
+        item.id: True, 'missing': None}
