@@ -48,10 +48,42 @@ def test_an_item_that_becomes_p0_goes_to_the_front_and_keeps_its_age(tmp_path):
     assert eph.tickets(tmp_path)[1]["enqueued_at"] == NOW - 60
 
 
+@pytest.mark.parametrize("refresh", ["follow", "wrote"])
+@pytest.mark.parametrize("grant", ["missing", "requester", "item", "valid", "plain", "stale"])
+def test_priority_refresh_preserves_root_grant(tmp_path, refresh, grant):
+    ticket = _ticket(tmp_path, "it-1", 2, NOW, "a" * 12)
+    privileged = dict(ticket, allow_root="maintenance")
+    path = eph._root_grant_path(tmp_path, ticket["id"])
+    with eph.lock(tmp_path):
+        if grant not in ("plain", "stale"):
+            ticket = privileged
+            eph._put(tmp_path, ticket)
+        if grant not in ("missing", "plain"):
+            changes = {grant: "other"} if grant in ("requester", "item") else {}
+            eph.record_root_grant(tmp_path, dict(privileged, **changes))
+            # A rewrite of a valid grant would otherwise produce identical bytes.
+            path.write_bytes(path.read_bytes() + b"\n")
+    before = path.read_bytes() if path.exists() else None
+    refused = grant in ("missing", "requester", "item")
+    assert bool(eph.root_grant_refusal(tmp_path, ticket)) == refused
+
+    if refresh == "follow":
+        with eph.lock(tmp_path):
+            qp.follow(tmp_path, {"it-1": _row("it-1", 0)}, NOW + 1, NOW + 1)
+    else:
+        qp.wrote(tmp_path, "it-1", 0, NOW + 1)
+
+    updated = eph.read_ticket(tmp_path, ticket["id"])
+    assert updated["priority"] == 0
+    assert updated.get("allow_root") == ticket.get("allow_root")
+    assert bool(eph.root_grant_refusal(tmp_path, updated)) == refused
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
 def test_a_pass_that_changes_nothing_writes_no_ticket(tmp_path, monkeypatch):
     _ticket(tmp_path, "it-1", 2, NOW, "a" * 12)
     qp.listed(tmp_path, [_row("it-1", 2)], NOW, now=NOW)
-    monkeypatch.setattr(eph, "enqueue", lambda *a: pytest.fail("written again"))
+    monkeypatch.setattr(eph, "_put", lambda *a: pytest.fail("written again"))
     qp.listed(tmp_path, [_row("it-1", 2)], NOW + 60, now=NOW + 60)
 
 
@@ -181,7 +213,7 @@ def test_a_newer_unchanged_p0_supersedes_the_whole_batch(tmp_path, monkeypatch, 
     _ticket(tmp_path, "it-1", 0, NOW - 100, "a" * 12)
     qp.listed(tmp_path, [_row("it-1", 0)], NOW - 100, now=NOW)
     if source == "listed":
-        monkeypatch.setattr(eph, "enqueue", lambda *a: pytest.fail("written again"))
+        monkeypatch.setattr(eph, "_put", lambda *a: pytest.fail("written again"))
     accepted = {}
 
     def read(items):

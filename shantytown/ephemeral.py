@@ -2159,6 +2159,14 @@ def carry_scope(ticket, rec):
         ticket["terminal_scope"] = rec["terminal_scope"]
 
 
+def update_ticket_without_grant(root, ticket: dict) -> None:
+    """Store an existing ticket under the caller's lock() without touching its root grant.
+
+    A priority refresh cannot authorize root from the ticket the drain must verify.
+    """
+    _put(root, ticket)
+
+
 def enqueue(root, ticket: dict) -> None:
     """Caller holds lock(): the cap check that found no slot and this write are
     one step, or a slot freed in between would sit idle behind a ticket."""

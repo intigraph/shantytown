@@ -123,7 +123,7 @@ def follow(root, rows: dict, at: float, now: float) -> list[dict]:
                 new = {k: v for k, v in new.items() if k != "waits_on"}
         if not _changed(t, new):
             continue            # a pass that changes nothing writes nothing
-        eph.enqueue(root, new)
+        eph.update_ticket_without_grant(root, new)
         if _freed(t, new):
             freed.append(new)
     return freed
@@ -191,7 +191,7 @@ def wrote(root, item: str, level: int, at: float) -> list[dict]:
                 new = place(t, level, at)
                 # Even an unchanged number fences out a delayed write callback.
                 if new != t:
-                    eph.enqueue(root, new)
+                    eph.update_ticket_without_grant(root, new)
                     if _freed(t, new):
                         freed.append(new)
         # One write invalidates older answers without making a whole batch fresh.
