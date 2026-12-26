@@ -8505,6 +8505,11 @@ def test_stop_report_reminder(tmp_path, monkeypatch, capsys, harness, reported):
     panes = types.SimpleNamespace(capture=lambda _: "· 1 shell ·" if busy else "ready")
     monkeypatch.setattr(codex_shells, "count", lambda *_: int(busy))
     if harness == "codex":
+        from shantytown import codex_daemon
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        directory = codex_daemon.runtime_home(name) / "app-server-daemon"
+        directory.mkdir(parents=True)
+        (directory / "daemon.pid").touch()
         panes.capture = lambda _: "ready"
 
     def stop():
@@ -8549,9 +8554,79 @@ def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatc
     args = types.SimpleNamespace(report=True, root=tmp_path, verdict="done", dry_run=False,
                                  summary="x" * 1501)
     assert cli._cmd_spawn(args) == cli.REFUSED
-    assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)
+    refusal = capsys.readouterr().err
+    assert "1500 characters" in refusal and refusal.rstrip().endswith(cli._REPORT_RETRY)
     assert not sent
     args.summary = "finished"
     assert cli._cmd_spawn(args) == cli.REFUSED
     assert sent == ["finished"]
     assert capsys.readouterr().err.strip() == "refused: protected job report unproved (OSError)"
+
+
+@pytest.mark.parametrize("case", ["idle", "busy", "reported", "stale", "helper", "daemon"])
+def test_local_codex_reminder(tmp_path, case):
+    """A real runtime child launches the hook through a wrapper while its sibling runs."""
+    import sys
+    from shantytown import codex_daemon, notify
+
+    rec = _rec(tmp_path, harness="codex", state=eph.LIVE)
+    name = rec["name"]
+    if case == "reported":
+        eph.record_result(tmp_path, name, "done", "finished", "report", NOW)
+    if case == "daemon":
+        directory = codex_daemon.runtime_home(name, tmp_path) / "app-server-daemon"
+        directory.mkdir(parents=True)
+        (directory / "daemon.pid").write_text("invalid")
+    (tmp_path / "config.toml").write_text('[mcp_servers.example]\ncommand="sleep"\nargs=["30"]\n')
+    runtime = tmp_path / "codex"
+    runtime.symlink_to(sys.executable)
+    hook = tmp_path / "hook.py"
+    hook.write_text("""
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from shantytown import stop_event
+reg = SimpleNamespace(get=lambda _: SimpleNamespace(pane="job"))
+panes = SimpleNamespace(capture=lambda _: "ready")
+stop_event._remind_unreported(Path.cwd(), sys.argv[1], reg, panes)
+""")
+    program = """
+import os, subprocess, sys
+from pathlib import Path
+from shantytown import ephemeral, session_process
+root = Path.cwd()
+name, case, python = sys.argv[1:]
+rec = ephemeral.read(root, name)
+rec["session_process"] = session_process.read(os.getpid())
+if case == "stale":
+    rec["session_process"]["start"] += 1
+ephemeral.write(root, rec)
+child = None
+try:
+    if case in ("busy", "helper"):
+        child = subprocess.Popen(["sleep", "30" if case == "helper" else "31"])
+    for _ in range(2 if case in ("idle", "helper") else 1):
+        subprocess.run(["sh", "-c", '"$1" hook.py "$2"; exit $?', "sh", python, name], check=True)
+finally:
+    if child:
+        child.terminate()
+        child.wait()
+"""
+    result = subprocess.run([runtime, "-c", program, name, case, sys.executable], cwd=tmp_path,
+                            env=dict(os.environ, XDG_RUNTIME_DIR=str(tmp_path), CODEX_HOME=str(tmp_path),
+                                     PYTHONPATH=str(Path(eph.__file__).resolve().parents[1])),
+                            capture_output=True, text=True, check=True, timeout=25)
+    if case in ("idle", "helper"):
+        assert json.loads(result.stdout)["decision"] == "block"
+        assert notify.unattended_shell_block("ready", "codex", agent=name, root=tmp_path)
+    else:
+        assert not result.stdout
+    if case == "stale":
+        assert len(result.stderr.splitlines()) == 1
+        assert "session" in result.stderr
+
+
+def test_report_parser_retry(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        _st(tmp_path, "--report", "--summary")
+    assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)

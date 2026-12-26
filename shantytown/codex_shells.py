@@ -15,6 +15,7 @@ import socket
 import stat
 import struct
 import time
+import tomllib
 import uuid
 
 MAX_BYTES = 1024 * 1024
@@ -55,6 +56,67 @@ def _json(path, cap=65536):
     return value, hashlib.sha256(raw).hexdigest()
 
 
+def _identity_paths(home):
+    return [home / 'app-server-daemon' / name for name in ('daemon.pid', 'app-server.pid')]
+
+
+def local_job(agent):
+    """Only definite absence permits the reminder to use the local process tree."""
+    from .codex_daemon import runtime_home
+    for path in _identity_paths(runtime_home(agent)):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return True
+
+
+def _tool_commands():
+    # Match the job's own stdio server launches, including arguments. A bare
+    # interpreter name would also hide ordinary Python or Node tool calls.
+    with (Path(os.environ["CODEX_HOME"]) / "config.toml").open("rb") as stream:
+        servers = tomllib.load(stream).get("mcp_servers", {})
+    return {" ".join([server["command"], *server.get("args", [])])
+            for server in servers.values()
+            if server.get("command") and server.get("enabled", True)}
+
+
+class InspectionError(ValueError):
+    """A safe diagnostic that never includes process arguments."""
+
+
+def local_job_count(session):
+    """Count live command branches beside the Stop hook, only for a reminder."""
+    from . import claude_shells, ephemeral, session_process
+
+    if not session or session_process.read(session["pid"]) != session:
+        raise InspectionError("stale or missing session")
+    chain = ephemeral.ancestor_pids()
+    if session["pid"] not in chain:
+        raise InspectionError("foreign session")
+    path = [str(pid) for pid in chain[:chain.index(session["pid"]) + 1]]
+    args = claude_shells._args(path)
+    if args is None or set(args) != set(path):
+        raise InspectionError("incomplete ancestry")
+    runtimes = [pid for pid in path[1:] if Path(args[pid].split()[0]).name == "codex"]
+    if len(runtimes) != 1:
+        raise InspectionError("ambiguous Codex runtime")
+    runtime = runtimes[0]
+    hook = path[path.index(runtime) - 1]
+    children = claude_shells._children(runtime)
+    if children is None or hook not in children:
+        raise InspectionError("incomplete child list")
+    children.remove(hook)
+    commands = claude_shells._args(children)
+    if commands is None or set(commands) != set(children):
+        raise InspectionError("incomplete child arguments")
+    helpers = _tool_commands() if commands else set()
+    if session_process.read(session["pid"]) != session:
+        raise InspectionError("changed session")
+    return sum(command not in helpers for command in commands.values())
+
+
 def control_binding(agent, *, runtime_dir=None, proc=Path('/proc')):
     if not re.fullmatch(r'[A-Za-z0-9_-]+', agent):
         raise ValueError('missing card binding')
@@ -63,8 +125,7 @@ def control_binding(agent, *, runtime_dir=None, proc=Path('/proc')):
     # Native standalone and updater daemons use different identity filenames.
     # Exactly one must exist; a malformed/symlink current record must never
     # fall through to another record. Bind the filename across the RPC too.
-    identities = [home / 'app-server-daemon' / name
-                  for name in ('daemon.pid', 'app-server.pid')]
+    identities = _identity_paths(home)
     present = [path for path in identities if os.path.lexists(path)]
     if len(present) != 1:
         raise ValueError('missing or ambiguous daemon identity')

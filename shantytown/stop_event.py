@@ -514,7 +514,7 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
 
 
 def _remind_unreported(root, me, reg, panes):
-    from . import claude_shells, ephemeral as eph, notify
+    from . import claude_shells, codex_shells, ephemeral as eph, notify
 
     def eligible(rec):
         return (rec and rec.get("state") == eph.LIVE and not rec.get("result")
@@ -526,8 +526,18 @@ def _remind_unreported(root, me, reg, panes):
         if not eligible(rec):
             return
         pane = reg.get(me).pane
-        if not pane or notify.unattended_shell_block(
-                panes.capture(pane), rec["harness"], agent=me, root=root,
+        if not pane:
+            raise codex_shells.InspectionError("missing pane")
+        plain = panes.capture(pane)
+        if rec["harness"] == "codex" and codex_shells.local_job(me):
+            if notify._visible_shell_block(plain):
+                return
+            if codex_shells.local_job_count(rec.get("session_process")) != 0:
+                return
+            if not codex_shells.local_job(me):
+                raise codex_shells.InspectionError("daemon appeared")
+        elif notify.unattended_shell_block(
+                plain, rec["harness"], agent=me, root=root,
                 process_shells=claude_shells.counter(panes, pane)):
             return
         # Pane inspection can take seconds. Recheck under the result writer's
@@ -536,9 +546,13 @@ def _remind_unreported(root, me, reg, panes):
             current = eph.read(root, me)
             if not eligible(current):
                 return
+            if current.get("session_process") != rec.get("session_process"):
+                raise codex_shells.InspectionError("session changed")
             current["report_reminded"] = True
             eph.write(root, current)
-    except Exception:  # An advisory prompt must never keep a job alive on error.
+    except Exception as error:  # An advisory prompt must never keep a job alive on error.
+        why = str(error) if isinstance(error, codex_shells.InspectionError) else type(error).__name__
+        print(f"stop_event: report reminder skipped, session inspection failed ({why})", file=sys.stderr)
         return
     print(json.dumps({"decision": "block", "reason":
         "You have not reported. Run the st agent spawn --report command from your "
