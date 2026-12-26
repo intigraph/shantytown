@@ -55,7 +55,7 @@ projection, using an approved overdue control item.
 With `external_unlocks=true`, the same admitted sweep reconciles the selected
 Seeds producer before reading persistent pending events. An uncertain reconcile
 write leaves a retained fence and does not repeat the write automatically.
-The sweep logs the exception class in `notify/unlock-reconcile.json` without
+The sweep records the command exit code or exception class in `notify/unlock-reconcile.json` without
 command arguments or credentials. A legacy unknown fence has no recorded
 cause. Review the producer outcome and scheduler logs before operator recovery.
 Pending events remain readable while fenced. A remote store proof failure
@@ -83,7 +83,8 @@ A pending unlock that matches neither case stays UNKNOWN with its ACK held.
 The sweep retains that verdict in `notify/unlock-held.json` with the generation
 and item revision. Later sweeps read revisions in one query per 50 items.
 Changed revisions and new generations get exact reads in the same sweep.
-An unchanged revision skips the exact read while the hold is valid (one day).
+An unchanged revision skips the exact read. A board-wide event list can
+retire obsolete holds while a targeted reaction preserves unrelated holds.
 Only a failed revision query rotates five exact reads, oldest first.
 Failed reads and items with an active gate are not held.
 Set `ST_UNLOCK_READ_HOLD=0` to read every pending item exactly on every sweep.

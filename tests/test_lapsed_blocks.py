@@ -69,7 +69,8 @@ def test_lapse_replay_and_ranking(tmp_path, up):
 
 @pytest.mark.skipif(not shutil.which("sd"), reason="requires Seeds CLI")
 @pytest.mark.parametrize("due_available", [False, True])
-def test_natural_lapse_local_seeds(tmp_path, due_available):
+@pytest.mark.parametrize("reopened", [False, True])
+def test_natural_lapse_local_seeds(tmp_path, due_available, reopened):
     def due_rows():
         if due_available:
             return Answer.complete_read([], how="fixture")
@@ -91,6 +92,17 @@ def test_natural_lapse_local_seeds(tmp_path, due_available):
             run("blockers", "gate", key, "--who", "human", "--reason", "answer",
                 "--recheck-at", deadline.isoformat())
         time.sleep(max(0, deadline.timestamp() - time.time()) + 0.2)
+        if reopened:
+            tracker.reconcile_blockers()
+            event, = tracker.unlock_events().exact()
+            run("update", key, "--status", "open")
+            assert sweep(tmp_path, tracker, True, sent, read=due_rows) == ["bob"]
+            assert "1 unlocked" in sent[0][2]
+            assert tracker.unlock_receipt(key, event["episode"]) == "receipt-1"
+            assert not tracker.unlock_events().exact()
+            assert sweep(tmp_path, tracker, True, sent) == [] and len(sent) == 1
+            assert not lapse.digest(tmp_path)[0]
+            return
         assert sweep(tmp_path, tracker, True, sent, read=due_rows) == ["bob"]
         ledger = tmp_path / "notify" / "lapsed-blocks.json"
         assert list(json.loads(ledger.read_text())) == [key]
@@ -176,6 +188,10 @@ def test_unchanged_stale_unlocks_do_not_repeat_every_exact_read(tmp_path, monkey
     board = StaleBoard(tmp_path, monkeypatch)
     assert board.sweep() == [] and len(board.exact) == 37 and not board.batches
     assert "closed item with lapsed gates" in board.logs[0]
+    path = tmp_path / "notify" / "unlock-held.json"
+    held = json.loads(path.read_text())
+    path.write_text(json.dumps({k: dict(r, read_at=r["read_at"] - 86400)
+                                for k, r in held.items()}))
     for _ in range(5):
         assert board.sweep() == []
         assert not board.exact and len(board.batches) == 1
@@ -244,7 +260,7 @@ def test_an_item_missing_from_the_revision_read_is_read_exactly(tmp_path, monkey
     assert len(board.exact) == 8
 
 
-@pytest.mark.parametrize("change", ["rollback", "corrupt", "old", "local"])
+@pytest.mark.parametrize("change", ["rollback", "corrupt", "local"])
 def test_exact_reads_resume_without_a_usable_hold(tmp_path, monkeypatch, change):
     board = StaleBoard(tmp_path, monkeypatch)
     board.sweep()
@@ -253,10 +269,6 @@ def test_exact_reads_resume_without_a_usable_hold(tmp_path, monkeypatch, change)
         monkeypatch.setenv("ST_UNLOCK_READ_HOLD", "0")
     elif change == "corrupt":
         path.write_text("[")
-    elif change == "old":
-        rows = json.loads(path.read_text())
-        path.write_text(json.dumps({k: dict(r, read_at=r["read_at"] - 86400)
-                                    for k, r in rows.items()}))
     else:
         board.tracker._use_remote_projection = lambda: False
     assert board.sweep() == [] and len(board.exact) == 37

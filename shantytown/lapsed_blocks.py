@@ -73,7 +73,7 @@ def _held(root):
                 # Earlier readers held ready events indefinitely. Revalidate
                 # those once before allowing receipt-backed acknowledgement.
                 and row["reason"] != "open item with lapsed gates"
-                and 0 <= time.time() - row["read_at"] < 86400}
+                and 0 <= row["read_at"] <= time.time()}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}
 
@@ -98,7 +98,7 @@ def _unchanged(tracker, latest, held, log):
     return {key for key in same if current.get(key) == held[key]["revision"]}
 
 
-def project(root, tracker, events, reg, panes, log):
+def project(root, tracker, events, reg, panes, log, *, target=None):
     # Only the newest pending generation can describe the current gate set.
     latest = {}
     for event in events:
@@ -111,6 +111,9 @@ def project(root, tracker, events, reg, panes, log):
     duties = _read(root)
     routed = []
     held = _held(root)
+    if held and target is None:
+        # A targeted reaction cannot prove other events have disappeared.
+        held = {key: row for key, row in held.items() if key in latest}
     skip = _unchanged(tracker, latest, held, log) if held else set()
     if skip:
         reasons = sorted({held[key]["reason"] for key in skip})

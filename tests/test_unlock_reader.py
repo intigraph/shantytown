@@ -238,3 +238,13 @@ def test_failed_proof_never_fences_a_write_and_legacy_unknown_never_retries(tmp_
     assert reader.events().exact() == []
     assert "legacy fence without recorded cause" in logs[-1]
     assert json.loads(reader.path.read_text()) == {"unknown": True}
+
+
+def test_reconcile_exit_recorded_without_stderr(tmp_path):
+    tracker = SdTracker(store=str(tmp_path / "fixture"))
+    tracker._bd = lambda *args: CompletedProcess(args, 8, "", "private detail")
+    reader = UnlockReader(tracker, tmp_path)
+    with pytest.raises(RuntimeError, match="exit 8"):
+        reader.events()
+    assert json.loads(reader.path.read_text()) == {
+        "unknown": True, "cause": "sd blockers reconcile exited 8"}
