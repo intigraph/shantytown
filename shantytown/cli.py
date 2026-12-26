@@ -923,17 +923,25 @@ def _say_degraded_admission(a, fleet):
         fleet._admission_said = True
 
 
+def _admission_holder(cfg, what) -> str:
+    """The holder an admission lock records, so a busy refusal elsewhere names
+    which host and which launch holds it, not only the authority's name."""
+    return f"{cfg.host_name or 'local'} {what} (pid {os.getpid()})"
+
+
 def _launch_admission_lock(a, card, cfg):
     from . import fleet_governor as fg
+    holder = _admission_holder(cfg, f"launch {card.name}")
     if _administrator_launch(a, card):
         # Availability must not depend on an unreachable worker-cap authority.
         # A local lock still covers the duplicate-session check and mutation.
-        return fg.admission_lock(a.root, None, {}, local_required=True)
+        return fg.admission_lock(a.root, None, {}, local_required=True, holder=holder)
 
     def lock():
         return fg.admission_lock(a.root, cfg.host_name, cfg.host_peers,
                                  owner=cfg.host_admission_owner,
                                  hold_seconds=cfg.host_admission_hold_seconds,
+                                 holder=holder,
                                  **({'local_required': True} if cfg.accounts else {}))
     place = getattr(a, '_launch_place', None)
     # Without peers or accounts there is no lock, so there is nothing to wait for.
@@ -2473,6 +2481,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="override the " + gate + " spawn preflight; record the reason "
                              "without changing downstream authority or delivery checks")
     _add_despite_host(sp)
+    sp.add_argument("--reclaim", default=None, metavar="REASON",
+                    help="mark this job as the one sent to free disk space: it may launch "
+                         "below [ephemeral] disk_floor_gb into a free slot, one such job at "
+                         "a time; the reason is recorded on the job and its ticket")
     sp.add_argument("--allow-root", default=None, metavar="REASON",
                     help="administrator only: let this job run sudo, su, doas or osascript "
                          "with administrator privileges, which its harness settings deny "
@@ -3486,7 +3498,7 @@ def _bounded_cause(exc: BaseException | str, limit: int = 400) -> str:
 _LAUNCH_REFUSAL_LEDGER_MAX = 240
 
 
-def _launch_refused(a, why) -> int:
+def _launch_refused(a, why, *, quiet=False) -> int:
     """Refuse a launch AND record why, so the ledger can name the cause.
 
     Every `return REFUSED` inside _launch_admitted goes through here. Printing to
@@ -3495,9 +3507,11 @@ def _launch_refused(a, why) -> int:
     said "see the spawner's stderr" — gone by the time anyone read the ledger
     (aegis-8et: 13 of 24 delivery failures since #747 carried only that generic
     text, so the trust-surface subcause could not be counted). The stderr line is
-    unchanged; the recorded copy is one line, redacted and bounded.
+    unchanged; the recorded copy is one line, redacted and bounded. `quiet`
+    leaves the line to a caller that reports its own single outcome.
     """
-    print(f"  refused: {why}", file=sys.stderr)
+    if not quiet:
+        print(f"  refused: {why}", file=sys.stderr)
     from .fleet_governor import CapacityWait
     from .provision import SourceUnavailable
     a._capacity_wait = why if isinstance(why, CapacityWait) else None
@@ -3507,6 +3521,8 @@ def _launch_refused(a, why) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .job_ssh import use_peer_path
+    use_peer_path()
     a = _parse_args(argv)
     # a.cmd/a.group come from argparse choices, so they are registered verbs.
     with declared_command(a.cmd, getattr(a, "group", None), registered=True):
@@ -5018,7 +5034,7 @@ def _spawn_queue_review_comment(root, name, verdict, head, summary):
         rec = eph.read(root, name)
         if rec is None:
             raise eph.Refused(f"no ephemeral job named {name}")
-        if (rec.get("review_comment") or {}).get("state") not in (None, "queued"):
+        if _spawn_review_entry(rec).get("state") not in (None, "queued"):
             # A second report must not post a second verdict over the first.
             return "", "forge verdict comment already handed to the st controller"
         rec["review_comment"] = {"state": "queued", "verdict": verdict, "head": head,
@@ -5076,51 +5092,143 @@ def _spawn_review_comment_sender(a, cfg, *, environ=None):
     return (lambda rec: forge_lifecycle.api(rec, _gh_json, environ=env)), ""
 
 
-def _spawn_review_entry_refusal(rec, entry):
-    """Why a queued verdict comment is not one the controller may post, or "".
+_REVIEW_ENTRY_STATES = ("queued", "posting", "posted", "unknown", "refused")
+
+
+def _spawn_review_entry(rec):
+    """The record's verdict comment entry, {} without one. Anything st never
+    writes there reads as state "malformed" instead of raising in a pass."""
+    entry = rec.get("review_comment")
+    if not entry:
+        return {}
+    if not isinstance(entry, dict) or entry.get("state") not in _REVIEW_ENTRY_STATES:
+        return {"state": "malformed"}
+    return entry
+
+
+def _spawn_entry_time(value, now):
+    """A posting time as a float, or None for one st cannot have written.
+
+    NaN and a far future time never grow stale, so they count as malformed:
+    the entry would otherwise stay "posting" for ever."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    # False for NaN as well.
+    return value if 0 <= value <= now + REVIEW_COMMENT_STALE_S else None
+
+
+def _spawn_mark_review_entry(root, name, rec, entry, outcome, now=None):
+    """Replace the entry by its outcome. The caller holds the ledger lock.
+
+    The file name is the job: a record that names another job must not be
+    written over that job's record."""
+    from . import ephemeral as eph
+    kept = {key: entry[key] if isinstance(entry.get(key), str) else None
+            for key in ("verdict", "head")}
+    rec = dict(rec, name=name, review_comment={
+        **kept, **outcome, "at": time.time() if now is None else now})
+    eph.write(root, rec)
+    return rec
+
+
+def _spawn_review_entry_refusal(root, name, rec, entry):
+    """(why this queued entry may not be posted or "", the target bound at launch).
 
     A same-user job can write its own record, so without this the controller
     credential would post whatever body and target an entry names."""
+    from . import ephemeral as eph
+    if rec.get("name") != name:
+        return "the record names another job", None
     if rec.get("job") != "review":
-        return f"not a review job ({rec.get('job')!r})"
+        return f"not a review job ({rec.get('job')!r})", None
     if rec.get("forge") != "forgejo":
-        return f"not a Forgejo job ({rec.get('forge')!r})"
+        return f"not a Forgejo job ({rec.get('forge')!r})", None
     if entry.get("verdict") not in ("approve", "request-changes"):
-        return f"unknown verdict ({str(entry.get('verdict'))[:40]!r})"
-    return ""
+        return f"unknown verdict ({str(entry.get('verdict'))[:40]!r})", None
+    if (not isinstance(entry.get("head"), str) or not eph._SHA.fullmatch(entry["head"])
+            or not isinstance(entry.get("summary"), str)
+            or "at" in entry and _spawn_entry_time(entry["at"], time.time()) is None):
+        return "malformed entry", None
+    try:
+        target = eph.review_target(root, name)
+    except eph.Refused as error:
+        return str(error), None
+    for key, value in (("forge", rec.get("forge")), ("repo", rec.get("repo")),
+                       ("pr", rec.get("pr")), ("head", entry["head"])):
+        # True == 1 in Python, so the type is compared as well.
+        if type(value) is not type(target[key]) or value != target[key]:
+            return f"{key} is not the one bound at launch", None
+    return "", target
+
+
+#: Why a comment stays queued although its credential and target are good.
+REVIEW_COMMENT_CHANGED = ("forge verdict comment kept queued: its record changed while "
+                          "the comment was built")
+
+#: What the public body and its address come from. Other steps of the pass write
+#: other fields of the record meanwhile, and those must not hold a comment back.
+_REVIEW_BODY_FIELDS = ("name", "item", "job", "forge", "repo", "pr")
+
+
+def _spawn_review_entry_view(root, name):
+    """(record, entry, refusal, target) as the ledger has them now."""
+    from . import ephemeral as eph
+    rec = eph.read(root, name) or {}
+    entry = _spawn_review_entry(rec)
+    if entry.get("state") != "queued":
+        return rec, entry, "", None
+    return rec, entry, *_spawn_review_entry_refusal(root, name, rec, entry)
 
 
 def _spawn_post_review_entry(a, name, sender):
     """Post one queued verdict comment. Returns (state, note); state is
     posted, unknown, refused (not a review verdict the controller may post),
-    or None when the entry was no longer queued.
+    queued when the record changed under it (a later pass posts it), or None
+    when the entry was no longer queued.
 
-    The body is built here by _public_review_body from the job's queued report,
-    so it is the same text the job would have posted. A request that was sent
-    and not acknowledged is UNKNOWN and is never sent again: a retry could post
-    a second verdict."""
+    It goes only to the pull request bound at launch, never to one the record
+    names. The body is built here by _public_review_body from the job's queued
+    report, so it is the same text the job would have posted. A request that
+    was sent and not acknowledged is UNKNOWN and is never sent again: a retry
+    could post a second verdict."""
     from . import ephemeral as eph
+    # Outside the ledger lock, which every spawn and report takes: the redaction
+    # reads the tracker, and a slow tracker would stall all of them per comment.
+    rec, entry, refusal, target = _spawn_review_entry_view(a.root, name)
+    if entry.get("state") != "queued":
+        return None, ""
+    body, unbuilt = None, ""
+    if not refusal:
+        try:
+            # Before "posting": a body that cannot be built was never sent.
+            body = _public_review_body(rec, entry["verdict"], entry["head"], entry["summary"])
+        except Exception as error:  # noqa: BLE001 - a record field of the wrong type
+            unbuilt = f"malformed record ({type(error).__name__})"
+    built_from = [rec.get(key) for key in _REVIEW_BODY_FIELDS], entry, target
     with eph.lock(a.root):
-        rec = eph.read(a.root, name)
-        entry = (rec or {}).get("review_comment") or {}
+        # Only what is read here decides; the body above may be out of date.
+        rec, entry, refusal, target = _spawn_review_entry_view(a.root, name)
         if entry.get("state") != "queued":
             return None, ""
-        refusal = _spawn_review_entry_refusal(rec, entry)
+        if not refusal:
+            if built_from != ([rec.get(key) for key in _REVIEW_BODY_FIELDS], entry, target):
+                return "queued", REVIEW_COMMENT_CHANGED
+            refusal = unbuilt
         if refusal:
-            # The record is writable by the job's own user, so the controller
-            # credential posts only what a review job could have reported.
-            rec["review_comment"] = {"verdict": entry.get("verdict"), "head": entry.get("head"),
-                                     "state": "refused", "error": refusal, "at": time.time()}
-            eph.write(a.root, rec)
+            _spawn_mark_review_entry(a.root, name, rec, entry,
+                                     {"state": "refused", "error": refusal})
             return "refused", "forge verdict comment refused: " + refusal
         rec["review_comment"] = {**entry, "state": "posting", "at": time.time()}
         eph.write(a.root, rec)
-    body = _public_review_body(rec, entry["verdict"], entry["head"], entry["summary"])
     try:
         send = sender(rec)
-        result = send(f"repos/{rec['repo']}/issues/{int(rec['pr'])}/comments", {"body": body})
+        result = send(f"repos/{target['repo']}/issues/{target['pr']}/comments", {"body": body})
         comment_id = int(result["id"])
-        back = send(f"repos/{rec['repo']}/issues/comments/{comment_id}")
+        back = send(f"repos/{target['repo']}/issues/comments/{comment_id}")
         if back.get("body") != body:
             raise ValueError("verdict comment read back differs")
         url = str(result.get("html_url") or "")
@@ -5130,10 +5238,7 @@ def _spawn_post_review_entry(a, name, sender):
         outcome = {"state": "unknown", "error": type(error).__name__}
         note = "forge verdict comment acknowledgement UNKNOWN: " + type(error).__name__
     with eph.lock(a.root):
-        current = eph.read(a.root, name) or rec
-        current["review_comment"] = {"verdict": entry["verdict"], "head": entry["head"],
-                                     **outcome, "at": time.time()}
-        eph.write(a.root, current)
+        _spawn_mark_review_entry(a.root, name, eph.read(a.root, name) or rec, entry, outcome)
     return outcome["state"], note
 
 
@@ -5141,12 +5246,12 @@ def _spawn_controller_review_comment(a, cfg, name, verdict, head, summary, *, en
     """Post a verified mailbox verdict now, before any landing step reads the PR.
 
     Returns (state, note): posted, unknown, or queued when the credential
-    cannot be read; a queued entry is posted by a later pass, and the caller
-    runs no landing step on it."""
+    cannot be read or the record changed meanwhile; a queued entry is posted
+    by a later pass, and the caller runs no landing step on it."""
     _url, queued = _spawn_queue_review_comment(a.root, name, verdict, head, summary)
     if queued != REVIEW_COMMENT_QUEUED:
         from . import ephemeral as eph
-        entry = (eph.read(a.root, name) or {}).get("review_comment") or {}
+        entry = _spawn_review_entry(eph.read(a.root, name) or {})
         if (entry.get("state") == "posted" and entry.get("verdict") == verdict
                 and entry.get("head") == head):
             return "posted", f"forge verdict comment already posted {entry.get('url') or ''}".rstrip()
@@ -5158,6 +5263,47 @@ def _spawn_controller_review_comment(a, cfg, name, verdict, head, summary, *, en
     return state or "handed", note
 
 
+def _spawn_settle_review_entry(root, name, now):
+    """(state, record, note) of one job's entry; note is "" unless this call
+    marked an entry that no pass may send: malformed, or left by a stopped pass."""
+    from . import ephemeral as eph
+
+    def outcome(entry):
+        if entry.get("state") == "malformed":
+            return {"state": "refused", "error": "malformed entry"}
+        if entry.get("state") == "posting":
+            at = _spawn_entry_time(entry.get("at"), now)
+            # It may have been sent, so it is UNKNOWN and not refused.
+            if at is None:
+                return {"state": "unknown", "error": "malformed time"}
+            if now - at > REVIEW_COMMENT_STALE_S:
+                return {"state": "unknown", "error": "interrupted"}
+        return None
+
+    try:
+        rec = eph.read(root, name)
+    except eph._RECORD_ERRORS:
+        return None, {}, ""             # as eph.records(): not a readable record
+    if not isinstance(rec, dict):
+        return None, {}, ""
+    entry = _spawn_review_entry(rec)
+    if outcome(entry) is None:
+        return entry.get("state"), rec, ""
+    with eph.lock(root):
+        rec = eph.read(root, name) or {}
+        entry = _spawn_review_entry(rec)
+        marked = outcome(entry)         # a pass may have settled it meanwhile
+        if marked is None:
+            return entry.get("state"), rec, ""
+        rec = _spawn_mark_review_entry(root, name, rec, entry, marked, now)
+    return marked["state"], rec, {
+        "malformed entry": "forge verdict comment refused: malformed entry",
+        "malformed time": ("forge verdict comment acknowledgement UNKNOWN: the posting "
+                           "time is malformed; not sent again"),
+        "interrupted": ("forge verdict comment acknowledgement UNKNOWN: a pass stopped while "
+                        "posting; not sent again")}[marked["error"]]
+
+
 def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, now=None):
     """Post every queued Forgejo verdict comment with the controller's credential.
 
@@ -5166,29 +5312,23 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
     no landing step: an APPROVE posted here waits for a lead. A credential
     that cannot be read sends nothing, so the comment stays queued for the next
     pass. An entry a stopped pass left "posting" may have been sent, so it is
-    UNKNOWN and never sent again."""
+    UNKNOWN and never sent again. One bad entry never stops the others."""
     from . import ephemeral as eph
     if not getattr(cfg.ephemeral, "forge_review_token_ref", None):
         return []
     now = time.time() if now is None else now
-    problems, notes = [], []
-    for rec in eph.records(a.root):
-        entry = rec.get("review_comment") or {}
-        if entry.get("state") == "posting" and now - float(entry.get("at") or 0) > REVIEW_COMMENT_STALE_S:
-            with eph.lock(a.root):
-                current = eph.read(a.root, rec["name"]) or {}
-                stale = current.get("review_comment") or {}
-                if stale.get("state") != "posting" or stale.get("at") != entry.get("at"):
-                    continue
-                current["review_comment"] = {"verdict": stale.get("verdict"), "head": stale.get("head"),
-                                             "state": "unknown", "error": "interrupted", "at": now}
-                eph.write(a.root, current)
-            note = ("forge verdict comment acknowledgement UNKNOWN: a pass stopped while "
-                    "posting; not sent again")
-            problems.append(f"{rec['name']}: {note}")
-            notes.append((current, note))
-    pending = [r["name"] for r in eph.records(a.root)
-               if (r.get("review_comment") or {}).get("state") == "queued"]
+    problems, notes, pending = [], [], []
+    for name in sorted(eph.hot_names(a.root)):
+        try:
+            state, rec, note = _spawn_settle_review_entry(a.root, name, now)
+        except Exception as error:  # noqa: BLE001 - reported, the pass continues
+            problems.append(f"{name}: forge verdict comment entry not settled ({type(error).__name__})")
+            continue
+        if note:
+            problems.append(f"{name}: {note}")
+            notes.append((name, rec, note))
+        elif state == "queued":
+            pending.append(name)
     if pending:
         if request is not None:
             sender = lambda rec: request  # noqa: E731
@@ -5200,21 +5340,28 @@ def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, no
                 problems.append(problem)
                 pending = []
         for name in pending:
-            state, note = _spawn_post_review_entry(a, name, sender)
-            if state is None:
+            try:
+                state, note = _spawn_post_review_entry(a, name, sender)
+                if state is None:
+                    continue
+                if state != "posted":
+                    problems.append(f"{name}: {note}")
+                if state == "queued":
+                    continue            # not settled: the next pass notes the outcome
+                rec = eph.read(a.root, name) or {}
+            except Exception as error:  # noqa: BLE001 - reported, the pass continues
+                problems.append(f"{name}: forge verdict comment entry not settled "
+                                f"({type(error).__name__})")
                 continue
-            if state != "posted":
-                problems.append(f"{name}: {note}")
-            rec = eph.read(a.root, name) or {}
-            if (rec.get("review_comment") or {}).get("verdict") == "approve":
+            if state != "refused" and _spawn_review_entry(rec).get("verdict") == "approve":
                 note += "; " + REVIEW_COMMENT_QUEUED_APPROVE
-            notes.append((rec, note))
-    for rec, note in notes:
+            notes.append((name, rec, note))
+    for name, rec, note in notes:
         if rec.get("item"):
             try:
-                _spawn_item_comment(a, actor=rec["name"])(rec["item"], note)
+                _spawn_item_comment(a, actor=name)(rec["item"], note)
             except Exception as error:  # noqa: BLE001 - the forge outcome is on the record
-                problems.append(f"{rec['name']}: verdict comment note not on the item "
+                problems.append(f"{name}: verdict comment note not on the item "
                                 f"({type(error).__name__})")
     return problems
 
@@ -6681,7 +6828,8 @@ def _with_launcher_lock(spawn):
 #: Besides every --despite-*, the options a role admitted only by
 #: [ephemeral.spawn_roles] may not pass: each raises a budget or skips a check
 #: that before the setting only a lead could.
-_SETTING_ONLY_REFUSED = ("after_report", "max_context_k", "memory_max", "memory_swap_max")
+_SETTING_ONLY_REFUSED = ("after_report", "max_context_k", "memory_max", "memory_swap_max",
+                         "reclaim")
 #: Such a role queues behind P0, which stays the leads' way to jump the queue.
 SETTING_ONLY_PRIORITY_FLOOR = 1
 
@@ -7859,6 +8007,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # still holds the item below unless the caller names it explicitly.
         if fresh_task and comments is None and eph.recent_blocked_end(a.root, req.item, time.time()):
             comments = read_comments()
+        # A headless review is compared with pinned reviews at the PR's head
+        # now, so a review of an older head cannot block the new head's review.
+        # Read outside the ledger lock, and only when some review is pinned.
+        review_head_now = None
+        if (req.job == "review" and req.pr and not req.head
+                and eph.pinned_review_heads(a.root, req.item, req.repo, req.pr)):
+            review_head_now = _spawn_pin_review_head(vars(req))[0]
         _spawn_floor_reap(a, policy)
         with eph.lock(a.root):
             if ticket is not None and not eph.owns_claim(a.root, ticket):
@@ -7893,7 +8048,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     "nothing was launched or queued")
             if req.job == "review" and (dup := eph.review_holders(
                     a.root, req.item, req.repo, req.pr, req.head, ticket=own,
-                    superseded=retry_of)):
+                    superseded=retry_of, current_head=review_head_now)):
                 raise eph.Refused(
                     f"{req.item} already has a review of {req.repo}#{req.pr} at this head: "
                     f"{', '.join(dup)}; nothing was launched or queued")
@@ -7933,7 +8088,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                name=uid_launch[0]['principal'] if uid_launch else None,
                                recruiter_scope=recruiter_scope, ticket=ticket,
                                pressure="" if host_exempt else pressure.refusal,
-                               ahead=ahead, priority=a._launch_place["priority"])
+                               ahead=ahead, priority=a._launch_place["priority"],
+                               reclaim=preflight_overrides.get(eph.RECLAIM, ""))
             except eph.OverCap as over:
                 if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
                     # The free lane may exclude this priority but admit the
@@ -8291,6 +8447,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Attended jobs get their exact per-job allowlist (aegis-e579 B).
         # Git destinations already have a receipt if this step fails.
         eph.write_attended_settings(rec, unattended=unattended)
+        if policy.ssh_gates:
+            rec["ssh_gates"] = policy.ssh_gates
+        if not unattended and (gate := eph.write_claude_job_ssh(rec)):
+            rec["ssh_gate"] = str(gate)
         if rec.get("harness") == "codex":
             # The Codex spelling of the same allowlist, in the job's own
             # daemon home: without it every gh call waits on a prompt.
@@ -8353,6 +8513,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             tx=getattr(snapshot, "tx", None), mini=rec.get("mini"))
         with eph.lock(a.root):
             check_launch()
+            # Before the write: a refusal here must still find the record that
+            # admission wrote, or nothing ends the launch and it keeps its slot.
+            if req.job == "review" and rec.get("forge") == "forgejo":
+                eph.bind_review_target(a.root, rec)
             eph.write(a.root, rec)
             expected_launch = None
             if ticket is not None:
@@ -8408,11 +8572,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 return rc
         a._job_memory = req.memory_fields()
         a._bound_launch = rec if group else None
+        # Only a direct spawn reports its busy requeue as the one "queued"
+        # outcome; a ticket the drain launched keeps its "refused:" line.
+        a._admission_requeues = ticket is None and "terminal_scope" not in rec
         try:
             rc = _launch(a, card, panes, _runtime(a, panes))
         finally:
             a._bound_launch = None
             a._job_memory = None
+            a._admission_requeues = False
         started = rec.get("bound_haul", {}).get("started")
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
         from . import launch_health
@@ -8450,7 +8618,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # started and held the item out of recruitment for the 6h backoff.
             why = getattr(a, "_startup_failure", "") or "account admission busy"
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
-                                         why, unverified=False)
+                                         why, unverified=False, admission_busy=True)
         if rc == REFUSED:
             # Name the cause when the launcher recorded one: stderr is gone by
             # the time anyone reads the ledger (aegis-8et).
@@ -8535,7 +8703,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
 
 def _spawn_carried_overrides(ticket) -> str:
     """The admission overrides a queued launch carries, as the audit names them."""
-    parts = [f"--despite-{gate} {reason!r}"
+    from . import ephemeral as eph
+    # reclaim shares the overrides map but its flag is --reclaim, not
+    # --despite-reclaim: the audit must name a flag the operator can type.
+    parts = [f"--{gate} {reason!r}" if gate == eph.RECLAIM else f"--despite-{gate} {reason!r}"
              for gate, reason in sorted((ticket.get("preflight_overrides") or {}).items())]
     if ticket.get("despite_blocker"):
         parts.append(f"--despite-blocker {ticket['despite_blocker']!r}")
@@ -8679,7 +8850,7 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
 
 
 def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified,
-                          scope_unsettled=False, source_down=False):
+                          scope_unsettled=False, source_down=False, admission_busy=False):
     from . import ephemeral as eph
     panes = _panes(a)
     name = rec["name"]
@@ -8707,7 +8878,14 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
     eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session),
                  requeue=replacement, session_exists=panes.exists)
     a._ticket_requeued = True
-    print(f"  requeued {replacement['id']}: {req.job} on {req.item} ({why})")
+    if admission_busy and ticket is None:
+        # The one outcome of this spawn: queued, not refused. Its "retry"
+        # advice belongs to the queue now, not to the caller.
+        cause = str(why).split("; retry after the current launch")[0]
+        print(f"  queued {replacement['id']}: {req.job} on {req.item}, not launched yet ({cause}); "
+              "the queue launches it when admission frees. Do not spawn it again.")
+    else:
+        print(f"  requeued {replacement['id']}: {req.job} on {req.item} ({why})")
     if carried := _spawn_carried_overrides(replacement):
         print(f"  requeued {replacement['id']} keeps {carried}")
     eph.account_slot_released(a.root)
@@ -11240,7 +11418,8 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         reading = disk_mod.read(policy, a.root)
         disk_hold = reading.refusal()
         if _spawn_floor_reap(a, policy, reading):
-            disk_hold = disk_mod.read(policy, a.root).refusal()
+            reading = disk_mod.read(policy, a.root)
+            disk_hold = reading.refusal()
         r = eph.routing(policy)
         # A job launched seconds ago is not in the CPU reading yet. Wait for it, with
         # no lock held, so one low reading cannot admit the whole queue.
@@ -11260,6 +11439,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 harness_caps=r["harness_caps"], shares=r["shares"],
                 job_caps=r["job_caps"], priority_slots=r["priority_slots"],
                 disk_hold=disk_hold, host_hold=host_hold,
+                # From the same reading as disk_hold: a second read could see a
+                # different floor and admit a reclaim job the hold did not judge.
+                disk_reclaim=reading.state == disk_mod.LOW,
                 item_state=lambda i: states[i] if i in states else _spawn_item_state(a, i),
                 skip=skip, alert_ids=alert_readers,
                 age_limit_s=policy.queue_age_limit_hours * 3600)
@@ -11282,6 +11464,16 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                       file=sys.stderr)
             continue
         seen.add(ticket["id"])
+        if refusal := eph.root_grant_refusal(a.root, ticket):
+            # Refused here, before the replayed --allow-root reaches plan(): it
+            # would admit the ticket's requester, whoever wrote the ticket.
+            with eph.lock(a.root):
+                if eph.owns_claim(a.root, ticket):
+                    print(f"  queue: {eph.drop(a.root, ticket['id'], refusal, time.time())}",
+                          file=sys.stderr)
+            for dropped in eph.dropped(a.root, time.time()):
+                _spawn_queue_notice(a, dropped, f"dropped {dropped['id']}: {dropped['reason']}")
+            continue
         argv = ["--root", str(a.root), "agent", "spawn", "--ephemeral",
                 "--job", ticket["job"], "--item", ticket["item"]]
         for flag, key in (("--repo", "repo"), ("--pr", "pr"), ("--checkout", "checkout"),
@@ -11670,6 +11862,16 @@ def _spawn_floor_reap(a, policy, reading=None) -> list[str]:
     return _pressure_reap(a, policy)
 
 
+def _reclaim_waiting(eph, policy, root) -> bool:
+    """A queued --reclaim ticket could launch now and no reclaim job holds."""
+    queue = eph.tickets(root)
+    if eph.reclaim_holder(eph.records(root), queue):
+        return False
+    pool = eph.pool_state(root)
+    return not (pool["paused"] or pool["draining"]) and any(
+        eph.reclaims(t) for t in eph.route(queue, eph.live(root), **eph.routing(policy)))
+
+
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
     """Kick the queue drain when no disk, CPU, IO or memory limit holds it.
 
@@ -11680,6 +11882,14 @@ def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
     policy = eph.pooled(cfg.ephemeral, eph.pool_state(a.root))
     reading = disk_mod.read(policy, a.root)
     host = _host_verdict(cfg)
+    if (reading.state == disk_mod.LOW and not host.refusal
+            and _reclaim_waiting(eph, policy, a.root)):
+        # No job end may come while the disk is full, and the queued reclaim
+        # job is the one that can launch: drain for it now.
+        if dry_run:
+            return ["would kick the queue drain: a reclaim job may pass the disk floor"]
+        eph.kick_drain(a.root)
+        return ["queue drain kicked for a reclaim job: " + reading.line()]
     if reading.holds or host.refusal:
         # A drain leaves its own waiter; this replaces one that a reboot or an
         # upgrade ended.
@@ -12327,7 +12537,10 @@ def _launch_locked(a, card, panes, runtime, *, dry_run: bool = False,
         # Without a recorded cause the job
         # ended "launch refused (see the spawner's stderr)" and recruit re-picked it.
         a._admission_busy = True        # the queue drain stops here (see _spawn_drain)
-        return _launch_refused(a, str(exc))
+        # A job spawn requeues this launch and says so once. Printing "refused
+        # ... retry" as well read as two outcomes, and a lead's retry of a
+        # launch that was already queued ran the same review twice.
+        return _launch_refused(a, str(exc), quiet=getattr(a, '_admission_requeues', False))
 
 
 def _deliver_job_startup(a, card, panes, session) -> bool:
@@ -12543,6 +12756,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             panes.new_session(session, cwd=card.workspace)
     except RuntimeError as e:
         return _launch_refused(a, e)
+    from . import session_process
+    session_process.record(a.root, card.name, panes, session)
     if getattr(a, '_account_card', None) is not None:
         # The old TUI is gone and the target has not started. Per-card remote
         # daemons outlive pane replacement and must not keep spending the old
@@ -12573,6 +12788,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                 # Nothing has been typed yet, so no job can run twice.
                 print(f"  {exc}; retrying once in a fresh pane", file=sys.stderr)
                 panes.respawn(session, cwd=card.workspace)
+                session_process.record(a.root, card.name, panes, session)
                 mcp_limits.prepare_launch(a.root, card.name, panes, session)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         a._pane_scope_unsettled = isinstance(exc, mcp_limits.PaneScopeUnsettled)
@@ -20278,7 +20494,8 @@ def _runtime_roll_sweep(a, agents, panes, runtime, log):
         owner = min([cfg.host_name, *peers]) if cfg.host_name else None
     try:
         with fg.admission_lock(a.root, cfg.host_name, peers, owner=owner,
-                               local_required=True) as admission:
+                               local_required=True,
+                               holder=_admission_holder(cfg, "runtime roll")) as admission:
             if admission.unreachable:
                 log("runtime-roll: shared admission owner unreachable; deferred")
                 return []
@@ -24253,7 +24470,8 @@ def _tend_once(a, quiet: bool = False) -> int:
     admin_report = None
     if administrators:
         try:
-            with fg.admission_lock(a.root, None, {}, local_required=True):
+            with fg.admission_lock(a.root, None, {}, local_required=True,
+                                   holder=_admission_holder(cfg, "tend administrators")):
                 admin_report = tender.pass_over(administrators, dry_run=a.dry_run,
                                                 budget_agents=agents)
         except fg.AdmissionUnavailable as exc:
@@ -24272,6 +24490,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         with _held_admission(a, fg.admission_lock(
                 a.root, cfg.host_name, cfg.host_peers, owner=cfg.host_admission_owner,
                 hold_seconds=cfg.host_admission_hold_seconds,
+                holder=_admission_holder(cfg, "tend pass"),
                 **({"local_required": True} if cfg.accounts else {}))) as tend_admission:
             if cfg.host_peers:
                 if hasattr(a, '_account_governor'):

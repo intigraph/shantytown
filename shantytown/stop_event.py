@@ -1479,6 +1479,8 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     from .inbox_snapshot import observation
+    from .job_ssh import use_peer_path
+    use_peer_path()
     with observation(), declared_command("haul" if args and args[0] == "haul" else "stop_event"):
         return _main(args)
 

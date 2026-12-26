@@ -262,7 +262,9 @@ def test_actual_tend_wrapper_collects_peers_under_admission(tmp_path, monkeypatc
     result = cli._runtime_roll_sweep(
         SimpleNamespace(root=tmp_path), [Agent(name='worker', harness='claude')],
         SimpleNamespace(exists=lambda pane: True), object(), lambda text: None)
-    assert admission_calls == [(tmp_path, 'local', peers, dict(owner='owner', local_required=True))]
+    import os
+    assert admission_calls == [(tmp_path, 'local', peers, dict(
+        owner='owner', local_required=True, holder=f'local runtime roll (pid {os.getpid()})'))]
     assert collected == ([] if peer_state == 'owner-unreachable' else [peers])
     pending = cycle.Requests(tmp_path).pending()
     if peer_state == 'current':

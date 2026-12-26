@@ -22,8 +22,8 @@ else has the item, the job writes its result as a comment and changes nothing.
 A merge closed items whose own job had said that something was missing: the word was
 only in a comment, and what closes an item on a merge reads labels. With `part_label`
 set, `part` also adds that label. The comment of the same write says that st added
-it, and only such a label is st's to take off again. The item holds that fact and not
-the ledger, because the job that finishes the work may run on another host.
+it. A copied comment must not release a person's hold, so removal also requires
+the corresponding job record for this item.
 """
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ SETTLE_GRACE_S = 300
 #: Verdicts that say the work itself succeeded; every other ending is `part`.
 SUCCEEDED = ("done", "merged")
 _PR_REF = re.compile(r"https?://\S+/pulls?/\d+/?|[\w.-]+/[\w.-]+#\d+")
-_MARKER = re.compile(r"Written by st when task job \S+ ended \(\S+\)\.")     # marker()
+_MARKER = re.compile(r"Written by st when task job (\S+) ended \(\S+\)\.")     # marker()
 _HOLD_LABELS = {"hold", "do-not-merge"}
 _DECISION = re.compile(r"(^|[^a-z])(decision|signature)([^a-z]|$)")
 
@@ -250,26 +250,45 @@ def marker(rec) -> str:
     return f"Written by st when task job {rec['name']} ended ({rec['result']['verdict']})."
 
 
-def _label_line(verb, label):
-    return f"st {verb} the label {label}."
+def _label_line(verb, label, item):
+    return f"st {verb} the label {label} on item {item}."
 
 
-def own_label(row, label) -> bool:
-    """Whether the item carries `label` because st added it, by st's newest comment on it.
+def own_label(root, row, label) -> bool:
+    """Require the newest label note to match the original job's entire comment.
 
     A person who takes st's label off and sets it again by hand is not seen here."""
     from .ask_visibility import label_names
-    if not label or label not in label_names(row.get("labels")):
+    if not label or root is None or label not in label_names(row.get("labels")):
         return False
-    added, removed = _label_line("added", label), _label_line("removed", label)
-    for comment in reversed(row.get("comments") or ()):
-        lines = str(comment.get("text") or "").splitlines() if isinstance(comment, dict) else []
-        if lines and _MARKER.fullmatch(lines[-1]) and (added in lines or removed in lines):
-            return added in lines
+    comments = row.get("comments")
+    if not isinstance(comments, list):
+        return False
+    for comment in reversed(comments):
+        if not isinstance(comment, dict) or not isinstance(text := comment.get("text"), str) or not text.strip():
+            return False
+        # Never skip a damaged or foreign note and grant ownership from an older one.
+        if "st added the label" not in text and "st removed the label" not in text:
+            continue
+        match = _MARKER.fullmatch(text.splitlines()[-1])
+        if not match or not eph.name_fits(name := match[1], "task"):
+            return False
+        if "author" in comment and str(comment["author"]).rsplit("/", 1)[-1] != name:
+            return False
+        try:
+            job = eph.read(root, name)
+            if (not eph.record_is_job(job, "task") or job["name"] != name or job["item"] != row["id"]
+                    or job["result"]["cause"] != "report" or job["item_statement"]["outcome"] != PART):
+                return False
+            step = job["item_status"]["settle"]
+            return (step["state"] == "done" and step.get("label_comment") == text
+                    and text.splitlines()[-2:] == [_label_line("added", label, row["id"]), marker(job)])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, eph.Refused):
+            return False
     return False
 
 
-def decide(rec, row, *, heir="", busy=False, label=""):
+def decide(rec, row, *, root=None, heir="", busy=False, label=""):
     """The one write that settles this item, or None when there is nothing to write.
 
     `busy`: another task job works on it. `heir`: the one that takes the claim over.
@@ -286,7 +305,7 @@ def decide(rec, row, *, heir="", busy=False, label=""):
     # The job's own word only: an ending without one never said that work is missing.
     said_part = (rec["result"]["cause"] == "report"
                  and (rec.get("item_statement") or {}).get("outcome") == PART)
-    own = own_label(row, label)
+    own = own_label(root, row, label) if mine and outcome in (COMPLETES, WAITS) else False
     if outcome == UNMERGED:
         outcome, first = PART, missing
     if not mine:
@@ -322,9 +341,9 @@ def decide(rec, row, *, heir="", busy=False, label=""):
         fields.pop("status")
     note = ""
     if label and said_part and label not in label_names(row.get("labels")):
-        fields["add_labels"], note = [label], _label_line("added", label)
+        fields["add_labels"], note = [label], _label_line("added", label, rec["item"])
     elif own and outcome in (COMPLETES, WAITS):
-        fields["remove_labels"], note = [label], _label_line("removed", label)
+        fields["remove_labels"], note = [label], _label_line("removed", label, rec["item"])
     return dict(fields, comment=_comment(rec, first, ref, note), children=children)
 
 
@@ -470,7 +489,7 @@ def _landed(rec, row):
                for c in row.get("comments") or ())
 
 
-def _settle(root, rec, tracker):
+def _settle(root, rec, tracker, step):
     row = _read(tracker, rec["item"])
     if _landed(rec, row):
         # The comment commits with the change, so it proves an unanswered write.
@@ -480,10 +499,15 @@ def _settle(root, rec, tracker):
     # An unreadable optional setting must not strand the claim or change labels.
     settings, error = config.load_or_default(root)
     label = "" if error else settings.ephemeral.part_label
-    change = decide(rec, row, heir=_heir(others), busy=bool(others), label=label)
+    change = decide(rec, row, root=root, heir=_heir(others), busy=bool(others), label=label)
     if change is None:
         return "left", f"status {row['status']} kept"
     children, comment = change.pop("children", ()), change.pop("comment")
+    # Keep the proposed addition through a lost reply. Only a settled write
+    # counts, and a retry that writes something else replaces the proposal.
+    step.pop("label_comment", None)
+    if change.get("add_labels"):
+        step["label_comment"] = comment
     _write(tracker, rec["item"], row["revision"], change, comment, children)
     after = read_row(tracker, rec["item"])
     if comment and not _landed(rec, after) or after.get("assignee") == rec["name"]:
@@ -523,7 +547,7 @@ def attempt(root, name, tracker_of, *, acting=None, timeout=None, now=None, row=
                         tracker.timeout = min(timeout, tracker.timeout)
                     with acting(tracker, name) if acting else contextlib.nullcontext():
                         state, reason = (_claim(root, rec, tracker, step, row) if kind == "claim"
-                                         else _settle(root, rec, tracker))
+                                         else _settle(root, rec, tracker, step))
                 step.update(state=state, reason=reason)
                 step.pop("error", None)
             except Exception as error:  # noqa: BLE001 - kept, shown and retried
