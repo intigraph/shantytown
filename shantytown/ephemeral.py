@@ -713,12 +713,14 @@ def _skip_record(path, error):
     print(f"ledger: skipped {path.name!r} ({type(error).__name__})", file=sys.stderr)
 
 
-def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False,
+            unreadable: list | None = None) -> list[dict]:
     """Hot ledger records: every job not yet archived (aegis-wye3.2).
 
     History readers pass include_archive=True. `where(row)` then narrows the
     ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
-    files that can match are opened; hot records are always all returned."""
+    files that can match are opened; hot records are always all returned.
+    `unreadable`, when given, receives the name of each hot record left out."""
     out = []
     for p in record_files(ledger_dir(root)):
         try:
@@ -727,9 +729,14 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
                 out.append(rec)
             elif strict and not ended:
                 raise ValueError("invalid ledger record")
+            elif unreadable is not None:
+                unreadable.append(p.stem)
         except _RECORD_ERRORS as error:
             if strict:
                 raise
+            # A record that finished moving to the archive is not a damaged one.
+            if unreadable is not None and not isinstance(error, FileNotFoundError):
+                unreadable.append(p.stem)
             if ended:
                 _skip_record(p, error)
     if include_archive:
@@ -2150,8 +2157,10 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
     return sorted(out, key=lambda t: -(t.get("dropped_at") or 0))
 
 
-def kept_tickets(root) -> dict[str, tuple[str, dict]]:
-    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket)."""
+def kept_tickets(root, *, unreadable: list | None = None) -> dict[str, tuple[str, dict]]:
+    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket).
+
+    `unreadable`, when given, receives the name of each ticket file left out."""
     out = {}
     for where, place in (("queued", queue_dir(root)), ("cancelled", removed_dir(root)),
                          ("dropped", queue_dir(root) / "dropped")):
@@ -2159,18 +2168,23 @@ def kept_tickets(root) -> dict[str, tuple[str, dict]]:
             try:
                 ticket = json.loads(path.read_text())
                 out[ticket["id"]] = (where, ticket)
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                # A ticket that moved on while this was reading is not a damaged one.
+                if unreadable is not None and not isinstance(error, FileNotFoundError):
+                    unreadable.append(path.stem)
     return out
 
 
-def lost_launches(root, now: float) -> list[dict]:
+def lost_launches(root, now: float, *, jobs: list | None = None) -> list[dict]:
     """Launches of the last day that left a grant and nothing else.
 
     The grant names the job and its item but not the request, so nobody can tell
     what to queue again: these are UNKNOWN, to report and never to relaunch. A
     grant whose work went on is not one of them: the item then has a ticket, a
-    dropped or cancelled one, or a job from that launch or a later one."""
+    dropped or cancelled one, or a job from that launch or a later one.
+
+    `jobs`: the hot records, from a caller that has just read them. Reading them again
+    was most of the time that a stop took."""
     found = []
     try:
         with os.scandir(ledger_dir(root)) as entries:
@@ -2184,6 +2198,7 @@ def lost_launches(root, now: float) -> list[dict]:
             if not LAUNCH_GRACE_S < now - at <= DROPPED_VISIBLE_S or _path(root, name).exists():
                 continue
             item = json.loads(grant.read_text()).get("item")
+            item = item if isinstance(item, str) else None
         except FileNotFoundError:
             continue
         except (OSError, ValueError, AttributeError):
@@ -2197,13 +2212,20 @@ def lost_launches(root, now: float) -> list[dict]:
             kept.append(json.loads(p.read_text()))
         except (OSError, ValueError):
             continue
-    jobs = records(root, include_archive=True, where=lambda row: row.get("name") in
-                   {f["name"] for f in found})
+    from .ephemeral_archive import archived_records
+    names = {f["name"] for f in found}
+    jobs = [*(records(root) if jobs is None else jobs),
+            *archived_records(root, lambda row: row.get("name") in names)]
+    # Indexed once: hundreds of grants against thousands of jobs, at every stop.
+    job_names, last_start = {r.get("name") for r in jobs}, {}
+    for r in jobs:
+        for item in (r.get("item"), *r.get("bound_members", ())):
+            last_start[item] = max(last_start.get(item, 0), r.get("spawned_at") or 0)
+    ticketed = {item for t in kept for item in (t.get("item"), *t.get("bound_members", ()))}
     def carried(f):
         # The grant is written minutes after the reservation that dates the job.
-        return any(r["name"] == f["name"] or f["item"] in (r.get("item"), *r.get("bound_members", ()))
-                   and (r.get("spawned_at") or 0) >= f["at"] - LAUNCH_GRACE_S for r in jobs) or any(
-                       f["item"] in (t.get("item"), *t.get("bound_members", ())) for t in kept)
+        return (f["name"] in job_names or f["item"] in ticketed
+                or last_start.get(f["item"], float("-inf")) >= f["at"] - LAUNCH_GRACE_S)
     return [f for f in sorted(found, key=lambda f: f["at"]) if not carried(f)]
 
 
