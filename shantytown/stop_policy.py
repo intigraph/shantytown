@@ -1048,7 +1048,7 @@ def ephemeral_queued(root) -> int | None:
     try:
         from . import ephemeral as eph
         jobs = eph.records(root)
-        return sum(1 for t in eph.tickets(root, strict=True)
+        return sum(1 for t in eph.taking_slots(eph.tickets(root, strict=True))
                    if t.get("state", eph.QUEUED) == eph.QUEUED
                    or (t.get("state") == eph.CLAIMED and eph.claim_record(t, jobs) is None))
     except Exception as exc:  # noqa: BLE001 — UNKNOWN, named by describe()

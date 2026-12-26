@@ -7451,7 +7451,10 @@ def test_bound_haul_member_results(bound_store, monkeypatch):
 def test_bound_haul_queue_uses_first_member(bound_store, monkeypatch):
     root, _, launched, sd = bound_store
     assert _st(root, "--pool", "pause") == cli.OK
-    assert _bound_spawn(root, "--priority", "4") == cli.OK
+    assert _bound_spawn(root, "--priority", "4") == cli.REFUSED     # its first member is P0
+    assert not eph.tickets(root)
+    sd.calls.clear()
+    assert _bound_spawn(root) == cli.OK
     ticket, = eph.tickets(root)
     assert ticket["priority"] == 0 and ticket["max_context_k"] == 258
     assert eph.task_holders(root, "it-a") and eph.task_holders(root, "it-b")
