@@ -553,9 +553,22 @@ unreadable coverage refuses rather than returning a misleading empty match.
 
 The history Stop hook launches a detached, single-agent archive worker and returns
 without waiting for capture or scrub. Both inherited output pipes are disconnected
-from the harness. One nonblocking lock per agent prevents overlapping workers;
-an overlapping stop is coalesced into the active worker, and subsequent stops can
-capture later transcript growth. Completion and failure remain in `hook.log`;
+from the harness. Nonblocking locks prevent overlapping captures and overlapping
+scrubs of one agent. An overlapping stop leaves a mark, and the active worker then
+runs once more, for all stops that came in between. Workers of different agents
+capture at the same time but scrub one after another: each waits for `.scrub.lock` in
+the raw archive, which the kernel releases when its holder ends or is killed. Neither
+the stop nor any capture waits for it, so a stuck scrub does not stop the raw archive.
+
+The wait ends after 1800 seconds, or `ST_HISTORY_SCRUB_WAIT` seconds. The worker then
+writes one line to `hook.log` with the agent, `rc=1` and the time it waited, and the next
+stop tries again. Such lines for several agents mean that one scrub is stuck or that
+many full scrubs are queued, for example after a policy change. No shipped check reads
+these results: `st-history-timer-gate.py` reads only which agents have a line. A scrub
+started by hand does not take `.scrub.lock`; if it stops while it holds the lock of an
+agent's directory, that agent's next scrub waits for it and holds `.scrub.lock` meanwhile.
+
+Completion and failure remain in `hook.log`;
 worker diagnostics go to the private raw archive's `worker.log`. A successful
 launch is not archival acceptance. The worker retains the scrub residual check
 and never publishes raw history. `--worker` runs the same work in the foreground
@@ -610,16 +623,28 @@ credentials are absent: an unrecognized value pasted into dialogue can remain.
 A successful scrub proves only the named patterns and supported result types
 are absent. Off-host publication needs its own credential checks.
 
-When a transcript grows, only its new records are cleaned. The `.scrub-policy`
-file beside each derivative records the exact scrub policy, the source identity and
-sha256 digests of the bytes already processed; it holds no transcript text. The old
-output is reused only when the policy and both digests still match. A rewritten or
-shortened transcript, a policy change or a damaged record causes a full scrub of that
-file, and `--full` always does. The result is byte-identical to a full scrub. An
-incomplete last line gets the usual placeholder and is cleaned again on the next run.
-The residual check covers skipped files too: output whose digest matches an earlier
-passed check is not parsed again, and any other output is. The worker runs at lower
-CPU priority (`nice` 10). Writes are private and atomic. The corpus
+When a transcript grows, only its new records are cleaned and appended to the
+derivative. The `.scrub-policy` file beside each derivative records the exact scrub
+policy, the identity (device, inode, size and times) of the transcript and of the
+derivative, and sha256 digests of the bytes already processed; it holds no transcript
+text. A transcript with an unchanged identity is skipped without reading it. The old
+output of a changed transcript is reused only when the policy and both digests still
+match. A rewritten or shortened transcript, a policy change or a damaged record causes
+a full scrub of that file, and `--full` always does. The result is byte-identical to a
+full scrub. An incomplete last line gets the usual placeholder and is cleaned again on
+the next run, and an interrupted append is completed by the next run. A derivative with
+a second hard link, a public mode or a `.recaptured-` name is replaced, not appended to.
+The derivative is synced to the disk before its record is written. If its size still
+differs from the recorded one, it is rebuilt, unless it holds residual hits: those stay
+for the check below to report.
+
+The residual check covers skipped files too. A derivative that still has the recorded
+identity passed the check when it was written. Any other one, such as a refused
+relocation, is parsed once, and `.scrub-residual.json` in the same directory keeps its
+count until the file or the policy changes. If that file cannot be written, the run
+fails and still reports its hits. A refused relocation is refused before its
+transcript is read. The worker runs at lower CPU priority (`nice` 10). A full write
+replaces the file atomically, and all output is private. The corpus
 projector independently excludes tool results as a security boundary, and its
 version invalidates cached projections when that boundary changes.
 

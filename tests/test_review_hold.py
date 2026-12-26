@@ -150,3 +150,52 @@ def test_unreadable_labels_at_approve_keep_the_hold_and_say_unknown(tmp_path):
     _notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
     assert problem.startswith("hold release UNKNOWN") and "the hold stays" in problem
     assert review_hold.read_record(tmp_path, "o/n", 7) is not None
+
+
+def test_a_second_refusal_under_sts_own_hold_says_the_record_is_kept(tmp_path):
+    f = ReviewForge()
+    refuse(f, tmp_path)
+    first = review_hold.read_record(tmp_path, "o/n", 7)
+    notes, problem = refuse(f, tmp_path)
+    assert problem == "" and len(f.label_writes) == 1
+    assert not any("did not set" in n for n in notes)
+    assert any("already held" in n and f"record of the hold set earlier by review {JOB['name']}" in n
+               for n in notes)
+    assert review_hold.read_record(tmp_path, "o/n", 7) == first
+    # The kept record still lets the approve remove st's own hold.
+    _notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    assert problem == "" and labels(f) == []
+
+
+def test_a_hold_labelled_by_another_login_is_never_released(tmp_path):
+    f = ReviewForge()
+    refuse(f, tmp_path)
+    assert review_hold.read_record(tmp_path, "o/n", 7)["actor"] == "operator"
+    # Same event id st recorded, but the forge says another account made it.
+    f.events[-1]["actor"] = {"login": "someone-else"}
+    notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    assert problem == "" and labels(f) == ["hold"]
+    assert any("not st's to remove" in n for n in notes)
+    assert not any(kind == "remove" for kind, _ in f.label_writes)
+
+
+def test_a_labelling_by_another_login_records_no_claim(tmp_path):
+    f = ReviewForge()
+    f.login = "someone-else"  # the label event's actor differs from st's own login
+    real = f.gh
+    f.gh = lambda path: {"login": "operator"} if path == "user" else real(path)
+    notes, _ = refuse(f, tmp_path)
+    assert review_hold.read_record(tmp_path, "o/n", 7)["event"] is None
+    assert any("st will not remove this hold itself" in n for n in notes)
+    notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    assert problem == "" and labels(f) == ["hold"]
+
+
+def test_an_unreadable_own_login_at_approve_keeps_the_hold(tmp_path):
+    f = ReviewForge()
+    refuse(f, tmp_path)
+    real = f.gh
+    f.gh = lambda path: {} if path == "user" else real(path)
+    _notes, problem = cli._spawn_release_own_hold(tmp_path, JOB, HEAD, gh=f.gh, run=f.run)
+    assert problem.startswith("hold release UNKNOWN") and labels(f) == ["hold"]
+    assert review_hold.read_record(tmp_path, "o/n", 7) is not None

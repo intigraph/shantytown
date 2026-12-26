@@ -2552,6 +2552,60 @@ def test_a_review_on_a_forgejo_repo_uses_native_reads(store, monkeypatch, capsys
     assert "gh pr view" not in output
 
 
+def test_a_forgejo_review_launch_binds_its_verdict_target(
+        store, monkeypatch, tmp_path):
+    root, _panes, launched = store
+    checkout = _checkout_with_origin(tmp_path / "native", "git@forge.example:owner/repo.git")
+    subprocess.run(["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    info = dict(number=7, state='open',
+                head=dict(sha='a' * 40, ref='repair', repo={'full_name': 'owner/repo'}),
+                base=dict(ref='main', repo={'full_name': 'owner/repo'}))
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: info)
+    monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
+    assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "codex",
+               "--repo", "owner/repo", "--pr", "7") == cli.OK
+    (rec,) = eph.records(root)
+    path = eph.review_target_path(root, rec["name"])
+    assert json.loads(path.read_text()) == {"name": rec["name"], "forge": "forgejo",
+                                            "repo": "owner/repo", "pr": 7, "head": "a" * 40}
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert len(launched) == 1
+    # A job's own writes to its record do not move the target.
+    eph.write(root, {**rec, "pr": 8, "repo": "owner/other"})
+    assert eph.review_target(root, rec["name"])["pr"] == 7
+
+
+@pytest.mark.parametrize("cause", ["refused", "not a directory"])
+def test_a_forgejo_review_whose_target_cannot_be_bound_ends_its_launch(
+        store, monkeypatch, tmp_path, capsys, cause):
+    """The binding ran after the launch write. Its refusal then met a record
+    that was no longer the one admission compares, so nothing ended the launch
+    and it held its slot as LAUNCHING until the recovery pass."""
+    root, _panes, launched = store
+    checkout = _checkout_with_origin(tmp_path / "native", "git@forge.example:owner/repo.git")
+    subprocess.run(["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    info = dict(number=7, state='open',
+                head=dict(sha='a' * 40, ref='repair', repo={'full_name': 'owner/repo'}),
+                base=dict(ref='main', repo={'full_name': 'owner/repo'}))
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: info)
+    monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
+    if cause == "refused":
+        def refuse(*_args):
+            raise eph.Refused("unsafe ledger record")
+        monkeypatch.setattr(eph, "bind_review_target", refuse)
+    else:
+        eph.ledger_dir(root).mkdir(parents=True, exist_ok=True)
+        (eph.ledger_dir(root) / "review-targets").write_text("")
+    assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "codex",
+               "--repo", "owner/repo", "--pr", "7") == cli.REFUSED
+    (rec,) = eph.records(root)
+    assert rec["state"] == eph.DONE and rec["result"]["verdict"] == "failed"
+    assert launched == [] and eph.live(root) == [] and eph.free_slots(root) == 1
+    assert ("unsafe ledger record" if cause == "refused" else "not bound") in capsys.readouterr().err
+
+
 def test_a_review_on_a_github_repo_still_spawns_dry_run(store, monkeypatch, capsys, tmp_path):
     root, _panes, launched = store
     checkout = _checkout_with_origin(tmp_path / "n", "git@github.com:o/n.git")
@@ -4035,13 +4089,20 @@ def test_the_suite_starts_no_real_queue_drain(store, monkeypatch):
     assert eph.kick_drain(root) is True and started[0][-1] == '--drain'
 
 
-def test_queue_expiry_drops_even_without_pool_capacity(tmp_path):
+def test_queue_expiry_drops_as_lost_even_without_pool_capacity(tmp_path):
     t = _ticket(tmp_path, 'it-old', 0, NOW, '000000000001')
-    claimed, notes = eph.claim_next(tmp_path, cap=0, now=NOW + 86400,
-                                    item_state=lambda i: pytest.fail('expired first'))
+    late = NOW + eph.QUEUE_TTL_S
+    def drain(now):
+        return eph.claim_next(tmp_path, cap=0, now=now,
+                              item_state=lambda i: pytest.fail('no slot to claim'))
+    # A day in a full pool is waiting, not failure.
+    assert drain(NOW + 25 * 3600) == (None, []) and drain(late - 1) == (None, [])
+    assert eph.tickets(tmp_path) == [t]
+    claimed, notes = drain(late)
     assert claimed is None and eph.tickets(tmp_path) == []
-    assert 'queue age limit: waited 24h without launching' in notes[0]
-    assert eph.dropped(tmp_path, NOW + 86400)[0]['id'] == t['id']
+    assert 'queue age limit: waited 168h without launching' in notes[0]
+    lost, = eph.dropped(tmp_path, late)
+    assert lost['id'] == t['id'] and lost['lost'] is True
 
 
 def test_closed_item_ticket_with_despite_blocker_is_claimed_not_dropped(tmp_path):
@@ -4122,6 +4183,106 @@ def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeyp
     assert 'it-1' in recruit.claimed(root)
     assert 'it-1' not in recruit.cooling(root, NOW)
     assert 'account admission busy' in ticket['last_reason']
+
+
+def test_busy_direct_spawn_reports_one_outcome_queued_not_refused(store, monkeypatch, capsys):
+    # A direct spawn refused for busy admission was queued AND printed
+    # "refused ... retry after the current launch". The lead retried, and the
+    # queued ticket launched the same review a second time.
+    from shantytown import fleet_governor
+    root, _, _ = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
+
+    def busy(a, lock):
+        raise fleet_governor.AdmissionBusy(
+            'account admission authority desktop busy (held by desktop launch eph-task-x '
+            'for 4s); retry after the current launch')
+
+    monkeypatch.setattr(cli, '_launch', cli._launch_locked)
+    monkeypatch.setattr(cli, '_launch_admission_lock', lambda *args: None)
+    monkeypatch.setattr(cli, '_held_admission', busy)
+    capsys.readouterr()
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1') == cli.OK
+    out, err = capsys.readouterr()
+    ticket, = eph.tickets(root)
+    outcomes = [line for line in (out + err).splitlines()
+                if 'refused' in line or 'queued' in line]
+    assert outcomes == [f"  queued {ticket['id']}: task on it-1, not launched yet (account "
+                        "admission authority desktop busy (held by desktop launch eph-task-x "
+                        "for 4s)); the queue launches it when admission frees. "
+                        "Do not spawn it again."]
+    assert 'retry' not in out + err
+    # A ticket the drain launches is unchanged: its busy refusal still prints.
+    assert _st(root, '--drain') == cli.OK
+    out, err = capsys.readouterr()
+    assert "  refused: account admission authority desktop busy" in err
+    assert eph.tickets(root)[0]['id'] == ticket['id']
+
+
+def test_a_headless_review_matches_the_review_its_launch_pinned(tmp_path):
+    # Measured 2026-12-25: a headless review was requeued for busy admission
+    # while a retried headless review launched and pinned head h1. Compared
+    # exactly, None != h1, so the queued ticket launched a second review of h1.
+    live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head="h1",
+                head_pin="pinned from the open PR at launch", state=eph.LIVE)
+    _merge_ticket(tmp_path, "q-00000000000b", job="review", item="it-9", pr=9, head=None)
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, ticket="q-00000000000b",
+                              current_head="h1") == [f"{live['name']} (live)"]
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == [
+        f"{live['name']} (live)", "q-00000000000b (queued ticket)"]
+    # An explicit new head is still a new review of a pinned one.
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h2") == ["q-00000000000b (queued ticket)"]
+
+
+def test_a_headless_review_is_not_blocked_by_a_review_of_an_older_head(tmp_path):
+    # The PR moved from h1 to h2 while a review of h1 still ran. A headless
+    # request reviews h2, so the h1 review must not block it.
+    live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head="h1",
+                head_pin="pinned from the open PR at launch", state=eph.LIVE)
+    _merge_ticket(tmp_path, "q-00000000000c", job="review", item="it-9", pr=9, head="h1")
+    assert eph.pinned_review_heads(tmp_path, "it-9", "o/n", 9) == {"h1"}
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h2") == []
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h1") == [
+        f"{live['name']} (live)", "q-00000000000c (queued ticket)"]
+    # The PR's head unread: no pinned review can be proved current, so none blocks.
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None) == []
+    _merge_ticket(tmp_path, "q-00000000000d", job="review", item="it-9", pr=9, head=None)
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h2") == [
+        "q-00000000000d (queued ticket)"]
+
+
+def test_an_explicit_head_is_not_blocked_by_a_live_review_whose_pin_failed(tmp_path):
+    # A live review with no head pinned may be reviewing any head, so it does
+    # not prove that this explicit head is covered. A queued headless ticket
+    # does: it has not launched, and it reviews the PR's head when it does.
+    live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head=None, state=eph.LIVE)
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == []
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None) == [f"{live['name']} (live)"]
+    _merge_ticket(tmp_path, "q-00000000000e", job="review", item="it-9", pr=9, head=None)
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == ["q-00000000000e (queued ticket)"]
+
+
+@pytest.mark.parametrize("now, blocked", [("h2", False), ("h1", True)])
+def test_a_headless_review_spawn_reads_the_prs_head_before_coalescing(store, monkeypatch, now, blocked):
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
+    live = _rec(root, job="review", item="it-9", repo="o/n", pr=9, head="h1",
+                head_pin="pinned from the open PR at launch", state=eph.LIVE)
+    reads = []
+    monkeypatch.setattr(cli, '_spawn_pin_review_head',
+                        lambda rec: reads.append(rec['pr']) or (now, "pinned from the open PR at launch"))
+    rc = _st(root, '--ephemeral', '--job', 'review', '--repo', 'o/n', '--item', 'it-9',
+             '--pr', '9', '--priority', '1')
+    assert reads and reads[0] == 9
+    tickets = [t for t in eph.tickets(root) if t.get("job") == "review"]
+    held = [r["name"] for r in eph.live(root) if r.get("job") == "review"]
+    if blocked:
+        assert rc != cli.OK and tickets == [] and held == [live["name"]] and launched == []
+    else:
+        assert rc == cli.OK and (tickets or len(held) > 1 or launched)
 
 
 def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):

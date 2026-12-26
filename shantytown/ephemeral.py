@@ -713,12 +713,14 @@ def _skip_record(path, error):
     print(f"ledger: skipped {path.name!r} ({type(error).__name__})", file=sys.stderr)
 
 
-def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False,
+            unreadable: list | None = None) -> list[dict]:
     """Hot ledger records: every job not yet archived (aegis-wye3.2).
 
     History readers pass include_archive=True. `where(row)` then narrows the
     ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
-    files that can match are opened; hot records are always all returned."""
+    files that can match are opened; hot records are always all returned.
+    `unreadable`, when given, receives the name of each hot record left out."""
     out = []
     for p in record_files(ledger_dir(root)):
         try:
@@ -727,9 +729,14 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
                 out.append(rec)
             elif strict and not ended:
                 raise ValueError("invalid ledger record")
+            elif unreadable is not None:
+                unreadable.append(p.stem)
         except _RECORD_ERRORS as error:
             if strict:
                 raise
+            # A record that finished moving to the archive is not a damaged one.
+            if unreadable is not None and not isinstance(error, FileNotFoundError):
+                unreadable.append(p.stem)
             if ended:
                 _skip_record(p, error)
     if include_archive:
@@ -771,6 +778,46 @@ def slot_holders(jobs):
     never too low."""
     from .terminal_release import released
     return [r for r in jobs if not released(r)]
+
+
+def review_target_path(root, name: str) -> Path:
+    return ledger_dir(root) / "review-targets" / _path(root, name).name
+
+
+def bind_review_target(root, rec: dict) -> None:
+    """Write down which pull request this review job was launched on.
+
+    A job's own report rewrites its record, so a repo or PR read from there
+    could aim the controller's verdict comment at another pull request. Only
+    the launch writes this file. It is protected by its place, not by a
+    signature: a process of the same user can still change it.
+
+    An unusable directory is a refusal too: the launch ends a refused job, but
+    an OSError would leave it LAUNCHING until the recovery pass."""
+    try:
+        _write_record(root, review_target_path(root, rec["name"]),
+                      {"name": rec["name"], "forge": rec["forge"], "repo": rec["repo"],
+                       "pr": rec["pr"], "head": rec.get("head")})
+    except OSError as error:
+        raise Refused(f"the review target is not bound ({type(error).__name__})") from None
+
+
+def review_target(root, name: str) -> dict:
+    """The pull request the job was launched on. Refused without a whole one."""
+    try:
+        target = _read_record(root, review_target_path(root, name), trusted=True)
+    except FileNotFoundError:
+        raise Refused("no pull request was bound at launch") from None
+    except _RECORD_ERRORS as error:
+        raise Refused(f"the target bound at launch is unreadable ({type(error).__name__})") from None
+    if (not isinstance(target, dict) or target.get("name") != name
+            or not isinstance(target.get("forge"), str)
+            or not isinstance(target.get("repo"), str) or not _REPO.fullmatch(target["repo"])
+            or type(target.get("pr")) is not int or target["pr"] < 1):
+        raise Refused("the target bound at launch is malformed")
+    if not isinstance(target.get("head"), str) or not _SHA.fullmatch(target["head"]):
+        raise Refused("no head was bound at launch")
+    return target
 
 
 def unreserve(root, name: str) -> bool:
@@ -1224,19 +1271,52 @@ def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
     return held
 
 
+def _same_review(r, item, repo, pr) -> bool:
+    return (r.get("job") == "review" and r.get("item") == item and r.get("repo") == repo
+            and str(r.get("pr")) == str(pr))
+
+
+def pinned_review_heads(root, item: str, repo, pr) -> set[str]:
+    """Heads that live reviews and queued review tickets of this PR are pinned to.
+
+    Read without lock(): it only decides whether a headless request needs the
+    PR's current head before review_holders runs under the lock."""
+    return {r["head"] for r in [*live(root), *tickets(root)]
+            if _same_review(r, item, repo, pr) and r.get("head")}
+
+
 def review_holders(root, item: str, repo, pr, head, *, ticket: str | None = None,
-                   superseded: str | None = None) -> list[str]:
+                   superseded: str | None = None, current_head: str | None = None) -> list[str]:
     """Live review jobs and queued or claimed review tickets for the same
     (item, repo#pr, head) (aegis-1jtb, sattler 2026-11-28: five duplicate review
     tickets queued for one item within two minutes). A new head is a new review
-    and does not coalesce. Caller holds lock()."""
-    def same(r):
-        return (r.get("job") == "review" and r.get("item") == item and r.get("repo") == repo
-                and str(r.get("pr")) == str(pr) and (r.get("head") or None) == (head or None))
+    and does not coalesce. Caller holds lock().
+
+    A request without a head reviews whatever head the PR has at launch, and
+    the launch pins that head onto its record. So a headless request matches a
+    review pinned to `current_head`, the PR's head now: compared exactly, a
+    queued headless ticket and a live review pinned to the current head both
+    launched (two reviews of one PR head, measured 2026-12-25). It does not
+    match a review pinned to an older head, because after the PR moves that
+    review is not this one and the new head still needs its review. With the
+    current head unread, a headless request matches only headless reviews.
+
+    An explicit head matches a headless queued ticket, which will review the
+    PR's head when it launches, but not a headless live review: that launch
+    could not pin its head, so nothing shows it is reviewing this one."""
+    head = head or None
+
+    def same(r, queued):
+        theirs = r.get("head") or None
+        if head is None:
+            matches = theirs is None or (current_head is not None and theirs == current_head)
+        else:
+            matches = theirs == head or (queued and theirs is None)
+        return _same_review(r, item, repo, pr) and matches
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
-            if same(r) and r.get("name") != superseded]
+            if same(r, False) and r.get("name") != superseded]
     held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
-             if same(t) and t.get("id") != ticket]
+             if same(t, True) and t.get("id") != ticket]
     return held
 
 
@@ -1255,14 +1335,16 @@ def apply_holders(root, req: Request, *, ticket: str | None = None) -> list[str]
 
 
 def free_slots(root) -> int:
-    """Ephemeral slots free on this host: the cap minus live jobs. The plug
-    stop_policy.ephemeral_free_slots reads (aegis-c01c.1, Rule Zero)."""
+    """Slots free for ordinary work on this host. The plug
+    stop_policy.ephemeral_free_slots reads. Reserved slots are left out: an agent
+    told to fill one could only queue behind it."""
     from . import config
     cfg, _err = config.load_or_default(root)
     pool = pool_state(root)
     if pool["paused"] or pool["draining"]:
         return 0
-    return max(0, pooled(cfg.ephemeral, pool).max_agents - len(slot_holders(live(root))))
+    policy = pooled(cfg.ephemeral, pool)
+    return max(0, room(slot_holders(live(root)), policy.max_agents, policy.priority_slots))
 
 
 def is_ephemeral(root, name: str | None) -> bool:
@@ -1486,14 +1568,12 @@ def foreign_forge_line(job: str, repo: str, forge: str, pr: int | None = None,
 BALANCE_HARNESSES = ("claude", "codex")
 
 
-def harness_rooms(policy, live, queued):
-    """Count tickets as reservations so a burst cannot all pick the same slot."""
-    room = {h: harness_cap(policy, h) for h in BALANCE_HARNESSES}
-    for record in (*slot_holders(live), *queued):
-        harness = record.get("harness")
-        if harness in room:
-            room[harness] -= 1
-    return room
+def harness_rooms(policy, live, queued, job=None):
+    """Count tickets as reservations so a burst cannot all pick the same slot.
+    The room is for `job`; without one, for ordinary work."""
+    used = [*slot_holders(live), *queued]
+    return {h: room([r for r in used if r.get("harness") == h], harness_cap(policy, h),
+                    policy.priority_slots, job) for h in BALANCE_HARNESSES}
 
 
 def harness_profile(job):
@@ -1622,9 +1702,41 @@ def _slot(row) -> str:
     return row["name"]
 
 
+def urgent(job: dict | None) -> bool:
+    """Whether this ticket or job may use a reserved slot: P0, and nothing else.
+    A job from before records carried a priority counts as ordinary."""
+    return _priority(job or {}) <= 0
+
+
+def reserved_slots(cap: int, wanted: int) -> int:
+    """How many of `cap` slots take only P0. A small cap keeps one, and a cap of
+    one keeps none: a pool that ordinary work can never enter is not a pool."""
+    return max(0, min(wanted, 1 if cap < 4 else wanted, cap - 1))
+
+
+def room(running: list[dict], cap: int, wanted: int, job: dict | None = None) -> int:
+    """How many more jobs like `job` fit under one cap, the one rule for the pool,
+    a harness and a job type. Ordinary work may hold the cap less the reserved
+    slots; P0 may hold all of it, and what it holds counts as reserved first."""
+    free = cap - len(running)
+    if urgent(job):
+        return free
+    ordinary = sum(1 for r in running if not urgent(r))
+    return min(free, cap - reserved_slots(cap, wanted) - ordinary)
+
+
+def reserved_free(running: list[dict], cap: int, wanted: int) -> int:
+    """The free slots that only a P0 can take."""
+    return max(0, cap - len(running)) - max(0, room(running, cap, wanted))
+
+
 def cap_refusal(root, policy, harness: str | None = None, job: str | None = None,
-                ahead=()) -> str:
+                ahead=(), priority: int | None = None) -> str:
     """`ahead`: tickets that take a slot before this launch does (slots_ahead)."""
+    me, wanted = {"priority": priority}, policy.priority_slots
+    def kept(mine, limit):
+        # Without this the line reads "8/10 taken" and looks like a fault.
+        return (f", {n} more only for P0" if (n := reserved_free(mine, limit, wanted)) else "")
     cap = policy.max_agents
     if cap <= 0:
         return "ephemeral spawning is off ([ephemeral] max_agents = 0)"
@@ -1632,24 +1744,24 @@ def cap_refusal(root, policy, harness: str | None = None, job: str | None = None
         return (f"{harness} ephemeral spawning is off "
                 f"([ephemeral.max_agents_by_harness] {harness} = 0)")
     running = [*slot_holders(live(root)), *ahead]
-    if len(running) >= cap:
+    if room(running, cap, wanted, me) <= 0:
         names = ", ".join(map(_slot, running))
-        return (f"over cap: {len(running)}/{cap} ephemeral slot(s) taken ({names}); "
+        return (f"over cap: {len(running)}/{cap} ephemeral slot(s) taken{kept(running, cap)} ({names}); "
                 "stop one or raise [ephemeral] max_agents")
     if harness is not None:
         hcap = harness_cap(policy, harness)
         mine = [r for r in running if r.get("harness") == harness]
-        if len(mine) >= hcap:
+        if room(mine, hcap, wanted, me) <= 0:
             names = ", ".join(map(_slot, mine))
             return (f"over {harness} cap: {len(mine)}/{hcap} {harness} ephemeral agent(s) "
-                    f"live ({names}); stop one or raise "
+                    f"live{kept(mine, hcap)} ({names}); stop one or raise "
                     f"[ephemeral.max_agents_by_harness] {harness}")
     if (jcap := job_cap(policy, job)) is not None:
         mine = [r for r in running if r.get("job") == job]
-        if len(mine) >= jcap:
+        if room(mine, jcap, wanted, me) <= 0:
             names = ", ".join(map(_slot, mine))
-            return (f"over {job} concurrency: {len(mine)}/{jcap} {job} job(s) live "
-                    f"({names}); raise [ephemeral.limits.{job}] max_concurrent")
+            return (f"over {job} concurrency: {len(mine)}/{jcap} {job} job(s) live"
+                    f"{kept(mine, jcap)} ({names}); raise [ephemeral.limits.{job}] max_concurrent")
     return ""
 
 
@@ -1707,8 +1819,11 @@ def _job_deadline(now: float, seconds: int, ceiling: int = 360) -> float:
 
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
          role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None, ticket=None,
-         pressure="", ahead=()) -> dict:
+         pressure="", ahead=(), priority=None) -> dict:
     """Admit or refuse, and build the ledger record. Writes nothing.
+
+    `priority` decides which slots this launch may use. It passes only the caps:
+    pause, disk, host pressure and a harness that is off refuse a P0 as well.
 
     `ahead` are the tickets whose turn for a slot comes before this launch.
     `pressure` is host_admission's refusal, read by the caller for THIS launch."""
@@ -1752,7 +1867,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
             # Queue, never drop: the work is fine once someone signs in. Each
             # launch let through here spent ~30 s typing into the sign-in menu.
             raise OverCap(refusal)
-    if refusal := cap_refusal(root, policy, harness, req.job, ahead):
+    if refusal := cap_refusal(root, policy, harness, req.job, ahead, priority):
         over = policy.max_agents > 0 and not harness_off(policy, harness)
         raise (OverCap if over else Refused)(refusal)
     if getattr(policy, "foreground_signal", None):
@@ -1817,6 +1932,9 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "workspace": None, "worktree_of": None, "result": None,
         "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
     }
+    if priority is not None:
+        # The next launch reads it here to know which slots this job holds.
+        record["priority"] = priority
     if scope:
         record["terminal_scope"] = dict(scope)
     if req.job == "apply":
@@ -1876,7 +1994,9 @@ QUEUED, CLAIMED = "queued", "claimed"
 MAX_RECOVERIES = 1
 #: How long a dropped ticket stays on --list.
 DROPPED_VISIBLE_S = 24 * 3600
-QUEUE_TTL_S = 24 * 3600
+#: Default of [ephemeral] queue_age_limit_hours. It was one day: shorter than a weekend
+#: pause or a deep queue, so tickets that only waited for a slot were thrown away.
+QUEUE_TTL_S = 7 * 24 * 3600
 #: Priority a ticket sorts at when neither --priority nor the item gave one:
 #: after every real tracker priority (0 is the highest, bd's convention).
 UNRANKED = 99
@@ -1936,6 +2056,64 @@ def enqueue(root, ticket: dict) -> None:
     """Caller holds lock(): the cap check that found no slot and this write are
     one step, or a slot freed in between would sit idle behind a ticket."""
     _put(root, ticket)
+    record_root_grant(root, ticket)
+
+
+#: The ticket fields a root grant binds. The drain replays allow_root under the
+#: ticket's requester, so a ticket written by hand into the queue directory,
+#: naming the administrator as requester, launched a job with root. Only
+#: enqueue() writes a grant, and only after plan() refused everyone but the
+#: administrator; the drain launches allow_root only when the grant matches.
+_ROOT_GRANT_FIELDS = ("id", "job", "item", "requester", "allow_root")
+
+
+def _root_grant_path(root, tid: str) -> Path:
+    _ticket_path(root, tid)   # the same id check: no path outside the queue
+    return queue_dir(root) / "root-grants" / f"{tid}.json"
+
+
+def record_root_grant(root, ticket: dict) -> None:
+    """Caller holds lock() and has just queued `ticket` for a launch it admitted."""
+    path = _root_grant_path(root, ticket["id"])
+    if not ticket.get("allow_root"):
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({k: ticket.get(k) for k in _ROOT_GRANT_FIELDS},
+                              indent=2, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def root_grant_refusal(root, ticket: dict) -> str | None:
+    """Why the drain must not launch this ticket's allow_root, or None.
+
+    The grant is a second file the controller writes when it queues the
+    ticket; nothing that writes only the ticket can supply it. Both live under
+    the ledger, so this is not a wall against a writer of the whole ledger: the
+    wall is still a job user without passwordless root."""
+    if not ticket.get("allow_root"):
+        return None
+    tid = ticket.get("id")
+    lead = (f"{tid} carries --allow-root, but the controller has no record that the "
+            "administrator queued it with root")
+    try:
+        grant = json.loads(_root_grant_path(root, tid).read_text())
+    except FileNotFoundError:
+        return lead + "; not launched (spawn it again with --allow-root to give it root)"
+    except (OSError, ValueError, Refused) as error:
+        return lead + f" (grant unreadable: {type(error).__name__}); not launched"
+    if not isinstance(grant, dict) or any(grant.get(k) != ticket.get(k)
+                                          for k in _ROOT_GRANT_FIELDS):
+        return lead + " (the ticket differs from its grant); not launched"
+    return None
+
+
+def _forget_root_grant(root, tid: str) -> None:
+    try:
+        _root_grant_path(root, tid).unlink(missing_ok=True)
+    except (OSError, Refused):
+        pass
 
 
 def _priority(t: dict) -> int:
@@ -1997,6 +2175,8 @@ def settle(root, tid: str) -> None:
         _ticket_path(root, tid).unlink()
     except FileNotFoundError:
         pass
+    # A requeue of the launch goes through enqueue(), which grants again.
+    _forget_root_grant(root, tid)
 
 
 def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
@@ -2122,6 +2302,7 @@ def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
                                    **({"lost": True} if lost else {})),
                               indent=2, sort_keys=True))
     _ticket_path(root, tid).unlink()
+    _forget_root_grant(root, tid)
     line = f"dropped {tid} ({t['job']} on {t['item']}): {reason}"
     from . import investigate_alert as alerts
     if alerts.alert_ticket(t):
@@ -2150,8 +2331,10 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
     return sorted(out, key=lambda t: -(t.get("dropped_at") or 0))
 
 
-def kept_tickets(root) -> dict[str, tuple[str, dict]]:
-    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket)."""
+def kept_tickets(root, *, unreadable: list | None = None) -> dict[str, tuple[str, dict]]:
+    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket).
+
+    `unreadable`, when given, receives the name of each ticket file left out."""
     out = {}
     for where, place in (("queued", queue_dir(root)), ("cancelled", removed_dir(root)),
                          ("dropped", queue_dir(root) / "dropped")):
@@ -2159,18 +2342,23 @@ def kept_tickets(root) -> dict[str, tuple[str, dict]]:
             try:
                 ticket = json.loads(path.read_text())
                 out[ticket["id"]] = (where, ticket)
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                # A ticket that moved on while this was reading is not a damaged one.
+                if unreadable is not None and not isinstance(error, FileNotFoundError):
+                    unreadable.append(path.stem)
     return out
 
 
-def lost_launches(root, now: float) -> list[dict]:
+def lost_launches(root, now: float, *, jobs: list | None = None) -> list[dict]:
     """Launches of the last day that left a grant and nothing else.
 
     The grant names the job and its item but not the request, so nobody can tell
     what to queue again: these are UNKNOWN, to report and never to relaunch. A
     grant whose work went on is not one of them: the item then has a ticket, a
-    dropped or cancelled one, or a job from that launch or a later one."""
+    dropped or cancelled one, or a job from that launch or a later one.
+
+    `jobs`: the hot records, from a caller that has just read them. Reading them again
+    was most of the time that a stop took."""
     found = []
     try:
         with os.scandir(ledger_dir(root)) as entries:
@@ -2184,6 +2372,7 @@ def lost_launches(root, now: float) -> list[dict]:
             if not LAUNCH_GRACE_S < now - at <= DROPPED_VISIBLE_S or _path(root, name).exists():
                 continue
             item = json.loads(grant.read_text()).get("item")
+            item = item if isinstance(item, str) else None
         except FileNotFoundError:
             continue
         except (OSError, ValueError, AttributeError):
@@ -2197,13 +2386,20 @@ def lost_launches(root, now: float) -> list[dict]:
             kept.append(json.loads(p.read_text()))
         except (OSError, ValueError):
             continue
-    jobs = records(root, include_archive=True, where=lambda row: row.get("name") in
-                   {f["name"] for f in found})
+    from .ephemeral_archive import archived_records
+    names = {f["name"] for f in found}
+    jobs = [*(records(root) if jobs is None else jobs),
+            *archived_records(root, lambda row: row.get("name") in names)]
+    # Indexed once: hundreds of grants against thousands of jobs, at every stop.
+    job_names, last_start = {r.get("name") for r in jobs}, {}
+    for r in jobs:
+        for item in (r.get("item"), *r.get("bound_members", ())):
+            last_start[item] = max(last_start.get(item, 0), r.get("spawned_at") or 0)
+    ticketed = {item for t in kept for item in (t.get("item"), *t.get("bound_members", ()))}
     def carried(f):
         # The grant is written minutes after the reservation that dates the job.
-        return any(r["name"] == f["name"] or f["item"] in (r.get("item"), *r.get("bound_members", ()))
-                   and (r.get("spawned_at") or 0) >= f["at"] - LAUNCH_GRACE_S for r in jobs) or any(
-                       f["item"] in (t.get("item"), *t.get("bound_members", ())) for t in kept)
+        return (f["name"] in job_names or f["item"] in ticketed
+                or last_start.get(f["item"], float("-inf")) >= f["at"] - LAUNCH_GRACE_S)
     return [f for f in sorted(found, key=lambda f: f["at"]) if not carried(f)]
 
 
@@ -2359,24 +2555,27 @@ def automatic_task(ticket):
 
 
 def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
-          shares: dict, job_caps: dict | None = None) -> list[dict]:
+          shares: dict, job_caps: dict | None = None, priority_slots: int = 0) -> list[dict]:
     """Queued tickets that could launch NOW, best first. Pure: the caller reads
-    the queue and the live jobs. Automatic tasks can use either enabled lane."""
+    the queue and the live jobs. Automatic tasks can use either enabled lane.
+    With only reserved slots free, that is the P0 tickets (room)."""
     running = slot_holders(running)
     if cap <= 0 or len(running) >= cap:
         return []
-    by_harness = {}
+    by_harness, by_job = {}, {}
     for r in running:
-        by_harness[r.get("harness")] = by_harness.get(r.get("harness"), 0) + 1
-    by_job = {}
-    for r in running:
-        by_job[r.get("job")] = by_job.get(r.get("job"), 0) + 1
+        by_harness.setdefault(r.get("harness"), []).append(r)
+        by_job.setdefault(r.get("job"), []).append(r)
     job_caps = job_caps or {}
     deficit = track_deficits(running, shares)
-    ready = [t for t in ts if t.get("state") == QUEUED
-             and any(by_harness.get(h, 0) < harness_caps.get(h, cap)
+    def fits(t, held, limit):
+        return room(held, limit, priority_slots, t) > 0
+    ready = [t for t in ts if t.get("state") == QUEUED and fits(t, running, cap)
+             and any(fits(t, by_harness.get(h, []), harness_caps.get(h, cap))
                      for h in (BALANCE_HARNESSES if automatic_task(t) else (t.get("harness"),)))
-             and by_job.get(t.get("job"), 0) < job_caps.get(t.get("job"), cap)]
+             # Only a cap of its own: the pool's cap was checked above, on every job.
+             and (t.get("job") not in job_caps
+                  or fits(t, by_job.get(t.get("job"), []), job_caps[t.get("job")]))]
     return sorted(ready, key=lambda t: (_priority(t), -deficit.get(track_of(t), 0.0),
                                         *_order(t)))
 
@@ -2390,8 +2589,9 @@ def drain_plan(ts: list[dict], running: list[dict], **routing) -> list[dict]:
         ts.remove(ticket)
         if automatic_task(ticket):
             lane = ticket["harness"]
-            used = sum(r.get("harness") == lane for r in running)
-            if used >= routing["harness_caps"].get(lane, routing["cap"]):
+            used = [r for r in slot_holders(running) if r.get("harness") == lane]
+            if room(used, routing["harness_caps"].get(lane, routing["cap"]),
+                    routing.get("priority_slots", 0), ticket) <= 0:
                 ticket = dict(ticket, harness=next(h for h in BALANCE_HARNESSES if h != lane))
         out.append(ticket)
         running.append(ticket)
@@ -2401,12 +2601,26 @@ def drain_plan(ts: list[dict], running: list[dict], **routing) -> list[dict]:
 def routing(policy) -> dict:
     """route()'s keyword arguments from [ephemeral]. An unset harness cap is
     absent here and route() gives it the host cap."""
-    return {"cap": policy.max_agents,
+    return {"cap": policy.max_agents, "priority_slots": policy.priority_slots,
             "harness_caps": dict(getattr(policy, "max_agents_by_harness", {}) or {}),
             "shares": dict(getattr(policy, "track_shares", {}) or {}),
             "job_caps": {job: b["max_concurrent"]
                          for job, b in (getattr(policy, "limits", {}) or {}).items()
                          if isinstance(b, dict) and b.get("max_concurrent") is not None}}
+
+
+def _waits_since(t: dict) -> float:
+    return t.get("capacity_ready_at", t["enqueued_at"])
+
+
+def _credit_hold(root, since: float, now: float) -> None:
+    """Take the pause or drain that began at `since` out of each ticket's age.
+    Caller holds lock()."""
+    from .investigate_alert import alert_ticket
+    for t in tickets(root):
+        held = now - max(since, _waits_since(t))
+        if held > 0 and not alert_ticket(t):
+            _put(root, dict(t, held_s=t.get("held_s", 0) + held))
 
 
 def release_usage_holds(queue, jobs, now):
@@ -2441,9 +2655,9 @@ def release_usage_holds(queue, jobs, now):
 def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                pid: int | None = None, pid_alive: Callable[[int], bool] = _pid_alive,
                harness_caps: dict | None = None, shares: dict | None = None,
-               job_caps: dict | None = None,
+               job_caps: dict | None = None, priority_slots: int = 0,
                disk_hold: str = "", host_hold: str = "", skip=(),
-               alert_ids=None) -> tuple[dict | None, list[str]]:
+               alert_ids=None, age_limit_s: float = QUEUE_TTL_S) -> tuple[dict | None, list[str]]:
     """Recover interrupted claims, then claim the best routed ticket (priority,
     track share, rank, age; within its harness's capacity) whose item is open, if
     a slot is free. The claim reserves that slot: a slot another live claim holds
@@ -2495,20 +2709,22 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             else:
                 release(root, t["id"], recovered=True)
                 lines.append(f"{t['id']}: claimer gone before launch; back in the queue")
-    for t in tickets(root):
-        # Alert tickets age from their last passing recheck, not from enqueue:
-        # the spawn drain sweeps them (investigate_alert.stale_reason).
-        if not selected(t) or alert_ids is not None:
-            continue
-        if t.get("state") == QUEUED and now - t.get("capacity_ready_at", t["enqueued_at"]) >= QUEUE_TTL_S:
-            lines.append(drop(root, t["id"], f"queue age limit: waited {QUEUE_TTL_S // 3600}h "
-                              "without launching", now))
     pool = pool_state(root)
     if pool["paused"] or pool["draining"]:
         return None, lines + [pool_refusal(pool) + "; nothing launched"]
     if disk_hold:
         # Claiming would only bounce off plan()'s disk gate and requeue.
         return None, lines + [disk_hold + "; nothing launched"]
+    # Only past the holds above: while one is on, a ticket's wait says nothing about it.
+    for t in tickets(root):
+        # Alert tickets age from their last passing recheck, not from enqueue:
+        # the spawn drain sweeps them (investigate_alert.stale_reason).
+        if not age_limit_s or not selected(t) or alert_ids is not None:
+            continue
+        if t.get("state") == QUEUED and now - _waits_since(t) - t.get("held_s", 0) >= age_limit_s:
+            # Lost, not ended: nothing starts this work again, so the item must hear it.
+            lines.append(drop(root, t["id"], f"queue age limit: waited {age_limit_s / 3600:g}h "
+                              "without launching", now, lost=True))
     # Disabling alerts must also hold existing claims and queued tickets.
     queue = [t for t in tickets(root) if selected(t)]
     for ticket in release_usage_holds(queue, jobs, now):
@@ -2517,7 +2733,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     from . import host_admission
     running = live_jobs(jobs)
     routes = dict(cap=cap, harness_caps=harness_caps or {}, shares=shares or {},
-                  job_caps=job_caps or {})
+                  job_caps=job_caps or {}, priority_slots=priority_slots)
     reserved = starting(root, jobs, now, pid_alive=pid_alive)
     candidates = route(queue, running, **routes)
     for t in candidates:
@@ -2666,6 +2882,7 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
                    + ("  OVERDUE" if t.get("overdue_reported_at") else "")
                    + ("  read-only" if t.get("read_only") else "")
                    + ("  hold" if t.get("hold") else "")
+                   + (f"  {why}" if (why := raised_text(t)) else "")
                    + (f"  ROOT allowed: {t['allow_root']}" if t.get("allow_root") else "")
                    + (f"  {t.get('limit')}/{t.get('tags')} at {(t.get('head') or '?')[:12]}"
                       if t["job"] == "apply" else ""))
@@ -2681,6 +2898,7 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
 # administrator's runtime override, written under lock():
 #   size     : replaces max_agents (config's 0 still means off: a runtime file
 #              must not switch on what the host's config turned off).
+#   priority_slots : replaces the config's count of slots only P0 may use.
 #   paused   : nothing launches; fresh spawns still QUEUE, so no work is lost.
 #   draining : nothing launches and fresh spawns are REFUSED; live jobs finish
 #              and queued tickets are held. For emptying the pool (maintenance).
@@ -2705,9 +2923,13 @@ def _pool_file_state(root) -> dict:
         return out
     size = raw.get("size")
     out["size"] = size if isinstance(size, int) and not isinstance(size, bool) and size >= 1 else None
+    slots = raw.get("priority_slots")
+    if isinstance(slots, int) and not isinstance(slots, bool) and slots >= 0:
+        out["priority_slots"] = slots
     out["paused"] = raw.get("paused") is True
     out["draining"] = raw.get("draining") is True
-    out.update({k: raw[k] for k in ("by", "at", "size_by", "size_at") if k in raw})
+    out.update({k: raw[k] for k in ("by", "at", "size_by", "size_at",
+                                      "priority_slots_by", "priority_slots_at") if k in raw})
     return out
 
 
@@ -2720,11 +2942,17 @@ def _with_halt(root, out: dict) -> dict:
 
 
 def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
-    """Caller holds lock(). `size=None` returns the pool to the config's cap."""
-    state = {**_pool_file_state(root), **changes}
-    if "size" in changes:
-        state.update(size_by=actor or "operator", size_at=now)
+    """Caller holds lock(). None for `size` or `priority_slots` returns that one
+    to the config's value."""
+    before = _pool_file_state(root)
+    state = {**before, **changes}
+    for key in ("size", "priority_slots"):
+        if key in changes:
+            state.update({key + "_by": actor or "operator", key + "_at": now})
     if "paused" in changes or "draining" in changes:
+        # `at` moves on each change, so a pause that turns into a drain is credited in two parts.
+        if (before["paused"] or before["draining"]) and isinstance(before.get("at"), (int, float)):
+            _credit_hold(root, before["at"], now)
         state.update(by=actor or "operator", at=now)
     p = pool_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -2735,12 +2963,73 @@ def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
 
 
 def pooled(policy, pool: dict):
-    """The policy with the administrator's runtime size applied."""
+    """The policy with the administrator's runtime size and priority slots applied."""
+    changes = {key: pool[name] for key, name in (("max_agents", "size"),
+                                                 ("priority_slots", "priority_slots"))
+               if pool.get(name) is not None}
     # A persisted pool resize may predate offload registration.
-    if getattr(policy, "foreground_signal", None) or pool.get("size") is None or policy.max_agents <= 0:
+    if not changes or getattr(policy, "foreground_signal", None) or policy.max_agents <= 0:
         return policy
     import dataclasses
-    return dataclasses.replace(policy, max_agents=pool["size"])
+    return dataclasses.replace(policy, **changes)
+
+
+def raised_text(job: dict) -> str:
+    """Who put this above its item's priority, or "". A P0 that nobody has to
+    answer for soon makes every job a P0, and the reserved slots worth nothing."""
+    raised = job.get("raised")
+    if not raised:
+        return ""
+    level = "?" if raised.get("from") is None else raised["from"]
+    return (f"P{job.get('priority')} raised by {raised.get('by')}, item is P{level}"
+            + (f": {raised['reason']}" if raised.get("reason") else ""))
+
+
+#: The window of the priority figures on --list, --pool status and the exporter.
+PRIORITY_WINDOW_S = 24 * 3600
+
+
+def priority_use(root, policy, now: float) -> dict:
+    """The reserved slots, and what P0 work met in the last day: the longest wait
+    for a slot, of started jobs and of tickets that still wait, and the raises
+    to P0. Hot records only: a job stays hot for a day after it ends."""
+    jobs, queued = records(root), tickets(root)
+    holders, cap = slot_holders(live_jobs(jobs)), policy.max_agents
+    since = now - PRIORITY_WINDOW_S
+    waits = [(r["spawned_at"] - r["queued_since"], r["item"], False) for r in jobs
+             if urgent(r) and r.get("queued_since") and (r.get("spawned_at") or 0) >= since]
+    # A ticket whose launch has its record already waits no longer.
+    started = {r["ticket"] for r in live_jobs(jobs) if r.get("ticket")}
+    waits += [(now - _waits_since(t), t["item"], True) for t in queued
+              if urgent(t) and t["id"] not in started and now > _waits_since(t)]
+    # A ticket, its job and a retry carry one raise: count it once.
+    raises = {(r["raised"].get("at"), r["raised"].get("by"), r["item"])
+              for r in (*jobs, *queued)
+              if urgent(r) and r.get("raised") and (r["raised"].get("at") or 0) >= since}
+    by = {}
+    for _at, who, _item in raises:
+        by[who] = by.get(who, 0) + 1
+    return {"slots": reserved_slots(cap, policy.priority_slots),
+            "free": reserved_free(holders, cap, policy.priority_slots),
+            "longest": max(waits, default=None), "raised": by}
+
+
+def priority_lines(root, policy, now: float) -> list[str]:
+    """One line for --list and --pool status; none while no slot is reserved."""
+    if policy.priority_slots <= 0 or policy.max_agents <= 0:
+        return []
+    use = priority_use(root, policy, now)
+    line = f"priority slots: {use['slots']} only for P0, {use['free']} free"
+    if use["longest"] is None:
+        line += "; no P0 waited in 24h"
+    else:
+        wait, item, waiting = use["longest"]
+        line += (f"; longest P0 wait in 24h {int(wait // 60)}m{int(wait % 60):02d}s ({item}"
+                 + (", still waiting)" if waiting else ")"))
+    line += f"; {sum(use['raised'].values())} raised to P0 in 24h"
+    if use["raised"]:
+        line += " (" + ", ".join(f"{who} {n}" for who, n in sorted(use["raised"].items())) + ")"
+    return [line]
 
 
 def pool_refusal(pool: dict) -> str:
@@ -2774,6 +3063,7 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
         lines[0] += "; drained (no live jobs)"
     if reason := pool_refusal(pool):
         lines.append(reason)
+    lines += priority_lines(root, pooled(policy, pool), now)
     caps = routing(policy)
     if caps["harness_caps"]:
         lines.append("per harness: " + ", ".join(
@@ -3002,6 +3292,13 @@ _probe_sudo = probe_sudo   # the test suite replaces this one: it never runs sud
 HOST_ROOT_TTL_S = {"passwordless": 24 * 3600, "password": 24 * 3600, "unknown": 3600}
 
 
+def _finite_time(value) -> bool:
+    # json reads NaN and Infinity, and bool is an int: each crashed the age
+    # shown by `--list` (int(nan)) or read as a time nobody recorded.
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
 def read_host_root(root) -> dict | None:
     """This host's recorded answer, or None. Runs nothing, so a job may call it."""
     from .host_identity import physical_hostname
@@ -3011,7 +3308,7 @@ def read_host_root(root) -> dict | None:
     except (OSError, ValueError):
         return None
     if (not isinstance(state, dict) or state.get("sudo") not in HOST_ROOT_TTL_S
-            or not isinstance(state.get("probed_at"), (int, float))
+            or not _finite_time(state.get("probed_at"))
             or state.get("host") != host):
         return None
     return state
@@ -3777,7 +4074,11 @@ def make_job_tmpdir(rec: dict) -> None:
     path = job_tmpdir(rec)
     if path is None:
         return
-    parent = os.open(JOB_TMP_PARENT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    # The fixed parent's real path: on macOS /tmp is a symlink to private/tmp, and
+    # O_NOFOLLOW on it failed every call there, so no job got its private temp dir
+    # and remove_job_tmpdir kept every one. The stj-* leaf is still never followed.
+    parent = os.open(os.path.realpath(JOB_TMP_PARENT),
+                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # Shared /tmp collisions must refuse rather than repair permissions.
         try:
@@ -4652,6 +4953,10 @@ def _bounds_prompt(rec: dict) -> str:
     root = (ROOT_REFUSED + ROOT_STOP if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
+    if rec.get("test_workers"):
+        # Agents passed -n auto, or a larger -n, and several jobs overloaded one host.
+        root += (f"Test runs: this job's share of the host is {rec['test_workers']} test "
+                 f"workers. `pytest -n auto` uses that number; never pass a larger -n.\n")
     if not limits:
         return root
     suffix = ", whichever comes first" if len(limits) > 1 else ""
@@ -4722,7 +5027,8 @@ def prompt(rec: dict) -> str:
                      "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")
     if rec.get("hold"):
         metadata += ("\nMERGE HOLD: st sets the hold label on this job's pull request and reads it "
-                     "back before anything can arm a merge. You have no command for labels: do not try "
+                     "back before anything can arm a merge. A new one opens as a draft and stays "
+                     "one until a person lifts the hold. You have no command for labels: do not try "
                      "to set or remove one, and do not report it as missing. Never open the pull "
                      "request with `gh pr create`; it would open without the hold.")
     if rec.get("resume_branch"):
@@ -4864,6 +5170,14 @@ def _label_tail() -> str:
 _PASTE_OPEN = re.compile(_label_head() + "$")
 #: The end of a cut label OPENING a row whose head is not on the row above.
 _PASTE_TAIL = re.compile(r"^" + _label_tail())
+#: A shorter end of the label, cut before its count: `lines]`, `ines]`, ... `]`.
+#: Seen live: the row 'lines]validation on later commits without --focused; ...'
+#: with no head above it, and Enter withheld on a box that held only the job.
+_PASTE_SHORT_TAIL = re.compile(r"^(?:(?:\d+ )?lines?|ines?|nes?|es?|s)?\]")
+#: A label head cut at the end of a row that carries at least its number:
+#: `[Pasted text #5`, `[Pasted text #5 +11`. Shorter heads (`[P`, `[Pasted`)
+#: say too little to be read as the label on their own.
+_PASTE_CUT_HEAD = re.compile(r"\[Pasted text #\d+(?: \+?\d*(?: l(?:i(?:n(?:es?)?)?)?)?)?$")
 SUBMIT_ATTEMPTS = 3
 LOOK_S = 0.4
 SHOW_LOOKS = 20      # ~8s for the box to show the typed job
@@ -5050,7 +5364,7 @@ def _join_wrapped_paste_tokens(pieces: list[str]) -> list[str]:
     return out
 
 
-def _drop_orphan_tail(piece: str) -> tuple[str, bool]:
+def _drop_orphan_tail(piece: str, text: str) -> tuple[str, bool]:
     """(the row without a leading paste-label tail, whether it had one).
 
     Claude Code folds st's own typing into `[Pasted text #2 +12 lines]`, the label
@@ -5060,26 +5374,61 @@ def _drop_orphan_tail(piece: str) -> tuple[str, bool]:
     opens a row is Claude Code's label, not text anyone typed, so it is dropped;
     the rest of the row is still judged against the job. A HEAD with no tail
     below is not dropped: that is the half-drawn frame of a starved redraw
-    (`_cut_label` in the tests), and Enter waits for it to finish."""
+    (`_cut_label` in the tests), and Enter waits for it to finish.
+
+    A tail cut before its count (`lines]validation on later commits ...`, live
+    after the fix above shipped) carries too little of the label to stand alone:
+    a bare `lines]` row is a torn redraw and still refuses. It counts as the
+    label only when the row is not already the job's own text and the job's text
+    follows it on the same row, so a job that itself wraps at `s]` is unchanged."""
     m = _PASTE_TAIL.match(piece)
-    return (piece[m.end():], True) if m else (piece, False)
+    if m:
+        return piece[m.end():], True
+    if piece in text:
+        return piece, False
+    m = _PASTE_SHORT_TAIL.match(piece)
+    rest = piece[m.end():] if m else ""
+    runs = [run.strip("\xa0 \t") for run in PASTE_TOKEN.split(rest)]
+    if any(runs) and all(run in text for run in runs):
+        return rest, True
+    return piece, False
 
 
-def foreign_fragment(screen: str, text: str) -> str | None:
+def _drop_cut_head(piece: str, settled: bool) -> tuple[str, bool]:
+    """(the row without a trailing cut label head, whether it had one).
+
+    Live on the Mac: Claude Code folded the typed job into `[Pasted text #5 +11
+    lines]`, drew the row ending `[Pasted text #5 +11` and never drew the row
+    with `lines]`. The box stood still through the whole stall wait, and Enter
+    was withheld on a box that held only the job, five launches requeued.
+    While the box may still be redrawing, the head is a half-drawn frame and
+    the wait goes on. Once it has stood still for the stall wait, the head is
+    Claude Code's own label for st's typing (st typed into an EMPTY box), so it
+    is dropped and the rest of the row is still judged against the job."""
+    if not settled:
+        return piece, False
+    m = _PASTE_CUT_HEAD.search(piece)
+    if not m:
+        return piece, False
+    return piece[:m.start()], True
+
+
+def foreign_fragment(screen: str, text: str, *, settled: bool = False) -> str | None:
     """The first composer fragment st did not type, for a refusal reason.
 
     box_state answers FOREIGN without saying what it saw, and the frame is gone
     by the time anyone reads the report (aegis-za4f.2: a Claude job was refused
     "holds text that is not the job's" with nothing left to diagnose). Same
     reading as box_state; None when nothing is foreign."""
-    if box_state(screen, text) != FOREIGN:
+    if box_state(screen, text, settled=settled) != FOREIGN:
         return None
     frame = _composer(screen)
     _prompt_raw, body, _above = frame
     first = body[0].split(_PROMPT, 1)[1] if body else ""
     rows = [first.strip("\xa0 \t")] + [row.strip("\xa0 \t") for row in body[1:]]
     for piece in _join_wrapped_paste_tokens(rows):
-        piece, _tail = _drop_orphan_tail(piece)
+        piece, _tail = _drop_orphan_tail(piece, text)
+        piece, _head = _drop_cut_head(piece, settled)
         for rest in PASTE_TOKEN.split(piece):
             rest = rest.strip("\xa0 \t")
             if rest and rest not in text:
@@ -5087,12 +5436,14 @@ def foreign_fragment(screen: str, text: str) -> str | None:
     return None
 
 
-def box_state(screen: str, text: str) -> str:
+def box_state(screen: str, text: str, *, settled: bool = False) -> str:
     """What the composer holds, judged against the job text we typed.
 
     EMPTY (nothing, or only the dimmed suggestion), OURS (only our text and the
     job's last line is in), PARTIAL (only our text, still arriving), FOREIGN
-    (anything we did not type) or UNSEEN (no composer frame on screen)."""
+    (anything we did not type) or UNSEEN (no composer frame on screen).
+    `settled` says the box has stood still through the stall wait, so a paste
+    label head with no tail drawn is read as the label (`_drop_cut_head`)."""
     from .triage import INPUT_EMPTY, INPUT_PLACEHOLDER, input_state
     frame = _composer(screen)
     if frame is None:
@@ -5112,8 +5463,9 @@ def box_state(screen: str, text: str) -> str:
     pieces = _join_wrapped_paste_tokens(pieces)
     pasted = False
     for piece in pieces:
-        piece, tail = _drop_orphan_tail(piece)
-        pasted = pasted or tail
+        piece, tail = _drop_orphan_tail(piece, text)
+        piece, head = _drop_cut_head(piece, settled)
+        pasted = pasted or tail or head
         # A paste token can land MID-ROW: Claude Code folds part of a long
         # typed job into "[Pasted text #1 +9 lines]" between two halves of a
         # line (aegis-e579 finding 4). Each side is a separate run of our text;
@@ -5208,6 +5560,7 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
         # end of the wait, and Enter is pressed only on a frame that is OURS.
         if state == OURS:
             break
+    settled = False
     if state != OURS:
         # On a loaded host a frame read mid-redraw can show half of a paste token
         # ("lines]" alone) or no box at all. One such frame proves nothing, so
@@ -5225,9 +5578,11 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
             still = still + 1 if now == rows else 0
             rows = now
             if still >= stall_looks:
+                settled = now is not None
+                state = box_state(screen, text, settled=settled)
                 break
     if state == FOREIGN:
-        seen = foreign_fragment(screen, text) or ""
+        seen = foreign_fragment(screen, text, settled=settled) or ""
         shown = seen if len(seen) <= 80 else seen[:77] + "..."
         return False, ("the composer holds text that is not the job's; Enter withheld"
                        + (f" (first foreign row: {shown!r})" if shown else ""))
@@ -5246,7 +5601,7 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
                                "not started")
             if live and turn_started(before, screen, text):
                 return True, f"turn started after {n} Enter(s)"
-        state = box_state(screen, text)
+        state = box_state(screen, text, settled=settled)
         if state != OURS:
             return False, (f"no turn started and the composer no longer holds just "
                            f"the job ({state}); Enter not pressed again")
@@ -6675,7 +7030,7 @@ def _usage_ticket(rec):
         ticket["account"] = rec["account"]
     for key in ("request_id", "recruit", "main_red_event", "external_thread", "merge_queue_failure",
                 "preflight_overrides", "preflight_override_by", "task_brief",
-                "read_only", "no_pr", "hold", "automatic_pr", "auto_harness"):
+                "read_only", "no_pr", "hold", "automatic_pr", "auto_harness", "raised"):
         if rec.get(key):
             ticket[key] = rec[key]
     for key in ("despite_live", "despite_blocker"):
@@ -6820,6 +7175,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 enqueue(root, requeue)
                 hold_name(root, rec)
                 _path(root, name).unlink()
+                review_target_path(root, name).unlink(missing_ok=True)
         if "terminal_scope" in rec:
             # A crash or refusal here leaves DONE without a final receipt;
             # reap replays only this check, never the disposal above.
@@ -6929,6 +7285,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
+            held = (current.get('end_publication') or {}).get('hold') or {}
+            if verdict == 'done' and held.get('set') is False:
+                # First, so that a shortened summary still says why.
+                from . import pr_hold
+                verdict = 'blocked'
+                summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
         if current and not current.get("result"):
             group = current.get("bound_haul") or {}
             if (group.get("started") or group.get("start_pending")) and not group.get("ending"):
@@ -7413,6 +7775,7 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
                      f"{track_of(r)} · {r['state']} · turn {turns}/{r['max_turns']} · {_left(r, now)}"
                      + (" · read-only" if r.get("read_only") else "")
                      + (" · hold" if r.get("hold") else "")
+                     + (f" · {why}" if (why := raised_text(r)) else "")
                      + (f" · ROOT allowed by {r['allow_root'].get('by')}: "
                         f"{r['allow_root'].get('reason')}" if r.get("allow_root") else "")
                      + (f" · slot released by {r['terminal_release']['actor']}, evidence retained"

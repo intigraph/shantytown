@@ -73,8 +73,9 @@ st work                       the item and the board
                               unsigned observe-only job grants; see grants.md
 st agent                      one agent
   new <agent>                 create an agent from a card
-  spawn --pool <status|size N|config|pause|drain|resume>
-                              see and manage the ephemeral pool: runtime size, pause (spawns queue),
+  spawn --pool <status|size N|config|priority-slots N|config|pause|drain|resume>
+                              see and manage the ephemeral pool: runtime size, the slots only P0 may
+                              use, pause (spawns queue),
                               drain (spawns refused, live jobs finish), resume. docs/ephemeral-agents.md
   spawn --ephemeral --job apply --item <id> --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS
   spawn --run-apply  # inside an apply job only: its one recorded request, once
@@ -89,6 +90,8 @@ st agent                      one agent
                               that the job end paths drain, routed by harness cap and --track
                               share. Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
+                              --priority 0 on an item that is not P0 needs --priority-reason TEXT
+                              when the pool has slots only for P0.
                               Jobs are denied sudo, su, doas and admin osascript in their harness
                               settings; --allow-root REASON (administrator only) lifts that.
                               --list and --pool status say when this host gives jobs root, or that
@@ -97,7 +100,7 @@ st agent                      one agent
                               ends failed, its item unfinished, the changed files named on it.
                               A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
-                              nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME
+                              nothing is queued or launched. --list (lost starts first) · --stop NAME|TICKET · --retry NAME
                               · --startup-failures (unverified Codex launches, once each)
                               · --report (by the agent) · --reap (tend) · --drain
                               · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)

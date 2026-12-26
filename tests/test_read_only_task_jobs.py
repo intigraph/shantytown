@@ -10,7 +10,7 @@ import types
 import pytest
 
 from shantytown import cli, ephemeral as eph, read_only_job as ro, recruit
-from shantytown import publication_receipt, task_checkpoint, task_publication
+from shantytown import publication_receipt, quiet_time, task_checkpoint, task_publication
 from shantytown import terminal_reconciliation, workspace_preservation
 from test_ephemeral import store  # noqa: F401 - fixture
 from test_ephemeral import _st, _two_slots
@@ -224,6 +224,73 @@ def test_the_command_gate_follows_the_worktree_and_spares_other_jobs(tmp_path):
     assert ro.command_refusal(_command(tmp_path, "stop", agent="lex"), environ=env, cwd=inside)
     eph.write(tmp_path, dict(rec, read_only=False))
     assert not ro.command_refusal(_command(tmp_path, "pr"), environ=env, cwd="/")
+
+
+# --- reading a hold -----------------------------------------------------------
+
+HOLD_READS = ([], ["--status"], ["--launch-status"], ["--builds-status"])
+HOLD_WRITES = (["--set"], ["--clear"], ["--probe"], ["--enable-detection"],
+               ["--disable-detection"], ["--slowdown"], ["--metrics", "out.prom"])
+
+
+@pytest.fixture(params=[["hold"], ["fleet", "hold"]], ids=["hold", "fleet-hold"])
+def hold(request, tmp_path, monkeypatch):
+    """`st hold gaming ...` as typed inside a live read-only job."""
+    name = "eph-task-abc123"
+    eph.write(tmp_path, dict(name=name, job="task", item="it-1", state=eph.LIVE, read_only=True))
+    monkeypatch.setenv("SHANTY_AGENT", name)
+    monkeypatch.chdir(tmp_path)
+    return lambda *options: cli.main(["--root", str(tmp_path), *request.param, "gaming", *options])
+
+
+@pytest.mark.parametrize("options", HOLD_READS, ids=" ".join)
+def test_a_read_only_job_can_read_a_hold(hold, tmp_path, capsys, options):
+    # A build wrapper asks this before every build and defers on exit 1.
+    assert hold(*options) == cli.OK
+    assert "refused" not in capsys.readouterr().err
+    quiet_time.manual(tmp_path, "gaming")
+    # The default hold pauses builds, not launches, so only --launch-status is clear.
+    assert hold(*options) == (cli.OK if options == ["--launch-status"] else 1)
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("options", HOLD_WRITES, ids=" ".join)
+def test_a_read_only_job_cannot_write_a_hold(hold, tmp_path, monkeypatch, capsys, options, held):
+    if held:
+        quiet_time.manual(tmp_path, "gaming")
+    monkeypatch.setattr(cli, "_cmd_hold", lambda a: pytest.fail("reached the hold command"))
+    assert hold(*options) == cli.REFUSED
+    assert "is a read-only job" in capsys.readouterr().err
+    assert (tmp_path / "gaming" / "manual").exists() is held
+
+
+@pytest.mark.parametrize("read", HOLD_READS[1:], ids=" ".join)
+@pytest.mark.parametrize("options", [["--slowdown"], ["--metrics", "out.prom"], ["--metrics", ""]],
+                         ids=" ".join)
+def test_a_reading_option_does_not_carry_a_writing_one(hold, monkeypatch, capsys, read, options):
+    monkeypatch.setattr(cli, "_cmd_hold", lambda a: pytest.fail("reached the hold command"))
+    # Exit 1 would answer the status question with "held".
+    assert hold(*read, *options) == cli.CANNOT_TELL
+    assert "is a read-only job" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value, refused", [(None, False), (False, False), (True, True), (0, True),
+                                            ("", True)])
+def test_an_unlisted_hold_option_is_refused(tmp_path, value, refused):
+    name = "eph-task-abc123"
+    eph.write(tmp_path, dict(name=name, job="task", item="it-1", state=eph.LIVE, read_only=True))
+    a = _command(tmp_path, "hold", kind="gaming", status=True, new_option=value)
+    assert bool(ro.command_refusal(a, environ={"SHANTY_AGENT": name}, cwd="/")) is refused
+
+
+def test_a_refused_halt_status_does_not_read_as_halted(tmp_path, monkeypatch, capsys):
+    name = "eph-task-abc123"
+    eph.write(tmp_path, dict(name=name, job="task", item="it-1", state=eph.LIVE, read_only=True))
+    monkeypatch.setenv("SHANTY_AGENT", name)
+    halt = ["--root", str(tmp_path), "fleet", "halt"]
+    assert cli.main([*halt, "--status"]) == cli.CANNOT_TELL
+    assert cli.main([*halt, "--set", "--reason", "x"]) == cli.REFUSED
+    assert capsys.readouterr().err.count("is a read-only job") == 2
 
 
 @pytest.mark.parametrize("read_only", [True, False])

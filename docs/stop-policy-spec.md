@@ -100,6 +100,15 @@ able to answer "why did my coordinator not stop?" from this list alone.
 | 5 | idle because a **usage-governor tier** holds the whole queue | **ALLOW**, loudly | idle is the CORRECT state under an engaged floor — and indistinguishable from a broken feeder unless something says so |
 | 6 | otherwise | **ALLOW** | |
 
+**Lost starts are added to the result.** A [lost start](ephemeral-agents.md#lost-starts)
+turns an ALLOW into a BLOCK at every stop until it is solved, and is appended to a
+BLOCK. It is not once per state like rank 2a, because one missed message is what
+let an item stand still. The one stop that answers the notice is let through. A
+stand-down and the routine-wake budget stay ALLOW and only log it. A record that st
+cannot read, or a lost start whose item no fresh listing shows, is logged as UNKNOWN and
+never turns an ALLOW into a BLOCK. For a lead the
+notice comes after the hold and the session ceiling.
+
 Rank 2 above rank 3 is the whole fix: hibernate can now only fire in a state where
 quiet is *correct*, and when Rule Zero overrides it the output says so by name
 instead of the knob appearing broken.
@@ -177,7 +186,7 @@ number rather than as a new rank:
 | source | starts | measured as |
 |---|---|---|
 | free crew | unassigned items | Rule Zero's free feedable workers (idle, unhauled) |
-| ephemeral slots | unassigned items | `shantytown.ephemeral.free_slots(root)` minus this host's queued tickets (and claimed tickets whose job record is not written yet), which take a free slot before a hand start could; counted only while `[ephemeral] recruit = false`. With recruitment on, the pool fills its own slots from ranked ready work, and the administrator is not asked to hand-spawn into them. An unreadable queue keeps the free count and the block says `queue UNKNOWN` |
+| ephemeral slots | unassigned items | `shantytown.ephemeral.free_slots(root)`, which leaves out the slots reserved for P0 (`[ephemeral] priority_slots`), minus this host's queued tickets (and claimed tickets whose job record is not written yet), which take a free slot before a hand start could; counted only while `[ephemeral] recruit = false`. With recruitment on, the pool fills its own slots from ranked ready work, and the administrator is not asked to hand-spawn into them. An unreadable queue keeps the free count and the block says `queue UNKNOWN` |
 | self slots | the administrator's own items | `[fleet] admin_self_slots` (default 1) minus the administrator's own `in_progress` items — its in-flight (subagent) work is counted HERE, as occupancy |
 
 A coordinator is never told to execute unassigned work itself: a self slot

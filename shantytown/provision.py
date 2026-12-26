@@ -1462,10 +1462,36 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                 raise ProvisionError(f"canonical skill source unavailable: {name}")
             for runtime in (SKILLS_RUNTIME, CODEX_SKILLS_RUNTIME):
                 link = ws.joinpath(*runtime, name)
-                if protected(card, link):
+                try:
+                    owned = protected(card, link, projection=src)
+                except ValueError:
+                    # Not st's own projection: a link to some other place
+                    # outside the worktree is never written through.
+                    raise ProvisionError(f"skill destination leaves workspace: {name}") from None
+                if owned:
                     raise ProvisionError(f"repository-owned skill destination: {name}")
                 if link.exists() and not link.is_symlink():
                     raise ProvisionError(f"refusing to replace personal skill: {name}")
+        # The receipt naming each retired link's target lives in the worktree,
+        # where the job can write it. A target counts as st's own projection
+        # only under a directory st projects skills from today; any other
+        # target keeps the resolved check and refuses. Checked before any write.
+        previous = (json.loads((ws / tooling.RECEIPT).read_text())["skills"]
+                    if retired else {})
+        roots = {src.resolve().parent for _, src in manifest.sources(ws)}
+        keep = []
+        for link in retired:
+            target = previous.get(link.name)
+            projection = None
+            if isinstance(target, str) and Path(target).is_absolute():
+                resolved = Path(target).resolve()
+                if any(resolved != r and resolved.is_relative_to(r) for r in roots):
+                    projection = resolved
+            try:
+                keep.append(protected(card, link, projection=projection))
+            except ValueError:
+                raise ProvisionError(
+                    f"retired skill link leaves workspace: {link.name}") from None
         for path, text in updates.items():
             if protected(card, path):
                 continue
@@ -1480,8 +1506,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                         continue
                     link.unlink()
                 link.symlink_to(src)
-        for link in retired:
-            if not protected(card, link):
+        for link, owned in zip(retired, keep):
+            if not owned:
                 link.unlink()
         (ws / tooling.RECEIPT).write_text(json.dumps({"skills": {
             name: str(src) for name, src in manifest.sources(ws)}}) + "\n")

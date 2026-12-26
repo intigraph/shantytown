@@ -79,7 +79,8 @@ for the restrictions.
 | `[memory]` | crew file-memory sync | [Per-crew file memory](#per-crew-file-memory-default-off) below, [Crew memory](crew-memory.md) |
 | `[dream]` | spare-capacity reflection | [Sleep / dream](dream.md) |
 | `[hostmem]` | the host memory floor for admitting a launch | `SHANTY_HOSTMEM_FLOOR_GIB` in the table below |
-| `[hostcpu]` | the CPU pressure at which new work is held (`pressure_pct`, `clear_pct`, `settle_seconds`) | [host CPU and memory](ephemeral-agents.md) |
+| `[hostcpu]` | the CPU pressure at which new work is held (`pressure_pct`, `clear_pct`, `settle_seconds`) | [host CPU, disk IO and memory](ephemeral-agents.md) |
+| `[hostio]` | the disk IO pressure at which new work is held: the same keys as `[hostcpu]`, set separately | [host CPU, disk IO and memory](ephemeral-agents.md) |
 | `[escalation_poller]` | carrier records for an escalation poller | the paragraph above |
 
 It is `shantytown.toml`, never `shanty.toml` — `shanty` is a different program on the same PATH, for
@@ -809,10 +810,27 @@ minutes and is never sent again; that note reaches the item even when the
 credential cannot be read. The controller posts a queued entry only for a review
 job on Forgejo with an `approve` or `request-changes` verdict, because the job's
 user can write its own record; any other entry is marked `refused`, reported
-once and never posted. A finished record whose comment is still
-queued stays out of the ledger archive, and each archive pass names it. On a host where jobs run as
-the controller's own user, the job can still read the credential's file or
-secret command: there this stops mistakes, not a job that looks for it.
+once and never posted.
+
+The comment goes only to the pull request the review was launched on. The launch
+writes that repository, PR number and head to
+`ephemeral/review-targets/<job>.json`, and no step of a job's normal run writes
+there. An entry is `refused` when the record names another repository or PR, when
+the verdict is for another head, or when no whole target was bound, which
+includes every review launched before this file existed. A malformed entry is
+marked once, `refused` or, when it may already have been sent, `acknowledgement
+UNKNOWN`, and the other entries are still posted. When the record changes while
+its comment is being built, nothing is sent: the entry stays queued, the pass
+reports it, and the next pass posts it from the current record. A review whose
+target cannot be written is refused at launch and frees its slot.
+
+The target file is protected by its place and mode, not by a signature. A
+finished record whose comment is still queued stays out of the ledger archive,
+and each archive pass names it. On a host where jobs run as the controller's own
+user, the job can still read the credential's file or secret command, and can
+still change the target file, a queued launch ticket or another review's record:
+there this stops mistakes, not a job that looks for it. Only a separate user for
+the jobs closes that.
 
 `[ephemeral] task_publish_first` defaults to `true`. Task jobs push their own
 branch after their first committed focused validation passes, preserve unfinished

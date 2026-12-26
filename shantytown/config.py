@@ -247,6 +247,13 @@ class Ephemeral:
     # administrator and on its item, once, by the tend reap sweep. It stays
     # queued: the TTL makes a stuck queue visible, it never discards work. 0 = off.
     queue_ttl_minutes: int = 240
+    # A ticket that waited this long, pauses and drains not counted, is dropped as
+    # lost work. 0 = never.
+    queue_age_limit_hours: int = 168
+    # The last slots of the pool take only P0 jobs. Without them a P0 stood first in the
+    # queue and still waited until some ordinary job ended. Inside max_agents, so the
+    # host never runs more jobs for it (ephemeral.reserved_slots). 0 = off.
+    priority_slots: int = 0
     # aegis-xa6w: free-space floor, in GB, on the filesystem worktrees land on
     # (shantytown/disk.py). Below it a spawn queues and the drain holds; tend
     # drains once space returns. 0 = off. disk_path overrides the watched path
@@ -256,6 +263,9 @@ class Ephemeral:
     # Below disk_floor_gb + this margin, the job end and the reap sweep clear shared
     # tool caches that rebuild themselves (shantytown/tool_caches.py). 0 = off.
     tool_cache_margin_gb: int = 0
+    # Test workers one job may run, below its share of max(1, cores // max_agents)
+    # (shantytown/test_share.py). 0 = only the share; a larger value never raises it.
+    test_workers: int = 0
     # Temp-root globs (e.g. "mytool-test-*") of folders the cache pass may also remove.
     # Empty: st knows no other tool's data paths, so a deployment names its own.
     tool_cache_temp_globs: tuple = ()
@@ -582,8 +592,11 @@ class Config:
     # will admit an agent onto a box that cannot hold it.
     hostmem: HostMemLimits = field(default_factory=HostMemLimits)
     # [hostcpu]: the same brake for CPU pressure (shantytown/hostcpu.py). Off by
-    # omission. host_admission combines the two for every start path.
+    # omission. host_admission combines them for every start path.
     hostcpu: HostCpuLimits = field(default_factory=HostCpuLimits)
+    # [hostio]: the same rule over disk IO pressure, with its own numbers. A host can
+    # be blocked on its disk while its CPU pressure is low.
+    hostio: HostCpuLimits = field(default_factory=HostCpuLimits)
     # [dream] — bounded background reflection on measured spare provider budget.
     # Default OFF: silence must never start spending tokens.
     dream: DreamPolicy = field(default_factory=DreamPolicy)
@@ -773,7 +786,7 @@ def load_or_default(root) -> tuple[Config, str | None]:
 # --- parsing ----------------------------------------------------------------
 
 _TOP_KEYS = {"capture", "triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
-             "roles", "precedence", "governor", "session_budget", "hostmem", "hostcpu", "quiet_time", "halt",
+             "roles", "precedence", "governor", "session_budget", "hostmem", "hostcpu", "hostio", "quiet_time", "halt",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "velocity", "memory",
              "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene", "operator",
@@ -1009,7 +1022,8 @@ def _resolve(data: dict, path: Path) -> Config:
                   session_budget=_session_budget(
                       path, _table(path, data, "session_budget")),
                   hostmem=_hostmem(path, _table(path, data, "hostmem")),
-                  hostcpu=_hostcpu(path, _table(path, data, "hostcpu")),
+                  hostcpu=_pressure(path, data, "hostcpu"),
+                  hostio=_pressure(path, data, "hostio"),
                   dream=_dream(path, _table(path, data, "dream")),
                   cycle_advice=_cycle_advice(path, _table(path, data, "cycle_advice")),
                   ephemeral=_ephemeral(path, _table(path, data, "ephemeral")),
@@ -1486,10 +1500,10 @@ def _hostmem(path: Path, tbl: dict) -> HostMemLimits:
         raise ConfigError(f"{path}: {e}") from e
 
 
-def _hostcpu(path: Path, tbl: dict) -> HostCpuLimits:
-    """[hostcpu]: hostcpu.py owns what a valid limit is, as for [hostmem]."""
+def _pressure(path: Path, data: dict, table: str) -> HostCpuLimits:
+    """[hostcpu] and [hostio]: hostcpu.py owns what a valid limit is, as for [hostmem]."""
     try:
-        return hostcpu_mod.parse(tbl)
+        return hostcpu_mod.parse(_table(path, data, table), table)
     except hostcpu_mod.HostCpuError as e:
         raise ConfigError(f"{path}: {e}") from e
 
@@ -1887,8 +1901,8 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
-                   "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "tool_cache_margin_gb",
+                   "max_agents_by_harness", "track_shares", "queue_ttl_minutes", "queue_age_limit_hours", "priority_slots",
+                   "disk_floor_gb", "disk_path", "tool_cache_margin_gb", "test_workers",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "spawn_roles"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
@@ -1987,18 +2001,24 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
                               'forge_token_ref (the job can read its own credential)')
         values['forge_review_token_ref'] = review_ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
-                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb", "tool_cache_margin_gb",
-                "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
+                "merge_spacing_minutes", "queue_ttl_minutes", "queue_age_limit_hours",
+                "priority_slots", "disk_floor_gb", "tool_cache_margin_gb",
+                "test_workers", "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
-                             "disk_floor_gb", "tool_cache_margin_gb", "cpu_weight",
+                             "queue_age_limit_hours", "priority_slots",
+                             "disk_floor_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight",
                              "lifetime_minutes",
                              "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    if values["priority_slots"] >= values["max_agents"] > 0:
+        raise ConfigError(f"{path}: ephemeral.priority_slots must be below max_agents "
+                          f"({values['max_agents']}), or ordinary work never runs; "
+                          f"got {values['priority_slots']}")
     values["scratch_reap"] = tbl.get("scratch_reap", Ephemeral.scratch_reap)
     if values["scratch_reap"] not in ("off", "list", "remove"):
         raise ConfigError(f"{path}: ephemeral.scratch_reap must be off, list or remove, "

@@ -457,7 +457,10 @@ def test_an_old_no_is_unknown_and_an_old_yes_stays(tmp_path, probe):
     assert eph.host_root_lines(tmp_path, old)[0].startswith(GIVES)
 
 
-@pytest.mark.parametrize("record", ["not json", "[]",
+@pytest.mark.parametrize("record", ["not json", "[]", "null", "7", '"password"',
+                                    '{"sudo": "password", "host": "host-a", "probed_at": NaN}',
+                                    '{"sudo": "password", "host": "host-a", "probed_at": Infinity}',
+                                    '{"sudo": "password", "host": "host-a", "probed_at": true}',
                                     '{"sudo": "password", "probed_at": 1800000000.0}',  # no host
                                     '{"sudo": "password", "host": "host-a"}',            # no time
                                     '{"sudo": "password", "host": "host-a", "probed_at": "now"}',
@@ -646,3 +649,86 @@ def test_a_dry_run_report_names_the_change_and_ends_nothing(store, monkeypatch, 
     assert _st(root, "--report", "--verdict", "done", "--summary", "x", "--dry-run") == cli.REFUSED
     assert "REPORT REFUSED" in capsys.readouterr().err
     assert eph.read(root, rec["name"])["result"] is None
+
+
+@pytest.mark.parametrize("record", ["[]", "null", '"x"',
+                                    '{"sudo": "passwordless", "host": "host-a", "probed_at": NaN}'])
+def test_list_shows_unknown_for_a_record_that_is_not_one(tmp_path, probe, capsys, monkeypatch,
+                                                         record):
+    # `--list` crashed on a valid JSON record that was not an object.
+    monkeypatch.setenv("SHANTY_PHYSICAL_HOST", "host-a")
+    path = eph.host_root_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(record)
+    for command in (("--list",), ("--pool", "status")):
+        assert _shown(tmp_path, capsys, *command)[0].startswith(UNKNOWN)
+    eph.check_host_root(tmp_path, now=NOW)
+    assert probe.calls == 1 and _record(tmp_path)["sudo"] == "unknown"
+
+
+# --- a queued allow_root must be the administrator's -----------------------------------
+
+def _queue_behind_one(root, monkeypatch, *more):
+    """Launch it-1, queue it-2 with `more`, then free the slot it-2 waits for."""
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _spawn(root, "it-1") == cli.OK
+    (first,) = eph.records(root)
+    assert _spawn(root, "it-2", *more) == cli.OK
+    assert _st(root, "--stop", first["name"]) == cli.OK
+    (ticket,) = eph.tickets(root)
+    return ticket
+
+
+def test_the_administrators_queued_allow_root_launches_with_root(store, monkeypatch):  # noqa: F811
+    root, _panes, launched = store
+    ticket = _queue_behind_one(root, monkeypatch, "--allow-root", "enable safaridriver")
+    assert eph.root_grant_refusal(root, ticket) is None
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 2 and eph.tickets(root) == []
+    second = next(r for r in eph.records(root) if r["item"] == "it-2")
+    assert second["allow_root"] == {"reason": "enable safaridriver", "by": "boss"}
+    # Spent with its ticket: the grant cannot be lent to a later one of that id.
+    assert eph.root_grant_refusal(root, ticket) is not None
+
+
+def _hand_written(root, ticket, **fields):
+    path = eph.queue_dir(root) / f"{ticket['id']}.json"
+    path.write_text(json.dumps(dict(ticket, **fields)))
+
+
+@pytest.mark.parametrize("forged", ["hand-written", "edited after its grant"])
+def test_a_ticket_with_allow_root_the_controller_did_not_grant_is_refused_at_drain(
+        store, monkeypatch, capsys, forged):  # noqa: F811
+    root, _panes, launched = store
+    if forged == "hand-written":
+        # Anything that can write the queue as the login user could queue a
+        # root job by naming the administrator as requester.
+        ticket = _queue_behind_one(root, monkeypatch)
+        _hand_written(root, ticket, requester="boss", allow_root="please")
+    else:
+        ticket = _queue_behind_one(root, monkeypatch, "--allow-root", "enable safaridriver")
+        _hand_written(root, ticket, allow_root="anything at all")
+    capsys.readouterr()
+    _st(root, "--drain")
+    err = capsys.readouterr().err
+    assert (f"{ticket['id']} carries --allow-root, but the controller has no record that "
+            "the administrator queued it with root") in err
+    assert len(launched) == 1 and eph.tickets(root) == []
+    assert not any(r.get("allow_root") for r in eph.records(root))
+    (dropped,) = eph.dropped(root, time.time())
+    assert "not launched" in dropped["reason"]
+
+
+def test_the_refusal_can_say_no_and_a_ticket_without_root_needs_no_grant(tmp_path):
+    t = eph.ticket_for(eph.Request(job="task", item="it-1", allow_root="r"), harness="claude",
+                       priority=None, requester="boss", now=NOW, token=lambda: "a1b2c3d4e5f6")
+    assert "no record" in eph.root_grant_refusal(tmp_path, t)
+    eph.enqueue(tmp_path, t)
+    assert eph.root_grant_refusal(tmp_path, t) is None
+    for field, value in (("requester", "lead1"), ("item", "it-2"), ("job", "review")):
+        assert "differs" in eph.root_grant_refusal(tmp_path, dict(t, **{field: value}))
+    plain = dict(t, allow_root=None)
+    assert eph.root_grant_refusal(tmp_path, plain) is None
+    eph.enqueue(tmp_path, plain)   # queued again without root: the grant goes
+    assert "no record" in eph.root_grant_refusal(tmp_path, t)
