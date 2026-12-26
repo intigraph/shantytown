@@ -11641,7 +11641,7 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
                     "queue:" + ticket["id"], "queue", "Needs a decision" if lost else "Done",
                     f"{ticket['item']} PR {ticket.get('pr') or '—'} {ticket['id']} dropped "
                     + ("without replacement" if lost else "with replacement"),
-                    ticket["item"], force=lost)
+                    ticket["item"], lost=lost)
                 return
             except Exception as exc:
                 print(f"queue notice UNKNOWN ({type(exc).__name__})", file=sys.stderr)

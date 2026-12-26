@@ -1260,14 +1260,14 @@ def pre_tool_use_hooks(root=None) -> list[dict]:
     return pre_tool
 
 
-def notice_prompt_hooks(groups, role, root):
+def notice_prompt_hooks(groups, agent, root):
     """Refresh only the workspace hook owned by this deployment."""
     import shlex
     from .config import load_or_default
     if root is None:
         return groups
     cfg, error = load_or_default(root)
-    enabled = not error and cfg.notice_bundle.agents and role in ("administrator", "lead")
+    enabled = not error and agent in cfg.notice_bundle.agents
     if not enabled and not any(" -m shantytown.notice_bundle " in h.get("command", "")
                                for g in groups for h in g.get("hooks", [])):
         return groups

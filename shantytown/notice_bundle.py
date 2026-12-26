@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import json
 import re
@@ -32,7 +32,7 @@ def parse(path, table):
     return Policy(tuple(agents), minutes, count)
 
 
-def routine(root, item, now):
+def routine(root, item, now, *, record=None, recorded=True, lost=False):
     """Read raw fields because display defaults can hide an unknown priority."""
     from types import SimpleNamespace
     from .cli import _raw_tracker
@@ -49,9 +49,22 @@ def routine(root, item, now):
         else:
             return False
         priority = row["priority"]
-        due = datetime.fromisoformat(row["due_at"])
-        return (row["id"] == item and type(priority) is int and 1 <= priority <= 4
-                and due.tzinfo is not None and due.timestamp() > now + 7200)
+        if row["id"] != item or type(priority) is not int or not 1 <= priority <= 4:
+            return False
+        # An explicit empty field is a known absence. A missing field is unreadable.
+        if row["due_at"] not in (None, ""):
+            due = datetime.fromisoformat(row["due_at"])
+            if due.tzinfo is None or now <= due.timestamp() <= now + 7200:
+                return False
+        if record is not None:
+            from .job_evidence import authorship_failure, requires_alert_evidence
+            if (not recorded or authorship_failure(record) or requires_alert_evidence(record)
+                    or record.get("review_capped") or record.get("lifecycle_refusal")
+                    or (record.get("landing") or {}).get("state") in ("unproved", "elsewhere")):
+                return False
+            if priority == 1 and record["result"]["verdict"] in ("blocked", "failed"):
+                return replaced(root, record)
+        return not (priority == 1 and lost)
     except (Exception, SystemExit):
         return False
 
@@ -59,9 +72,11 @@ def routine(root, item, now):
 def replaced(root, record):
     from . import ephemeral as eph
     try:
-        return any(not other.get("result") and other.get("item") == record["item"]
-                   and other["job"] == record["job"]
-                   and other.get("pr") == record.get("pr")
+        if record.get("pr") and not record.get("repo"):
+            return False
+        target = ("item", "job", "forge", "repo", "pr", "head")
+        return any(not other.get("result")
+                   and all(other.get(k) == record.get(k) for k in target)
                    and (other.get("name") or other.get("id")) != (record.get("name") or record.get("id"))
                    for other in eph.live(root) + eph.tickets(root, strict=True))
     except Exception:
@@ -83,6 +98,8 @@ def connect(root):
             destination TEXT, batch TEXT, channel TEXT, attempted REAL, late INTEGER DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS waiting ON notices(state, recipient, created);
+        CREATE TABLE IF NOT EXISTS reminders (batch TEXT PRIMARY KEY, reported_in TEXT);
+        CREATE INDEX IF NOT EXISTS uncertain ON notices(recipient, batch) WHERE state='UNKNOWN';
         CREATE VIEW IF NOT EXISTS counters AS
             SELECT recipient, kind, count(distinct CASE WHEN channel='pane' AND state='sent'
                 THEN batch END) AS wakes, sum(1-urgent) AS bundled, sum(urgent) AS immediate,
@@ -102,24 +119,41 @@ def render(rows, late):
     return "\n".join(lines)
 
 
-def deliver(db, policy, recipient, destination, send, now, *, turn=False):
+def reminders(db, recipient, batch):
+    # Claim summaries with their carrying bundle so concurrent drains cannot repeat them.
+    earlier = db.execute("""
+        SELECT batch, attempted, line FROM notices
+        WHERE recipient=? AND state='UNKNOWN' AND batch NOT IN (SELECT batch FROM reminders)
+        ORDER BY attempted, rowid""", (recipient,))
+    items = {}
+    for row in earlier:
+        items.setdefault((row["batch"], row["attempted"]), []).append(row["line"].split()[0])
+    lines = []
+    for (previous, attempted), names in items.items():
+        db.execute("INSERT INTO reminders VALUES (?,?)", (previous, batch))
+        when = datetime.fromtimestamp(attempted, timezone.utc).isoformat()
+        lines.append(f"earlier bundle of {len(names)} entries not confirmed at {when}: "
+                     + ", ".join(names))
+    return lines
+
+
+def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent_id=None):
     # Commit the ambiguous state BEFORE crossing the pane boundary. A kill
     # after typing and before receipt must never turn into an automatic replay.
     with db:
         db.execute("BEGIN IMMEDIATE")
         rows = db.execute("""SELECT * FROM notices WHERE recipient=? AND state='pending'
-                             ORDER BY urgent DESC, created, rowid""", (recipient,)).fetchall()
+                             AND (? OR (urgent=1 AND id=?) OR (urgent=0 AND ? IS NULL))
+                             ORDER BY urgent DESC, created, rowid""",
+                          (recipient, turn, urgent_id, urgent_id)).fetchall()
         if not rows:
             return
-        if not turn:
-            if rows[0]["urgent"]:
-                rows = rows[:1]
-            elif (recipient in policy.agents and len(rows) < policy.count
-                  and now - rows[0]["created"] < policy.minutes * 60):
-                return
+        if (not turn and urgent_id is None and recipient in policy.agents
+                and len(rows) < policy.count and now - rows[0]["created"] < policy.minutes * 60):
+            return
         late = not rows[0]["late"] and now - rows[0]["created"] > policy.minutes * 120
-        body = render(rows, late)
         batch = uuid.uuid4().hex
+        body = "\n".join([render(rows, late), *reminders(db, recipient, batch)])
         db.executemany("""UPDATE notices SET state='UNKNOWN', destination=?, batch=?,
                           channel=?, attempted=?, late=max(late,?) WHERE id=?""",
                        [(destination, batch, "turn" if turn else "pane", now, late, r["id"])
@@ -134,6 +168,8 @@ def deliver(db, policy, recipient, destination, send, now, *, turn=False):
         print(f"notice_bundle: delivery UNKNOWN for {recipient} ({batch})", file=sys.stderr)
         return
     with db:
+        if not result:
+            db.execute("DELETE FROM reminders WHERE reported_in=?", (batch,))
         db.execute("UPDATE notices SET state=? WHERE batch=?", ("sent" if result else "pending", batch))
     return result
 
@@ -149,12 +185,19 @@ def dispatch(root, db, policy, recipient, routes, now):
             destination = card.reports_to or recipient
     if halt.active(root) is not None or wake is None:
         return
+    # Snapshot IDs so a confirmed non-send cannot starve another urgent row
+    # or an aged routine bundle. Each claim still rechecks pending under lock.
+    urgent = db.execute("""SELECT id FROM notices WHERE recipient=? AND state='pending'
+                           AND urgent=1 ORDER BY created, rowid""", (recipient,)).fetchall()
+    for row in urgent:
+        deliver(db, policy, recipient, destination, wake, now, urgent_id=row["id"])
     deliver(db, policy, recipient, destination, wake, now)
 
 
-def submit(root, policy, routes, recipient, key, kind, heading, line, item, *, force=False):
+def submit(root, policy, routes, recipient, key, kind, heading, line, item, *,
+           record=None, recorded=True, lost=False):
     now = time.time()
-    urgent = force or not routine(root, item, now)
+    urgent = not routine(root, item, now, record=record, recorded=recorded, lost=lost)
     with closing(connect(root)) as db:
         with db:
             db.execute("""INSERT OR IGNORE INTO notices
@@ -170,7 +213,7 @@ def submit(root, policy, routes, recipient, key, kind, heading, line, item, *, f
 
 def result(root, policy, routes, recipient, rec, recorded):
     from .ephemeral import reported_pr_head
-    from .job_evidence import requires_alert_evidence, authorship_failure
+    from .job_evidence import authorship_failure
     verdict = rec["result"]["verdict"]
     repo, pr, _ = reported_pr_head(rec)
     target = f"{repo}#{pr}" if pr else "PR —"
@@ -179,7 +222,6 @@ def result(root, policy, routes, recipient, rec, recorded):
                 or rec.get("review_capped") or rec.get("lifecycle_refusal")
                 or (rec.get("landing") or {}).get("state") in ("unproved", "elsewhere"))
     decision = decision or not recorded or bool(authorship_failure(rec))
-    force = decision or requires_alert_evidence(rec) or (failure and not replaced(root, rec))
     heading = "Needs a decision" if decision or failure else "Approved" if verdict == "approve" else "Done"
     line = f"{rec['item']} {target} {rec['name']} {verdict}"
     if authorship_failure(rec):
@@ -192,7 +234,7 @@ def result(root, policy, routes, recipient, rec, recorded):
     if not recorded:
         line += " (item record UNKNOWN, inspect ledger)"
     submit(root, policy, routes, recipient, "result:" + rec["name"], "result", heading,
-           line, rec["item"], force=force)
+           line, rec["item"], record=rec, recorded=recorded)
 
 
 def sweep(root, policy, routes):

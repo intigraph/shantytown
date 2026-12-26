@@ -55,25 +55,43 @@ def test_ten_with_intervening_p0(world):
         assert tuple(db.execute("SELECT * FROM counters").fetchone()) == ("boss", "result", 2, 10, 1, 0, 0)
 
 
-@pytest.mark.parametrize("priority,due", [(0, 10000), (None, 10000), (True, 10000),
-                                         (1, None), (1, "unknown"), (1, 7200), (1, -1)])
-def test_urgent_fields(world, priority, due):
-    item(world[0], priority, due)
-    result(world, "job")
-    assert len(world[2]) == 1
-
-
-@pytest.mark.parametrize("verdict,recorded", [("blocked", True), ("failed", True),
-                                              ("done", False), ("request-changes", True)])
-def test_decision_or_missing_record(world, verdict, recorded):
+@pytest.mark.parametrize("priority,due,verdict,recorded,urgent", [
+    (0, None, "done", True, True),
+    (None, 10000, "done", True, True),
+    (True, 10000, "done", True, True),
+    (1, None, "done", True, False),
+    (1, "", "done", True, False),
+    (1, "unknown", "done", True, True),
+    (1, 7200, "done", True, True),
+    (1, 7201, "done", True, False),
+    (1, -1, "done", True, False),
+    (1, None, "blocked", True, True),
+    (1, -1, "failed", True, True),
+    (1, 9000, "request-changes", True, False),
+    (2, None, "blocked", True, False),
+    (3, -1, "failed", True, False),
+    (4, 9000, "failed", True, False),
+    (4, 60, "request-changes", True, True),
+    (4, None, "done", False, True),
+])
+def test_delivery_policy(world, priority, due, verdict, recorded, urgent):
+    root, routes, sent = world
+    item(root, priority, due)
     result(world, "job", verdict, recorded)
-    assert "Needs a decision" in world[2][0][1]
+    assert len(sent) == int(urgent)
+    notices.on_turn(root, "boss", routes[2])
+    assert len(sent) == 1
+    if verdict != "done" or not recorded:
+        assert "Needs a decision" in sent[0][1]
 
 
-def test_retry_covered(world, monkeypatch):
-    monkeypatch.setattr(ephemeral, "live", lambda root: [dict(item="task", job="task", pr=42, name="other")])
+@pytest.mark.parametrize("source", ["live", "tickets"])
+@pytest.mark.parametrize("repo", ["org/project", "other/project"])
+def test_retry_covered(world, monkeypatch, source, repo):
+    other = dict(item="task", job="task", pr=42, repo=repo, name="other")
+    monkeypatch.setattr(ephemeral, source, lambda root, **kw: [other])
     result(world, "job", "blocked")
-    assert not world[2]
+    assert bool(world[2]) == (repo != "org/project")
 
 
 def test_turn_instead_of_wake(world):
@@ -147,12 +165,12 @@ def test_config_and_hooks(tmp_path, monkeypatch):
     monkeypatch.setattr("shantytown.runtime._hook_interpreter", lambda: "python")
     from shantytown.runtime import notice_prompt_hooks
     assert config.load(tmp_path).notice_bundle == notices.Policy()
-    assert not notice_prompt_hooks([], "lead", tmp_path)
+    assert not notice_prompt_hooks([], "boss", tmp_path)
     path = tmp_path / "shantytown.toml"
     path.write_text('[notice_bundle]\nagents=["boss"]\n')
     assert config.load(tmp_path).notice_bundle == POLICY
-    hooks = notice_prompt_hooks([], "lead", tmp_path)
-    assert len(hooks) == 1 and hooks == notice_prompt_hooks(hooks, "lead", tmp_path)
+    hooks = notice_prompt_hooks([], "boss", tmp_path)
+    assert len(hooks) == 1 and hooks == notice_prompt_hooks(hooks, "boss", tmp_path)
     path.write_text("[notice_bundle]\nminutes=false\n")
     with pytest.raises(config.ConfigError):
         config.load(tmp_path)
@@ -186,17 +204,20 @@ def test_first_alert_and_review_cap_are_immediate(world, monkeypatch):
     assert "review cap" in sent[1][1]
 
 
-@pytest.mark.parametrize("covered", [True, False])
-def test_dropped_start(world, monkeypatch, covered):
+@pytest.mark.parametrize("priority,covered", [(1, True), (1, False), (2, False)])
+def test_dropped_start(world, monkeypatch, priority, covered):
     from shantytown import cli
     root, routes, sent = world
     monkeypatch.setattr(cli, "_panes", lambda a: None)
     monkeypatch.setattr(cli, "_spawn_result_route", lambda *_: routes)
-    monkeypatch.setattr(notices, "replaced", lambda *_: covered)
-    ticket = dict(id="ticket", job="task", item="task", requester="boss")
+    item(root, priority)
+    other = dict(id="next", job="task", item="task", pr=42,
+                 repo="org/project" if covered else "other/project")
+    monkeypatch.setattr(ephemeral, "tickets", lambda root, **kw: [other])
+    ticket = dict(id="ticket", repo="org/project", pr=42, job="task", item="task", requester="boss")
     for _ in range(2):
         cli._spawn_queue_notice(SimpleNamespace(root=root), ticket, "dropped")
-    assert len(sent) == int(not covered)
+    assert len(sent) == int(not covered and priority == 1)
     notices.on_turn(root, "boss", routes[2])
     assert len(sent) == 1 and "ticket dropped" in sent[0][1]
 
@@ -218,3 +239,68 @@ def test_setting_removed_flushes_the_old_queue(world):
     result(world, "job")
     notices.sweep(root, notices.Policy(), routes)
     assert len(sent) == 1
+
+
+def test_urgent_retry_does_not_starve_new_or_due_rows(world):
+    root, routes, sent = world
+    result(world, "routine")
+    item(root, 0)
+    attempts = []
+
+    def wake(to, text):
+        attempts.append(text)
+        return "first" not in text
+
+    unavailable = (root, (None, None, wake), sent)
+    result(unavailable, "first")
+    attempts.clear()
+    notices.time.time = lambda: NOW + 1800
+    result(unavailable, "second")
+    assert [text.split()[-2] for text in attempts] == ["first", "second", "routine"]
+    notices.sweep(root, POLICY, routes)
+    assert len(sent) == 1 and "first" in sent[0][1]
+
+
+def test_receipt_failure_prints_one_block(world, monkeypatch, capsys):
+    from shantytown import stop_policy as sp
+    root, routes, sent = world
+    result(world, "original")
+    with closing(notices.connect(root)) as db:
+        db.execute("""CREATE TRIGGER fail_receipt BEFORE UPDATE ON notices
+                      WHEN NEW.state='sent' BEGIN SELECT RAISE(FAIL,'receipt'); END""")
+    monkeypatch.setattr(sp, "gather", lambda *a, **kw: sp.Inputs("boss", "administrator"))
+    monkeypatch.setattr(sp, "decide", lambda inp: sp.Verdict(True, "question", "test"))
+    assert sp.run(root, "boss") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["decision"] == "block" and "original" in payload["reason"]
+    with closing(notices.connect(root)) as db:
+        assert db.execute("SELECT state FROM notices").fetchone()[0] == "UNKNOWN"
+
+
+def test_unknown_summary_once_after_non_send(world):
+    root, routes, sent = world
+    result(world, "original")
+    result(world, "another")
+    notices.on_turn(root, "boss", lambda *_: None)
+    result(world, "next")
+    notices.on_turn(root, "boss", lambda *_: False)
+    notices.on_turn(root, "boss", routes[2])
+    result(world, "last")
+    notices.on_turn(root, "boss", routes[2])
+    assert "earlier bundle of 2 entries not confirmed at " in sent[0][1]
+    assert ": task, task" in sent[0][1] and "original" not in sent[0][1]
+    assert "earlier bundle" not in sent[1][1]
+
+
+def test_workspace_refresh_by_name(world, monkeypatch):
+    from shantytown import codex, provision
+    root, _, _ = world
+    monkeypatch.setattr("shantytown.runtime._hook_interpreter", lambda: "python")
+    card = SimpleNamespace(name="boss", role="worker", harness="claude")
+    claude = provision._workspace_capture("{}", root, card=card)
+    toml = codex.with_workspace_hooks("", card.role, root, agent=card.name)
+    for text in (claude, toml):
+        assert text.count("shantytown.notice_bundle") == 1
+    (root / "shantytown.toml").write_text('[notice_bundle]\nagents=["other"]\n')
+    assert "shantytown.notice_bundle" not in provision._workspace_capture(claude, root, card=card)
+    assert "shantytown.notice_bundle" not in codex.with_workspace_hooks(toml, card.role, root, agent=card.name)

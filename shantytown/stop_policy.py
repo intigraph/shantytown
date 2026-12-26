@@ -1348,12 +1348,16 @@ def run(root, me: str, **kw) -> int:
     if (own := _own_context_line(root, me, kw)):
         reason = f"{own}\n\n{reason}"
     from .notice_bundle import on_turn
+    emitted = False
 
     def emit(_, text):
+        nonlocal emitted
         print(json.dumps({"decision": "block", "reason": reason + "\n\n" + text}), flush=True)
+        emitted = True
         return True
 
-    if not on_turn(root, me, emit):
+    on_turn(root, me, emit)
+    if not emitted:
         print(json.dumps({"decision": "block", "reason": reason}))
     if (log := kw.get("wake_log")) is not None or True:
         try:
