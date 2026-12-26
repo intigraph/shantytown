@@ -272,7 +272,7 @@ refused.
     `--despite-red-base`, `--despite-live`, `--despite-landed`, `--despite-done`),
     nor one added later: the list is read from the parser, so a new override is
     refused to these roles until someone decides otherwise;
-  - `--after-report`, `--max-context-k`, `--memory-max` or `--memory-swap-max`;
+  - `--after-report`, `--reclaim`, `--max-context-k`, `--memory-max` or `--memory-swap-max`;
   - `--priority 0`. Its floor is P1, so P0 stays the leads' way to put a job at
     the front. A job whose item is P0 is queued at P1 when such a role asks for it,
     and so is the ticket that puts its launch back in the queue.
@@ -2356,6 +2356,19 @@ read (`lost`) holds like `low`. `st crew --governor` prints the line
 its JSON) whenever a floor is set, and nothing when none is. Rollback: set
 `disk_floor_gb = 0` and run `st agent spawn --pool resume` to drain anything it
 held.
+
+**The reclaim job passes the floor.** A job sent to free space would otherwise
+queue behind the very floor it is meant to lift. `st agent spawn --ephemeral
+--job task --item <id> --reclaim REASON` marks the job as disk reclaim: st
+records the reason in the job's and its ticket's `preflight_overrides` (key
+`reclaim`), and below a `low` floor that job launches into a free slot. Only one
+at a time: while a reclaim job is live or its ticket is claimed, a second one
+queues with `<name> is already reclaiming disk, one at a time`, and the drain
+claims no other ticket. Ordinary jobs stay queued below the floor. A `lost`
+floor holds a reclaim job too: blind is held. The pool cap, the host limits and
+a paused pool still apply, and a queued reclaim ticket gets a drain from the
+`st fleet tend` sweep. `--reclaim` is refused to a setting-only role, like the
+`--despite-*` overrides.
 
 **Shared tool caches.** No job owns the Go build cache, uv's cache or the temp
 folders that test runs leave in the user's temp root, so neither the job-end

@@ -3347,6 +3347,126 @@ def test_spawn_below_disk_floor_queues_named_and_launches_when_space_returns(
     assert rec["item"] == "it-1" and rec["ticket"].startswith("q-")
 
 
+def test_plan_lets_one_reclaim_job_below_the_disk_floor(tmp_path, monkeypatch):
+    state = _disk(monkeypatch, 21)
+    req = eph.Request(job="task", item="it-1", repo="o/n")
+    kw = dict(root=tmp_path, policy=_policy(max_agents=10, disk_floor_gb=22), actor="boss",
+              administrator="boss", host=None, now=NOW,
+              role_of=lambda n: "administrator" if n == "boss" else None)
+    # An ordinary job still queues below the floor.
+    with pytest.raises(eph.OverCap, match="disk below floor"):
+        eph.plan(req, **kw)
+    assert eph.plan(req, reclaim="free build output", **kw)["item"] == "it-1"
+    # One at a time: a live reclaim job holds the next one at the floor.
+    eph.write(tmp_path, {"name": "eph-task-aaaaaa", "state": eph.LIVE, "item": "it-0",
+                         "preflight_overrides": {eph.RECLAIM: "first"}})
+    with pytest.raises(eph.OverCap, match="eph-task-aaaaaa is already reclaiming"):
+        eph.plan(req, reclaim="second", **kw)
+    # Blind is held, reclaim or not.
+    state["free"] = None
+    with pytest.raises(eph.OverCap, match="unreadable"):
+        eph.plan(eph.Request(job="task", item="it-2", repo="o/n"), reclaim="x", **kw)
+
+
+def test_claim_next_below_the_floor_claims_only_one_reclaim_ticket(tmp_path):
+    def queue(item, reclaim=None):
+        t = eph.ticket_for(eph.Request(job="task", item=item, repo="o/n"),
+                           harness="claude", priority=1, requester="boss", now=NOW)
+        if reclaim:
+            t["preflight_overrides"] = {eph.RECLAIM: reclaim}
+        eph.enqueue(tmp_path, t)
+        return t
+    queue("it-1")
+    queue("it-2", "free space")
+    queue("it-3", "free more")
+    hold = dict(cap=10, item_state=lambda i: "open", now=NOW, disk_hold="disk below floor: x")
+    first, _ = eph.claim_next(tmp_path, disk_reclaim=True, **hold)
+    assert first["item"] in ("it-2", "it-3") and eph.reclaims(first)
+    # The first reclaim is claimed: the second waits, the ordinary one too.
+    t, notes = eph.claim_next(tmp_path, disk_reclaim=True, **hold)
+    assert t is None and notes == ["disk below floor: x; nothing launched"]
+    # A LOST floor (disk_reclaim False) claims nothing at all.
+    eph.release(tmp_path, first["id"])
+    t, _ = eph.claim_next(tmp_path, disk_reclaim=False, **hold)
+    assert t is None
+
+
+def test_spawn_reclaim_launches_below_the_floor_and_ordinary_stays_queued(
+        store, monkeypatch, capsys):
+    root, _panes, launched = store
+    (root / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 3\nunattended = false\nrequire_verified_identity = true\n"
+        "recruit = false\ndisk_floor_gb = 22\n")
+    _disk(monkeypatch, 21)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    task = ("--ephemeral", "--job", "task", "--repo", "o/n", "--item")
+    assert _st(root, *task, "it-1") == cli.OK
+    assert "disk below floor: 21G free" in capsys.readouterr().out
+    assert launched == [] and len(eph.tickets(root)) == 1
+    assert _st(root, *task, "it-2", "--reclaim", " ") == cli.REFUSED
+    assert _st(root, *task, "it-2", "--reclaim", "free ended build output") == cli.OK
+    assert len(launched) == 1
+    (rec,) = eph.live(root)
+    assert rec["item"] == "it-2"
+    assert rec["preflight_overrides"] == {eph.RECLAIM: "free ended build output"}
+    # A second reclaim job queues, recorded, behind the first.
+    assert _st(root, *task, "it-3", "--reclaim", "more") == cli.OK
+    assert "already reclaiming" in capsys.readouterr().out
+    assert len(launched) == 1
+    assert sorted(eph.reclaims(t) for t in eph.tickets(root)) == [False, True]
+    # The drain launches neither while the first reclaim job is live.
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 1 and len(eph.tickets(root)) == 2
+
+
+def test_carried_overrides_name_a_reclaim_job_by_its_own_flag():
+    # A requeued or drained reclaim ticket was audited as "--despite-reclaim",
+    # a flag that does not exist; the audit must name the one the operator typed.
+    line = cli._spawn_carried_overrides(
+        {"preflight_overrides": {eph.RECLAIM: "free build output", "ci": "known red"},
+         "requester": "hammond"})
+    assert "--reclaim 'free build output'" in line
+    assert "--despite-ci 'known red'" in line
+    assert "--despite-reclaim" not in line
+
+
+def test_drain_judges_reclaim_from_the_same_disk_reading_as_the_hold(
+        store, monkeypatch):
+    # The drain read the disk twice: once for the hold, once for reclaim. A
+    # blind first reading (hold everything) with a low second one let the
+    # claim see disk_reclaim=True under a lost floor.
+    root, _panes, _launched = store
+    (root / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 3\nunattended = false\nrequire_verified_identity = true\n"
+        "recruit = false\ndisk_floor_gb = 22\n")
+    state = _disk(monkeypatch, None)
+    real_read = disk_mod.read
+    calls = []
+    def read(policy, root_, **kw):
+        r = real_read(policy, root_, **kw)
+        calls.append(r.state)
+        state["free"] = 21          # every later reading is low, not lost
+        return r
+    monkeypatch.setattr(disk_mod, "read", read)
+    seen = []
+    def claim_next(root_, **kw):
+        seen.append((kw["disk_hold"], kw["disk_reclaim"]))
+        return None, []
+    monkeypatch.setattr(eph, "claim_next", claim_next)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _st(root, "--drain") == cli.OK
+    assert calls and calls[0] == disk_mod.LOST
+    (hold, reclaim), *_ = seen
+    assert "held" in hold and reclaim is False
+
+
+def test_setting_only_role_may_not_mark_a_reclaim_job():
+    flags = {f for act in cli.setting_only_refused(cli._spawn_parser_of(object()))
+             for f in act.option_strings}
+    assert "--reclaim" in flags
+
+
 def test_crew_governor_prints_the_disk_line(tmp_path, monkeypatch, capsys):
     (tmp_path / "crew").mkdir()
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\ndisk_floor_gb = 100\n")

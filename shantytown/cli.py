@@ -2481,6 +2481,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="override the " + gate + " spawn preflight; record the reason "
                              "without changing downstream authority or delivery checks")
     _add_despite_host(sp)
+    sp.add_argument("--reclaim", default=None, metavar="REASON",
+                    help="mark this job as the one sent to free disk space: it may launch "
+                         "below [ephemeral] disk_floor_gb into a free slot, one such job at "
+                         "a time; the reason is recorded on the job and its ticket")
     sp.add_argument("--allow-root", default=None, metavar="REASON",
                     help="administrator only: let this job run sudo, su, doas or osascript "
                          "with administrator privileges, which its harness settings deny "
@@ -6822,7 +6826,8 @@ def _with_launcher_lock(spawn):
 #: Besides every --despite-*, the options a role admitted only by
 #: [ephemeral.spawn_roles] may not pass: each raises a budget or skips a check
 #: that before the setting only a lead could.
-_SETTING_ONLY_REFUSED = ("after_report", "max_context_k", "memory_max", "memory_swap_max")
+_SETTING_ONLY_REFUSED = ("after_report", "max_context_k", "memory_max", "memory_swap_max",
+                         "reclaim")
 #: Such a role queues behind P0, which stays the leads' way to jump the queue.
 SETTING_ONLY_PRIORITY_FLOOR = 1
 
@@ -8081,7 +8086,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                name=uid_launch[0]['principal'] if uid_launch else None,
                                recruiter_scope=recruiter_scope, ticket=ticket,
                                pressure="" if host_exempt else pressure.refusal,
-                               ahead=ahead, priority=a._launch_place["priority"])
+                               ahead=ahead, priority=a._launch_place["priority"],
+                               reclaim=preflight_overrides.get(eph.RECLAIM, ""))
             except eph.OverCap as over:
                 if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
                     # The free lane may exclude this priority but admit the
@@ -8691,7 +8697,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
 
 def _spawn_carried_overrides(ticket) -> str:
     """The admission overrides a queued launch carries, as the audit names them."""
-    parts = [f"--despite-{gate} {reason!r}"
+    from . import ephemeral as eph
+    # reclaim shares the overrides map but its flag is --reclaim, not
+    # --despite-reclaim: the audit must name a flag the operator can type.
+    parts = [f"--{gate} {reason!r}" if gate == eph.RECLAIM else f"--despite-{gate} {reason!r}"
              for gate, reason in sorted((ticket.get("preflight_overrides") or {}).items())]
     if ticket.get("despite_blocker"):
         parts.append(f"--despite-blocker {ticket['despite_blocker']!r}")
@@ -11403,7 +11412,8 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         reading = disk_mod.read(policy, a.root)
         disk_hold = reading.refusal()
         if _spawn_floor_reap(a, policy, reading):
-            disk_hold = disk_mod.read(policy, a.root).refusal()
+            reading = disk_mod.read(policy, a.root)
+            disk_hold = reading.refusal()
         r = eph.routing(policy)
         # A job launched seconds ago is not in the CPU reading yet. Wait for it, with
         # no lock held, so one low reading cannot admit the whole queue.
@@ -11423,6 +11433,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 harness_caps=r["harness_caps"], shares=r["shares"],
                 job_caps=r["job_caps"], priority_slots=r["priority_slots"],
                 disk_hold=disk_hold, host_hold=host_hold,
+                # From the same reading as disk_hold: a second read could see a
+                # different floor and admit a reclaim job the hold did not judge.
+                disk_reclaim=reading.state == disk_mod.LOW,
                 item_state=lambda i: states[i] if i in states else _spawn_item_state(a, i),
                 skip=skip, alert_ids=alert_readers,
                 age_limit_s=policy.queue_age_limit_hours * 3600)
@@ -11843,6 +11856,16 @@ def _spawn_floor_reap(a, policy, reading=None) -> list[str]:
     return _pressure_reap(a, policy)
 
 
+def _reclaim_waiting(eph, policy, root) -> bool:
+    """A queued --reclaim ticket could launch now and no reclaim job holds."""
+    queue = eph.tickets(root)
+    if eph.reclaim_holder(eph.records(root), queue):
+        return False
+    pool = eph.pool_state(root)
+    return not (pool["paused"] or pool["draining"]) and any(
+        eph.reclaims(t) for t in eph.route(queue, eph.live(root), **eph.routing(policy)))
+
+
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
     """Kick the queue drain when no disk, CPU, IO or memory limit holds it.
 
@@ -11853,6 +11876,14 @@ def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
     policy = eph.pooled(cfg.ephemeral, eph.pool_state(a.root))
     reading = disk_mod.read(policy, a.root)
     host = _host_verdict(cfg)
+    if (reading.state == disk_mod.LOW and not host.refusal
+            and _reclaim_waiting(eph, policy, a.root)):
+        # No job end may come while the disk is full, and the queued reclaim
+        # job is the one that can launch: drain for it now.
+        if dry_run:
+            return ["would kick the queue drain: a reclaim job may pass the disk floor"]
+        eph.kick_drain(a.root)
+        return ["queue drain kicked for a reclaim job: " + reading.line()]
     if reading.holds or host.refusal:
         # A drain leaves its own waiter; this replaces one that a reboot or an
         # upgrade ended.
