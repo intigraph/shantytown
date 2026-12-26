@@ -6965,7 +6965,7 @@ def _report_ledger_read_only(root, name, *, final_report=False):
             if "result" not in job or job["result"] is not None:
                 print(f"cannot lock report ledger ({errno.errorcode[error.errno]})", file=sys.stderr)
                 return True
-            if job.get("harness") == "codex" and job.get("job") != "review":
+            if job.get("harness") == "codex" and job.get("job") != "review" and not job.get("bound_haul"):
                 print(_report_storage_message(error), file=sys.stderr)
                 return True
         if error.errno != errno.EROFS:
