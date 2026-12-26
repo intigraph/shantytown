@@ -22,6 +22,7 @@ REC = dict(job="task", repo="intigraph/shantytown", harness="opencode",
 def test_opencode_task_prompt_is_task_item_and_report_only():
     text = eph.prompt(REC)
     assert "Do ONLY the task below" in text
+    assert "Only one ACCEPTED report counts. A refused report does not count." in text
     assert "run `git rev-parse HEAD` and `ls`" in text
     assert "smoke {braces}" in text          # item text never passes through str.format
     assert "st agent spawn --report --verdict <" in text and "--summary '" in text

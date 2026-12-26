@@ -7391,7 +7391,7 @@ def test_bound_haul_claude_oversized_and_death(bound_store, claude_window, monke
     assert not eph.task_holders(root, "it-b")
 
 
-def test_bound_haul_member_results(bound_store, monkeypatch):
+def test_bound_haul_member_results(bound_store, monkeypatch, capsys):
     monkeypatch.setattr(cli, "_haul_challenger", lambda *_: None)
     from dataclasses import replace
     from shantytown import bound_haul
@@ -7417,6 +7417,7 @@ def test_bound_haul_member_results(bound_store, monkeypatch):
         return _st(root, "--report", "--member", key, *args)
 
     assert member("it-c", "--begin-member") == cli.REFUSED
+    assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)
     assert member("it-a", "--begin-member") == cli.OK
     assert member("it-a", "--verdict", "failed", "--summary", "red -> still red") == cli.OK
     assert member("it-b", "--begin-member") == cli.REFUSED
@@ -8755,3 +8756,110 @@ def test_a_queued_no_pr_ticket_ends_with_the_branch_only(store, monkeypatch):
     (drained,) = [r for r in eph.live(root) if r.get("no_pr")]
     ending = _no_pr_done_ending(root, drained, monkeypatch)
     assert ending["state"] == "pushed" and ending["branch_only"] is True
+
+
+def test_report_retry_examples_and_finality(store, monkeypatch, capsys):
+    from shantytown import review_scope
+    root, rec = _attended_review(store, monkeypatch)
+    rec["review_scope"] = "Save data"
+    eph.write(root, rec)
+    prompt = eph.prompt(rec)
+    assert "one ACCEPTED report" in prompt
+    examples = prompt.split("Example with findings:")[1].split("```")
+    changes, approval = examples[1].strip(), examples[3].strip()
+    review_scope.validate("request-changes", changes)
+    review_scope.validate("approve", approval)
+    posted = []
+    monkeypatch.setattr(cli, "_spawn_post_review_comment",
+                        lambda *args: (posted.append(args) or "", "posted"))
+    monkeypatch.setattr(cli, "_spawn_request_changes", lambda *a, **k: ([], ""))
+
+    def report(summary):
+        return _st(root, "--report", "--verdict", "request-changes", "--head", "a" * 40,
+                   "--summary", summary)
+
+    assert report(changes.replace("|", "")) == cli.REFUSED
+    assert capsys.readouterr().err.rstrip().endswith(
+        "Nothing was saved, correct this and run the same command again.")
+    assert not posted and eph.read(root, rec["name"])["result"] is None
+    assert report(changes) in (cli.OK, cli.CANNOT_TELL)
+    result = eph.read(root, rec["name"])["result"]
+    assert result["verdict"] == "request-changes"
+    report(changes)
+    assert len(posted) == 1 and eph.read(root, rec["name"])["result"] == result
+
+
+def test_report_retry_never_promised_after_comment(store, monkeypatch, capsys):
+    root, _ = _attended_review(store, monkeypatch)
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a: ("", "posted"))
+
+    def refuse(*args):
+        raise eph.Refused("signature unproved")
+
+    monkeypatch.setattr(cli, "_spawn_write_verdict", refuse)
+    assert _st(root, "--report", "--verdict", "approve", "--head", "a" * 40,
+               "--summary", "APPROVE") == cli.REFUSED
+    assert capsys.readouterr().err.rstrip().endswith("refused: signature unproved")
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize("reported", [True, False])
+def test_stop_report_reminder(tmp_path, monkeypatch, capsys, harness, reported):
+    from shantytown import codex_shells, stop_event
+    rec = _rec(tmp_path, harness=harness, state=eph.LIVE)
+    name = rec["name"]
+    monkeypatch.setattr(stop_event.time, "time", lambda: NOW)
+    reg = types.SimpleNamespace(get=lambda _: types.SimpleNamespace(pane="job"))
+    panes = types.SimpleNamespace(capture=lambda _: "· 1 shell ·" if busy else "ready")
+    monkeypatch.setattr(codex_shells, "count", lambda *_: int(busy))
+    if harness == "codex":
+        panes.capture = lambda _: "ready"
+
+    def stop():
+        assert stop_event._send(reg, None, panes, name, tmp_path) == 0
+        return capsys.readouterr().out
+
+    busy = True
+    assert not stop()
+    busy = False
+    if reported:
+        eph.record_result(tmp_path, name, "done", "finished", "report", NOW)
+        assert not stop()
+    else:
+        message = json.loads(stop())
+        assert message["decision"] == "block" and "st agent spawn --report" in message["reason"]
+    assert not stop()
+
+
+def test_stop_report_reminder_unreadable_job(tmp_path, monkeypatch, capsys):
+    from shantytown import stop_event
+    rec = _rec(tmp_path, state=eph.LIVE)
+
+    def unreadable(*args):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(eph, "read", unreadable)
+    assert stop_event._send(None, None, None, rec["name"], tmp_path) == 0
+    assert not capsys.readouterr().out
+
+
+def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatch, capsys):
+    from shantytown import job_launch
+    spec = {"principal": "eph-task-123abc", "root": str(tmp_path)}
+    monkeypatch.setattr(job_launch, "local_job", lambda: (spec, "a" * 64))
+    sent = []
+
+    def lost_ack(spec, digest, operation, message):
+        sent.append(message["summary"])
+        raise OSError("acknowledgement lost")
+
+    monkeypatch.setattr(job_launch, "mailbox_call", lost_ack)
+    args = types.SimpleNamespace(report=True, root=tmp_path, verdict="done", dry_run=False,
+                                 summary="x" * 1501)
+    assert cli._cmd_spawn(args) == cli.REFUSED
+    assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)
+    assert not sent
+    args.summary = "finished"
+    assert cli._cmd_spawn(args) == cli.REFUSED
+    assert sent == ["finished"]
+    assert capsys.readouterr().err.strip() == "refused: protected job report unproved (OSError)"
