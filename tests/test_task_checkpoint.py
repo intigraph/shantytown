@@ -2403,15 +2403,41 @@ def test_existing_pr_rechecks_private_visibility_after_push(source, monkeypatch,
     assert 'Tests: see the checks of this pull request' in body
 
 
-@pytest.mark.parametrize('visibility', ['public', 'offline'])
-def test_public_repair_removes_private_trailer_without_replacing_prose(source, monkeypatch, visibility):
-    prose = 'Was publication recorded correctly?\r\n' + NOTES
+@pytest.mark.parametrize('visibility', ['public', 'offline', 'private'])
+@pytest.mark.parametrize('newline', ['\n', '\r\n'])
+@pytest.mark.parametrize('ending', ['', '\n', '\r\n', '\n\n', '  \t\r\n '])
+def test_public_repair_removes_private_trailer_without_replacing_prose(
+        source, monkeypatch, visibility, newline, ending):
+    prose = 'Was publication recorded correctly?\r\n' + NOTES + '  \r\n'
+    trailer = newline * 2 + 'Bead: ' + source[2]['item']
+    _, rec, head, api, writes, pushed = _existing_pr(
+        source, monkeypatch, 'github', draft=False, title=FEAT, visibility=visibility,
+        body=prose + trailer + ending)
+
+    def request(route, *args, **kwargs):
+        if visibility == 'private' and pushed and route == f"repos/{rec['repo']}":
+            return dict(api(route), visibility='public', private=False)
+        return api(route, *args, **kwargs)
+
+    checkpoint.record_body_set(rec, 7)
+    checkpoint.publish(rec, head, api=request, verdict='done', summary=SUMMARY)
+    assert writes == [('patch', {'body': prose})]
+    assert api(f"repos/{rec['repo']}/pulls/7")['body'] == prose
+
+
+@pytest.mark.parametrize('example', ['Notes.\n\n{}\nMore notes.', '```text\n\n{}\n```', '~~~\n\n{}\n'])
+def test_public_repair_preserves_authored_item_examples(source, monkeypatch, example):
+    body = example.format('Bead: ' + source[2]['item'])
     _, rec, head, api, writes, _ = _existing_pr(
-        source, monkeypatch, 'github', draft=False, title=FEAT, visibility=visibility)
-    path = f"repos/{rec['repo']}/pulls/7"
-    api(path, {'body': prose + '\r\n\r\nBead: ' + rec['item']}, method='PATCH')
-    writes.clear()
+        source, monkeypatch, 'github', draft=False, title=FEAT, body=body)
+    checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert writes == []
+
+
+def test_private_repair_keeps_terminated_item_link(source, monkeypatch):
+    body = NOTES + '\n\nBead: ' + source[2]['item'] + '\n'
+    _, rec, head, api, writes, _ = _existing_pr(
+        source, monkeypatch, 'github', draft=False, title=FEAT, visibility='private', body=body)
     checkpoint.record_body_set(rec, 7)
     checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
-    assert writes == [('patch', {'body': prose})]
-    assert api(path)['body'] == prose
+    assert writes[0][1]['body'] == checkpoint.kept_body(body, SUMMARY) + '\n\nBead: ' + rec['item']

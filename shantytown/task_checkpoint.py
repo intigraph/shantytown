@@ -385,8 +385,8 @@ SUMMARY_SECTION = f'{SUMMARY_MARKER}\n{SUMMARY_HEADING}'
 _FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
 
 
-def _summary_start(body):
-    """Offset of the line holding st's own summary marker, or None.
+def _last_unfenced_marker(body, marker):
+    """Offset of the last unfenced line holding the marker, or None.
 
     A marker inside a fenced code block is text the job wrote, not st's. The
     last unfenced marker is taken because st appends its section at the end."""
@@ -400,7 +400,7 @@ def _summary_start(body):
             if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence) \
                     and not bare[opened.end():].strip():
                 fence = None
-        elif bare.strip() == SUMMARY_MARKER:
+        elif bare.strip() == marker:
             start = offset
         offset += len(line)
     return start
@@ -414,7 +414,7 @@ def kept_body(current, summary):
     nothing of the job's own body remains, or when the result would exceed the
     forge limit (then the caller keeps the current body as it is)."""
     base = re.sub(r'(?:\n|\A)\s*Bead:\s*\S+\s*\Z', '', current or '')
-    start = _summary_start(base)
+    start = _last_unfenced_marker(base, SUMMARY_MARKER)
     if start is not None:
         base = base[:start]
     base = base.rstrip()
@@ -436,10 +436,22 @@ def _ending_public(api, repo, forge):
 
 def _public_copy(text):
     from .entities_used import public_text
-    start = _summary_start(text)
+    start = _last_unfenced_marker(text, SUMMARY_MARKER)
     if start is not None:
         text = text[:start].rstrip()
     return public_text(text)
+
+
+def _without_item_trailer(text, trailer):
+    # A forge may add a final newline. Trim only for matching, since a
+    # trailing space or line break in the authored prefix can be meaningful.
+    end = text.rstrip()
+    for suffix in (trailer, trailer.replace('\n', '\r\n')):
+        if end.endswith(suffix):
+            link = trailer.strip()
+            if _last_unfenced_marker(end, link) == len(end) - len(link):
+                return end[:-len(suffix)]
+    return text
 
 
 def _public_body(rec, head, title):
@@ -603,8 +615,7 @@ def finalize(rec, receipt, title, body, *, api, public=None):
     trailer = preflight.item_trailer('', rec['item'], public=False)
     existing = current
     if public:
-        existing = _public_copy(current)
-        existing = existing.removesuffix(trailer).removesuffix(trailer.replace('\n', '\r\n'))
+        existing = _without_item_trailer(_public_copy(current), trailer)
     placeholder = existing.strip().replace('\r\n', '\n') in (
         '', trailer.strip(), WIP_BODY, WIP_BODY + trailer)
     append_summary = not public and body_set_on(rec) == pr
