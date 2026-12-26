@@ -460,7 +460,14 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     def veto():
         # Read with the caller's veto, immediately before any arm or queue jump:
         # a queue failure can land between the gate reads above and the mutation.
-        return queue_refusal(repo, pr, head, run=run) or (outer() if outer is not None else "")
+        if why := queue_refusal(repo, pr, head, run=run) or (outer() if outer is not None else ""):
+            return why
+        current = gh(f"repos/{repo}/pulls/{pr}")
+        if (current.get("node_id") != node_id or current.get("number") != pr
+                or (current.get("head") or {}).get("sha") != head
+                or (current.get("base") or {}).get("ref") != branch):
+            return "the PR identity, head or base changed"
+        return eph.merge_label_refusal(current)
 
     def enable():
         from . import queue_jump
@@ -471,7 +478,6 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
             state, line = read_back()
             if state != "unarmed":
                 return state, line
-            _vetoed(veto)  # before a queue jump too: it is an arm by another route
             note = ""
             if queue_jump.eligible(info, queue_policy, priority):
                 checks = gh(f"repos/{repo}/commits/{head}/check-runs?per_page=100")
@@ -486,14 +492,15 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
                 if green:
                     if execution := _execution.get():
                         execution.command = "queue-jump"
-                    jumped, note = queue_jump.attempt(repo, head, info, run=run)
+                    jumped, note = queue_jump.attempt(
+                        repo, head, info, run=run, before_enqueue=lambda: _vetoed(veto))
                     if jumped or note == "jump refused; normal enqueue":
                         state, line = read_back()
                         if jumped and state not in {"enqueued", "merged"}:
                             raise eph.Refused("jump admission unproved; no normal enqueue attempted")
                         if state != "unarmed":
                             return state, line + "; " + note
-            state, line = _enable(repo, pr, head, read_back=read_back, run=run, dry_run=False)
+            state, line = _enable(repo, pr, head, read_back=read_back, run=run, dry_run=False, veto=veto)
             return state, line + ("; " + note if note else "")
 
     from . import serial_landing

@@ -6149,6 +6149,19 @@ def outstanding_change_request(head: str, verdicts: list[dict]) -> str:
             f"{last['at']}) has no later APPROVE at the current head {head[:12]}")
 
 
+def merge_label_refusal(pr: dict) -> str:
+    # An omitted or malformed label set cannot prove an operator hold absent.
+    raw_labels = pr.get("labels")
+    if (not isinstance(raw_labels, list) or any(
+            not isinstance(label, dict) or not isinstance(label.get("name"), str)
+            or not label["name"].strip() for label in raw_labels)):
+        return "the PR labels are unproved; cannot exclude a merge hold"
+    labels = {label["name"].casefold() for label in raw_labels}
+    if labels & {"hold", "do-not-merge"}:
+        return "the PR has a merge hold"
+    return ""
+
+
 def auto_merge_gate(head: str, pr: dict, reviews: list,
                     verdict: dict | None = None, review_mode: str = "non-author", *,
                     repo: str | None = None, release_files: list | None = None,
@@ -6171,15 +6184,8 @@ def auto_merge_gate(head: str, pr: dict, reviews: list,
                and version_only(pr, release_files))
     if pr.get("author_association") not in INSIDE and not release:
         return "outside contribution: agents never merge these; report blocked for a human"
-    # An omitted or malformed label set cannot prove an operator hold absent.
-    raw_labels = pr.get("labels")
-    if (not isinstance(raw_labels, list) or any(
-            not isinstance(label, dict) or not isinstance(label.get("name"), str)
-            or not label["name"].strip() for label in raw_labels)):
-        return "the PR labels are unproved; cannot exclude a merge hold"
-    labels = {label["name"].casefold() for label in raw_labels}
-    if labels & {"hold", "do-not-merge"}:
-        return "the PR has a merge hold"
+    if why := merge_label_refusal(pr):
+        return why
     author = (pr.get("user") or {}).get("login")
     latest = {}
     for r in reviews:
