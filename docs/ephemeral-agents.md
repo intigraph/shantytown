@@ -1568,9 +1568,14 @@ alert's ticket stays as its signed intent froze it. A job that runs is never sto
 - **Where the number comes from.** No timer reads the board for this. Waiting jobs follow
   priority changes on the next tend listing or the next read before a drain fills a free
   slot. The latter is a single read of only the waiting items, at most once a minute. A full pool
-  reads nothing. So the next free slot goes to the item that is highest now.
+  reads nothing. The final item check before launch also sets the priority used for
+  routing and governor admission. If a demotion puts another eligible ticket first,
+  the drain returns the ticket at its new priority and tries the next one in the same
+  pass. A ticket below the governor’s priority floor stays queued.
 - **A failed read** changes nothing. The last known number counts, and `--list` says that
-  the numbers are old and since when. A job whose item was never read stands as P2, not
+  the numbers are old and since when. If a batch misses an item, its warning stays
+  until a read supplies that item’s priority or the ticket leaves the queue.
+  A job whose item was never read stands as P2, not
   last, until it is.
 - **Above the item.** The administrator or a lead may put a job above its item with
   `--priority N --priority-reason TEXT`. `--list` shows both numbers, who did it and why.

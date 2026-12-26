@@ -262,6 +262,22 @@ def test_an_item_the_read_did_not_find_is_named(tmp_path):
     assert "not found, so their last number counts: it-lost" in line
 
 
+@pytest.mark.parametrize("resolved", ["found", "removed"])
+def test_only_evidence_for_the_missing_item_ends_its_warning(tmp_path, resolved):
+    a = _ticket(tmp_path, "it-a", 0, NOW, "a" * 12)
+    _ticket(tmp_path, "it-b", 1, NOW, "b" * 12)
+    qp.refresh(tmp_path, POLICY, Board(**{"it-b": 1}), now=NOW)
+    qp.listed(tmp_path, [_row("it-b", 2)], NOW + 1, now=NOW + 1)
+    assert _order(tmp_path) == [("it-a", 0), ("it-b", 2)]
+    line, = qp.lines(tmp_path, NOW + 1)
+    assert "OLD" in line and "last number counts: it-a" in line
+    if resolved == "found":
+        qp.listed(tmp_path, [_row("it-a", 1)], NOW + 2, now=NOW + 2)
+    else:
+        eph.settle(tmp_path, a["id"])
+    assert "OLD" not in qp.lines(tmp_path, NOW + 2)[0]
+
+
 def test_a_ticket_whose_item_was_never_read_stands_in_the_middle_not_last(tmp_path):
     _ticket(tmp_path, "it-3", 3, NOW - 9, "a" * 12)
     _ticket(tmp_path, "it-none", None, NOW - 9, "b" * 12)
@@ -440,6 +456,60 @@ def test_the_drain_starts_the_item_that_is_highest_now(board):
     assert [r["item"] for r in eph.live(board.root)] == ["it-late"]
     assert eph.live(board.root)[0]["priority"] == 0
     assert _order(board.root) == [("it-parked", 0), ("it-first", 1)]
+
+
+@pytest.mark.parametrize("competitor,floor", [(True, None), (True, 1), (False, 1)])
+def test_launch_rechecks_order_and_keeps_demoted_ticket(board, monkeypatch, competitor, floor):
+    from shantytown import governor as gov
+    root = board.root
+    for item in (["it-a", "it-b"] if competitor else ["it-a"]):
+        board.put(item, 1)
+        assert _st(root, *TASK, item) == cli.OK
+    qp.listed(root, [vars(i) for i in board.items.values()], cli.time.time())
+    first = eph.tickets(root)[0]
+    board.put("it-a", 2)
+    _stop_running(root)
+    checked = []
+    tier = gov.Tier(at=50, min_priority=floor)
+    verdict = gov.Verdict(gov.Reading(pct=60), pct=60, tier=tier, engaged=(tier,))
+    original = cli._spawn_governor_refusal
+    monkeypatch.setattr(cli, "_account_launch_refusal", lambda *args: "")
+    monkeypatch.setattr(cli, "_governors", lambda a: (types.SimpleNamespace(), {"base": True}))
+    monkeypatch.setattr(cli, "_governor_for", lambda *args: ("base", None, verdict))
+
+    def governor(a, card):
+        rec = getattr(a, "_spawn_candidate_record", None)
+        if rec:
+            level = a._spawn_item_snapshot.priority
+            checked.append((rec["item"], rec["priority"], level))
+            return original(a, card)
+        return ""
+
+    monkeypatch.setattr(cli, "_spawn_governor_refusal", governor)
+    monkeypatch.setattr(qp, "read_items", lambda *args: pytest.fail("unexpected batch"))
+    assert _st(root, "--drain") == cli.OK
+    assert [r["item"] for r in eph.live(root)] == (["it-b"] if competitor else [])
+    assert _order(root) == [("it-a", 2)]
+    kept, = eph.tickets(root)
+    assert kept["state"] == eph.QUEUED and kept["enqueued_at"] == first["enqueued_at"]
+    assert checked == ([("it-b", 1, 1)] if competitor else [("it-a", 2, 2)])
+    if not competitor:
+        assert _st(root, "--drain") == cli.OK
+        assert _order(root) == [("it-a", 2)]
+        assert checked == [("it-a", 2, 2)] * 2
+
+
+def test_exact_claim_still_counts_when_context_is_unreadable(board, monkeypatch):
+    for item in ("it-a", "it-b"):
+        board.put(item, 1)
+        assert _st(board.root, *TASK, item) == cli.OK
+    qp.listed(board.root, [vars(i) for i in board.items.values()], cli.time.time())
+    board.put("it-a", 2)
+    _stop_running(board.root)
+    monkeypatch.setattr(cli, "_spawn_item_context", lambda a, item: "")
+    assert _st(board.root, "--drain") == cli.OK
+    assert [r["item"] for r in eph.live(board.root)] == ["it-b"]
+    assert _order(board.root) == [("it-a", 2)]
 
 
 @pytest.mark.parametrize("step", ["drain", "retry", "refused", "recover", "pool"])

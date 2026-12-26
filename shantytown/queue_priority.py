@@ -67,12 +67,28 @@ def place(ticket: dict, level: int | None, at: float) -> dict:
         return ticket
     out = dict(ticket, priority=level, item_priority=level, item_priority_at=at)
     out.pop("item_unread", None)
+    out.pop("priority_missing", None)
     if raised := ticket.get("raised"):
         # A raise from before `to` existed: the ticket's own number is what was asked for.
         to = raised.get("to", ticket.get("priority"))
         if type(to) is int:
             out.update(raised=dict(raised, to=to), priority=min(level, to))
     return out
+
+
+def yields_slot(root, ticket, policy, skip, now, *, host_hold=False, disk_hold=False):
+    """Re-run routing after a demotion, treating our claim as still waiting."""
+    from . import host_admission
+    from .investigate_alert import alert_ticket
+    jobs = eph.records(root)
+    others = [t for t in eph.tickets(root) if t["id"] not in skip
+              and t["id"] != ticket["id"] and not alert_ticket(t)
+              and (not host_hold or host_admission.overridden(t))
+              and (not disk_hold or eph.reclaims(t))]
+    reserved = [t for t in eph.starting(root, jobs, now) if t["id"] != ticket["id"]]
+    ready = eph.claimable([dict(ticket, state=eph.QUEUED), *others],
+                          eph.live_jobs(jobs), reserved, now, **eph.routing(policy))
+    return not ready or ready[0]["id"] != ticket["id"]
 
 
 def last_known(root, item: str) -> tuple[int | None, float]:
@@ -102,7 +118,7 @@ def start_condition(row: dict, now: float) -> str:
     return ""
 
 
-def follow(root, rows: dict, at: float, now: float) -> list[dict]:
+def follow(root, rows: dict, at: float, now: float, *, wanted=()) -> list[dict]:
     """Move every waiting ticket to where its item stood at `at`. Caller holds lock().
 
     `rows` maps item IDs to listing rows; an item that is not in it keeps its last known
@@ -112,7 +128,13 @@ def follow(root, rows: dict, at: float, now: float) -> list[dict]:
     for t in eph.tickets(root):
         if t.get("state") != eph.QUEUED or at < (t.get("item_priority_at") or 0):
             continue            # launching already, or this listing is older than what it knows
-        new = place(t, _level(rows.get(_source(t)) or {}), at)
+        source = _source(t)
+        level = _level(rows.get(source) or {})
+        new = place(t, level, at)
+        # A later open listing may omit the same item. Only a usable number
+        # for this ticket's source clears the warning, even on a bound haul.
+        if level is None and source in wanted:
+            new = dict(new, priority_missing=True)
         if (row := rows.get(t["item"])) is not None and eph.holds_back(t):
             held = t.get("waits_on") or {}
             if why := start_condition(row, now):
@@ -144,15 +166,11 @@ def _superseded(state, at):
 
 def _accept(root, state, rows, at, now, *, wanted=None):
     """Apply a current answer under the lock without losing a later attempt."""
-    freed = follow(root, rows, at, now)
+    freed = follow(root, rows, at, now, wanted=set(wanted or ()))
     state.update(read_at=at, tried_at=max(at, state.get("tried_at") or 0))
     if at > (state.get("failed_at") or 0):
         state.pop("failed_at", None)
         state.pop("error", None)
-    if wanted is None:
-        state.pop("missing", None)
-    else:
-        state["missing"] = [i for i in wanted if i not in rows]
     _save(root, state)
     return freed
 
@@ -263,6 +281,7 @@ def lines(root, now: float) -> list[str]:
                  f"({state['error']}), the numbers were {read}")
     else:
         line += f"; item priorities {read}"
-    if state.get("missing"):
-        line += "; not found, so their last number counts: " + ", ".join(state["missing"][:5])
+    missing = list(dict.fromkeys(_source(t) for t in queued if t.get("priority_missing")))
+    if missing:
+        line += "; OLD: not found, so their last number counts: " + ", ".join(missing[:5])
     return [line]

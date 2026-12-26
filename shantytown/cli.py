@@ -6342,6 +6342,8 @@ def _spawn_governor_refusal(a, card) -> str:
         rec = getattr(a, "_spawn_candidate_record", None)
         item = (getattr(a, "_bound_first", None) or getattr(a, "_spawn_item_snapshot", None)
                 if rec is not None else None)
+        if rec is not None and item is None and getattr(a, "_claim_read", None):
+            item = a._claim_read[0]
         dreaming = (item is not None and getattr(cfg, "dream", None) is not None
                     and dream_admission.candidate(item, cfg.dream.class_label))
         if not governors:
@@ -6388,7 +6390,11 @@ def _spawn_governor_refusal(a, card) -> str:
                                   rec["spawned_at"] + cfg.governor.dream.lifetime_minutes * 60)
         elif item is not None and rec.get("job") == "task":
             why = verdict.admits(item, card.name)
-            from .spawn_preflight import GovernorExclusion
+            from .spawn_preflight import GovernorExclusion, PriorityWait
+            floor = getattr(verdict, "floor", None)
+            level = getattr(item, "priority", None)
+            if why and floor is not None and level is not None and level > floor:
+                return PriorityWait("governor: " + why)
             return GovernorExclusion("governor: " + why) if why else ""
         return ""
     except Exception as exc:  # noqa: BLE001
@@ -8291,6 +8297,19 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         with eph.lock(a.root):
             if ticket is not None and not eph.owns_claim(a.root, ticket):
                 raise eph.Refused("queue claim expired or replaced")
+            if ticket is not None:
+                from . import queue_priority
+                observed = _spawn_place(a, req, ticket)
+                if observed != ticket:
+                    demoted = eph._priority(observed) > eph._priority(ticket)
+                    ticket = observed
+                    eph.update_ticket_without_grant(a.root, ticket)
+                    if demoted and queue_priority.yields_slot(
+                            a.root, ticket, policy, a._drain_skip, time.time(),
+                            host_hold=a._drain_host_hold, disk_hold=a._drain_disk_hold):
+                        eph.release(a.root, ticket["id"])
+                        a._ticket_yielded = "item priority changed"
+                        return OK
             if workflow is not None:
                 workflow_supersedes = wr.refuse_duplicate(a.root, workflow)
             # Under the ledger lock, before plan(): an over-cap spawn must not
@@ -8529,6 +8548,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["governor_preflight_refusal"] = str(governor_refusal)
             governor_refusal = ""
         if refusal := governor_refusal:
+            if ticket is not None and isinstance(refusal, spawn_preflight.PriorityWait):
+                with eph.lock(a.root):
+                    check_launch()
+                    eph.unreserve(a.root, rec["name"])
+                    eph.give_back(a.root, ticket)
+                    a._ticket_yielded = str(refusal)
+                return OK
             if isinstance(refusal, spawn_preflight.GovernorExclusion):
                 raise eph.Refused(str(refusal) + "; --despite-governor REASON")
             from .fleet_governor import CapacityWait
@@ -9050,7 +9076,14 @@ def _spawn_stand(a, req, ticket, *, read=False) -> dict:
 def _spawn_place(a, req, ticket) -> dict:
     """Where this launch stands: its ticket, or for a start by hand the same fields."""
     if ticket is not None:
-        return ticket
+        # The context read is later. If it failed, the exact claim read
+        # still supplies the number, without another trip to the tracker.
+        if (not req.bound_members and getattr(a, "_spawn_item_snapshot", None) is None
+                and getattr(a, "_claim_read", None)):
+            from . import queue_priority
+            item, at = a._claim_read
+            return queue_priority.place(ticket, getattr(item, "priority", None), at)
+        return _spawn_stand(a, req, ticket)
     place = dict(id=f"direct-{os.getpid()}", priority=a.priority,
                  rank=_spawn_rank(a, req.item), enqueued_at=time.time())
     if a._raised:
@@ -9317,6 +9350,7 @@ def _spawn_item_state(a, item) -> str:
     from .tracker_result import ItemNotFound
     from .work_item import exact
     try:
+        at = time.time()
         found = exact(_tracker(a), item)
     except ItemNotFound:
         return "missing"
@@ -9326,6 +9360,8 @@ def _spawn_item_state(a, item) -> str:
         return "missing" if str(e).startswith("no such item") else "unknown"
     except Exception:  # noqa: BLE001 — unreadable is unknown, never absent
         return "unknown"
+    if (reads := getattr(a, "_drain_reads", None)) is not None:
+        reads[item] = (found, at)
     from .ephemeral import CLOSED_STATUSES, WAITS
     from .queue_priority import start_condition
     if (getattr(found, "status", None) or "").lower() in CLOSED_STATUSES:
@@ -11768,6 +11804,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         # answers and reads live only for an item the queue gained meanwhile.
         skip = frozenset(seen).union(t["id"] for t in eph.tickets(a.root)
                                      if t.get("harness") in full)
+        a._drain_reads = {}
         states = _drain_prefetch_item_states(a, r, disk_hold, skip, host_hold)
         with eph.lock(a.root):
             ticket, notes = eph.claim_next(
@@ -11846,6 +11883,10 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
             ns.root, ns.registry = a.root, getattr(a, "registry", None)
             ns.repo = getattr(a, "repo", None)
             ns._ticket = ticket
+            ns._claim_read = a._drain_reads.get(ticket["item"])
+            ns._drain_skip = skip
+            ns._drain_host_hold = host_hold
+            ns._drain_disk_hold = disk_hold
             if alert_readers is not None:
                 ns._alert_reader = alert_readers[ticket["id"]]
             out = _cmd_spawn(ns)
@@ -11862,6 +11903,10 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
             # That harness has no room, or nobody is signed in to it. Another
             # harness may have both: one waiting ticket must not stop the line.
             full.add(harness)
+            continue
+        if ns is not None and getattr(ns, "_ticket_yielded", None):
+            # Already in seen, so a changing item cannot loop in this pass.
+            print(f"  queue: {ticket['id']}: {ns._ticket_yielded}; kept queued", file=sys.stderr)
             continue
         if ns is not None and getattr(ns, "_ticket_lane_wait", False):
             # Kept queued behind a busy merge lane (aegis-1jtb); other tickets
