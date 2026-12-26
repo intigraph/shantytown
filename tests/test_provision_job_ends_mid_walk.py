@@ -110,6 +110,39 @@ def test_job_whose_teardown_has_begun_is_not_written(host, monkeypatch, capsys):
     assert job_ws.is_dir() and not list(job_ws.iterdir())
 
 
+def test_job_whose_teardown_begins_during_its_own_turn_is_skipped(host, monkeypatch, capsys):
+    """The measured refusal: the record turned ENDING, folder still present,
+    while provision was writing that job's kit; the job consent check then
+    refused the whole run ("job consent does not match the launching job")."""
+    root, ws, job_ws = host
+
+    def ending():
+        rec = eph.read(root, JOB)
+        rec["state"] = eph.ENDING
+        eph.write(root, rec)
+    during_walk(monkeypatch, JOB, ending)
+    assert run(root) == 0
+    output = capsys.readouterr()
+    receipt = json.loads(output.out)
+    assert [agent["name"] for agent in receipt["agents"]] == ["ada"]
+    assert [skip["name"] for skip in receipt["skipped"]] == [JOB]
+    assert f"registration skipped for {JOB}" in output.err
+    assert job_ws.is_dir()
+
+
+def test_refusal_reaches_stdout_json(host, monkeypatch, capsys):
+    """Callers that keep only stdout still learn who refused and why."""
+    root, ws, job_ws = host
+    during_walk(monkeypatch, "ada", lambda: shutil.rmtree(job_ws))
+    assert run(root) != 0
+    output = capsys.readouterr()
+    receipt = json.loads(output.out)
+    assert receipt["version"] == 1 and receipt["owner"] == "shantytown"
+    assert "agents" not in receipt
+    assert receipt["refused"]["name"] == JOB
+    assert receipt["refused"]["reason"] in output.err
+
+
 @pytest.mark.parametrize("state", [eph.LAUNCHING, eph.LIVE])
 @pytest.mark.parametrize("when", ["listing", "walk"])
 def test_running_job_without_its_folder_still_refuses(host, monkeypatch, capsys, state, when):
@@ -123,7 +156,7 @@ def test_running_job_without_its_folder_still_refuses(host, monkeypatch, capsys,
         during_walk(monkeypatch, "ada", lambda: shutil.rmtree(job_ws))
     assert run(root) != 0
     output = capsys.readouterr()
-    assert not output.out
+    assert "agents" not in json.loads(output.out)
     assert JOB in output.err and "registration refused" in output.err
     assert "workspace" in output.err and "skipped" not in output.err
 
@@ -152,7 +185,7 @@ def test_crew_card_without_its_folder_still_refuses(host, monkeypatch, capsys, w
         during_walk(monkeypatch, "ada", lambda: shutil.rmtree(crew_ws))
     assert run(root) != 0
     output = capsys.readouterr()
-    assert not output.out
+    assert "agents" not in json.loads(output.out)
     assert "zed" in output.err and "registration refused" in output.err
     assert "workspace" in output.err and "skipped" not in output.err
 
@@ -172,7 +205,7 @@ def test_every_job_gone_and_no_crew_is_a_refusal(host, monkeypatch, capsys, when
         monkeypatch.setattr(cli, "provision_ws", provision)
     assert run(root) != 0
     output = capsys.readouterr()
-    assert not output.out
+    assert "agents" not in json.loads(output.out)
     assert f"registration skipped for {JOB}" in output.err
     assert "registration refused" in output.err
 

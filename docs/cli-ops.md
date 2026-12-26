@@ -137,12 +137,16 @@ provisioned can leave that earlier card updated; rerunning converges.
 
 Jobs start and end while the walk runs. A job card whose own record says the
 job has ended (state `ending` or `done`) for that same folder is left out and
-nothing is written into it. This also applies when its folder vanishes during
-the job's turn. Each such card is named on stderr (`registration skipped for
+nothing is written into it. The same holds when the record turns `ending`, or
+the folder vanishes, during that job's own turn: the failure it causes (for
+example the job consent check) is not the run's. Each such card is named on stderr (`registration skipped for
 <card>: <reason>`) and in the receipt's `skipped` list (`name`, `reason`); the
 `agents` rows are unchanged. A crew card without its folder, a launching or
 live job without its folder, and any other failure still refuse the whole run.
-A run that skips every selected card registers nothing and refuses.
+A run that skips every selected card registers nothing and refuses. With
+`--json`, a refusal also prints `{"version": 1, "owner": "shantytown",
+"refused": {"name", "reason"}, "skipped": [...]}` on stdout, with no `agents`
+key, so a caller that keeps only stdout still sees the cause.
 
 ## Session credential refusal
 

@@ -13726,7 +13726,7 @@ def _ended_job(root, card) -> str:
     if ws.is_dir():
         # Teardown marks ENDING before it removes the folder; a kit written now
         # lands in a folder being removed, and the job consent check refuses it.
-        return f"job ended (state {rec['state']}): its workspace is being torn down; not written"
+        return f"job ended (state {rec['state']}): its workspace is being torn down"
     return f"job ended (state {rec['state']}): its workspace is gone"
 
 
@@ -13806,10 +13806,12 @@ def _cmd_provision(a) -> int:
                 servers = provision_ws(card, a.root, settings_path=settings(card),
                                        require_manifest=True)
             except (ValueError, OSError, LookupError, ProvisionError):
-                # Only a folder gone with its job ended is left out; any other
-                # failure, or a running job's, still refuses the run.
+                # Teardown can mark the job ENDING during its own turn, folder
+                # still present: the job consent check then refused the whole
+                # run (measured). Only a job whose record now says it ended is
+                # left out; a running job's failure still refuses the run.
                 reason = _ended_job(a.root, card)
-                if not reason or Path(card.workspace).expanduser().is_dir():
+                if not reason:
                     raise
                 skip(card, reason)
                 current = None
@@ -13825,6 +13827,12 @@ def _cmd_provision(a) -> int:
         # unattributable among every card the host walks.
         where = f" for {current}" if current else ""
         print(f"registration refused{where}: {e}", file=sys.stderr)
+        if a.json:
+            # Callers that keep stdout only still learn who refused and why.
+            # No "agents" key, so a reader of agents cannot take this as success.
+            print(json.dumps({"version": 1, "owner": "shantytown",
+                              "refused": {"name": current, "reason": str(e)},
+                              "skipped": skipped}))
         return REFUSED
     if a.json:
         print(json.dumps({"version": 1, "owner": "shantytown", "agents": results,
