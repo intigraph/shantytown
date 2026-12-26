@@ -254,6 +254,33 @@ def declare_metadata(rec, title, body):
     return _write_declared(rec, doc)
 
 
+def declare_hold_retry(rec, pr, pending):
+    """A refused push has no verified receipt to carry the missed comment."""
+    interval = {key: pending[key] for key in ('since', 'through')}
+    _write_declared(rec, {**_declared_doc(rec), 'hold_retry': {'pr': pr, **interval}})
+
+
+def recover_hold_retry(rec, outcome):
+    from datetime import datetime, timezone
+    from . import hold_comment
+    marker = _declared_doc(rec).get('hold_retry')
+    if not isinstance(marker, dict) or type(marker.get('pr')) is not int:
+        return
+    pr = marker['pr']
+    if pr != rec.get('pr') or pr != outcome.get('pr', pr):
+        return
+    # Job-writable metadata cannot supply public text or extend the job interval.
+    try:
+        since = datetime.fromisoformat(marker['since'])
+        through = datetime.fromisoformat(marker['through'])
+        if not datetime.fromtimestamp(rec['spawned_at'], timezone.utc) <= since <= through <= datetime.now(timezone.utc):
+            return
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return
+    comment = hold_comment.prepare(rec.get('hold_details'), (since, through))
+    outcome.update(pr=pr, hold={**outcome.get('hold', {'set': False}), **comment})
+
+
 def record_body_set(rec, pr):
     """Mark that this job set PR #pr's body itself, for the DONE ending.
 
@@ -913,7 +940,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
             # Not `head`: readers of the ledger take that key as a pushed commit.
             outcome['local_head'] = head
         if pr_hold.wanted(rec) or getattr(error, 'needs_hold', False):
-            outcome['hold'] = {'set': False, 'reason': 'publication failed'}
+            outcome.setdefault('hold', {'set': False, 'reason': 'publication failed'})
+    if not (outcome.get('hold') or {}).get('comment_reason'):
+        recover_hold_retry(rec, outcome)
     retry = rec.get('hold_retry')
     if retry and retry['pr'] == outcome.get('pr') and not (outcome.get('hold') or {}).get('comment_reason'):
         from datetime import datetime, timezone

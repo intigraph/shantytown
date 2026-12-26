@@ -166,9 +166,9 @@ def settle_new(api, repo, number, *, forge, because="", details=None):
     why = ""
     comment = {}
     try:
-        from .hold_comment import explain
+        from .hold_comment import explain, prepare
         interval = ensure(api, repo, number, forge=forge)
-        comment = explain(api, repo, number, details, interval, forge=forge)
+        comment = explain(api, repo, number, prepare(details, interval), forge=forge)
     except Exception as error:  # noqa: BLE001 - reported, and the draft stays
         why = _why(error)
     held, is_draft = _state(api, repo, number)
@@ -185,12 +185,13 @@ def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_o
 
     An armed merge does not look at labels again, so the label alone does not
     stop it. Never raises; for endings that publish nothing."""
-    from .hold_comment import explain
+    from .hold_comment import explain, prepare
     try:
         interval = ensure(api, repo, number, forge=forge)
     except Exception as error:
         return {"set": _state(api, repo, number)[0], "reason": _why(error)}
     held = {"set": True}
+    comment = prepare(details, interval)
     if forge == "github":
         try:
             from .pr_auto_merge import disarm
@@ -200,7 +201,7 @@ def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_o
                 held["disarm"] = f"auto-merge is {state}, not withdrawn"
         except Exception as error:
             held["disarm"] = "auto-merge withdrawal unverified: " + _why(error)
-    held.update(explain(api, repo, number, details, interval, forge=forge))
+    held.update(explain(api, repo, number, comment, forge=forge))
     return held
 
 

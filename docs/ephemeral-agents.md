@@ -4145,9 +4145,12 @@ st repo pr example/widget --renew-hold 15 --dry-run \
 ```
 
 If the comment cannot be verified, the label stays. The job result reports
-the missing comment. Reap checks the label history and existing comments
-before retrying. It requires a single application of the label during the
-recorded interval and no later removal or replacement. On GitHub, only
+the missing comment even if withdrawing auto-merge or pushing failed.
+Before the first post and each retry, st checks for a single application
+of the label by its own account during the recorded interval. A replacement
+label or a newer trusted explanation supersedes the pending comment.
+Immediately before pushing to a held PR, st reads the label again. A missing
+or unreadable label stops the push. On GitHub, only
 comments from the posting account, owners, members and collaborators count.
 On Forgejo the posting account counts. For other authors st ignores a
 `hold-v1` comment only when the repository confirms read-only or no access.

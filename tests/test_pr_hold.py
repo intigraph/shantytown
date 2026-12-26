@@ -65,7 +65,7 @@ class Forge:
         if path == "user":
             return {"login": "writer"}
         if tail == ("issues/7/timeline" if self.forge == "forgejo" else "issues/7/events"):
-            return self.events
+            return self.events if "page=1" == path.split("&")[-1] else []
         if tail == "issues/7/comments":
             if body is None:
                 return self.comments[:] if "page=1" == path.split("&")[-1] else []
@@ -95,6 +95,7 @@ class Forge:
                 raise pr_preflight.GitHubError("POST", path, 1, 403, "forbidden")
             if "label-ignored" not in self.faults:
                 self.pull["labels"].append({"name": "hold"})
+                self.events.append(hold_event(self.forge, datetime.now(timezone.utc)))
             self._write("label")
             if "label-lost" in self.faults:
                 raise OSError("reply lost")
@@ -324,7 +325,7 @@ def existing(repair, monkeypatch):  # noqa: F811
     comments = Forge("o/n", "branch", head, base)
 
     def gh(path, body=None, **_):
-        if path == "user" or "/comments" in path:
+        if path == "user" or "/comments" in path or "/events?" in path:
             return comments(path, body)
         if body is None:
             return json.loads(json.dumps(info))
@@ -334,6 +335,7 @@ def existing(repair, monkeypatch):  # noqa: F811
             raise OSError("forbidden")
         if "ignore" not in order:
             info["labels"].append({"name": "hold"})
+            comments.events.append(hold_event("github", datetime.now(timezone.utc)))
         return info["labels"]
 
     def push(*args):
@@ -341,13 +343,14 @@ def existing(repair, monkeypatch):  # noqa: F811
             order.append("push")
         return run(*args)
 
-    return SimpleNamespace(rec=rec, head=head, info=info, gh=gh, git=push, order=order)
+    return SimpleNamespace(rec=rec, head=head, info=info, gh=gh, git=push, order=order, forge=comments)
 
 
 def test_existing_pr_is_labelled_and_disarmed_before_the_push(existing):
     result = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
     assert existing.order == ["label", "disarm", "push"]
     assert result["hold"] == {"set": True}
+    assert len(existing.forge.comments) == 1
     assert existing.info["labels"] == [{"name": "keep"}, {"name": "hold"}]
 
 
@@ -865,8 +868,7 @@ def test_retry_respects_trusted_comments(held, association):
         assert hold_comment.retry_one(request, rec, pending) == "verified"
         assert len(fake.comments) == 2
     else:
-        with pytest.raises(eph.Refused):
-            hold_comment.retry_one(request, rec, pending)
+        assert hold_comment.retry_one(request, rec, pending) == "superseded"
         assert not fake.log
     assert len(calls) == int(fake.forge == "forgejo")
 
@@ -928,6 +930,7 @@ def test_disarm_before_comment_timeout(existing, push):
         held = pr_hold.hold_existing(request, "o/n", 7)
     assert observed == [["label", "disarm"]]
     assert held["set"] and held["pending"]
+    assert existing.order.count("push") == int(push)
 
 
 @pytest.mark.parametrize("permission", ["none", "read", "write", "admin", "owner", "", None])
@@ -961,7 +964,6 @@ def test_guard_hold_finish_and_reap(source, monkeypatch, missing):
     fake = Forge(rec["repo"], branch, head, HEAD, exists=True,
                  faults=["comment-refused"] if missing else [])
     fake.pull["draft"] = True
-    fake.events.append(hold_event("github", datetime.now(timezone.utc)))
     held = pr_hold.settle_new(fake, rec["repo"], 7, forge="github", because="protected path")
     receipt = dict(repo=rec["repo"], pr=7, head=head, branch=branch, verified=True,
                    hold_missing=bool(held.get("pending")))
@@ -997,9 +999,101 @@ def test_comment_retry_preserves_disarm_error(tmp_path, monkeypatch):
     assert "hold-v1 comment missing" in pr_hold.line(held)
     job = _rec(tmp_path, result={"verdict": "done"}, state=eph.DONE, repo="o/n",
                end_publication={"pr": 7, "hold": held})
-    fake.events.append(hold_event("github", datetime.fromisoformat(held["pending"]["since"])))
     fake.faults.clear()
     assert not hold_comment.retry(tmp_path, lambda rec: nullcontext(fake))
     saved = eph.read(tmp_path, job["name"])["end_publication"]["hold"]
     assert saved["comment"] == "verified" and "head unreadable" in pr_hold.line(saved)
     assert "hold-v1 comment" not in pr_hold.line(saved)
+
+
+@pytest.mark.parametrize("fault", ["removed", "unreadable"])
+def test_hold_must_survive_comment(existing, fault):
+    def request(path, body=None, **kwargs):
+        if existing.forge.comments and path.endswith("/pulls/7"):
+            if fault == "unreadable":
+                raise OSError()
+            existing.info["labels"].clear()
+        return existing.gh(path, body, **kwargs)
+
+    with pytest.raises(eph.Refused, match="NOT HELD.*nothing was pushed"):
+        pub.publish(existing.rec, existing.head, gh=request, git=existing.git)
+    assert existing.order == ["label", "disarm"]
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+def test_first_comment_respects_newer_hold(existing, monkeypatch, replacement):
+    def disarm(*args, **kwargs):
+        now = datetime.now(timezone.utc)
+        if replacement:
+            event = hold_event("github", now, 2)
+            event["actor"]["login"] = "other"
+            existing.forge.events.append(event)
+        else:
+            existing.forge.comments.append(dict(id=1, user={"login": "other"},
+                author_association="OWNER", body='hold-v1 {"kind":"security"}', created_at=now.isoformat()))
+        return "unarmed", ""
+
+    monkeypatch.setattr(pr_auto_merge, "disarm", disarm)
+    result = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert result["hold"]["comment"] == "superseded"
+    assert len(existing.forge.comments) == int(not replacement)
+
+
+@pytest.mark.parametrize("fault", ["unknown", "raises", "push"])
+def test_failed_publication_keeps_explanation(existing, monkeypatch, tmp_path, fault):
+    from contextlib import nullcontext
+
+    def disarm(*args, **kwargs):
+        if fault == "raises":
+            raise OSError("disarm interrupted")
+        return ("unarmed" if fault == "push" else "unknown"), ""
+
+    monkeypatch.setattr(pr_auto_merge, "disarm", disarm)
+    monkeypatch.setattr(task_checkpoint, "final_metadata", lambda *a: (TITLE, SUMMARY))
+    if fault == "push":
+        existing.forge.faults.add("comment-refused")
+
+    def git_call(*args):
+        if args[2] == "push":
+            assert fault == "push"
+            return SimpleNamespace(returncode=1)
+        return existing.git(*args)
+
+    publish = pub.publish
+    monkeypatch.setattr(pub, "publish",
+                        lambda rec, head, gh, git: publish(rec, head, gh=gh, git=git_call))
+    rec = {**existing.rec, "item": "it-1", "spawned_at": 1}
+    eph.write(tmp_path, rec)
+    task_checkpoint.preserve(tmp_path, rec, api=existing.gh, verdict="done")
+    outcome = rec["end_publication"]
+    assert outcome["state"] == "unpublished"
+    assert ("push refused" if fault == "push" else "disarm") in outcome["reason"]
+    assert set(outcome["hold"]["pending"]) == {"body", "since", "through"}
+    assert not existing.forge.comments
+    rec.update(result={"verdict": "blocked"}, state=eph.DONE)
+    eph.write(tmp_path, rec)
+    existing.forge.faults.clear()
+    for _ in range(2):
+        assert not hold_comment.retry(tmp_path, lambda rec: nullcontext(existing.gh))
+    assert len(existing.forge.comments) == 1
+    saved = eph.read(tmp_path, rec["name"])["end_publication"]
+    assert saved["reason"] == outcome["reason"]
+
+
+def test_explicit_refusal_carries_retry_to_blocked_ending(existing, tmp_path, monkeypatch):
+    rec = {**existing.rec, "item": "it-1", "spawned_at": 1}
+    eph.write(tmp_path, rec)
+    monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **k: ("unknown", ""))
+    with pytest.raises(eph.Refused, match="disarm"):
+        pub.publish(rec, existing.head, gh=existing.gh, git=existing.git)
+    doc = task_checkpoint._declared_doc(rec)
+    marker = doc["hold_retry"]
+    marker["body"] = "untrusted"
+    task_checkpoint._write_declared(rec, doc)
+    task_checkpoint.preserve(tmp_path, eph.read(tmp_path, rec["name"]), api=existing.gh, verdict="blocked")
+    saved = eph.read(tmp_path, rec["name"])["end_publication"]
+    assert "push" not in existing.order and saved["state"] == "local"
+    assert "unknown" in saved["hold"]["disarm"]
+    pending = saved["hold"]["pending"]
+    assert parse_hold(pending["body"])["kind"] == "review"
+    assert pending["since"] == marker["since"] and pending["through"] == marker["through"]

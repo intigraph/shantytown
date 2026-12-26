@@ -144,8 +144,7 @@ def write(api, repo, number, body, *, forge, start, login, permissions=None):
         raise eph.Refused("hold label no longer verified")
 
 
-def explain(api, repo, number, values, interval, *, forge):
-    from .review_hold import _own_login
+def prepare(values, interval):
     if interval is None:
         return {}
     now, through = interval
@@ -153,13 +152,22 @@ def explain(api, repo, number, values, interval, *, forge):
         body = render(values, now)
     except eph.Refused:
         return {"comment_reason": "hold-v1 comment missing, deadline expired before publication"}
+    return {"comment_reason": "hold-v1 comment missing or unverified, retry pending",
+            "pending": {"body": body, "since": now.isoformat(),
+                        "through": through.isoformat()}}
+
+
+def explain(api, repo, number, comment, *, forge):
+    if "pending" not in comment:
+        return comment
+    rec = {"repo": repo, "forge": forge, "end_publication": {"pr": number}}
     try:
-        write(api, repo, number, body, forge=forge, start=now, login=_own_login(api))
+        result = retry_one(api, rec, comment["pending"])
     except Exception:
-        return {"comment_reason": "hold-v1 comment missing or unverified, retry pending",
-                "pending": {"body": body, "since": now.isoformat(),
-                            "through": through.isoformat()}}
-    return {}
+        return comment
+    if result == "verified":
+        return {}
+    return {"comment": result, "comment_reason": "hold-v1 comment missing, " + result}
 
 
 def renew(api, repo, number, values, *, forge="github", dry_run=False):
@@ -227,7 +235,7 @@ def retry_one(api, rec, pending):
     row = newest(api, f"repos/{repo}/issues/{number}/comments", login, forge, permissions)
     if current(row, at):
         if not matches(row, login, body):
-            raise eph.Refused("a newer hold comment needs inspection")
+            return "superseded"
     else:
         write(api, repo, number, body, forge=forge, start=at, login=login, permissions=permissions)
     return "verified"
