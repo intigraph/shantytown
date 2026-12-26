@@ -1785,3 +1785,53 @@ def test_held_uv_cache_refuses_linked_ancestor(validated, component):
     ancestor.symlink_to(outside, target_is_directory=True)
     reap(validated, rec=rec, retain_until=time.time() + 3600)
     assert (outside / cache.relative_to(ancestor) / 'archive-v0/env/blob').is_file()
+
+
+@pytest.mark.parametrize('case', [
+    'held-swap', 'clean-swap', 'build-swap', 'staged', 'untagged', 'unknown', 'inventory-swap',
+])
+def test_cleanup_preserves_changed_candidate(validated, case):
+    _, _, tree = validated
+    rec = cache_job(tree)
+    if case in ('held-swap', 'build-swap'):
+        (tree / 'source').write_text('uncommitted')
+    if case == 'build-swap':
+        path = tree / 'node_modules'
+        path.mkdir()
+    else:
+        path = uv_cache(tree)
+        # A nested link would independently block whole-tree removal.
+        (path / 'wheels-v5/pypi/sample/1.0-py3-none-any').unlink()
+    note = path / 'notes'
+
+    def replace():
+        path.rename(tree.parent / 'original')
+        path.mkdir()
+        if case != 'build-swap':
+            (path / 'CACHEDIR.TAG').write_bytes(c.CACHEDIR_SIGNATURE)
+        note.write_text('keep')
+
+    def busy(p):
+        if p == path and not note.exists():
+            if case.endswith('-swap'):
+                replace()
+            else:
+                note.write_text('keep')
+                if case == 'staged':
+                    git('-C', tree, 'add', '-f', note)
+                elif case == 'untagged':
+                    (path / 'CACHEDIR.TAG').unlink()
+        return False
+
+    def run(*args):
+        if args[-2:] == ('--', '.work/job-env/uv-cache'):
+            if case == 'unknown' and note.exists():
+                return subprocess.CompletedProcess(args, 1, '', 'unreadable')
+            if case == 'inventory-swap' and not note.exists():
+                replace()
+        return c.git(*args)
+
+    rows = reap(validated, rec=rec, busy=busy, run=run)
+    assert note.read_text() == 'keep'
+    assert any(row['bytes'] == 0 and ('changed' in row['reason'] or 'inventory' in row['reason'])
+               for row in rows), rows
