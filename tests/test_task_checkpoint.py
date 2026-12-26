@@ -1033,6 +1033,9 @@ def test_repair_preserves_authored_body(source, monkeypatch, forge, draft):
     pull = api(f"repos/{rec['repo']}/pulls/7")
     assert pull['body'] == body
     assert pull['draft'] is draft
+    checkpoint.finalize(rec, rec['publication'], FEAT, 'Another repair.', api=api)
+    assert writes == []
+    assert api(f"repos/{rec['repo']}/pulls/7")['body'] == body
 
 
 @pytest.mark.parametrize('body', [None, '', '  ', checkpoint.WIP_BODY])
@@ -1043,8 +1046,30 @@ def test_repair_fills_empty_or_checkpoint_body(source, monkeypatch, body):
     if body:
         api(f"repos/{rec['repo']}/pulls/7", {'body': body + '\n\nBead: ' + rec['item']}, method='PATCH')
         writes.clear()
-    checkpoint.finalize(rec, receipt, FEAT, SUMMARY, api=api)
+    report = SUMMARY + ' SKIPPED: per-job Shuttle key check (source-only work)'
+    title, generated = checkpoint.final_metadata(rec, head, report)
+    checkpoint.finalize(rec, receipt, title, generated, api=api)
     assert writes == [('patch', {'body': SUMMARY + '\n\nBead: ' + rec['item']})]
+
+
+@pytest.mark.parametrize(('report', 'expected'), [
+    ('Fixed recovery. 12 tests passed. SKIPPED: per-job Shuttle key check (source-only work)',
+     'Fixed recovery. 12 tests passed.'),
+    ('Fixed task-order reporting', 'Fixed task-order reporting'),
+    ('Fixed task-order error handling.', 'Fixed task-order error handling.'),
+    ('Fixed deployment preflight and internal gates.', 'Fixed deployment preflight and internal gates.'),
+    ('Fixed recovery. Internal gate: passed. 12 tests passed. Hook pairing UNKNOWN.',
+     'Fixed recovery. 12 tests passed.'),
+    ('Fixed recovery. publication recorded; tested head abc, published head def: details',
+     'Fixed recovery.'),
+    ('SKIPPED: per-job Shuttle key check (source-only work)\npublication recorded',
+     'fix(module): finish the change'),
+])
+def test_generated_description_preserves_prose(source, report, expected):
+    _, ws, rec = source
+    git(ws, 'commit', '--allow-empty', '-qm', 'fix(module): finish the change')
+    head = git(ws, 'rev-parse', 'HEAD')
+    assert checkpoint.final_metadata(rec, head, report)[1] == expected
 
 
 def test_new_pr_omits_internal_report_lines(source):

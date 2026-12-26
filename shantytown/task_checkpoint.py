@@ -183,6 +183,18 @@ def kept_title(current, proposed, *, scope_change=False):
     return existing
 
 
+# Receipts can share a line with the change and its test results. Match
+# their status syntax so a description of the reporting code survives.
+_REPORT_RECEIPT = re.compile(
+    r'(?:^|[ \t])(?:'
+    r'publication recorded(?:; tested head .*)?'
+    r'|publication receipt retained: .*'
+    r'|(?:SKIPPED|MISSING|PASSED|FAILED): (?:per-job )?Shuttle key check(?: \(source-only work\))?'
+    r'|(?:internal gates?|deployment preflight|(?:per-job )?Shuttle key check|'
+    r'shuttle_run|task-order|hook pairing):? (?:passed|failed|skipped|missing|unknown|error|ok)'
+    r')(?:[.;](?=\s|$)|\s*$)', re.I)
+
+
 def _description(summary):
     """Keep report bookkeeping on the evidence item, including appended receipts."""
     from .entities_used import FENCE
@@ -193,10 +205,12 @@ def _description(summary):
             in_block = line.strip() != '```'
         elif line.strip() == '```' + FENCE:
             in_block = True
-        elif not re.search(r'publication recorded|publication receipt retained:|'
-                           r'shuttle key check|internal gates?\b|deployment preflight|'
-                           r'per-job shuttle|shuttle_run|task-order', line, re.I):
-            lines.append(line)
+        else:
+            cleaned = _REPORT_RECEIPT.sub('', line)
+            if cleaned == line:
+                lines.append(line)
+            elif cleaned.strip():
+                lines.append(cleaned.strip())
     return '\n'.join(lines).strip()
 
 
