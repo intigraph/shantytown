@@ -294,6 +294,8 @@ class Refiller:
                 kept = {item: at for item, at in seen.items() if item in current}
                 if kept:
                     laps[worker] = kept
+        from . import dream_drain
+        snapshot = dream_drain.active(self.root)
         for worker in free:
             if time.monotonic() - started >= self.budget:
                 observations[worker] = {'at': self.clock(), 'state': 'budget-exhausted'}
@@ -301,9 +303,8 @@ class Refiller:
             # Rotate after an attempted member, including an UNKNOWN preview;
             # otherwise a slow first member starves the rest on every tick.
             state['last_worker'] = worker
-            from . import dream_drain
-            maximum = (dream_drain.limit(self.root, self.reg.get(worker))
-                       if dream_drain.active(self.root)[1] else None)
+            maximum = (dream_drain.limit(self.root, self.reg.get(worker), snapshot=snapshot)
+                       if snapshot[1] else None)
             seen = laps.setdefault(worker, {})
             for served_lane, row in lane_sequence(rows, quota, occupied):
                 if time.monotonic() - started >= self.budget:

@@ -41,13 +41,15 @@ def _sample(previous, name, reading, now):
     return at, pct > 0 and (rolled or pct > old.get("pct", 0))
 
 
-def observe(state, readings, policy, now):
+def observe(state, readings, policy, now, *, accepted=None):
     """Any account can prove spend. Only a complete sweep can prove an idle week."""
     due = state.setdefault("due", now + WEEK)
     previous = state.setdefault("usage", {})
     covered = bool(readings)
     for name, (harness, reading) in readings.items():
         at, spent = _sample(previous, name, reading, now)
+        if accepted is not None and at is not None:
+            accepted[name] = harness, previous[name]
         if at is None or at < due:
             covered = False
         if spent:
@@ -226,10 +228,11 @@ def _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
             alert("missed weekly usage check, reconcile sprint history")
         state["checked"] = now
         readings = _readings(cfg, governors, now, alert)
-        event = observe(state, readings, policy, now)
+        accepted = {}
+        event = observe(state, readings, policy, now, accepted=accepted)
         if policy.drain_pct or "drains" in state:
             from . import dream_drain
-            dream_drain.update(root, policy, state, readings, cards, stopped, panes,
+            dream_drain.update(root, policy, state, accepted, cards, stopped, panes,
                                admin, inbox, now, save, alert)
             if event and not dream_drain.ready(root, policy, state, event, now):
                 event = None
@@ -239,6 +242,12 @@ def _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
         elif event:
             try:
                 participants = sprint._participants(cards.values(), policy, stopped)
+                if policy.drain_pct:
+                    # A new lane assignment would keep a draining lead's plate
+                    # nonempty forever. Their contribution is the requested part.
+                    leads, owner = participants
+                    finishing = {name for d in state["drains"].values() for name in d["finishing"]}
+                    participants = [lead for lead in leads if lead not in finishing], owner
             except ValueError as error:
                 alert(str(error))
             else:

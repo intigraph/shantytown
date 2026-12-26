@@ -529,3 +529,24 @@ def test_drain_promotion_requires_audited_admin(tmp_path, monkeypatch):
     work_item.command(args, f.tracker)
     assert f.tracker.get(item.id).priority == 0
     assert "ops raised priority" in (tmp_path / "items" / f"{item.id}.json").read_text()
+
+
+def test_new_window_already_high_and_policy_rollback(tmp_path, capsys):
+    from shantytown import dream_drain
+    f = draining(tmp_path)
+    f.tick(base=Reading(pct=80, at=NOW, reset_at=NOW+500))
+    f.tick(505, base=Reading(pct=81, at=NOW+505, reset_at=NOW+WEEK))
+    assert len(f.box.unread("team")) == 2
+    dream_drain.show(tmp_path)
+    assert f"claude drained=yes since={NOW+505} finishing=team" in capsys.readouterr().out
+    (tmp_path / "shantytown.toml").write_text(CONFIG)
+    assert not dream_drain.metrics(tmp_path)
+    assert dream_drain.limit(tmp_path, f.reg.all().exact()[-1]) is None
+
+
+@pytest.mark.parametrize("extra", ['drain_pct = { codex = -1 }', 'keep = "all"',
+                                   'priority_max = true', 'retro_wait_minutes = 0'])
+def test_invalid_drain_policy(tmp_path, extra):
+    (tmp_path / "shantytown.toml").write_text(CONFIG + extra)
+    with pytest.raises(config.ConfigError):
+        config.load(tmp_path)

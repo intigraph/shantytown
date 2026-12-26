@@ -63,12 +63,14 @@ def finish_turn(root, agent):
         record = store(root).get(agent)
     if record is None:
         return False
+    reason = f"after-turn hold by {record.by or 'operator'}: {record.reason}"
+    if record.by == "dream" and record.reason == "dream drain":
+        reason = record.reason
     log = Path(root) / "agent-holds" / f"{agent}.stop.log"
     with log.open("ab") as output:
         subprocess.Popen(
             [sys.executable, "-m", "shantytown.cli", "--root", str(root),
-             "agent", "stop", agent, "--reason",
-             f"after-turn hold by {record.by or 'operator'}: {record.reason}"],
+             "agent", "stop", agent, "--reason", reason],
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
             start_new_session=True,
         )

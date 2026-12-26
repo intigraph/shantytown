@@ -18,10 +18,10 @@ def active(root):
     return policy, {h: d for h, d in drains.items() if h in policy.drain_pct}
 
 
-def limit(root, card):
+def limit(root, card, *, snapshot=None):
     if root is None or not (Path(root) / sprint.STATE_FILE).exists():
         return None
-    policy, drains = active(root)
+    policy, drains = snapshot or active(root)
     if drains and card.name not in policy.keep and not looks_like_job(card.name):
         if harness.name_for(card, root=root) in drains:
             return policy.priority_max
@@ -39,6 +39,38 @@ def _written(path):
         return False
 
 
+def _sources(previous, readings, h, threshold):
+    # Several accounts can hold a harness. An absent or stale sibling
+    # cannot release another account's remaining window.
+    sources = previous.copy()
+    crossed = {}
+    for name, (kind, sample) in readings.items():
+        if kind != h:
+            continue
+        reset = sample["reset"]
+        prior = sources.get(name)
+        if prior and (sample["at"] >= prior or (reset and reset > prior + sprint.RESET_JITTER_S)):
+            del sources[name]
+        if name in sources:
+            if prior is None and reset:
+                sources[name] = reset
+        elif sample["pct"] >= threshold:
+            crossed[name] = reset
+    return sources, crossed
+
+
+def _resets(state, inbox, save, alert):
+    pending = state.get("reset_notices", {})
+    for key, (admin, body) in list(pending.items()):
+        try:
+            inbox.deliver_once(admin, body, key)
+        except Exception:
+            alert(f"dream drain reset delivery to {admin} failed")
+            continue
+        del pending[key]
+        save()
+
+
 def update(root, policy, state, readings, cards, stopped, panes, admin, inbox, now, save, alert):
     drains = state.setdefault("drains", {})
     for h in list(drains):
@@ -46,46 +78,35 @@ def update(root, policy, state, readings, cards, stopped, panes, admin, inbox, n
             del drains[h]
     for h, threshold in policy.drain_pct.items():
         drain = drains.get(h)
-        sources = drain["sources"] if drain else {}
-        for name, (kind, reading) in readings.items():
-            if kind != h or reading is None:
-                continue
-            sample = state["usage"].get(name, {})
-            at = reading.at if reading.at is not None else now
-            if reading.cache_age is not None:
-                at = min(at, now - reading.cache_age)
-            if at != sample.get("at"):
-                continue
-            reset = reading.reset_at
-            prior = sources.get(name)
-            if prior and (at >= prior or (reset and reset > prior + sprint.RESET_JITTER_S)):
-                del sources[name]
-            if reading.pct >= threshold and name not in sources:
-                sources[name] = reset
-            elif name in sources and prior is None and reset:
-                sources[name] = reset
+        sources, crossed = _sources(drain["sources"] if drain else {}, readings, h, threshold)
         if drain and not sources:
             names = sorted(set(drain["targets"]) & stopped.keys())
             commands = ", ".join(f"st agent new {shlex.quote(n)}" for n in names)
-            inbox.deliver_once(admin, f"{h} dream drain ended. Stopped: {', '.join(names) or 'none'}. "
-                               f"{commands}", f"dream-reset:{h}:{drain['since']}")
+            body = f"{h} dream drain ended. Stopped: {', '.join(names) or 'none'}. {commands}"
+            key = f"dream-reset:{h}:{drain['since']}"
+            state.setdefault("reset_notices", {})[key] = [admin, body]
             del drains[h]
+            drain = None
             save()
-            continue
+        sources.update(crossed)
         if not sources:
             continue
-        if not drain:
+        if drain:
+            drain["sources"] = sources
+        else:
             drain = drains[h] = dict(since=now, sources=sources, targets=[], notified=[])
             if policy.retro:
                 state.setdefault("parts_since", now)
                 (Path(root) / "dream-parts").mkdir(exist_ok=True)
+        live = []
         for name, card in cards.items():
             if (name in policy.keep or looks_like_job(name) or not card.pane
                     or harness.name_for(card, root=root) != h or not panes.exists(card.pane)):
                 continue
+            live.append(name)
             if name not in drain["targets"]:
                 drain["targets"].append(name)
-        drain["finishing"] = sorted(set(drain["targets"]) - stopped.keys() - set(policy.keep))
+        drain["finishing"] = sorted(live)
         save()
         for name in drain["finishing"]:
             if name in drain["notified"]:
@@ -103,6 +124,7 @@ def update(root, policy, state, readings, cards, stopped, panes, admin, inbox, n
                 continue
             drain["notified"].append(name)
             save()
+    _resets(state, inbox, save, alert)
 
 
 def ready(root, policy, state, event, now):
@@ -138,7 +160,10 @@ def at_stop(root, name):
         return
     if stop_event._plate_reader(Path(root), require_complete=True, owners=[name])(name) is not None:
         return
-    agent_hold.hold(root, name, "dream", "dream drain")
+    # A slow tracker read can straddle a reset or a policy rollback.
+    current, latest = active(root)
+    if latest.get(harness.name_for(card, root=root), {}).get("since") == drain["since"] and name not in current.keep:
+        agent_hold.hold(root, name, "dream", "dream drain")
 
 
 def status(root):
