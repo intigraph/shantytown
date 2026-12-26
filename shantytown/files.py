@@ -384,6 +384,10 @@ class FilesTracker:
         comment = fields.pop('transition_comment', None)
         selected = fields.pop("blocker_kind", None)
         reason = fields.pop("defer_reason", None)
+        added, removed = (tuple(fields.pop(verb + "_labels", ())) for verb in ("add", "remove"))
+        # Older updates stored CLI comma strings. Iterating one would erase every hold.
+        if (selected is not None or added or removed) and isinstance(d.get("labels"), str):
+            d["labels"] = [v.strip() for v in d["labels"].split(",") if v.strip()]
         if selected is not None:
             labels = [v for v in (d.get("labels") or [])
                       if v not in set(BLOCKER_KIND_LABELS.values())]
@@ -393,7 +397,6 @@ class FilesTracker:
             notes = (d.get("notes") or "").rstrip()
             d["notes"] = (merge_deferral_notes(notes, reason)[0]
                           if MARKER_PREFIX.search(reason) else f"{notes}\n{reason}".strip())
-        added, removed = (tuple(fields.pop(verb + "_labels", ())) for verb in ("add", "remove"))
         if added or removed:
             d["labels"] = [v for v in d.get("labels") or [] if v not in {*added, *removed}] + list(added)
         d.update({k: v for k, v in fields.items() if v is not None})

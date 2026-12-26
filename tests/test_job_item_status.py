@@ -478,6 +478,16 @@ def test_a_completes_that_may_not_close_keeps_the_label(tmp_path, labelled):
     assert "1 open child item" in last(labelled)
 
 
+@pytest.mark.parametrize("stored", ["hold, lane:x", ["hold", "lane:x"]])
+def test_part_preserves_a_hold_that_blocks_later_completion(tmp_path, labelled, stored):
+    labelled.update("it-1", labels=stored)
+    expected = ["hold", "lane:x", LABEL]
+    assert job(tmp_path, labelled, said=PARTLY) == expected
+    assert job(tmp_path, labelled, OTHER, said=COMPLETES) == expected
+    assert row(labelled)["status"] == "open"
+    assert "on hold or blocked" in last(labelled)
+
+
 @pytest.mark.parametrize("said, extra", [(WAITS, PUBLISHED), (COMPLETES, {})])
 def test_a_separate_hold_still_blocks_settlement(tmp_path, labelled, said, extra):
     labelled.update("it-1", labels=["hold", LABEL])
