@@ -44,6 +44,7 @@ class SprintPolicy:
     retro: tuple[str, ...] = ()
     priority_max: int = 0
     retro_wait_minutes: int = 60
+    drain_notice_hours: int = 3
 
 
 @dataclass(frozen=True)

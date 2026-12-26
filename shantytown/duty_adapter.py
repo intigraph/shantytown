@@ -106,6 +106,69 @@ def sweep(root, cards, panes, inbox, tracker, host, registry, *, now, release, d
     return result
 
 
+def _repool(a, tracker, card, held):
+    from .stranded_work import eligible
+    from . import dream_drain
+    projection = getattr(tracker, 'stranded_rows', None)
+    dream = getattr(a, '_dream_hold', None)
+    if callable(projection):
+        rows = projection([a.agent])
+    elif dream:
+        rows = dream_drain.assignments(tracker, a.agent)
+    else:
+        raise ValueError('stop work census unsupported')
+    if dream:
+        from .config import load
+        maximum = load(a.root).dream.sprint.priority_max
+        if (agent_hold.store(a.root).get(a.agent) != dream
+                or dream_drain.unfinished(rows, maximum)):
+            raise ValueError('drain hold or assignments changed')
+        rows = [r for r in rows if r['status'] == 'open']
+    work = [r for r in rows if eligible(r, operator_stopped=True)]
+    # Listing is part of the stop contract, including a dry run.
+    for row in held:
+        print(f'  duty {row["id"]}: {row["kind"]} ({row["binding"]})')
+    for row in work:
+        print(f'  item {row["id"]}: {row["status"]}')
+    if not held and not work:
+        return
+    if not getattr(a, 'repool_work', False):
+        raise ValueError('stop holds work/duties; hand off first or use --repool-work')
+    if getattr(a, 'after_turn', False):
+        raise ValueError('repool at the completed turn boundary, not while its writer is still running')
+    if a.dry_run:
+        print('  would repool listed items and route listed duties before stop')
+        return
+    if not work:
+        return
+    if not callable(projection):
+        for row in work:
+            if type(row.get('revision')) is not int:
+                raise ValueError('stop work revision UNKNOWN')
+            tracker.update(row['id'], assignee='', if_revision=row['revision'],
+                           transition_comment=f'Dream drain returned open work from {a.agent}')
+            if tracker.get(row['id']).assignee:
+                raise ValueError('stop item release not verified')
+        return
+    from .stranded_adapter import checkpoint
+    preserved = checkpoint(card)
+    required = ('worktree', 'branch', 'head', 'checkpoint')
+    if not preserved or not all(preserved.get(k) for k in required):
+        raise ValueError('stop work checkpoint preservation UNKNOWN')
+    for row in work:
+        current = tracker.stranded_read(row['id'])
+        if (current.get('assignee') != row.get('assignee')
+                or current.get('status') != row.get('status')
+                or (dream and dream_drain.unfinished([current], maximum))
+                or not eligible(current, operator_stopped=True)):
+            raise ValueError('stop item changed; no stop')
+        comment = json.dumps(dict(original_owner=a.agent,
+            reason='explicit stop --repool-work', **preserved), sort_keys=True)
+        outcome = tracker.release_stranded(current, comment, operator_stopped=True)
+        if outcome != 'released':
+            raise ValueError('stop item release not verified; no stop')
+
+
 def stop_guard(a, proceed, *, registry, panes, inbox, tracker, host):
     """The duty lock spans the stop, so tend cannot assign to a stopping agent.
 
@@ -114,11 +177,15 @@ def stop_guard(a, proceed, *, registry, panes, inbox, tracker, host):
     claimed live rebind. No stopping another pane is done by this module.
     """
     duties = Duties(a.root)
+    if not duties.path.exists() and getattr(a, '_dream_hold', None):
+        _repool(a, tracker, registry.get(a.agent), [])
+        return proceed()
     if not duties.path.exists() or getattr(a, '_cycle_internal_stop', False):
         return proceed()
     from .duty_discovery import refresh
-    refresh(a.root, host)
-    with duties.locked():
+    wait = 60 if getattr(a, '_dream_hold', None) else 0
+    refresh(a.root, host, wait=wait)
+    with duties.locked(wait=wait):
         data = duties.load()
         cards_list = registry.all().exact()
         cards = {card.name: card for card in cards_list}
@@ -129,42 +196,9 @@ def stop_guard(a, proceed, *, registry, panes, inbox, tracker, host):
             raise ValueError('stop duty owner not scoped to this host')
         hooks = bindings(a.root, cards, panes, inbox, tracker, host, registry)
         held = [row for row in data['entries'] if row['holder'] == a.agent]
-        projection = getattr(tracker, 'stranded_rows', None)
-        if not callable(projection):
-            raise ValueError('stop work census unsupported')
-        from .stranded_work import eligible
-        work = [r for r in projection([a.agent]) if eligible(r, operator_stopped=True)]
-        # Listing is part of the stop contract, including a dry run.
-        for row in held:
-            print(f'  duty {row["id"]}: {row["kind"]} ({row["binding"]})')
-        for row in work:
-            print(f'  item {row["id"]}: {row["status"]}')
-        if not held and not work:
-            return proceed()
-        if not getattr(a, 'repool_work', False):
-            raise ValueError('stop holds work/duties; hand off first or use --repool-work')
-        if getattr(a, 'after_turn', False):
-            raise ValueError('repool at the completed turn boundary, not while its writer is still running')
+        _repool(a, tracker, card, held)
         if a.dry_run:
-            print('  would repool listed items and route listed duties before stop')
             return proceed()
-        from .stranded_adapter import checkpoint
-        card = cards.get(a.agent)
-        preserved = checkpoint(card)
-        if work and (not preserved or not all(preserved.get(k) for k in
-                                              ('worktree', 'branch', 'head', 'checkpoint'))):
-            raise ValueError('stop work checkpoint preservation UNKNOWN')
-        for row in work:
-            current = tracker.stranded_read(row['id'])
-            if (current.get('assignee') != row.get('assignee')
-                    or current.get('status') != row.get('status')
-                    or not eligible(current, operator_stopped=True)):
-                raise ValueError('stop item changed; no stop')
-            comment = json.dumps(dict(original_owner=a.agent,
-                reason='explicit stop --repool-work', **preserved), sort_keys=True)
-            outcome = tracker.release_stranded(current, comment, operator_stopped=True)
-            if outcome != 'released':
-                raise ValueError('stop item release not verified; no stop')
         after = deepcopy(data)
         for row in held:
             candidates = [n for n in row.get('candidates', [])
@@ -188,7 +222,7 @@ def stop_guard(a, proceed, *, registry, panes, inbox, tracker, host):
 
 def guard_cli(a, proceed):
     """Lazy composition keeps deployments without the registry compatible."""
-    if (not Duties(a.root).path.exists()
+    if ((not Duties(a.root).path.exists() and not getattr(a, '_dream_hold', None))
             or getattr(a, '_cycle_internal_stop', False)):
         return proceed()
     from . import cli

@@ -71,7 +71,51 @@ def _resets(state, inbox, save, alert):
         save()
 
 
-def update(root, policy, state, readings, cards, stopped, panes, admin, inbox, now, save, alert):
+def assignments(tracker, name):
+    # The ranked plate shows only one item. A parked haul can hide a P0.
+    from .item_status import KNOWN_STATUSES
+    from .plate_capacity import rows, owner_name, real_work
+    owned = []
+    for row in rows(tracker, name, admission=True):
+        if owner_name(row.get("assignee")) != name or not real_work(row):
+            continue
+        if row.get("status") not in KNOWN_STATUSES or not row.get("id"):
+            raise ValueError("incomplete drain assignment")
+        if isinstance(row.get("labels"), tuple):
+            row = dict(row, labels=list(row["labels"]))
+        owned.append(row)
+    return owned
+
+
+def unfinished(rows, maximum):
+    return any(r["status"] == "in_progress" or
+               (r["status"] == "open" and
+                (type(r.get("priority")) is not int or r["priority"] <= maximum))
+               for r in rows)
+
+
+def _overdue(drain, name, tracker, admin, inbox, key, alert, save):
+    sent = drain.setdefault("escalated", [])
+    if name in sent:
+        return
+    try:
+        active = sorted(r["id"] for r in assignments(tracker, name) if r["status"] == "in_progress")
+        items = ", ".join(active) or "none"
+    except Exception:
+        items = "UNKNOWN"
+    body = f"Dream drain: {name} has not stopped. In progress: {items}."
+    try:
+        receipt = inbox.deliver_once(admin, body, key)
+        if not receipt.id or receipt.to != admin or receipt.body != body:
+            raise ValueError("unverified receipt")
+    except Exception:
+        alert(f"dream drain overdue delivery for {name} failed")
+        return
+    sent.append(name)
+    save()
+
+
+def update(root, policy, state, readings, cards, stopped, panes, admin, inbox, now, save, alert, tracker):
     drains = state.setdefault("drains", {})
     for h in list(drains):
         if h not in policy.drain_pct:
@@ -109,12 +153,18 @@ def update(root, policy, state, readings, cards, stopped, panes, admin, inbox, n
         drain["finishing"] = sorted(live)
         save()
         for name in drain["finishing"]:
+            times = drain.setdefault("notified_at", {})
             if name in drain["notified"]:
+                if now - times.get(name, drain["since"]) >= policy.drain_notice_hours * 3600:
+                    _overdue(drain, name, tracker, admin, inbox,
+                             f"dream-overdue:{h}:{drain['since']}:{name}", alert, save)
                 continue
-            body = (f"Dream drain on {h}. Finish held work. Only P{policy.priority_max} "
-                    "or higher may start. Stop on an empty plate.")
+            body = (f"Dream drain on {h}. Finish what you started. Only P{policy.priority_max} "
+                    "or higher may start. For each item you will not finish, write the "
+                    "state and next step on it and set it back to open.")
             if name in policy.retro and "parts_since" in state:
                 body += f" After finishing, write your retro part to {_part(root, state['parts_since'], name)}."
+            body += " Then end the turn."
             try:
                 receipt = inbox.deliver_once(name, body, f"dream-drain:{h}:{drain['since']}:{name}")
                 if not receipt.id or receipt.to != name or receipt.body != body:
@@ -122,6 +172,7 @@ def update(root, policy, state, readings, cards, stopped, panes, admin, inbox, n
             except Exception:
                 alert(f"dream drain delivery to {name} failed")
                 continue
+            times[name] = now
             drain["notified"].append(name)
             save()
     _resets(state, inbox, save, alert)
@@ -149,7 +200,8 @@ def at_stop(root, name):
     """Only the Stop hook can safely turn drain intent into an after-turn hold."""
     if not (Path(root) / sprint.STATE_FILE).exists():
         return
-    from . import agent_hold, stop_event
+    from types import SimpleNamespace
+    from . import agent_hold, cli
     from .files import FilesRegistry
     policy, drains = active(root)
     if not drains or name in policy.keep:
@@ -158,11 +210,13 @@ def at_stop(root, name):
     drain = drains.get(harness.name_for(card, root=root))
     if not drain or name not in drain["notified"]:
         return
-    if stop_event._plate_reader(Path(root), require_complete=True, owners=[name])(name) is not None:
+    tracker = cli._raw_tracker(SimpleNamespace(root=Path(root)))
+    if unfinished(assignments(tracker, name), policy.priority_max):
         return
     # A slow tracker read can straddle a reset or a policy rollback.
     current, latest = active(root)
-    if latest.get(harness.name_for(card, root=root), {}).get("since") == drain["since"] and name not in current.keep:
+    if (latest.get(harness.name_for(card, root=root), {}).get("since") == drain["since"]
+            and name not in current.keep and current.priority_max == policy.priority_max):
         agent_hold.hold(root, name, "dream", "dream drain")
 
 

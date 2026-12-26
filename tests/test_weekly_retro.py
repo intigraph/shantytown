@@ -545,7 +545,8 @@ def test_new_window_already_high_and_policy_rollback(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("extra", ['drain_pct = { codex = -1 }', 'keep = "all"',
-                                   'priority_max = true', 'retro_wait_minutes = 0'])
+                                   'priority_max = true', 'retro_wait_minutes = 0',
+                                   'drain_notice_hours = 0', 'drain_notice_hours = true'])
 def test_invalid_drain_policy(tmp_path, extra):
     (tmp_path / "shantytown.toml").write_text(CONFIG + extra)
     with pytest.raises(config.ConfigError):
@@ -553,17 +554,17 @@ def test_invalid_drain_policy(tmp_path, extra):
 
 
 def test_drain_defers_stop_when_plate_is_unknown(tmp_path, monkeypatch):
-    from shantytown import agent_hold, stop_event
+    from shantytown import agent_hold, plate_capacity
     f = draining(tmp_path)
     (tmp_path / "crew").mkdir()
     (tmp_path / "crew/team.json").write_text('{"role":"lead","harness":"claude"}')
     f.tick(base=80)
 
     def unavailable(*args, **kwargs):
-        assert kwargs["require_complete"]
+        assert kwargs["admission"]
         raise RuntimeError("unreadable plate")
 
-    monkeypatch.setattr(stop_event, "_plate_reader", unavailable)
+    monkeypatch.setattr(plate_capacity, "rows", unavailable)
     assert not agent_hold.finish_turn(tmp_path, "team")
     assert not agent_hold.reason(tmp_path, "team")
 
@@ -573,3 +574,57 @@ def test_replayed_crossing_does_not_drain(tmp_path):
     f.tick(5, base=75)
     f.tick(6, base=Reading(pct=100, at=NOW))
     assert not f.state()["drains"] and not f.box.unread("team")
+
+
+@pytest.mark.parametrize("blocker", [None, "in_progress", "open"])
+def test_drain_releases_only_parked_work(tmp_path, monkeypatch, blocker):
+    from shantytown import agent_hold, cli
+    from shantytown.files import FilesRegistry
+    from shantytown.protocols import Agent
+    from shantytown.tmux import NullPanes
+
+    f = draining(tmp_path)
+    FilesRegistry(tmp_path / "crew").set(Agent("team", "lead", pane="team", harness="claude"))
+    panes = NullPanes(live={"team"}, owned={"team"})
+    monkeypatch.setattr(cli, "_panes", lambda a: panes)
+    f.tick(base=80)
+    parked = [f.tracker.create("later", assignee="team", priority=2) for _ in range(3)]
+    if blocker:
+        f.tracker.create("held", status=blocker, assignee="team",
+                         priority=0 if blocker == "open" else 3)
+
+    def detached(argv, **kw):
+        assert "--repool-work" in argv
+        args = SimpleNamespace(root=tmp_path, agent="team", dry_run=False, repool_work=True,
+                               reason="dream drain", registry=None)
+        assert cli._cmd_stop(args) == 0
+
+    monkeypatch.setattr(agent_hold.subprocess, "Popen", detached)
+    assert agent_hold.finish_turn(tmp_path, "team") == (blocker is None)
+    assert panes.exists("team") == bool(blocker)
+    for item in parked:
+        assert f.tracker.get(item.id).assignee == ("team" if blocker else "")
+
+
+@pytest.mark.parametrize("hours", [None, 1])
+def test_overdue_drain_notice_once(tmp_path, hours):
+    f = draining(tmp_path)
+    if hours:
+        with (tmp_path / "shantytown.toml").open("a") as config_file:
+            config_file.write(f"drain_notice_hours = {hours}\n")
+        f = make_fleet(tmp_path)
+        for card in f.reg.all().exact():
+            card.harness = "codex" if card.name == "audio" else "claude"
+    due = (hours or 3) * 3600
+    f.tick(base=80)
+    active = f.tracker.create("started", assignee="team", status="in_progress")
+    parked = f.tracker.create("later", assignee="team", priority=2)
+    f.tick(due - 1, base=81)
+    assert not f.box.unread("ops")
+    f.tick(due, base=81)
+    f.tick(due + 1, base=81)
+    notice, = f.box.unread("ops")
+    assert "team" in notice.body and active.id in notice.body and parked.id not in notice.body
+    assert f.tracker.get(active.id).status == "in_progress"
+    body = f.box.unread("team")[0].body
+    assert "state and next step" in body and "back to open" in body

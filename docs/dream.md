@@ -160,12 +160,20 @@ drain_pct = { codex = 80, claude = 80 }
 keep = ["editor", "coordinator"]
 retro = ["writer"]
 priority_max = 0
+drain_notice_hours = 3
 retro_wait_minutes = 60
 ```
 
 Each harness drains independently on a fresh weekly reading. Live agents
-outside `keep` receive one durable notice, finish held work and stop through
-the after-turn hold on an empty plate. Automatic hauls and refills for them
+outside `keep` receive one durable notice. Finish started work, record the
+state and next step on unfinished items, reopen them and end the turn.
+At Stop, any in-progress item or open assignment at or above the allowed
+priority keeps the agent running. Otherwise the after-turn stop returns
+remaining eligible open assignments to the pool. After `drain_notice_hours`
+(default 3) from notification, tend sends the administrator one reminder per
+live agent with its in-progress items. This never forces a stop.
+
+Automatic hauls and refills for draining agents
 admit only priorities numbered at most `priority_max` (default 0). While
 any harness drains, only an administrator can promote an item into that range
 with `st work item update`. The update records the actor in a tracker comment.

@@ -64,14 +64,36 @@ def finish_turn(root, agent):
     if record is None:
         return False
     reason = f"after-turn hold by {record.by or 'operator'}: {record.reason}"
+    extra = []
     if record.by == "dream" and record.reason == "dream drain":
         reason = record.reason
+        extra = ["--repool-work"]
     log = Path(root) / "agent-holds" / f"{agent}.stop.log"
-    with log.open("ab") as output:
-        subprocess.Popen(
-            [sys.executable, "-m", "shantytown.cli", "--root", str(root),
-             "agent", "stop", agent, "--reason", reason],
-            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+    try:
+        with log.open("ab") as output:
+            subprocess.Popen(
+                [sys.executable, "-m", "shantytown.cli", "--root", str(root),
+                 "agent", "stop", agent, *extra, "--reason", reason],
+                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+    except OSError:
+        if extra:
+            notify_failure(root, agent, record)
+        raise
     return True
+
+
+def notify_failure(root, agent, record):
+    from types import SimpleNamespace
+    from . import cli
+    args = SimpleNamespace(root=Path(root))
+    try:
+        admin = next(c.name for c in cli._registry(args).all().exact()
+                     if c.role == "administrator")
+        cli._inbox(args).deliver_once(
+            admin, f"Dream drain stop failed for {agent}. Hold remains set. "
+            f"Inspect agent-holds/{agent}.stop.log before retrying.",
+            f"dream-stop-failure:{agent}:{record.at}")
+    except Exception as error:
+        print(f"dream drain: administrator notice failed ({error!r})", file=sys.stderr)

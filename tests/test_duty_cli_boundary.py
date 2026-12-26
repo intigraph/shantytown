@@ -110,3 +110,46 @@ def test_anchor_renders_real_census_only_for_administrator(tmp_path, monkeypatch
     expected = 'Duties: 2 orphaned' if fresh else 'Duties: UNKNOWN'
     assert (expected in output) is (role == 'administrator')
     assert report.read_bytes() == before
+
+
+def test_simultaneous_drain_stops(setup, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from shantytown import agent_hold
+
+    world = stop_world(setup, monkeypatch)
+    world.tracker.stranded_rows = lambda owners: []
+    barrier = Barrier(2)
+    stopped = []
+
+    def stop(a):
+        time.sleep(0.15)
+        stopped.append(a.agent)
+        return 0
+
+    monkeypatch.setattr(cli, "_stop_locked", stop)
+
+    def finish(name):
+        agent_hold.hold(world.root, name, "dream", "dream drain")
+        barrier.wait(timeout=5)
+        return cli._cmd_stop(SimpleNamespace(root=world.root, agent=name, dry_run=False,
+                                             repool_work=True, reason="dream drain"))
+
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(finish, ["worker", "lead"])) == [0, 0]
+    assert sorted(stopped) == ["lead", "worker"]
+
+
+def test_drain_stop_fails_closed_and_pages_admin_on_new_work(setup, monkeypatch):
+    from shantytown import agent_hold
+
+    world = stop_world(setup, monkeypatch)
+    world.row.update(title="started", labels=[], priority=2)
+    agent_hold.hold(world.root, "worker", "dream", "dream drain")
+    monkeypatch.setattr(cli, "_stop_locked", lambda _: pytest.fail("unsafe stop"))
+    args = SimpleNamespace(root=world.root, agent="worker", dry_run=False,
+                           repool_work=True, reason="dream drain")
+    assert cli._cmd_stop(args) == cli.REFUSED
+    notice, = world.inbox.unread("admin")
+    assert "worker" in notice.body and "stop failed" in notice.body
+    assert world.row["assignee"] == "worker"

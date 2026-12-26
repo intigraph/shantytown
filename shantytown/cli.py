@@ -14163,6 +14163,24 @@ def _stop_ephemeral(a) -> int | None:
 
 
 def _cmd_stop(a) -> int:
+    if (not a.dry_run and getattr(a, "repool_work", False)
+            and getattr(a, "reason", "") == "dream drain"):
+        record = agent_hold.store(a.root).get(a.agent)
+        if not record or record.by != "dream" or record.reason != a.reason:
+            print("  refused: dream drain hold changed before stop", file=sys.stderr)
+            return REFUSED
+        a._dream_hold = record
+        result = CANNOT_TELL
+        try:
+            result = _stop_command(a)
+            return result
+        finally:
+            if result != OK:
+                agent_hold.notify_failure(a.root, a.agent, record)
+    return _stop_command(a)
+
+
+def _stop_command(a) -> int:
     from . import job_caller
     if not a.dry_run and (why := job_caller.refusal(a.root, f"stop {a.agent}")):
         print(f"  refused: {why}", file=sys.stderr)

@@ -816,7 +816,7 @@ _HOST_PEER_KEYS = {"ssh", "root"}
 _DREAM_KEYS = {"lead_stop", "priority", "lanes", "class_label", "enabled", "interval_minutes", "min_headroom_pct", "domains", "sprint"}
 _SPRINT_KEYS = {"enabled", "provider", "window", "pct", "length_hours", "lanes", "administrator",
                 "weekly", "codex_pct", "claude_pct", "podcast_to", "drain_pct",
-                "keep", "retro", "priority_max", "retro_wait_minutes"}
+                "keep", "retro", "priority_max", "retro_wait_minutes", "drain_notice_hours"}
 _CYCLE_ADVICE_KEYS = set(CycleAdvicePolicy.__dataclass_fields__)
 
 
@@ -1298,11 +1298,14 @@ def _dream_sprint(path: Path, tbl) -> "SprintPolicy":
                 or "/" in n or n != n.strip() for n in names)):
             raise ConfigError(f"{path}: dream.sprint.{key} must be an array of names")
         thresholds[key] = tuple(dict.fromkeys(names))
+    hours = tbl.get("drain_notice_hours", d.drain_notice_hours)
+    if type(hours) is not int or hours < 1:
+        raise ConfigError(f"{path}: dream.sprint.drain_notice_hours must be a positive integer")
     maximum = tbl.get("priority_max", d.priority_max)
     wait = tbl.get("retro_wait_minutes", d.retro_wait_minutes)
     if type(maximum) is not int or maximum not in range(5) or type(wait) is not int or wait < 1:
         raise ConfigError(f"{path}: dream.sprint needs priority_max 0..4 and positive retro_wait_minutes")
-    return SprintPolicy(drain_pct=drain, priority_max=maximum, retro_wait_minutes=wait,
+    return SprintPolicy(drain_notice_hours=hours, drain_pct=drain, priority_max=maximum, retro_wait_minutes=wait,
                         weekly=weekly, podcast_to=podcast.strip(), **thresholds,
                         enabled=enabled, provider=tbl.get("provider", d.provider).strip(),
                         window=tbl.get("window", d.window).strip(), pct=float(pct),

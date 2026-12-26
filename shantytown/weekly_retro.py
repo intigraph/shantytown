@@ -233,7 +233,7 @@ def _check(root, cfg, reg, governors, tracker, inbox, panes, log, now, remote,
         if policy.drain_pct or "drains" in state:
             from . import dream_drain
             dream_drain.update(root, policy, state, accepted, cards, stopped, panes,
-                               admin, inbox, now, save, alert)
+                               admin, inbox, now, save, alert, tracker)
             if event and not dream_drain.ready(root, policy, state, event, now):
                 event = None
         save()
