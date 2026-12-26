@@ -522,6 +522,8 @@ def finalize(rec, receipt, title, body, *, api):
     info = bound(api(path))
     body_kept = None
     current = info.get('body')
+    # A checkpoint may still carry its private trailer after a visibility change.
+    trailer = preflight.item_trailer('', rec['item'], public=False)
     if body_set_on(rec) == pr:
         # The job wrote this body during its run; replacing it with the summary
         # silently lost its install notes and deployment values.
@@ -531,7 +533,7 @@ def finalize(rec, receipt, title, body, *, api):
         elif composed is not None:
             body, body_kept = composed, f'kept; summary added under {SUMMARY_HEADING!r}'
     elif 'body' not in info or (current or '').strip().replace('\r\n', '\n') not in (
-            '', 'Bead: ' + rec['item'], WIP_BODY, WIP_BODY + '\n\nBead: ' + rec['item']):
+            '', trailer.strip(), WIP_BODY, WIP_BODY + trailer):
         # A repair has no local marker for the author's description. Omit the
         # field entirely so a concurrent edit cannot be rolled back either.
         body_kept = 'existing description preserved'
