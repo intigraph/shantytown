@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import inspect
 import os
 from pathlib import Path
@@ -69,7 +70,7 @@ except Refused as why:
 """
 
 
-def test_a_scratch_test_inside_a_job_cannot_run_the_real_cleanup(tmp_path):
+def test_a_scratch_test_inside_a_job_cannot_run_the_real_cleanup(tmp_path, _not_inside_a_job):
     remote, state = _strange_tree(tmp_path), tmp_path / "state"
     env = dict(os.environ, SHANTY_AGENT=JOB, GT_ROOT=str(tmp_path / "gt"),
                WORKSPACE_ROOT=str(tmp_path / "workspace"),
@@ -81,7 +82,8 @@ def test_a_scratch_test_inside_a_job_cannot_run_the_real_cleanup(tmp_path):
     assert _branches(remote) == ["main"], out.stdout          # nothing was pushed
     assert list(state.iterdir()) == []                         # and nothing was recorded
     if sys.platform.startswith("linux"):
-        assert out.stdout.startswith(f"REFUSED {JOB} is a running job"), out.stdout + out.stderr
+        caller = _not_inside_a_job() or JOB         # a job may run this suite, and it is the outer one
+        assert out.stdout.startswith(f"REFUSED {caller} is a running job"), out.stdout + out.stderr
         assert out.stdout.count("\n") == 1
 
 
@@ -125,6 +127,10 @@ JOB_ENV = [f"SHANTY_AGENT={JOB}"]
     ({}, [("st", []), ("bash", []), ("tmux: server", JOB_ENV)], None),
     ({}, [("st", []), ("systemd", JOB_ENV)], None),
     ({}, [("st", []), ("closed", None), ("claude", JOB_ENV)], JOB),
+    # The name a script gave itself, in its own process or for its children.
+    ({"SHANTY_AGENT": OTHER}, [("python", JOB_ENV), ("claude", JOB_ENV)], JOB),
+    ({"SHANTY_AGENT": OTHER}, [("st", [f"SHANTY_AGENT={OTHER}"]), ("bash", [f"SHANTY_AGENT={OTHER}"]),
+                               ("claude", JOB_ENV)], JOB),
 ])
 def test_the_caller_is_read_from_the_process_and_its_parents(
         tmp_path, _not_inside_a_job, environ, processes, want):
@@ -138,13 +144,13 @@ def test_a_host_without_proc_answers_from_the_environment(tmp_path, _not_inside_
 
 def test_a_parent_that_cannot_be_read_is_said_once_and_does_not_stop_the_crew(tmp_path, monkeypatch, capsys):
     from shantytown.job_caller import _search
-    assert _search(_proc(tmp_path / "ssh", ("st", []), ("sshd", None))) == (None, "900000 (sshd)")
+    assert _search(_proc(tmp_path / "ssh", ("st", []), ("sshd", None))) == ([], "900000 (sshd)")
     gone = _proc(tmp_path / "gone", ("st", []), ("bash", []))
     (gone / "900000" / "stat").unlink()
-    assert _search(gone) == (None, "900000 (gone)")
+    assert _search(gone) == ([], "900000 (gone)")
     # Nothing to say: the parents are known, or there is no /proc at all.
     timer = _proc(tmp_path / "timer", ("st", []), ("systemd", None), ("systemd", None))
-    assert _search(timer) == _search(tmp_path / "none") == (None, "")
+    assert _search(timer) == _search(tmp_path / "none") == ([], "")
 
     monkeypatch.setattr(job_caller, "_said_unread", False)
     monkeypatch.setattr(job_caller, "unread_parent", lambda: "900000 (sshd)")
@@ -158,13 +164,13 @@ def inside(monkeypatch):
     monkeypatch.setattr(job_caller, "current", lambda **_kw: JOB)
 
 
-def _record(root, **fields):
+def _record(root, *, name=JOB, **fields):
     folder = root / "ephemeral"
     folder.mkdir(parents=True, exist_ok=True)
     rec = eph.plan(eph.Request(job="task", item="it-1"), root=root,
                    policy=__import__("shantytown.config", fromlist=["x"]).Ephemeral(max_agents=9),
                    actor="boss", administrator="boss", host=None, now=NOW,
-                   role_of=lambda n: "administrator", name=JOB)
+                   role_of=lambda n: "administrator", name=name)
     rec.update(fields)
     eph.write(root, rec)
 
@@ -178,6 +184,88 @@ def test_only_a_recorded_result_lets_a_job_end_itself(tmp_path, inside):
     assert job_caller.refusal(tmp_path, "x") == ""
 
 
+@pytest.fixture
+def parents(tmp_path, monkeypatch, _not_inside_a_job):
+    """The real detection on a made-up process tree: (own name, *names of the parents)."""
+    trees = iter(range(99))
+
+    def use(own, *names):
+        monkeypatch.setenv("SHANTY_AGENT", own)
+        proc = _proc(tmp_path / f"tree{next(trees)}", *(
+            ("sh", [f"SHANTY_AGENT={name}"]) for name in (own, *names)), ("tmux: server", []))
+        monkeypatch.setattr(job_caller, "current", functools.partial(_not_inside_a_job, proc=proc))
+    return use
+
+
+ENDED = {"state": "ending", "result": {"verdict": "done"}}
+PREVIEW = ["agent", "cycle", "crewone", "--self", "-r", "x", "--dry-run"]
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["recorded", "not in this root"])
+@pytest.mark.parametrize("command", [
+    PREVIEW, ["agent", "cycle", OTHER, "--self", "-r", "x", "--dry-run"], ["agent", "cycle", "crewone"],
+    ["agent", "stop", OTHER], ["agent", "stop", "crewone"], ["agent", "spawn", "--drain"],
+    ["agent", "spawn", "--reap"], ["fleet", "halt", "--set"]], ids=" ".join)
+def test_the_name_of_a_finished_job_does_not_hide_the_job_that_runs(tmp_path, parents, command, known):
+    _record(tmp_path, name=OTHER, **ENDED)
+    if known:
+        _record(tmp_path, state="live")
+    a = cli._parse_args(["--root", str(tmp_path), *command])
+    for tree in ([OTHER, JOB], [OTHER, OTHER, JOB, JOB], [OTHER, JOB, OTHER]):
+        parents(*tree)
+        assert job_caller.command_refusal(a).startswith(f"{JOB} is a running job and may not "), tree
+        assert job_caller.refusal(tmp_path, "x")            # and so do the functions
+
+
+def test_a_finished_job_may_drain_and_clean_up_but_not_act_on_the_crew(tmp_path, parents, monkeypatch):
+    """Its result admits what its own ending runs, and no other command."""
+    _record(tmp_path, state="live")
+    parents(JOB, JOB)
+
+    def refusal(*command):
+        return job_caller.command_refusal(cli._parse_args(["--root", str(tmp_path), *command]))
+    report = ("agent", "spawn", "--report", "--verdict", "done")
+    assert refusal(*report) == "" and refusal("agent", "spawn", "--drain")
+    assert job_caller.current(root=tmp_path) == JOB         # so _spawn_end takes its report
+    with pytest.raises(eph.Refused, match="running job"):
+        eph.teardown(tmp_path, JOB, kill_session=_never)
+
+    _record(tmp_path, **ENDED)
+    assert refusal(*report) == refusal("agent", "spawn", "--drain") == refusal("agent", "stop", JOB) == ""
+    monkeypatch.setattr(eph, "abandoned_launches", lambda root: ["one"])
+    monkeypatch.setattr(eph, "_drain_environment", lambda root, source=None: {})
+    started, killed = [], []
+    with monkeypatch.context() as patch:
+        patch.setattr(eph.subprocess, "Popen", lambda argv, **_kw: started.append(argv))
+        assert eph.kick_drain(tmp_path) and started[0][-1] == "--drain"
+    eph.teardown(tmp_path, JOB, kill_session=killed.append)
+    assert killed == [f"st-{JOB}"] and eph.read(tmp_path, JOB)["state"] == eph.DONE
+    for command in (PREVIEW, ["agent", "cycle", "crewone"], ["agent", "stop", "crewone"]):
+        assert refusal(*command).startswith(f"{JOB} is an ended job and may not "), command
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the parents from /proc")
+def test_a_real_child_with_the_name_of_a_finished_job_is_refused(tmp_path, _not_inside_a_job):
+    """The same with real processes: the shell is the running job, st is its child."""
+    root = tmp_path / "state"
+    _record(root, name=OTHER, **ENDED)
+    outer = _not_inside_a_job()
+
+    def drain(shell):
+        """What st says to a drain under this shell. The child runs only the check."""
+        code = ("import sys; from shantytown import cli, job_caller; "
+                "print(job_caller.command_refusal(cli._parse_args(sys.argv[1:])))")
+        return subprocess.run(
+            ["sh", "-c", 'env SHANTY_AGENT="$0" "$@"; exit $?', OTHER, sys.executable, "-c", code,
+             "--root", str(root), "agent", "spawn", "--drain"],
+            env=dict(os.environ, SHANTY_AGENT=shell, PYTHONPATH=str(Path(job_caller.__file__).parent.parent)),
+            cwd=tmp_path, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+    assert drain(JOB).startswith(f"{outer or JOB} is a running job and may not ")
+    if outer:                       # a job runs this suite: finished too, as far as this root knows
+        _record(root, name=outer, **ENDED)
+    assert drain(OTHER) == ""
+
+
 # --- every fleet write --------------------------------------------------------
 
 def _never(*_a, **_k):
@@ -185,6 +273,7 @@ def _never(*_a, **_k):
 
 
 START_WAITER = queue_wake.start     # a fixture replaces it for every test
+START_CYCLE_WAITER = cli._spawn_self_cycle_server
 POLICY = types.SimpleNamespace(disk_floor_gb=10 ** 6, scratch_reap="remove")
 WRITES = {
     "reap": lambda root: eph.reap(root, pane_alive=_never, end=_never, now=NOW),
@@ -508,6 +597,34 @@ def test_a_previewed_self_cycle_starts_no_waiter(crew_request):
     run, _, waiters = crew_request
     assert run("--dry-run") == cli.OK and waiters == []
     assert run() == cli.OK and waiters == ["crewone"]
+
+
+def test_a_previewed_self_cycle_sends_no_message(crew_request, monkeypatch):
+    """The checkpoint goes to the work item as a comment, before the request."""
+    from shantytown import br
+    run, _, _ = crew_request
+    sent = []
+    monkeypatch.setattr(cli, "_backend", lambda *_a: "br")
+    monkeypatch.setattr(cli, "_cycle_anchor_bead", lambda a, agent: "it-1")
+    monkeypatch.setattr(br, "append_comment", lambda tracker, item, body: sent.append(item))
+    assert run("--dry-run") == cli.OK and sent == []
+    assert run() == cli.OK and sent == ["it-1"]
+
+
+def test_a_previewed_self_cycle_starts_no_process(crew_request, monkeypatch):
+    """Any program, so also tmux or ssh with a message for another agent."""
+    run, _, _ = crew_request
+    started = []
+
+    def popen(argv, *_a, **_kw):
+        started.append([str(arg) for arg in argv])
+        raise OSError("this test starts no process")
+    monkeypatch.setattr(cli, "_spawn_self_cycle_server", START_CYCLE_WAITER)
+    monkeypatch.setattr("shantytown.runtime._hook_interpreter", lambda: sys.executable)
+    monkeypatch.setenv(cli.SELF_SERVE_ENV, "1")
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    assert run("--dry-run") == cli.OK and started == []
+    assert run() == cli.OK and started[-1][-1] == "--serve-request"
 
 
 @pytest.mark.parametrize("mode", ["--self", "--serve-request", "--cancel"])

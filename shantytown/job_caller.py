@@ -48,10 +48,11 @@ def _ancestry(proc: Path):
             return
 
 
-def _search(proc: Path) -> tuple[str | None, str]:
-    """(the job found among the parents, the first parent that could not be read)."""
+def _search(proc: Path) -> tuple[list[str], str]:
+    """(the jobs named by this process and its parents, innermost first; the first
+    parent that could not be read)."""
     from .ephemeral import is_ephemeral_name
-    unread = ""
+    jobs, unread = [], ""
     for pid, command, block in _ancestry(proc):
         # Every pane descends from the tmux server, and every timer from the
         # user's service manager. Their environment is that of whoever started
@@ -65,17 +66,25 @@ def _search(proc: Path) -> tuple[str | None, str]:
             if entry.startswith(_VARIABLE):
                 name = entry[len(_VARIABLE):].decode(errors="replace")
                 if is_ephemeral_name(name):
-                    return name, ""
-    return None, unread
+                    jobs.append(name)
+    return jobs, unread
 
 
-def current(*, environ=None, proc: Path = Path("/proc")) -> str | None:
+def current(*, root=None, environ=None, proc: Path = Path("/proc")) -> str | None:
     """The ephemeral job this process runs inside, or None.
+
+    The outermost parent decides, not the variable of this process: a script in a
+    running job that set it to a finished job was taken for the finished one, and
+    a finished job may end itself. With a root, a job without a result there goes
+    before one that has it, so no name hides a job that still runs.
 
     A host without /proc answers from the environment only."""
     from .ephemeral import is_ephemeral_name
-    name = (os.environ if environ is None else environ).get("SHANTY_AGENT")
-    return name if is_ephemeral_name(name) else _search(proc)[0]
+    own = (os.environ if environ is None else environ).get("SHANTY_AGENT")
+    jobs = ([own] if is_ephemeral_name(own) else []) + _search(proc)[0]
+    outermost_first = list(dict.fromkeys(reversed(jobs)))
+    return next((job for job in outermost_first if not _ended(root, job)),
+                outermost_first[0] if outermost_first else None)
 
 
 def unread_parent(*, proc: Path = Path("/proc")) -> str:
@@ -101,10 +110,13 @@ def _ended(root, name: str) -> bool:
 _said_unread = False
 
 
-def refusal(root, what: str) -> str:
-    """One line saying why this process may not `what`, or ''."""
+def refusal(root, what: str, *, ending: bool = True) -> str:
+    """One line saying why this process may not `what`, or ''.
+
+    `ending` says that a job's own ending may need this, so a job with a recorded
+    result is let through."""
     global _said_unread
-    name = current()
+    name = current(root=root)
     if name is None:
         # Allowed: a login over ssh and a cron job always have such a parent, so
         # refusing here would stop the crew. Said once, so it is not a silent guess.
@@ -113,9 +125,10 @@ def refusal(root, what: str) -> str:
             print(f"  note: parent process {parent} could not be read, so st cannot tell "
                   "whether a job started this; continuing", file=sys.stderr)
         return ""
-    if _ended(root, name):
+    ended = _ended(root, name)
+    if ended and ending:
         return ""
-    return f"{name} is a running job and may not {what}; nothing was changed"
+    return f"{name} is {'an ended' if ended else 'a running'} job and may not {what}; nothing was changed"
 
 
 def require(root, what: str) -> None:
@@ -175,7 +188,7 @@ def _to_another(what: str, *flags: str):
     scratch test may have put a crew member there."""
     asked = _when(what, *flags)
     return lambda a: "" if (getattr(a, "agent", None) or os.environ.get("SHANTY_AGENT")
-                            or None) in (None, current()) else asked(a)
+                            or None) in (None, current(root=a.root)) else asked(a)
 
 
 def _cycle(a) -> str:
@@ -203,7 +216,7 @@ def _tend(a) -> str:
 FLEET_WRITES = {
     "spawn": _spawn,
     # The job's own Stop hook carries out an operator's after-turn stop.
-    "stop": lambda a: "" if a.agent == current() else "stop another agent",
+    "stop": lambda a: "" if a.agent == current(root=a.root) else "stop another agent",
     "cycle": _cycle,
     "harness": _when("restart an agent", "now"),
     "account": _when("restart an agent", "now"),
@@ -272,7 +285,9 @@ def _fleet_write(a) -> str:
 def command_refusal(a) -> str:
     """Why this st command must not run here, or ''."""
     what = _fleet_write(a)
-    why = refusal(a.root, what) if what else ""
+    # An ending starts no st command but a drain. Any other command from an ended
+    # job is a leftover script or a borrowed name, so its result admits nothing.
+    why = refusal(a.root, what, ending=a.cmd == "spawn") if what else ""
     if why and a.cmd == "spawn" and a.drain:
         from . import drain_log
         drain_log.refused(a.root, why)

@@ -6412,7 +6412,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
     from .events import FilesEvents
     from .job_evidence import NEVER_RAN
     from . import job_caller
-    if name != job_caller.current():     # a job reports its own end through here
+    if name != job_caller.current(root=a.root):     # a job reports its own end through here
         job_caller.require(a.root, f"end {name}")
     events = FilesEvents(Path(a.root) / "events")
     panes = _panes(a)

@@ -272,25 +272,36 @@ not refused. A test fails when a new command is in neither list, and when a comm
 that is not refused leads to a call that stops or starts an agent.
 
 Reads and `--dry-run` still work. So does a job's own ending: once its result is in
-the ledger, its teardown and the drain that follows run as before. The timer and the
-crew are not affected. A refused drain leaves one line in the
-drain's log, `<root>/ephemeral/queue-drain.log`, because it has no terminal to print to.
-`st agent cycle` is the exception: inside a job, `--dry-run` does not admit `--self` or
-`--serve-request`. Outside a job, `--self --dry-run` says what it would request and records
-nothing. `--serve-request --dry-run` has no preview, so `st` refuses it there too.
+the ledger, its teardown and the drain that follows run as before. The result admits only
+the functions and the `st agent spawn` commands of that ending; the other commands in the
+table stay refused, with `<job> is an ended job and may not ...`. The timer and the crew
+are not affected. A refused drain leaves one line in the drain's log,
+`<root>/ephemeral/queue-drain.log`, because it has no terminal to print to.
+
+`st agent cycle` is the exception: inside a job, running or ended, `--dry-run` does not
+admit `--self` or `--serve-request`. Outside a job, `--self --dry-run` says what it would
+request, records nothing, sends no message and starts no process. `--serve-request
+--dry-run` has no preview, so `st` refuses it there too.
 
 The caller is a job when `SHANTY_AGENT` names one in this process or in any parent
 process up to the tmux server or the user's service manager, so `env -u SHANTY_AGENT`
-does not hide it. When a parent cannot be read and no job was found, the command runs
-and prints one line that names the parent. Refusing would stop the crew: a login over
-ssh always has such a parent.
+does not hide it. When these processes name more than one job, the outermost one without
+a recorded result decides. So a script in a running job that sets `SHANTY_AGENT` to a
+finished job is still refused, in the name of the running one.
+
+When a parent cannot be read and no job was found, the command runs and prints one line
+that names the parent. Refusing would stop the crew: a login over ssh always has such a
+parent.
 
 **This stops an accident, not a determined job.** These ways round are known:
 
-- A process with no `SHANTY_AGENT` whose parents have exited, or that a service
-  started for the job (tmux, `systemd-run`, cron). Nothing links it to the job.
+- A process with no `SHANTY_AGENT`, or with the name of a finished job, whose parents
+  have exited, or that a service started for the job (tmux, `systemd-run`, cron). Nothing
+  links it to the job.
 - A process in a new PID namespace. The parents outside are not visible there.
-- On a host without `/proc` (macOS), a process that removed the variable.
+- On a host without `/proc` (macOS), a process that removed the variable, or set it to a
+  crew member or to a finished job.
+- A state root of the job's own making that records a result for the job that runs.
 - A job that runs `git push`, `tmux`, `ssh` or `rm` itself. A job runs as the
   operator's Unix user, with that user's SSH key and forge login. For a read-only job
   [some pushes are closed](#what-a-read-only-job-can-still-push).
