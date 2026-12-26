@@ -2077,7 +2077,9 @@ review. The drain prints `waiting` and writes one `review-awaited` ledger line p
 The wait settles nothing and does not count towards the pending expiry, and every
 drain asks the merge gate again. Unknown evidence and other merge refusals do not recruit reviewers.
 Workflow changes still require attended lead approval after review.
-Every arm uses `--match-head-commit`.
+Every arm uses `--match-head-commit`. Immediately before auto-merge or a
+queue jump, the drain reads labels again. A new hold or unreadable labels
+stop the request, including a fallback after a refused jump.
 A hold set after GitHub admitted the PR also counts. While the event is still in
 the stream, the next drain finds the hold over an armed or queued head, reopens
 the settled event and disarms through the same path with read-back. After the
@@ -2088,7 +2090,8 @@ arm state that cannot be read are UNKNOWN: nothing changes and the drain exits 2
 With a REST limit, a drain handles only some of the open PRs. Every second place
 goes to a PR whose landing request can act now: a pending request on an unheld
 current head, an admitted one whose arm is gone, or an arm under a hold. The
-limit and the number of reads stay the same.
+listing can show an empty arm for a queued PR, so a held, previously
+admitted head also gets priority for a live queue check.
 The disarm waits for a drain, so it does not replace a hold workflow or a
 required hold check.
 
@@ -2327,7 +2330,13 @@ incomplete, the original stays open.
   configuration match `origin/main`, have no local changes, and that `main` was
   fetched in the last two hours. Other commits do not matter. If any of this is
   not proved, the landing prints `held` with an UNKNOWN reason, settles nothing,
-  and is offered again; the drain exits 2. Jobs ask the same question with
+  and is offered again. The drain exits 2 with reason `classifier-currency`.
+  Governor telemetry exports
+  `st_forge_landing_paused_since_seconds{reason="classifier-currency"}`
+  as the Unix time of the first pause across all PRs. A later live drain
+  clears it to zero once currency is proved, even if the PR has closed.
+  Alert when the value is positive and at least two hours old.
+  Jobs ask the same question with
   `python -m shantytown.classifier_currency` (exit 0 current, exit 2 UNKNOWN) and
   report the tier as UNKNOWN when it does not pass. No other copy is used.
 - **Refused landing handoff.** A `landing-refused` head with no triage job gets

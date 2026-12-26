@@ -937,7 +937,7 @@ def test_drain_disarms_held_pr_on_two_cycles(store, tmp_path, monkeypatch):
     assert not f.calls and not launched
 
 
-@pytest.mark.parametrize('case', ['event', 'label', 'p0', 'ordinary', 'occupied', 'hold',
+@pytest.mark.parametrize('case', ['event', 'label', 'p0', 'ordinary', 'occupied', 'hold', 'late-hold', 'fallback-hold',
                                   'refused', 'committed-error', 'pending', 'red', 'unknown'])
 def test_lifecycle_queue_jump(store, tmp_path, monkeypatch, case):
     f = Forge()
@@ -961,6 +961,8 @@ def test_lifecycle_queue_jump(store, tmp_path, monkeypatch, case):
     def perform(argv, **kw):
         query = next((x for x in argv if x.startswith('query=')), '')
         if 'pullRequests(first:100' in query:
+            if case == 'late-hold':
+                f.info['labels'] = [{'name': 'hold'}]
             entry = {'jump': True} if case == 'occupied' else None
             return CompletedProcess(argv, 0, json.dumps({'data': {'repository': {
                 'nameWithOwner': 'o/n', 'mergeQueue': {'id': 'Q'},
@@ -970,6 +972,9 @@ def test_lifecycle_queue_jump(store, tmp_path, monkeypatch, case):
             mutations.append(argv)
             if case == 'unknown':
                 return CompletedProcess(argv, 0, '{}', '')
+            if case == 'fallback-hold':
+                f.info['labels'] = [{'name': 'hold'}]
+                return CompletedProcess(argv, 1, '{"errors":[{}]}', '')
             if case != 'refused':
                 f.node.update(isInMergeQueue=True, mergeQueueEntry={
                     'id': 'MQ_1', 'jump': True, 'position': 1, 'state': 'QUEUED'})
@@ -991,11 +996,12 @@ def test_lifecycle_queue_jump(store, tmp_path, monkeypatch, case):
         monkeypatch.setattr(cli, '_tracker', lambda a: object())
         from shantytown import work_item
         monkeypatch.setattr(work_item, 'exact', lambda *a: SimpleNamespace(priority=0))
-    if case in {'hold', 'unknown'}:
+    if case in {'hold', 'unknown', 'late-hold', 'fallback-hold'}:
         with pytest.raises(eph.Refused):
             cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
                                  'o/n', 7, HEAD, gh=forge, run=perform)
         assert f.calls == []
+        assert len(mutations) == int(case in {'unknown', 'fallback-hold'})
         return
     if case == 'event':
         from test_ephemeral import _st
@@ -1937,6 +1943,7 @@ def _listed(n, **over):
 @pytest.mark.parametrize("outcome,over,first", [
     (None, {}, True),
     ("admitted", {}, True),
+    ("admitted", {"labels": [{"name": "hold"}]}, True),
     ("admitted", {"labels": [{"name": "hold"}], "auto_merge": {"enabled_by": {}}}, True),
     ("admitted", {"auto_merge": {"enabled_by": {}}}, False),
     (None, {"labels": [{"name": "hold"}]}, False),
@@ -1988,3 +1995,15 @@ def test_landing_requests_that_are_always_refused_do_not_crowd_out_the_rest():
     assert [p[0] for p in crowded] == [p[0] for p in ordinary]
     assert {n for p in crowded for n in p} == set(range(1, 121))
     assert all(set(range(1, 61)) <= {n for p in crowded[t:t + 8] for n in p} for t in range(0, 192, 8))
+
+@pytest.mark.parametrize("labels", [[{"name": "Hold"}], [{"name": "DO-NOT-MERGE"}], None, [{}], [{"name": " "}]])
+def test_last_read_must_exclude_a_new_hold(labels):
+    forge = Forge()
+
+    def verdict():
+        forge.info["labels"] = labels
+        return ""
+
+    with pytest.raises(eph.Refused, match="merge hold"):
+        forge.arm(verdict={"approved": True}, veto=verdict)
+    assert not forge.calls

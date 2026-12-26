@@ -67,7 +67,7 @@ def _answer(run, query, fields):
     return result, answer
 
 
-def attempt(repo, head, info, *, run):
+def attempt(repo, head, info, *, run, before_enqueue=None):
     """Return (handled, note). Uncertain mutations must never be retried."""
     branch = (info.get('base') or {}).get('ref')
     node = info.get('node_id')
@@ -106,6 +106,8 @@ def attempt(repo, head, info, *, run):
             raise ValueError('queue coverage exceeds bound')
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         return False, 'jump unavailable: queue coverage unproved; normal enqueue'
+    if before_enqueue is not None:
+        before_enqueue()
     try:
         result, answer = _answer(run, _ENQUEUE, dict(id=node, head=head))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

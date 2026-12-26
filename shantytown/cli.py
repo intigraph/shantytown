@@ -9958,6 +9958,14 @@ def _drain_events(a, discovery=None) -> int:
               "launch-failed": 0, "capped": 0, "held": 0, "minted": 0, "mint-reused": 0,
               "mint-capped": 0, "landing": 0}
     with pe.lock(a.root):
+        records_dir = pe.ledger_path(a.root).parent / "pr-risk-records"
+        if not a.dry_run:
+            from .forge_lifecycle import refresh_pause
+            try:
+                refresh_pause(records_dir)
+            except OSError as error:
+                print(f"  classifier-currency: pause state UNKNOWN ({error})", file=sys.stderr)
+                rc = CANNOT_TELL
         reported = pe.malformed_seen(a.root)
         for lid, problem in problems:
             if lid in reported:
@@ -10254,7 +10262,7 @@ def _drain_events(a, discovery=None) -> int:
                         _state, receipt = land_ci_green(
                             ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run,
                             checkout=_spawn_checkout({"repo": ev["repo"]}),
-                            records=pe.ledger_path(a.root).parent / "pr-risk-records")
+                            records=records_dir)
                     elif ev.get("forge") == "forgejo":
                         from .forge_lifecycle import land
                         _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
