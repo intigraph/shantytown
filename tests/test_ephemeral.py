@@ -8933,6 +8933,9 @@ def test_expired_launch(store, deferred_launch, route):
     (dict(open_blockers=("it-2",)), "it-2"),
     (dict(unreadable_deps=1), "dependencies unknown"),
     (dict(labels=["hold"]), "hold"),
+    (dict(labels=["parked:by-design"]), "hold"),
+    (dict(labels=["blocked:human"]), "hold"),
+    (dict(external_blockers=dict(status="unknown")), "holds unknown"),
     (dict(blocker_kind="blocked:human"), "blocked:human"),
     (dict(gates=dict(status="exact", gates=[dict(state="active")])), "active gate"),
     (dict(notes="resume_when: event:approval"), "resume condition"),
@@ -8977,3 +8980,47 @@ def test_deferred_launch_conflict_preserves_original(store, deferred_launch, mon
     assert len(writes) == len(launched) == 1
     assert row["status"] == "deferred" and row["labels"] == ["hold"]
     assert [r["name"] for r in eph.live(root)] == [original["name"]]
+
+
+@pytest.mark.parametrize("kind", ["parked", "access"])
+def test_deferred_launch_from_writer(store, monkeypatch, kind):
+    from shantytown.dispatch import Dispatcher
+    from shantytown.files import FilesRegistry, FilesTracker
+    from shantytown.tmux import NullPanes
+
+    root, _, launched = store
+    tracker = FilesTracker(root / "items")
+    tracker.update("it-1", title="scheduled work", status="open", labels=["topic"])
+    dispatcher = Dispatcher(FilesRegistry(root / "crew"), tracker, NullPanes())
+    dispatcher.defer("it-1", kind, "scheduled work", until="2020-01-02T00:00:00Z")
+    monkeypatch.setattr(cli, "_spawn_reader", lambda a: tracker)
+    before = tracker.get("it-1")
+    if kind == "access":
+        assert _task(root, "it-1") == cli.REFUSED
+        assert tracker.get("it-1") == before and not launched
+    else:
+        assert _task(root, "it-1") == cli.OK
+        current = tracker.get("it-1")
+        assert launched and current.labels == ("topic",) and not current.defer_until
+        assert current.status in ("open", "in_progress")
+
+
+@pytest.mark.parametrize("status", ["open", "closed"])
+def test_deferred_launch_checks_resume_target(store, deferred_launch, status):
+    from types import SimpleNamespace
+
+    root, _, launched = store
+    row, tracker, writes = deferred_launch
+    row.update(notes="resume_when: closed:it-2")
+    tracker.get = lambda item: SimpleNamespace(id=item, status=status)
+    assert _task(root, "it-1") == (cli.OK if status == "closed" else cli.REFUSED)
+    assert bool(writes) == bool(launched) == (status == "closed")
+
+
+def test_deferred_launch_requires_readback(store, deferred_launch, capsys):
+    root, _, launched = store
+    row, tracker, writes = deferred_launch
+    tracker.update = lambda item, **fields: writes.append(fields)
+    assert _task(root, "it-1") == cli.REFUSED
+    assert "reopen not confirmed" in capsys.readouterr().err
+    assert len(writes) == 1 and not launched

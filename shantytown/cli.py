@@ -8036,6 +8036,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     context = _spawn_item_context(a, req.item)
                     current = a._spawn_item_snapshot
                     if (getattr(current, "status", None) != "open" or current.defer_until
+                            or getattr(current, "blocker_kind", None)
                             or current.revision != snapshot.revision + 1):
                         raise eph.Refused(f"{req.item}: {a._deferral}, reopen not confirmed")
                     snapshot = current

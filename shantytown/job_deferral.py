@@ -3,9 +3,10 @@ from datetime import datetime, timezone
 
 from . import seeds_gates
 from .ask_visibility import is_ask, label_names
-from .deferral_notes import MARKER_PREFIX
-from .deferrals import parse_conditions
+from .deferral_notes import MARKER_PREFIX, parse_provenance
+from .deferrals import _CONDITION, parse_condition
 from .ephemeral import Refused
+from .protocols import BLOCKER_KIND_LABELS
 from .recruit import _HOLD
 from .unblocked_events import HOLDING_LABEL, TOPIC_LABELS
 from .work_item import exact, refuse_open_admission
@@ -35,30 +36,40 @@ def _clear(item, raw, tracker, now):
     if active or external.get("blockers"):
         raise ValueError("active gate or external blocker")
     kind = getattr(item, "blocker_kind", None) or raw.get("blocker_kind")
-    if kind or is_ask(item) or getattr(item, "lane", None) == "icebox" or raw.get("hold"):
+    parked = BLOCKER_KIND_LABELS["parked"]
+    if (kind and kind != parked) or is_ask(item) or getattr(item, "lane", None) == "icebox" or raw.get("hold"):
         raise ValueError(f"hold {kind or 'on item'}")
-    for label in label_names(getattr(item, "labels", ())):
+    labels = label_names(getattr(item, "labels", ()))
+    for label in labels - {parked}:
         name = label.casefold()
         if (name == "do-not-merge" or _HOLD.search(name)
                 or (HOLDING_LABEL.match(name) and name not in TOPIC_LABELS)):
             raise ValueError(f"hold {label}")
-    if getattr(item, "agent_context", None):
-        refuse_open_admission(item)
+    refuse_open_admission(item)
 
     # The defer writer appends a date marker to the reason. A backstop
     # timestamp cannot stand in for a separate event or an unreadable marker.
     notes = getattr(item, "notes", None) or ""
     markers = MARKER_PREFIX.findall(notes)
+    condition = parse_condition(notes)
+    # Only the defer writer's timed park owns this label. A standalone
+    # deliberate park remains a hold even if an old deadline is present.
+    timed_park = kind == parked or parked in labels
+    if timed_park:
+        setter = parse_provenance(notes.strip().splitlines()[-1]) if notes.strip() else None
+        if (not setter or setter["until"] != item.defer_until or not condition
+                or condition.kind != "date" or condition.arg != item.defer_until):
+            raise ValueError(f"hold {parked}")
     if not markers:
-        return
-    conditions = parse_conditions(notes)
-    if len(markers) != 1 or len(conditions) != 1:
+        return {}
+    if (len(markers) != 1 or not condition
+            or not any(_CONDITION.fullmatch(line.strip()) for line in notes.splitlines())):
         raise ValueError("ambiguous resume condition")
-    condition, = conditions
     if condition.kind == "date":
         _elapsed(condition.arg, now)
     elif condition.kind != "closed" or exact(tracker, condition.arg).status != "closed":
         raise ValueError(f"resume condition unconfirmed: {condition.render()}")
+    return {"remove_labels": [parked]} if timed_park else {}
 
 
 def release(item, raw, tracker, *, dry_run, read_only):
@@ -70,14 +81,14 @@ def release(item, raw, tracker, *, dry_run, read_only):
             raise ValueError("no time given")
         now = datetime.now(timezone.utc)
         _elapsed(until, now)
-        _clear(item, raw, tracker, now)
+        fields = _clear(item, raw, tracker, now)
         if read_only:
             raise ValueError("read-only job cannot reopen item")
         revision = getattr(item, "revision", None)
         if type(revision) is not int or revision < 1:
             raise ValueError("revision unknown")
         if not dry_run:
-            tracker.update(item.id, status="open", defer_until="", if_revision=revision)
+            tracker.update(item.id, status="open", defer_until="", if_revision=revision, **fields)
     except Exception as error:
         # A timeout may have committed. Never retry against a newer revision.
         raise Refused(f"{prefix}: {error}") from error
