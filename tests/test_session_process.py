@@ -196,6 +196,7 @@ def test_a_launch_names_the_real_process_before_the_agent_starts(tmp_path, monke
     _published_identity(path, name, "launching")
     at_start = _launch(tmp_path, rec, monkeypatch, [str(pid)])
     got = _published_identity(path, name, "launching")["session_process"]
+    assert at_start["session_process"] == got
     assert isinstance(got, dict)
     assert type(got["pid"]) is int
     assert type(got["start"]) is int
