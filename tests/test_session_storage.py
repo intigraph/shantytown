@@ -179,7 +179,7 @@ SHANTY_CODEX_SESSIONS_MIN_FREE = "100"
     assert not (tmp_path / "disk").exists()
 
 
-@pytest.mark.parametrize("remote,managed", [(False, True), (True, False)])
+@pytest.mark.parametrize("remote,managed", [(False, True), (True, False), (True, True)])
 def test_configured_storage_never_falls_back_to_local(tmp_path, remote, managed, capsys):
     from shantytown.harness import Unsupported
     root = tmp_path / "store"
@@ -196,8 +196,13 @@ SHANTY_CODEX_SESSIONS_MIN_FREE = "100"
         binary = config.parent / "packages" / "standalone" / "current" / "codex"
         binary.parent.mkdir(parents=True)
         binary.write_text("")
+    name = "sample"
+    if remote and managed:
+        from shantytown import ephemeral
+        name = "raptor-abcdef"
+        ephemeral.write(root, dict(name=name, harness="codex", job="task", state=ephemeral.LAUNCHING))
     with pytest.raises(Unsupported, match="refusing local fallback"):
-        get("codex").launch(Agent(name="sample", role="worker"), str(config), root=root)
+        get("codex").launch(Agent(name=name, role="worker"), str(config), root=root)
     assert "launching local" not in capsys.readouterr().err
 
 

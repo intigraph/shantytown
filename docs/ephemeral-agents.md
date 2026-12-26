@@ -1127,8 +1127,16 @@ session, so that another program can check whether it runs inside the job:
 "session_process": {"pid": 41233, "start": 8812345, "boot": "0b7c1f3e-5a62-4d0e-9c1b-2f6f0a4d9e11"}
 ```
 
-The process is the shell of the job's tmux pane, and the agent and its tools
-descend from it. st copies the three values from the kernel of the host that runs
+The recorded process is the shell of the job's tmux pane. Codex and Claude
+jobs always start locally without Remote Control, regardless of
+`SHANTY_REMOTE_CONTROL`, so their hooks descend from that shell. A crew session
+using Remote Control has no such guarantee because a separate server can run
+the hooks. Only the hook process can check this ancestry for Codex because
+tool shells run in a PID namespace where the recorded PID is invisible.
+If Codex session storage requires a mounted volume managed by the server,
+st refuses the job launch to preserve that storage requirement.
+
+st copies the three values from the kernel of the host that runs
 the job. It writes them under the ledger lock when the pane exists and before it
 types anything into it, and writes them again for every new pane of the job.
 
@@ -2714,10 +2722,10 @@ A task job edits source, so it needs more than a review's sandbox:
   repo-less ticket is queued either: eph-task-9a5fba, 72e750 and 2g7f each got
   a scratch dir and spent their whole slot discovering they had no source
   (aegis-za4f.15).
-- **Sandbox.** The job card is not `dangerous`, so its Codex daemon keeps
+- **Sandbox.** The job card is not `dangerous`, so local Codex keeps
   `workspace-write`. That alone has no DNS (no tracker or Quipu), a read-only
   Quipu read-budget ledger and a read-only git common dir. The spawner writes
-  `st-job-sandbox.json` into the job's own daemon home. The daemon then starts
+  `st-job-sandbox.json` into the job's runtime home. Local Codex starts
   with `network_access=true` and writable roots for the read-budget ledger,
   the source checkout’s git common and worktree directories, declared scratch
   paths. Plate capacity is advisory and needs no lock or sandbox write grant.
@@ -4037,7 +4045,7 @@ This flag is experimental; source publication does not enable it.
 ## Codex jobs refuse interactive approval
 
 A controller-ledger-bound live or launching Codex job uses
-`approval_policy="never"` in both the local TUI and managed remote daemon.
+`approval_policy="never"` in the local TUI.
 Unlisted commands that require approval refuse immediately; the job must report
 the original refusal or blocked evidence through its existing report command.
 No sandbox is widened and no extra command is allowed. Ordinary crew cards keep
