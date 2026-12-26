@@ -5061,6 +5061,26 @@ def validation_command() -> str:
     return f"{shlex.quote(sys.executable)} -m shantytown.job_validation"
 
 
+def main_check_command() -> str:
+    """The fresh-main check on st's own interpreter, as validation_command is."""
+    import shlex
+    return f"{shlex.quote(sys.executable)} -m shantytown.main_check"
+
+
+def main_check_guidance() -> str:
+    """How a source job decides whether main moved.
+
+    Two repair jobs in one evening wrote "main had not moved" and skipped the
+    merge while main had landed two PRs: each compared against a local `main`
+    or an origin/main fetched when its worktree was cut, and the PR went
+    CONFLICTING. The check fetches at decision time and names the sha.
+    """
+    return ("\nMAIN CHECK: before deciding whether main moved (whether to merge main), run "
+            f"`{main_check_command()}` in your worktree. It fetches origin/main at that moment; "
+            "never decide from a local `main` or an origin/main you did not just fetch. "
+            "verdict=moved: merge the sha it names. Quote its MAIN CHECK line, with that sha, in your result.")
+
+
 def landing_guidance() -> str:
     """What a job does with a PR that looks ready to merge but is not armed.
 
@@ -5192,6 +5212,8 @@ def prompt(rec: dict) -> str:
                    "Resolve paths by editing or `git restore --ours --worktree -- <paths>` "
                    "(or `--theirs`), then `git add` and commit; no branch switch is needed. "
                    "Publication refuses if the PR branch or head has moved since launch.")
+    if rec.get("worktree_of"):
+        source += main_check_guidance()
     from .mini_dispatch import proposal_instructions
     source += proposal_instructions(rec)
     metadata = task_pr_metadata(rec) if source_job(rec) else ""

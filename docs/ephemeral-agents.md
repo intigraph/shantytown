@@ -4213,6 +4213,23 @@ Teardown removes the attended Codex rules file only when its recorded location
 and contents still match the job. A changed file or symlink is retained and
 the cleanup outcome is recorded in the ledger.
 
+### Deciding whether main moved
+
+A source job told to merge the newest main decides with
+`<st's own interpreter> -m shantytown.main_check`, run in its worktree. The
+command fetches `origin/main` at that moment, with a forced refspec into
+`refs/remotes/origin/main`, and prints one line naming the exact sha it
+compared against: `MAIN CHECK origin/main=<sha> fetched=<time> head=<sha>
+verdict=moved|contained`. It exits 0 when HEAD already contains main, 1 when
+main moved past it (merge the named sha), and 2 with `verdict=UNKNOWN` when the
+fetch or a read fails. UNKNOWN never counts as "not moved". The job quotes the line
+in its result.
+
+Without the fetch, repair jobs reported "main had not moved" and skipped the
+merge while main had landed two PRs. They had compared against a local `main`
+or an `origin/main` fetched when the worktree was cut, and the PR went
+CONFLICTING.
+
 ### Publishing an existing-PR task repair
 
 Task PR titles use `type(scope): description` without a tracker ID. For public
