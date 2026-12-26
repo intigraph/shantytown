@@ -1278,6 +1278,10 @@ This local measurement excludes initialization and does not establish fleet-wide
 request rates or the one-hour acceptance target.
 
 
+A task launched with `--read-only` can inspect a red default branch or an item
+with a merged PR link without an override, including after a queue wait. A
+brief alone cannot select this mode. Omit `--pr` for a post-merge check.
+
 Ephemeral spawn readiness overrides accept a nonempty reason:
 `--despite-credential`, `--despite-publication`, `--despite-governor`,
 `--despite-red-base`, `--despite-landed` and `--despite-done`. `--despite-landed`

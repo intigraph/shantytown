@@ -108,6 +108,50 @@ def test_a_task_without_a_brief_is_unchanged(live):
     assert "TASK BRIEF" not in typed[0] and "PUBLISH FIRST" in typed[0]
 
 
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("mode", ["ordinary", "brief", "read-only"])
+@pytest.mark.parametrize("state", ["red", "merged", "unknown-ci", "unknown-pr"])
+def test_task_start_after_base_or_pr_change(live, monkeypatch, capsys, queued, mode, state):
+    root, _, _ = live
+    args = [*TASK, "it-1"]
+    if mode != "ordinary":
+        # A brief mentioning read-only requires an explicit choice at enqueue.
+        args.extend(["--read-only" if mode == "read-only" else "--no-read-only", "--summary", BRIEF])
+    if queued:
+        assert _st(root, *TASK, "it-0") == cli.OK
+        assert _st(root, *args) == cli.OK
+        ticket, = eph.tickets(root)
+        assert ticket.get("read_only", False) is (mode == "read-only")
+        _two_slots(root)
+        args = ["--drain"]
+
+    if state == "red":
+        from test_ephemeral import _forge
+        _forge(monkeypatch, [("unit", "FAILURE")])
+    else:
+        info = dict(number=7, state="closed", merged=True, base={"repo": {"full_name": "o/n"}})
+        _linked_item(monkeypatch, None if state == "unknown-pr" else info, [],
+                     link="" if state == "unknown-ci" else "Earlier work: o/n#7")
+
+    capsys.readouterr()
+    result = _st(root, *args)
+    err = capsys.readouterr().err
+    accepted = state == "unknown-ci" or (mode == "read-only" and state != "unknown-pr")
+    if not queued:
+        assert result == (cli.OK if accepted else cli.REFUSED), err
+    jobs = [r for r in eph.live(root) if r["item"] == "it-1"]
+    if accepted:
+        rec, = jobs
+        assert rec.get("read_only", False) is (mode == "read-only")
+        assert not rec.get("pr") and not rec.get("preflight_overrides")
+        if state == "unknown-ci":
+            assert "base CI UNKNOWN" in err
+    else:
+        assert not jobs
+        assert {"red": "main is red", "merged": "already merged",
+                "unknown-pr": "linked PR identity/state unproved"}[state] in err
+
+
 @pytest.mark.parametrize("flag, read_only", [("--read-only", True), ("--no-read-only", False)])
 def test_a_queued_job_launches_with_its_brief_and_mode(live, flag, read_only):
     root, _panes, typed = live

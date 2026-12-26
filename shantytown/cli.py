@@ -5768,7 +5768,7 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     job_prs = {r.get("pr") for r in own} | {(r.get("publication") or {}).get("pr") for r in own}
     unowned = []
     number = linked_pr(req.repo, texts, gh=_spawn_api({"forge": req.forge}, cfg), host=host,
-                       despite_landed=bool(a._spawn_preflight_overrides.get("landed")),
+                       despite_landed=a._read_only or bool(a._spawn_preflight_overrides.get("landed")),
                        owned=lambda info: pr_owned(info, req.item, job_prs=job_prs - {None},
                                                    job_names={r.get("name") for r in own}),
                        on_unowned=unowned.append)
@@ -7967,7 +7967,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         red_base = None
         if req.job == "task" and req.repo and not a.dry_run:
             red_base = _spawn_base_ci(req, cfg=cfg, api=preflight_api)
-            if red_base is not None:
+            if red_base is not None and not read_only:
                 fixing = ((main_event["branch"], main_event["head"])
                           if main_bound and main_event else None)
                 why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base, fixing=fixing)
