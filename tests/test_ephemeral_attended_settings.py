@@ -104,7 +104,9 @@ def test_codex_job_prompt_requires_direct_nonempty_report(tmp_path, job):
     rec = dict(_rec(tmp_path, job=job, harness='codex'), administrator='boss',
                deadline=1_800_000_000, max_turns=40, head='a' * 40)
     text = eph.prompt(rec)
-    assert "--summary '<nonempty summary, under 1500 chars>'" in text
+    commands = [line for line in text.splitlines() if "st agent spawn --report --verdict" in line]
+    assert commands and all(f"--summary-file {eph.report_file(rec)}" in line for line in commands)
+    assert "--summary " not in text and "ONE quoted" not in text
     assert 'Do not wrap it in a heredoc' in text
     assert '--summary-file -' not in text
 

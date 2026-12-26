@@ -1500,11 +1500,13 @@ st agent spawn --merge --head <sha>     # legacy live jobs only; no new merge jo
 st agent spawn --reap                   # the sweep tend runs; by hand for a dry look with -n
 ```
 
-Run the report command directly with one quoted summary argument. In attended
-Codex jobs, heredocs, pipes and shell wrappers can fail to match the report-only
-permission and leave the ledger read-only. An empty summary is refused before
-publishing a verdict or ending the job. Existing stdin reports remain supported
-for callers that can supply stdin without wrapping the command.
+In Codex jobs, write the summary to the file named in the brief and run
+`st agent spawn --report --verdict done --summary-file FILE` directly, replacing
+`FILE` with that exact path. Attended Codex jobs accept only their private
+temporary directory’s `report.txt` as a file, with no links. Heredocs, pipes
+and shell wrappers can miss the report permission and leave the ledger read-only.
+Retry a corrected command only when st confirms nothing was saved. An empty
+summary is refused before publication. Inline and stdin reports remain supported.
 
 For attended reviews, st posts the verdict, full head SHA, scrubbed findings
 and generic attribution. The item report keeps the comment URL and signing

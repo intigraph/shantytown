@@ -153,6 +153,7 @@ def prepare(rec):
 
 
 def instructions(rec):
+    from .ephemeral import report_args
     group = rec["bound_haul"]
     text = brief(rec)
     if path := group.get("file"):
@@ -161,18 +162,19 @@ def instructions(rec):
                 + "\n".join(f"{m['position']}. {m['id']} {m['title']}"
                             + (f"\n{_notice(m)}" if _notice(m) else "") for m in group["members"])
                 + "\nPlan: " + json.dumps(group["plan"]))
-    return """
+    return f"""
 This is one bound haul. Work in order in this session and worktree, with ONE pull request.
 Before working each member run st agent spawn --report --member ID --begin-member
 Finish it, make at least one commit per completed member, test, then record its result:
-st agent spawn --report --member ID --verdict done|blocked|failed --summary 'before -> after'
+st agent spawn --report --member ID --verdict done|blocked|failed {report_args(rec, "before -> after")}
+Use the format 'before -> after' for each member summary.
 Follow the boundary instruction. A yield ends the job inside that report and opens the
 pull request for the finished members, so test first and give each member a conventional
 type(scope): summary commit. If told to hand off, commit,
 test and publish first, then use st haul handoff --reason context|oversize|blocked|failing
 with --note ID "what was done" "what is left" for each unfinished member. The handoff opens
 the pull request for the finished members, and each note goes to the next job for its member. Skip dependents of failures. Never close members or open separate PRs.
-After all eligible members, publish the combined work and report once without --member.
+After all eligible members, publish the combined work and submit one accepted report without --member.
 """ + text + "\n"
 
 

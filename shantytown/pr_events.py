@@ -495,6 +495,7 @@ def _parse_thread(ev: dict) -> dict:
 
 
 def thread_prompt(rec: dict) -> str:
+    from .ephemeral import report_args, report_instruction, _REPORT_RULE
     ev = rec["external_thread"]
     return (f"FIRST TOOL CALL: run this standalone command before any other work:\n"
             f"st agent stats --begin-task {rec['item']}\nRequire exit 0 before continuing.\n\n"
@@ -509,7 +510,8 @@ def thread_prompt(rec: dict) -> str:
             "Put the draft and evidence in the summary of ONE normal report; the report "
             "path posts the internal item comment. Do not post a second comment yourself. "
             "Missing access or UNKNOWN evidence means blocked; do not expand permissions.\n"
-            "st agent spawn --report --verdict <done|blocked> --summary '<draft and evidence>'")
+            + _REPORT_RULE + "\n" + report_instruction(rec) + "\n"
+            + "st agent spawn --report --verdict <done|blocked> " + report_args(rec, "<draft and evidence>"))
 
 
 def is_stale_draft(ev: dict) -> bool:

@@ -9219,3 +9219,67 @@ def test_queued_codex_scratch(codex_store, monkeypatch, tmp_path, failure):
     sandbox_file.write_text(sandbox_file.read_text().replace(str(disk), "/other"))
     with pytest.raises(eph.Refused):
         eph.codex_daemon_sandbox_args(rec["name"], sandbox_file.parent, rec)
+
+
+@pytest.fixture
+def codex_report(store, monkeypatch):
+    root, panes, _ = store
+    rec = _rec(root, state=eph.LIVE, harness="codex", workspace=str(root), repo="o/n")
+    panes.verified_actor = rec["name"]
+    monkeypatch.setenv("SHANTY_AGENT", rec["name"])
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(eph, "detached_teardown", lambda *args: None)
+    eph.make_job_tmpdir(rec)
+    return root, rec, eph.report_file(rec)
+
+
+@pytest.mark.parametrize("stage", ["lock", "result", "after"])
+@pytest.mark.parametrize("code", ["EROFS", "EACCES", "EPERM"])
+def test_report_readonly_ledger(codex_report, monkeypatch, capsys, stage, code):
+    import errno
+    root, rec, path = codex_report
+    path.write_text("done")
+    create, write = eph._create_lock, eph._write_record
+
+    def lock(filename, directory):
+        if stage == "lock" and filename == eph._reporter_file(rec["name"]):
+            raise OSError(getattr(errno, code), "denied")
+        return create(filename, directory)
+
+    def store_result(root, target, data):
+        if not data.get("result") or stage != "result":
+            write(root, target, data)
+        if stage != "lock" and data.get("result"):
+            raise OSError(getattr(errno, code), "denied")
+
+    monkeypatch.setattr(eph, "_create_lock", lock)
+    monkeypatch.setattr(eph, "_write_record", store_result)
+    assert _st(root, "--report", "--verdict", "done", "--summary-file", str(path)) != cli.OK
+    err = capsys.readouterr().err
+    result = eph.read(root, rec["name"])["result"]
+    if stage == "after":
+        assert result["summary"] == "done" and "Nothing was saved" not in err
+    else:
+        assert result is None and code in err
+        assert err.rstrip().endswith(
+            "Write the report to a file in your own folder and run ONE plain command: "
+            "st agent spawn --report --verdict V --summary-file FILE. Nothing was saved.")
+
+
+def test_codex_report_only_own_plain_file(codex_report):
+    root, rec, path = codex_report
+    secret = root / "other"
+    secret.write_text("private")
+    args = ("--report", "--verdict", "done", "--summary-file")
+    assert _st(root, *args, str(secret)) == cli.REFUSED
+    path.symlink_to(secret)
+    assert _st(root, *args, str(path)) == cli.REFUSED
+    path.unlink()
+    path.hardlink_to(secret)
+    assert _st(root, *args, str(path)) == cli.REFUSED
+    path.unlink()
+    assert eph.read(root, rec["name"])["result"] is None
+    summary = "test `command`\nwith 'quotes'"
+    path.write_text(summary)
+    assert _st(root, *args, str(path)) in (cli.OK, cli.CANNOT_TELL)
+    assert eph.read(root, rec["name"])["result"]["summary"] == summary

@@ -6830,7 +6830,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
     return (rec if detached else eph.read(a.root, name) or rec), problems
 
 
-def _spawn_report_end(a, name, verdict, summary, **kw):
+def _spawn_report_end(a, name, verdict, summary, *, retry_safe=False, **kw):
     """The ending a job reports from inside its own pane. Marked until it has
     returned, so that the teardown it starts, or a reaper, does not stop it."""
     from . import ephemeral as eph
@@ -6838,8 +6838,28 @@ def _spawn_report_end(a, name, verdict, summary, **kw):
         pane_pid = _panes(a).pane_pid(f"st-{name}")
     except (AttributeError, OSError, RuntimeError, ValueError):
         pane_pid = None
-    with eph.reporting(a.root, name, pane_pid):
-        return _spawn_end(a, name, verdict, summary, "report", detached=True, **kw)
+    try:
+        with eph.reporting(a.root, name, pane_pid):
+            return _spawn_end(a, name, verdict, summary, "report", detached=True, **kw)
+    except (eph.Refused, OSError) as error:
+        import errno
+        cause = error.__cause__ if isinstance(error, eph.Refused) else error
+        if not retry_safe or not isinstance(cause, OSError) or cause.errno not in (
+                errno.EROFS, errno.EACCES, errno.EPERM):
+            raise
+        # A directory sync or teardown can fail after the atomic replacement.
+        # An absent or unreadable record proves nothing about delivery.
+        try:
+            current = eph.read(a.root, name)
+        except (OSError, ValueError, eph.Refused):
+            current = None
+        if not current or "result" not in current or current["result"] is not None:
+            raise
+        raise eph.Refused(
+            f"cannot store report ({errno.errorcode[cause.errno]}). "
+            "Write the report to a file in your own folder and run ONE plain command: "
+            "st agent spawn --report --verdict V --summary-file FILE. Nothing was saved."
+        ) from error
 
 
 def _spawn_release_slot(a, policy, actor, role_of):
@@ -7388,14 +7408,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 return _spawn_settings_changed(a, me, changed)
             if member:
                 from . import bound_haul
-                if a.dry_run or getattr(a, "summary_file", None) or (begin and a.verdict):
-                    raise eph.Refused("use --begin-member or an inline member result")
+                member_summary = a.summary or ""
+                if a.dry_run or (begin and (a.verdict or getattr(a, "summary_file", None))):
+                    raise eph.Refused("use --begin-member or a member result")
+                if getattr(a, "summary_file", None):
+                    member_summary = eph.read_report_file(eph.read(a.root, me) or {}, a.summary_file)
                 tracker = _tracker(a)
                 report_unsaved = False
                 with _declared_actor(tracker, me):
                     message, reason = bound_haul.record(
                         a.root, me, tracker, _spawn_result_evidence(a), _spawn_item_comment(a, actor=me),
-                        member, begin, a.verdict, a.summary or "",
+                        member, begin, a.verdict, member_summary,
                         lambda rec, row: _haul_challenger(a, cfg, policy, tracker, rec, row))
                 print(message, flush=True)
                 if reason:
@@ -7432,17 +7455,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # Before any write: a refused statement must leave the report free to run again.
             said = _spawn_statement(a, job)
             attended = eph.attended_review(job)
+            file_summary = None
             if (not job.get("uid_binding") and getattr(a, "summary_file", None) is not None
                     and str(a.summary_file) != "-"):
-                # An appended `--summary-file <path>` would publish any file the
-                # job's UID can read; only inline text or stdin is admitted.
-                raise eph.Refused("an attended job reports inline with --summary or on stdin (--summary-file -)")
+                file_summary = eph.read_report_file(job, a.summary_file)
             if a.dry_run:
                 print(f"would report {me}: {a.verdict}")
                 return OK
-            summary = _spawn_summary(a)
+            summary = file_summary if file_summary is not None else _spawn_summary(a)
             if not summary.strip():
-                raise eph.Refused("--report needs a nonempty summary; use --summary '<summary>' directly")
+                raise eph.Refused("--report needs a nonempty summary")
             from . import entities_used
             if entities_used.briefed(job):
                 # Warn, never refuse: enforcement waits on the measured share.
@@ -7481,7 +7503,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     evidence, posted = "", f"PR verdict comment unproved: {type(exc).__name__}"
                 if posted:
                     summary = (summary.rstrip() + "\n\n" + posted).strip()
-            if a.verdict in ("blocked", "failed") and (job.get('job') != 'task' or not policy.task_publish_first):
+            recover_work = a.verdict in ("blocked", "failed") and (
+                job.get('job') != 'task' or not policy.task_publish_first)
+            if recover_work:
                 recovery = {**job, "name": me}
                 if pushed := eph.push_stranded_work(recovery, gh=_gh_json):
                     summary = (summary.rstrip() + "\n\n" + pushed).strip()
@@ -7545,7 +7569,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # The PR may have moved since the launch. `head` stays the launch pin,
                 # and a verdict settles a lost review only at the head that was read.
                 _spawn_record_landing(a.root, me, a.head, field="reviewed_head")
-            rec, problems = _spawn_report_end(a, me, a.verdict, summary, statement=said)
+            rec, problems = _spawn_report_end(
+                a, me, a.verdict, summary, statement=said,
+                retry_safe=job.get("harness") == "codex" and not recover_work
+                and job.get("job") != "review")
             if problem:
                 problems = [problem, *problems]
             for p in problems:

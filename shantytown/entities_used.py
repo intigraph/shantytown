@@ -26,7 +26,7 @@ _CLOSE = re.compile(r"^\s*```\s*$")
 _LOCAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/#-]*")
 _IRI = re.compile(r"https?://\S+")
 
-BRIEF = """ENTITIES USED: end your --summary with this fenced block naming the Quipu entities
+BRIEF = """ENTITIES USED: end your report summary with this fenced block naming the Quipu entities
 (exact IRI or exact local name) your work relied on, at most 10, one per line with ONE of
 decided-by | constrained-by | reused | corrected:
 ```entities-used
