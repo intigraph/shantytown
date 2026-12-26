@@ -77,16 +77,21 @@ in the harness itself, not in the brief:
   and merge jobs carry them too. They cover `sudo`, `su` and `doas`, bare and by
   absolute path (`/usr/local/bin`, `/opt/homebrew/bin` included); the same
   words behind `env`, `command`, `exec`, `xargs`, `nohup`, `nice` and `time`;
-  any `sh`, `bash`, `zsh`, `dash` or `ksh` call whose text names them
-  (`bash -lc 'sudo x'`); and `osascript` whose text says `administrator`,
+  `timeout` and `stdbuf`; any `sh`, `bash`, `zsh`, `dash` or `ksh` call whose
+  text names them (`bash -lc 'sudo x'`); the same for `find` (`find . -exec
+  sudo x {} +`) and for the interpreters `python`, `python3`, `perl`, `ruby`
+  and `node` (`python3 -c 'import os; os.system("sudo x")'`, an argv list
+  `["su", "-"]` included); and `osascript` whose text says `administrator`,
   `privileges` or `sudo`, so a split `"with " & "administrator privileges"` is
   refused as well. Claude Code checks each part of a pipeline or `&&` chain, so
   `echo x | sudo tee` is refused too. A false hit (`bash -c 'grep pseudo x'`)
-  costs one rephrased command.
+  costs one rephrased command (`python3 -m pytest -k sudo` is one).
 - Codex jobs get `forbidden` exec-policy rules for the same commands and
   wrappers, for every attended job kind. A prefix rule cannot see inside an
   argument, so Codex jobs lose `osascript` entirely, and the `sudo` inside a
-  `bash -c` string is not seen.
+  `bash -c` string or an interpreter one-liner is not seen. Nor is the one
+  after `timeout 60` or `stdbuf -oL`: a prefix rule has no wildcard for the
+  duration or option in between.
 - Unattended jobs run as a protected job UID whose settings the operator
   stages and only that UID can read; `st` does not write them. That UID is
   expected to have no sudo.
@@ -96,7 +101,26 @@ spelling of a command: `bash -c` with a string built at run time, a script
 file, a variable, another program. **The wall is a job user that has no
 passwordless root.** While the user that jobs run as has it (a `NOPASSWD` rule,
 for example in a drop-in under `/etc/sudoers.d/`), any command that gets past
-these rules runs as root.
+these rules runs as root. An interpreter one-liner is the plainest case:
+`python3 -c` with `os.system("su" + "do x")` builds the word at run time, and
+no pattern sees it.
+
+**A job that edits its own settings is named.** The deny rules live in a file
+in the job's own worktree, and Claude Code reloads that file during a session,
+so a job could rewrite `.claude/settings.local.json` to drop them. `st` records
+the sha256 of the bytes it wrote there, and of a Codex job's rules file in its
+daemon home. At `--report` it compares each file with that digest before it
+reads the verdict. A file that differs, is gone, or is now a symlink makes the
+report a refused one: the job ends `failed` whatever verdict it gave, its
+`--item-outcome` is dropped so the item goes back unfinished, and the result
+st posts on the item opens with `REPORT REFUSED`, names each changed file and
+keeps the job's own summary below it as evidence. The record carries the list
+as `harness_settings_changed`, and the command exits 1. `--dry-run` prints the
+same line and ends nothing. The check sees the file as it is at report time: a
+job that changes it and puts the bytes back before it reports is not seen, and
+a job that never reports is not checked. It is one more seat belt; the wall is
+still sudoers. Settings a protected job UID runs with are staged by the
+operator, not `st`, and are not checked.
 
 Until a host has that wall, `st` shows it. When `st` launches a job, it runs
 `sudo -n true` itself as the user that attended jobs run as (`-n` never prompts
