@@ -8563,16 +8563,16 @@ def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatc
     assert capsys.readouterr().err.strip() == "refused: protected job report unproved (OSError)"
 
 
-@pytest.mark.parametrize("case", ["idle", "busy", "reported", "stale", "helper", "daemon"])
+@pytest.mark.parametrize("case", ["idle", "busy", "reported", "stale", "helper", "duplicate", "daemon"])
 def test_local_codex_reminder(tmp_path, case):
     """A real runtime child launches the hook through a wrapper while its sibling runs."""
     import sys
     from shantytown import codex_daemon, notify
 
-    rec = _rec(tmp_path, harness="codex", state=eph.LIVE)
+    rec = _rec(tmp_path, harness="codex", state=eph.LIVE, now=time.time())
     name = rec["name"]
     if case == "reported":
-        eph.record_result(tmp_path, name, "done", "finished", "report", NOW)
+        eph.record_result(tmp_path, name, "done", "finished", "report", time.time())
     if case == "daemon":
         directory = codex_daemon.runtime_home(name, tmp_path) / "app-server-daemon"
         directory.mkdir(parents=True)
@@ -8588,7 +8588,7 @@ from types import SimpleNamespace
 from shantytown import stop_event
 reg = SimpleNamespace(get=lambda _: SimpleNamespace(pane="job"))
 panes = SimpleNamespace(capture=lambda _: "ready")
-stop_event._remind_unreported(Path.cwd(), sys.argv[1], reg, panes)
+assert stop_event._send(reg, None, panes, sys.argv[1], Path.cwd()) == 0
 """)
     program = """
 import os, subprocess, sys
@@ -8601,14 +8601,16 @@ rec["session_process"] = session_process.read(os.getpid())
 if case == "stale":
     rec["session_process"]["start"] += 1
 ephemeral.write(root, rec)
-child = None
+children = []
 try:
-    if case in ("busy", "helper"):
-        child = subprocess.Popen(["sleep", "30" if case == "helper" else "31"])
+    if case in ("busy", "helper", "duplicate"):
+        children.append(subprocess.Popen(["sleep", "31" if case == "busy" else "30"]))
+    if case == "duplicate":
+        children.append(subprocess.Popen(["sleep", "30"]))
     for _ in range(2 if case in ("idle", "helper") else 1):
         subprocess.run(["sh", "-c", '"$1" hook.py "$2"; exit $?', "sh", python, name], check=True)
 finally:
-    if child:
+    for child in children:
         child.terminate()
         child.wait()
 """
@@ -8621,9 +8623,11 @@ finally:
         assert notify.unattended_shell_block("ready", "codex", agent=name, root=tmp_path)
     else:
         assert not result.stdout
-    if case == "stale":
+    if case in ("stale", "duplicate"):
         assert len(result.stderr.splitlines()) == 1
-        assert "session" in result.stderr
+        assert ("stale or missing session" if case == "stale" else "ambiguous tool server") in result.stderr
+    elif case in ("busy", "reported", "idle", "helper"):
+        assert not result.stderr
 
 
 def test_report_parser_retry(tmp_path, capsys):

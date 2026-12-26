@@ -838,7 +838,8 @@ For this reminder alone, a Codex job without a control daemon checks the
 recorded session process and follows the Stop hook’s ancestry to the Codex
 runtime. The hook branch includes its wrappers. Every other direct child
 counts as work unless its full command matches an enabled stdio tool server’s
-`command` and `args` in the job’s Codex configuration. An unreadable or
+`command` and `args` in the job’s Codex configuration. Extra matches beyond the configured
+number of servers are ambiguous. An unreadable or
 ambiguous tree skips the reminder and logs a diagnostic. A daemon identity
 file keeps the usual server check even if the file is malformed.
 

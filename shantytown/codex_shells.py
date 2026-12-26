@@ -6,6 +6,7 @@ No thread is started/resumed, no terminal is cleaned, and no token is copied.
 from __future__ import annotations
 
 import base64
+from collections import Counter
 import hashlib
 import json
 import os
@@ -77,9 +78,9 @@ def _tool_commands():
     # interpreter name would also hide ordinary Python or Node tool calls.
     with (Path(os.environ["CODEX_HOME"]) / "config.toml").open("rb") as stream:
         servers = tomllib.load(stream).get("mcp_servers", {})
-    return {" ".join([server["command"], *server.get("args", [])])
-            for server in servers.values()
-            if server.get("command") and server.get("enabled", True)}
+    return Counter(" ".join([server["command"], *server.get("args", [])])
+                   for server in servers.values()
+                   if server.get("command") and server.get("enabled", True))
 
 
 class InspectionError(ValueError):
@@ -111,10 +112,13 @@ def local_job_count(session):
     commands = claude_shells._args(children)
     if commands is None or set(commands) != set(children):
         raise InspectionError("incomplete child arguments")
-    helpers = _tool_commands() if commands else set()
+    helpers = _tool_commands() if commands else Counter()
     if session_process.read(session["pid"]) != session:
         raise InspectionError("changed session")
-    return sum(command not in helpers for command in commands.values())
+    counts = Counter(commands.values())
+    if any(counts[command] > limit for command, limit in helpers.items()):
+        raise InspectionError("ambiguous tool server count")
+    return sum(n for command, n in counts.items() if command not in helpers)
 
 
 def control_binding(agent, *, runtime_dir=None, proc=Path('/proc')):
