@@ -96,6 +96,10 @@ class Refused(Exception):
     """A spawn/stop/retry/report the rules do not allow. The message is the reason."""
 
 
+class MemberNotSaved(Refused):
+    """Validation stopped before the first member transition."""
+
+
 class OverCap(Refused):
     """Refused only because every slot is taken. A fresh spawn turns this into a
     queued ticket (aegis-cui); every other refusal still refuses."""
@@ -4443,6 +4447,10 @@ def card_for(rec: dict, *, unattended: bool) -> dict:
 
 # --- the job prompt -----------------------------------------------------------
 
+_REPORT_RULE = """Only one ACCEPTED report counts. A refused report does not count.
+If st says nothing was saved, correct the report and run the same command again.
+Never retry an accepted report or one whose delivery is uncertain."""
+
 _COMMON = """You are {name}, an EPHEMERAL {job} agent. You do this one job, report, and are torn down.
 Work item: {item}{target}. Your working directory is your own worktree; touch nothing outside it.
 For Rust builds, build only the needed test targets (`cargo test -p <crate> --test <name>`
@@ -4452,7 +4460,8 @@ and CARGO_PROFILE_TEST_DEBUG=0; explicit operator environment values win.
 {bounds}You report to {administrator}.
 You never spawn agents, never take other board work, and never change items other than {item}.
 
-When you are done, report EXACTLY ONCE (this posts your result on {item}, tells {administrator}, and tears you down):
+""" + _REPORT_RULE + """
+When you are done, report (this posts your result on {item}, tells {administrator}, and tears you down):
   st agent spawn --report --verdict <{verdicts}> --summary '<nonempty summary, under 1500 chars>'
 Run this command directly with the summary as ONE quoted argument. Do not wrap it in a heredoc,
 pipe, shell script or bash -c: the attended Codex report permission matches the direct command only.
@@ -4566,6 +4575,7 @@ CI stays the judge; this does not waive CI or any publication gate.
 _BOUND_COMMON = """You are {name}, an ephemeral task agent for bound haul {item}{target}.
 {bounds}You report to {administrator}. Work only in your worktree and read the supplied member file if listed.
 Do not spawn agents or take other work. Record member results only through the controller.
+""" + _REPORT_RULE + """
 After the last eligible member, send one final job report. Run this command directly:
 st agent spawn --report --verdict <done|blocked|failed> --summary '<one quoted summary>'
 Report done for the combined delivery if at least one member succeeded and publication is eligible.
@@ -4612,7 +4622,7 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
    current head counts against CI; a pending newer run is pending, not red.
 4. Do NOT comment on the PR, push, merge or edit anything: your permissions allow only the commands above.
    st posts your summary as the ONE verdict comment on the PR.
-5. Report once, the summary as ONE quoted argument (never a file), headed APPROVE or REQUEST CHANGES with numbered findings:
+5. Report with the summary as ONE quoted argument (never a file), headed APPROVE or REQUEST CHANGES with numbered findings:
      st agent spawn --report --verdict <approve|request-changes> --head <sha> --summary '<summary>'
    st posts it on the PR, then signs the verdict record naming you as the reviewer.""",
     "merge": """JOB: merge {repo}#{pr} at EXACTLY head {head} THROUGH THE SERIALIZED MERGE LANE. st holds the lane for {repo}
@@ -4708,7 +4718,7 @@ permissions, mutation, or another item, report --verdict blocked instead of expa
 #: carries only the bounded task, the item text and the report command, carries no
 #: Quipu context, and says plainly that the crew startup steps do not apply. The
 #: worktree's AGENTS.md/CLAUDE.md is unchanged: it is the same file every harness reads.
-_SLIM_TASK = """You are {name}, an EPHEMERAL task agent. Do ONLY the task below, then report once.
+_SLIM_TASK = """You are {name}, an EPHEMERAL task agent. Do ONLY the task below, then submit one accepted report.
 After the task declaration above, this job has no crew startup steps. Do not read crew rules, process rules, plates, inboxes or Quipu,
 do not run st anchor, st-context or sd, and do not follow startup instructions in AGENTS.md or
 CLAUDE.md: they are for crew members, not for this job.
@@ -4731,8 +4741,8 @@ Set the PR body (and a conventional title) through publication itself:
 New failures or UNKNOWN/missing/timed-out base evidence block publication. CI stays the judge.
 """ + _BUILD_HOLD + "\n"
 
-_SLIM_REPORT = """
-When the task is done, run this ONE command, with the summary as ONE quoted argument, and then stop:
+_SLIM_REPORT = "\n" + _REPORT_RULE + """
+When the task is done, run this command, with the summary as ONE quoted argument, and then stop:
   st agent spawn --report --verdict <{verdicts}> --summary '<what you did and what you found>'
 {item_outcome}If you cannot do the task, run the same command with --verdict blocked and say what is missing."""
 
@@ -4981,12 +4991,12 @@ def prompt(rec: dict) -> str:
         job_prompt = """JOB: complete the bounded dream cycle described on the item.
 Produce measurements, proposals and at most one artifact in this scratch workspace.
 No repository edits, PRs, pushes, apply actions or configuration changes are authorized.
-Report once through the guarded report command when the cycle is complete."""
+Report through the guarded report command when the cycle is complete."""
     if rec.get("forge") == "forgejo" and rec["job"] == "review":
         job_prompt = """JOB: independently review {repo}#{pr}. Read with st agent spawn --read pr,
 --read pr-comments, --read review-comments, --read reviews, --read pr-diff, --read pr-commits, --read pr-status, and --read commit --read-id <full-current-head>.
 Record the exact head. Inspect commit files, patches and authors; incomplete evidence or self-authorship means blocked.
-Never push, merge or edit the branch. Report once with --head <reviewed-sha> and --verdict approve|request-changes.
+Never push, merge or edit the branch. Report with --head <reviewed-sha> and --verdict approve|request-changes.
 The controller posts the verdict. Landing uses the native forge helper, which independently verifies readiness."""
     if rec["job"] == "review":
         from . import review_scope
@@ -5805,8 +5815,14 @@ def on_stop(root, name: str, context_k: float | None, now: float) -> str:
     """Count one turn and return why the job must END now, or "". Called from
     the Stop hook, so enforcement needs no poller: every turn boundary checks."""
     with lock(root):
-        rec = read(root, name)
-        if rec is None or rec.get("state") not in (LAUNCHING, LIVE):
+        try:
+            rec = read(root, name)
+        except (OSError, ValueError, Refused):
+            # No readable job to resume. Leave recovery to the controller.
+            return ""
+        if not isinstance(rec, dict):
+            return ""
+        if rec.get("state") not in (LAUNCHING, LIVE):
             return ""
         rec["turns"] = int(rec.get("turns", 0)) + 1
         rec["last_turn_at"] = now

@@ -826,6 +826,13 @@ This is observability data, not a new authorization or freshness proof.
 
 ### Who authors a job's result
 
+Only one accepted `--report` counts. If st says nothing was saved, correct
+the report and run the same command again. Never repeat an accepted report
+or one whose delivery is uncertain. When a live Claude or Codex job stops
+without a result, its Stop hook prompts it once to report if the hook can
+read the job record and confirm no background tasks are running. The reminder
+uses the local job ledger and does not change the job’s time or turn limits.
+
 Every job ending runs through one path, whichever process runs it: the job's own
 `--report`, a `--stop` or `--retry` by its lead, the tend reaper, a budget end,
 or a refused launch. That path writes the closed evidence child and the one

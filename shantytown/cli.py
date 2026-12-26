@@ -6721,6 +6721,9 @@ def _floored(a, priority):
     return floor if floor is not None and priority is not None and priority < floor else priority
 
 
+_REPORT_RETRY = "Nothing was saved, correct this and run the same command again."
+
+
 @_with_launcher_lock
 def _cmd_spawn(a, *, recruitment=None) -> int:
     """`st agent spawn` — ephemeral, administrator-managed agents. Rules and the
@@ -6730,15 +6733,23 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     from . import drain_log, ephemeral as eph
     from .protocols import Agent
     from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
+    # A comment, signature or mailbox submission may succeed even when
+    # its acknowledgement is lost. Only promise a retry before that boundary.
+    report_unsaved = getattr(a, 'report', False)
+
+    def refusal(message):
+        print(message, file=sys.stderr)
+        if report_unsaved:
+            print(_REPORT_RETRY, file=sys.stderr)
+        return REFUSED
+
     maximum = getattr(a, "memory_max", None)
     swap = getattr(a, "memory_swap_max", None)
     if (maximum is not None or swap is not None) and (not a.ephemeral or maximum == 0):
-        print("  refused: memory limits require --ephemeral and a positive MemoryMax if set", file=sys.stderr)
-        return REFUSED
+        return refusal("  refused: memory limits require --ephemeral and a positive MemoryMax if set")
     requested_context = getattr(a, "max_context_k", None)
     if requested_context is not None and (not a.ephemeral or a.job != "task"):
-        print("  refused: --max-context-k requires --ephemeral --job task", file=sys.stderr)
-        return REFUSED
+        return refusal("  refused: --max-context-k requires --ephemeral --job task")
     reservation = None
     expected_launch = None
 
@@ -6758,8 +6769,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     if recruitment is not None:
         from .recruit_launch import Admission
         if not isinstance(recruitment, Admission):
-            print('  refused: controller admission context required', file=sys.stderr)
-            return REFUSED
+            return refusal('  refused: controller admission context required')
     if getattr(a, "run_apply", False):
         from . import job_apply
         if a.dry_run:
@@ -6770,8 +6780,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     member = getattr(a, "member", None)
     begin = getattr(a, "begin_member", False)
     if (member is not None and (not a.report or not member)) or (begin and not member):
-        print("bound haul member commands require --report --member ID", file=sys.stderr)
-        return REFUSED
+        return refusal("bound haul member commands require --report --member ID")
     if a.report:
         from . import job_launch
         from .actor_identity import IdentityError
@@ -6796,27 +6805,28 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 message = {'kind': 'report', 'verdict': a.verdict, 'summary': _spawn_summary(a)}
                 if said := _spawn_statement(a, {'job': spec.get('request', {}).get('job')}):
                     message['item'] = said
+                from . import job_mailbox
+                job_mailbox.payload(message)
                 if spec.get('request', {}).get('job') == 'review' and a.verdict in ('approve', 'request-changes'):
                     from . import job_review, review_scope
                     # The protected UID cannot read the controller's item snapshot.
                     if any(line.strip() == review_scope.OUT for line in message["summary"].splitlines()):
                         review_scope.validate(a.verdict, message["summary"])
+                    report_unsaved = False
                     message['review'] = job_review.write(spec, a.verdict, a.head, a.evidence)
+                report_unsaved = False
                 job_launch.mailbox_call(spec, digest, 'submit', message)
                 print(f"queued result for {spec['principal']}; controller delivery and teardown pending")
                 return OK
         except eph.Refused as error:
-            print(f'  refused: {error}', file=sys.stderr)
-            return REFUSED
+            return refusal(f'  refused: {error}')
         except (IdentityError, VerdictError, OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f'  refused: protected job report unproved ({type(error).__name__})', file=sys.stderr)
-            return REFUSED
+            return refusal(f'  refused: protected job report unproved ({type(error).__name__})')
     cfg, err = config.load_or_default(Path(a.root))
     if err:
         draining = getattr(a, "drain", False) and not a.dry_run
         with drain_log.keep(a.root) if draining else contextlib.nullcontext():
-            print(f"  refused: {err}", file=sys.stderr)
-        return REFUSED
+            return refusal(f"  refused: {err}")
     # The administrator's runtime pool size (aegis-za4f.3) applies to every
     # cap read below: admission, queue routing and --drain alike.
     policy = eph.pooled(cfg.ephemeral, eph.pool_state(a.root))
@@ -6956,6 +6966,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if a.dry_run or getattr(a, "summary_file", None) or (begin and a.verdict):
                     raise eph.Refused("use --begin-member or an inline member result")
                 tracker = _tracker(a)
+                report_unsaved = False
                 with _declared_actor(tracker, me):
                     message, reason = bound_haul.record(
                         a.root, me, tracker, _spawn_result_evidence(a), _spawn_item_comment(a, actor=me),
@@ -6970,6 +6981,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if not a.verdict:
                 raise eph.Refused("--report needs --verdict")
             job = eph.read(a.root, me) or {}
+            if job.get("result") is not None:
+                report_unsaved = False
+                raise eph.Refused("this job already has a final result")
             if job.get("bound_haul"):
                 from . import bound_haul
                 if bound_haul.pending(job["bound_haul"]) and not job.get("bound_warned"):
@@ -7015,6 +7029,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     review_scope.validate(a.verdict, summary)
                 except ValueError as error:
                     raise eph.Refused(str(error)) from None
+            report_unsaved = False
             # Signing receipts and transport errors belong only on the item.
             findings = summary
             evidence = a.evidence
@@ -8540,6 +8555,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         elif owned and not a.dry_run:
             end_launch = (eph.read(a.root, owned["name"]) or {}).get("state") == eph.LAUNCHING
         rc = _launch_refused(a, e)
+        if report_unsaved or isinstance(e, eph.MemberNotSaved):
+            print(_REPORT_RETRY, file=sys.stderr)
         if end_launch:
             _spawn_end(a, owned["name"], "failed", a._startup_failure, "launch refused",
                        detached=False, drain=False)
