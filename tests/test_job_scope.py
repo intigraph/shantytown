@@ -508,22 +508,30 @@ def test_the_launch_records_the_scope_of_a_job_and_of_nothing_else(tmp_path, mon
     assert eph.read(tmp_path, rec["name"])["process_scope"]["scope"] is None
 
 
-def test_the_receipt_names_the_program_without_its_arguments(tmp_path):
-    script = tmp_path / "suite.test.py"
+@pytest.mark.skipif(not Path("/proc/self/exe").exists(), reason="requires procfs")
+def test_only_executable_basename_reaches_the_ledger(tmp_path, monkeypatch):
+    secret = "abc/DEF+123"
+    script = tmp_path / secret
+    script.parent.mkdir()
     script.write_text("import time; time.sleep(60)")
-    shown = subprocess.Popen([sys.executable, str(script), "--token", "s3cret"])
-    hidden = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "s3cret"])
+    child = subprocess.Popen([sys.executable, secret], cwd=tmp_path,
+                             env=dict(os.environ, TEST_MARKER="environment-marker"))
     try:
-        if not Path(f"/proc/{shown.pid}/cmdline").exists():
-            pytest.skip("no /proc")
-        assert _until(lambda: job_scope._describe(shown.pid).endswith(f" {script}"))
-        assert "s3cret" not in job_scope._describe(shown.pid)
-        assert _until(lambda: "python" in job_scope._describe(hidden.pid))
-        assert " " not in job_scope._describe(hidden.pid)
+        pids = [child.pid]
+        rec = _rec(tmp_path)
+        rec.update(_fake_scope(monkeypatch, pids))
+        eph.write(tmp_path, rec)
+        monkeypatch.setattr(job_scope, "_signal", lambda pid, *a: pids.pop() == pid)
+        eph._stop_left_over(tmp_path, rec["name"], rec)
+        for file in eph.ledger_dir(tmp_path).rglob("*.json"):
+            assert secret not in file.read_text()
+            assert "environment-marker" not in file.read_text()
+        receipt, = eph.read(tmp_path, rec["name"])["scope_stops"]
+        process, = receipt["processes"]
+        assert process["command"] == Path(sys.executable).resolve().name
     finally:
-        for process in (shown, hidden):
-            process.kill()
-            process.wait()
+        child.kill()
+        child.wait()
 
 
 @pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="requires procfs")
@@ -584,7 +592,7 @@ def test_churn_cannot_stall_teardown(tmp_path, monkeypatch, code):
         assert len(calls) <= 4, "unbounded retries"
         raise OSError(code, "child disappeared")
     monkeypatch.setattr(panemem, "scope_pids", churn)
-    monkeypatch.setattr(job_scope, "Path", lambda path: SimpleNamespace(exists=lambda: True))
+    monkeypatch.setattr(job_scope, "Path", lambda path: SimpleNamespace(stat=lambda: None))
     monkeypatch.setattr(job_scope, "_signal", lambda *a: pytest.fail("signalled"))
     rec = _rec(tmp_path)
     rec.update(state=eph.ENDING, result={"verdict": "done", "summary": "s", "at": 1.0},
@@ -593,3 +601,29 @@ def test_churn_cannot_stall_teardown(tmp_path, monkeypatch, code):
     done = eph.teardown(tmp_path, rec["name"], kill_session=lambda s: None)
     assert done["state"] == eph.DONE and calls
     assert done["scope_stops"][0]["result"] == "unknown"
+
+
+@pytest.mark.parametrize("code, expected", [
+    (errno.ENOENT, "nothing left"), (errno.ENODEV, "unknown"), (errno.EACCES, "unknown")])
+def test_scope_read_and_stat_both_fail(monkeypatch, code, expected):
+    calls = []
+
+    def unreadable(path):
+        calls.append(path)
+        assert len(calls) <= 3
+        raise OSError(errno.ENODEV, "read failed")
+
+    class ScopePath(type(Path())):
+        def stat(self):
+            raise OSError(code, "stat failed")
+
+        def exists(self):
+            return False  # Python 3.14 suppresses every stat error.
+
+    monkeypatch.setattr(panemem, "scope_pids", unreadable)
+    monkeypatch.setattr(job_scope, "Path", ScopePath)
+    monkeypatch.setattr(job_scope, "_signal", lambda *a: pytest.fail("signalled"))
+    receipt = job_scope.stop_left_over({
+        "state": eph.ENDING, "result": {"verdict": "done"},
+        "process_scope": {"scope": GOOD, "cgroup": _path(GOOD)}})
+    assert calls and receipt["result"] == expected

@@ -1110,8 +1110,10 @@ The launch records that scope in `process_scope` while the pane is the only thin
 in it. Once the job has a stored result, teardown sends TERM to every process
 still in that scope except a running report (below) and, after five seconds, KILL.
 The recorded scope is the only selector: never a process name, a directory or an
-environment. Each pass appends a receipt to `scope_stops`, with the pid, program
-and last signal of each process it stopped and one of these results:
+environment. Each pass appends a receipt to `scope_stops`, with the pid, executable
+basename (or `?` if unreadable) and last signal of each process it stopped.
+The receipt excludes arguments and environment variables. Each pass reports
+one of these results:
 
 | `result` | Meaning |
 |---|---|
@@ -1136,7 +1138,9 @@ and the receipt names it in `reporter`. The report is recognised by the lock and
 its pid together with its start time, never by a name or a pid alone. If a report
 runs but cannot be recognised, teardown is deferred. If child groups keep
 disappearing during enumeration, three incomplete reads yield `unknown` and
-the sweep stops without signalling from a partial list.
+the sweep stops without signalling from a partial list. If the scope cannot
+be read, only a stat confirming its absence counts as gone. Other stat errors
+yield `unknown`.
 
 No result holds up the teardown. Jobs on macOS, and jobs launched before
 `process_scope` existed, have no scope record and are `not touched`. A process

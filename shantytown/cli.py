@@ -12704,7 +12704,8 @@ def _record_job_scope(a, card, panes, session) -> None:
         entry = job_scope.observe(panes.pane_pid(session))
     except (AttributeError, OSError, RuntimeError, ValueError) as error:
         entry = {"scope": None, "reason": type(error).__name__}
-    with eph.lock(a.root):
+    # Reopening a lock already held by the launcher waits on our own descriptor.
+    with contextlib.nullcontext() if eph.lock_held(a.root) else eph.lock(a.root):
         if job := eph.read(a.root, card.name):
             job["process_scope"] = entry
             eph.write(a.root, job)

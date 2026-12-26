@@ -83,7 +83,10 @@ def _left(path: str) -> list[int]:
                 raise
             # Something was removed during the read. Only a scope that is itself
             # gone is empty; a child group that went says nothing about the rest.
-            if not Path(f"/sys/fs/cgroup{path}").exists():
+            # exists() also suppresses permission and device errors on Python 3.14.
+            try:
+                Path(f"/sys/fs/cgroup{path}").stat()
+            except FileNotFoundError:
                 return []
             if attempt == 2:
                 raise
@@ -108,17 +111,11 @@ def _wait_empty(look, seconds: float) -> list[int]:
 
 
 def _describe(pid: int) -> str:
-    """The program, and its script if the first argument is a path. Any other
-    argument can carry a secret and stays out of the ledger."""
+    """Use the kernel executable link. Even a path-like argument can be a secret."""
     try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
+        return Path(f"/proc/{pid}/exe").readlink().name[:60] or "?"
     except OSError:
         return "?"
-    name = argv[0].rsplit("/", 1)[-1][:60] or "?"
-    script = argv[1] if len(argv) > 1 else ""
-    if re.fullmatch(r"[\w./+-]{1,160}", script) and "/" in script and not script.startswith("-"):
-        name += " " + script
-    return name
 
 
 def _signal(pid: int, path: str, sig: int) -> bool:
