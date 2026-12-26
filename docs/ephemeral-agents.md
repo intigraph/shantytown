@@ -2498,6 +2498,12 @@ A task job edits source, so it needs more than a review's sandbox:
   job is pending or no run exists, else `green`. GitHub review jobs may run this one
   read, and their CI step judges CI from it rather than `gh pr checks`, which lists
   the checks of superseded runs too.
+  The separate `hold` field follows the newest `hold-gate` job on this head.
+  Failure means `held`, success means `released`, and a missing, unfinished or
+  inconclusive gate means `unknown`. Removing a label alone leaves the last
+  failure in force until the gate runs again. A gate failure and its workflow
+  failure do not turn CI red. Other failed checks still block, and a gate alone
+  cannot prove CI green.
   For Forgejo, `ci-runs` returns the combined commit status after verifying the
   current PR head. `ci-run` looks up the numeric global run ID in the
   repository's head-SHA-filtered run list (up to three pages of 50 runs).

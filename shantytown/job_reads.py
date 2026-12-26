@@ -489,7 +489,7 @@ def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
               'superseded_run_ids': sorted(superseded), 'blocking_run_ids': blocking,
               'superseded_job_ids': sorted(jobs['superseded']),
               'blocking_job_ids': jobs['blocking'], 'pending_job_ids': jobs['pending'],
-              'ci_state': ci_state(output, blocking, jobs)}
+              'hold': hold_state(output), 'ci_state': ci_state(output, blocking, jobs)}
     # Large matrices spend the reader budget on checks that still need attention.
     if sum(len(run['jobs']) for run in output) > CI_SUCCESS_JOB_LIMIT:
         omitted = 0
@@ -516,6 +516,23 @@ def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
 GREEN_CONCLUSIONS = ('success', 'neutral', 'skipped')
 
 
+def hold_state(runs):
+    """Only a fresh successful gate proves release after a label change."""
+    gates = [(run['id'], job) for run in runs for job in run.get('jobs') or ()
+             if job.get('name') == 'hold-gate']
+    if not gates:
+        return 'unknown'
+    _, gate = max(gates, key=lambda pair: pair[0])
+    if gate.get('status') != 'completed':
+        return 'unknown'
+    return {'failure': 'held', 'success': 'released'}.get(gate.get('conclusion'), 'unknown')
+
+
+def _hold_only(run):
+    jobs = run.get('jobs')
+    return bool(jobs) and all(job.get('name') == 'hold-gate' for job in jobs)
+
+
 def classify_runs(runs):
     """({superseded run id: newer run id}, [blocking run ids]) for one head's runs.
 
@@ -524,7 +541,7 @@ def classify_runs(runs):
     same workflow on the same head, while that newer run was still pending. A
     cancelled run with a newer run (higher id) of the same workflow on the same
     head is SUPERSEDED, whatever state the newer run is in; it never blocks. Every
-    other completed run that is not green blocks, including a cancelled run nothing
+    other completed non-green run except a hold failure blocks, including a cancelled run nothing
     replaced. A run whose workflow is unknown cannot be shown superseded, so it is
     judged on its own conclusion (fail closed)."""
     newest = {}
@@ -540,6 +557,14 @@ def classify_runs(runs):
                 and newer > run['id']):
             superseded[run['id']] = newer
         elif run.get('status') == 'completed' and run.get('conclusion') not in GREEN_CONCLUSIONS:
+            # A failed gate also turns its parent workflow red. Keep unrelated
+            # workflow errors and unreplaced cancellations blocking.
+            if (run.get('conclusion') == 'failure'
+                    and any(job.get('name') == 'hold-gate' and job.get('conclusion') == 'failure'
+                            for job in run.get('jobs') or ())
+                    and all(job.get('name') == 'hold-gate' or job.get('conclusion') in GREEN_CONCLUSIONS
+                            for job in run['jobs'])):
+                continue
             blocking.append(run['id'])
     return superseded, sorted(blocking)
 
@@ -553,7 +578,7 @@ def classify_jobs(runs):
     concluded FAILURE while its producers were cancelled (five PRs on
     2026-12-25/26). The run-level rule never reached that check. Every check in
     a superseded run is superseded, whatever its own conclusion, FAILURE
-    included. Every other check stands on its own conclusion: completed and not
+    included. Apart from hold-gate, each other check stands on its own conclusion: completed and not
     green blocks, not completed is pending."""
     superseded_runs, _ = classify_runs(runs)
     superseded, blocking, pending = {}, [], []
@@ -561,6 +586,8 @@ def classify_jobs(runs):
         for job in run.get('jobs') or ():
             if run['id'] in superseded_runs:
                 superseded[job['id']] = superseded_runs[run['id']]
+            elif job.get('name') == 'hold-gate':
+                continue
             elif job.get('status') != 'completed':
                 pending.append(job['id'])
             elif job.get('conclusion') not in GREEN_CONCLUSIONS:
@@ -576,6 +603,7 @@ def ci_state(runs, blocking_runs, jobs):
     if blocking_runs or jobs['blocking']:
         return 'red'
     superseded_runs, _ = classify_runs(runs)
+    runs = [run for run in runs if not _hold_only(run)]
     if not runs or jobs['pending'] or any(
             run['id'] not in superseded_runs and run.get('status') != 'completed' for run in runs):
         return 'pending'

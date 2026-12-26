@@ -4340,7 +4340,8 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
    `superseded_run_ids` run (a cancelled run with a newer run of the same workflow on the same head) is listed in
    `superseded_job_ids`, whatever its own conclusion, FAILURE included: report it as superseded and never block or
    request changes on it. Only `blocking_run_ids` and `blocking_job_ids` count against CI; `pending_job_ids` or a
-   newer run still running is pending, not red. If the read is refused, CI is UNKNOWN: say so, never guess it.
+   newer run still running is pending, not red. Report `hold` separately from CI.
+   If the read is refused, CI is UNKNOWN: say so, never guess it.
 4. Post ONE verdict comment on the PR naming the exact head SHA, headed APPROVE or REQUEST CHANGES with numbered
    findings: `gh pr comment {pr} --repo {repo} --body-file -`. (One shared forge account: a forge approval is
    impossible and does not count. The approval that counts is the signed verdict record st writes in step 5.)
@@ -4358,7 +4359,8 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
    `superseded_run_ids` run (a cancelled run with a newer run of the same workflow on the same head) is listed in
    `superseded_job_ids`, whatever its own conclusion, FAILURE included: report it as superseded and never block or
    request changes on it. Only `blocking_run_ids` and `blocking_job_ids` count against CI; `pending_job_ids` or a
-   newer run still running is pending, not red. If the read is refused, CI is UNKNOWN: say so, never guess it.
+   newer run still running is pending, not red. Report `hold` separately from CI.
+   If the read is refused, CI is UNKNOWN: say so, never guess it.
 4. Do NOT comment on the PR, push, merge or edit anything: your permissions allow only the commands above.
    st posts your summary as the ONE verdict comment on the PR.
 5. Report once, the summary as ONE quoted argument (never a file), headed APPROVE or REQUEST CHANGES with numbered findings:

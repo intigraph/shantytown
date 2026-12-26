@@ -1016,3 +1016,45 @@ def test_github_review_job_reads_only_ci_runs(discovery):
     for kind, identifier in [('pr', None), ('ci-log', '12'), ('commit', SHA)]:
         with pytest.raises(eph.Refused, match='live attended source job'):
             reads.read(review, kind, identifier, request=request)
+
+
+@pytest.mark.parametrize('label, gates, test, hold, state', [
+    (True, ['failure'], 'success', 'held', 'green'),
+    (False, ['failure', 'success'], 'success', 'released', 'green'),
+    (False, ['failure'], 'success', 'held', 'green'),
+    (True, ['failure'], 'failure', 'held', 'red'),
+    (False, ['failure', None], 'success', 'unknown', 'green'),
+    (False, [], 'success', 'unknown', 'green'),
+], ids=['held', 'released', 'awaiting-rerun', 'test-failed', 'pending-gate', 'absent'])
+def test_hold_gate_is_separate_from_ci(discovery, label, gates, test, hold, state):
+    rec, responses, _, request = discovery
+    prefix = 'repos/owner/repo'
+    responses[f'{prefix}/pulls/7']['labels'] = [{'name': 'hold'}] if label else []
+    listing = responses[f'{prefix}/actions/runs?head_sha={SHA}&per_page=100&page=1']
+    runs = listing['workflow_runs']
+    base = runs[0]
+    base.update(workflow_id=1, status='completed', conclusion=test)
+    responses[f'{prefix}/actions/runs/34/jobs?filter=latest&per_page=100&page=1']['jobs'][0]['conclusion'] = test
+    for rid, result in enumerate(gates, 35):
+        status = 'completed' if result else 'queued'
+        runs.insert(0, dict(base, id=rid, workflow_id=2, status=status, conclusion=result))
+        responses[f'{prefix}/actions/runs/{rid}/jobs?filter=latest&per_page=100&page=1'] = {
+            'total_count': 1, 'jobs': [_job(rid + 100, rid, 'hold-gate', status, result)]}
+    listing['total_count'] = len(runs)
+    body = json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+    assert body['ci_state'] == state
+    assert body['blocking_run_ids'] == ([34] if test == 'failure' else [])
+    assert body['blocking_job_ids'] == ([12] if test == 'failure' else [])
+    assert body['pending_job_ids'] == []
+    assert body['hold'] == hold
+
+
+def test_hold_alone_cannot_prove_green_or_hide_sibling_failure():
+    gate = _job(1, 10, 'hold-gate', 'completed', 'failure')
+    runs = [dict(id=10, head_sha=SHA, status='completed', conclusion='failure', jobs=[gate])]
+    _, blocking = reads.classify_runs(runs)
+    assert reads.ci_state(runs, blocking, reads.classify_jobs(runs)) == 'pending'
+    runs[0]['jobs'].append(_job(2, 10, 'test', 'completed', 'failure'))
+    _, blocking = reads.classify_runs(runs)
+    assert blocking == [10]
+    assert reads.classify_jobs(runs)['blocking'] == [2]
