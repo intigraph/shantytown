@@ -69,7 +69,7 @@ def test_queue_authority_including_kind_and_enclosing_job(worker, monkeypatch):
 
 
 @pytest.mark.parametrize("screen", ["Do you want to proceed?", "Enter to select · ↑/↓ to navigate",
-                                   "Ready to submit your answers?", ""])
+                                   "Ready to submit your answers?", "Choose\n❯ 1. Yes\n  2. No", ""])
 def test_no_typing_on_unsafe_screen(store, screen):
     root, panes, _ = store
     name = _rec(root, state=eph.LIVE)["name"]
@@ -89,11 +89,38 @@ def test_no_multiline_controls_or_forged_sender(store, body):
     assert not panes.sent
 
 
-def test_busy_job_attempts_one_verified_submission(monkeypatch, tmp_path):
+@pytest.mark.parametrize("observed", [True, False])
+def test_busy_job_attempts_one_verified_submission(monkeypatch, tmp_path, observed):
+    import hashlib
     from test_delivery_custody import local, keys, BUSY, BODY, OWNED, QUEUED
     panes, calls = local(monkeypatch, tmp_path, [BUSY] + [
         "Working (1s • esc to interrupt)\n" + OWNED
     ] * tmux._CODEX_LAUNCH_STABLE_POLLS + [QUEUED])
-    with pytest.raises(tmux.PaneSubmissionUnverified):
-        panes.send("st-rex-123abc", BODY, job_line=True)
+    name = "st-rex-123abc"
+    if observed:
+        proof = tmux.SubmissionObserved(name, hashlib.sha256(BODY.encode()).hexdigest())
+        monkeypatch.setattr(panes, "_codex_native_probe", lambda *a: lambda: proof)
+        assert panes.send(name, BODY, job_line=True).matches(name, BODY)
+    else:
+        with pytest.raises(tmux.PaneSubmissionUnverified):
+            panes.send(name, BODY, job_line=True)
     assert [c[-1] for c in keys(calls)] == [BODY, "Tab"]
+
+
+def test_job_parent_cannot_borrow_an_administrator_identity(store, monkeypatch):
+    from shantytown import job_caller
+    root, panes, _ = store
+    name = _rec(root, state=eph.LIVE)["name"]
+    panes.new_session("st-" + name)
+    panes.screen = "working"
+    monkeypatch.setattr(job_caller, "current", lambda **kw: name)
+    assert run(root, "inbox", name, "pause") == cli.REFUSED
+    assert not panes.sent
+
+
+def test_unrecognized_runtime_receives_no_keys(monkeypatch):
+    from test_codex_submission import transport, keys, READY
+    panes, calls = transport(monkeypatch, [READY], foreground=None)
+    with pytest.raises(tmux.PaneNotAgent, match="cannot verify"):
+        panes.send("st-rex-123abc", "pause", job_line=True)
+    assert not keys(calls)

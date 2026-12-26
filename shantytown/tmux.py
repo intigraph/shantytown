@@ -409,12 +409,15 @@ class PaneInMode(PaneNotAgent):
 
 
 def _guard_job_line(pane, screen):
-    from . import ephemeral, triage
+    from . import ephemeral, picker, triage
     from .runtime import ClaudeRuntime
     plain = triage.strip_attrs(screen)
     if not plain.strip():
         raise PaneNotAgent(f"cannot inspect {pane}")
-    if ClaudeRuntime.awaiting_answer(plain) or ephemeral.awaiting_approval(plain):
+    question = picker.parse(plain)
+    if (ClaudeRuntime.awaiting_answer(plain) or ephemeral.awaiting_approval(plain)
+            or any(marker in plain for marker in ClaudeRuntime.CONSENT_MARKERS)
+            or (question and any(option.selected for option in question.options))):
         raise PaneNotAgent(f"{pane} is waiting on a permission prompt or picker")
 
 
@@ -930,6 +933,8 @@ class Tmux:
                 claude_before = self._claude_history(pane)
                 if claude_before is not None or custody is not None:
                     claude_birth = self.session_created(pane)
+            if job_line and not codex and (claude_before is None or claude_birth is None):
+                raise PaneNotAgent(f"cannot verify the job runtime in {pane}")
             if codex:
                 from .triage import input_state, INPUT_EMPTY, INPUT_PLACEHOLDER
                 from .codex_auth import signed_out
@@ -1148,6 +1153,9 @@ class Tmux:
                     return SubmissionObserved(pane, hashlib.sha256(text.encode()).hexdigest())
                 if attempt < 2:
                     time.sleep(0.1)
+
+        if job_line:
+            raise PaneSubmissionUnverified(f"submission to {pane} not observed")
 
     def _confirmed_claude(self, pane, foreground):
         if foreground == 'claude':

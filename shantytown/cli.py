@@ -14322,6 +14322,23 @@ def _stop_locked(a) -> int:
     return OK
 
 
+def _authorize_job_line(a, job, sender):
+    from . import ephemeral as eph, job_caller
+    if why := job_caller.refusal(a.root, "steer a job"):
+        raise eph.Refused(why)
+    cfg, err = config.load_or_default(Path(a.root))
+    if err:
+        raise eph.Refused(err)
+    policy = cfg.ephemeral
+    actor = _spawn_actor(require_verified=policy.require_verified_identity)
+    inside = _spawn_inside(a, principal=actor)
+    eph.authority(inside or actor, _spawn_roles(a, FilesRegistry(Path(a.root) / "crew")),
+                  require_verified=policy.require_verified_identity,
+                  admit=eph.spawn_admit(policy, job))
+    if sender != actor:
+        raise eph.Refused("message sender differs from job queue identity")
+
+
 def _job_pane(a, panes, *, text=None, sender=None):
     """Resolve the local ledger before touching a session. Cards disappear at teardown."""
     import subprocess
@@ -14335,19 +14352,11 @@ def _job_pane(a, panes, *, text=None, sender=None):
         if not eph.record_is_job(rec, *eph.JOBS) or rec["name"] != name:
             raise eph.Refused(f"invalid job record for {name}")
         if text is not None:
-            cfg, err = config.load_or_default(Path(a.root))
-            if err:
-                raise eph.Refused(err)
-            policy = cfg.ephemeral
-            actor = _spawn_actor(require_verified=policy.require_verified_identity)
-            inside = _spawn_inside(a, principal=actor)
-            eph.authority(inside or actor, _spawn_roles(a, FilesRegistry(Path(a.root) / "crew")),
-                          require_verified=policy.require_verified_identity,
-                          admit=eph.spawn_admit(policy, rec["job"]))
-            if sender != actor:
-                raise eph.Refused("message sender differs from job queue identity")
+            _authorize_job_line(a, rec["job"], sender)
         if rec.get("state") in (eph.DONE, eph.ENDING) or rec.get("result") is not None:
             result = rec.get("result") or {}
+            if not isinstance(result, dict) or not isinstance(rec.get("exit_diagnostics") or {}, dict):
+                raise eph.Refused(f"invalid job result for {name}")
             ended = rec.get("ended_at", result.get("at"))
             when = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ended))
                     if ended is not None else "UNKNOWN")
@@ -14371,7 +14380,7 @@ def _job_pane(a, panes, *, text=None, sender=None):
             return OK
         if not text.strip() or not text.isprintable() or text.startswith("[from "):
             raise eph.Refused("send one printable line without a sender prefix")
-        if a.routine or a.retain_pointer:
+        if getattr(a, "routine", False) or getattr(a, "retain_pointer", False):
             raise eph.Refused("jobs have no durable inbox")
         if a.dry_run:
             print(f"  would send one live line to {session} (no durable copy)")
