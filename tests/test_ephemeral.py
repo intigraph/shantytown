@@ -7117,7 +7117,7 @@ def test_bound_haul_claude_oversized_and_death(bound_store, claude_window, monke
     assert not eph.task_holders(root, "it-b")
 
 
-def test_bound_haul_member_results(bound_store, monkeypatch):
+def test_bound_haul_member_results(bound_store, monkeypatch, capsys):
     monkeypatch.setattr(cli, "_haul_challenger", lambda *_: None)
     from dataclasses import replace
     from shantytown import bound_haul
@@ -7143,6 +7143,7 @@ def test_bound_haul_member_results(bound_store, monkeypatch):
         return _st(root, "--report", "--member", key, *args)
 
     assert member("it-c", "--begin-member") == cli.REFUSED
+    assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)
     assert member("it-a", "--begin-member") == cli.OK
     assert member("it-a", "--verdict", "failed", "--summary", "red -> still red") == cli.OK
     assert member("it-b", "--begin-member") == cli.REFUSED
@@ -8391,3 +8392,44 @@ def test_report_retry_never_promised_after_comment(store, monkeypatch, capsys):
     assert _st(root, "--report", "--verdict", "approve", "--head", "a" * 40,
                "--summary", "APPROVE") == cli.REFUSED
     assert capsys.readouterr().err.rstrip().endswith("refused: signature unproved")
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize("reported", [True, False])
+def test_stop_report_reminder(tmp_path, monkeypatch, capsys, harness, reported):
+    from shantytown import codex_shells, stop_event
+    rec = _rec(tmp_path, harness=harness, state=eph.LIVE)
+    name = rec["name"]
+    monkeypatch.setattr(stop_event.time, "time", lambda: NOW)
+    reg = types.SimpleNamespace(get=lambda _: types.SimpleNamespace(pane="job"))
+    panes = types.SimpleNamespace(capture=lambda _: "· 1 shell ·" if busy else "ready")
+    monkeypatch.setattr(codex_shells, "count", lambda *_: int(busy))
+    if harness == "codex":
+        panes.capture = lambda _: "ready"
+
+    def stop():
+        assert stop_event._send(reg, None, panes, name, tmp_path) == 0
+        return capsys.readouterr().out
+
+    busy = True
+    assert not stop()
+    busy = False
+    if reported:
+        eph.record_result(tmp_path, name, "done", "finished", "report", NOW)
+        assert not stop()
+    else:
+        message = json.loads(stop())
+        assert message["decision"] == "block" and "st agent spawn --report" in message["reason"]
+    assert not stop()
+
+
+def test_stop_report_reminder_unreadable_job(tmp_path, monkeypatch, capsys):
+    from shantytown import stop_event
+    rec = _rec(tmp_path, state=eph.LIVE)
+
+    def unreadable(*args):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(eph, "read", unreadable)
+    assert stop_event._send(None, None, None, rec["name"], tmp_path) == 0
+    assert not capsys.readouterr().out

@@ -96,6 +96,10 @@ class Refused(Exception):
     """A spawn/stop/retry/report the rules do not allow. The message is the reason."""
 
 
+class MemberNotSaved(Refused):
+    """Validation stopped before the first member transition."""
+
+
 class OverCap(Refused):
     """Refused only because every slot is taken. A fresh spawn turns this into a
     queued ticket (aegis-cui); every other refusal still refuses."""
@@ -5710,8 +5714,14 @@ def on_stop(root, name: str, context_k: float | None, now: float) -> str:
     """Count one turn and return why the job must END now, or "". Called from
     the Stop hook, so enforcement needs no poller: every turn boundary checks."""
     with lock(root):
-        rec = read(root, name)
-        if rec is None or rec.get("state") not in (LAUNCHING, LIVE):
+        try:
+            rec = read(root, name)
+        except (OSError, ValueError, Refused):
+            # No readable job to resume. Leave recovery to the controller.
+            return ""
+        if not isinstance(rec, dict):
+            return ""
+        if rec.get("state") not in (LAUNCHING, LIVE):
             return ""
         rec["turns"] = int(rec.get("turns", 0)) + 1
         rec["last_turn_at"] = now

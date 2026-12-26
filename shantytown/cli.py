@@ -6725,7 +6725,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
     # A comment, signature or mailbox submission may succeed even when
     # its acknowledgement is lost. Only promise a retry before that boundary.
-    report_unsaved = a.report
+    report_unsaved = getattr(a, 'report', False)
 
     def refusal(message):
         print(message, file=sys.stderr)
@@ -8534,7 +8534,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         elif owned and not a.dry_run:
             end_launch = (eph.read(a.root, owned["name"]) or {}).get("state") == eph.LAUNCHING
         rc = _launch_refused(a, e)
-        if report_unsaved:
+        if report_unsaved or isinstance(e, eph.MemberNotSaved):
             print(_REPORT_RETRY, file=sys.stderr)
         if end_launch:
             _spawn_end(a, owned["name"], "failed", a._startup_failure, "launch refused",
