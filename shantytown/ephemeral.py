@@ -7671,7 +7671,6 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if requeue is None or rec.get("result"):
                 write(root, rec)
             else:
-                # No DONE record between the reservation and its replacement.
                 # A concurrent pool fill must see one owner throughout.
                 carry_scope(requeue, rec)
                 # The ledger's diagnostic goes with it, so its receipt must name
@@ -7682,7 +7681,13 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 hold_name(root, rec)
                 # A retry owns the work, but only the old record can prove
                 # the kit hashes when disposal left a worktree behind.
-                if _ended_trees(rec):
+                started = rec.get("turns") or (rec.get("delivery") or {}).get("state") == "verified"
+                if (rec.get("job") == "review" or started) and _ended_trees(rec):
+                    # A legacy claim matches by ticket alone. The old attempt
+                    # must never satisfy a claim on its replacement.
+                    rec.pop("ticket", None)
+                    rec.pop("ticket_claim", None)
+                    rec["requeued_as"] = requeue["id"]
                     rec["result"] = dict(verdict="failed", cause="launch requeued",
                                          summary=f"Requeued as {requeue['id']}", at=rec["torn_down_at"])
                     write(root, rec)

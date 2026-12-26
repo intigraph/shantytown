@@ -18,7 +18,7 @@ def git(tree, *args, check=True):
 
 
 @pytest.fixture
-def recordless(tmp_path, monkeypatch):
+def recordless(tmp_path, monkeypatch, request):
     primary = tmp_path / 'project'
     primary.mkdir()
     git(primary, 'init', '-q')
@@ -30,7 +30,7 @@ def recordless(tmp_path, monkeypatch):
     subprocess.run(['git', 'init', '--bare', '-q', str(remote)], check=True)
     git(primary, 'remote', 'add', 'origin', str(remote))
     git(primary, 'push', '-q', 'origin', 'HEAD:main')
-    tree = tmp_path / 'project-wt' / 'eph-task-abcdef'
+    tree = tmp_path / 'project-wt' / getattr(request, 'param', 'eph-task-abcdef')
     git(primary, 'worktree', 'add', '-qb', 'wt/' + tree.name, str(tree))
     root = tmp_path / 'state'
     root.mkdir()
@@ -729,6 +729,7 @@ def settings_only(root, primary, tree):
     return settings
 
 
+@pytest.mark.parametrize('recordless', ['eph-review-abcdef'], indirect=True)
 @pytest.mark.parametrize('case, reason', [
     ('eligible', None),
     ('extra', 'unexpected worktree status'),
@@ -780,18 +781,34 @@ def test_recordless_sweep(recordless, monkeypatch, case, reason):
     assert git(primary, 'rev-parse', 'wt/' + tree.name)
 
 
+@pytest.mark.parametrize('recordless', ['eph-review-abcdef'], indirect=True)
 @pytest.mark.parametrize('retry', [False, True])
-def test_review_teardown_retains_record_with_tree(recordless, monkeypatch, retry):
-    root, _, tree = recordless
-    name = 'eph-review-abcdef'
-    rec = dict(name=name, job='review', item='it-1', workspace=str(tree),
+def test_review_teardown_retains_record_with_tree(recordless, retry):
+    from shantytown import ephemeral_archive as archive
+    root, primary, tree = recordless
+    rec = dict(name=tree.name, job='review', item='it-1', workspace=str(tree),
+               repo='example/project', pr=7, harness='claude', worktree_of=str(primary),
                state=eph.LAUNCHING if retry else eph.LIVE)
+    ticket = None
+    if retry:
+        ticket = eph.ticket_for(eph.Request(job='review', item='it-1'), harness='claude',
+                                priority=1, requester='boss', now=1)
+        rec['ticket'] = ticket['id']
+    else:
+        rec['result'] = dict(verdict='approve', cause='report', summary='ok', at=1)
+    eph.write_attended_settings(rec, unattended=False)
     eph.write(root, rec)
-    monkeypatch.setattr(eph, '_teardown_io', lambda *a, **kw: {'workspace_teardown': 'kept'})
-    ticket = eph.ticket_for(eph.Request(job='review', item='it-1'), harness='claude',
-                            priority=1, requester='boss', now=1) if retry else None
-    eph.teardown(root, name, kill_session=lambda _: None, session_exists=lambda _: False,
-                 requeue=ticket)
+    (tree / 'source.txt').write_text('keep this work')
+    eph.teardown(root, tree.name, kill_session=lambda _: None, session_exists=lambda _: False,
+                 requeue=ticket, now=2)
     assert eph.tickets(root) == ([ticket] if retry else [])
-    ended = eph.read(root, name)
-    assert ended and ended['state'] == eph.DONE and ended['workspace'] == str(tree)
+    ended = eph.read(root, tree.name)
+    assert tree.exists() and ended and ended['state'] == eph.DONE
+    assert ended['kit_settings_sha256'] == rec['kit_settings_sha256']
+    if retry:
+        assert eph.claim_record(ticket, [ended]) is None
+        later = archive.ARCHIVE_AFTER_S + 10
+        assert archive.keep_reason(root, ended, later) == 'tree still on disk'
+        assert archive.keep_reason(root, dict(ended, workspace=None), later) is None
+    else:
+        assert ended['result'] == rec['result']

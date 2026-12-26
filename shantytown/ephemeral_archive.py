@@ -187,7 +187,10 @@ def keep_reason(root, rec: dict, now: float) -> str | None:
     if comment.get("state") in ("queued", "posting"):
         # The controller posts queued verdict comments from hot records only.
         return VERDICT_COMMENT_PENDING
-    if not result_event_delivered(root, rec["name"]):
+    # The replacement ticket owns delivery. No result event is emitted
+    # for the abandoned launch whose record proved worktree ownership.
+    handoff = rec.get("requeued_as") and eph.launch_requeued(rec["result"])
+    if not handoff and not result_event_delivered(root, rec["name"]):
         return "result not delivered"
     return None
 

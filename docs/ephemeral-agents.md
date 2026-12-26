@@ -1587,8 +1587,9 @@ A launch whose wait runs out goes back to the queue and the item stays claimed.
 A direct spawn requeued that way reports one outcome, `queued <ticket>: ... not
 launched yet (...)`, and no `refused` line: the queue launches it, and spawning it
 again would launch the same work twice. Each requeue increments `attempts` and updates `last_reason`
-on the same ticket. It leaves no job record, evidence or result notification
-and starts no six-hour recruitment backoff. A refusal for any other reason does
+on the same ticket. It sends no result notification and starts no six-hour
+recruitment backoff. A review or a job with verified delivery or recorded turns
+keeps its record if teardown leaves a worktree behind. A refusal for any other reason does
 not wait: it ends the launch and is recorded as before.
 
 A drain whose ticket finds no room in its harness, or a harness nobody is signed
@@ -4276,7 +4277,7 @@ composer/footer frame).
 Unavailable observations remain null, with capture errors recorded by type.
 Diagnostic storage errors warn without replacing the original delivery failure.
 
-A launch that fails this way is normally requeued once, and the requeue removes its
+A launch that fails this way is normally requeued once, and the requeue can remove its
 job ledger. Each unverified launch therefore also writes one private (0600) receipt,
 `ephemeral/launch-failures/<job>.<launch time in ms>.json`, when the failure is
 observed. It holds the job, item, attempt and ticket, the elapsed time, the prompt
@@ -5213,8 +5214,10 @@ A regular pass records its latest word on a job's tree in the job's record
 rewritten only when the reason changes. `st agent spawn --list` shows that
 result, marked `(later sweep)`, in place of the end-of-job text.
 
-When a launch is requeued and its worktree remains, the ended attempt keeps
-its ledger record and kit hashes. The replacement ticket owns the retry.
+When a review or a job with verified delivery or recorded turns is requeued
+and its worktree remains, the ended attempt keeps its ledger record and kit
+hashes. The replacement ticket owns the retry. Once the tree is gone, the
+record can age into the archive without a separate result notification.
 
 For older trees with no record, the sweep requires a job name, a real job
 directory and a worktree directory last modified at least 24 hours ago.
