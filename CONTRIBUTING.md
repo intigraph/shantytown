@@ -148,7 +148,10 @@ the colon for a breaking change. Supported types are `feat`, `fix`, `perf`,
 `refactor`, `docs`, `test`, `chore`, `ci`, and `build`. For example,
 `fix(inbox): retain unread messages on a failed close`.
 
-The required CI test jobs validate the PR title, including after title edits.
+Require the separate `pr-title` check alongside the CI test jobs. Editing the
+title or body or marking a draft ready for review reruns only this check.
+Opening, updating the head, or reopening a pull request runs the full suite.
+Merge groups have no single PR title, so the check verifies the queued commit there.
 The repository squash setting must be **Pull request title** (`PR_TITLE`) so
 a single-commit PR also uses the validated title. Keep this setting when changing
 repository merge options. All supported types have visible release-note sections;

@@ -3,6 +3,7 @@ from copy import copy
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 import subprocess
 
 from .files import FilesTracker, write_json_atomic
@@ -10,7 +11,17 @@ from .pr_events import ledger_path
 from .sd import SdTracker
 
 CAP = 3
-PARENT = "aegis-dja"
+# A shipped default naming one deployment's epic filed every stranger's main-red
+# items under a parent that does not exist on their board. The parent is now the
+# deployment's choice; unset, the item is created without one.
+PARENT_KEY = "SHANTY_MAIN_RED_PARENT"
+# The parent the last mint resolved, which the dry-run line reports.
+PARENT = ""
+
+
+def parent(root):
+    from .deployment import deployment_default
+    return deployment_default(root or os.environ.get("SHANTY_ROOT"), PARENT_KEY) or ""
 
 
 def _find(tracker, key, item=None):
@@ -83,6 +94,8 @@ def mint(root, ev, tracker, now, *, dry_run=False):
         return None, "capped"
     title = f"main red: {ev['repo']}@{ev['head'][:7]} failing " + ",".join(ev["failing"])[:160]
     title = title[:240]
+    global PARENT
+    PARENT = parent(root)
     if dry_run:
         return None, title
     if not isinstance(tracker, (SdTracker, FilesTracker)):
@@ -92,7 +105,7 @@ def mint(root, ev, tracker, now, *, dry_run=False):
     write_json_atomic(path, state)
     body = json.dumps({k: ev[k] for k in ("repo", "branch", "head", "failing", "red_at", "observed_at", "event_id")},
                       indent=2) + "\nidempotency-key: " + key
-    item = tracker.create(title, description=body, parent=PARENT).id
+    item = tracker.create(title, description=body, parent=PARENT or None).id
     state[key]["item"] = item
     write_json_atomic(path, state)
     return item, "minted"

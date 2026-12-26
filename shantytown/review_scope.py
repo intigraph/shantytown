@@ -35,10 +35,20 @@ justify REQUEST CHANGES. With only follow-ups, APPROVE if all checks allow it.
 Never file follow-ups yourself. Give enough detail to file each independently.
 Use this exact summary format, starting with APPROVE or REQUEST CHANGES alone.
 Keep both headings, leaving empty sections blank. Use one line per finding.
+Example with findings:
+```
+REQUEST CHANGES
 {IN}
-1. Finding | Reason it falls within scope
+1. Saving an existing file erases its contents | Lost work is always in scope
 {OUT}
-2. Finding | Reason it falls outside scope"""
+2. Rename the save button | Copy changes are outside the data fix
+```
+Example without findings:
+```
+APPROVE
+{IN}
+{OUT}
+```"""
 
 
 def groups(summary):

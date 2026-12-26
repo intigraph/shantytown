@@ -37,6 +37,7 @@ def test_unknown_reconcile_is_fenced_but_persistent_events_remain_readable(tmp_p
     with pytest.raises(TimeoutError): reader.events()
     assert reader.events().exact()==[] and reader.events().exact()==[]
     assert calls==["write"] and json.loads(reader.path.read_text())["unknown"] is True
+    assert json.loads(reader.path.read_text())["cause"] == "TimeoutError"
 
 
 def test_ack_readback_precedes_retry_and_conflict_refuses(tmp_path):
@@ -174,3 +175,88 @@ def test_targeted_reaction_does_not_poll_due_board_or_ack_other_events(tmp_path)
         deliver=lambda *args:calls.append('send'),ack=lambda *args,**kw:calls.append('ack'),unlock_target='example-1')
     assert a.sweep()==[] and calls==[]
     assert json.loads(path.read_text())['entries'][key]==evidence
+
+
+def test_remote_settled_gates_skip_producer_but_pending_events_do_not(tmp_path, monkeypatch):
+    from shantytown import seeds_plate
+
+    tracker = SdTracker(quipu="http://fixture.invalid", prefix="lab")
+    proof = SimpleNamespace(graph="https://seeds.local/project/lab")
+    tracker.prove_store = lambda: proof
+    calls = []
+    ledger = dict(version=1, generation=1, managed_status=False, blockers={},
+                  gates=[dict(actor="user", created_at="2025-01-01", who="user",
+                              reason="wait", recheck_at="2025-02-01", lapse_generation=1)],
+                  events=[dict(event_id="seeds:unlock:lab-1:1", issue_id="lab-1",
+                               observed_at="2025-02-01", ready_generation=1, receipt="verified")])
+    rows = [{"s": "https://seeds.local/item/lab-1", "ledger": json.dumps(ledger)}]
+
+    def query(proof, statement, timeout):
+        calls.append(statement)
+        assert "#seeds-ephemeral" in statement
+        if statement.startswith("ASK"):
+            return {"result": False}
+        assert "externalBlockerState" in statement and "externalBlockedOn" in statement
+        return {"rows": rows}
+
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    tracker.reconcile_blockers = lambda: calls.append("reconcile")
+    tracker.unlock_events = lambda *a, **kw: calls.append("events") or Answer.complete_read([], how="test")
+    reader = UnlockReader(tracker, tmp_path, registry=Registry(), panes=True)
+    for _ in range(5):
+        assert reader.events().exact() == []
+    assert len(calls) == 6 and not reader.path.exists()
+    ledger["events"][0]["receipt"] = None
+    rows[0]["ledger"] = json.dumps(ledger)
+    assert reader.events().exact() == []
+    assert calls[-2:] == ["reconcile", "events"]
+
+    ledger["events"][0]["receipt"] = "verified"
+    ledger["generation"] = 2
+    ledger["gates"][0]["lapse_generation"] = 2
+    rows[0]["ledger"] = json.dumps(ledger)
+    assert not seeds_plate.unlocks_idle(proof, timeout=1)
+    calls.clear()
+    assert reader.events().exact() == []
+    assert calls[-2:] == ["reconcile", "events"]
+
+    ledger["events"].append(dict(ledger["events"][0], ready_generation=2,
+                                 event_id="seeds:unlock:lab-1:2"))
+    rows[0]["ledger"] = json.dumps(ledger)
+    assert seeds_plate.unlocks_idle(proof, timeout=1)
+    ledger["gates"][0]["lapse_generation"] = None
+    rows[0]["ledger"] = json.dumps(ledger)
+    assert not seeds_plate.unlocks_idle(proof, timeout=1)
+    rows[:] = [{"s": "https://seeds.local/item/lab-1", "edge": "urn:condition"}]
+    assert not seeds_plate.unlocks_idle(proof, timeout=1)
+    rows[:] = [{"s": "https://seeds.local/item/lab-1", "ledger": "broken"}]
+    assert not seeds_plate.unlocks_idle(proof, timeout=1)
+
+
+def test_failed_proof_never_fences_a_write_and_legacy_unknown_never_retries(tmp_path):
+    from shantytown.sd import StoreUnproven
+
+    tracker = SdTracker(quipu="http://fixture.invalid")
+    logs = []
+    reader = UnlockReader(tracker, tmp_path, registry=Registry(), panes=True, log=logs.append)
+    tracker.prove_store = lambda: (_ for _ in ()).throw(StoreUnproven())
+    with pytest.raises(StoreUnproven):
+        reader.events()
+    assert not reader.path.exists()
+    tracker.prove_store = lambda: SimpleNamespace(graph=None)
+    tracker.reconcile_blockers = lambda: pytest.fail("uncertain write repeated")
+    tracker.unlock_events = lambda *a, **kw: Answer.complete_read([], how="pending")
+    reader.path.write_text('{"unknown":true}')
+    assert reader.events().exact() == []
+    assert "legacy fence without recorded cause" in logs[-1]
+    assert json.loads(reader.path.read_text()) == {"unknown": True}
+
+
+def test_reconcile_exit_recorded_without_stderr(tmp_path):
+    tracker = SdTracker(store=str(tmp_path / "fixture"))
+    tracker._bd = lambda *args: CompletedProcess(args, 8, "", "private detail")
+    reader = UnlockReader(tracker, tmp_path)
+    with pytest.raises(RuntimeError, match="exit 8"):
+        reader.events()
+    assert json.loads(reader.path.read_text()) == {
+        "unknown": True, "cause": "sd blockers reconcile exited 8"}

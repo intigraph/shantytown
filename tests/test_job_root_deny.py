@@ -7,6 +7,7 @@ saying no, and the flag is shown to be the only way past it."""
 import json
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -283,6 +284,18 @@ BYPASSES = [
     "osascript -e 'do shell script \"x\" with ' -e 'administrator privileges'",
     "osascript -e 'set p to \"with \" & \"admin\"' -e 'do shell script \"x\" with p privileges'",
     "osascript -e 'do shell script \"sudo -n true\"'",
+    # The second review: wrappers that take a duration or an option first.
+    "timeout 60 sudo -n true",
+    "timeout -k 5 30 doas true",
+    "stdbuf -oL sudo -n true",
+    "find . -name x -exec sudo rm {} +",
+    "find / -exec su root -c id \\;",
+    # Interpreter one-liners.
+    "python3 -c 'import os; os.system(\"sudo -n true\")'",
+    "python -c 'import subprocess; subprocess.run([\"su\", \"-\"])'",
+    "perl -e 'system(\"sudo id\")'",
+    "ruby -e '`doas true`'",
+    "node -e 'require(\"child_process\").execSync(\"sudo -n true\")'",
 ]
 
 
@@ -295,7 +308,9 @@ def test_ordinary_job_commands_are_not_denied():
     for command in ("python3 -m pytest -q", "git commit -m 'deny sudo in jobs'",
                     "st agent spawn --report --verdict done --summary 'no sudo used'",
                     "grep -rn sudo shantytown/", "osascript -e 'display notification \"x\"'",
-                    "env FOO=1 python3 x.py", "bash scripts/check.sh"):
+                    "env FOO=1 python3 x.py", "bash scripts/check.sh",
+                    "timeout 60 python3 -m pytest -q", "find . -name '*.py' -exec grep -l x {} +",
+                    "python3 -c 'print(1)'", "node -e 'console.log(1)'"):
         assert not denied(command), command
 
 
@@ -442,7 +457,10 @@ def test_an_old_no_is_unknown_and_an_old_yes_stays(tmp_path, probe):
     assert eph.host_root_lines(tmp_path, old)[0].startswith(GIVES)
 
 
-@pytest.mark.parametrize("record", ["not json", "[]",
+@pytest.mark.parametrize("record", ["not json", "[]", "null", "7", '"password"',
+                                    '{"sudo": "password", "host": "host-a", "probed_at": NaN}',
+                                    '{"sudo": "password", "host": "host-a", "probed_at": Infinity}',
+                                    '{"sudo": "password", "host": "host-a", "probed_at": true}',
                                     '{"sudo": "password", "probed_at": 1800000000.0}',  # no host
                                     '{"sudo": "password", "host": "host-a"}',            # no time
                                     '{"sudo": "password", "host": "host-a", "probed_at": "now"}',
@@ -543,3 +561,174 @@ def test_a_job_that_tries_to_spawn_does_not_check(store, probe, monkeypatch):  #
     monkeypatch.setattr(cli, "_spawn_inside", lambda a, **k: "eph-task-a1b2c3")
     assert _spawn(root, "it-1") == cli.REFUSED
     assert not launched and probe.calls == 0
+
+
+# --- a job that edits its own settings: the report names it ----------------------
+
+def _reporting_job(store, monkeypatch, harness="claude"):
+    """A live task job whose settings st wrote and recorded, reporting as itself."""
+    import hashlib
+    root, panes, _launched = store
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1",
+               "--harness", harness) == cli.OK
+    (rec,) = eph.records(root)
+    settings = Path(rec["workspace"]) / ".claude" / "settings.local.json"
+    settings.parent.mkdir(exist_ok=True)
+    body = json.dumps({"permissions": {"allow": ["Bash(*)"], "deny": sorted(eph.ROOT_DENY)}})
+    settings.write_text(body)
+    rec["kit_settings_sha256"] = hashlib.sha256(body.encode()).hexdigest()
+    eph.write(root, rec)
+    monkeypatch.setenv("SHANTY_AGENT", rec["name"])
+    panes.verified_actor = rec["name"]
+    monkeypatch.chdir(rec["workspace"])
+    monkeypatch.setattr(eph, "detached_teardown", lambda root_, name: None)
+    return root, rec, settings
+
+
+def _report_done(root):
+    return _st(root, "--report", "--verdict", "done", "--item-outcome", "completes",
+               "--summary", "all done")
+
+
+def test_a_job_that_drops_its_own_root_denies_is_named_and_its_report_refused(
+        store, monkeypatch, capsys):
+    root, rec, settings = _reporting_job(store, monkeypatch)
+    perms = json.loads(settings.read_text())
+    perms["permissions"]["deny"] = []          # the job drops the denies
+    settings.write_text(json.dumps(perms))
+    assert _report_done(root) == cli.REFUSED
+    assert ".claude/settings.local.json" in capsys.readouterr().err
+    after = eph.read(root, rec["name"])
+    # Named in the result st posts on the item; the verdict is not taken.
+    assert after["result"]["verdict"] == "failed"
+    assert after["result"]["summary"].startswith("REPORT REFUSED")
+    assert ".claude/settings.local.json" in after["result"]["summary"]
+    assert "all done" in after["result"]["summary"]       # kept as evidence, not as result
+    assert after["harness_settings_changed"] == [".claude/settings.local.json"]
+    assert not after.get("item_statement")    # the item goes back; "completes" is dropped
+
+
+def test_a_job_whose_settings_are_untouched_reports_as_usual(store, monkeypatch):
+    # The control: the same report, the file as st wrote it, is taken.
+    root, rec, _settings = _reporting_job(store, monkeypatch)
+    assert _report_done(root) in (cli.OK, cli.CANNOT_TELL)
+    after = eph.read(root, rec["name"])
+    assert after["result"]["verdict"] == "done" and "harness_settings_changed" not in after
+
+
+def test_a_removed_or_relinked_settings_file_is_named(tmp_path):
+    import hashlib
+    ws = tmp_path / "ws"
+    (ws / ".claude").mkdir(parents=True)
+    rec = {"workspace": str(ws), "kit_settings_sha256": hashlib.sha256(b"x").hexdigest()}
+    assert eph.changed_harness_settings(rec) == [".claude/settings.local.json (removed)"]
+    (tmp_path / "other.json").write_bytes(b"x")
+    (ws / ".claude" / "settings.local.json").symlink_to(tmp_path / "other.json")
+    assert eph.changed_harness_settings(rec) == [".claude/settings.local.json (now a symlink)"]
+    # A protected job UID's settings are the operator's, not st's.
+    assert eph.changed_harness_settings({**rec, "uid_binding": {"uid": 1}}) == []
+
+
+def test_a_codex_job_that_edits_its_rules_file_is_named(store, monkeypatch, tmp_path):
+    root, rec, _settings = _reporting_job(store, monkeypatch, harness="codex")
+    rules = tmp_path / "home" / "rules" / eph.CODEX_RULES_FILE
+    rules.parent.mkdir(parents=True)
+    rules.write_text(eph.codex_job_rules(rec, unattended=False))
+    rec.update(codex_rules=str(rules), codex_rules_sha256=eph.kit_settings_sha256(rules))
+    eph.write(root, rec)
+    assert eph.changed_harness_settings(rec) == []
+    rules.write_text("# emptied by the job\n")
+    assert _report_done(root) == cli.REFUSED
+    summary = eph.read(root, rec["name"])["result"]["summary"]
+    assert f"Codex rules/{eph.CODEX_RULES_FILE}" in summary
+
+
+def test_a_dry_run_report_names_the_change_and_ends_nothing(store, monkeypatch, capsys):
+    root, rec, settings = _reporting_job(store, monkeypatch)
+    settings.write_text("{}")
+    assert _st(root, "--report", "--verdict", "done", "--summary", "x", "--dry-run") == cli.REFUSED
+    assert "REPORT REFUSED" in capsys.readouterr().err
+    assert eph.read(root, rec["name"])["result"] is None
+
+
+@pytest.mark.parametrize("record", ["[]", "null", '"x"',
+                                    '{"sudo": "passwordless", "host": "host-a", "probed_at": NaN}'])
+def test_list_shows_unknown_for_a_record_that_is_not_one(tmp_path, probe, capsys, monkeypatch,
+                                                         record):
+    # `--list` crashed on a valid JSON record that was not an object.
+    monkeypatch.setenv("SHANTY_PHYSICAL_HOST", "host-a")
+    path = eph.host_root_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(record)
+    for command in (("--list",), ("--pool", "status")):
+        assert _shown(tmp_path, capsys, *command)[0].startswith(UNKNOWN)
+    eph.check_host_root(tmp_path, now=NOW)
+    assert probe.calls == 1 and _record(tmp_path)["sudo"] == "unknown"
+
+
+# --- a queued allow_root must be the administrator's -----------------------------------
+
+def _queue_behind_one(root, monkeypatch, *more):
+    """Launch it-1, queue it-2 with `more`, then free the slot it-2 waits for."""
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _spawn(root, "it-1") == cli.OK
+    (first,) = eph.records(root)
+    assert _spawn(root, "it-2", *more) == cli.OK
+    assert _st(root, "--stop", first["name"]) == cli.OK
+    (ticket,) = eph.tickets(root)
+    return ticket
+
+
+def test_the_administrators_queued_allow_root_launches_with_root(store, monkeypatch):  # noqa: F811
+    root, _panes, launched = store
+    ticket = _queue_behind_one(root, monkeypatch, "--allow-root", "enable safaridriver")
+    assert eph.root_grant_refusal(root, ticket) is None
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 2 and eph.tickets(root) == []
+    second = next(r for r in eph.records(root) if r["item"] == "it-2")
+    assert second["allow_root"] == {"reason": "enable safaridriver", "by": "boss"}
+    # Spent with its ticket: the grant cannot be lent to a later one of that id.
+    assert eph.root_grant_refusal(root, ticket) is not None
+
+
+def _hand_written(root, ticket, **fields):
+    path = eph.queue_dir(root) / f"{ticket['id']}.json"
+    path.write_text(json.dumps(dict(ticket, **fields)))
+
+
+@pytest.mark.parametrize("forged", ["hand-written", "edited after its grant"])
+def test_a_ticket_with_allow_root_the_controller_did_not_grant_is_refused_at_drain(
+        store, monkeypatch, capsys, forged):  # noqa: F811
+    root, _panes, launched = store
+    if forged == "hand-written":
+        # Anything that can write the queue as the login user could queue a
+        # root job by naming the administrator as requester.
+        ticket = _queue_behind_one(root, monkeypatch)
+        _hand_written(root, ticket, requester="boss", allow_root="please")
+    else:
+        ticket = _queue_behind_one(root, monkeypatch, "--allow-root", "enable safaridriver")
+        _hand_written(root, ticket, allow_root="anything at all")
+    capsys.readouterr()
+    _st(root, "--drain")
+    err = capsys.readouterr().err
+    assert (f"{ticket['id']} carries --allow-root, but the controller has no record that "
+            "the administrator queued it with root") in err
+    assert len(launched) == 1 and eph.tickets(root) == []
+    assert not any(r.get("allow_root") for r in eph.records(root))
+    (dropped,) = eph.dropped(root, time.time())
+    assert "not launched" in dropped["reason"]
+
+
+def test_the_refusal_can_say_no_and_a_ticket_without_root_needs_no_grant(tmp_path):
+    t = eph.ticket_for(eph.Request(job="task", item="it-1", allow_root="r"), harness="claude",
+                       priority=None, requester="boss", now=NOW, token=lambda: "a1b2c3d4e5f6")
+    assert "no record" in eph.root_grant_refusal(tmp_path, t)
+    eph.enqueue(tmp_path, t)
+    assert eph.root_grant_refusal(tmp_path, t) is None
+    for field, value in (("requester", "lead1"), ("item", "it-2"), ("job", "review")):
+        assert "differs" in eph.root_grant_refusal(tmp_path, dict(t, **{field: value}))
+    plain = dict(t, allow_root=None)
+    assert eph.root_grant_refusal(tmp_path, plain) is None
+    eph.enqueue(tmp_path, plain)   # queued again without root: the grant goes
+    assert "no record" in eph.root_grant_refusal(tmp_path, t)

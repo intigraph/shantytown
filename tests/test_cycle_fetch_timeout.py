@@ -52,6 +52,7 @@ def world(tmp_path, monkeypatch):
     return args, upstream, clone, card, requests, actions
 
 
+@pytest.mark.usefixtures("dead_forge_transport")
 @pytest.mark.parametrize("already_refused", [False, True])
 def test_hanging_fetch_refuses_without_mutating_state(tmp_path, monkeypatch, capsys,
                                                      already_refused):
@@ -96,6 +97,33 @@ def test_hanging_fetch_refuses_without_mutating_state(tmp_path, monkeypatch, cap
         time.sleep(0.02)
     else:
         pytest.fail("timed-out transport survived")
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("why", ["config", "timeout", "dirty", "no handoff"])
+def test_a_previewed_refusal_leaves_the_pending_request_alone(tmp_path, monkeypatch, capsys, why, dry_run):
+    """tend withdraws a request marked refused, so a preview of another agent's
+    cycle could cancel the cycle that agent had asked for."""
+    import subprocess
+    args, _, clone, _card, requests, actions = world(tmp_path, monkeypatch)
+    args.dry_run = dry_run
+
+    def fail(error):
+        def raising(*a, **kw):
+            raise error
+        monkeypatch.setattr(cli, "_agent_trees", raising)
+    if why == "config":
+        fail(config.ConfigError("bad key"))
+    elif why == "timeout":
+        fail(subprocess.TimeoutExpired(["git", "fetch"], 1))
+    elif why == "dirty":
+        (clone / next(p.name for p in clone.iterdir() if p.is_file())).write_text("not committed")
+    else:
+        monkeypatch.setattr(cli, "_durable_checkpoint_gate", lambda *a: DurableGate("worker", ok=False))
+    before = requests.path.read_bytes()
+    assert cli._cmd_cycle(args) in (cli.REFUSED, cli.CANNOT_TELL)
+    assert capsys.readouterr().err and actions == []
+    assert (requests.path.read_bytes() == before) is dry_run
 
 
 def test_normal_cycle_skips_broken_untracked_remote(tmp_path, monkeypatch):

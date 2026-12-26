@@ -6,15 +6,19 @@ No thread is started/resumed, no terminal is cleaned, and no token is copied.
 from __future__ import annotations
 
 import base64
+from collections import Counter
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import socket
 import stat
 import struct
 import time
+import tomllib
 import uuid
 
 MAX_BYTES = 1024 * 1024
@@ -55,6 +59,142 @@ def _json(path, cap=65536):
     return value, hashlib.sha256(raw).hexdigest()
 
 
+def _identity_paths(home):
+    return [home / 'app-server-daemon' / name for name in ('daemon.pid', 'app-server.pid')]
+
+
+def local_job(agent):
+    """Only definite absence permits the reminder to use the local process tree."""
+    from .codex_daemon import runtime_home
+    for path in _identity_paths(runtime_home(agent)):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return True
+
+
+def _tool_commands():
+    # Match the job's own stdio server launches, including arguments. A bare
+    # interpreter name would also hide ordinary Python or Node tool calls.
+    with (Path(os.environ["CODEX_HOME"]) / "config.toml").open("rb") as stream:
+        servers = tomllib.load(stream).get("mcp_servers", {})
+    return Counter((server["command"], *server.get("args", []))
+                   for server in servers.values()
+                   if server.get("command") and server.get("enabled", True))
+
+
+def _server_launch(argv, executable, helpers):
+    # ps flattens argument boundaries. Verify both the executable and the
+    # kernel's exact interpreter prefix before discounting a script launch.
+    for command in helpers:
+        path = shutil.which(command[0])
+        if not path:
+            continue
+        program = Path(path)
+        if argv == command and program.samefile(executable):
+            return command
+        if path not in argv[1:] or not program.is_file():
+            continue
+        with program.open("rb") as stream:
+            line = stream.readline(256)
+        if not line.startswith(b"#!") or not line.endswith(b"\n"):
+            continue
+        prefix = tuple(os.fsdecode(line[2:]).strip().split(None, 1))
+        # env replaces itself, leaving the selected interpreter as argv[0].
+        if prefix and prefix[0] == "/usr/bin/env":
+            if len(prefix) != 2:
+                continue
+            args = prefix[1].split(None, 1)
+            if args[0] == "-S" and len(args) == 2:
+                try:
+                    args = shlex.split(args[1])
+                except ValueError:
+                    continue
+            elif len(args) != 1:
+                continue
+            if not args or args[0].startswith("-") or "=" in args[0]:
+                continue
+            interpreter = shutil.which(args[0])
+            if (interpreter and argv == (*args, path, *command[1:])
+                    and Path(interpreter).samefile(executable)):
+                return command
+            continue
+        if (prefix and argv == (*prefix, path, *command[1:])
+                and Path(prefix[0]).samefile(executable)):
+            return command
+    return None
+
+
+class InspectionError(ValueError):
+    """A safe diagnostic that never includes process arguments."""
+
+
+def local_job_count(session):
+    """Count live command branches beside the Stop hook, only for a reminder."""
+    from . import claude_shells, ephemeral, session_process
+
+    if not session or session_process.read(session["pid"]) != session:
+        raise InspectionError("stale or missing session")
+    chain = ephemeral.ancestor_pids()
+    if session["pid"] not in chain:
+        raise InspectionError("foreign session")
+    path = [str(pid) for pid in chain[:chain.index(session["pid"]) + 1]]
+    args = claude_shells._args(path)
+    if args is None or set(args) != set(path):
+        raise InspectionError("incomplete ancestry")
+    runtimes = [pid for pid in path[1:] if Path(args[pid].split()[0]).name == "codex"]
+    if len(runtimes) != 1:
+        raise InspectionError("ambiguous Codex runtime")
+    runtime = runtimes[0]
+    hook = path[path.index(runtime) - 1]
+    children = claude_shells._children(runtime)
+    if children is None or hook not in children:
+        raise InspectionError("incomplete child list")
+    children.remove(hook)
+    busy = _count_commands(runtime, children) if children else 0
+    if session_process.read(session["pid"]) != session:
+        raise InspectionError("changed session")
+    return busy
+
+
+def _count_commands(runtime, children):
+    helpers = _tool_commands()
+    binary = Path("/proc", runtime, "exe").resolve(strict=True)
+    # A system-wide bin directory must never make arbitrary commands helpers.
+    release = binary.parent.parent
+    standalone = (binary.name == "codex" and binary.parent.name == "bin"
+                  and release.parent.name == "releases")
+    busy = 0
+    for pid in children:
+        entry = Path("/proc", pid)
+        executable = (entry / "exe").resolve(strict=True)
+        # ps renders newlines and argument separators alike, so a multiline
+        # command cannot be compared safely with a configured server there.
+        raw = (entry / "cmdline").read_bytes()
+        if not raw.endswith(b"\0") or raw.startswith(b"\0"):
+            raise InspectionError("incomplete child arguments")
+        argv = tuple(map(os.fsdecode, raw[:-1].split(b"\0")))
+        name = Path(argv[0]).name
+        if "codex-linux-sandbox" in (name, executable.name):
+            busy += 1
+            continue
+        helper = _server_launch(argv, executable, helpers)
+        if helper:
+            helpers[helper] -= 1
+            if helpers[helper] < 0:
+                raise InspectionError("ambiguous tool server count")
+        elif standalone and executable != binary and executable.is_relative_to(release):
+            continue
+        elif os.getsid(int(pid)) != os.getsid(int(runtime)):
+            busy += 1
+        else:
+            safe = re.sub(r"[^a-zA-Z0-9_.+-]", "_", executable.name)
+            raise InspectionError(f"unknown child {safe}")
+    return busy
+
+
 def control_binding(agent, *, runtime_dir=None, proc=Path('/proc')):
     if not re.fullmatch(r'[A-Za-z0-9_-]+', agent):
         raise ValueError('missing card binding')
@@ -63,8 +203,7 @@ def control_binding(agent, *, runtime_dir=None, proc=Path('/proc')):
     # Native standalone and updater daemons use different identity filenames.
     # Exactly one must exist; a malformed/symlink current record must never
     # fall through to another record. Bind the filename across the RPC too.
-    identities = [home / 'app-server-daemon' / name
-                  for name in ('daemon.pid', 'app-server.pid')]
+    identities = _identity_paths(home)
     present = [path for path in identities if os.path.lexists(path)]
     if len(present) != 1:
         raise ValueError('missing or ambiguous daemon identity')
