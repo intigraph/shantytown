@@ -413,22 +413,21 @@ def test_part_adds_the_label_in_the_one_settling_write(tmp_path, labelled, monke
 ])
 def test_a_later_job_that_finishes_takes_the_label_off(tmp_path, labelled, said, extra, status):
     assert job(tmp_path, labelled, said=PARTLY) == ["lane:x", LABEL]
-    assert "on item it-1." in last(labelled) and NAME in last(labelled)
     assert job(tmp_path, labelled, OTHER, said=said, **extra) == ["lane:x"]
     assert row(labelled)["status"] == status
 
 
-@pytest.mark.parametrize("record", ["absent", "unreadable", "other item"])
-def test_note_without_a_matching_job_record_keeps_the_label(tmp_path, labelled, record):
-    labels = job(tmp_path, labelled, said=PARTLY)
-    path = eph.ledger_dir(tmp_path) / f"{NAME}.json"
-    if record == "absent":
-        path.unlink()
-    elif record == "unreadable":
-        path.write_text("{")
-    else:
-        eph.write(tmp_path, dict(eph.read(tmp_path, NAME), item="it-2"))
-    assert job(tmp_path, labelled, OTHER, said=WAITS, **PUBLISHED) == labels
+@pytest.mark.parametrize("said, extra", [(WAITS, PUBLISHED), (COMPLETES, {})])
+def test_finished_job_removes_only_the_reserved_label_without_history(tmp_path, labelled, said, extra, monkeypatch):
+    labelled.update("it-1", labels=["manual-review", LABEL])
+    launch(tmp_path)
+    assert attempt(tmp_path, labelled) == ""
+    end(tmp_path, said=said, **extra)
+    reads, real = [], jis.read_row
+    monkeypatch.setattr(jis, "read_row", lambda *a: reads.append(a) or real(*a))
+    assert attempt(tmp_path, labelled) == ""
+    assert len(reads) == 2  # The usual revision read and write verification.
+    assert row(labelled)["labels"] == ["manual-review"]
 
 
 @pytest.mark.parametrize("said", [COMPLETES, WAITS])
@@ -455,56 +454,6 @@ def test_unreadable_config_does_not_prevent_settlement(tmp_path, board):
     assert last(board).startswith("Not finished: the second host")
 
 
-@pytest.mark.parametrize("said, extra", [(WAITS, PUBLISHED), (COMPLETES, {})])
-def test_a_label_that_a_person_set_stays(tmp_path, labelled, said, extra):
-    labelled.update("it-1", labels=[LABEL])
-    assert job(tmp_path, labelled, said=PARTLY) == [LABEL]          # st added nothing
-    assert job(tmp_path, labelled, OTHER, said=said, **extra) == [LABEL]
-
-
-def test_a_label_that_a_person_set_after_st_took_its_own_off_stays(tmp_path, labelled):
-    job(tmp_path, labelled, said=PARTLY)
-    assert job(tmp_path, labelled, OTHER, said=WAITS, **PUBLISHED) == ["lane:x"]
-    labelled.update("it-1", labels=[LABEL])
-    assert job(tmp_path, labelled, "eph-task-0000cc", said=WAITS, **PUBLISHED) == [LABEL]
-
-
-def test_real_job_that_never_added_the_label_is_not_proof(tmp_path, labelled):
-    labelled.update("it-1", labels=[LABEL])
-    job(tmp_path, labelled, said=PARTLY)
-    edited = last(labelled).replace("Written by", f"st added the label {LABEL} on item it-1.\nWritten by")
-    put(labelled, labels=[LABEL], comments=[{"text": edited}])
-    assert job(tmp_path, labelled, OTHER, said=WAITS, **PUBLISHED) == [LABEL]
-
-
-def test_intact_note_copied_from_another_item_keeps_the_human_label(tmp_path, labelled):
-    put(labelled, "it-2")
-    launch(tmp_path, item="it-2")
-    assert attempt(tmp_path, labelled) == ""
-    end(tmp_path, said=PARTLY)
-    assert attempt(tmp_path, labelled) == ""
-    copied = last(labelled, "it-2")
-    put(labelled, labels=[LABEL], comments=[{"text": copied}])
-    assert job(tmp_path, labelled, OTHER, said=WAITS, **PUBLISHED) == [LABEL]
-
-
-@pytest.mark.parametrize("change", ["quote", "legacy", "edit", "foreign", "unreadable", "author"])
-def test_newest_unproven_note_keeps_the_label(tmp_path, labelled, change):
-    job(tmp_path, labelled, said=PARTLY)
-    note = last(labelled)
-    newest = {
-        "quote": {"text": "> " + note},
-        "legacy": {"text": f"Not finished: work\nst added the label {LABEL}.\n"
-                           f"Written by st when task job {NAME} ended (done)."},
-        "edit": {"text": note.replace("second host", "third host")},
-        "foreign": {"text": note.replace(NAME, "eph-task-0000cc")},
-        "unreadable": {"text": None},
-        "author": {"text": note, "author": "someone"},
-    }[change]
-    put(labelled, labels=[LABEL], comments=[{"text": note}, newest])
-    assert job(tmp_path, labelled, OTHER, said=WAITS, **PUBLISHED) == [LABEL]
-
-
 def test_two_unfinished_jobs_keep_one_label_that_st_can_still_take_off(tmp_path, labelled):
     job(tmp_path, labelled, said=PARTLY)
     assert job(tmp_path, labelled, OTHER, said=PARTLY) == ["lane:x", LABEL]
@@ -529,11 +478,12 @@ def test_a_completes_that_may_not_close_keeps_the_label(tmp_path, labelled):
     assert "1 open child item" in last(labelled)
 
 
-def test_sts_own_label_does_not_hold_the_item_against_the_job_that_finishes(tmp_path, labelled):
-    (tmp_path / "shantytown.toml").write_text('[ephemeral]\npart_label = "hold"\n')
-    assert job(tmp_path, labelled, said=PARTLY) == ["lane:x", "hold"]
-    assert job(tmp_path, labelled, OTHER, said=COMPLETES) == ["lane:x"]
-    assert row(labelled)["status"] == "closed"
+@pytest.mark.parametrize("said, extra", [(WAITS, PUBLISHED), (COMPLETES, {})])
+def test_a_separate_hold_still_blocks_settlement(tmp_path, labelled, said, extra):
+    labelled.update("it-1", labels=["hold", LABEL])
+    assert job(tmp_path, labelled, said=said, **extra) == ["hold", LABEL]
+    assert row(labelled)["status"] == "open"
+    assert "on hold or blocked" in last(labelled)
 
 
 def test_a_refused_label_write_changes_nothing_is_listed_and_retried(tmp_path, labelled, monkeypatch):
@@ -573,6 +523,7 @@ def test_a_label_write_without_an_answer_is_read_back_not_repeated(tmp_path, lab
         assert "NOT written" in attempt(tmp_path, labelled)
     landed = row(labelled)
     assert attempt(tmp_path, labelled) == "" and row(labelled) == landed
+    assert len(landed["comments"]) == 1
     assert landed["labels"] == ["lane:x", LABEL]
     assert job(tmp_path, labelled, OTHER, said=WAITS, **PUBLISHED) == ["lane:x"]
 

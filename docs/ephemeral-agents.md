@@ -932,10 +932,11 @@ and the merge of its earlier pull request can still close it. Move it by hand if
 that merge no longer completes it, or set `part_label`.
 
 **A label keeps unfinished work open.** What closes an item on a merge reads its
-labels, not its comments. Set `[ephemeral] part_label` to a label that your merge
-consumer leaves open, for example `post-merge-acceptance`. The default is empty, and
-st then changes no label. If st cannot read the configuration, it still settles
-the item and leaves labels unchanged.
+labels, not its comments. First configure the merge consumer to keep items with a
+dedicated label such as `work-left` open, then set `[ephemeral] part_label` to that
+label. Do not set or remove this label by hand — use your own label to keep an
+item open. With the default empty value or an unreadable configuration, st
+settles the item without changing labels.
 
 - `--item-outcome part` adds the label, in the same write as the status and the
   comment. An ending without the word `part` adds none: no statement, `blocked`
@@ -943,10 +944,6 @@ the item and leaves labels unchanged.
 - A later job removes the label only when st accepts its `completes` or
   `waits-for-merge` statement. The label stays if the job only pushed a branch
   without a pull request, the item has an open child, or a separate hold applies.
-- st takes off only a label it added. The newest label note must name this item
-  and match the comment from the recorded job. If the job record is unavailable,
-  including on another host, the label stays. A label set by a person or another
-  tool stays. st cannot detect someone removing its label and adding it again.
 - A refused write leaves label, status and comment as they were. It stays in
   `--list` and is retried, like every write below.
 - After a change of `part_label`, st no longer takes off the label with the old name.
