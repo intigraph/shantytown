@@ -19632,10 +19632,10 @@ def _cmd_cycle(a) -> int:
     if getattr(a, "cancel", False):
         return _cancel_cycle_request(a)
     preview = bool(getattr(a, "dry_run", False))
-    if preview and (getattr(a, "serve_request", False) or getattr(a, "self_", False)):
-        # Both ignored the flag: one performed the pending cycle, the other
-        # recorded a request that tend then performed.
-        print("  refused: --dry-run has no preview with --self or --serve-request; "
+    if preview and getattr(a, "serve_request", False):
+        # The waiter ignored the flag and performed the pending cycle. --self has a
+        # preview of its own below, which returns before anything is recorded.
+        print("  refused: --dry-run has no preview with --serve-request; "
               "`st agent cycle <agent> --dry-run` shows what a cycle would do", file=sys.stderr)
         return REFUSED
     gaming = quiet_time_mod.read(Path(a.root))

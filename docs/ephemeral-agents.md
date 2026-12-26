@@ -275,8 +275,9 @@ Reads and `--dry-run` still work. So does a job's own ending: once its result is
 the ledger, its teardown and the drain that follows run as before. The timer and the
 crew are not affected. A refused drain leaves one line in the
 drain's log, `<root>/ephemeral/queue-drain.log`, because it has no terminal to print to.
-`st agent cycle` has no preview with `--self` or `--serve-request`, so `--dry-run` does not
-admit those here, and `st` refuses the combination outside a job too.
+`st agent cycle` is the exception: inside a job, `--dry-run` does not admit `--self` or
+`--serve-request`. Outside a job, `--self --dry-run` says what it would request and records
+nothing. `--serve-request --dry-run` has no preview, so `st` refuses it there too.
 
 The caller is a job when `SHANTY_AGENT` names one in this process or in any parent
 process up to the tmux server or the user's service manager, so `env -u SHANTY_AGENT`

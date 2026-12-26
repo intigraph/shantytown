@@ -178,6 +178,12 @@ def _to_another(what: str, *flags: str):
                             or None) in (None, current()) else asked(a)
 
 
+def _cycle(a) -> str:
+    """Another agent's cycle, and the preview of a request for the job's own."""
+    return _to_another("cycle another agent")(a) or (
+        "preview a cycle request" if getattr(a, "self_", False) and getattr(a, "dry_run", False) else "")
+
+
 #: `tend` acts on one flag and ignores the others, so `--uninstall --status` ran
 #: the uninstaller past a check that was content with --status.
 TEND_REFUSED = ("retire", "unretire", "uninstall", "reauth", "loop")
@@ -198,7 +204,7 @@ FLEET_WRITES = {
     "spawn": _spawn,
     # The job's own Stop hook carries out an operator's after-turn stop.
     "stop": lambda a: "" if a.agent == current() else "stop another agent",
-    "cycle": _to_another("cycle another agent"),
+    "cycle": _cycle,
     "harness": _when("restart an agent", "now"),
     "account": _when("restart an agent", "now"),
     "new": _when("start an agent"),
@@ -246,10 +252,10 @@ _SUBCOMMAND = {"window": "window_action", "hooks": "hooks_cmd", "jobs": "jobs_su
 
 
 def _previews(a) -> bool:
-    """Is this a --dry-run of something that can be previewed?
+    """Is this a --dry-run that a job may run?
 
-    Serving a recorded cycle request and recording one are not: both went ahead
-    with the flag given, and cycled another agent."""
+    Not for a cycle with --serve-request, which performed the recorded cycle with
+    the flag given, nor with --self, whose preview is for the crew (_cycle)."""
     return bool(getattr(a, "dry_run", False)) and not (
         a.cmd == "cycle" and (getattr(a, "serve_request", False) or getattr(a, "self_", False)))
 

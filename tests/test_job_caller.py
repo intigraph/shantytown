@@ -266,10 +266,12 @@ COMMANDS = [
     ["fleet", "tend", "--uninstall", "--status"], ["fleet", "tend", "--uninstall", "--directives"],
     ["fleet", "tend", "--retire", "crewone", "--status"], ["fleet", "tend", "--retire", "crewone", "--install"],
     ["fleet", "tend", "--unretire", "crewone", "--directives"],
-    # Neither of these is a preview: one serves a recorded request, one records it.
+    # --dry-run admits neither: the first performs a recorded request, and the
+    # preview of the second is for the crew, also when the job names itself.
     ["agent", "cycle", "crewone", "--serve-request"],
     ["agent", "cycle", "crewone", "--serve-request", "--dry-run"],
     ["agent", "cycle", "crewone", "--self", "-r", "x", "--dry-run"],
+    ["agent", "cycle", JOB, "--self", "-r", "x", "--dry-run"],
     ["fleet", "hold", "gaming", "--set"], ["fleet", "init", "--force"], ["fleet", "watch"],
     *(["fleet", "window", step, "w1"] for step in ("plan", "drain", "clear", "release", "abort")),
     ["fleet", "reclaim-builds", "--item", "it-1", "--reason", "x", "--apply"],
@@ -444,9 +446,9 @@ def test_a_safe_tend_flag_does_not_carry_a_write_past_the_check(tmp_path, inside
     assert removed or (tmp_path / "crew" / "crewone.json").read_bytes() != card
 
 
-@pytest.mark.parametrize("mode", [["--serve-request"], ["--self", "-r", "x"]], ids=" ".join)
-@pytest.mark.parametrize("caller", [JOB, None])
-def test_a_dry_run_never_serves_or_records_a_cycle(tmp_path, monkeypatch, capsys, mode, caller):
+@pytest.mark.parametrize("mode, caller", [
+    (["--serve-request"], JOB), (["--serve-request"], None), (["--self", "-r", "x"], JOB)])
+def test_a_refused_dry_run_never_serves_or_records_a_cycle(tmp_path, monkeypatch, capsys, mode, caller):
     """The waiter served another agent's request with dry_run False, whatever was asked."""
     monkeypatch.setattr(job_caller, "current", lambda **_kw: caller)
     requests = cli.cycle_mod.Requests(tmp_path)
@@ -460,6 +462,52 @@ def test_a_dry_run_never_serves_or_records_a_cycle(tmp_path, monkeypatch, capsys
     said = capsys.readouterr().err
     assert (f"{JOB} is a running job and may not cycle another agent" if caller else "--dry-run") in said
     assert requests.path.read_bytes() == before
+
+
+@pytest.fixture
+def crew_request(tmp_path, monkeypatch):
+    """`cycle crewone --self` outside a job, as a call that takes more arguments."""
+    from shantytown.protocols import Agent
+    monkeypatch.setattr(job_caller, "current", lambda **_kw: None)
+    cli.FilesRegistry(tmp_path / "crew").set(
+        Agent(name="crewone", role="worker", pane="st-crewone", harness="claude"))
+    monkeypatch.setattr(cli, "_tracker", lambda a: types.SimpleNamespace(get=lambda item: {}))
+    monkeypatch.setattr(cli, "_cycle_anchor_bead", lambda a, agent: "")
+    waiters = []
+    monkeypatch.setattr(cli, "_spawn_self_cycle_server", lambda a, agent: waiters.append(agent) or "log")
+    notes = tmp_path / "notes.md"
+    notes.write_text("next: run the tests\n")
+
+    def run(*more):
+        return cli.main(["--root", str(tmp_path), "--registry", "files", "agent", "cycle", "crewone",
+                         "--self", "--checkpoint-file", str(notes),
+                         "--no-graph-context", "a test has no graph", *more])
+    return run, cli.cycle_mod.Requests(tmp_path), waiters
+
+
+def test_a_previewed_self_cycle_records_no_request(crew_request, capsys):
+    run, requests, _ = crew_request
+    assert run("--dry-run") == cli.OK
+    assert "would: request a cycle for crewone" in capsys.readouterr().out
+    assert not requests.path.exists()
+    assert run() == cli.OK and "crewone" in requests.pending()      # the same call without the flag
+
+
+def test_a_previewed_self_cycle_marks_nothing(tmp_path, crew_request):
+    """Neither the request that waits already, nor any other file of the state folder."""
+    def files():
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    run, requests, _ = crew_request
+    requests.request("crewone", "an earlier checkpoint")
+    before = files()
+    assert run("--dry-run") == cli.OK and files() == before
+    assert run() == cli.OK and files() != before
+
+
+def test_a_previewed_self_cycle_starts_no_waiter(crew_request):
+    run, _, waiters = crew_request
+    assert run("--dry-run") == cli.OK and waiters == []
+    assert run() == cli.OK and waiters == ["crewone"]
 
 
 @pytest.mark.parametrize("mode", ["--self", "--serve-request", "--cancel"])
