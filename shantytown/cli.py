@@ -1219,6 +1219,8 @@ def _crew_account_governor(a):
                               **({'host_pressure': h.wire()}
                                  if (h := _crew_host_verdict(a)) else {}))))
     else:
+        from . import dream_drain
+        dream_drain.show(a.root)
         if not governors:
             print('off' if not fleet.errors else 'lost ' + fleet.fallback())
         for name, v in verdicts.items():
@@ -14297,6 +14299,26 @@ def _stop_ephemeral(a) -> int | None:
 
 
 def _cmd_stop(a) -> int:
+    if (not a.dry_run and getattr(a, "repool_work", False)
+            and getattr(a, "reason", "") == "dream drain"):
+        record = agent_hold.store(a.root).get(a.agent)
+        if not record or record.by != "dream" or record.reason != a.reason:
+            print("  refused: dream drain hold changed before stop", file=sys.stderr)
+            return REFUSED
+        a._dream_hold = record
+        result = CANNOT_TELL
+        try:
+            result = _stop_command(a)
+            return result
+        finally:
+            # A replacement hold cancels the stop but cannot undo a partial release.
+            items = getattr(a, "_release_items", ())
+            if result != OK and (items or agent_hold.store(a.root).get(a.agent) == record):
+                agent_hold.notify_failure(a.root, a.agent, record, items=items)
+    return _stop_command(a)
+
+
+def _stop_command(a) -> int:
     from . import job_caller
     if not a.dry_run and (why := job_caller.refusal(a.root, f"stop {a.agent}")):
         print(f"  refused: {why}", file=sys.stderr)
@@ -18919,6 +18941,8 @@ def _crew_governor(a) -> int:
     # lying by omission.  Keep that exact line for old configs; emit one named
     # line per provider once [governor.by_harness] exists.
     cfg, _err = config.load_or_default(Path(a.root))
+    from . import dream_drain
+    dream_drain.show(a.root)
     if cfg.governor.by_harness or cfg.accounts:
         _cfg, governors = _governors(a)
         try:

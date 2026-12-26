@@ -809,9 +809,14 @@ def worker_governor_admissions(root, reg, workers):
 def admitted_haul(beads, card, verdict, log, *, root=None):
     """Keep refused work queued; both haul triggers use dispatch's own rule."""
     from .frozen import eligible
+    from . import dream_drain
+    maximum = dream_drain.limit(root, card)
     admitted = []
     for bead in eligible(beads, root=root, log=log):
         item = _Item(bead)
+        if maximum is not None and (item.priority is None or item.priority > maximum):
+            log(f"haul: {card.name} {item.id} parked by dream drain (P{maximum} or higher)")
+            continue
         if verdict is not None and verdict.admit_class:
             from .work_class import read_item
             item = read_item(root, item)
