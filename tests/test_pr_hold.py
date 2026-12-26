@@ -640,3 +640,38 @@ def test_repo_pr_by_a_caller_that_is_no_job_is_unchanged(tmp_path, monkeypatch, 
                            draft=False, dry_run=False, root=tmp_path)
     assert pr_preflight.command(args) == 0
     assert len(seen) == 1 and "hold" not in seen[0]
+
+
+def test_hold_details_survive_drain(store, monkeypatch):  # noqa: F811
+    root, _, _ = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-2", "--hold", "--hold-kind", "order", "--hold-reason",
+                 "lands after the change below", "--hold-until", "example/widget#12") == cli.OK
+    ticket, = eph.tickets(root)
+    expected = {"kind": "order", "reason": "lands after the change below",
+                "until": "example/widget#12"}
+    assert ticket["hold_details"] == expected
+    _two_slots(root)
+    assert _st(root, "--drain") == cli.OK
+    assert next(r for r in eph.live(root) if r["item"] == "it-2")["hold_details"] == expected
+
+
+@pytest.mark.parametrize("kind,reason,until", [
+    ("deployment", "needs approval", "example/widget#12"),
+    ("order", "needs approval", "decision"),
+    ("decision", "a" * 201, "decision"),
+    ("decision", "first. second", "decision"),
+    ("decision", "first\nsecond", "decision"),
+    ("window", "needs approval", "2099-01-02T10:00Z"),
+    ("order", "needs approval", "example/widget#0"),
+    ("order", "needs approval", "item"),
+])
+def test_bad_hold_never_queues(store, monkeypatch, kind, reason, until):  # noqa: F811
+    root, _, _ = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-2", "--hold", "--hold-kind", kind, "--hold-reason", reason,
+                 "--hold-until", until) == cli.REFUSED
+    assert not eph.tickets(root)

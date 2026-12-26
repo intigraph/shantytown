@@ -2510,6 +2510,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "(watch or main-only work), and end without one: a DONE ending "
                          "pushes the job branch only; without it a task job adopts the "
                          "item's unique open linked PR and says so")
+    from . import hold_comment
+    hold_comment.arguments(sp)
     sp.add_argument("--hold", action="store_true",
                     help="with --job task: the job's pull request opens as a draft with the hold "
                          "label, read back; if the label fails, the result is BLOCKED. The same "
@@ -6830,6 +6832,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 continue
         return None
     try:
+        from . import hold_comment
+        if any(getattr(a, "hold_" + key, None) is not None for key in hold_comment.DEFAULT) and not getattr(a, "hold", False):
+            raise eph.Refused("hold details require --hold")
         if getattr(a, "hold", False) and not (getattr(a, "ephemeral", False) or getattr(a, "retry", None)):
             # A job that passes it to --publish must not read silence as a hold.
             raise eph.Refused("--hold belongs to the launch (--ephemeral --job task or --retry); "
@@ -7410,6 +7415,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 req.job, no_pr=getattr(a, "no_pr", False) or bool(a.retry and old.get("no_pr")),
                 read_only=read_only)):
             raise eph.Refused(why)
+        if getattr(a, "hold", False):
+            a.hold_details = hold_comment.details(a, (old if a.retry else ticket or {}).get("hold_details"))
+            if a.hold_details == hold_comment.DEFAULT:
+                print("  hold: review, waits for an independent review, until 24 hours after labelling")
         if read_only:
             read_only_job.require_enforceable(eph.harness_for(req, policy), unattended=False)
         from . import spawn_preflight
@@ -7580,6 +7589,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         unattended = admin_dangerous if policy.unattended is None else policy.unattended
         if getattr(a, "hold", False) and (why := pr_hold.refusal(req.job, unattended=unattended)):
             raise eph.Refused(why)
+        if getattr(a, "hold", False):
+            a.hold_details = hold_comment.details(a, (old if a.retry else ticket or {}).get("hold_details"))
+            if a.hold_details == hold_comment.DEFAULT:
+                print("  hold: review, waits for an independent review, until 24 hours after labelling")
         if read_only:
             read_only_job.require_enforceable(eph.harness_for(req, policy), unattended=unattended)
         if (recruiter_scope is not None or recruitment is not None) and not unattended:
@@ -8183,6 +8196,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["no_pr"] = True
         if getattr(a, "hold", False):
             rec["hold"] = True
+            rec["hold_details"] = getattr(a, "hold_details", hold_comment.DEFAULT)
         # From checkout onwards, never infer that launch had no effects.
         reservation = None
         # An apply edits nothing: the dispatcher reads its own declared checkout.
@@ -8691,6 +8705,7 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
         replacement["no_pr"] = True
     if rec.get("hold") or getattr(a, "hold", False):
         replacement["hold"] = True
+        replacement["hold_details"] = rec.get("hold_details") or getattr(a, "hold_details", None)
     if rec.get("allow_root"):
         replacement["allow_root"] = rec["allow_root"]["reason"]
     for key in ("task_brief", "read_only"):
@@ -8913,7 +8928,8 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
     if getattr(a, "no_pr", False):
         ticket["no_pr"] = True          # replayed by the drain as --no-pr
     if getattr(a, "hold", False):
-        ticket["hold"] = True           # replayed by the drain as --hold
+        ticket["hold"] = True
+        ticket["hold_details"] = getattr(a, "hold_details", None)
     # Replayed too: a queued job once launched without the request it was for.
     if getattr(a, "_task_brief", None):
         ticket["task_brief"] = a._task_brief
