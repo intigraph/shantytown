@@ -75,10 +75,11 @@ def test_merge_group_requires_matching_head(monkeypatch, head, accepted):
     assert (policy.main() == 0) is accepted
 
 
-def test_edits_only_trigger_the_standalone_title_check():
+def test_edits_and_ready_for_review_only_trigger_the_standalone_title_check():
     workflows = ROOT / '.github/workflows'
     suite = yaml.safe_load((workflows / 'ci.yml').read_text())
-    actions = {'opened', 'synchronize', 'reopened', 'ready_for_review'}
+    actions = {'opened', 'synchronize', 'reopened'}
+    assert suite[True]['merge_group'] == {'types': ['checks_requested']}
     assert suite[True]['push'] == {'branches': ['main']}
     assert suite[True]['pull_request']['branches'] == ['main']
     assert set(suite[True]['pull_request']['types']) == actions
@@ -86,7 +87,7 @@ def test_edits_only_trigger_the_standalone_title_check():
 
     title = yaml.safe_load((workflows / 'pr-title.yml').read_text())
     assert title[True]['pull_request']['branches'] == ['main']
-    assert set(title[True]['pull_request']['types']) == actions | {'edited'}
+    assert set(title[True]['pull_request']['types']) == actions | {'edited', 'ready_for_review'}
     assert title[True]['merge_group'] == {'types': ['checks_requested']}
     job = title['jobs']['pr-title']
     assert job['name'] == 'pr-title'
