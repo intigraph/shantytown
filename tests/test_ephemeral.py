@@ -4633,15 +4633,16 @@ def test_reap_discovers_job_tree_without_checkout_receipt(tmp_path, monkeypatch,
     before = eph.read(tmp_path, rec['name'])
     preview = reap(True)
     assert tree.exists() and eph.read(tmp_path, rec['name']) == before
-    eligible = case in ('landed', 'no-ledger', 'pushed')
-    eligible = (eligible or (orphan and case == 'live')) and not (orphan and case == 'kit')
+    # These trees lack the job directory and ignored settings required
+    # for removal without a record, even when HEAD is published.
+    eligible = not orphan and case in ('landed', 'pushed')
     assert any('would remove' in line for line in preview) == eligible
     if case != 'live':
         assert any('orphan worktree' in line for line in preview)
     result = reap(False)
     assert tree.exists() != eligible
     assert any(': removed' in line for line in result) == eligible
-    if eligible and case != 'no-ledger' and not orphan:
+    if eligible:
         assert eph.read(tmp_path, rec['name'])['worktree_teardowns'][0]['result'] == 'removed orphan'
 
 

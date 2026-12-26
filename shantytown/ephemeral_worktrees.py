@@ -456,6 +456,9 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                 if (use := event_cleanup.in_use(tree)) is not False:
                     raise ValueError('worktree in use' if use else 'worktree process state unknown')
                 _claim(root, tree.name, orphan)
+                # The process probe and claim can both outlive the last inventory.
+                if _orphan_settings(root, tree, event_cleanup.git, now) != settings_hash:
+                    raise ValueError('settings changed during sweep')
             force = () if orphan else ('--force',)
             result = event_cleanup.git('-C', primary, 'worktree', 'remove', *force, tree)
             if result.returncode or tree.exists():

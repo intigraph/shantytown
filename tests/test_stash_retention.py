@@ -742,6 +742,8 @@ def settings_only(root, primary, tree):
     ('link', 'job directory'),
     ('race', 'settings changed'),
     ('late-edit', 'settings changed'),
+    ('last-file', 'unexpected worktree status'),
+    ('last-edit', 'settings changed'),
     ('duplicate', 'settings changed'),
     ('active', 'worktree in use'),
 ])
@@ -782,12 +784,21 @@ def test_recordless_sweep(recordless, monkeypatch, case, reason):
             return result
 
         monkeypatch.setattr(workspace_preservation, 'guard', edit)
-    if case == 'race':
+    if case in ('race', 'last-file', 'last-edit'):
         claim = ew._claim
+        claims = 0
 
         def change(*args):
+            nonlocal claims
             claim(*args)
-            settings.write_text('{"private": true}')
+            claims += 1
+            if case == 'race':
+                settings.write_text('{"private": true}')
+            elif claims == 2:
+                if case == 'last-file':
+                    (settings.parent / 'private').write_text('notes')
+                else:
+                    settings.write_text('{"permissions":{"allow":["private"],"deny":[]}}')
 
         monkeypatch.setattr(ew, '_claim', change)
     result = ew.reap_worktrees(root, pane_alive=lambda _: False)
@@ -795,6 +806,8 @@ def test_recordless_sweep(recordless, monkeypatch, case, reason):
     if reason:
         assert tree.exists() and reason in result[0], result
         assert len(lines) == 1 and reason in lines[0], lines
+        if case == 'last-file':
+            assert (settings.parent / 'private').read_text() == 'notes'
     else:
         assert not tree.exists() and result[0].endswith(': removed'), result
         assert not lines
