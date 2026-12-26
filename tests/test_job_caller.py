@@ -31,17 +31,17 @@ def _git(*args):
     subprocess.run(["git", *map(str, args)], check=True, capture_output=True)
 
 
-def _strange_tree(base: Path) -> Path:
+def _strange_tree(base: Path, name=OTHER) -> Path:
     """An ended job's worktree with one unpushed commit, as the fleet keeps it."""
     remote, primary = base / "remote.git", base / "gt" / "app"
-    tree = base / "gt" / "app-wt" / OTHER
+    tree = base / "gt" / "app-wt" / name
     who = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
     _git("init", "-q", "--bare", "-b", "main", remote)
     _git("init", "-q", "-b", "main", primary)
     _git("-C", primary, *who, "commit", "-q", "--allow-empty", "-m", "first")
     _git("-C", primary, "remote", "add", "origin", remote)
     _git("-C", primary, "push", "-q", "origin", "main")
-    _git("-C", primary, "worktree", "add", "-q", "-b", "wt/" + OTHER, tree)
+    _git("-C", primary, "worktree", "add", "-q", "-b", "wt/" + name, tree)
     _git("-C", tree, *who, "commit", "-q", "--allow-empty", "-m", "not pushed")
     return remote
 
@@ -829,3 +829,52 @@ def test_a_named_forge_is_never_reached(_no_real_fleet, dead_forge_transport, tm
         capture_output=True, text=True, timeout=20).stderr
     assert "real remote" in _no_real_fleet.problem(
         "subprocess.Popen", ("git", ["git", "push", "origin", "main"], str(tmp_path), None))
+
+
+@pytest.mark.parametrize("operation", ["cleanup", "rescue"])
+@pytest.mark.parametrize("target", ["foreign", "link", "unrecorded", "unreadable"])
+def test_ended_job_must_own_every_tree(tmp_path, parents, operation, target):
+    remote = _strange_tree(tmp_path)
+    foreign = tmp_path / "gt" / "app-wt" / OTHER
+    own = foreign.with_name(JOB)
+    _git("-C", foreign, "worktree", "add", "-q", "--detach", own, "main")
+    _record(tmp_path, name=OTHER, state="live", workspace=str(foreign))
+    _record(tmp_path, **ENDED, workspace=None if target == "unrecorded" else str(own))
+    if target == "unreadable":
+        eph._path(tmp_path, JOB).write_text("{")
+    tree = foreign
+    if target == "link":
+        tree = tmp_path / "link"
+        tree.symlink_to(foreign)
+    parents(JOB)
+    if operation == "cleanup":
+        rows = event_cleanup.cleanup(tmp_path, JOB, iter([own, tree]), trigger="end",
+                                     busy=lambda p: False, dry_run=False)
+        assert not (tmp_path / "cleanup").exists()
+        assert "refused" in rows[0]["reason"]
+    else:
+        assert "refused" in workspace_preservation.rescue(tree, JOB, event_cleanup.git, root=tmp_path)
+    assert own.is_dir() and foreign.is_dir()
+    assert _branches(remote) == ["main"]
+
+
+def test_ended_job_can_rescue_and_clean_recorded_trees(tmp_path, parents):
+    remote = _strange_tree(tmp_path, JOB)
+    tree = tmp_path / "gt" / "app-wt" / JOB
+    clean = tree.with_name("additional")
+    _git("-C", tree, "worktree", "add", "-q", "--detach", clean, "main")
+    _record(tmp_path, **ENDED, workspace=str(tree), worktrees=[{"workspace": str(clean)}])
+    parents(JOB)
+    assert workspace_preservation.rescue(tree, JOB, event_cleanup.git, root=tmp_path) == "rescued"
+    assert _branches(remote) == ["main", "wt/rescue/" + JOB]
+    event_cleanup.cleanup(tmp_path, JOB, [clean], trigger="end", busy=lambda p: False, dry_run=False)
+    assert not clean.exists()
+
+
+def test_queue_drain_matches_resolved_root(tmp_path, parents):
+    _record(tmp_path, **ENDED)
+    _record(tmp_path / "other", **ENDED)
+    parents(JOB)
+    with job_caller.queue_drain(str(tmp_path)):
+        assert not job_caller.refusal(tmp_path, "drain")
+        assert job_caller.refusal(tmp_path / "other", "drain")

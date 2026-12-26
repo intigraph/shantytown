@@ -104,7 +104,8 @@ def _ended(root, name: str) -> bool:
         return False
     from . import ephemeral as eph
     try:
-        return bool((eph.read(root, name) or {}).get("result"))
+        rec = eph.read(root, name)
+        return isinstance(rec, dict) and bool(rec.get("result"))
     except (OSError, ValueError, eph.Refused):
         return False
 
@@ -119,14 +120,27 @@ _drain = ContextVar("queue_drain", default=None)
 
 @contextmanager
 def queue_drain(root):
-    token = _drain.set((os.getpid(), root))
+    token = _drain.set((os.getpid(), Path(root).resolve()))
     try:
         yield
     finally:
         _drain.reset(token)
 
 
-def refusal(root, what: str, *, owner=None, drain_command=False) -> str:
+def _owns_trees(root, name, trees) -> bool:
+    """The owner argument alone says nothing about the checkout Git will push."""
+    from . import ephemeral as eph
+    try:
+        rec = eph.read(root, name)
+        if not isinstance(rec, dict) or rec.get("name") != name or not rec.get("result"):
+            return False
+        recorded = {Path(p).resolve(strict=True) for p in eph._ended_trees(rec)}
+        return bool(recorded) and all(Path(p).resolve(strict=True) in recorded for p in trees)
+    except (OSError, ValueError, RuntimeError, TypeError, AttributeError, eph.Refused):
+        return False
+
+
+def refusal(root, what: str, *, owner=None, trees=None, drain_command=False) -> str:
     """Only a recorded job's own ending and the queue drain may write for it."""
     global _said_unread
     name = current(root=root)
@@ -139,8 +153,11 @@ def refusal(root, what: str, *, owner=None, drain_command=False) -> str:
                   "whether a job started this; continuing", file=sys.stderr)
         return ""
     ended = _ended(root, name)
-    if ended and (name == owner or drain_command or _drain.get() == (os.getpid(), root)):
-        return ""
+    if ended:
+        if drain_command or _drain.get() == (os.getpid(), Path(root).resolve()):
+            return ""
+        if name == owner and (trees is None or _owns_trees(root, name, trees)):
+            return ""
     return f"{name} is {'an ended' if ended else 'a running'} job and may not {what}; nothing was changed"
 
 
