@@ -7062,7 +7062,6 @@ def _floored(a, priority):
 _REPORT_RETRY = "Nothing was saved, correct this and run the same command again."
 
 
-@_with_launcher_lock
 def _spawn_roles(a, files):
     def role_of(name):
         for reg in (files, _registry(a)):
@@ -7074,6 +7073,7 @@ def _spawn_roles(a, files):
     return role_of
 
 
+@_with_launcher_lock
 def _cmd_spawn(a, *, recruitment=None) -> int:
     """`st agent spawn` — ephemeral, administrator-managed agents. Rules and the
     lifecycle are in ephemeral.py and docs/ephemeral-agents.md; this wires them

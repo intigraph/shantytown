@@ -1032,7 +1032,7 @@ class Tmux:
         # instead of a delivery line. Partial delivery reported as neither
         # success nor failure is the worst of the three outcomes.
         from .codex_submission_trace import for_launch
-        trace = for_launch(self.delivery_root, pane, text) if codex and submit else None
+        trace = for_launch(self.delivery_root, pane, text) if codex and submit and not job_line else None
         bracketed = codex and submit and _codex_framed_body(pane, text)
         if bracketed:
             # Unframed startup writes can still be draining after the composer
