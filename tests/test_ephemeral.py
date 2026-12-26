@@ -8937,7 +8937,8 @@ try:
         children.append(subprocess.Popen([folder / child, "-c", "read private"],
                                          stdin=subprocess.PIPE, start_new_session=case == "release"))
     if case in ("busy", "script_busy"):
-        children.append(subprocess.Popen(["sleep", "31"], start_new_session=True))
+        children.append(subprocess.Popen(["sh", "-c", "read private\\n"],
+                                         stdin=subprocess.PIPE, start_new_session=True))
     if case in ("helper", "duplicate"):
         children.append(subprocess.Popen(["sleep", "30"]))
     if case == "duplicate":

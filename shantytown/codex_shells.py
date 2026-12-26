@@ -139,16 +139,13 @@ def local_job_count(session):
     if children is None or hook not in children:
         raise InspectionError("incomplete child list")
     children.remove(hook)
-    commands = claude_shells._args(children)
-    if commands is None or set(commands) != set(children):
-        raise InspectionError("incomplete child arguments")
-    busy = _count_commands(runtime, commands) if commands else 0
+    busy = _count_commands(runtime, children) if children else 0
     if session_process.read(session["pid"]) != session:
         raise InspectionError("changed session")
     return busy
 
 
-def _count_commands(runtime, commands):
+def _count_commands(runtime, children):
     helpers = _tool_commands()
     binary = Path("/proc", runtime, "exe").resolve(strict=True)
     # A system-wide bin directory must never make arbitrary commands helpers.
@@ -156,12 +153,15 @@ def _count_commands(runtime, commands):
     standalone = (binary.name == "codex" and binary.parent.name == "bin"
                   and release.parent.name == "releases")
     busy = 0
-    for pid, displayed in commands.items():
+    for pid in children:
         entry = Path("/proc", pid)
         executable = (entry / "exe").resolve(strict=True)
-        argv = tuple(map(os.fsdecode, (entry / "cmdline").read_bytes().split(b"\0")[:-1]))
-        if not argv or " ".join(argv) != displayed:
-            raise InspectionError("changed child arguments")
+        # ps renders newlines and argument separators alike, so a multiline
+        # command cannot be compared safely with a configured server there.
+        raw = (entry / "cmdline").read_bytes()
+        if not raw.endswith(b"\0") or raw.startswith(b"\0"):
+            raise InspectionError("incomplete child arguments")
+        argv = tuple(map(os.fsdecode, raw[:-1].split(b"\0")))
         name = Path(argv[0]).name
         if "codex-linux-sandbox" in (name, executable.name):
             busy += 1
