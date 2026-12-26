@@ -5,7 +5,12 @@ and only then does the job decide. A decision taken from the checkout's own
 refs (local `main` or the origin/main fetched at the cut) says "not moved";
 the check must fetch and say "moved", naming the new sha.
 """
+from pathlib import Path
+import shlex
+import shutil
 import subprocess
+import sys
+import venv
 
 import pytest
 
@@ -78,8 +83,13 @@ def test_contained_when_head_already_has_main(repos):
 
 def test_force_moved_main_is_taken_from_the_remote(repos):
     upstream, job, first = repos
+    old_tip = move_main(upstream)
+    git(job, "fetch", "-q", "origin")
+    assert git(job, "rev-parse", "origin/main") == old_tip
     git(upstream, "reset", "-q", "--hard", first)
     rewritten = commit(upstream, "rewritten")
+    assert subprocess.run(["git", "-C", str(upstream), "merge-base", "--is-ancestor",
+                           old_tip, rewritten]).returncode == 1
     git(upstream, "push", "-qf", "origin", "main")
     assert main_check.check(job)["main"] == rewritten
 
@@ -113,3 +123,28 @@ def test_source_job_brief_points_at_the_fresh_main_check():
     text = eph.main_check_guidance()
     assert "-m shantytown.main_check" in text and "Quote" in text
     assert "local `main`" in text
+
+
+def test_main_check_command_ignores_older_checkout(repos, monkeypatch):
+    _, job, first = repos
+    # Model the host installation even when pytest runs from an uninstalled tree.
+    host = job.parent / "host"
+    venv.create(host, with_pip=False)
+    python = host / "bin" / "python"
+    site = subprocess.check_output(
+        [python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        text=True,
+    ).strip()
+    installed = Path(site) / "shantytown"
+    installed.mkdir()
+    (installed / "__init__.py").touch()
+    shutil.copy(main_check.__file__, installed)
+    checkout = job / "shantytown"
+    checkout.mkdir()
+    (checkout / "__init__.py").touch()
+
+    monkeypatch.setattr(sys, "executable", str(python))
+    result = subprocess.run(shlex.split(eph.main_check_command()), cwd=job,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert f"origin/main={first}" in result.stdout and "verdict=contained" in result.stdout

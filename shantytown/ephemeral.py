@@ -4532,9 +4532,9 @@ def validation_command() -> str:
 
 
 def main_check_command() -> str:
-    """The fresh-main check on st's own interpreter, as validation_command is."""
+    """Keep a worktree package from shadowing the installed main check."""
     import shlex
-    return f"{shlex.quote(sys.executable)} -m shantytown.main_check"
+    return f"{shlex.quote(sys.executable)} -I -m shantytown.main_check"
 
 
 def main_check_guidance() -> str:
