@@ -129,10 +129,39 @@ def test_required_comparison_rejects_failed_producers():
     jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
     compare = jobs['order-independence']
     assert set(compare['needs']) == {'order-whole', 'order-alone'}
-    assert compare['if'] == '${{ always() }}'
+    assert compare['if'] == '${{ !cancelled() }}'
     gate = next(step for step in compare['steps'] if step.get('name') == 'Require complete producers')
     for whole, alone, expected in [('success', 'success', 0), ('failure', 'success', 1),
                                     ('success', 'cancelled', 1), ('skipped', 'skipped', 1)]:
         result = subprocess.run(['bash', '-c', gate['run']],
                                 env=dict(os.environ, WHOLE_RESULT=whole, ALONE_RESULT=alone))
         assert result.returncode == expected
+
+
+def _order_independence_outcome(run_cancelled, whole, alone):
+    """What the aggregate concludes: the job condition, then the producer gate."""
+    jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
+    compare = jobs['order-independence']
+    condition = compare['if'].removeprefix('${{').removesuffix('}}').strip()
+    runs = eval(condition.replace('!', 'not '), {'__builtins__': {}},
+                {'cancelled': lambda: run_cancelled, 'always': lambda: True})
+    if not runs:
+        return 'skipped'
+    gate = next(step for step in compare['steps'] if step.get('name') == 'Require complete producers')
+    result = subprocess.run(['bash', '-c', gate['run']],
+                            env=dict(os.environ, WHOLE_RESULT=whole, ALONE_RESULT=alone))
+    return 'success' if result.returncode == 0 else 'failure'
+
+
+@pytest.mark.parametrize('run_cancelled,whole,alone,expected', [
+    # A run a newer run on the same head cancelled: never a FAILURE check.
+    (True, 'cancelled', 'cancelled', 'skipped'),
+    # Fail closed in a run that was not cancelled.
+    (False, 'failure', 'success', 'failure'),
+    (False, 'success', 'cancelled', 'failure'),  # a producer that timed out
+    (False, 'skipped', 'skipped', 'failure'),
+    (False, 'success', 'success', 'success'),
+])
+def test_aggregate_skips_only_in_a_cancelled_run(run_cancelled, whole, alone, expected):
+    assert _order_independence_outcome(run_cancelled, whole, alone) == expected
+

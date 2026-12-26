@@ -44,8 +44,9 @@ def test_ci_reports_required_contexts_on_merge_queue_groups():
     triggers = workflow[True]
     assert triggers['merge_group'] == {'types': ['checks_requested']}
     # The required jobs must not be skipped on a group commit.
-    for name in ('test', 'order-independence'):
-        assert workflow['jobs'][name].get('if', '${{ always() }}') == '${{ always() }}'
+    assert 'if' not in workflow['jobs']['test']
+    # Skipped only when the run itself is cancelled, never on a group commit.
+    assert workflow['jobs']['order-independence']['if'] == '${{ !cancelled() }}'
 
 
 def test_merge_queue_groups_never_cancel_each_other():
