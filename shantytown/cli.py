@@ -6769,6 +6769,18 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
     return (rec if detached else eph.read(a.root, name) or rec), problems
 
 
+def _spawn_report_end(a, name, verdict, summary, **kw):
+    """The ending a job reports from inside its own pane. Marked until it has
+    returned, so that the teardown it starts, or a reaper, does not stop it."""
+    from . import ephemeral as eph
+    try:
+        pane_pid = _panes(a).pane_pid(f"st-{name}")
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        pane_pid = None
+    with eph.reporting(a.root, name, pane_pid):
+        return _spawn_end(a, name, verdict, summary, "report", detached=True, **kw)
+
+
 def _spawn_release_slot(a, policy, actor, role_of):
     """Free the slot of an ended job whose evidence is retained (terminal_release)."""
     from . import ephemeral as eph, terminal_release as tr
@@ -6842,7 +6854,7 @@ def _report_identity(a, policy, actor, inside):
 
 
 def _end_haul(a, me, summary, verdict="blocked"):
-    _, problems = _spawn_end(a, me, verdict, summary, "report", detached=True)
+    _, problems = _spawn_report_end(a, me, verdict, summary)
     for problem in problems:
         print(problem, file=sys.stderr)
     return CANNOT_TELL if problems else OK
@@ -7471,8 +7483,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # The PR may have moved since the launch. `head` stays the launch pin,
                 # and a verdict settles a lost review only at the head that was read.
                 _spawn_record_landing(a.root, me, a.head, field="reviewed_head")
-            rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
-                                       detached=True, statement=said)
+            rec, problems = _spawn_report_end(a, me, a.verdict, summary, statement=said)
             if problem:
                 problems = [problem, *problems]
             for p in problems:
@@ -12736,6 +12747,25 @@ def _eph_refused():
     return Refused
 
 
+def _record_job_scope(a, card, panes, session) -> None:
+    """Name the job's own scope in its ledger while only the pane is in it.
+
+    Teardown stops what the job left running there. A miss never refuses a
+    launch: that job's leftovers are then not touched, and its record says why."""
+    from . import ephemeral as eph, job_scope
+    if not eph.is_ephemeral_name(card.name) or sys.platform == "darwin":
+        return
+    try:
+        entry = job_scope.observe(panes.pane_pid(session))
+    except (AttributeError, OSError, RuntimeError, ValueError) as error:
+        entry = {"scope": None, "reason": type(error).__name__}
+    # Reopening a lock already held by the launcher waits on our own descriptor.
+    with contextlib.nullcontext() if eph.lock_held(a.root) else eph.lock(a.root):
+        if job := eph.read(a.root, card.name):
+            job["process_scope"] = entry
+            eph.write(a.root, job)
+
+
 def _weigh_job(a, card, panes, session) -> None:
     """[ephemeral] cpu_weight on a job's scope. A miss is reported, never fatal."""
     from . import ephemeral as eph, panemem
@@ -13105,6 +13135,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             return _launch_refused(a, f"offload preparation failed: {exc}")
     if (refused := _verify_job_memory(a, card, panes, session)) != OK:
         return refused
+    _record_job_scope(a, card, panes, session)
     _weigh_job(a, card, panes, session)
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)

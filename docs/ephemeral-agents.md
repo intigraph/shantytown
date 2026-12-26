@@ -1174,7 +1174,7 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
       ─► result: ledger + item comment + stop event (and live wake) to the spawner, else the item assignee, else the administrator
             (a review/merge/triage result stops at ledger + item comment unless it needs a lead's decision)
       ─► item status: closed, in review or given back, claim released (task jobs)
-      ─► teardown: card removed, tmux session killed, worktree removed iff unchanged
+      ─► teardown: card removed, tmux session killed, left-over processes stopped, worktree removed iff unchanged
 ```
 
 A worktree is also kept while any process of the executor's own user has its
@@ -1185,6 +1185,49 @@ read, the answer is unknown and the tree stays. A crew tool (python, git,
 codex, claude, node, cargo, rustc, sd, st) whose directory or files cannot be
 read also keeps the tree. Before this, every macOS worktree read "process state
 unknown" and none was ever removed.
+
+Killing the session signals the pane's process group. A command an agent's tool
+shell started runs in a session of its own and outlives that, so teardown also
+stops what is left in the job's systemd scope, before it removes the worktree.
+The launch records that scope in `process_scope` while the pane is the only thing
+in it. Once the job has a stored result, teardown sends TERM to every process
+still in that scope except a running report (below) and, after five seconds, KILL.
+The recorded scope is the only selector: never a process name, a directory or an
+environment. Each pass appends a receipt to `scope_stops`, with the pid, executable
+basename (or `?` if unreadable) and last signal of each process it stopped.
+The receipt excludes arguments and environment variables. Each pass reports
+one of these results:
+
+| `result` | Meaning |
+|---|---|
+| `nothing left` | the scope was empty or already gone |
+| `stopped` | the listed processes were stopped and the scope read back empty, except for a report named in `reporter` |
+| `still running` | the pids in `left` survived KILL, or st may not signal them |
+| `not touched` | no stored result, an attended apply that has not finished, or no usable scope record; `reason` says which |
+| `unknown` | the scope could not be read, or a report runs in it that cannot be recognised; `reason` says which |
+
+A job reports from inside that same scope: after the result is stored, the report
+still writes the evidence, the item comment and the event, and frees the lane and
+the item. It holds a lock (`.reporter-<name>.lock`) until it has returned, and the
+kernel frees that lock if the report is killed. If the lock cannot be established,
+the report is refused before result storage. Teardown waits for it before it
+removes the card, ends the pane or stops anything, for at most 180 seconds after
+the result was stored. `st fleet tend` does not wait: it prints `still reporting`
+and finishes the teardown on a later pass. A report that is still there after the
+180 seconds is left running with its child processes. If separation from the pane
+group is unproven, teardown stays pending until the lock clears. Otherwise the
+remaining processes are stopped
+and the receipt names it in `reporter`. The report is recognised by the lock and by
+its pid together with its start time, never by a name or a pid alone. If a report
+runs but cannot be recognised, teardown is deferred. If child groups keep
+disappearing during enumeration, three incomplete reads yield `unknown` and
+the sweep stops without signalling from a partial list. If the scope cannot
+be read, only a stat confirming its absence counts as gone. Other stat errors
+yield `unknown`.
+
+No result holds up the teardown. Jobs on macOS, and jobs launched before
+`process_scope` existed, have no scope record and are `not touched`. A process
+that must outlive its job needs a scope of its own (`systemd-run --user --scope`).
 
 The job record is the source of truth. It starts at
 `<root>/ephemeral/<name>.json`. During reap, a job marked done can move to
