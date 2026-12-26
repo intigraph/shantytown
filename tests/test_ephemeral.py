@@ -2485,7 +2485,7 @@ def test_an_unreachable_forge_keeps_the_given_slug_and_says_so(store, monkeypatc
 
 def test_review_jobs_are_not_canonicalized_here(store, monkeypatch):
     root, _panes, launched = store
-    monkeypatch.setattr(cli, "_spawn_canonical_repo", lambda repo: pytest.fail("task jobs only"))
+    monkeypatch.setattr(cli, "_spawn_canonical_repo", lambda repo, **_: pytest.fail("task jobs only"))
     _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "claude",
         "--repo", "o/n", "--pr", "3", "-n")
 
@@ -6941,7 +6941,8 @@ def test_spawn_floor_skips_unsafe_and_repairs_legacy(store, tmp_path, monkeypatc
         def foreign_stat(fd):
             meta = original(fd)
             if meta.st_ino == inode:
-                return types.SimpleNamespace(st_mode=meta.st_mode, st_nlink=1, st_uid=os.geteuid() + 1)
+                fields = {key: getattr(meta, key) for key in dir(meta) if key.startswith("st_")}
+                return types.SimpleNamespace(**fields | dict(st_nlink=1, st_uid=os.geteuid() + 1))
             return meta
         monkeypatch.setattr(os, "fstat", foreign_stat)
     elif unsafe == "denied":
