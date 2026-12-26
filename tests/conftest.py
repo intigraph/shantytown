@@ -482,7 +482,7 @@ def _private_runtime_parent(value, short_root="/tmp"):
     if value:
         return _runtime_parent(value), False
     root = os.path.realpath(short_root)
-    return _runtime_parent(tempfile.mkdtemp(prefix="stxdg", dir=root)), True
+    return _runtime_parent(tempfile.mkdtemp(prefix="stx", dir=root)), True
 
 
 @pytest.fixture(scope="session")
@@ -495,7 +495,14 @@ def _xdg_runtime_base():
     """
     import os, shutil, tempfile
     parent, owned = _private_runtime_parent(os.environ.get("XDG_RUNTIME_DIR"))
-    base = Path(tempfile.mkdtemp(prefix="stx", dir=parent))
+    if owned:
+        # The parent is already private to this session, so a second random
+        # level only costs bytes: with it, codex control sockets under
+        # /private/tmp reached 105-107 bytes and the harness refused them.
+        base = parent / "s"
+        base.mkdir(mode=0o700)
+    else:
+        base = Path(tempfile.mkdtemp(prefix="stx", dir=parent))
     try:
         yield base
     finally:

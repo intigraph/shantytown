@@ -29,8 +29,10 @@ def test_the_default_fallback_root_is_short_enough_for_sockets():
     parent, owned = _private_runtime_parent("")
     try:
         assert owned is True
-        # The fixtures nest a few short levels and a socket name below this.
-        assert len(str(parent)) < 40, parent
+        # Per-test dirs (s/rN) and codex's 66-byte control socket suffix for a
+        # five-letter card go below this; macOS refuses a path over 103 bytes.
+        sock = f"{parent}/s/r999/shantytown/codex/ellie/app-server-control/app-server-control.sock"
+        assert len(sock) <= 103, sock
     finally:
         parent.rmdir()
 
