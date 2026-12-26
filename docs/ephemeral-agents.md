@@ -4907,7 +4907,8 @@ Set `scratch_jobs` to a positive integer for a concurrent trial or `"all"`.
 An empty parent or a count of zero or `""` disables placement. Launching and
 ending jobs count until teardown. `scratch_min_free_gb` sets the minimum free
 space in GiB at launch. Even at zero a full disk falls back to the default.
-The job record gives the selected `scratch_tmpdir`. A full allocation, unsafe
+Disabled placement adds no scratch fields to the job record. When enabled,
+the record gives the selected `scratch_tmpdir`. A full allocation, unsafe
 path or creation failure also logs and records `scratch_fallback`.
 
 Only the private job subdirectory becomes an additional writable root.
@@ -4915,6 +4916,9 @@ Queued tasks use the same placement policy when the pool admits them.
 Launch checks the sandbox arguments against the job record. If the record
 write fails, the controller rolls back only the empty directory it created.
 Teardown checks its recorded device and inode, owner and mode before removal.
+It leaves the whole directory untouched if it cannot read the Linux mount
+table or finds a mount at or below the job directory, including a bind mount.
+It stops if an opened directory is on a different device.
 It can restore owner write access on read-only cache directories without
 following symlinks. The record reports `removed` after verifying absence,
 `none` for an already absent directory, or `kept` with the reason.

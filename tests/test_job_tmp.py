@@ -1,6 +1,9 @@
 """Alternate Codex temporary space is opt-in and bounded by live reservations."""
 import json
 import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,7 +24,9 @@ def reserve(root, parent="", jobs=0, minimum=0, name="eph-task-aaaaaa"):
 def test_disabled(tmp_path, parent, jobs):
     rec = reserve(tmp_path, tmp_path if parent else "", jobs)
     assert eph.codex_job_tool_env(rec)["TMPDIR"] == str(eph.job_tmpdir(rec))
-    assert "scratch_fallback" not in rec
+    name = "eph-task-aaaaaa"
+    original = dict(name=name, job="task", harness="codex", workspace=str(tmp_path / name), state=eph.LAUNCHING)
+    assert eph.read(tmp_path, name) == rec == original
 
 
 @pytest.mark.parametrize("bad", ["link", "mode", "missing", "space", "owner", "collision"])
@@ -215,3 +220,121 @@ def test_failed_persistence_only_reverses_own_empty_reservation(tmp_path, monkey
         assert (path / "keep").exists()
     assert not any(rec.get("scratch_identity") for rec in eph.live(tmp_path))
     assert reserve(tmp_path, parent, 1, name="eph-task-bbbbbb")["scratch_identity"]
+
+
+@pytest.mark.parametrize("event", ["interrupt", "open", "populated"])
+def test_failed_open_rolls_back(tmp_path, monkeypatch, capsys, event):
+    parent = tmp_path / "disk"
+    parent.mkdir(mode=0o700)
+    real_open, real_lstat = os.open, os.lstat
+
+    def fail(name, *args, **kwargs):
+        if str(name).startswith("stj-"):
+            if event == "interrupt":
+                raise KeyboardInterrupt
+            if event == "populated":
+                (parent / name / "keep").touch()
+            raise OSError("open failed")
+        return real_open(name, *args, **kwargs)
+
+    def missing_stat(name, *args, **kwargs):
+        if str(name).startswith("stj-"):
+            raise OSError("lstat failed")
+        return real_lstat(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", fail)
+        patch.setattr(os, "lstat", missing_stat)
+        if event == "interrupt":
+            with pytest.raises(KeyboardInterrupt):
+                reserve(tmp_path, parent, 1)
+        else:
+            assert "scratch_fallback" in reserve(tmp_path, parent, 1)
+    if event == "populated":
+        path, = parent.iterdir()
+        assert (path / "keep").exists() and str(path) in capsys.readouterr().err
+    else:
+        assert not list(parent.iterdir())
+
+
+@pytest.mark.parametrize("kind", ["root", "nested", "missing", "malformed", "sibling"])
+def test_mount_preflight(tmp_path, monkeypatch, kind):
+    rec = reserve(tmp_path, tmp_path, "all")
+    path = Path(rec["scratch_tmpdir"])
+    cache = path / "cache with space"
+    cache.mkdir()
+    (cache / "keep").touch()
+    (path / "sibling").touch()
+    cache.chmod(0o555)
+    table = tmp_path / "mountinfo"
+    if kind != "missing":
+        mount = {"root": path, "sibling": Path(str(path) + "-other")}.get(kind, cache)
+        escaped = str(mount).replace(" ", r"\040")
+        table.write_text("broken\n" if kind == "malformed" else
+                         f"42 1 8:1 /source {escaped} rw - ext4 /dev/test rw\n")
+    monkeypatch.setattr(job_tmp, "_MOUNTINFO", table, raising=False)
+    try:
+        result = job_tmp.remove(rec)
+        if kind == "sibling":
+            assert result == "removed"
+            return
+        assert result.startswith("kept")
+        if kind in ("root", "nested"):
+            assert result == "kept (mount inside)"
+        assert (path / "sibling").exists() and (cache / "keep").exists()
+        assert cache.stat().st_mode & 0o777 == 0o555
+    finally:
+        if cache.exists():
+            cache.chmod(0o700)
+
+
+@pytest.mark.parametrize("event", ["device", "fd_limit"])
+def test_deep_tree_guard(tmp_path, monkeypatch, event):
+    rec = reserve(tmp_path, tmp_path, "all")
+    path = Path(rec["scratch_tmpdir"])
+    deep = path.joinpath(*(["d"] * 60))
+    deep.mkdir(parents=True)
+    (deep / "keep").touch()
+    inode = deep.stat().st_ino
+    real = os.fstat
+
+    def inspect(fd):
+        info = real(fd)
+        if info.st_ino != inode:
+            return info
+        if event == "fd_limit":
+            raise OSError(24, "Too many open files")
+        fields = list(info)
+        fields[2] += 1
+        return os.stat_result(fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", inspect)
+        result = job_tmp.remove(rec)
+    assert result.startswith("kept") and (deep / "keep").exists()
+    assert job_tmp.remove(rec) == "removed"
+
+
+@pytest.mark.skipif(not shutil.which("unshare") or not shutil.which("mount"), reason="needs Linux mount tools")
+def test_real_bind_mount(tmp_path):
+    rec = reserve(tmp_path, tmp_path, "all")
+    target = Path(rec["scratch_tmpdir"]) / "mount"
+    target.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").touch()
+    probe = """
+import json, subprocess, sys
+from shantytown import job_tmp
+if subprocess.run(["mount", "--bind", sys.argv[1], sys.argv[2]]).returncode:
+    sys.exit(77)
+print(job_tmp.remove(json.loads(sys.argv[3])))
+"""
+    run = subprocess.run(["unshare", "--user", "--map-current-user", "--mount", "--keep-caps",
+                          sys.executable, "-c", probe, outside, target, json.dumps(rec)],
+                         text=True, capture_output=True)
+    if run.returncode == 77 or run.stderr.startswith("unshare:"):
+        pytest.skip(run.stderr)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == "kept (mount inside)"
+    assert (outside / "keep").exists()

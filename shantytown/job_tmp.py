@@ -35,28 +35,17 @@ def _identity(fd, name):
     return [info.st_dev, info.st_ino]
 
 
-def _rollback(fd, name, identity):
-    # A failed launch never owns a replacement or a nonempty directory.
-    try:
-        current = os.lstat(name, dir_fd=fd)
-        if [current.st_dev, current.st_ino] != identity:
-            raise ValueError("scratch directory replaced")
-        os.rmdir(name, dir_fd=fd)
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError) as error:
-        print(f"scratch rollback kept {name}: {error}", file=sys.stderr)
-
-
 def reserve(root, rec, policy):
     """Choose and persist placement under the caller's admission lock."""
+    if not policy.scratch_parent or not policy.scratch_jobs:
+        eph.write(root, rec)
+        return
     short = eph.job_tmpdir(rec)
     rec["scratch_tmpdir"] = str(short)
     rollback = None
     with ExitStack() as stack:
         try:
-            if policy.scratch_parent and policy.scratch_jobs:
-                rollback = _place(root, rec, policy, short, stack)
+            rollback = _place(root, rec, policy, short, stack)
         except (OSError, ValueError, RuntimeError) as error:
             stack.close()
             rec["scratch_fallback"] = str(error)
@@ -92,32 +81,67 @@ def _place(root, rec, policy, short, stack):
     space = os.fstatvfs(fd)
     if space.f_bavail * space.f_frsize < max(1, policy.scratch_min_free_gb * 2**30):
         raise ValueError("insufficient free space")
-    # A collision may contain another job's files. Never adopt it for cleanup.
-    os.mkdir(short.name, 0o700, dir_fd=fd)
-    # Pin the inode independently of the path check so even a failed
-    # validation can unwind without adopting a replacement.
-    try:
-        leaf = os.open(short.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-        stack.callback(os.close, leaf)
-        created = os.fstat(leaf)
-    except OSError:
-        created = os.lstat(short.name, dir_fd=fd)
-        _rollback(fd, short.name, [created.st_dev, created.st_ino])
-        raise
-    identity = [created.st_dev, created.st_ino]
+    made = False
+    identity = None
+
+    def undo():
+        # Never adopt a collision. Before the first successful stat, rmdir
+        # alone can unwind an empty leaf without traversing it.
+        if not made:
+            return
+        try:
+            if identity is not None:
+                current = os.stat(short.name, dir_fd=fd, follow_symlinks=False)
+                if [current.st_dev, current.st_ino] != identity:
+                    raise ValueError("scratch directory replaced")
+            os.rmdir(short.name, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as error:
+            print(f"scratch rollback kept {parent / short.name}: {error}", file=sys.stderr)
+
+    handles = stack.enter_context(ExitStack())
     rollback = stack.enter_context(ExitStack())
-    rollback.callback(_rollback, fd, short.name, identity)
-    if _identity(fd, short.name) != identity:
+    rollback.callback(undo)
+    os.mkdir(short.name, 0o700, dir_fd=fd)
+    made = True
+    identity = _identity(fd, short.name)
+    leaf = os.open(short.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    handles.callback(os.close, leaf)
+    created = os.fstat(leaf)
+    if [created.st_dev, created.st_ino] != identity:
         raise ValueError("scratch directory replaced")
     rec["scratch_identity"] = identity
     rec["scratch_tmpdir"] = str(parent / short.name)
     return rollback
 
 
-def _empty(fd):
+_MOUNTINFO = Path("/proc/self/mountinfo")
+
+
+def _has_mount(path):
+    # Bind mounts can share the leaf's device. Inspect the whole subtree
+    # before changing even a sibling of the mount point.
+    lines = _MOUNTINFO.read_bytes().splitlines()
+    if not lines:
+        raise ValueError("empty mountinfo")
+    for line in lines:
+        left, sep, _ = line.partition(b" - ")
+        fields = left.split(b" ")
+        if not sep or len(fields) < 6 or not fields[4].startswith(b"/"):
+            raise ValueError("invalid mountinfo")
+        mount = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), fields[4])
+        if Path(os.fsdecode(mount)).is_relative_to(path):
+            return True
+    return False
+
+
+def _empty(fd, device):
     # Module caches contain 0555 directories. Change only an open, owned
     # directory, never a file (possibly hard-linked) or a symlink target.
     info = os.fstat(fd)
+    if info.st_dev != device:
+        raise ValueError("scratch device changed")
     if info.st_uid == os.getuid() and not info.st_mode & stat.S_IWUSR:
         os.fchmod(fd, stat.S_IMODE(info.st_mode) | stat.S_IWUSR)
     for name in os.listdir(fd):
@@ -125,7 +149,7 @@ def _empty(fd):
             if stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):
                 child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 try:
-                    _empty(child)
+                    _empty(child, device)
                 finally:
                     os.close(child)
                 os.rmdir(name, dir_fd=fd)
@@ -143,6 +167,8 @@ def remove(rec):
         with _parent(path.parent) as fd:
             if path.name != eph.job_tmpdir(rec).name:
                 raise ValueError("unexpected scratch name")
+            if _has_mount(path):
+                return "kept (mount inside)"
             try:
                 leaf = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             except FileNotFoundError:
@@ -152,7 +178,7 @@ def remove(rec):
                 _private(info)
                 if [info.st_dev, info.st_ino] != rec["scratch_identity"]:
                     raise ValueError("scratch directory replaced")
-                _empty(leaf)
+                _empty(leaf, info.st_dev)
                 if _identity(fd, path.name) != rec["scratch_identity"]:
                     raise ValueError("scratch directory replaced")
                 os.rmdir(path.name, dir_fd=fd)
