@@ -323,7 +323,9 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
     result and to save the attempt times: every decision, rescue push, fetch,
     stash bundle and removal runs outside it (2026-12-12: holding it across the
     whole pass queued spawns behind the reap)."""
-    from . import ephemeral as eph
+    from . import ephemeral as eph, job_caller
+    if not dry_run and (why := job_caller.refusal(root, "clean up job worktrees")):
+        return ['job worktrees: refused: ' + why]
     now = time.time() if now is None else now
     clock = time.monotonic if clock is None else clock
     interval_s = eph.SWEEP_INTERVAL_S if interval_s is None else interval_s

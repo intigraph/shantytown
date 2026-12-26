@@ -81,7 +81,7 @@ st agent                      one agent
   spawn --run-apply  # inside an apply job only: its one recorded request, once
   spawn --clear-apply NAME --reason TEXT  # allow applies again on the group NAME left with an unknown outcome
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
-        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold] [--allow-root REASON]
+        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold [--hold-kind KIND --hold-reason SENTENCE --hold-until END]] [--allow-root REASON]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead
                               (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
@@ -98,9 +98,11 @@ st agent                      one agent
                               time may launch below [ephemeral] disk_floor_gb (docs/ephemeral-agents.md).
                               --list and --pool status say when this host gives jobs root, or that
                               it is UNKNOWN (`sudo -n true`, run by st at a launch, kept for a day).
+                              A job whose harness settings differ at --report from what st wrote
+                              ends failed, its item unfinished, the changed files named on it.
                               A task job REFUSES without --repo OWNER/NAME (also when
                               only --checkout is given): it would get no source worktree, and
-                              nothing is queued or launched. --list (lost starts first) · --stop NAME|TICKET · --retry NAME
+                              nothing is queued or launched. --list (lost starts first) · --list --stranded [--json] · --stop NAME|TICKET · --retry NAME
                               · --startup-failures (unverified Codex launches, once each)
                               · --report (by the agent) · --reap (tend) · --drain
                               · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)
@@ -194,6 +196,7 @@ st repo                       a shared project repo
   push <repo> [agent] --branch <destination>  push wt/<agent> to EVERY remote; requires explicit destination
   context <query>             what code should I be looking at? (bobbin)
   pr <owner/repo> --bead <id>  advisory overlap inventory; --create opens ready unless --draft
+  pr <owner/repo> --renew-hold N [--forge github|forgejo] [--dry-run]  explain a held PR
 st ops                        the installation
   hygiene [paths ...] [--roots] [--json]  inspect repository coverage and unpushed work
   doctor [--install]          what's installed, stale, missing (out-of-box)
@@ -217,13 +220,11 @@ class (the refusal text with its numbers collapsed, so a count or a time in it
 does not notify on every drain); an expired refusal is not offered again. A failure whose only failed
 steps are PR-metadata steps (`Conventional squash title`) that the PR's
 current title now passes is settled `title-fixed-awaiting-event`: no job is
-rerun (a rerun replays the old title) and none is recruited. No lead is
-notified: the next edited/synchronize event re-runs CI, and nothing needs a
-decision. A title that still fails gets the usual
-repair. Every drain re-reads that head's latest runs: the title step runs
-first, so the tests behind it never ran, and a later run that fails outside
-metadata steps (or a title that fails again) reopens the event and recruits
-the usual repair once. A recheck the reads cannot prove leaves the settlement
+rerun (a rerun replays the old title) and none is recruited. The next edit or synchronization reruns the separate
+`pr-title` check. A title that still fails gets the usual repair. Every drain
+reads the latest runs for that head. The suite runs independently, so a
+failure outside the metadata steps (or a title that fails again) reopens
+the event and recruits the usual repair once. A recheck the reads cannot prove leaves the settlement
 standing and the drain reports UNKNOWN. A new head or changed failing set is eligible again. Old `ci-red` triage events in the stream
 cannot override the current check state. Age and conflict triage keep their
 separate discovery rules.
@@ -1205,6 +1206,21 @@ Review and task jobs use controller-bound
 `SHANTY_FORGEJO_URL`. Forgejo `ci-run` and `ci-log` reads bind run/task
 identities through repository-scoped head-SHA lookup, bounded task pagination and
 fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
+On GitHub and Forgejo, attended reviewers can run
+`st agent spawn --read pr-delta --read-id OLD_SHA..NEW_SHA` with two full
+commit IDs. The controller returns a file list, incoming main commits, merge
+resolutions and the full two-tree patch within the 4 MiB diff limit. NEW must
+be the current pinned head or a head verified by an earlier review of this PR.
+OLD must be its ancestor or an earlier verified head, even after a force push.
+If main already contains NEW, the comparison returns UNKNOWN because the
+current history cannot distinguish incoming commits from repairs. The controller
+escapes control characters except tabs and newlines and limits missing-object
+fetches to 64 MiB per file within the 60-second comparison deadline.
+Run `st agent spawn --read pr-status` on each review to record the pinned head
+for later comparisons. A red `hold-gate` while the PR carries `hold` and
+checks still running do not by themselves block a review verdict. Merge
+requirements still apply.
+
 Forgejo landing is synchronous through the installed native `pr-risk.py merge
 --forge forgejo --expected-head` helper after a successful, nonempty combined
 status. Shantytown runs the helper with its Python interpreter, so a

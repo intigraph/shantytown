@@ -20,6 +20,7 @@ def board(store, monkeypatch):
 
 def test_itemless_release_red_mints_and_replays_to_spawn(store, board, tmp_path, monkeypatch, capsys):
     root, _, launched = store
+    monkeypatch.setenv('SHANTY_MAIN_RED_PARENT', 'ex-epic')
     path = _write(tmp_path / 'red.jsonl', _main_red(item=None))
     real = cli._cmd_spawn
     monkeypatch.setattr(cli, '_cmd_spawn', lambda a: real(a) if a.drain_events else cli.CANNOT_TELL)
@@ -27,7 +28,7 @@ def test_itemless_release_red_mints_and_replays_to_spawn(store, board, tmp_path,
     row, = list(board.root.glob('*.json'))
     value = json.loads(row.read_text())
     assert value['title'] == 'main red: o/n@aaaaaaa failing Tests'
-    assert value['parent'] == 'aegis-dja' and not value.get('assignee')
+    assert value['parent'] == 'ex-epic' and not value.get('assignee')
     body = json.loads(value['description'].split('\nidempotency-key:')[0])
     assert set(body) == {'repo', 'branch', 'head', 'failing', 'red_at', 'observed_at', 'event_id'}
     monkeypatch.setattr(cli, '_cmd_spawn', real)
@@ -190,3 +191,22 @@ def test_stale_itemless_red_mints_nothing(store, board, tmp_path, monkeypatch, c
     assert 'no mint' in capsys.readouterr().out
     assert not board.root.exists() and not launched
     assert not pe.ledger_path(root).with_name('main-red-mints.json').exists()
+
+
+def test_unconfigured_parent_mints_without_one(store, board, tmp_path, monkeypatch):
+    # A shipped parent id named one deployment's epic on every stranger's board.
+    root, _, _ = store
+    monkeypatch.delenv('SHANTY_MAIN_RED_PARENT', raising=False)
+    ev = pe.parse(json.dumps(_main_red(item=None)))
+    item, disposition = mint.mint(root, ev, board, 1764475200.0)
+    assert disposition == 'minted'
+    assert 'parent' not in json.loads(board._path(item).read_text())
+
+
+def test_deployment_file_parent_beats_environment(store, board, monkeypatch):
+    root, _, _ = store
+    monkeypatch.setenv('SHANTY_MAIN_RED_PARENT', 'ex-env')
+    (root / 'shantytown.toml').write_text('[env]\nSHANTY_MAIN_RED_PARENT = "ex-file"\n')
+    ev = pe.parse(json.dumps(_main_red(item=None)))
+    item, _ = mint.mint(root, ev, board, 1764475200.0)
+    assert json.loads(board._path(item).read_text())['parent'] == 'ex-file'

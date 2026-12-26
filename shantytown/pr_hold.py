@@ -11,6 +11,7 @@ file on the repository's own list (LIST). It trusts only the forge's read-back.
 A held pull request opens as a draft and stays one; a person lifts both.
 Nothing here removes a label.
 """
+from datetime import datetime, timezone
 import os
 import re
 import subprocess
@@ -127,10 +128,15 @@ def _why(error):
 
 
 def ensure(api, repo, number, *, forge="github"):
-    """Add the label if it is missing; refuse unless a fresh read shows it."""
+    """Return the label application interval, or None for an existing label."""
     path = f"repos/{repo}/pulls/{number}"
-    if labelled(api(path)):
-        return
+    info = api(path)
+    if labelled(info):
+        return None
+    if not isinstance(info.get("labels"), list) or not all(
+            isinstance(row, dict) and isinstance(row.get("name"), str) for row in info["labels"]):
+        raise eph.Refused("current labels unreadable")
+    now = datetime.now(timezone.utc)
     failed = ""
     try:
         api(f"repos/{repo}/issues/{number}/labels", {"labels": [_label_value(api, repo, forge)]})
@@ -139,6 +145,7 @@ def ensure(api, repo, number, *, forge="github"):
     if not labelled(api(path)):
         raise eph.Refused(f"{LABEL} label read-back failed"
                           + (f" after the label call failed ({failed})" if failed else ""))
+    return now, datetime.now(timezone.utc)
 
 
 def _state(api, repo, number):
@@ -151,14 +158,17 @@ def _state(api, repo, number):
         return False, None
 
 
-def settle_new(api, repo, number, *, forge, because=""):
+def settle_new(api, repo, number, *, forge, because="", details=None):
     """Label a pull request that st just opened as a draft, and leave it a draft.
 
     Never raises: the pull request exists, so its caller must keep the number
     and report this outcome."""
     why = ""
+    comment = {}
     try:
-        ensure(api, repo, number, forge=forge)
+        from .hold_comment import explain, prepare
+        interval = ensure(api, repo, number, forge=forge)
+        comment = explain(api, repo, number, prepare(details, interval), forge=forge)
     except Exception as error:  # noqa: BLE001 - reported, and the draft stays
         why = _why(error)
     held, is_draft = _state(api, repo, number)
@@ -166,33 +176,44 @@ def settle_new(api, repo, number, *, forge, because=""):
         why = "the label is not on the final read-back"
     if not why and is_draft is not True:
         why = "the draft state is not on the final read-back"
-    return {"set": held, "draft": is_draft, **({"because": because} if because else {}),
+    return {"set": held, "draft": is_draft, **comment, **({"because": because} if because else {}),
             **({"reason": why} if why else {})}
 
 
-def hold_existing(api, repo, number, *, forge="github", **disarm_options):
+def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_options):
     """Label an existing pull request and withdraw any merge already armed.
 
     An armed merge does not look at labels again, so the label alone does not
     stop it. Never raises; for endings that publish nothing."""
+    from .hold_comment import explain, prepare
     try:
-        ensure(api, repo, number, forge=forge)
-        if forge == "github":
+        interval = ensure(api, repo, number, forge=forge)
+    except Exception as error:
+        return {"set": _state(api, repo, number)[0], "reason": _why(error)}
+    held = {}
+    comment = prepare(details, interval)
+    if forge == "github":
+        try:
             from .pr_auto_merge import disarm
             head = (api(f"repos/{repo}/pulls/{number}").get("head") or {}).get("sha")
             state, _ = disarm(repo, number, head, gh=api, reason="merge hold", **disarm_options)
             if state != "unarmed":
-                return {"set": True, "reason": f"auto-merge is {state}, not withdrawn"}
-    except Exception as error:  # noqa: BLE001 - an ending must still record its result
-        return {"set": _state(api, repo, number)[0], "reason": _why(error)}
-    return {"set": True}
+                held["disarm"] = f"auto-merge is {state}, not withdrawn"
+        except Exception as error:
+            held["disarm"] = "auto-merge withdrawal unverified: " + _why(error)
+    held.update(explain(api, repo, number, comment, forge=forge))
+    held["set"], _ = _state(api, repo, number)
+    if not held["set"]:
+        held["reason"] = "the label is not on the final read-back"
+    return held
 
 
 def line(held):
     """One plain clause for the job's result; "" when no hold was asked for."""
     if not held:
         return ""
-    why = f" ({held['reason']})" if held.get("reason") else ""
+    problems = [held[key] for key in ("reason", "disarm", "comment_reason") if held.get(key)]
+    why = f" ({'; '.join(problems)})" if problems else ""
     because = f"; held because {held['because']}" if held.get("because") else ""
     if held.get("set"):
         text = f"{LABEL} label set and read back" + (f"; INCOMPLETE{why}" if why else "")

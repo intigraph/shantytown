@@ -94,6 +94,12 @@ Every CLI command loads `[env]` after resolving its root. These values also reac
 child processes and readers that use the process environment directly. The CLI
 restores the caller's environment on return when invoked as a Python function.
 
+The governor's Pushgateway pushes, and the serial-landing metrics reader, authenticate as
+`ST_GOVERNOR_PUSHGATEWAY_USER` with the password read at push time from the absolute path in
+`ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE`. Neither has a built-in value: without the user the
+governor falls back to userinfo in the gateway URL, if any, and serial-landing admission is
+UNKNOWN (missing reader coordinates) rather than borrowing another install's account.
+
 Optional Desire Path metrics delivery uses the supported
 `DESIRE_PATH_METRICS_PUSHGATEWAY` and `DESIRE_PATH_METRICS_PASSWORD_FILE`
 pair in `[env]` (with the normal ambient fallback). Claude settings and both
@@ -157,7 +163,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_MCP_GUARD` | a command emitted as a PreToolUse hook on matcher `mcp__.*` in every role's settings — the deployment's policy guard for the MCP tool surface, which is otherwise entirely ungoverned (hook matchers match TOOL NAMES, and no edit/Bash matcher covers `mcp__*`). Matchers cannot see arguments, so the guard filters itself. Separate from `SHANTY_BASH_GUARD` because the payload shapes differ — a command string vs a tool name plus an arbitrary argument object. Claude Code contract: exit 2 blocks, else allows. Unset = no hook emitted; shantytown ships no guard and hardcodes no path. | — |
 | `SHANTY_CODEX_MCP_APPROVE` | MCP server names (comma- or space-separated) whose tools a **codex** worker may call without approval — rendered as `mcp_servers.<name>.default_tools_approval_mode = "approve"` in that role's `config.toml`. codex judges an MCP tool from its ANNOTATIONS (`destructive_hint`/`open_world_hint`, both defaulting to TRUE when absent), so a server that ships none has EVERY tool — read or write — judged approval-requiring, which under `approval_policy = never` is a flat refusal. A server named here but absent from the config is skipped, never created, and the key is merged into the existing table so a server definition is never replaced. Unset = nothing emitted. `writes` is deliberately not offered: without annotations it narrows nothing while looking as though it does. | — |
 | `SHANTY_PANEMEM_LOG` | file the launcher appends one line to for every pane memory-ceiling outcome, applied or refused (default `~/.local/log/panemem.log`). The stderr warning goes to whoever ran the launch, which for an interactive `st agent new <agent>` is a pane scrollback that is gone with the pane — so the reason a pane is unbounded was unrecoverable for most cases. This is the record that outlives the pane it describes. | `~/.local/log/panemem.log` |
-| `SHANTY_REMOTE_CONTROL` | whether sessions use Remote Control. Claude adds `--remote-control <agent>` for access through Anthropic's relay. Codex starts its managed standalone app-server and attaches the TUI; if the role's standalone payload is missing, it warns and launches locally until installed. Accepts `true`/`false` (and common boolean spellings); an invalid value refuses launch. See [harnesses](harnesses.md) for the Codex prerequisite and recovery. | Claude: `true`; Codex: `false` |
+| `SHANTY_REMOTE_CONTROL` | whether crew sessions use Remote Control. Ephemeral jobs always run locally. Claude adds `--remote-control <agent>` for access through Anthropic's relay. Codex starts its managed standalone app-server and attaches the TUI; if the role's standalone payload is missing, it warns and launches locally until installed. Accepts `true`/`false` (and common boolean spellings); an invalid value refuses launch. See [harnesses](harnesses.md) for the Codex prerequisite and recovery. | Claude: `true`; Codex: `false` |
 | `SHANTY_CODEX_SESSIONS_ROOT` | Opt-in absolute base for managed Codex session logs only, expanded to `<base>/<agent>/sessions`. Set together with the three admission fields below. The mount is checked before stopping a daemon and checked again during setup; failure refuses launch with no local fallback. Existing session directories or links to another location are preserved and refuse setup: migrate them only through a separately verified stopped-owner cutover. Runtime sockets, config, credentials and other XDG state stay in their existing locations. Unset all four fields preserves legacy durability behavior. | unset |
 | `SHANTY_CODEX_SESSIONS_MOUNT` | Required canonical mount point containing the session root (Linux only; configured use on other platforms refuses). It must be a mounted non-root, non-RAM filesystem. Setup writes relative to its pinned directory descriptor and rejects symlinked/nested-device destination components. | unset |
 | `SHANTY_CODEX_SESSIONS_DEVICE` | Required expected decimal `major:minor` device identity for that mount. Read it from the actual deployment's mounted filesystem; do not copy another host's value. | unset |
@@ -211,6 +217,8 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_QUEUE_REQUESTER` | The declared operator whose explicit "now" quote permits Now promotion. No name is embedded in the library. Absence refuses promotion; unreadable configuration refuses rather than falling back. | unset (UNKNOWN) |
 | `SHANTY_BACKLOG_PICKUP` | `1` enables graph-ranked worker pickup after the current anchor ends. Requires the reviewed `seeds_work_rank_v2` stored query and the matching installed v2 consumer; there is no v1 fallback. Unknown query/revision/admission or active background custody prevents pickup. See [pickup gates](cli-dispatch.md#graph-ranked-pickup-after-an-anchor-ends). | unset (off) |
 | `SHANTY_BOARD_METRICS_QUERY` | Named query used by the fleet-owner ranking advisory for reconciled P0 created/closed counts across seven UTC calendar dates. Failed or incomplete coverage is UNKNOWN. | `seeds_board_metrics_v1` |
+| `SHANTY_METRICS_PREFIX` | the first word of every Prometheus series st writes (quiet-time, gaming and ephemeral storage textfiles). Alert rules and dashboards are keyed on series names, so a deployment that already alerts on them declares its existing prefix. A value that is not a valid metric-name start falls back to the default. Falling back, unset or invalid, is said once per process on stderr by the commands that write those textfiles, and as the `metrics prefix` row of `st ops doctor --deploy` (INCOMPLETE only when a declared value is unusable). | `shantytown` |
+| `SHANTY_FOREIGN_UNITS` | systemd user units of another launcher that supervises the same crew, whitespace- or comma-separated. `st fleet tend --install` refuses while one is active or enabled (masked units are ignored), and `--status` warns about it. | unset (no known competitor) |
 | `SHANTY_ONTO_CREW_CLASS` | the class local-name your graph uses for a crew member, resolved under `SHANTY_ONTO_NS`. Point st at your own vocabulary instead of adopting ours. | `CrewMember` |
 | `SHANTY_ONTO_REPORTS_PRED` | the predicate local-name for the supervisor edge. | `reports_to` |
 | `SHANTY_ONTO_STATUS_PRED` | the predicate local-name marking a non-live crew member (its ABSENCE means active, so a forgotten mark leaves a retiree visible rather than hiding a live agent). | `crewStatus` |
@@ -231,6 +239,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
 | `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend <forge-backend>` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
 | `SHANTY_LANDING_AUTHOR` | `st agent spawn --drain-events`: the st agent name a Forgejo `ci-green` merge event is classified and landed as through `pr-risk.py` | unset (ci-green landings stay pending) |
+| `SHANTY_METRICS_PREFIX` | the first word of the stranded start ticket gauges (`PREFIX_eph_stranded_tickets{host}` and its companions, see [stranded start tickets](ephemeral-agents.md#stranded-start-tickets)). Alert rules are keyed on the series name, so a deployment that alerts under another prefix declares it in `[env]`. A value that is not a valid metric name falls back. | `st` |
 | `SHANTY_FORGE_LOG_READER` | Controller executable for bound Forgejo CI task logs; absolute path, argv described below | undeclared (logs refused) |
 | `SHANTY_CI_RED_NOTIFY` | Deliver durable CI-red notices after PR-event admission | off |
 | `SHANTY_VERDICT_APPROVAL_SUPERSEDES` | Merge-gate verdicts: a trusted non-author APPROVE recorded after another reviewer's REQUEST CHANGES on the same head supersedes it (a tie keeps the veto). `0`/`off`/`false`/`no` restores "any reviewer's veto blocks" for rollback. | on |
@@ -741,6 +750,16 @@ its identity, including completed and unreadable records, until retention remove
 it. Allocation and the ledger write share the existing spawn admission lock.
 The full `eph-<job>-<name>` identity remains in panes, inbox senders and comments.
 Explicit controller-bound identities retain their assigned names.
+
+#### Job notifications
+
+Under `[ephemeral]`, `legacy_job_wakes = false` keeps successful queued starts
+quiet and counts confirmed live result delivery at the next stop.
+Set it to `true` to restore start messages and stop reminders after live delivery.
+`paused_agents = []` lists agents whose job results should wait for their
+next stop even when their pane is available. Failed jobs and dropped tickets
+go to their supervisor. This list is independent of automatic feed holds.
+See [job notifications](ephemeral-agents.md#the-spawn-queue).
 
 #### Plain names
 

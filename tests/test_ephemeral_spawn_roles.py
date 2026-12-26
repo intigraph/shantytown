@@ -263,7 +263,7 @@ def _notify(tmp_path, job, verdict, role, up):
 @pytest.mark.parametrize("job,verdict", [("task", "done"), ("review", "approve"),
     ("triage", "done"), ("triage", "failed"), ("apply", "done")])
 def test_the_result_goes_to_the_worker_that_queued_the_job(tmp_path, job, verdict):
-    assert _notify(tmp_path, job, verdict, "worker", {"wkr"}) == ([1, 0], ["wkr"])
+    assert _notify(tmp_path, job, verdict, "worker", {"wkr"}) == ([0, 0], ["wkr"])
 
 
 def test_a_lead_or_a_stopped_worker_keeps_the_old_review_route(tmp_path):
