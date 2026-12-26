@@ -8120,47 +8120,181 @@ print(json.dumps([eph.read(root, sys.argv[2]), eph.tickets(root)]))
     assert json.loads(restored) == snapshot
 
 
-def test_bound_haul_pool_rank(running_haul, monkeypatch):
-    from shantytown import feed_check
+@pytest.fixture
+def haul_pool(running_haul, monkeypatch):
+    """A codex haul in a one-slot pool, between its first member and it-b (P1)."""
+    from dataclasses import replace
+    from shantytown import bound_haul, feed_check
     root, rec, tracker = running_haul
     cfg, _ = cli.config.load_or_default(root)
-    rows = [dict(id="it-urgent", priority=0, labels=["repo:o/n"], title="Fix"),
-            dict(id="it-b", priority=0, labels=["repo:o/n"], title="Held")]
-    reader = types.SimpleNamespace(recruitment_ready=lambda: types.SimpleNamespace(exact=lambda: rows))
+    pool = types.SimpleNamespace(root=root, rec=rec, tracker=tracker, cfg=cfg, rows=[], states={})
+    reader = types.SimpleNamespace(
+        recruitment_ready=lambda: types.SimpleNamespace(exact=lambda: pool.rows))
     monkeypatch.setattr(feed_check, "backend_adapter", lambda *_: reader)
     tracker.directive_rows = lambda rows: rows
     monkeypatch.setattr(cli, "_recruit_forge_reader", lambda *_: (lambda _: "github", lambda _: []))
     monkeypatch.setattr(cli, "_recruit_forge_token", lambda *_: False)
     monkeypatch.setattr(cli, "_spawn_admits", lambda *_: lambda harness: True)
-
-    def check():
-        return cli._haul_challenger(types.SimpleNamespace(root=root), cfg, cfg.ephemeral,
-                                    tracker, rec, {"id": "it-b"})
-
-    from dataclasses import replace
-    from shantytown import bound_haul
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, item: pool.states.get(item, "open"))
     group = rec["bound_haul"]
     group["members"][0]["outcome"] = "done"
+
+    def configure(**fields):
+        pool.cfg = replace(pool.cfg, ephemeral=replace(pool.cfg.ephemeral, **fields))
+
+    def check():
+        return cli._haul_challenger(types.SimpleNamespace(root=root), pool.cfg, pool.cfg.ephemeral,
+                                    tracker, rec, {"id": "it-b"})
 
     def report():
         group.pop("handoff", None)
         return bound_haul.boundary(root, rec, group["members"][0], lambda *_: check())[0]
 
+    def queue(*priorities, job="task", harness="claude", **fields):
+        """Queue one ticket per priority, named it-q0, it-q1, ... in queue order."""
+        start = len(eph.tickets(root))
+        with eph.lock(root):
+            for n, level in enumerate(priorities, start):
+                ticket = eph.ticket_for(eph.Request(job=job, item=f"it-q{n}"), harness=harness,
+                                        priority=level, requester="boss", now=time.time(),
+                                        token=lambda n=n: f"{n:012x}")
+                eph.enqueue(root, dict(ticket, **fields))
+
+    pool.configure, pool.check, pool.report, pool.queue = configure, check, report, queue
+    return pool
+
+
+@pytest.mark.parametrize("lower", [0, 149])
+def test_bound_haul_yields_to_a_higher_ticket_in_a_full_pool(haul_pool, lower):
+    haul_pool.queue(*[2] * lower, 0)
+    message = haul_pool.report()
+    assert f"rank=it-q{lower} " in message and "stop (yield)" in message
+
+
+def test_bound_haul_member_report_yields_to_a_queued_ticket(haul_pool, capsys):
+    """The whole path, with the real pool policy and ranking."""
+    root, rec = haul_pool.root, haul_pool.rec
+    haul_pool.queue(*[3] * 20, 0)
+    assert _st(root, "--report", "--member", "it-a", "--begin-member") == cli.OK
+    assert _st(root, "--report", "--member", "it-a", "--verdict", "failed",
+               "--summary", "red -> red") == cli.OK
+    assert "rank=it-q20 " in capsys.readouterr().out
+    assert eph.read(root, rec["name"])["result"]["verdict"] == "yielded"
+
+
+@pytest.mark.parametrize("queued", [1, 150])
+@pytest.mark.parametrize("level", [1, 2, None])
+def test_bound_haul_keeps_going_for_equal_or_lower_tickets(haul_pool, queued, level):
+    haul_pool.queue(*[level] * queued)
+    message = haul_pool.report()
+    assert "rank=clear" in message and "continue" in message
+
+
+def test_bound_haul_continues_when_the_higher_ticket_has_a_free_slot(haul_pool):
+    haul_pool.configure(max_agents=2)
+    haul_pool.queue(*[2] * 150, 0)
+    message = haul_pool.report()
+    assert "rank=it-q150 free slot" in message and "continue" in message
+
+
+@pytest.mark.parametrize("caps", [
+    dict(max_agents_by_harness={"claude": 1}), dict(limits={"review": {"max_concurrent": 1}})])
+def test_bound_haul_continues_when_a_cap_blocks_the_higher_ticket(haul_pool, caps):
+    # Another job fills the ticket's own cap. This haul's slot would not help it.
+    haul_pool.configure(max_agents=2)
+    _rec(haul_pool.root, job="review", item="it-other", repo="o/n", pr=7, harness="claude")
+    haul_pool.queue(0, job="review")
+    assert "stop (yield)" in haul_pool.report()
+    haul_pool.configure(**caps)
+    message = haul_pool.report()
+    assert "rank=clear" in message and "continue" in message
+
+
+def test_bound_haul_yields_its_harness_cap_while_the_pool_has_room(haul_pool):
+    haul_pool.configure(max_agents=5, max_agents_by_harness={"codex": 1})
+    haul_pool.queue(0, harness="codex")
+    assert "stop (yield)" in haul_pool.report()
+
+
+@pytest.mark.parametrize("state", ["paused", "draining"])
+def test_bound_haul_continues_while_the_pool_launches_nothing(haul_pool, state):
+    haul_pool.queue(0)
+    eph.set_pool(haul_pool.root, actor="boss", now=NOW, **{state: True})
+    message = haul_pool.report()
+    assert f"pool is {state}" in message and "continue" in message
+
+
+@pytest.mark.parametrize("brake", ["disk", "host"])
+def test_bound_haul_continues_while_the_host_holds_launches(haul_pool, monkeypatch, brake):
+    from shantytown import disk
+    haul_pool.queue(0)
+    held = types.SimpleNamespace(refusal="cpu pressure high")
+    if brake == "disk":
+        monkeypatch.setattr(disk, "read", lambda *_, **kw: disk.Reading(disk.LOW, "/", 40, 3.0, 99.0))
+    else:
+        monkeypatch.setattr(cli, "_host_verdict", lambda _: held)
+    message = haul_pool.report()
+    assert ("disk below floor" if brake == "disk" else "cpu pressure high") in message
+    assert "continue" in message and "yield" not in message
+
+
+def test_bound_haul_uses_the_temporary_pool_size(haul_pool):
+    haul_pool.configure(max_agents=2)
+    haul_pool.queue(0)
+    assert "free slot" in haul_pool.report()
+    eph.set_pool(haul_pool.root, actor="boss", now=NOW, size=1)
+    assert "stop (yield)" in haul_pool.report()
+    # Still over the smaller size after the haul ends, so nothing would launch.
+    _rec(haul_pool.root, item="it-other", harness="claude")
+    assert "rank=clear" in haul_pool.report()
+
+
+def test_bound_haul_ignores_tickets_the_drain_would_not_launch(haul_pool):
+    haul_pool.queue(0, not_before=time.time() + 600)
+    haul_pool.queue(0, source="chaski:investigate-alert")
+    haul_pool.queue(0)
+    haul_pool.states["it-q2"] = "closed"
+    assert "rank=clear" in haul_pool.report()
+    haul_pool.states["it-q2"] = "unknown"
+    message = haul_pool.report()
+    assert "rank=UNKNOWN" in message and "continue" in message
+
+
+def test_bound_haul_counts_a_slot_reserved_by_a_claim(haul_pool):
+    # The second slot is free in the ledger, but a launch has already claimed it.
+    haul_pool.configure(max_agents=2)
+    haul_pool.queue(0, state=eph.CLAIMED, claimed_by=os.getpid(), claimed_at=time.time(),
+                    claim_id="c" * 32)
+    haul_pool.queue(0)
+    message = haul_pool.report()
+    assert "rank=it-q1 " in message and "stop (yield)" in message
+
+
+def test_bound_haul_pool_rank(haul_pool, monkeypatch):
+    """Ready items without a ticket decide only when no ticket does."""
+    root, check, report = haul_pool.root, haul_pool.check, haul_pool.report
+    rows = haul_pool.rows = [
+        dict(id="it-urgent", priority=0, labels=["repo:o/n"], title="Fix"),
+        dict(id="it-b", priority=0, labels=["repo:o/n"], title="Held")]
     assert "stop (yield)" in report()
-    cfg = replace(cfg, ephemeral=replace(cfg.ephemeral, max_agents=2))
+    haul_pool.configure(max_agents=2)
     message = report()
     assert "rank=it-urgent free slot" in message and "continue" in message
-    cfg = replace(cfg, ephemeral=replace(cfg.ephemeral, max_agents_by_harness={"codex": 1}))
+    haul_pool.configure(max_agents_by_harness={"codex": 1})
     assert "free slot" in report()  # The other lane still admits this item.
     monkeypatch.setattr(cli, "_spawn_admits", lambda *_: lambda harness: harness == "codex")
     assert "stop (yield)" in report()
-    cfg = replace(cfg, ephemeral=replace(cfg.ephemeral, max_agents_by_harness={}))
-    with monkeypatch.context() as patch:
-        queue = [{"harness": "claude"}]
-        patch.setattr(eph, "tickets", lambda *a, **kw: queue)
-        assert "stop (yield)" in report()
-        queue.append({"harness": "codex"})
-        assert check() is None  # Releasing one slot would still leave the pool full.
+    haul_pool.configure(max_agents_by_harness={})
+    # Two tickets and one released slot: the higher ticket starts in it. This
+    # asserted "no yield" while tickets only counted as reserved slots.
+    haul_pool.configure(max_agents=1)
+    haul_pool.queue(2)
+    assert check() is None  # A lower ticket still takes the slot before a ready item.
+    haul_pool.queue(0)
+    message = report()
+    assert "rank=it-q1 " in message and "stop (yield)" in message
+    for ticket in eph.tickets(root):
+        eph.settle(root, ticket["id"])
     eph.queue_dir(root).mkdir(exist_ok=True, parents=True)
     ticket = eph.queue_dir(root) / (eph.TICKET_PREFIX + "bad.json")
     ticket.write_text("{")

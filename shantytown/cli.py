@@ -6718,32 +6718,72 @@ def _cmd_haul(a):
         return REFUSED
 
 
+def _haul_ticket(a, policy, live, others, queue, reserved, level):
+    """What the queue says about ending a haul: (rank text, yield), or None.
+
+    Tickets are never counted as taken slots here. Subtracting them made every full
+    pool with a waiting ticket look full after the haul too, so no haul could yield."""
+    from . import ephemeral as eph
+    now, states = time.time(), {}
+
+    def first(running):
+        for ticket in eph.claimable(queue, running, reserved, now, **eph.routing(policy)):
+            if eph._priority(ticket) >= level:
+                return None  # Sorted by priority: nothing behind it is more urgent.
+            key = ticket["item"]
+            if key not in states:
+                states[key] = _spawn_item_state(a, key)
+            if states[key] == "open" or (states[key] == "closed"
+                                         and (ticket.get("despite_blocker") or "").strip()):
+                return key
+            if states[key] not in ("closed", "missing"):
+                raise ValueError("ticket item state UNKNOWN")
+            # The drain drops this ticket. A full pool keeps it queued until then.
+
+    if key := first(live):
+        return key + " free slot", False
+    if key := first(others):
+        return key, True
+
+
 def _haul_challenger(a, cfg, policy, tracker, rec, following):
-    """Return the higher-ranked item and whether releasing this slot lets it start."""
+    """(rank text for the report line, whether this haul yields), or None when
+    nothing outranks the next member."""
     from functools import cache
     from types import SimpleNamespace
-    from . import ephemeral as eph, feed_check, recruit
+    from . import ephemeral as eph, feed_check, investigate_alert, recruit
     from .priority_advisory import priority
     from .protocols import rank_order
 
-    rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
+    pool = eph.pool_state(a.root)
+    policy = eph.pooled(policy, pool)
+    if hold := eph.pool_refusal(pool) or _launch_hold(a, policy, cfg):
+        # Nothing would start in the released slot, so a yield only loses context.
+        return f"held ({hold})", False
     with eph.lock(a.root):
-        live = eph.live_jobs(eph.records(a.root, strict=True))
-        queued = eph.tickets(a.root, strict=True)
+        jobs, queued = eph.records(a.root, strict=True), eph.tickets(a.root, strict=True)
+        live = eph.live_jobs(jobs)
         others = [job for job in live if job["name"] != rec["name"]]
         if len(others) + 1 != len(live) or any(not job.get("harness") for job in (*live, *queued)):
             raise ValueError("pool occupancy UNKNOWN")
+        reserved = eph.starting(a.root, jobs, time.time())
         slots = recruit.free_slots(a.root, policy, live, queued)
         released = recruit.free_slots(a.root, policy, others, queued)
+    item, target = tracker.show_with_comments(following["id"])
+    if item.id != following["id"] or target["id"] != item.id or item.priority is None:
+        raise ValueError("next rank unavailable")
+    # The drain that a freed slot starts skips alert tickets; they have their own.
+    waiting = [t for t in queued if not investigate_alert.alert_ticket(t)]
+    eph.release_usage_holds(waiting, jobs, time.time())
+    if decided := _haul_ticket(a, policy, live, others, waiting, reserved, item.priority):
+        return decided
+    rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
     held = {rec["item"], *rec["bound_members"]}
     for job in (*live, *queued):
         held.update(job.get("bound_members", ()))
     rows = [row for row in rows if row["id"] not in held]
     if not rows:
         return None
-    item, target = tracker.show_with_comments(following["id"])
-    if item.id != following["id"] or target["id"] != item.id or item.priority is None:
-        raise ValueError("next rank unavailable")
     target, = tracker.directive_rows([target])
     forge_of, heads = _recruit_forge_reader(policy, cfg)
     state = recruit.snapshot(a.root, rows, pr_heads=heads, focus=cfg.fleet.focus_epics,
@@ -6764,7 +6804,7 @@ def _haul_challenger(a, cfg, policy, tracker, rec, following):
             continue
         lanes = recruit.admitted_harnesses(admits, SimpleNamespace(**dict(row, priority=pick["priority"])))
         if slots > 0 and any(rooms[h] > 0 for h in lanes):
-            free = free or (row["id"], False)
+            free = free or (row["id"] + " free slot", False)
         elif released > 0 and any(after[h] > 0 for h in lanes):
             return row["id"], True
     if free:

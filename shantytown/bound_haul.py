@@ -278,11 +278,7 @@ def boundary(root, rec, row, challenger):
             elif type(estimate) is int:
                 fit = "yes" if used + estimate * 1000 <= ceiling else "no"
         try:
-            candidate = challenger(rec, following)
-            higher, waiting = candidate or (None, False)
-            rank = higher or "clear"
-            if higher and not waiting:
-                rank += " free slot"
+            rank, waiting = challenger(rec, following) or ("clear", False)
         except Exception:
             waiting, rank = False, "UNKNOWN"
         if waiting:

@@ -2589,6 +2589,21 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
                                         *_order(t)))
 
 
+def claimable(queue: list[dict], running: list[dict], reserved: list[dict], now: float,
+              **routing) -> list[dict]:
+    """The routed tickets a claim could take now, best first. A slot that another
+    live claim (`reserved`, see starting()) holds for a more urgent ticket is not
+    free, and a ticket still waiting out its own delay does not start."""
+    out = []
+    for t in route(queue, running, **routing):
+        if (t.get("not_before") or 0) > now:
+            continue
+        before = [c for c in reserved if _order(c) < _order(t)]
+        if not before or route([t], [*running, *before], **routing):
+            out.append(t)
+    return out
+
+
 def drain_plan(ts: list[dict], running: list[dict], **routing) -> list[dict]:
     """The tickets a drain would launch, in order, as each launch fills a slot.
     For --dry-run; item states are not consulted."""
@@ -2775,14 +2790,9 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     routes = dict(cap=cap, harness_caps=harness_caps or {}, shares=shares or {},
                   job_caps=job_caps or {}, priority_slots=priority_slots)
     reserved = starting(root, jobs, now, pid_alive=pid_alive)
-    candidates = route(queue, running, **routes)
-    for t in candidates:
-        # Already tried this pass, or waiting out a merge lane's spacing
-        # (aegis-1jtb): skip it and try the next ticket, never stop the drain.
-        if t["id"] in skip or (t.get("not_before") or 0) > now:
-            continue
-        before = [c for c in reserved if _order(c) < _order(t)]
-        if before and not route([t], [*running, *before], **routes):
+    for t in claimable(queue, running, reserved, now, **routes):
+        # Already tried this pass: try the next ticket, never stop the drain.
+        if t["id"] in skip:
             continue
         if host_hold and not host_admission.overridden(t):
             held = True
