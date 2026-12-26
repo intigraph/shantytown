@@ -111,19 +111,18 @@ def _repool(a, tracker, card, held):
     from . import dream_drain
     projection = getattr(tracker, 'stranded_rows', None)
     dream = getattr(a, '_dream_hold', None)
-    if callable(projection):
-        rows = projection([a.agent])
-    elif dream:
-        rows = dream_drain.assignments(tracker, a.agent)
-    else:
-        raise ValueError('stop work census unsupported')
     if dream:
         from .config import load
+        rows = dream_drain.assignments(tracker, a.agent)
         maximum = load(a.root).dream.sprint.priority_max
         if (agent_hold.store(a.root).get(a.agent) != dream
                 or dream_drain.unfinished(rows, maximum)):
             raise ValueError('drain hold or assignments changed')
         rows = [r for r in rows if r['status'] == 'open']
+    elif callable(projection):
+        rows = projection([a.agent])
+    else:
+        raise ValueError('stop work census unsupported')
     work = [r for r in rows if eligible(r, operator_stopped=True)]
     # Listing is part of the stop contract, including a dry run.
     for row in held:

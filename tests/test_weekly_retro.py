@@ -438,13 +438,13 @@ def test_unreachable_route_and_failed_alert_recover_without_new_start(fleet, mon
     assert len(fleet.state()["items"]) == 1
 
 
-def draining(root):
+def draining(root, extra=""):
     (root / "shantytown.toml").write_text(CONFIG + """
 drain_pct = { claude = 80 }
 keep = ["ops", "editor"]
 retro = ["team"]
 retro_wait_minutes = 1
-""")
+""" + extra)
     fleet = make_fleet(root)
     for card in fleet.reg.all().exact():
         card.harness = "codex" if card.name == "audio" else "claude"
@@ -608,13 +608,8 @@ def test_drain_releases_only_parked_work(tmp_path, monkeypatch, blocker):
 
 @pytest.mark.parametrize("hours", [None, 1])
 def test_overdue_drain_notice_once(tmp_path, hours):
-    f = draining(tmp_path)
-    if hours:
-        with (tmp_path / "shantytown.toml").open("a") as config_file:
-            config_file.write(f"drain_notice_hours = {hours}\n")
-        f = make_fleet(tmp_path)
-        for card in f.reg.all().exact():
-            card.harness = "codex" if card.name == "audio" else "claude"
+    extra = f"drain_notice_hours = {hours}\n" if hours else ""
+    f = draining(tmp_path, extra)
     due = (hours or 3) * 3600
     f.tick(base=80)
     active = f.tracker.create("started", assignee="team", status="in_progress")
@@ -622,7 +617,7 @@ def test_overdue_drain_notice_once(tmp_path, hours):
     f.tick(due - 1, base=81)
     assert not f.box.unread("ops")
     f.tick(due, base=81)
-    f.tick(due + 1, base=81)
+    draining(tmp_path, extra).tick(due + 1, base=81)
     notice, = f.box.unread("ops")
     assert "team" in notice.body and active.id in notice.body and parked.id not in notice.body
     assert f.tracker.get(active.id).status == "in_progress"

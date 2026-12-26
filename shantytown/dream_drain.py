@@ -75,8 +75,12 @@ def assignments(tracker, name):
     # The ranked plate shows only one item. A parked haul can hide a P0.
     from .item_status import KNOWN_STATUSES
     from .plate_capacity import rows, owner_name, real_work
+    projection = getattr(tracker, "stranded_rows", None)
+    # Use the same work-only census as the guarded stop where available.
+    # Inbox pointers can exhaust the owner projection before work is read.
+    seen = projection([name]) if callable(projection) else rows(tracker, name, admission=True)
     owned = []
-    for row in rows(tracker, name, admission=True):
+    for row in seen:
         if owner_name(row.get("assignee")) != name or not real_work(row):
             continue
         if row.get("status") not in KNOWN_STATUSES or not row.get("id"):
@@ -90,7 +94,7 @@ def assignments(tracker, name):
 def unfinished(rows, maximum):
     return any(r["status"] == "in_progress" or
                (r["status"] == "open" and
-                (type(r.get("priority")) is not int or r["priority"] <= maximum))
+                (type(r.get("priority")) is not int or not maximum < r["priority"] <= 4))
                for r in rows)
 
 
