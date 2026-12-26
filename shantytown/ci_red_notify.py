@@ -253,7 +253,8 @@ def itemless_digest(root, now, *, registry, fallbacks, deliver):
     day = (dt.datetime.fromtimestamp(now, dt.timezone.utc).date() - dt.timedelta(days=1)).isoformat()
     first = {}
     for row in pe._ledger(root):
-        if row.get('outcome') in ('refused', 'expired') and pe.ITEMLESS in str(row.get('detail', '')):
+        detail = str(row.get('detail', ''))
+        if row.get('outcome') in ('refused', 'expired') and (pe.ITEMLESS in detail or pe.ITEM_UNKNOWN in detail):
             eid = row.get('event_id')
             if eid and (eid not in first or row.get('at', 0) < first[eid].get('at', 0)):
                 first[eid] = row
@@ -274,7 +275,7 @@ def itemless_digest(root, now, *, registry, fallbacks, deliver):
         prs = sorted({r.get('pr') for r in rows if isinstance(r.get('pr'), int)})
         shown = ', '.join(f'#{n}' for n in prs[:8]) + (f' +{len(prs) - 8}' if len(prs) > 8 else '')
         text = (f"ITEM-LESS {repo} {day}: {len(rows)} PR events got no job "
-                f"(PRs {shown}); no job record or title/body item named a work item")
+                f"(PRs {shown}); no job record or title/body item named one work item")
         if not owner:
             notes.append(f"item-less digest {repo} {day}: owner UNKNOWN; {len(rows)} events")
             continue

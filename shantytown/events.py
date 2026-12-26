@@ -48,13 +48,39 @@ therefore computed at DRAIN time, by the reader, against a live pane
 (stop_event._drain). Here we store only facts that are true when written.
 """
 from __future__ import annotations
+import fcntl
 import json
+import math
 import os
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
+
+
+ALREADY_DELIVERED = object()
+_BUSY = object()
+_FILE_ERRORS = (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError)
+
+
+def warn_delivery(message):
+    # A broken diagnostic stream must never interrupt a claimed batch.
+    try:
+        print(message, file=sys.stderr)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _warn_event(path, exc):
+    # Conversion errors can include private event text in their message.
+    warn_delivery(f"events: SKIPPING {path.name} ({type(exc).__name__})")
+
+
+# Allow the normal half-second pane settle, but never wait for an unbounded
+# send-keys subprocess. All contended events share this stop-hook budget.
+_DRAIN_WAIT = 0.8
 
 
 @dataclass(frozen=True)
@@ -235,7 +261,6 @@ class FilesEvents:
         else:
             # Publish complete bytes without replacing an existing event. A
             # crash or concurrent producer may repeat this key after delivery.
-            import tempfile
             fd, temporary = tempfile.mkstemp(dir=self.root, prefix=".event-")
             try:
                 with os.fdopen(fd, "w") as stream:
@@ -250,12 +275,41 @@ class FilesEvents:
 
     @staticmethod
     def _write_json(path: Path, d: dict) -> None:
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(d, indent=2, sort_keys=True))
-        os.replace(tmp, path)
+        # A late confirmation and a timed-out drain can both mark delivery.
+        # Their identical updates must never share a temporary inode.
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".event-")
+        try:
+            with os.fdopen(fd, "w") as stream:
+                json.dump(d, stream, indent=2, sort_keys=True)
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _load(p: Path) -> dict:
+        # Validate before either trusting a receipt or feeding a malformed
+        # sender, timestamp or detail into the hook's batch renderer.
+        d = json.loads(p.read_text())
+        if not isinstance(d, dict) or not isinstance(d["to"], str) or not isinstance(d["frm"], str):
+            raise TypeError
+        for field in ("delivered", "rose"):
+            if not isinstance(d.get(field, False), bool):
+                raise TypeError
+        for field in ("reason", "item", "item_status", "detail", "kind", "error",
+                      "error_details", "last_assistant_message"):
+            if d.get(field) is not None and not isinstance(d[field], str):
+                raise TypeError
+        if d.get("shells") is not None and not isinstance(d["shells"], int):
+            raise TypeError
+        if d.get("context_k") is not None and not math.isfinite(d["context_k"]):
+            raise ValueError
+        if not math.isfinite(float(d.get("ts", 0.0))):
+            raise ValueError
+        return d
 
     def _read(self, p: Path) -> StopEvent:
-        d = json.loads(p.read_text())
+        d = self._load(p)
         # shells defaults to None for events written before q73g — an old event
         # genuinely did not report one, so the default IS the correct reading.
         return StopEvent(id=p.stem, to=d["to"], frm=d["frm"], reason=d.get("reason"),
@@ -285,10 +339,8 @@ class FilesEvents:
         for p in sorted(self.root.glob("ev-*.json"), key=lambda q: self._n(q.stem)):
             try:
                 ev = self._read(p)
-            except (OSError, ValueError, KeyError) as e:
-                print(f"events: SKIPPING corrupt {p.name} ({type(e).__name__}: {e}) "
-                      f"— quarantine or delete it; it cannot be delivered",
-                      file=sys.stderr)
+            except _FILE_ERRORS as exc:
+                _warn_event(p, exc)
                 continue
             if ev.to == me and not ev.delivered:
                 mine.append(ev)
@@ -308,7 +360,7 @@ class FilesEvents:
         for p in self.root.glob("ev-*.json"):
             try:
                 ev = self._read(p)
-            except (OSError, ValueError, KeyError):
+            except _FILE_ERRORS:
                 continue
             if ev.ts and ev.ts > latest.get(ev.frm, 0.0):
                 latest[ev.frm] = ev.ts
@@ -321,14 +373,81 @@ class FilesEvents:
         # so a caller can look without consuming — the two halves must not be one
         # call, or "I looked" and "I took delivery" become the same act.
         mine = [ev for ev in self.pending(me) if accept is None or accept(ev)]
+        deadline = time.monotonic() + _DRAIN_WAIT
+        outcomes = {ev.id: self._claim(ev, wait=False) for ev in mine}
         for ev in mine:
-            # BLOCK-ONCE: mark delivered NOW, so the next stop drains empty and
-            # the destination can idle instead of re-blocking every turn.
-            p = self.root / f"{ev.id}.json"
-            d = json.loads(p.read_text())
-            d["delivered"] = True
-            self._write_json(p, d)   # atomic — see persist()
-        return mine
+            if outcomes[ev.id] is _BUSY:
+                outcomes[ev.id] = self._claim(ev, deadline=deadline)
+        return [ev for ev in mine if outcomes[ev.id] is True]
+
+    def _claim(self, event, **options):
+        # A failed receipt write must not discard earlier committed claims.
+        # Live callers still need the exception if a send already took place.
+        try:
+            return self._deliver(event, lambda: True, **options)
+        except _FILE_ERRORS as exc:
+            _warn_event(self.root / f"{event.id}.json", exc)
+            return False
+
+    def deliver_once(self, event: StopEvent, send: Callable):
+        """Serialize a live send with a stop drain of the same event.
+
+        Lock the pending inode and re-read the path after waiting. The atomic
+        replacement ends contention because the new inode is already delivered.
+        A crash before confirmation releases the lock with the fallback intact.
+        """
+        return self._deliver(event, send)
+
+    def _deliver(self, event, send, *, wait=True, deadline=None):
+        path = self.root / f"{event.id}.json"
+        try:
+            stream = path.open()
+        except OSError as exc:
+            _warn_event(path, exc)
+            return False
+        try:
+            try:
+                if not self._lock(stream, wait, deadline):
+                    return _BUSY
+                data = self._load(path)
+            except _FILE_ERRORS as exc:
+                _warn_event(path, exc)
+                return False
+            if (data["to"] != event.to or data["frm"] != event.frm
+                    or data.get("reason") != event.reason or data.get("item") != event.item):
+                return False
+            if data.get("delivered"):
+                return ALREADY_DELIVERED
+            confirmed = send()
+            if confirmed is True:
+                data["delivered"] = True
+                self._write_json(path, data)
+            return confirmed
+        finally:
+            # Closing the lock handle cannot undo an atomic receipt replacement.
+            try:
+                stream.close()
+            except OSError as exc:
+                warn_delivery(f"events: close failed for {path.name} ({type(exc).__name__})")
+
+    @staticmethod
+    def _lock(stream, wait, deadline):
+        if wait and deadline is None:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            return True
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                if not wait:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    # Only a drain can time out. Prefer a duplicate to
+                    # losing the fallback if the sender never returns.
+                    return True
+                time.sleep(min(0.01, remaining))
 
 
 class NullEvents:

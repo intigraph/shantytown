@@ -246,18 +246,18 @@ def test_admission_without_job_record_is_not_a_refusal(harness):
     assert '| job admitted (name UNKNOWN) |' in notices[0][1]
 
 
-def _itemless(root, repo, pr, at, job='task'):
+def _itemless(root, repo, pr, at, job='task', why=pe.ITEMLESS):
     ev = dict(event_id=pe.event_id(repo, pr, HEAD, job), repo=repo, pr=pr, head=HEAD,
               job=job, item=None, reason='ci-red')
-    pe.settle(root, ev, 'refused', at, pe.ITEMLESS)
+    pe.settle(root, ev, 'refused', at, why)
 
 
 def test_itemless_digest_one_line_per_repo_per_day(harness):
     root, _ev, _info, options, notices, _reads = harness
     day = 1797033600.0  # 2026-12-12T00:00:00Z
     _itemless(root, 'org/project', 7, day + 60)
-    _itemless(root, 'org/project', 8, day + 120)
-    _itemless(root, 'org/project', 8, day + 130, job='review')
+    _itemless(root, 'org/project', 8, day + 120, why=pe.SHARED_CONFLICT + ' (it-1, it-2)')
+    _itemless(root, 'org/project', 8, day + 130, job='review', why=pe.SHARED_UNREAD)
     _itemless(root, 'org/other', 9, day + 60)
     _itemless(root, 'org/project', 10, day - 60)          # the day before: not counted
     pe.settle(root, dict(event_id=pe.event_id('org/project', 7, HEAD, 'task'), repo='org/project',
@@ -267,7 +267,7 @@ def test_itemless_digest_one_line_per_repo_per_day(harness):
     now = day + 86400 + 3600
     notes = notify.itemless_digest(root, now, **opts)
     assert notices == [('lead', 'ITEM-LESS org/project 2026-12-12: 3 PR events got no job '
-                        '(PRs #7, #8); no job record or title/body item named a work item',
+                        '(PRs #7, #8); no job record or title/body item named one work item',
                         notify.itemless_key('org/project', '2026-12-12'))]
     assert any('org/other' in n and 'owner UNKNOWN' in n for n in notes)
     # Same day again: the keyed delivery repeats the same key, never a new line.

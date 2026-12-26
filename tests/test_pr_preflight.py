@@ -287,6 +287,7 @@ def test_lost_create_response_is_indeterminate_not_replayed(candidate):
     assert len(forge.writes) == 1
 
 
+@pytest.mark.usefixtures("dead_forge_transport")
 def test_candidate_real_git_and_unpushed_negative(tmp_path):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()

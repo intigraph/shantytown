@@ -199,6 +199,44 @@ def test_unbound_shared_or_partial_capability_refuses(capability, change):
         jobs.load(spec['principal'])
 
 
+@pytest.mark.parametrize('harness, args', [
+    ('codex', ['--remote', 'unix:///example']),
+    ('codex', ['--remote=unix:///example']),
+    ('codex', ['remote-control', 'start']),
+    ('claude', ['--remote-control', 'example']),
+    ('claude', ['--remote-control=example']),
+    ('claude', ['--rc']),
+    ('claude', ['--rc=example']),
+    ('claude', ['--remote']),
+    ('claude', ['--remote=example']),
+    ('claude', ['remote-control']),
+    ('claude', ['rc']),
+    ('claude', ['bridge']),
+])
+def test_remote_job_manifest_refused_before_probe(capability, monkeypatch, harness, args):
+    import hashlib
+    spec, save, path = capability
+    save(dict(spec, harness=harness, argv=['/usr/bin/' + harness, *args]))
+    slots = jobs.BASE / "slots.json"
+    plan = json.loads(slots.read_text())
+    plan["slots"][spec["principal"]]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    slots.write_text(json.dumps(plan))
+    monkeypatch.setattr(jobs.subprocess, 'run', lambda *a, **kw: pytest.fail('started helper'))
+    with pytest.raises(IdentityError, match='Remote Control'):
+        jobs.select(Request('task', 'item-1', harness=harness),
+                    root=spec['controller_root'], harness=harness, used=set())
+
+
+@pytest.mark.parametrize('harness, switch', [('codex', '--remote'), ('claude', '--remote-control')])
+def test_local_job_manifest_preserves_prompt(capability, harness, switch):
+    spec, save, _ = capability
+    for args in ([], ['Explain --remote and --remote-control'], ['--', switch],
+                 ['--', 'remote-control'], [switch + '-example']):
+        argv = ['/usr/bin/' + harness, *args]
+        save(dict(spec, harness=harness, argv=argv))
+        assert jobs.load(spec['principal'])[0]['argv'] == argv
+
+
 @pytest.mark.parametrize('fault', ['used', 'wrong-request', 'wrong-controller', 'duplicate-uid',
                                    'failed-switch', 'missing-helper'])
 def test_no_fallback_or_privileged_attempt_for_bad_selection(capability, monkeypatch, fault):

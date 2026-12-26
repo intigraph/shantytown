@@ -1,8 +1,9 @@
 """Bound jobs cannot answer an approval picker; refusal must stay automatic."""
+import shlex
 import tempfile
 
 import pytest
-from shantytown import ephemeral as eph, harness
+from shantytown import codex_daemon, ephemeral as eph, harness
 from shantytown.protocols import Agent
 
 
@@ -26,15 +27,52 @@ def test_bound_codex_job_never_prompts_without_widening_sandbox(tmp_path, monkey
     assert '-c approval_policy="never"' in line
     assert 'sandbox_mode="danger-full-access"' not in line
     assert '--dangerously-bypass-approvals-and-sandbox' not in line
-    if remote:
-        # The approval policy leads the daemon start and is never replaced; the
-        # ephemeral Rust build defaults follow it (aegis: #945), then --json.
-        start=line[line.index('codex remote-control start '):]
-        start=start[:start.index('--json')+len('--json')]
-        assert start.startswith('codex remote-control start -c approval_policy="never" ')
-        assert "shell_environment_policy.set.CARGO_PROFILE_DEV_DEBUG=" in start
-        assert "shell_environment_policy.set.CARGO_PROFILE_TEST_DEBUG=" in start
-        assert start.count('approval_policy=') == 1
+    assert 'remote-control' not in line
+    assert line.count('approval_policy=') == 1
+    assert "shell_environment_policy.set.CARGO_PROFILE_DEV_DEBUG=" in line
+    assert "shell_environment_policy.set.CARGO_PROFILE_TEST_DEBUG=" in line
+
+
+@pytest.mark.parametrize("program", ["codex", "claude"])
+@pytest.mark.parametrize("name", ["raptor-abcdef", "eph-task-abcdef"])
+def test_only_bound_jobs_skip_remote_control(tmp_path, monkeypatch, program, name):
+    monkeypatch.setenv("SHANTY_REMOTE_CONTROL", "true")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    cfg = tmp_path / "config.toml"
+    managed = tmp_path / "packages/standalone/current/codex"
+    managed.parent.mkdir(parents=True)
+    managed.touch()
+    card = Agent(name=name, role="worker", workspace="/fixture")
+    launcher = harness.get(program)
+    with tempfile.TemporaryDirectory(dir="/tmp") as short, monkeypatch.context() as patch:
+        # Keep the server socket below the Unix path limit.
+        patch.setenv("XDG_RUNTIME_DIR", short)
+        unbound = launcher.launch(card, str(cfg), root=tmp_path)
+        assert ("codex remote-control start" if program == "codex" else
+                f"--remote-control {name}") in unbound
+
+    record = dict(name=name, job="task", harness=program, state=eph.LIVE)
+    eph.write(tmp_path, record)
+    home = codex_daemon.runtime_home(name)
+    if program == "codex":
+        assert eph.write_codex_job_sandbox(record, home, unattended=False, cache_home=tmp_path)
+    line = launcher.launch(card, str(cfg), root=tmp_path)
+    assert "remote-control" not in line
+    if program == "codex":
+        assert "--remote " not in line
+        args = eph.codex_daemon_sandbox_args(name, home)
+        assert "sandbox_workspace_write.network_access=true" in args
+        assert shlex.join(args) in line
+        assert 'approval_policy="never"' in line
+
+
+def test_missing_package_does_not_warn_for_job(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SHANTY_REMOTE_CONTROL", "true")
+    name = "raptor-abcdef"
+    eph.write(tmp_path, dict(name=name, job="task", harness="codex", state=eph.LAUNCHING))
+    harness.get("codex").launch(Agent(name=name, role="worker"), str(tmp_path / "config.toml"),
+                                root=tmp_path)
+    assert "Remote Control" not in capsys.readouterr().err
 
 
 def test_unbound_ordinary_card_keeps_its_operator_policy(tmp_path):

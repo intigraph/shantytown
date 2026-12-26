@@ -80,6 +80,193 @@ def pytest_runtest_setup(item):
         pytest.skip(reason)
 
 
+class FleetGuard:
+    """Says when a test reaches the fleet of the host that runs the suite.
+
+    A scratch test once called the real reaper: its state root was temporary, but
+    the worktree folders were the host's own, and a branch was pushed. Fixtures
+    point both at temporary folders. This is the check that they still do.
+    """
+
+    #: The audit events that read a folder or change a file, and which of their
+    #: arguments are paths. The target of a symlink is only text.
+    PATHS = {"open": (0,), "os.listdir": (0,), "os.scandir": (0,), "os.mkdir": (0,),
+             "os.remove": (0,), "os.rmdir": (0,), "os.rename": (0, 1), "os.link": (0, 1),
+             "os.symlink": (1,), "os.truncate": (0,), "os.chmod": (0,), "shutil.rmtree": (0,),
+             "shutil.move": (0, 1)}
+    #: Their last argument is the folder a relative path starts from, or -1.
+    #: shutil.rmtree walks that way, so ".shanty" may name one in a temporary tree.
+    AT = {"os.mkdir", "os.remove", "os.rmdir", "os.rename", "os.link", "os.symlink", "os.chmod",
+          "shutil.rmtree"}
+
+    def __init__(self, states, storage, parents, allowed):
+        self.states = {str(p) for p in states}      # state roots
+        self.storage = {str(p) for p in storage}    # folders that hold only worktrees
+        self.parents = {str(p) for p in parents}    # folders that hold <repo>-wt containers
+        self.allowed = {str(p) for p in allowed}    # the checkout under test
+        self.fake_ssh = None
+        self.armed = False
+        self.touched = []
+
+    @staticmethod
+    def _under(path, roots):
+        return any(path == root or path.startswith(root + "/") for root in roots)
+
+    def real(self, path) -> bool:
+        import os
+        try:
+            path = os.fsdecode(path)
+            return self._protected(os.path.abspath(path)) or self._protected(os.path.realpath(path))
+        except (TypeError, ValueError):
+            return False                            # a descriptor, or no path at all
+
+    def _protected(self, path):
+        if self._under(path, self.states):
+            return True
+        if self._under(path, self.allowed):
+            return False
+        return self._under(path, self.storage) or any(
+            path.startswith(root + "/") and path[len(root) + 1:].split("/")[0].endswith("-wt")
+            for root in self.parents)
+
+    def problem(self, event, args) -> str:
+        import os
+        if event in self.PATHS:
+            paths = [args[i] for i in self.PATHS[event]]
+            # os.open has no mode, and does not say which folder it starts from.
+            if event in self.AT and args[-1] not in (None, -1) or event == "open" and args[1] is None:
+                paths = [p for p in paths if isinstance(p, (str, bytes, os.PathLike)) and os.path.isabs(p)]
+            hit = next((p for p in paths if self.real(p)), None)
+            return f"{event} {os.fsdecode(hit)}" if hit is not None else ""
+        if event != "subprocess.Popen":
+            return ""
+        _executable, argv, cwd, env = args
+        argv = [argv] if isinstance(argv, (str, bytes)) else list(argv)
+        words = [os.fsdecode(w) for w in argv if isinstance(w, (str, bytes, os.PathLike))]
+        cwd = os.getcwd() if cwd is None else os.fsdecode(cwd)
+        env = os.environ if env is None else env
+        hit = next((w for w in (cwd, *words) if w.startswith("/") and self.real(w)), None)
+        if hit is not None:
+            return f"a command that names {hit}"
+        if (words and os.path.basename(words[0]) == "git" and "push" in words
+                and env.get("GIT_ALLOW_PROTOCOL") != "file"):
+            if (self.fake_ssh and env.get("GIT_ALLOW_PROTOCOL") == "file:ssh"
+                    and env.get("GIT_SSH_COMMAND") == self.fake_ssh):
+                return ""
+            return "git push without GIT_ALLOW_PROTOCOL=file, so it could reach a real remote"
+        # A child st walks up from its working directory to find a state root.
+        if (any("shantytown" in w or os.path.basename(w) == "st" for w in words[:3])
+                and "--root" not in words and not env.get("SHANTY_ROOT")
+                and any(self.real(d + "/.shanty") and os.path.isdir(d + "/.shanty")
+                        for d in (cwd, *map(str, Path(cwd).parents)))):
+            return "an st command that would find the host's own state root"
+        return ""
+
+    def __call__(self, event, args):
+        if self.armed and (event in self.PATHS or event == "subprocess.Popen"):
+            self.armed = False                      # looking must not report itself
+            try:
+                why = self.problem(event, args)
+            finally:
+                self.armed = True
+            if why:
+                # Recorded as well as raised: product code catches broad errors.
+                self.touched.append(why)
+                raise AssertionError("this test reached the host's real fleet: " + why)
+
+
+def _host_fleet() -> FleetGuard:
+    """Read where this host keeps its fleet, before any fixture hides it."""
+    import os
+    from shantytown import deployment, workspace, worktree_storage
+    repo = Path(__file__).resolve().parent.parent
+
+    def read(call, default):
+        try:
+            return call()
+        except Exception:  # noqa: BLE001 - a broken deployment is still not ours to touch
+            return default
+    states = {p for p in (os.environ.get("SHANTY_ROOT"), read(deployment.read_pointer, None)) if p}
+    states |= {d / ".shanty" for d in (repo, *repo.parents) if (d / ".shanty").is_dir()}
+    states |= {Path(p).resolve() for p in states}
+    storage = {p for p in (read(worktree_storage.configured_root, None),
+                           os.environ.get("SHANTY_WORKTREE_ROOT")) if p}
+    parents = {Path(os.environ.get("GT_ROOT", Path.home() / "gt")),
+               Path(os.environ.get("WORKSPACE_ROOT", Path.home() / "workspace")),
+               *read(workspace.checkout_roots, ())}
+    return FleetGuard(states, storage, parents, {repo})
+
+
+_FLEET = _host_fleet()
+
+
+def pytest_sessionstart(session):
+    import sys
+    sys.addaudithook(_FLEET)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_fleet(_guard_directories, _no_ambient_operator_env, monkeypatch):
+    """The worktree folders are temporary, git reaches no network, and a test
+    that still gets to the host's fleet fails, even when the code under test
+    swallowed the error. `git` children inherit the protocol limit."""
+    monkeypatch.setenv("GT_ROOT", str(_guard_directories["gt"]))
+    monkeypatch.setenv("WORKSPACE_ROOT", str(_guard_directories["workspace"]))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    _FLEET.touched.clear()
+    _FLEET.armed = True
+    yield _FLEET
+    _FLEET.armed = False
+    touched, _FLEET.touched = _FLEET.touched, []
+    if touched:
+        pytest.fail("this test reached the host's real fleet: " + "; ".join(touched))
+
+
+@pytest.fixture(autouse=True)
+def _local_ssh_gate(request, monkeypatch, _no_real_fleet):
+    """Git must reach the gate to test it. Only the gate backed by the local
+    recorder may carry a push, even if another test enables the ssh protocol."""
+    if (request.node.path.name != "test_job_ssh_gate.py" or request.node.originalname not in (
+            "test_each_git_form_reaches_the_forge", "test_a_real_git_push_reaches_the_forge_through_the_gate")):
+        return
+    import shlex
+    from shantytown import ephemeral, job_ssh
+    box = request.getfixturevalue("box")
+    assert job_ssh.real_ssh() == str(request.getfixturevalue("tmp_path") / "real-ssh")
+    gate = ephemeral.write_claude_job_ssh(box.rec) / "ssh"
+    monkeypatch.setattr(_no_real_fleet, "fake_ssh", shlex.quote(str(gate)))
+    monkeypatch.setenv("GIT_SSH_COMMAND", _no_real_fleet.fake_ssh)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+@pytest.fixture
+def dead_forge_transport(_no_real_fleet, monkeypatch):
+    """For a test whose git remote names a forge. git refuses a forbidden protocol
+    even for a fetch it can answer from local objects, so the protocols are
+    allowed here and what carries them is dead. A push still fails the test."""
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file:https:ssh")
+    monkeypatch.setenv("GIT_SSH_COMMAND", "false")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "http.proxy")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "http://127.0.0.1:1")
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _not_inside_a_job(monkeypatch):
+    """Jobs run this suite too, and there every cleanup test would be refused.
+    The suite is contained by `_no_real_fleet` instead. Returns the real check."""
+    from shantytown import job_caller
+    real = job_caller.current
+    monkeypatch.setattr(job_caller, "current", lambda **_kw: None)
+    # What the runner's own parents look like must not add a line to a test's output.
+    monkeypatch.setattr(job_caller, "unread_parent", lambda **_kw: "")
+    return real
+
+
 @pytest.fixture(autouse=True)
 def _no_detached_self_cycle_waiter(monkeypatch):
     """`st agent cycle --self` starts a detached waiter (aegis-oj2z7m). A test
@@ -141,6 +328,14 @@ def _no_merge_queue_failures(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_metrics_prefix_notice(monkeypatch):
+    """The prefix fallback is said once per process. Without a reset, whether a
+    test's stderr carries the line would depend on which test ran first."""
+    from shantytown import deployment_values
+    monkeypatch.setattr(deployment_values, "_prefix_notice_given", False)
+
+
+@pytest.fixture(autouse=True)
 def _no_latched_push_refusal():
     """seeds_push_read latches a reader refusal for the process. One test's
     latch must not send a later test's reads straight to direct /query."""
@@ -189,7 +384,7 @@ def _guard_directories(tmp_path_factory):
     import tempfile
     root = Path(tempfile.mkdtemp(prefix="guards-", dir=tmp_path_factory.getbasetemp()))
     paths = {}
-    for name in ("no-camayoc", "xdg-isolated", "plate-outcomes", "steam-isolated"):
+    for name in ("no-camayoc", "xdg-isolated", "plate-outcomes", "steam-isolated", "gt", "workspace"):
         paths[name] = root / name
         paths[name].mkdir(mode=0o700)
     return paths
@@ -466,20 +661,47 @@ def _runtime_parent(value):
     return parent
 
 
+def _private_runtime_parent(value, short_root="/tmp"):
+    """Return (parent, owned) for the session's socket fixtures.
+
+    A set XDG_RUNTIME_DIR must still pass `_runtime_parent`: a shared or foreign
+    directory is refused, not worked around. An UNSET one is the normal state on
+    macOS, which has no per-user runtime directory, and there every test in the
+    suite errored in this fixture before running. In its place the suite makes a
+    private 0700 directory of its own under a short root and removes it at the
+    end (`owned` is True). The root is /tmp, not TMPDIR: macOS's
+    /var/folders/.../T/ is long enough that the socket paths below it pass the
+    104-byte sun_path limit.
+    """
+    import os, tempfile
+    if value:
+        return _runtime_parent(value), False
+    root = os.path.realpath(short_root)
+    return _runtime_parent(tempfile.mkdtemp(prefix="stx", dir=root)), True
+
+
 @pytest.fixture(scope="session")
 def _xdg_runtime_base():
     """Use an empty private child of the validated native runtime directory.
 
     Socket fixtures need a short path while remaining separate from live cards.
-    No production temporary root, privileged provisioning or fallback is used.
+    Without a native runtime directory the parent is a private one this session
+    makes and removes; no production temporary root is shared.
     """
     import os, shutil, tempfile
-    parent = _runtime_parent(os.environ.get("XDG_RUNTIME_DIR"))
-    base = Path(tempfile.mkdtemp(prefix="stx", dir=parent))
+    parent, owned = _private_runtime_parent(os.environ.get("XDG_RUNTIME_DIR"))
+    if owned:
+        # The parent is already private to this session, so a second random
+        # level only costs bytes: with it, codex control sockets under
+        # /private/tmp reached 105-107 bytes and the harness refused them.
+        base = parent / "s"
+        base.mkdir(mode=0o700)
+    else:
+        base = Path(tempfile.mkdtemp(prefix="stx", dir=parent))
     try:
         yield base
     finally:
-        shutil.rmtree(base)
+        shutil.rmtree(parent if owned else base)
 
 
 _XDG_SEQ = itertools.count()

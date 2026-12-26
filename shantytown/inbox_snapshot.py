@@ -32,7 +32,7 @@ def invalidate():
 
 
 def read(server, graph, recipient, legacy_read, timeout, fetch, *, counted=False):
-    identity = json.dumps(['inbox-snapshot-v1', server, graph, recipient, legacy_read, counted])
+    identity = json.dumps(['inbox-snapshot-v2', server, graph, recipient, legacy_read, counted])
     scope = _SCOPE.get()
     if scope is not None and identity in scope:
         result = scope[identity]
@@ -68,10 +68,11 @@ def _validate(value):
         if not isinstance(rows, list):
             raise ValueError('invalid inbox rows')
         for row in rows:
-            if (not isinstance(row, dict) or set(row) != {'id', 'to', 'body', 'frm', 'read'}
+            if (not isinstance(row, dict) or set(row) != {'id', 'to', 'body', 'frm', 'read', 'window'}
                     or not all(isinstance(row[k], str) for k in ('id', 'to', 'body'))
                     or not row['id'] or type(row['read']) is not bool or row['read']
-                    or (row['frm'] is not None and not isinstance(row['frm'], str))):
+                    or any(row[k] is not None and not isinstance(row[k], str)
+                           for k in ('frm', 'window'))):
                 raise ValueError('invalid inbox message')
     return value
 

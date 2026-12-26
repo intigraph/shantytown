@@ -25,6 +25,8 @@ from datetime import datetime
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import job_names
+
 JOBS = ("review", "task", "triage", "auto-merge", "merge")
 REASONS = ("new-head-unreviewed", "changes-requested", "green-and-approved", "ci-green", "ci-red", "review-satisfied", "pr-old", "pr-dirty", "pr-blocked")
 # Which reasons may recruit which job. A line pairing `merge` with `ci-red` is
@@ -160,6 +162,63 @@ def ledger_item(ev: dict, records: list[dict]) -> str | None:
         if best is None or at >= best[0]:
             best = (at, item)
     return best[1] if best else None
+
+
+# Why the records every host shares gave no item. Both leave the event pending,
+# and the daily count includes them: a person has to know which of the two it was.
+ITEM_UNKNOWN = "work item UNKNOWN: "
+SHARED_CONFLICT = ITEM_UNKNOWN + "the shared records name different items for this pull request"
+SHARED_UNREAD = ITEM_UNKNOWN + "the shared records of this pull request could not be read"
+
+_WAITING = re.compile(r"Waiting for merge: (\S+)\n(?:Evidence: \S+\n)?"
+                      r"Written by st when task job (\S+) ended \([a-z-]+\)\.")
+
+
+def pr_address(ev: dict) -> str:
+    return f"https://github.com/{ev['repo']}/pull/{int(ev['pr'])}"
+
+
+def job_of_branch(branch) -> str | None:
+    """The job whose own branch this is (`wt/<job>`), else None."""
+    name = branch[3:] if isinstance(branch, str) and branch.startswith("wt/") else ""
+    return name if re.fullmatch(job_names.ANY, name) else None
+
+
+def _binds(ev: dict, branch, row: dict) -> bool:
+    """Whether st itself wrote this shared record, for exactly this pull request.
+
+    A person can type the same words, but only under their own name: the record
+    must be written by the very job that it names."""
+    author, text = row["author"], row["text"]
+    if not re.fullmatch(job_names.ANY, author):
+        return False
+    if row["kind"] == "waiting":
+        match = _WAITING.fullmatch(text)
+        return bool(match) and match.groups() == (pr_address(ev), author)
+    if author != job_of_branch(branch):
+        return False
+    # st appends this line after the job's own words, so the last one is st's.
+    _, found, tail = text.rpartition("\n\nPublication: ")
+    try:
+        published = json.loads(tail.split("\n", 1)[0]) if found else None
+    except ValueError:
+        return False
+    # Two hosts can have used one job name, so the name alone proves nothing. No
+    # number is a branch that somebody else opened the pull request from.
+    return (isinstance(published, dict) and published.get("repo") == ev["repo"]
+            and published.get("branch") == branch and published.get("pr") in (None, int(ev["pr"])))
+
+
+def shared_item(ev: dict, branch, rows: list[dict]) -> tuple[str | None, str]:
+    """(item, "") when the records that every host can read name one item for
+    this pull request, else (None, why). `branch` is its head branch, or None
+    when that branch is in another repository."""
+    items = sorted({row["item"] for row in rows if _binds(ev, branch, row)})
+    if any(not _ITEM.fullmatch(item) for item in items):
+        return None, f"{SHARED_UNREAD} (invalid item ID)"
+    if len(items) > 1:
+        return None, f"{SHARED_CONFLICT} ({', '.join(items)})"
+    return (items[0], "") if items else (None, ITEMLESS)
 
 
 def event_id(repo: str, pr: int, head: str, job: str) -> str:

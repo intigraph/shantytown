@@ -123,13 +123,13 @@ def briefed(rec: dict) -> bool:
     return rec.get("job") in ("task", "review")
 
 
-def warning(parsed: dict) -> str:
-    """One line for the reporting job, or "" when the block is clean."""
+def warning(parsed: dict, subject: str = "report") -> str:
+    """One line for the reporting job or closer, or "" when the block is clean."""
     if parsed["state"] == "missing":
-        return (f"warning: the report has no ```{FENCE} block; it was accepted, and the "
+        return (f"warning: the {subject} has no ```{FENCE} block; it was accepted, and the "
                 "missing block is recorded (write `none` when nothing was relied on)")
     if parsed["state"] == "invalid" or parsed["problems"]:
-        return (f"warning: the {FENCE} block was recorded as {parsed['state']} with "
+        return (f"warning: the {FENCE} block of the {subject} was recorded as {parsed['state']} with "
                 f"{len(parsed['entities'])} entr{'y' if len(parsed['entities']) == 1 else 'ies'}: "
                 + "; ".join(parsed["problems"][:5]))
     return ""

@@ -78,7 +78,7 @@ def lane_refusal(item, actual, agent=None) -> str:
     else:
         reason = "authoring requires claude or codex; reviews require codex"
     return (f"work class refuses explicit "
-            f"target {agent} using {actual}: {reason} (aegis-x1q); "
+            f"target {agent} using {actual}: {reason}; "
             "target and harness unchanged")
 
 

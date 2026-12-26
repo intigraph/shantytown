@@ -73,14 +73,14 @@ def job_bindings(root, host):
     return result
 
 
-def refresh(root, host):
+def refresh(root, host, *, wait=0):
     """Replace only this producer's complete population under the duty lock."""
     from copy import deepcopy
     from .duties import Duties, validate
     from .files import write_json_atomic
     rows = job_bindings(root, host)  # Failure keeps the previous inventory.
     duties = Duties(root)
-    with duties.locked():
+    with duties.locked(wait=wait):
         before = duties.load()
         after = deepcopy(before)
         # Producer provenance, rather than an ID prefix, controls retirement.

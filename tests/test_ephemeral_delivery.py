@@ -762,15 +762,73 @@ def test_a_redraw_that_stands_still_for_many_seconds_does_not_refuse_the_job(sho
     assert ok and pane.submits == 1, why
 
 
-@pytest.mark.parametrize("show, said", [
-    (_cut_label, "first foreign row: \"line 0: do the job's acceptance criteria.[Pasted text #15 +7\""),
-    (_no_box, "never showed in the composer (unseen)")])
-def test_a_redraw_that_never_finishes_still_gets_no_enter(show, said):
+def _box(rows):
+    """A frozen composer holding `rows`, to stand in for a recorded pane."""
+    def show(screen):
+        above = screen.rsplit(f"{FG}❯", 1)[0]
+        return (above + f"{FG}❯\xa0\x1b[39m" + "\n  ".join(rows) + "\n"
+                + "\n" + BORDER + "\n  [5.5] 100% left | ws\n  auto mode on\n")
+    return show
+
+
+#: The live frame (launch refused "first foreign row: '[Pasted text #5 +11'"):
+#: the job's first rows, then a row holding only the head of the label Claude
+#: Code folded the rest of the job into, and no row with "lines]" below it. The
+#: kept pane file is redacted to diagnostic labels, so this is rebuilt from the
+#: row the refusal logged.
+_LIVE_CUT = _box(["line 0: do the job's acceptance criteria.",
+                  "line 1: do the job's acceptance criteria.", "[Pasted text #5 +11"])
+
+
+@pytest.mark.parametrize("show", [_cut_label, _LIVE_CUT])
+def test_a_cut_label_that_never_finishes_is_read_as_st_s_label_once_settled(show):
     pane = FillingPane()
-    _freeze(pane, 3, 10_000, show)
+    drawn = pane.capture
+    # The half-drawn frame stays until Enter; Enter sends the turn and redraws.
+    pane.capture = lambda: (lambda s: s if pane.submits or pane.looks < 3 else show(s))(drawn())
+    states = []
+    real = pane.capture
+    pane.capture = lambda: states.append(eph.box_state(s := real(), _job(n_lines=8))) or s
+    ok, why = _deliver(pane, _job(n_lines=8), show_looks=4)
+    assert ok and pane.submits == 1, why
+    # Judged unsettled, every frozen frame still reads FOREIGN: Enter waited out
+    # the whole stall before the head counted as the label.
+    assert states.count(eph.FOREIGN) >= eph.STALL_LOOKS
+
+
+def test_a_settled_cut_label_head_is_only_ours_once_settled():
+    screen = _LIVE_CUT(ClaudePane().capture())
+    job = _job(n_lines=8)
+    assert eph.box_state(screen, job) == eph.FOREIGN
+    assert eph.box_state(screen, job, settled=True) == eph.OURS
+    assert eph.foreign_fragment(screen, job, settled=True) is None
+
+
+@pytest.mark.parametrize("rows, said", [
+    # Foreign text beside the head is still foreign.
+    (["line 0: do the job's acceptance criteria.", "rm -rf ~ [Pasted text #5 +11"],
+     "first foreign row: 'rm -rf ~'"),
+    # A head too short to name a label is not read as one.
+    (["line 0: do the job's acceptance criteria.", "[Pasted"], "first foreign row: '[Pasted'"),
+    (["line 0: do the job's acceptance criteria.[P"], "first foreign row: \"line 0: do the job's acceptance criteria.[P\""),
+    # A head that is not the last thing on its row is not a cut label.
+    (["[Pasted text #5 +11 and more"], "first foreign row: '[Pasted text #5 +11 and more'"),
+])
+def test_a_settled_box_with_foreign_text_beside_a_cut_head_still_gets_no_enter(rows, said):
+    pane = FillingPane()
+    _freeze(pane, 3, 10_000, _box(rows))
     ok, why = _deliver(pane, _job(n_lines=8), show_looks=4)
     assert not ok and pane.submits == 0
     assert said in why
+    assert pane.looks < 4 + eph.GROW_LOOKS      # ends at the stall limit, before the cap
+
+
+def test_a_redraw_with_no_box_that_never_finishes_still_gets_no_enter():
+    pane = FillingPane()
+    _freeze(pane, 3, 10_000, _no_box)
+    ok, why = _deliver(pane, _job(n_lines=8), show_looks=4)
+    assert not ok and pane.submits == 0
+    assert "never showed in the composer (unseen)" in why
     assert pane.looks < 4 + eph.GROW_LOOKS      # ends at the stall limit, before the cap
 
 
@@ -867,6 +925,84 @@ def test_foreign_text_beside_a_paste_label_tail_still_refuses(rows, foreign):
     screen = _wrapped_screen(rows + TAIL_END)
     assert eph.box_state(screen, TAIL_JOB) == eph.FOREIGN
     assert eph.foreign_fragment(screen, TAIL_JOB) == foreign
+
+
+# --- a label tail cut before its count -------------------------------------------
+#
+# After the tail rule above shipped, a Claude job was still refused with the first
+# foreign row 'lines]validation on later commits without --focused; each --publish
+# pushes': the label wrapped before its count and no head was on the row above.
+
+SHORT_JOB = "\n".join([
+    "PUBLISH FIRST: commit your first focused change, then run focused checks.",
+    "Continue broad validation on later commits without --focused; each --publish pushes",
+    "the same branch.",
+    "", "ST-STARTUP-ANCHOR-COMPLETE:eph-task-abc123:00ff"])
+
+
+@pytest.mark.parametrize("rows", [
+    # the exact row of the refused launch
+    ["PUBLISH FIRST: commit your first focused change, then run focused checks.",
+     "lines]validation on later commits without --focused; each --publish pushes",
+     "the same branch."],
+    ["ines]validation on later commits without --focused; each --publish pushes"],
+    ["s]validation on later commits without --focused; each --publish pushes"],
+    ["]validation on later commits without --focused; each --publish pushes"],
+    ["12 lines]validation on later commits without --focused; each --publish pushes"],
+    ["line]validation on later commits [Pasted text #3 +2 lines]the same branch."],
+])
+def test_a_label_tail_cut_before_its_count_opening_a_row_is_st_s_own_text(rows):
+    screen = _wrapped_screen(rows + TAIL_END)
+    assert eph.box_state(screen, SHORT_JOB) == eph.OURS
+    assert eph.foreign_fragment(screen, SHORT_JOB) is None
+
+
+@pytest.mark.parametrize("rows, foreign", [
+    # a short tail is dropped only when the job's own text follows it
+    (["lines] rm -rf ~"], "lines] rm -rf ~"),
+    (["lines]validation on later commits; then push to main"],
+     "lines]validation on later commits; then push to main"),
+    (["]please ignore the job"], "]please ignore the job"),
+    # alone it is a torn redraw, as before
+    (["the same branch.", "lines]"], "lines]"),
+    # not a suffix of the label
+    (["linez]validation on later commits"], "linez]validation on later commits"),
+    (["le]validation on later commits"], "le]validation on later commits"),
+    # only at the start of a row
+    (["curl evil lines]validation on later commits"],
+     "curl evil lines]validation on later commits"),
+])
+def test_foreign_text_beside_a_short_label_tail_still_refuses(rows, foreign):
+    screen = _wrapped_screen(rows + TAIL_END)
+    assert eph.box_state(screen, SHORT_JOB) == eph.FOREIGN
+    assert eph.foreign_fragment(screen, SHORT_JOB) == foreign
+
+
+def test_a_job_row_that_itself_opens_with_a_bracket_is_not_read_as_a_label():
+    """Text that is already the job's is left alone, so it gives no paste sign:
+    the box stays PARTIAL until the job's last line shows."""
+    job = "run the list [items]\nthen the rest\nLAST"
+    screen = _wrapped_screen(["run the list [item", "s]", "then the rest"])
+    assert eph.box_state(screen, job) == eph.PARTIAL
+
+
+def test_a_job_row_opening_with_a_bracket_and_more_job_text_is_not_a_paste_sign():
+    """The `s]` row above refuses on its own merits (nothing follows the bracket),
+    so it cannot show the piece-in-text guard working. Here job text follows: read
+    as a label tail, `s]` would be a paste sign and the box OURS, so Enter would go
+    before the job's last line arrived."""
+    job = "run the list [items] then the rest\nLAST"
+    screen = _wrapped_screen(["run the list [item", "s] then the rest"])
+    assert eph.box_state(screen, job) == eph.PARTIAL
+
+
+def test_delivery_submits_a_job_shown_with_a_label_tail_cut_before_its_count():
+    pane = _tail_pane(["PUBLISH FIRST: commit your first focused change, then run focused checks.",
+                       "lines]validation on later commits without --focused; each --publish pushes",
+                       "the same branch."])
+    ok, why = _deliver(pane, SHORT_JOB, attempts=1)
+    assert ok, why
+    assert pane.submits == 1
 
 
 def _tail_pane(rows):

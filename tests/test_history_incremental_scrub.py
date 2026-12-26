@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import subprocess
@@ -38,11 +39,25 @@ class Archive:
         self.marker = self.out / "tester/a.jsonl.scrub-policy"
         self.source.parent.mkdir(parents=True)
 
-    def scrub(self, *args):
+    def scrub(self, *args, **extra):
         env = dict(os.environ, ST_HISTORY_DIR=str(self.raw),
-                   ST_HISTORY_SCRUBBED_DIR=str(self.out))
+                   ST_HISTORY_SCRUBBED_DIR=str(self.out), **extra)
         return subprocess.run([str(self.script), "--agent", "tester", *args], env=env,
                               capture_output=True, text=True, timeout=60)
+
+    def opened(self, tmp_path):
+        """Run a scrub; return its result and the transcript files it opened."""
+        hook, log = tmp_path / "audit", tmp_path / "audit/opened"
+        hook.mkdir(exist_ok=True)
+        (hook / "sitecustomize.py").write_text(
+            "import os, sys\n"
+            f"fd = os.open({str(log)!r}, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)\n"
+            "def note(event, args):\n"
+            "    if event == 'open' and str(args[0]).endswith('.jsonl'):\n"
+            "        os.write(fd, os.fsencode(args[0]) + b'\\n')\n"
+            "sys.addaudithook(note)\n")
+        result = self.scrub(PYTHONPATH=str(hook))
+        return result, set(log.read_text().splitlines())
 
     def cleaned(self, *args):
         result = self.scrub(*args)
@@ -74,6 +89,207 @@ def test_append_cleans_only_the_new_records(archive, tmp_path):
     assert TOKEN.encode() not in archive.derived.read_bytes()
 
 
+def random_record(rng, number):
+    return rng.choice([
+        lambda: line(text=f"plain {number} \u00e9\u2028"),
+        lambda: line(text=f"token {number} {TOKEN}"),
+        lambda: line(text=f"{number} {KEY}"),
+        lambda: line(type="tool_result", content=f"result {number}"),
+        lambda: line(role="user", toolUseResult={"stdout": TOKEN}, number=number),
+        lambda: b"not json %d\n" % number,
+        lambda: b"\n",
+        lambda: b'{"carriage": 1}\r\n',
+    ])()
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_any_sequence_of_changes_equals_a_full_scrub(tmp_path, seed):
+    rng, archive, raw = random.Random(seed), Archive(tmp_path / "live"), b""
+    steps = ["append", "half", "append", "truncate", "append", "rewrite", "half", "append"]
+    rng.shuffle(steps)
+    for number, step in enumerate(steps):
+        added = b"".join(random_record(rng, 10 * number + i) for i in range(rng.randint(1, 4)))
+        if step == "truncate":
+            raw = raw[:rng.randint(0, len(raw))]
+        elif step == "rewrite":
+            raw = raw.replace(b"plain", b"other") + added
+        elif step == "half":
+            raw += added + (partial := line(text=f"half {TOKEN} {KEY}"))[:rng.randint(1, len(partial))]
+        else:
+            raw += added
+        # Capture publishes a new file; an in-place write is covered too.
+        target = archive.source
+        if rng.random() < .5:
+            target = target.with_suffix(".new")
+        target.write_bytes(raw)
+        target.replace(archive.source)
+        archive.cleaned()
+        derived = archive.derived.read_bytes()
+        assert derived == full(tmp_path, raw), (seed, number, step)
+        assert TOKEN.encode() not in derived and b"c3ludG" not in derived
+        assert (mode(archive.derived), mode(archive.derived.parent)) == (0o600, 0o700)
+
+
+def test_append_extends_the_derivative_in_place(archive, tmp_path):
+    inode = archive.derived.stat().st_ino
+    archive.source.write_bytes(BASE + line(text="more"))
+    assert archive.cleaned() == 1
+    assert archive.derived.stat().st_ino == inode
+    # A rewrite must not be patched into the old file: readers keep a whole one.
+    archive.source.write_bytes(line(text="rewritten"))
+    archive.cleaned()
+    assert archive.derived.stat().st_ino != inode
+
+
+@pytest.mark.parametrize("shape", ["hardlink", "public"])
+def test_shared_derivative_is_replaced_and_not_changed_in_place(archive, tmp_path, shape):
+    old = archive.derived.read_bytes()
+    other = tmp_path / "other"
+    if shape == "hardlink":
+        os.link(archive.derived, other)
+    else:
+        archive.derived.chmod(0o644)
+    archive.source.write_bytes(BASE + line(text="more"))
+    assert archive.cleaned() == 1
+    assert archive.derived.read_bytes() == full(tmp_path, archive.source.read_bytes())
+    assert mode(archive.derived) == 0o600
+    assert shape == "public" or other.read_bytes() == old
+
+
+@pytest.mark.parametrize("written", ["part of the append", "append without its record"])
+def test_interrupted_append_is_completed_by_the_next_run(archive, tmp_path, written):
+    marker = archive.marker.read_bytes()
+    archive.source.write_bytes(BASE + line(text="more"))
+    archive.cleaned()
+    archive.marker.write_bytes(marker)
+    if written == "part of the append":
+        os.truncate(archive.derived, archive.derived.stat().st_size - 5)
+    assert archive.cleaned() == 1
+    assert archive.derived.read_bytes() == full(tmp_path, archive.source.read_bytes())
+
+
+def disk_calls(archive, tmp_path):
+    """Run a scrub; return its fsync and replace calls in order."""
+    hook, log = tmp_path / "audit", tmp_path / "audit/calls"
+    hook.mkdir(exist_ok=True)
+    (hook / "sitecustomize.py").write_text(
+        "import json, os\n"
+        f"log = os.open({str(log)!r}, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)\n"
+        "fsync, replace = os.fsync, os.replace\n"
+        "def note(*call): os.write(log, json.dumps(call).encode() + b'\\n')\n"
+        "def noted_fsync(fd):\n"
+        "    info = os.fstat(fd); fsync(fd); note('fsync', info.st_ino, info.st_size)\n"
+        "def noted_replace(old, new):\n"
+        "    replace(old, new); note('replace', os.stat(new).st_ino, str(new))\n"
+        "os.fsync, os.replace = noted_fsync, noted_replace\n")
+    result = archive.scrub(PYTHONPATH=str(hook))
+    assert result.returncode == 0, result.stdout + result.stderr
+    return [json.loads(call) for call in log.read_text().splitlines()]
+
+
+@pytest.mark.parametrize("shape", ["append", "full", "hardlink", "relocated-full"])
+def test_derivative_is_on_the_disk_before_its_record(archive, tmp_path, shape):
+    archive.source.write_bytes(BASE + line(text="more"))
+    if shape == "hardlink":
+        os.link(archive.derived, tmp_path / "other")
+    elif shape == "relocated-full":
+        relocate(archive, tmp_path)
+    if "full" in shape:
+        archive.marker.unlink()
+    calls = disk_calls(archive, tmp_path)
+    leaf = archive.derived.resolve()
+    record = calls.index(["replace", archive.marker.stat().st_ino, str(archive.marker)])
+    # The size shows that the buffered bytes were written before the fsync.
+    synced = calls.index(["fsync", leaf.stat().st_ino, leaf.stat().st_size])
+    assert synced < record
+    if shape != "append":
+        # A new file also needs its name on the disk, in its own directory.
+        named = calls.index(["replace", leaf.stat().st_ino, str(leaf)])
+        directory = [i for i, call in enumerate(calls)
+                     if call[:2] == ["fsync", leaf.parent.stat().st_ino]]
+        assert synced < named < directory[0] < record
+
+
+@pytest.mark.parametrize("shape", ["shorter", "longer"])
+def test_old_derivative_with_a_new_record_is_rebuilt(archive, tmp_path, shape):
+    if shape == "longer":
+        # The placeholder of a half-written line is longer than this whole record.
+        archive.source.write_bytes(BASE + b'{"a"')
+        archive.cleaned()
+    old = archive.derived.read_bytes()
+    archive.source.write_bytes(BASE + b'{"a": 1}\n')
+    archive.cleaned()
+    new = archive.derived.read_bytes()
+    assert (len(old) > len(new)) == (shape == "longer")
+    archive.derived.write_bytes(old)  # what a crash left when only the record was kept
+    assert archive.cleaned() == 5
+    assert archive.derived.read_bytes() == new == full(tmp_path, archive.source.read_bytes())
+    assert archive.cleaned() == 0
+
+
+def test_unchanged_sessions_are_judged_without_reading_them(archive, tmp_path):
+    second = archive.raw / "tester/b.jsonl"
+    second.write_bytes(BASE)
+    archive.cleaned()
+    result, opened = archive.opened(tmp_path)
+    assert result.returncode == 0 and opened == set()
+    # The probe can see an opened file, and only the changed session is opened.
+    second.write_bytes(BASE + line(text="more"))
+    result, opened = archive.opened(tmp_path)
+    assert result.returncode == 0
+    assert opened == {str(second), str(archive.out / "tester/b.jsonl")}
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_refused_relocation_is_checked_once_and_stays_refused(archive, tmp_path, dirty):
+    target = relocate(archive, tmp_path, directory=0o775)
+    if dirty:
+        target.write_text(json.dumps({"text": TOKEN}) + "\n")
+    archive.source.write_bytes(BASE + line(text="more"))
+    expected = 2 if dirty else 1
+    result, opened = archive.opened(tmp_path)
+    # The transcript is not cleaned for a write that is going to be refused.
+    assert result.returncode == expected and opened == {str(archive.derived)}
+    result, opened = archive.opened(tmp_path)
+    assert result.returncode == expected and opened == set()
+    assert "need 0700" in result.stderr and "NOT CLEAN" in result.stdout
+    # A kept count belongs to one exact file: new bytes are parsed again.
+    target.write_text(json.dumps({"text": "clean" if dirty else TOKEN}) + "\n")
+    result, opened = archive.opened(tmp_path)
+    assert result.returncode == 3 - expected and opened == {str(archive.derived)}
+    verdicts = archive.out / "tester/.scrub-residual.json"
+    assert mode(verdicts) == 0o600 and TOKEN not in verdicts.read_text()
+
+
+def test_kept_residual_count_does_not_outlive_its_policy(archive, tmp_path):
+    relocate(archive, tmp_path, directory=0o775)
+    archive.source.write_bytes(BASE + line(text="more"))
+    assert archive.scrub().returncode == 1
+    archive.script = changed_policy(tmp_path)
+    assert archive.scrub().returncode == 2
+
+
+def test_contaminated_unchanged_session_is_reported_at_every_run(archive):
+    archive.derived.write_text(json.dumps({"text": TOKEN}) + "\n")
+    for _ in range(2):
+        result = archive.scrub()
+        assert result.returncode == 2 and "NOT CLEAN" in result.stdout
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_hits_are_reported_when_their_count_cannot_be_kept(archive, dirty):
+    (archive.out / "tester/.scrub-residual.json").mkdir()  # cannot be replaced by a file
+    if dirty:
+        archive.derived.write_text(json.dumps({"text": TOKEN}) + "\n")
+    else:
+        os.utime(archive.derived, ns=(1, 1))
+    for _ in range(2):
+        result = archive.scrub()
+        assert result.returncode == (2 if dirty else 1)
+        assert f"{archive.out / 'tester'}: {int(dirty)}\n" in result.stdout
+        assert "FAILED to keep residual counts" in result.stderr
+
+
 @pytest.mark.parametrize("change", ["rewrite-same-length", "rewrite-and-grow", "truncate", "empty"])
 def test_changed_source_falls_back_to_a_full_scrub(archive, tmp_path, change):
     rewritten = BASE.replace(b"first", b"other")
@@ -90,7 +306,7 @@ def test_changed_source_falls_back_to_a_full_scrub(archive, tmp_path, change):
     assert b"first" not in archive.derived.read_bytes() or change == "truncate"
 
 
-def test_policy_change_cleans_every_record_again(archive, tmp_path):
+def changed_policy(tmp_path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     shutil.copy(SCRIPTS / "history_archive.py", scripts)
@@ -98,8 +314,12 @@ def test_policy_change_cleans_every_record_again(archive, tmp_path):
     changed.write_text(SCRUB.read_text().replace(
         'PATS = [\n', 'PATS = [\n    ("new", re.compile(rb"first")),\n'))
     changed.chmod(0o755)
+    return changed
+
+
+def test_policy_change_cleans_every_record_again(archive, tmp_path):
     assert b"first" in archive.derived.read_bytes()
-    archive.script = changed
+    archive.script = changed_policy(tmp_path)
     assert archive.cleaned() == 4
     assert b"first" not in archive.derived.read_bytes()
     assert b"[REDACTED:new:" in archive.derived.read_bytes()

@@ -157,7 +157,9 @@ def test_refusal_names_the_card(job, tmp_path, capsys):
     link.symlink_to(elsewhere)
     assert run(root) != 0
     output = capsys.readouterr()
-    assert not output.out
+    receipt = json.loads(output.out)
+    assert 'agents' not in receipt
+    assert receipt['refused'] == {'name': JOB, 'reason': 'skill destination leaves workspace: search'}
     assert f'registration refused for {JOB}: skill destination leaves workspace: search' in output.err
 
 
@@ -390,3 +392,95 @@ def test_git_failure_on_retired_link_is_not_reported_as_leaving_workspace(job, m
                        match='^cannot determine repository-owned kit paths: old$'):
         P.provision(card, root)
     assert (ws / '.claude/skills/old').readlink() == old
+
+
+@pytest.mark.parametrize('name', ['search', 'old'])
+def test_redirect_after_git_check_preserves_tracked_link(job, monkeypatch, name, data_skills):
+    root, ws, source, card = job
+    P.provision(card, root)
+    skills = ws / '.claude/skills'
+    if name == 'old':
+        # Isolate retirement so an active write cannot catch the swap first.
+        data_skills.clear()
+        old = ws / 'skills/old'
+        old.mkdir(parents=True)
+        (skills / name).symlink_to(old)
+        (ws / '.shantytown-tooling.json').write_text(json.dumps({
+            'skills': {'old': str(old)}}))
+    tracked_link = ws / 'owned' / name
+    tracked_link.parent.mkdir()
+    tracked_link.symlink_to('original')
+    git(ws, 'add', 'owned')
+    assert git(ws, 'ls-files', 'owned') == f'owned/{name}'
+    real_protected = P.protected
+
+    def swap(card, path, **kwargs):
+        owned = real_protected(card, path, **kwargs)
+        if path == skills / name:
+            skills.rename(ws / 'saved')
+            skills.symlink_to(tracked_link.parent)
+        return owned
+
+    monkeypatch.setattr(P, 'protected', swap)
+    with pytest.raises(P.ProvisionError, match=f'parent changed before write: {name}'):
+        P.provision(card, root)
+    assert tracked_link.readlink() == P.Path('original')
+
+
+def test_runtime_redirect_before_mkdir_creates_nothing(job, tmp_path, monkeypatch):
+    root, ws, source, card = job
+    P.provision(card, root)
+    outside = tmp_path / 'empty'
+    outside.mkdir()
+    runtime = ws / '.agents'
+    real_protected = P.protected
+
+    def swap(card, path, **kwargs):
+        owned = real_protected(card, path, **kwargs)
+        if path == runtime / 'skills/search':
+            runtime.rename(ws / 'saved')
+            runtime.symlink_to(outside)
+        return owned
+
+    monkeypatch.setattr(P, 'protected', swap)
+    with pytest.raises(P.ProvisionError, match='parent changed before write: search'):
+        P.provision(card, root)
+    assert list(outside.iterdir()) == []
+
+
+def test_unreadable_skill_parent_refuses_before_mkdir(job, monkeypatch):
+    root, ws, _, card = job
+    parent = ws / '.claude/skills'
+    real_lstat = P.Path.lstat
+
+    def lstat(self):
+        if self == parent:
+            raise PermissionError
+        return real_lstat(self)
+
+    monkeypatch.setattr(P.Path, 'lstat', lstat)
+    with pytest.raises(P.ProvisionError, match='skill link parent unavailable: search'):
+        P.provision(card, root)
+    assert not parent.exists()
+
+
+def test_redirect_after_unlink_refuses_replacement(job, tmp_path, monkeypatch):
+    root, ws, _, card = job
+    P.provision(card, root)
+    link = ws / '.claude/skills/search'
+    link.unlink()
+    link.symlink_to(ws / "untracked")
+    outside = tmp_path / 'empty'
+    outside.mkdir()
+    real_unlink = P.Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        real_unlink(self, *args, **kwargs)
+        if self == link:
+            self.parent.rename(ws / 'saved')
+            self.parent.symlink_to(outside)
+
+    monkeypatch.setattr(P.Path, 'unlink', unlink)
+    with pytest.raises(P.ProvisionError, match='parent changed before write: search'):
+        P.provision(card, root)
+    assert list(outside.iterdir()) == []

@@ -272,6 +272,9 @@ _ENV_ALLOWLIST = {
     # it. Internal provenance marker, never set by an operator.
     "SHANTY_OWNED": "tmux session ownership marker, set by st, not operator config",
     "SHANTY_AGY_RECEIPT": "native process receipt pointer set by the agy launcher, not operator config",
+    # Operator-facing, but configuration.md is being edited by open PRs right now.
+    # Move this to the table once they land; the rot test below fails if both list it.
+    "SHANTY_MAIN_RED_PARENT": "main-red mint parent item; unset creates no parent (table row pending)",
 }
 
 

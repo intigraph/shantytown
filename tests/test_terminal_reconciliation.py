@@ -20,11 +20,11 @@ def job(root, **extra):
 
 def ended(root, **extra):
     rec = job(root, **extra)
+    (eph.ledger_dir(root) / 'reconciliation-enabled').write_text('v1\n')
     eph.record_result(root, rec['name'], 'done', 'source published', 'report', 10)
     rec = eph.read(root, rec['name'])
     rec['state'] = eph.DONE
     eph.write(root, rec)
-    (eph.ledger_dir(root) / 'reconciliation-enabled').write_text('v1\n')
     return rec
 
 
@@ -59,6 +59,7 @@ class Tracker:
 @pytest.mark.parametrize('cause', ['report', 'timeout', 'launch failed', 'stopped'])
 def test_terminal_paths_record_one_outbox(tmp_path, cause):
     rec = job(tmp_path)
+    (eph.ledger_dir(tmp_path) / 'reconciliation-enabled').write_text('v1\n')
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda c: eph.record_result(tmp_path, rec['name'], 'failed', c, c, 10),
                       [cause, 'reap']))
@@ -257,7 +258,7 @@ def test_archived_job_receives_late_merge_while_disabled(tmp_path, archived_job)
     name = archived_job['name']
     assert tr.offer_merge(tmp_path, event, merge_info()) == [name]
     assert tr.offer_merge(tmp_path, event, merge_info()) == []
-    assert [r['name'] for r in eph.records(tmp_path)] == [name]   # restored hot
+    assert not eph.records(tmp_path)
     out = eph.read(tmp_path, name)['terminal_reconciliation']
     assert out['merge']['verified']
     assert out['reason'] == 'merge-observed'
@@ -325,3 +326,42 @@ def test_recover_skips_settled_archive_files(tmp_path, monkeypatch):
 
     monkeypatch.setattr(type(path), 'read_text', checked_read)
     assert tr.recover(tmp_path, Tracker()) == []
+
+
+def test_disabled_result_only_queues_item_settlement(tmp_path):
+    rec = job(tmp_path)
+    saved = eph.record_result(tmp_path, rec['name'], 'done', 'finished', 'report', 10)
+    assert 'terminal_reconciliation' not in saved
+    assert saved['item_status']['settle']['state'] == 'pending'
+
+
+@pytest.mark.parametrize('state', ['pending', 'unknown'])
+def test_disabled_reconciliation_archives_without_losing_history(tmp_path, state):
+    from shantytown import ephemeral_archive as arc
+    rec = _archivable(tmp_path, ended(tmp_path, ticket='ticket-1'), state)
+    now = 10 + 3 * 86400
+    assert arc.archive_pass(tmp_path, now) == []
+    (eph.ledger_dir(tmp_path) / 'reconciliation-enabled').unlink()
+    assert arc.archive_pass(tmp_path, now) == ['ledger archive: moved 1 finished records']
+    assert not eph.records(tmp_path)
+    assert eph.read(tmp_path, rec['name']) == rec
+    assert eph.records(tmp_path, include_archive=True) == [rec]
+    assert eph.records(tmp_path, include_archive=True,
+                       where=lambda row: row.get('ticket') == 'ticket-1') == [rec]
+
+
+def test_new_archived_result_retains_late_merge_without_creating_request(tmp_path):
+    from shantytown import ephemeral_archive as arc
+    rec = job(tmp_path)
+    saved = eph.record_result(tmp_path, rec['name'], 'done', 'finished', 'report', 10)
+    saved.update(state=eph.DONE, torn_down_at=10)
+    with eph.lock(tmp_path):
+        eph.write(tmp_path, saved)
+        arc.move(tmp_path, saved)
+    event = {k: saved[k] for k in ('item', 'repo', 'pr', 'head')}
+    assert tr.offer_merge(tmp_path, event, merge_info()) == [saved['name']]
+    assert tr.offer_merge(tmp_path, event, merge_info()) == []
+    assert not eph.records(tmp_path)
+    got = eph.read(tmp_path, saved['name'])
+    assert 'terminal_reconciliation' not in got
+    assert got['terminal_merge']['verified']

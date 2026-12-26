@@ -349,7 +349,7 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
     else:
         monkeypatch.setattr(cli, '_gh_json', request)
         monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host, **kwargs: pytest.fail('Forgejo API called'))
-    monkeypatch.setattr(cli, '_spawn_canonical_repo', lambda repo: repo)
+    monkeypatch.setattr(cli, '_spawn_canonical_repo', lambda repo, **_: repo)
     monkeypatch.setattr(cli, '_spawn_item_context', lambda *a: '')
     assert _st(root, '--ephemeral', '--job', job, '--repo', 'owner/repo', '--pr', '7',
                '--item', 'item-1', '--head', SHA, '--harness', 'claude', '-n') == cli.OK

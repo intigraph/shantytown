@@ -1,0 +1,89 @@
+# Paths whose pull requests wait for a person.
+#
+# A task job's pull request that changes one of these files opens as a draft
+# with the `hold` label, so nothing can merge it before somebody has read it.
+#
+# One pattern per line, with the rules of .gitignore. `#` starts a comment.
+# Keep it tight: a list that matches everything makes the hold worthless.
+#
+# Left out on purpose: shantytown/cli.py and shantytown/config.py. They carry
+# some of these powers, but also most ordinary work, and a path cannot tell the
+# two apart. Ask for the hold when you start such a job.
+
+# This list, and the code that reads it, opens the pull request and holds it.
+/.github/hold-paths.txt
+/shantytown/pr_hold.py
+/shantytown/pr_preflight.py
+/shantytown/task_publication.py
+
+# What a job or crew agent may do: permissions, deny rules, tools, hooks.
+/shantytown/ephemeral.py
+/shantytown/grants.py
+/shantytown/harness.py
+/shantytown/hook_bundles.py
+/shantytown/job_tools.py
+/shantytown/opencode.py
+/shantytown/opencode_bridge.py
+/shantytown/provision.py
+/shantytown/read_only_job.py
+/shantytown/runtime.py
+/shantytown/workspace_kit.py
+
+# Spawn, dispatch and apply.
+/shantytown/dispatch.py
+/shantytown/dispatch_binding.py
+/shantytown/isolated_launch.py
+/shantytown/job_accounts.py
+/shantytown/job_apply*.py
+/shantytown/job_launch.py
+/shantytown/recruit_controller.py
+/shantytown/recruit_launch.py
+/shantytown/recruiter.py
+/shantytown/spawn_preflight.py
+/scripts/macos/job-account-*.sh
+/scripts/st-job-launcher
+
+# Credentials and identity.
+/shantytown/*_auth.py
+/shantytown/*credentials.py
+/shantytown/actor_identity.py
+/shantytown/job_broker.py
+
+# Stop and admission gates, and the gates in front of a merge.
+/shantytown/feed_check.py
+/shantytown/gate_verdict.py
+/shantytown/governor.py
+/shantytown/host_admission.py
+/shantytown/pr_auto_merge.py
+/shantytown/queue_policy.py
+/shantytown/review_hold.py
+/shantytown/stop_event.py
+/shantytown/stop_policy.py
+/shantytown/workflow_approval.py
+
+# Guards.
+/.pre-commit-config.yaml
+/scripts/install-scrub-guard.sh
+/scripts/pre-push-*.sh
+/shantytown/guard.py
+/shantytown/publication_text.py
+/shantytown/stale_guard.py
+
+# Graph reads that every pane makes: plate, ranking, haul, startup, stop.
+/queries/seeds-work-rank-*.ttl
+/shantytown/anchor.py
+/shantytown/backlog_rank.py
+/shantytown/directive_rank.py
+/shantytown/haul_snapshot.py
+/shantytown/policy.py
+/shantytown/query_first.py
+/shantytown/quipu.py
+/shantytown/quipu_read_budget.py
+/shantytown/resume_brief.py
+/shantytown/seeds_plate.py
+/shantytown/seeds_rank.rq
+/shantytown/seeds_read*.py
+/shantytown/session_anchor.py
+
+# The automatic update installs main when these workflows are green.
+/.github/workflows/
