@@ -97,9 +97,12 @@ in the harness itself, not in the brief:
   when every deny is there, MISSING (exit 1) with each absent one named, or
   UNKNOWN (exit 2) when the file cannot be read or parsed.
   For Codex, the check uses Python’s syntax parser and counts only top-level
-  `prefix_rule` calls with literal keyword arguments. Comments, strings and
-  nested calls do not count. This checks the staged rules without executing
-  them or validating the full Starlark language. Run the check as the job
+  `prefix_rule` calls with literal keyword arguments. A module binding of
+  `prefix_rule` or a wildcard import makes the result UNKNOWN. A supplied
+  `justification` must be a string literal. Rules in comments, strings or
+  nested blocks and rules with calls in their arguments do not count.
+  The checker never executes staged rules and does not validate the full
+  Starlark language. Run the check as the job
   UID or as root. The controller gets UNKNOWN because the file is private
   to the job UID. Both commands read the same lists that attended jobs
   get, so a deny added for attended jobs is required for unattended ones

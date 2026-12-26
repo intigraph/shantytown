@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import symtable
 import sys
 from pathlib import Path
 
@@ -59,8 +60,17 @@ def emit(harness: str) -> str:
 def _codex_forbids(text: str) -> list:
     """Inspect direct module statements only. Walking the whole tree would
     count rules in uncalled functions and unreachable branches."""
+    module = ast.parse(text)
+    # A matching call name proves nothing if the file supplies its own
+    # implementation. The symbol table keeps function-local bindings separate.
+    scope = symtable.symtable(text, "<rules>", "exec")
+    if "prefix_rule" in scope.get_identifiers() and scope.lookup("prefix_rule").is_local():
+        raise ValueError("module shadows prefix_rule")
+    if any(isinstance(node, ast.alias) and node.name == "*" for node in ast.walk(module)):
+        raise ValueError("wildcard import may shadow prefix_rule")
+
     patterns = []
-    for stmt in ast.parse(text).body:
+    for stmt in module.body:
         if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
             continue
         call = stmt.value
@@ -71,9 +81,14 @@ def _codex_forbids(text: str) -> list:
         names = {kw.arg for kw in call.keywords}
         if call.args or None in names or len(names) != len(call.keywords):
             continue
+        # literal_eval accepts set(), even inside a literal container.
+        if any(isinstance(node, ast.Call) for kw in call.keywords for node in ast.walk(kw.value)):
+            continue
         try:
             args = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
         except (ValueError, TypeError):
+            continue
+        if "justification" in args and not isinstance(args["justification"], str):
             continue
         if args.get("decision") == "forbidden" and "pattern" in args:
             patterns.append(args["pattern"])

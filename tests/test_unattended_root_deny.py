@@ -151,3 +151,40 @@ def test_codex_nested_rules(tmp_path, header):
 def test_codex_nonliteral_argument(tmp_path):
     text = urd.emit("codex").replace("justification=", "justification=reason or ", 1)
     assert urd.check("codex", _staged(tmp_path, "codex", text)) == (urd.MISSING, [urd.required("codex")[0]])
+
+
+@pytest.mark.parametrize("binding", [
+    "def prefix_rule(**kwargs): pass",
+    "prefix_rule = None",
+    "from rules import noop as prefix_rule",
+    "from rules import *",
+    "if enabled:\n    prefix_rule = noop",
+])
+def test_codex_shadowed_prefix_rule_is_unknown(tmp_path, binding):
+    text = binding + "\n" + urd.emit("codex")
+    assert urd.check("codex", _staged(tmp_path, "codex", text))[0] == urd.UNKNOWN
+
+
+def test_codex_local_binding_does_not_shadow_module_calls(tmp_path):
+    text = "def unused():\n    prefix_rule = None\n" + urd.emit("codex")
+    assert urd.check("codex", _staged(tmp_path, "codex", text)) == (urd.OK, [])
+
+
+@pytest.mark.parametrize("argument", [
+    "justification=set()",
+    "justification=42",
+    "justification=None",
+    "match=[set()]",
+])
+def test_codex_invalid_rule_argument(tmp_path, argument):
+    first = urd.required("codex")[0]
+    rule = eph._codex_forbid(first)
+    invalid = rule.split("justification=")[0] + argument + ")"
+    text = urd.emit("codex").replace(rule, invalid, 1)
+    assert urd.check("codex", _staged(tmp_path, "codex", text)) == (urd.MISSING, [first])
+
+
+def test_codex_justification_is_optional(tmp_path):
+    first = eph._codex_forbid(urd.required("codex")[0])
+    text = urd.emit("codex").replace(first, first.split(", justification=")[0] + ")", 1)
+    assert urd.check("codex", _staged(tmp_path, "codex", text)) == (urd.OK, [])
