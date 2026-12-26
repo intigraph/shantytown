@@ -282,6 +282,9 @@ class Ephemeral:
     # Claude Code's scratch folder of an ended job (shantytown/job_scratch.py):
     # off, list (report only) or remove.
     scratch_reap: str = "off"
+    scratch_parent: str = ""
+    scratch_jobs: int | str = 0
+    scratch_min_free_gb: int = 0
     # Added to an item when its task job ends with `part`, so that a merge does not
     # close it (shantytown/job_item_status.py). Empty = st changes no label.
     part_label: str = ""
@@ -1913,7 +1916,8 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes", "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
                    "disk_floor_gb", "disk_path", "tool_cache_margin_gb", "test_workers",
-                   "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "part_label", "cpu_weight", "build_root", "build_idle_minutes",
+                   "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap",
+                   "scratch_parent", "scratch_jobs", "scratch_min_free_gb", "part_label", "cpu_weight", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "legacy_job_wakes", "paused_agents", "spawn_roles", "ssh_gates"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
@@ -2012,13 +2016,13 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         values['forge_review_token_ref'] = review_ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "queue_age_limit_hours",
-                "priority_slots", "stranded_grace_minutes", "disk_floor_gb", "tool_cache_margin_gb",
+                "priority_slots", "stranded_grace_minutes", "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb",
                 "test_workers", "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
                              "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
-                             "disk_floor_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight",
+                             "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight",
                              "lifetime_minutes",
                              "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:
@@ -2029,6 +2033,14 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f"{path}: ephemeral.priority_slots must be below max_agents "
                           f"({values['max_agents']}), or ordinary work never runs; "
                           f"got {values['priority_slots']}")
+    parent = tbl.get("scratch_parent", "")
+    if not isinstance(parent, str):
+        raise ConfigError(f"{path}: ephemeral.scratch_parent must be a string")
+    values["scratch_parent"] = parent
+    jobs = tbl.get("scratch_jobs", 0)
+    if jobs not in ("", "all") and (type(jobs) is not int or jobs < 0):
+        raise ConfigError(f"{path}: ephemeral.scratch_jobs must be empty, all or a nonnegative integer")
+    values["scratch_jobs"] = jobs or 0
     values["scratch_reap"] = tbl.get("scratch_reap", Ephemeral.scratch_reap)
     if values["scratch_reap"] not in ("off", "list", "remove"):
         raise ConfigError(f"{path}: ephemeral.scratch_reap must be off, list or remove, "

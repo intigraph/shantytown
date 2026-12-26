@@ -4308,6 +4308,8 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
             roots.append(extra)
     if short := job_tmpdir(rec):
         roots.append(str(short))
+        if rec.get("scratch_identity"):
+            roots.append(rec["scratch_tmpdir"])
     from .job_writable_tracked import writable_files
     try:
         if not rec.get("read_only"):
@@ -4450,7 +4452,7 @@ def codex_job_tool_env(rec: dict) -> dict:
         return {}
     env = {key: str(base / leaf) for key, leaf in JOB_TOOL_ENV.items()}
     if short := job_tmpdir(rec):
-        env["TMPDIR"] = str(short)
+        env["TMPDIR"] = rec.get("scratch_tmpdir", str(short))
         # systemd 259 reaches the user manager only through
         # $XDG_RUNTIME_DIR/systemd/private and ignores DBUS_SESSION_BUS_ADDRESS
         # for --user. Under the worktree that socket path passed AF_UNIX's
@@ -4832,10 +4834,13 @@ def codex_daemon_sandbox_args(name: str, home: Path) -> list:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
         raise Refused(f"{path} is unreadable; refusing to guess the job sandbox") from None
+    from . import job_tmp
     args = data.get("args") if isinstance(data, dict) else None
     if (data.get("name") != name or not isinstance(args, list) or len(args) % 2
             or any(args[i] != "-c" or not isinstance(args[i + 1], str)
-                   or not (_SANDBOX_ARG.fullmatch(args[i + 1]) or _no_push_arg(args[i + 1])) for i in range(0, len(args), 2))):
+                   or not (_SANDBOX_ARG.fullmatch(args[i + 1]) or _no_push_arg(args[i + 1])
+                           or job_tmp.sandbox_arg(args[i + 1], args, JOB_TMP_PARENT))
+                   for i in range(0, len(args), 2))):
         raise Refused(f"{path} is not an st job sandbox; refusing to launch with it")
     return build_args + args
 
@@ -7466,6 +7471,9 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     # Workspace stashes preserve source, not unrelated database/test scratch.
     # The job has ended; TMPDIR retains its own identity checks and receipt.
     out['tmpdir_teardown'] = remove_job_tmpdir(rec)
+    if rec.get("scratch_identity"):
+        from . import job_tmp
+        out["scratch_teardown"] = job_tmp.remove(rec)
     # Exact external owner declarations also apply to scratch-only jobs.
     from . import event_cleanup
     try:
