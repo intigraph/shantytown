@@ -134,7 +134,12 @@ def _owns_trees(root, name, trees) -> bool:
         rec = eph.read(root, name)
         if not isinstance(rec, dict) or rec.get("name") != name or not rec.get("result"):
             return False
-        recorded = {Path(p).resolve(strict=True) for p in eph._ended_trees(rec)}
+        recorded = set()
+        for path in map(Path, eph._ended_trees(rec)):
+            # Resolving a replaced checkout would grant ownership of its target.
+            if path.is_symlink():
+                return False
+            recorded.add(path.resolve(strict=True))
         return bool(recorded) and all(Path(p).resolve(strict=True) in recorded for p in trees)
     except (OSError, ValueError, RuntimeError, TypeError, AttributeError, eph.Refused):
         return False

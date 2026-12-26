@@ -832,7 +832,7 @@ def test_a_named_forge_is_never_reached(_no_real_fleet, dead_forge_transport, tm
 
 
 @pytest.mark.parametrize("operation", ["cleanup", "rescue"])
-@pytest.mark.parametrize("target", ["foreign", "link", "unrecorded", "unreadable"])
+@pytest.mark.parametrize("target", ["foreign", "link", "redirected", "unrecorded", "unreadable"])
 def test_ended_job_must_own_every_tree(tmp_path, parents, operation, target):
     remote = _strange_tree(tmp_path)
     foreign = tmp_path / "gt" / "app-wt" / OTHER
@@ -842,32 +842,46 @@ def test_ended_job_must_own_every_tree(tmp_path, parents, operation, target):
     _record(tmp_path, **ENDED, workspace=None if target == "unrecorded" else str(own))
     if target == "unreadable":
         eph._path(tmp_path, JOB).write_text("{")
+    if target == "redirected":
+        recorded = own
+        own = recorded.with_name("original")
+        _git("-C", foreign, "worktree", "move", recorded, own)
+        recorded.symlink_to(foreign)
     tree = foreign
     if target == "link":
         tree = tmp_path / "link"
         tree.symlink_to(foreign)
     parents(JOB)
     if operation == "cleanup":
-        rows = event_cleanup.cleanup(tmp_path, JOB, iter([own, tree]), trigger="end",
+        targets = [tree] if target == "redirected" else [own, tree]
+        rows = event_cleanup.cleanup(tmp_path, JOB, iter(targets), trigger="end",
                                      busy=lambda p: False, dry_run=False)
         assert not (tmp_path / "cleanup").exists()
         assert "refused" in rows[0]["reason"]
     else:
         assert "refused" in workspace_preservation.rescue(tree, JOB, event_cleanup.git, root=tmp_path)
+    if target == "redirected":
+        assert recorded.readlink() == foreign
     assert own.is_dir() and foreign.is_dir()
     assert _branches(remote) == ["main"]
 
 
-def test_ended_job_can_rescue_and_clean_recorded_trees(tmp_path, parents):
+@pytest.mark.parametrize("linked_root", [False, True])
+def test_ended_job_can_rescue_and_clean_recorded_trees(tmp_path, parents, linked_root):
     remote = _strange_tree(tmp_path, JOB)
     tree = tmp_path / "gt" / "app-wt" / JOB
     clean = tree.with_name("additional")
     _git("-C", tree, "worktree", "add", "-q", "--detach", clean, "main")
+    if linked_root:
+        root = tmp_path / "linked-root"
+        root.symlink_to(tree.parent)
+        tree, clean = root / tree.name, root / clean.name
     _record(tmp_path, **ENDED, workspace=str(tree), worktrees=[{"workspace": str(clean)}])
     parents(JOB)
     assert workspace_preservation.rescue(tree, JOB, event_cleanup.git, root=tmp_path) == "rescued"
     assert _branches(remote) == ["main", "wt/rescue/" + JOB]
-    event_cleanup.cleanup(tmp_path, JOB, [clean], trigger="end", busy=lambda p: False, dry_run=False)
+    # Cleanup requires the physical path even when the ledger uses a linked root.
+    event_cleanup.cleanup(tmp_path, JOB, [clean.resolve()], trigger="end", busy=lambda p: False, dry_run=False)
     assert not clean.exists()
 
 
