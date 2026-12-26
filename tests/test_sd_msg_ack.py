@@ -14,6 +14,9 @@ from test_message_graph_inbox import FakeLegacy
 WINDOW = 'https://example.test/board/messages/2026-W52'
 
 
+UNKNOWN_ACK = "error: unrecognized subcommand 'ack'"
+
+
 def ok(value):
     return SimpleNamespace(returncode=0, stdout=json.dumps(value), stderr='')
 
@@ -132,18 +135,37 @@ def lost(_):
 
 
 @pytest.mark.parametrize('answer', [
+    lambda i: failed(f'HTTP 503: "{UNKNOWN_ACK}"'),
+    lambda i: failed(UNKNOWN_ACK),
+    lambda i: failed(f'HTTP 503: "{UNKNOWN_ACK}"', 2),
+    lambda i: failed(f"upstream error\n{UNKNOWN_ACK}", 2),
+    lambda i: failed(f"{UNKNOWN_ACK} in upstream response", 2),
+    lambda i: failed("error: unrecognized subcommand 'read'", 2),
+    lambda i: SimpleNamespace(returncode=2, stderr='', stdout=json.dumps(
+        {'error': {'message': UNKNOWN_ACK}})),
     lost, lambda i: failed('quipu /update answered HTTP 503'),
     lambda i: failed("unexpected argument '--window'", 2),
     lambda i: SimpleNamespace(returncode=0, stdout='', stderr=''),
     lambda i: ok([]), lambda i: ok(dict(id=i)), lambda i: ok(dict(id=i, marked='true')),
     lambda i: ok(dict(id='msg-9', marked=True))])
-def test_lost_or_malformed_reply_is_unknown_without_a_wider_read(answer):
+@pytest.mark.parametrize('direct', [False, True])
+def test_lost_or_malformed_reply_is_unknown_without_a_wider_read(answer, direct):
     sd = Sd()
     box = listed(sd)
     sd.ack = answer
+
+    def acknowledge():
+        if direct:
+            return box._tracker.ack_message('msg-0', to='reader', window=WINDOW)
+        return box.mark_read('reader', ['msg-0'])
+
     with pytest.raises(RuntimeError, match='UNKNOWN'):
-        box.mark_read('reader', ['msg-0'])
+        acknowledge()
     assert sd.verbs() == ['ack']
+    assert sd.rows['msg-0']['read_at'] is None
+    sd.ack = None
+    assert acknowledge()
+    assert sd.verbs() == ['ack', 'ack']
 
 
 def test_error_in_a_batch_stops_and_keeps_every_body():
@@ -176,10 +198,14 @@ def test_unlisted_refusal_leaves_the_whole_selection_unmarked():
     assert sd.verbs() == ['show'] and box._legacy.marked == []
 
 
-def test_sd_without_ack_keeps_show_and_read_and_is_asked_once():
+@pytest.mark.parametrize('diagnostic', [
+    UNKNOWN_ACK,
+    UNKNOWN_ACK + "\n\nUsage: sd msg <COMMAND>\n\nFor more information, try '--help'.\n",
+])
+def test_sd_without_ack_keeps_show_and_read_and_is_asked_once(diagnostic):
     sd = Sd(3)
     box = listed(sd)
-    sd.ack = lambda i: failed("error: unrecognized subcommand 'ack'", 2)
+    sd.ack = lambda i: failed(diagnostic, 2)
     assert [m.id for m in box.mark_read('reader', ['msg-0', 'msg-1'])] == ['msg-0', 'msg-1']
     assert sd.verbs() == ['ack', 'show', 'show', 'read']
     sd.calls.clear()

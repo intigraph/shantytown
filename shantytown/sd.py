@@ -34,7 +34,7 @@ import subprocess
 from dataclasses import dataclass
 
 from .item_status import PLATE_STATUSES
-from .br import BrTracker, _failure_reason
+from .br import BrTracker, _failure_reason, _unknown_msg_ack
 from . import operator_policy
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
@@ -695,11 +695,10 @@ class SdTracker(BrTracker):
             # The mark may have landed. Repeating the same ack is safe.
             raise RuntimeError(f"sd msg ack UNKNOWN: no answer in {error.timeout}s") from error
         if result.returncode:
-            reason = _failure_reason(result)
-            if "unrecognized subcommand 'ack'" in reason:
+            if _unknown_msg_ack(result):
                 self._message_ack_unsupported = True
                 return None
-            raise RuntimeError(f"sd msg ack UNKNOWN: {reason}")
+            raise RuntimeError(f"sd msg ack UNKNOWN: {_failure_reason(result)}")
         try:
             value = json.loads(result.stdout)
             if value["id"] != ident or type(value["marked"]) is not bool:
