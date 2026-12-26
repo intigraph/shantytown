@@ -15,10 +15,10 @@ def profile(**kw):
     return jobs.validate_specs({"task": dict(mcp_servers=["bobbin"], skills=[], **kw)}, eph.JOBS)["task"]
 
 
-def record(root, ws, harness="claude", spec=None):
-    policy = config.Ephemeral(jobs={"task": spec or profile()})
-    rec = {"name": "eph-task-a1b2c3", "job": "task", "harness": harness,
-           "workspace": str(ws), "state": eph.LAUNCHING, "jobspec": jobs.bind(policy, "task")}
+def record(root, ws, harness="claude", spec=None, job="task"):
+    policy = config.Ephemeral(jobs={job: spec or profile()})
+    rec = {"name": f"eph-{job}-a1b2c3", "job": job, "harness": harness,
+           "workspace": str(ws), "state": eph.LAUNCHING, "jobspec": jobs.bind(policy, job, harness)}
     eph.write(root, rec)
     return rec, Agent(name=rec["name"], role="worker", harness=harness, workspace=str(ws))
 
@@ -415,6 +415,33 @@ def _task_job(tmp_path, item, server=None):
     if item is not None:
         eph.write(tmp_path, dict(rec, item=item))
     return rec, card, ws
+
+
+@pytest.mark.parametrize("job,item", [("task", "it-7"), ("review", "it-8"), ("task", None)])
+def test_codex_launch_keeps_native_quipu_headers(tmp_path, monkeypatch, job, item):
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rec, card = record(tmp_path, ws, "codex", _job_server_spec(job=job), job)
+    if item:
+        eph.write(tmp_path, dict(rec, item=item))
+    base = tmp_path / "config.toml"
+    base.write_text('model="fixture"\n')
+    target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
+        "bobbin": {"type": "http", "url": "http://bobbin.invalid/mcp"}}}))
+    assert provision.provision(card, tmp_path) == ["quipu-read"]
+    headers = dict(ANON["headers"])
+    if item:
+        headers["X-Quipu-Task"] = item
+    expected = {"quipu-read": {"url": ANON["url"], "enabled_tools": ["quipu_query"],
+                               "http_headers": headers}}
+    assert tomllib.loads(target.read_text())["mcp_servers"]["quipu-read"]["http_headers"] == headers
+    # Launch filters the already provisioned job file again.
+    final = Path(jobs.prepare_settings(tmp_path, card, str(target)))
+    assert tomllib.loads(final.read_text())["mcp_servers"] == expected
 
 
 def test_a_jobs_quipu_reads_name_its_item_and_the_bound_hash_is_unchanged(tmp_path):
