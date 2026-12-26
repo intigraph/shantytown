@@ -211,7 +211,7 @@ def test_undelivered_escalation_does_not_burn_the_stage(tmp_path):
 
 
 def _governed(tmp_path, priorities, verdict):
-    held = [{"id": f"item-{i}", "assignee": "weaver", "priority": p}
+    held = [{"id": f"item-{i}", "assignee": "weaver", "priority": p, "dependency_count": 0}
             for i, p in enumerate(priorities)]
     reg, panes, clock, _ = _world(tmp_path, held=held)
     logs = []
@@ -344,3 +344,22 @@ def test_unknown_dependency_logs_once_and_still_nudges(tmp_path, monkeypatch, fi
     assert alert.sweep(reg.all().exact())["nudged"]
     line, = logs
     assert "held" in line and "unreadable" in line and "private details" not in line
+
+
+def test_escalation_only_names_items_in_original_nudge(tmp_path, monkeypatch):
+    reads = []
+    def show(cwd, item, **kwargs):
+        reads.append(item)
+        return dict(id=item, open_blockers=["dep"] if len(reads) == 1 else [])
+
+    monkeypatch.setattr("shantytown.feed_check.bd_show", show)
+    rows = [dict(id="formerly-gated", assignee="weaver"),
+            dict(id="ordinary", assignee="weaver", dependency_count=0)]
+    reg, panes, clock, mk = _world(tmp_path, held=rows)
+    for _ in range(3):
+        mk().sweep(reg.all().exact())
+        clock["t"] += 900
+    assert reads == ["formerly-gated", "formerly-gated"]
+    assert len(panes.sent) == 2
+    for _, msg in panes.sent:
+        assert "ordinary" in msg and "formerly-gated" not in msg
