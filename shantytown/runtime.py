@@ -2103,7 +2103,8 @@ class ClaudeRuntime:
         could-not-tell (2) reads as 'go answer the prompt', not 'it died'."""
         return any(c in screen for c in self.CONSENT_MARKERS)
 
-    def awaiting_answer(self, screen: str) -> bool:
+    @classmethod
+    def awaiting_answer(cls, screen: str) -> bool:
         """Is an interactive option-picker up and BLOCKING this pane? (aegis-qxc2)
 
         MEASURED 2026-07-20 (sattler): 7 of 10 workers were sitting on pickers at
@@ -2166,9 +2167,9 @@ class ClaudeRuntime:
         lines = screen.splitlines()
         while lines and not lines[-1].strip():
             lines.pop()
-        tail = "\n".join(lines[-self._QUESTION_TAIL_LINES:])
-        markers = (self.QUESTION_MARKERS + self.TRUST_MARKERS
-                   + (self.TRUST_REPOSITORY_ROW,) + harness_mod.picker_markers())
+        tail = "\n".join(lines[-cls._QUESTION_TAIL_LINES:])
+        markers = (cls.QUESTION_MARKERS + cls.TRUST_MARKERS
+                   + (cls.TRUST_REPOSITORY_ROW,) + harness_mod.picker_markers())
         return any(m in tail for m in markers)
 
     def read_question(self, screen: str):
