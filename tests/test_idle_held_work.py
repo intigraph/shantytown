@@ -451,3 +451,16 @@ def test_an_open_episode_survives_a_failed_read_intact(tmp_path):
     clock["t"] += 30 * 60
     assert mk().sweep(agents) == []                  # and still one notice
     assert len(pushed) == 1
+
+
+def test_lead_notice_excludes_blocked_anchors_and_ready_work(tmp_path):
+    blocked = dict(id="waiting", assignee="ellie", open_blockers=["upstream"])
+    active = [blocked, dict(id="anchor", assignee="ellie", dependencies=[])]
+    ready = [dict(blocked, id="gated"), dict(id="free", assignee="ellie", dependencies=[])]
+    reg, clock, pushed, mk = _world(tmp_path, active=active, ready=ready)
+    mk().sweep(reg.all().exact())
+    clock["t"] += 900
+    assert mk().sweep(reg.all().exact()) == ["ellie"]
+    msg, = pushed
+    assert "anchor" in msg and "1 ready item(s): free" in msg
+    assert "waiting" not in msg and "gated" not in msg

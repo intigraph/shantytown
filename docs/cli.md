@@ -1172,8 +1172,10 @@ priority; no setting is added to crew panes or shell profiles.
   The counting test models two consumers at 60 stops/hour: previously 120 inbox
   observations/hour, now 60 watermark requests/hour on unchanged snapshots.
   This is a synthetic rate, not a production measurement. Durable sends retain
-  their single SDK send; named acknowledgments retain exact ownership reads plus
-  the SDK mark-read call. Their internal server call budgets are unchanged.
+  their single SDK send. Acknowledging a message that the same command listed from
+  the native page is one `sd msg ack`, which checks recipient and unread state in
+  that update. Any other named ID, or an `sd` without that verb, retains the exact
+  ownership read plus the SDK mark-read call.
   The status-bar `--count` TTL cache remains separate.
 - Codex haul continuation backoff is keyed by anchor and item revision. During
   backoff, a lightweight revision probe replaces full active-item hydration.
@@ -1276,6 +1278,10 @@ three change-feed) before this field cache, and three watermark requests after i
 This local measurement excludes initialization and does not establish fleet-wide
 request rates or the one-hour acceptance target.
 
+
+A task launched with `--read-only` can inspect a red default branch or an item
+with a merged PR link without an override, including after a queue wait. A
+brief alone cannot select this mode. Omit `--pr` for a post-merge check.
 
 Ephemeral spawn readiness overrides accept a nonempty reason:
 `--despite-credential`, `--despite-publication`, `--despite-governor`,

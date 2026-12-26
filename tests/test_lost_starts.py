@@ -533,6 +533,56 @@ def test_silent_priority_work_needs_every_condition(root):
     assert "st_eph_silent_priority_unread 1\n" in text
 
 
+def test_silent_priority_resolves_only_blocking_links_at_board_refresh(root, monkeypatch):
+    from subprocess import CompletedProcess
+    from shantytown.sd import SdTracker
+
+    links = {"held": ("blocks", "open"), "released": ("blocks", "closed"),
+             "child": ("parent-child", "open"), "relation": ("relates-to", "open"),
+             "missing": ("blocks", "tombstone"), "unknown": ("blocks", None)}
+    base = dict(status="open", priority=1, labels=["directive"], dependency_count=1)
+    rows = [dict(base, id=item) for item in links] + [dict(base, id="parent", parent="p")]
+    details = [dict(base, id=item, dependencies=[
+        dict(id="target", dependency_type=kind, status=status)])
+        for item, (kind, status) in links.items()]
+    calls = []
+    def read(*args):
+        calls.append(args)
+        return CompletedProcess(args, 0, json.dumps(details))
+
+    tracker = SdTracker()
+    monkeypatch.setattr(tracker, "_bd", read)
+    ls.save_board(root, rows, now=NOW, tracker=tracker)
+    for _ in range(2):
+        assert silent(root) == (["child", "parent", "relation", "released"], ["missing", "unknown"])
+    assert calls == [("show", *sorted(links), "--comments-limit", "0", "--json")]
+
+
+def test_incomplete_or_failed_blocker_batch_never_reuses_a_clear_answer(root):
+    row = dict(id="pending", status="open", priority=0, labels=["directive"], dependency_count=1)
+    clear = dict(row, dependencies=[dict(id="other", dependency_type="blocks", status="closed")])
+    def failed(ids):
+        raise TimeoutError
+
+    tracker = SimpleNamespace(board_dependencies=lambda ids: [clear])
+    ls.save_board(root, [row], now=NOW, tracker=tracker)
+    assert silent(root) == (["pending"], [])
+    for read in (failed, lambda ids: [], lambda ids: [dict(clear, dependencies=[])],
+                 lambda ids: [clear, clear], lambda ids: [dict(clear, dependencies=[{}])]):
+        tracker.board_dependencies = read
+        ls.save_board(root, [row], now=NOW, tracker=tracker)
+        assert silent(root) == ([], ["pending"])
+
+
+def test_board_refresh_caps_the_single_detail_read(root):
+    calls = []
+    rows = [dict(id=f"item-{i}", status="open", priority=0, labels=["directive"],
+                 dependency_count=1) for i in range(130)]
+    ls.save_board(root, rows, now=NOW, tracker=SimpleNamespace(board_dependencies=calls.append))
+    assert len(calls) == 1 and len(calls[0]) == 125
+    assert len(silent(root)[1]) == 130
+
+
 def test_a_stale_listing_gives_no_silent_count(root):
     board(root, {"id": "quiet", "labels": ["directive"]}, at=NOW - 2 * HOUR)
     assert ls.evaluate(root, now=NOW)["silent"] is None
@@ -745,9 +795,9 @@ def test_the_seed_sweep_keeps_its_listing_and_a_failed_copy_costs_nothing(root):
     def sweep(listed):
         return NewSeedNotifier(root, None, None, push=lambda *a: "boss", rows=lambda: rows,
                                directive_reader=lambda r: {}, listed=listed).sweep()
-    sweep(lambda _rows: 1 / 0)
+    sweep(lambda _rows, tracker: 1 / 0)
     assert (root / "notify" / "new-seeds.json").exists()
-    sweep(lambda listed: ls.save_board(root, listed, now=NOW))
+    sweep(lambda listed, tracker: ls.save_board(root, listed, now=NOW, tracker=tracker))
     assert ls._board(root, [])[1] == {"it-1": {"status": "open", "priority": 1, "title": "t"}}
 
 
