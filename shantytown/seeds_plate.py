@@ -1774,9 +1774,12 @@ def unlocks_idle(proof, *, timeout: int) -> bool:
         if not _external_state_ready(row.get("ledger"), now, identifier=identifier):
             return False
         ledger = json.loads(row["ledger"])
-        if (not ledger.get("gates") or not ledger["events"]
-                or any(not gate.get("lapse_generation") for gate in ledger["gates"])
-                or any(not event.get("receipt") for event in ledger["events"])):
+        if not ledger.get("gates") or any(not event.get("receipt") for event in ledger["events"]):
+            return False
+        # A previous unlock receipt cannot settle a later lapse on a reopened item.
+        settled = {event["ready_generation"] for event in ledger["events"]}
+        if any(not gate.get("lapse_generation") or gate["lapse_generation"] not in settled
+               for gate in ledger["gates"]):
             return False
     return True
 

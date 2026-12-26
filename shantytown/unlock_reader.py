@@ -30,7 +30,7 @@ class UnlockReader:
     def events(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         state = json.loads(self.path.read_text()) if self.path.exists() else {"unknown":False}
-        from .sd import BlockerCommandError, SdTracker
+        from .sd import BlockerCommandError, SdTracker, StoreUnproven
         if (not isinstance(state, dict) or type(state.get("unknown")) is not bool
                 or set(state) - {"unknown", "cause"}
                 or not isinstance(state.get("cause", ""), str)):
@@ -48,7 +48,7 @@ class UnlockReader:
                 if self.tracker._use_remote_projection() and unlocks_idle(
                         proof, timeout=self.tracker.timeout):
                     return Answer.complete_read([], how="settled Seeds unlock ledgers")
-            except (OSError, ValueError, TypeError, KeyError) as exc:
+            except (StoreUnproven, OSError, ValueError, TypeError, KeyError) as exc:
                 self.log(f"unlock ledger check UNKNOWN ({type(exc).__name__}), using Seeds")
         if not state["unknown"]:
             write_json_atomic(self.path, {"unknown": True, "cause": "interrupted attempt"})

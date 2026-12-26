@@ -301,3 +301,33 @@ def test_item_revisions_reads_all_items_in_one_bound_query(monkeypatch):
     rows.append(dict(requested="foreign", revision=4))
     with pytest.raises(ValueError, match="identity"):
         seeds_plate.item_revisions(proof, ["lab-1"])
+
+
+@pytest.mark.parametrize("fenced", [True, False])
+def test_schema_timeout_delivers_pending_unlock_under_existing_fence(
+        tmp_path, monkeypatch, capsys, fenced):
+    board = StaleBoard(tmp_path, monkeypatch, count=1)
+    board.rows["lab-0"]["status"] = "blocked"
+    tracker = SdTracker(quipu="http://fixture.invalid", prefix="lab")
+    tracker.prove_store = lambda: SimpleNamespace(graph="https://seeds.local/project/lab")
+    tracker._bd = board.show
+    writes, sent, receipts = [], [], []
+
+    def timeout_ask(proof, statement, timeout):
+        assert statement.startswith("ASK")
+        raise TimeoutError()
+
+    monkeypatch.setattr("shantytown.seeds_plate._query", timeout_ask)
+    tracker.reconcile_blockers = lambda: writes.append("reconcile")
+    tracker.unlock_events = lambda *a, **kw: Answer.complete_read(
+        list(board.events.values()), how="pending")
+    tracker.unlock_receipt = lambda *args: receipts[0] if receipts else None
+    tracker.ack_unlock = lambda key, episode, receipt: receipts.append(receipt)
+    fence = tmp_path / "notify" / "unlock-reconcile.json"
+    fence.write_text(json.dumps({"unknown": fenced}))
+
+    assert sweep(tmp_path, tracker, True, sent) == ["bob"]
+    assert len(sent) == 1 and receipts == ["receipt-1"]
+    assert writes == ([] if fenced else ["reconcile"])
+    assert json.loads(fence.read_text()) == {"unknown": fenced}
+    assert capsys.readouterr().out.count("unlock ledger check UNKNOWN (StoreUnproven)") == 1

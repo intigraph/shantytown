@@ -212,6 +212,18 @@ def test_remote_settled_gates_skip_producer_but_pending_events_do_not(tmp_path, 
     assert calls[-2:] == ["reconcile", "events"]
 
     ledger["events"][0]["receipt"] = "verified"
+    ledger["generation"] = 2
+    ledger["gates"][0]["lapse_generation"] = 2
+    rows[0]["ledger"] = json.dumps(ledger)
+    assert not seeds_plate.unlocks_idle(proof, timeout=1)
+    calls.clear()
+    assert reader.events().exact() == []
+    assert calls[-2:] == ["reconcile", "events"]
+
+    ledger["events"].append(dict(ledger["events"][0], ready_generation=2,
+                                 event_id="seeds:unlock:lab-1:2"))
+    rows[0]["ledger"] = json.dumps(ledger)
+    assert seeds_plate.unlocks_idle(proof, timeout=1)
     ledger["gates"][0]["lapse_generation"] = None
     rows[0]["ledger"] = json.dumps(ledger)
     assert not seeds_plate.unlocks_idle(proof, timeout=1)

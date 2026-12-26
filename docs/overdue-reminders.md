@@ -68,9 +68,10 @@ or in administrator ranking when the owner is down. No
 legacy/foreign backend is substituted.
 
 On native remote boards a bounded read checks the main and ephemeral Seeds
-event ledgers first. If all gates have recorded lapse generations, all events
-have receipts and no external conditions remain, the sweep can skip both
-producer commands. An unobserved lapse, pending receipt or unsupported ledger
+event ledgers first. The sweep can skip both producer commands only when
+every gate has a matching event for its lapse generation, every event has a
+receipt and no external conditions remain. After store verification, a failed
+schema check logs UNKNOWN and falls back to Seeds under the same write fence. An unobserved lapse, pending receipt or unsupported ledger
 keeps the normal Seeds path. The projection cannot create a duty or ACK.
 
 An open item may retain lapsed gates after it has been reopened. When all
