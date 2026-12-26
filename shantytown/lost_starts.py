@@ -23,12 +23,14 @@ leaves no ticket and no job, and that caller has the refusal in hand.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import shlex
 import time
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -49,6 +51,8 @@ _HANDED_ON = ("launch requeued", "retried")
 QUIET_AFTER_JOB_S = 4 * 3600
 #: Past this age the board copy no longer proves that priority work is silent.
 BOARD_STALE_S = 3600
+# A missed reopening must never silence a ticket indefinitely.
+CLOSURE_TTL_S = 6 * 3600
 #: Exact item reads of one run, and the seconds all of them may take together.
 ITEM_READS_PER_PASS = 20
 ITEM_READS_SECONDS = 10.0
@@ -199,6 +203,14 @@ def _from_grant(found: dict) -> dict:
 
 # --- the item facts, copied from a read st makes anyway ------------------------
 
+@contextmanager
+def _item_cache_lock(root):
+    """Serialize local updates only. Tracker calls can take the whole read budget."""
+    with eph._lock_file(root, ".lost-start-items.lock") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
 def save_board(root, rows, *, now=None) -> None:
     """Keep the open listing a tend sweep just read. Only a COMPLETE listing may be
     passed so the silent priority count covers the whole board."""
@@ -208,14 +220,15 @@ def save_board(root, rows, *, now=None) -> None:
     # A listing can disappear before the next evaluation. Forget superseded
     # closures when we see the reopening, even if no exact reads are due.
     path = directory(root) / "item-reads.json"
-    seen = turns(path, [])
-    reopened = {item for item, was in seen.items()
-                if item in items and at > was["at"]
-                and was["facts"].get("status") in eph.CLOSED_STATUSES
-                and items[item].get("status") not in eph.CLOSED_STATUSES}
-    if reopened:
-        save_turns(root, path, seen, seen.keys() - reopened)
-    _write(root, directory(root) / "board.json", {"at": at, "items": items})
+    with _item_cache_lock(root):
+        seen = turns(path, [])
+        reopened = {item for item, was in seen.items()
+                    if item in items and at >= was["at"]
+                    and was["facts"].get("status") in eph.CLOSED_STATUSES
+                    and items[item].get("status") not in eph.CLOSED_STATUSES}
+        if reopened:
+            save_turns(root, path, seen, seen.keys() - reopened)
+        _write(root, directory(root) / "board.json", {"at": at, "items": items})
 
 
 def _board(root, unknown: list) -> tuple[float | None, dict]:
@@ -281,6 +294,26 @@ def save_turns(root, path: Path, seen: dict, keep) -> None:
     that costs one more read and nothing else."""
     if eph.ledger_dir(root).is_dir():
         _write(root, path, {name: row for name, row in seen.items() if name in keep})
+
+
+def _merge_item_reads(root, path, before, answers, now, unknown):
+    """A concurrent listing may have cleared a closure while another item was read."""
+    with _item_cache_lock(root):
+        current = turns(path, unknown)
+        listed_at, listing = _board(root, unknown)
+        for item, facts in answers.items():
+            previous = current.get(item)
+            if previous and previous["at"] > now:
+                continue
+            if facts.get("status") in eph.CLOSED_STATUSES:
+                if previous is None and item in before:
+                    continue  # A listing removed this closure during the read.
+                if (listed_at is not None and listed_at >= now and item in listing
+                        and listing[item].get("status") not in eph.CLOSED_STATUSES):
+                    continue
+            current[item] = {"at": now, "facts": facts}
+        _write(root, path, current)
+        return current
 
 
 def _read_items(root, items: list) -> dict[str, dict]:
@@ -549,11 +582,10 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
     seen = turns(seen_path, unknown)
 
     def over(row):
-        """A read since this start found its item closed. That is never asked again; a
-        newer start, or a newer listing that shows the item, says it was reopened."""
+        """Only a recent closure observed since this start can save a read."""
         was = seen.get(row["item"])
         return bool(was and was["facts"].get("status") in eph.CLOSED_STATUSES
-                    and was["at"] >= row["at"]
+                    and was["at"] >= row["at"] and 0 <= now - was["at"] < CLOSURE_TTL_S
                     and not (fresh and row["item"] in board and board_at > was["at"]))
 
     def facts_for(row):
@@ -606,10 +638,9 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
     if reads > 0:
         uncovered.sort(key=lambda r: _priority(r["priority"]))
         order = longest_ago(dict.fromkeys(row["item"] for row in uncovered), seen)[:reads]
-        for item, facts in (_read_items(root, order) if order else {}).items():
-            seen[item] = {"at": now, "facts": facts}
-        save_turns(root, seen_path, seen, {row["item"] for row in (
-            *failed.values(), *reviews.values(), *waited.values())})
+        if order:
+            answers = _read_items(root, order)
+            seen = _merge_item_reads(root, seen_path, seen, answers, now, unknown)
     # Not reached yet, which is not the same as a read that failed. Both are UNKNOWN.
     unreached = {row["item"] for row in uncovered if not facts_for(row) and not (
         row["item"] in seen and not seen[row["item"]]["facts"]

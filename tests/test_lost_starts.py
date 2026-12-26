@@ -895,16 +895,75 @@ def test_a_saved_state_is_not_used_for_ever(root, exact_reads):
         assert ls.evaluate(root, now=NOW + later)["lost"][0]["state"] == state
 
 
-def test_an_item_found_closed_is_not_read_again_until_a_newer_start_is_refused(root, exact_reads):
+def test_a_newer_refusal_invalidates_an_unexpired_closure(root, exact_reads):
     exact_reads.answers["it-1"] = "closed"
     drop(root)
-    for later in (0, 60, 48 * HOUR):
+    for later in (0, 60, 6 * HOUR - 1):
         assert tend(root, NOW + later)["lost"] == 0
     assert exact_reads.calls == ["it-1"]
     exact_reads.answers["it-1"] = "in_progress"            # reopened, and refused again
-    drop(root, at=NOW + 49 * HOUR, n=2)
-    assert tend(root, NOW + 50 * HOUR)["lost"] == 1
+    drop(root, at=NOW + 6 * HOUR - 1, n=2)
+    assert tend(root, NOW + 6 * HOUR - 1)["lost"] == 1
     assert exact_reads.calls == ["it-1", "it-1"]
+
+
+@pytest.mark.parametrize("lost_update", [False, True])
+def test_listing_reopens_one_item_during_another_read(root, exact_reads, monkeypatch, lost_update):
+    drop(root, reason="no room")
+    exact_reads.answers["it-1"] = "closed"
+    tend(root)
+    path = ls.directory(root) / "item-reads.json"
+    stale = path.read_bytes()
+    drop(root, "it-2", n=2, reason="no room")
+    exact_reads.answers["it-1"] = "in_progress"
+    read = ls._read_items
+
+    def concurrent_listing(root, items):
+        assert items == ["it-2"]
+        board(root, {"id": "it-1"}, at=NOW + 120)
+        return read(root, items)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ls, "_read_items", concurrent_listing)
+        tend(root, NOW + 60)
+    later = NOW + 121 + ls.BOARD_STALE_S
+    if lost_update:
+        # Simulate an unlocked writer restoring the snapshot despite the reopening.
+        path.write_bytes(stale)
+        later = NOW + 6 * HOUR
+        assert {r["item"]: r["state"] for r in ls.evaluate(root, now=later)["lost"]}[
+            "it-1"] == "unknown"
+    result = tend(root, later)
+    assert exact_reads.calls.count("it-1") == 2
+    assert result["lost"] == 2
+
+
+def test_newer_listing_wins_over_an_in_flight_closure(root, monkeypatch):
+    drop(root, reason="no room")
+
+    def late_closure(root, items):
+        board(root, {"id": "it-1"}, at=NOW + 60)
+        return {"it-1": {"status": "closed"}}
+
+    monkeypatch.setattr(ls, "_read_items", late_closure)
+    tend(root)
+    assert lost(root, NOW + 61 + ls.BOARD_STALE_S) == ["it-1"]
+
+
+def test_two_hundred_closures_refresh_in_bounded_hourly_batches(root, exact_reads):
+    items = [f"it-{n}" for n in range(200)]
+    for n, item in enumerate(items):
+        drop(root, item, n=n, reason="no room")
+    exact_reads.answers.update(dict.fromkeys(items, "closed"))
+    counts = []
+    for hour in range(7):
+        before = len(exact_reads.calls)
+        for minute in range(10):
+            result = tend(root, NOW + hour * HOUR + minute * 60)
+            assert result["items_unread"] == (180 - minute * 20 if hour == 0 else 0)
+        counts.append(len(exact_reads.calls) - before)
+    assert counts == [200, 0, 0, 0, 0, 0, 200]
+    assert exact_reads.calls[:200] == exact_reads.calls[200:]
 
 
 def test_a_newer_listing_that_shows_a_closed_item_reopens_it(root, exact_reads):

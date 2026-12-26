@@ -1445,9 +1445,10 @@ configured tracker:
 - One run reads at most 20 items and takes at most 10 seconds for all of them.
 - The item read longest ago comes first. The turns are kept in
   `ephemeral/lost-starts/item-reads.json`, so a restart does not begin at the front.
-- An answer is used for an hour. An item found closed is not read again, until a newer
-  start for it fails or a newer listing shows it open. That listing clears the saved
-  closure permanently, even after the listing expires.
+- Open answers last an hour. A closure saves reads for at most six hours.
+  A newer failed start or a listing showing the item open ends that wait early.
+  Once the closure expires, the item is UNKNOWN until checked again within
+  the same oldest-first read budget.
 - An item that was not reached is UNKNOWN and is counted on its own line.
 
 Nothing else reads the tracker for this. The Stop hooks, the metrics and the plain
