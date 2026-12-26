@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import stat
 import struct
@@ -78,9 +79,32 @@ def _tool_commands():
     # interpreter name would also hide ordinary Python or Node tool calls.
     with (Path(os.environ["CODEX_HOME"]) / "config.toml").open("rb") as stream:
         servers = tomllib.load(stream).get("mcp_servers", {})
-    return Counter(" ".join([server["command"], *server.get("args", [])])
+    return Counter((server["command"], *server.get("args", []))
                    for server in servers.values()
                    if server.get("command") and server.get("enabled", True))
+
+
+def _server_launch(argv, executable, helpers):
+    # ps flattens argument boundaries. Verify both the executable and the
+    # kernel's exact interpreter prefix before discounting a script launch.
+    for command in helpers:
+        path = shutil.which(command[0])
+        if not path:
+            continue
+        program = Path(path)
+        if argv == command and program.samefile(executable):
+            return command
+        if path not in argv[1:3] or not program.is_file():
+            continue
+        with program.open("rb") as stream:
+            line = stream.readline(256)
+        if not line.startswith(b"#!") or not line.endswith(b"\n"):
+            continue
+        prefix = tuple(os.fsdecode(line[2:]).strip().split(None, 1))
+        if (prefix and argv == (*prefix, path, *command[1:])
+                and Path(prefix[0]).samefile(executable)):
+            return command
+    return None
 
 
 class InspectionError(ValueError):
@@ -113,12 +137,35 @@ def local_job_count(session):
     if commands is None or set(commands) != set(children):
         raise InspectionError("incomplete child arguments")
     helpers = _tool_commands() if commands else Counter()
+    binary = Path("/proc", runtime, "exe").resolve(strict=True)
+    # A system-wide bin directory must never make arbitrary commands helpers.
+    release = binary.parent.parent
+    standalone = (binary.name == "codex" and binary.parent.name == "bin"
+                  and release.parent.name == "releases")
+    busy = 0
+    for pid, displayed in commands.items():
+        entry = Path("/proc", pid)
+        executable = (entry / "exe").resolve(strict=True)
+        argv = tuple(map(os.fsdecode, (entry / "cmdline").read_bytes().split(b"\0")[:-1]))
+        if not argv or " ".join(argv) != displayed:
+            raise InspectionError("changed child arguments")
+        name = Path(argv[0]).name
+        if "codex-linux-sandbox" in (name, executable.name):
+            busy += 1
+            continue
+        helper = _server_launch(argv, executable, helpers)
+        if helper:
+            helpers[helper] -= 1
+            if helpers[helper] < 0:
+                raise InspectionError("ambiguous tool server count")
+        elif os.getsid(int(pid)) != os.getsid(int(runtime)):
+            busy += 1
+        elif not (standalone and executable != binary and executable.is_relative_to(release)):
+            safe = re.sub(r"[^a-zA-Z0-9_.+-]", "_", executable.name)
+            raise InspectionError(f"unknown child {safe}")
     if session_process.read(session["pid"]) != session:
         raise InspectionError("changed session")
-    counts = Counter(commands.values())
-    if any(counts[command] > limit for command, limit in helpers.items()):
-        raise InspectionError("ambiguous tool server count")
-    return sum(n for command, n in counts.items() if command not in helpers)
+    return busy
 
 
 def control_binding(agent, *, runtime_dir=None, proc=Path('/proc')):
