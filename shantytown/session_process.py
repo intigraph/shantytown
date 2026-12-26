@@ -66,11 +66,18 @@ def record(root, name: str, panes, session: str) -> None:
     Called for every pane the launcher makes, before anything is typed into it.
     When the process cannot be read the field is REMOVED, so a relaunch never
     keeps the value of the pane it replaced, and the launch goes on: this is
-    evidence for readers, and no check of st rests on it."""
+    evidence for readers, and no check of st rests on it.
+
+    A caller that already holds the ledger lock gets the warning and no write:
+    lock() opens the file anew, so taking it twice would wait for ourselves for
+    ever and no job would start on this host. The record then stays as it was;
+    a value from the replaced pane names a process that is gone."""
     from . import ephemeral as eph
     if not eph.is_ephemeral_name(name):
         return
     try:
+        if eph.lock_held(root):
+            raise RuntimeError("the caller already holds the ledger lock")
         value, why = None, ""
         try:
             value = read(panes.pane_pid(session))

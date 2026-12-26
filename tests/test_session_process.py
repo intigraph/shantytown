@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -214,6 +215,26 @@ def test_a_pane_reader_that_fails_does_not_stop_the_launch(tmp_path, capsys):
     sp.record(tmp_path, rec["name"], SimpleNamespace(), "s")
     assert capsys.readouterr().err.count("NOT recorded") == 2
     assert eph.read(tmp_path, rec["name"]) == json.loads(json.dumps(rec))
+
+
+def test_a_launch_that_holds_the_ledger_lock_warns_and_does_not_hang(
+        tmp_path, monkeypatch, capsys, shells):
+    rec, pid = _rec(tmp_path), shells()
+
+    def hung(*_a):
+        # Not an Exception: record() swallows those, and the hang would pass.
+        pytest.fail("the launch waits for the ledger lock it holds itself")
+    before = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(10)
+    try:
+        with eph.lock(tmp_path):
+            at_start = _launch(tmp_path, rec, monkeypatch, [str(pid)])
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+    assert sp.FIELD not in at_start
+    err = capsys.readouterr().err
+    assert err.count("session process NOT recorded") == 1 and "ledger lock" in err
 
 
 @pytest.mark.parametrize("state", [eph.LAUNCHING, eph.LIVE])
