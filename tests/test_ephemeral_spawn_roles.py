@@ -188,6 +188,20 @@ def test_a_setting_only_role_may_not_queue_at_p0(worker, capsys):
     assert [t["priority"] for t in eph.tickets(worker.root)] == [1]
 
 
+def test_a_setting_only_role_cannot_jump_a_lead_p0_with_a_track(worker, capsys):
+    # The track share once sorted before priority, so a worker ticket on a quiet
+    # track would have started ahead of a lead's P0 on a busy one.
+    _allow(worker.root, 'jobs = ["lead", "worker"]\n')
+    assert _st(worker.root, *TASK, "it-1", "--track", "roadmap") == cli.OK   # fills the pool
+    assert _st(worker.root, *TASK, "it-2", "--track", "ops") == cli.OK
+    worker.act("lea")
+    assert _st(worker.root, *TASK, "it-3", "--track", "roadmap", "--priority", "0") == cli.OK
+    # The live roadmap job leaves ops furthest under its share.
+    plan = eph.drain_plan(eph.tickets(worker.root), eph.live(worker.root), cap=2,
+                          harness_caps={}, shares=eph.SUGGESTED_TRACK_SHARES)
+    assert [(t["item"], t["requester"], t["priority"]) for t in plan] == [("it-3", "lea", 0)]
+
+
 def test_an_inherited_p0_is_queued_at_the_floor(worker, monkeypatch, capsys):
     from shantytown import work_item
     monkeypatch.setattr(work_item, "exact", lambda tracker, item: types.SimpleNamespace(priority=0))

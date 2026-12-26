@@ -33,7 +33,8 @@ jobs:
     # hosted-runner alias ubuntu-latest.  A non-matching label leaves every job
     # unassigned with task_id=0 until the next push cancels it.
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    # Python 3.14 can need over 25 on a slow runner; a job stopped there reads as cancelled by hand.
+    timeout-minutes: 40
     strategy:
       # Never stop the other versions because one failed — "3.11 broke" and
       # "every version broke" are different diagnoses and the matrix is the
@@ -195,7 +196,10 @@ jobs:
     # A missing/failed producer must fail the required check, never skip it.
     if: ${{ always() }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    # One disagreement makes the compare step re-run the whole serial suite
+    # (about 23 minutes) before naming it. Under 20 minutes the job was
+    # cancelled twice mid-confirm and never said which test it was.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

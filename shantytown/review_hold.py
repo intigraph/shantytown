@@ -6,7 +6,9 @@ only removed the arm that existed at that moment. The next pass armed the
 refused head again, and a person had to switch auto-merge off by hand. The arm
 path already refuses a held PR, so the controller sets the label and keeps a
 record of having done so: an APPROVE later removes only a hold st set itself,
-never one a person or anything else set. A task job launched with --hold takes
+never one a person or anything else set. "Set itself" is the newest `labeled
+hold` event, carrying the id st recorded and made by st's own login: an event
+id alone let a hold that another account set count as st's. A task job launched with --hold takes
 such a hold over: the person who asked for it wants the PR to wait past the
 approve, so st gives up its claim on the label.
 
@@ -117,9 +119,22 @@ def _pr(gh, repo, pr):
     return info, head
 
 
+def _own_login(gh) -> str:
+    """The login st's forge credentials act as; ValueError when unproved."""
+    me = gh("user")
+    login = me.get("login") if isinstance(me, dict) else None
+    if not isinstance(login, str) or not login.strip():
+        raise ValueError("st's own forge login is unreadable")
+    return login
+
+
+def _actor(event) -> str:
+    return str((event.get("actor") or {}).get("login") or "") if isinstance(event, dict) else ""
+
+
 def _last_labelling(gh, repo, pr):
-    """The id of the newest `labeled hold` event, None if there is none.
-    Raises ValueError when the event history cannot be read completely."""
+    """The newest `labeled hold` event as (id, actor login), None if there is
+    none. Raises ValueError when the event history cannot be read completely."""
     newest = None
     for page in range(1, _EVENT_PAGES + 1):
         events = gh(f"repos/{repo}/issues/{pr}/events?per_page=100&page={page}")
@@ -129,7 +144,8 @@ def _last_labelling(gh, repo, pr):
             if (isinstance(event, dict) and event.get("event") == "labeled"
                     and ((event.get("label") or {}).get("name") or "").casefold() == LABEL
                     and type(event.get("id")) is int):
-                newest = event["id"] if newest is None else max(newest, event["id"])
+                if newest is None or event["id"] > newest[0]:
+                    newest = (event["id"], _actor(event))
         if len(events) < 100:
             return newest
     raise ValueError("the PR's label events run past the pages st reads")
@@ -155,7 +171,9 @@ def place(root, rec: dict, refused: str, *, gh, run=subprocess.run, now=None) ->
 
     Only a refused head that is still the PR's head is held: a newer head is
     new work nobody has refused yet. A hold already present stays as it is and
-    is not recorded as st's, so st never removes it later."""
+    st writes no record for it, so no approve removes it. A record st already
+    holds from an earlier refusal is kept untouched: release decides from the
+    label events whether that hold is still st's."""
     repo, pr, name = rec["repo"], int(rec["pr"]), rec.get("name")
     try:
         if not _SHA.fullmatch(refused or ""):
@@ -165,6 +183,12 @@ def place(root, rec: dict, refused: str, *, gh, run=subprocess.run, now=None) ->
             return (f"hold not set: the refused head {refused[:12]} is no longer the head of "
                     f"{repo}#{pr} (now {current[:12]})"), ""
         if _labels(info) & HOLD_NAMES:
+            # A second refusal while st's own hold stands used to report "a
+            # hold st did not set", which was false: the record is st's.
+            if (earlier := read_record(root, repo, pr)) is not None:
+                by = f" by review {earlier['review']}" if earlier.get("review") else ""
+                return (f"hold: {repo}#{pr} is already held; st's record of the hold set earlier"
+                        f"{by} is kept and the label left as it is"), ""
             return f"hold: {repo}#{pr} already carries a hold st did not set; left as it is", ""
         if error := _api(run, "POST", f"repos/{repo}/issues/{pr}/labels", {"labels": [LABEL]}):
             raise ValueError(f"the label write was refused ({error})")
@@ -172,11 +196,13 @@ def place(root, rec: dict, refused: str, *, gh, run=subprocess.run, now=None) ->
         if LABEL not in _labels(back):
             raise ValueError("the hold label did not read back")
         try:
-            event = _last_labelling(gh, repo, pr)
+            own = _own_login(gh)
+            newest = _last_labelling(gh, repo, pr)
+            event = newest[0] if newest and newest[1].casefold() == own.casefold() else None
         except Exception:  # noqa: BLE001 - the hold stands; only st's claim is unproved
-            event = None
+            own, event = None, None
         _write_record(root, repo, pr, {
-            "repo": repo, "pr": pr, "review": name, "head": refused, "event": event,
+            "repo": repo, "pr": pr, "review": name, "head": refused, "event": event, "actor": own,
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))})
         note = f"hold: st set the {LABEL} label on {repo}#{pr} at refused head {refused[:12]} (read back)"
         if head != refused:
@@ -211,10 +237,12 @@ def release(root, rec: dict, approved: str, *, gh, run=subprocess.run) -> tuple[
         if LABEL not in _labels(info):
             _drop_record(root, repo, pr)
             return f"hold: the {LABEL} label st set on {repo}#{pr} is already gone", ""
-        if record.get("event") is None or _last_labelling(gh, repo, pr) != record["event"]:
+        newest = _last_labelling(gh, repo, pr) if record.get("event") is not None else None
+        if (newest is None or newest[0] != record["event"]
+                or newest[1].casefold() != _own_login(gh).casefold()):
             _drop_record(root, repo, pr)
             return (f"hold kept on {repo}#{pr}: the {LABEL} label was set again after st's, "
-                    "or st's own labelling is unproved; it is not st's to remove"), ""
+                    "by another login, or st's own labelling is unproved; it is not st's to remove"), ""
         if error := _api(run, "DELETE", f"repos/{repo}/issues/{pr}/labels/{LABEL}"):
             raise ValueError(f"the label removal was refused ({error})")
         if LABEL in _labels(_pr(gh, repo, pr)[0]):

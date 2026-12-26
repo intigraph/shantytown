@@ -286,7 +286,8 @@ def test_a_verified_approve_is_posted_before_the_landing_and_without_its_receipt
     assert "auto-merge" not in reap.forge.body
     assert ending[2] == "approve" and "auto-merge armed" in ending[3]
     assert "forge verdict comment posted" in ending[3]
-    assert eph.read(tmp_path, reap.rec["name"])["review_comment"]["state"] == "posted"
+    stored = eph.read(tmp_path, reap.rec["name"])
+    assert stored["review_comment"]["state"] == "posted" and stored["reviewed_head"] == HEAD
 
 
 @pytest.mark.parametrize("failure", ["credential", "unacknowledged"])
