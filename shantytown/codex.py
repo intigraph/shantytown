@@ -405,7 +405,8 @@ def with_workspace_hooks(existing: str, role: str, root=None) -> str:
                     if "shantytown.incident_recall" not in h.get("command", "")]
         if commands:
             prompt.append({**group, "hooks": commands})
-    hooks["UserPromptSubmit"] = prompt + incident_recall_hooks("codex")
+    from .runtime import notice_prompt_hooks
+    hooks["UserPromptSubmit"] = notice_prompt_hooks(prompt + incident_recall_hooks("codex"), role, root)
     return dumps(cfg, existing=existing)
 
 

@@ -1157,7 +1157,8 @@ def _workspace_capture(text: str, root, settings_path=None, *, card=None) -> str
                                 and hook.get("command") == owned_budget_command)]
             if commands:
                 kept.append({**group, "hooks": commands})
-        cfg["hooks"]["UserPromptSubmit"] = kept + budget
+        from .runtime import notice_prompt_hooks
+        cfg["hooks"]["UserPromptSubmit"] = notice_prompt_hooks(kept + budget, card.role, root)
     command = _capture_cmd(root)["command"]
     for event, groups in role_hooks.items():
         if not isinstance(groups, list):

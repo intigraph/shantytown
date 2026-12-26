@@ -1347,7 +1347,14 @@ def run(root, me: str, **kw) -> int:
     # handoff line at the bottom of a workflow digest is a line nobody reaches.
     if (own := _own_context_line(root, me, kw)):
         reason = f"{own}\n\n{reason}"
-    print(json.dumps({"decision": "block", "reason": reason}))
+    from .notice_bundle import on_turn
+
+    def emit(_, text):
+        print(json.dumps({"decision": "block", "reason": reason + "\n\n" + text}), flush=True)
+        return True
+
+    if not on_turn(root, me, emit):
+        print(json.dumps({"decision": "block", "reason": reason}))
     if (log := kw.get("wake_log")) is not None or True:
         try:
             (log or WakeLog(root)).record_wake(me, kw.get("now") or time.time())

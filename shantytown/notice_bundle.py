@@ -1,0 +1,252 @@
+"""Durable recipient queues shared by prompt hooks, job endings and the reaper."""
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+import re
+import sys
+import time
+import uuid
+
+
+@dataclass(frozen=True)
+class Policy:
+    agents: tuple[str, ...] = ()
+    minutes: int = 30
+    count: int = 10
+
+
+def parse(path, table):
+    from .config import ConfigError
+    agents = table.get("agents", [])
+    minutes, count = table.get("minutes", 30), table.get("count", 10)
+    if (set(table) - {"agents", "minutes", "count"}
+            or not isinstance(agents, list)
+            or any(not isinstance(a, str) or not re.fullmatch("[a-z][a-z0-9_-]{0,63}", a)
+                   for a in agents)
+            or any(type(n) is not int or n <= 0 for n in (minutes, count))):
+        raise ConfigError(f"{path}: notice_bundle expects agents and positive integer minutes and count")
+    return Policy(tuple(agents), minutes, count)
+
+
+def routine(root, item, now):
+    """Read raw fields because display defaults can hide an unknown priority."""
+    from types import SimpleNamespace
+    from .cli import _raw_tracker
+    from .br import BrTracker, show
+    from .files import FilesTracker
+    from .work_item import opaque_id
+    import json
+    try:
+        opaque_id(item)
+        tracker = _raw_tracker(SimpleNamespace(root=root, backend=None))
+        if isinstance(tracker, BrTracker):
+            row = show(tracker, item)
+        elif isinstance(tracker, FilesTracker):
+            row = json.loads(tracker._path(item).read_text())
+        else:
+            return False
+        priority = row["priority"]
+        due = datetime.fromisoformat(row["due_at"])
+        return (row["id"] == item and type(priority) is int and 1 <= priority <= 4
+                and due.tzinfo is not None and due.timestamp() > now + 7200)
+    except (Exception, SystemExit):
+        return False
+
+
+def replaced(root, record):
+    from . import ephemeral as eph
+    try:
+        return any(not other.get("result") and other.get("item") == record["item"] and other["job"] == record["job"]
+                   and other.get("pr") == record.get("pr")
+                   and (other.get("name") or other.get("id")) != (record.get("name") or record.get("id"))
+                   for other in eph.live(root) + eph.tickets(root, strict=True))
+    except Exception:
+        return False
+
+
+def database(root):
+    return Path(root) / "notice-bundles.sqlite3"
+
+
+def connect(root):
+    import sqlite3
+    db = sqlite3.connect(database(root), timeout=2)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS notices (
+            id TEXT PRIMARY KEY, recipient TEXT, kind TEXT, heading TEXT, line TEXT,
+            created REAL, urgent INTEGER, state TEXT DEFAULT 'pending',
+            destination TEXT, batch TEXT, channel TEXT, attempted REAL, late INTEGER DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS waiting ON notices(state, recipient, created);
+        CREATE VIEW IF NOT EXISTS counters AS
+            SELECT recipient, kind, count(distinct CASE WHEN channel='pane' AND state='sent'
+                THEN batch END) AS wakes, sum(1-urgent) AS bundled, sum(urgent) AS immediate,
+                sum(state='UNKNOWN') AS unknown, sum(state='pending') AS pending
+            FROM notices GROUP BY recipient, kind;
+    """)
+    return db
+
+
+def render(rows, late):
+    lines = ["Overdue notice bundle" if late else "Crew notices"]
+    for heading in ("Needs a decision", "Approved", "Done"):
+        entries = [row["line"] for row in rows if row["heading"] == heading]
+        if entries:
+            lines.append(heading)
+            lines.extend(entries)
+    return "\n".join(lines)
+
+
+def deliver(db, policy, recipient, destination, send, now, *, turn=False):
+    # Commit the ambiguous state BEFORE crossing the pane boundary. A kill
+    # after typing and before receipt must never turn into an automatic replay.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute("""SELECT * FROM notices WHERE recipient=? AND state='pending'
+                             ORDER BY urgent DESC, created, rowid""", (recipient,)).fetchall()
+        if not rows:
+            return
+        if not turn:
+            if rows[0]["urgent"]:
+                rows = rows[:1]
+            elif (recipient in policy.agents and len(rows) < policy.count
+                  and now - rows[0]["created"] < policy.minutes * 60):
+                return
+        late = any(not r["late"] and now - r["created"] > policy.minutes * 120 for r in rows)
+        body = render(rows, late)
+        batch = uuid.uuid4().hex
+        db.executemany("""UPDATE notices SET state='UNKNOWN', destination=?, batch=?,
+                          channel=?, attempted=?, late=max(late,?) WHERE id=?""",
+                       [(destination, batch, "turn" if turn else "pane", now, late, r["id"])
+                        for r in rows])
+    if late:
+        print(f"notice_bundle: overdue for {recipient} ({batch})", file=sys.stderr)
+    try:
+        result = send(destination, body)
+    except Exception:
+        result = None
+    if result is None:
+        print(f"notice_bundle: delivery UNKNOWN for {recipient} ({batch})", file=sys.stderr)
+        return
+    with db:
+        db.execute("UPDATE notices SET state=? WHERE batch=?", ("sent" if result else "pending", batch))
+    return result
+
+
+def dispatch(root, db, policy, recipient, routes, now):
+    from . import halt
+    from .stopped import FilesStops
+    cards, up, wake = routes
+    destination = recipient
+    if cards and up:
+        card = cards(recipient)
+        if card and (FilesStops(Path(root) / "stopped").get(recipient) or not up(card)):
+            destination = card.reports_to or recipient
+    if halt.active(root) is not None or wake is None:
+        return
+    deliver(db, policy, recipient, destination, wake, now)
+
+
+def submit(root, policy, routes, recipient, key, kind, heading, line, item, *, force=False):
+    now = time.time()
+    urgent = force or not routine(root, item, now)
+    with closing(connect(root)) as db:
+        with db:
+            db.execute("""INSERT OR IGNORE INTO notices
+                          (id,recipient,kind,heading,line,created,urgent) VALUES(?,?,?,?,?,?,?)""",
+                       (key, recipient, kind, heading, " ".join(line.split()), now, urgent))
+        try:
+            dispatch(root, db, policy, recipient, routes, now)
+        except Exception as exc:
+            # The queue owns this key now. Falling back to a second transport
+            # could repeat a submission whose final receipt failed.
+            print(f"notice_bundle: {key} UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
+def result(root, policy, routes, recipient, rec, recorded):
+    from .ephemeral import reported_pr_head
+    from .job_evidence import requires_alert_evidence, authorship_failure
+    verdict = rec["result"]["verdict"]
+    repo, pr, _ = reported_pr_head(rec)
+    target = f"{repo}#{pr}" if pr else "PR —"
+    decision = (verdict in ("blocked", "failed", "request-changes")
+                or rec.get("review_capped") or rec.get("lifecycle_refusal")
+                or (rec.get("landing") or {}).get("state") in ("unproved", "elsewhere"))
+    force = (not recorded or requires_alert_evidence(rec) or bool(authorship_failure(rec))
+             or (decision and not (verdict in ("blocked", "failed") and replaced(root, rec))))
+    heading = "Needs a decision" if decision or not recorded else "Approved" if verdict == "approve" else "Done"
+    line = f"{rec['item']} {target} {rec['name']} {verdict}"
+    if not recorded:
+        line += " (item record UNKNOWN, inspect ledger)"
+    submit(root, policy, routes, recipient, "result:" + rec["name"], "result", heading,
+           line, rec["item"], force=force)
+
+
+def sweep(root, policy, routes):
+    try:
+        with closing(connect(root)) as db:
+            for row in db.execute("SELECT DISTINCT recipient FROM notices WHERE state='pending'").fetchall():
+                try:
+                    dispatch(root, db, policy, row[0], routes, time.time())
+                except Exception as exc:
+                    print(f"notice_bundle: {row[0]} UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+    except Exception as exc:
+        print(f"notice_bundle: sweep UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
+def on_turn(root, me, emit):
+    if not root or not database(root).exists():
+        return
+    from .config import load_or_default
+    try:
+        cfg, error = load_or_default(root)
+        if not error and me in cfg.notice_bundle.agents:
+            with closing(connect(root)) as db:
+                return deliver(db, cfg.notice_bundle, me, me, emit, time.time(), turn=True)
+    except Exception as exc:
+        print(f"notice_bundle: turn UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
+def main():
+    import argparse
+    import json
+    import os
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, required=True)
+    args = parser.parse_args()
+
+    def emit(_, text):
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                "additionalContext": text}}), flush=True)
+        return True
+
+    on_turn(args.root, os.environ.get("SHANTY_AGENT"), emit)
+
+
+if __name__ == "__main__":
+    main()
+
+
+def lead_stop(root, reg, panes, me, to, item):
+    from .config import load_or_default
+    from .deployment import local_host
+    from types import SimpleNamespace
+    try:
+        cfg, error = load_or_default(root)
+        if error or to not in cfg.notice_bundle.agents or reg.get(me).role != "lead":
+            return False
+        host = getattr(reg.get(to), "host", None)
+        if host and local_host(root) != host:
+            return False  # Keep the remote inbox relay.
+        from .cli import _spawn_result_route
+        routes = _spawn_result_route(SimpleNamespace(root=root), panes)
+        submit(root, cfg.notice_bundle, routes, to, "stop:" + uuid.uuid4().hex,
+               "stop", "Done", f"{item or '?'} PR — {me} stopped", item)
+        return True
+    except (Exception, SystemExit) as exc:
+        print(f"notice_bundle: stop UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+        return False

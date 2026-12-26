@@ -1398,3 +1398,36 @@ to the composed endpoint. Split reads bypass the local projection, cache,
 watermark and change feed. Multi-query owner projections repeat their queries
 to detect changed results. This costs additional requests and does not provide
 a pinned historical snapshot.
+
+## Bundling crew notices
+
+By default the usual stop events and live job wakes are unchanged. To opt in,
+name the recipients in `shantytown.toml` and refresh their workspaces on launch.
+For example, replace the example card names with local administrators and leads.
+
+```toml
+[notice_bundle]
+agents = ["coordinator", "team_lead"]
+minutes = 30
+count = 10
+```
+
+Both thresholds are positive integers. Claude and Codex prompt hooks attach
+pending notices to an existing turn. Otherwise the count threshold sends one
+pane message, and the first non-dry-run job reap at or after the age threshold
+does the same. Run the reaper regularly on each host. Stopped recipients route
+to their supervisor. The existing remote stop relay remains in use across hosts.
+
+Job records remain immediate. Routine job results, lead stops and dropped starts
+with a replacement share a recipient queue. P0, deadlines within two hours,
+unknown priority or deadline, missing records, uncovered failures and decisions
+bypass the wait. Governance events and human questions retain their usual path.
+
+Inspect `notice-bundles.sqlite3` under the state root with
+`SELECT * FROM counters` for cumulative recipient and kind counts. A mixed
+wake counts once per represented kind. Count distinct sent pane batches in
+`notices` for a combined total. Compare result IDs against the job ledger.
+A delivery interrupted after claim stays `UNKNOWN`. Check its destination and
+attempt time against the pane transcript before intervening. A confirmed
+non-send remains pending. The reaper warns once after twice the age threshold.
+Remove the table to disable batching and reap to flush remaining notices.

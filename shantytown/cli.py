@@ -6670,7 +6670,9 @@ def _spawn_result_route(a, panes):
         if card is None or not is_up(card):
             return False
         try:
-            panes.send(card.pane, attribute(" ".join(text.split()), ST_JOB_RESULT))
+            if not text.startswith(("Crew notices\n", "Overdue notice bundle\n")):
+                text = " ".join(text.split())
+            panes.send(card.pane, attribute(text, ST_JOB_RESULT))
         except PaneSubmissionUnverified:
             return None           # typed, submit unconfirmed: never resend
         except PaneNotAgent:
@@ -11628,6 +11630,18 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         if not to:
             to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
     if wake is not None and to and to != "operator" and to not in paused:
+        if not started and to in cfg.notice_bundle.agents:
+            from . import notice_bundle
+            try:
+                lost = not notice_bundle.replaced(a.root, ticket)
+                notice_bundle.submit(a.root, cfg.notice_bundle, (cards, _up, wake), to,
+                    "queue:" + ticket["id"], "queue", "Needs a decision" if lost else "Done",
+                    f"{ticket['item']} PR {ticket.get('pr') or '—'} {ticket['id']} dropped "
+                    + ("without replacement" if lost else "with replacement"),
+                    ticket["item"], force=lost)
+                return
+            except Exception as exc:
+                print(f"queue notice UNKNOWN ({type(exc).__name__})", file=sys.stderr)
         wake(to, f"[st spawn queue] {message}")
 
 
@@ -12037,6 +12051,9 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
 
     if not dry_run:
         _policy, reap_cfg = _spawn_verdict_policy(a)
+        from . import notice_bundle
+        if notice_bundle.database(a.root).exists():
+            notice_bundle.sweep(a.root, reap_cfg.notice_bundle, _spawn_result_route(a, panes))
         jobs = eph.live(a.root)
         if orphan_budget_s is not None:
             print(f"  tend reap live_jobs={len(jobs)}", file=sys.stderr)
