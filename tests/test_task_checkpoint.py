@@ -629,7 +629,7 @@ def test_done_missing_node_warns_without_retracting_pr(source, monkeypatch, caps
 
 
 def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visibility='public',
-                 title=None, marker='WIP: ', markers=('wip:', '[wip]')):
+                 title=None, marker='WIP: ', markers=('wip:', '[wip]'), body=checkpoint.WIP_BODY):
     """A job PR already published as the WIP draft, at the tested head.
 
     On Forgejo the draft flag follows the title and the instance's configured
@@ -651,7 +651,7 @@ def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visib
         repo=record['repo'], pr=7, branch=branch, head=h, verified=True))
     title = (marker if forge == 'forgejo' and draft else '') + (title or checkpoint.WIP_TITLE)
     pull = dict(number=7, state='open', draft=draft, node_id='PR_node7', title=title,
-                body=checkpoint.WIP_BODY, head=dict(ref=branch, sha=head, repo={'full_name': rec['repo']}),
+                body=body, head=dict(ref=branch, sha=head, repo={'full_name': rec['repo']}),
                 base=dict(ref='main', repo={'full_name': rec['repo']}))
     writes = []
 
@@ -1036,6 +1036,82 @@ def test_placeholder_on_an_existing_pr_gets_a_file_list(source, monkeypatch):
     assert checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY) == (
         'end publication: published')
     assert 'module.py' in writes[0][1]['body'] and SUMMARY not in writes[0][1]['body']
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+@pytest.mark.parametrize('draft', [True, False])
+def test_repair_preserves_authored_body(source, monkeypatch, forge, draft):
+    body = checkpoint.WIP_BODY + '\r\n' + NOTES + '  \r\n'
+    root, rec, head, api, writes, _ = _existing_pr(
+        source, monkeypatch, forge, draft=draft, title=FEAT, body=body)
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    eph.write(root, rec)
+    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
+    assert note.startswith('end publication: published')
+    assert writes == []
+    pull = api(f"repos/{rec['repo']}/pulls/7")
+    assert pull['body'] == body
+    assert pull['draft'] is draft
+    checkpoint.finalize(rec, rec['publication'], FEAT, 'Another repair.', api=api)
+    assert writes == []
+    assert api(f"repos/{rec['repo']}/pulls/7")['body'] == body
+
+
+@pytest.mark.parametrize('body', [None, '', '  ', checkpoint.WIP_BODY])
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_repair_fills_empty_or_checkpoint_body(source, monkeypatch, body, forge):
+    _, rec, head, api, writes, _ = _existing_pr(
+        source, monkeypatch, forge, draft=False, title=FEAT, visibility='private', body=body)
+    receipt = dict(pr=7, branch=f"wt/{rec['name']}", head=head)
+    if body:
+        api(f"repos/{rec['repo']}/pulls/7", {'body': body + '\n\nBead: ' + rec['item']}, method='PATCH')
+        writes.clear()
+    report = SUMMARY + ' SKIPPED: per-job Shuttle key check (source-only work)'
+    title, generated = checkpoint.final_metadata(rec, head, report)
+    checkpoint.finalize(rec, receipt, title, generated, api=api)
+    assert writes == [('patch', {'body': SUMMARY + '\n\nBead: ' + rec['item']})]
+
+
+@pytest.mark.parametrize(('report', 'expected'), [
+    ('Fixed recovery. 12 tests passed. SKIPPED: per-job Shuttle key check (source-only work)',
+     'Fixed recovery. 12 tests passed.'),
+    ('Fixed task-order error.', 'Fixed task-order error.'),
+    ('Fixed task-order error. 12 tests passed.', 'Fixed task-order error. 12 tests passed.'),
+    ('Fixed recovery. publication receipt retained: verified. 12 tests passed.',
+     'Fixed recovery. 12 tests passed.'),
+    ('Fixed recovery. publication recorded; tested head abc, published head def: '
+     '1 commit(s) after the tested head, docs-only delta: docs/cli.md. 12 tests passed.',
+     'Fixed recovery. 12 tests passed.'),
+    ('publication receipt retained: publication receipt branch differs', 'fix(module): finish the change'),
+    ('task-order UNKNOWN. Hook pairing UNKNOWN.', 'fix(module): finish the change'),
+    ('publication recorded; tested head abc, published head def: '
+     '2 commit(s) after the tested head, UNTESTED code delta: one.py, two.py',
+     'fix(module): finish the change'),
+    ('Fixed hook pairing error handling.', 'Fixed hook pairing error handling.'),
+    ('Fixed task-order reporting', 'Fixed task-order reporting'),
+    ('Fixed task-order error handling.', 'Fixed task-order error handling.'),
+    ('Fixed deployment preflight and internal gates.', 'Fixed deployment preflight and internal gates.'),
+    ('Fixed recovery. Internal gate: passed. 12 tests passed. Hook pairing UNKNOWN.',
+     'Fixed recovery. 12 tests passed.'),
+    ('Fixed recovery. publication recorded; tested head abc, published head def: details',
+     'Fixed recovery.'),
+    ('SKIPPED: per-job Shuttle key check (source-only work)\npublication recorded',
+     'fix(module): finish the change'),
+])
+def test_generated_description_preserves_prose(source, report, expected):
+    _, ws, rec = source
+    git(ws, 'commit', '--allow-empty', '-qm', 'fix(module): finish the change')
+    head = git(ws, 'rev-parse', 'HEAD')
+    assert checkpoint.final_metadata(rec, head, report)[1] == expected
+
+
+def test_new_pr_omits_internal_report_lines(source):
+    _, ws, rec = source
+    git(ws, 'commit', '--allow-empty', '-qm', 'fix(module): finish the change')
+    head = git(ws, 'rev-parse', 'HEAD')
+    report = (SUMMARY + '\nSKIPPED: per-job Shuttle key check (source-only work)\n'
+              'Internal gate: passed\n```entities-used\nnone\n```\npublication recorded')
+    assert checkpoint.final_metadata(rec, head, report)[1] == SUMMARY
 
 
 def test_a_body_marker_for_another_pr_does_not_keep_this_body(source, monkeypatch):
@@ -2325,3 +2401,17 @@ def test_existing_pr_rechecks_private_visibility_after_push(source, monkeypatch,
     body = writes[0][1]['body']
     assert SUMMARY not in body and rec['item'] not in body
     assert 'Tests: see the checks of this pull request' in body
+
+
+@pytest.mark.parametrize('visibility', ['public', 'offline'])
+def test_public_repair_removes_private_trailer_without_replacing_prose(source, monkeypatch, visibility):
+    prose = 'Was publication recorded correctly?\r\n' + NOTES
+    _, rec, head, api, writes, _ = _existing_pr(
+        source, monkeypatch, 'github', draft=False, title=FEAT, visibility=visibility)
+    path = f"repos/{rec['repo']}/pulls/7"
+    api(path, {'body': prose + '\r\n\r\nBead: ' + rec['item']}, method='PATCH')
+    writes.clear()
+    checkpoint.record_body_set(rec, 7)
+    checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert writes == [('patch', {'body': prose})]
+    assert api(path)['body'] == prose

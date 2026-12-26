@@ -65,13 +65,20 @@ def pr_run(run, repo, pr, head, branch):
             and run.get('head_branch') == branch)
 
 
+def github_review_ci(rec, kind):
+    """A GitHub review job may run the one CI read, so its verdict uses the same
+    superseded-run rule as every other reader instead of `gh pr checks` by hand."""
+    return (kind == 'ci-runs' and rec.get('job') == 'review'
+            and rec.get('forge', 'github') == 'github' and not rec.get('uid_binding'))
+
+
 def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
     """Bind every request to fresh forge evidence, including the CI job's run."""
     import json
     event = main_red_binding(rec)
     review_read = rec and eph.attended_review(rec) and (
         rec.get('forge') == 'forgejo' or kind in ('pr-delta', 'pr-status'))
-    if (not rec or not (eph.source_job(rec) or review_read) or rec.get('uid_binding')
+    if (not rec or not (eph.source_job(rec) or review_read or github_review_ci(rec, kind)) or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', str(rec.get('repo', '')))
             or not (event or type(rec.get('pr')) is int and rec['pr'] >= 1)):
@@ -499,15 +506,23 @@ def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
                               for key in ('id', 'name', 'status', 'conclusion')})
         workflow = run.get('workflow_id')
         output.append({'id': run_id, 'head_sha': head,
+                       'path': label(run.get('path')),
                        'workflow_id': workflow if type(workflow) is int and workflow > 0 else None,
                        'status': label(run.get('status')), 'conclusion': label(run.get('conclusion')),
                        'jobs': projected})
     superseded, blocking = classify_runs(output)
+    jobs = classify_jobs(output)
     for run in output:
         if run['id'] in superseded:
             run['superseded_by'] = superseded[run['id']]
+        for job in run['jobs']:
+            if job['id'] in jobs['superseded']:
+                job['superseded_by'] = jobs['superseded'][job['id']]
     result = {'head_sha': head, 'complete': True, 'runs': output,
-              'superseded_run_ids': sorted(superseded), 'blocking_run_ids': blocking}
+              'superseded_run_ids': sorted(superseded), 'blocking_run_ids': blocking,
+              'superseded_job_ids': sorted(jobs['superseded']),
+              'blocking_job_ids': jobs['blocking'], 'pending_job_ids': jobs['pending'],
+              'hold': hold_state(output), 'ci_state': ci_state(output, blocking, jobs)}
     # Large matrices spend the reader budget on checks that still need attention.
     if sum(len(run['jobs']) for run in output) > CI_SUCCESS_JOB_LIMIT:
         omitted = 0
@@ -534,6 +549,31 @@ def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
 GREEN_CONCLUSIONS = ('success', 'neutral', 'skipped')
 
 
+def _hold_gate(run, job):
+    # A different workflow can use the same job name even on the same head.
+    workflow = run.get('workflow_id')
+    return (type(workflow) is int and workflow > 0
+            and run.get('path') == '.github/workflows/hold-gate.yml'
+            and job.get('name') == 'hold-gate')
+
+
+def hold_state(runs):
+    """Only a fresh successful gate proves release after a label change."""
+    gates = [(run['id'], job) for run in runs for job in run.get('jobs') or ()
+             if _hold_gate(run, job)]
+    if not gates:
+        return 'unknown'
+    _, gate = max(gates, key=lambda pair: pair[0])
+    if gate.get('status') != 'completed':
+        return 'unknown'
+    return {'failure': 'held', 'success': 'released'}.get(gate.get('conclusion'), 'unknown')
+
+
+def _hold_only(run):
+    jobs = run.get('jobs')
+    return bool(jobs) and all(_hold_gate(run, job) for job in jobs)
+
+
 def classify_runs(runs):
     """({superseded run id: newer run id}, [blocking run ids]) for one head's runs.
 
@@ -542,7 +582,7 @@ def classify_runs(runs):
     same workflow on the same head, while that newer run was still pending. A
     cancelled run with a newer run (higher id) of the same workflow on the same
     head is SUPERSEDED, whatever state the newer run is in; it never blocks. Every
-    other completed run that is not green blocks, including a cancelled run nothing
+    other completed non-green run except a hold failure blocks, including a cancelled run nothing
     replaced. A run whose workflow is unknown cannot be shown superseded, so it is
     judged on its own conclusion (fail closed)."""
     newest = {}
@@ -558,8 +598,57 @@ def classify_runs(runs):
                 and newer > run['id']):
             superseded[run['id']] = newer
         elif run.get('status') == 'completed' and run.get('conclusion') not in GREEN_CONCLUSIONS:
+            # A failed gate also turns its parent workflow red. Keep unrelated
+            # workflow errors and unreplaced cancellations blocking.
+            if (run.get('conclusion') == 'failure'
+                    and any(_hold_gate(run, job) and job.get('conclusion') == 'failure'
+                            for job in run.get('jobs') or ())
+                    and all(_hold_gate(run, job) or job.get('conclusion') in GREEN_CONCLUSIONS
+                            for job in run['jobs'])):
+                continue
             blocking.append(run['id'])
     return superseded, sorted(blocking)
+
+
+def classify_jobs(runs):
+    """Per-check verdicts: {'superseded': {job: newer run}, 'blocking': [...], 'pending': [...]}.
+
+    Reviewers read `gh pr checks`, which lists every check-run on the head, and
+    blocked on the order-independence aggregate of a run that a newer run on the
+    same head had cancelled: the aggregate runs under its own `if:` and
+    concluded FAILURE while its producers were cancelled (five PRs on
+    2026-12-25/26). The run-level rule never reached that check. Every check in
+    a superseded run is superseded, whatever its own conclusion, FAILURE
+    included. Apart from hold-gate, each other check stands on its own conclusion: completed and not
+    green blocks, not completed is pending."""
+    superseded_runs, _ = classify_runs(runs)
+    superseded, blocking, pending = {}, [], []
+    for run in runs:
+        for job in run.get('jobs') or ():
+            if run['id'] in superseded_runs:
+                superseded[job['id']] = superseded_runs[run['id']]
+            elif _hold_gate(run, job):
+                continue
+            elif job.get('status') != 'completed':
+                pending.append(job['id'])
+            elif job.get('conclusion') not in GREEN_CONCLUSIONS:
+                blocking.append(job['id'])
+    return {'superseded': superseded, 'blocking': sorted(blocking), 'pending': sorted(pending)}
+
+
+def ci_state(runs, blocking_runs, jobs):
+    """red, pending or green for the head; a superseded run or check never decides it.
+
+    A run with no checks yet, or one still in progress, keeps the head pending:
+    a newer run that has not finished never makes a superseded red green."""
+    if blocking_runs or jobs['blocking']:
+        return 'red'
+    superseded_runs, _ = classify_runs(runs)
+    runs = [run for run in runs if not _hold_only(run)]
+    if not runs or jobs['pending'] or any(
+            run['id'] not in superseded_runs and run.get('status') != 'completed' for run in runs):
+        return 'pending'
+    return 'green'
 
 
 def metadata_fields(path):
@@ -568,7 +657,7 @@ def metadata_fields(path):
     if '/actions/runs?' in path:
         return 'workflow_runs', ('id', 'head_sha', 'repository', 'head_repository',
                                  'pull_requests', 'event', 'head_branch', 'status', 'conclusion',
-                                 'workflow_id')
+                                 'workflow_id', 'path')
     if re.search(r'/actions/runs/[^/]+/jobs(?:\?|$)', path):
         return 'jobs', ('id', 'run_id', 'head_sha', 'name', 'status', 'conclusion')
     return None, ()

@@ -193,6 +193,43 @@ def kept_title(current, proposed, *, scope_change=False):
     return existing
 
 
+# Receipts can share a line with the change and its test results. Match
+# their status syntax so a description of the reporting code survives.
+_GATE_NAME = (r'(?:internal gates?|deployment preflight|(?:per-job )?Shuttle key check|'
+              r'shuttle_run|task-order|hook pairing)')
+# Inline copies end at sentence boundaries. A dot inside a file name is data.
+_RECEIPT_DETAIL = r'(?:[^.;]|[.;](?=\S))+'
+_REPORT_RECEIPT = re.compile(
+    r'(?:(?:^|[ \t])(?:'
+    rf'publication recorded(?:; tested head [\da-f]+, published head [\da-f]+: {_RECEIPT_DETAIL})?'
+    rf'|publication receipt retained: {_RECEIPT_DETAIL}'
+    r'|(?:SKIPPED|MISSING|PASSED|FAILED): (?:per-job )?Shuttle key check(?: \(source-only work\))?'
+    r')|'
+    # Without a colon, only a standalone status is distinguishable from prose.
+    rf'(?:(?:^|[ \t]){_GATE_NAME}:|(?:^|(?<=[.;]))[ \t]*{_GATE_NAME}) '
+    r'(?:passed|failed|skipped|missing|unknown|error|ok)'
+    r')(?:[.;](?=\s|$)|\s*$)', re.I)
+
+
+def _description(summary):
+    """Keep report bookkeeping on the evidence item, including appended receipts."""
+    from .entities_used import FENCE
+    lines = []
+    in_block = False
+    for line in summary.splitlines():
+        if in_block:
+            in_block = line.strip() != '```'
+        elif line.strip() == '```' + FENCE:
+            in_block = True
+        else:
+            cleaned = _REPORT_RECEIPT.sub('', line)
+            if cleaned == line:
+                lines.append(line)
+            elif cleaned.strip():
+                lines.append(cleaned.strip())
+    return '\n'.join(lines).strip()
+
+
 def final_metadata(rec, head, summary):
     """Title and body for a DONE ending, taken from the job's own record.
 
@@ -227,6 +264,8 @@ def final_metadata(rec, head, summary):
     body = (declared_body or summary or '').strip()
     if not body:
         raise eph.Refused('DONE publication refused: the result summary is empty')
+    if not declared_body:
+        body = _description(body) or title
     if rec.get("bound_haul"):
         # Public metadata must not include tracker identifiers.
         body += "\n\nCompleted members\n" + "".join(
@@ -559,29 +598,38 @@ def finalize(rec, receipt, title, body, *, api, public=None):
     if not public:
         public = _ending_public(api, repo, forge)
     body_kept = None
-    fields = [('PR title', title)]
+    current = info.get('body') or ''
+    # A private checkpoint can outlive a change in repository visibility.
+    trailer = preflight.item_trailer('', rec['item'], public=False)
+    existing = current
     if public:
-        existing = _public_copy(info.get('body') or '')
-        # A partial forge response cannot prove the description is blank.
-        placeholder = existing.strip().replace('\r\n', '\n')
-        if 'body' not in info or placeholder not in ('', WIP_BODY, WIP_BODY + '\n\nBead: ' + rec['item']):
-            body, body_kept = existing, 'kept authored description'
-        else:
-            body = _public_body(rec, receipt['head'], kept_title(info.get('title'), title))
+        existing = _public_copy(current)
+        existing = existing.removesuffix(trailer).removesuffix(trailer.replace('\n', '\r\n'))
+    placeholder = existing.strip().replace('\r\n', '\n') in (
+        '', trailer.strip(), WIP_BODY, WIP_BODY + trailer)
+    append_summary = not public and body_set_on(rec) == pr
+    if 'body' not in info or (not placeholder and not append_summary):
+        # Omit unchanged prose so a concurrent author edit cannot be rolled back.
+        body_kept = 'existing description preserved'
+        body = existing if existing != current else None
+    elif public:
+        body = _public_body(rec, receipt['head'], kept_title(info.get('title'), title))
+    fields = [('PR title', title)]
     if not body_kept:
         fields.append(('PR body', body))
     values, _, redacted = _sanitize(api, repo, forge, fields, public=public)
     title, body = values['PR title'], values.get('PR body', body)
-    if not public and body_set_on(rec) == pr:
+    if append_summary and body is not None:
         # The job wrote this body during its run; replacing it with the summary
         # silently lost its install notes and deployment values.
-        composed = kept_body(info.get('body'), body)
+        composed = kept_body(current, body)
         if composed is not None and len(composed.encode()) > METADATA_BODY_MAX:
             body, body_kept = info.get('body') or '', 'kept as is; the summary would pass the size limit'
         elif composed is not None:
             body, body_kept = composed, f'kept; summary added under {SUMMARY_HEADING!r}'
     try:
-        body += preflight.item_trailer(body, rec['item'], public)
+        if body is not None:
+            body += preflight.item_trailer(body, rec['item'], public)
     except preflight.Refused as error:
         raise eph.Refused(str(error)) from None
     parked = _parked(info, forge)
@@ -590,7 +638,7 @@ def finalize(rec, receipt, title, body, *, api, public=None):
     title = kept_title(info.get('title'), title)
     if parked:
         title = _draft_title(info, forge, title) or info.get('title')
-    patch = {} if public and ('body' not in info or info['body'] == body) else {'body': body}
+    patch = {'body': body} if body is not None else {}
     if info.get('title') != title:
         patch['title'] = title
     if patch:

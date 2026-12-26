@@ -93,8 +93,26 @@ in the harness itself, not in the brief:
   after `timeout 60` or `stdbuf -oL`: a prefix rule has no wildcard for the
   duration or option in between.
 - Unattended jobs run as a protected job UID whose settings the operator
-  stages and only that UID can read; `st` does not write them. That UID is
-  expected to have no sudo.
+  stages and only that UID can read; `st` does not write them. The operator
+  stages the same denies: `python -m shantytown.unattended_root_deny emit
+  --harness claude` prints the `permissions.deny` list to put in the staged
+  Claude settings, and `--harness codex` prints the `forbidden` rules for the
+  job's Codex rules file. `python -m shantytown.unattended_root_deny check
+  --harness claude|codex PATH` checks a staged copy. It answers OK (exit 0)
+  when every deny is there, MISSING (exit 1) with each absent one named, or
+  UNKNOWN (exit 2) when the file cannot be read or parsed.
+  For Codex, the check uses Python’s syntax parser and counts only top-level
+  `prefix_rule` calls with literal keyword arguments. A module binding of
+  `prefix_rule` or a wildcard import makes the result UNKNOWN. A supplied
+  `justification` must be a string literal. Rules in comments, strings or
+  nested blocks and rules with calls in their arguments do not count.
+  The checker never executes staged rules and does not validate the full
+  Starlark language. Run the check as the job
+  UID or as root. The controller gets UNKNOWN because the file is private
+  to the job UID. Both commands read the same lists that attended jobs
+  get, so a deny added for attended jobs is required for unattended ones
+  too. A test fails if the lists ever differ. The job UID must have no
+  sudo access. Its sudoers policy is the boundary.
 
 **These deny rules are a seat belt, not a wall.** A pattern cannot see every
 spelling of a command: `bash -c` with a string built at run time, a script
@@ -434,16 +452,15 @@ refused.
   job: `--job`, `--item`, `--repo`, `--pr`, `--head`, `--checkout`, `--harness`,
   `--track`, `--summary` or `--summary-file`, `--no-pr`, `--read-only` or
   `--no-read-only`, `--quipu-node`, the apply scope (`--ref`, `--limit`, `--tags`),
-  `--dry-run`, and `--priority` 1 to 4. It may not pass:
+  `--dry-run`, and a `--priority` equal to the item's. It may not pass:
   - any `--despite-*` override (`--despite-governor`, `--despite-host`,
     `--despite-credential`, `--despite-publication`, `--despite-blocker`,
     `--despite-red-base`, `--despite-live`, `--despite-landed`, `--despite-done`),
     nor one added later: the list is read from the parser, so a new override is
     refused to these roles until someone decides otherwise;
   - `--after-report`, `--reclaim`, `--max-context-k`, `--memory-max` or `--memory-swap-max`;
-  - `--priority 0`. Its floor is P1, so P0 stays the leads' way to put a job at
-    the front. A job whose item is P0 is queued at P1 when such a role asks for it,
-    and so is the ticket that puts its launch back in the queue.
+  - a `--priority` above the item's. A job whose item is P0 is queued at P0 for such
+    a role as for anybody else: the priority of the item counts, whoever asks.
 
   The refusal names the flag and changes nothing: no job, no ticket.
 - **The result goes to the agent that queued the job**, with a live wake unless paused. That
@@ -1466,8 +1483,8 @@ st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12
 st agent spawn --list [--json]          # lost starts first (text only), then live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
 st agent spawn --list --stranded [--json]  # only start tickets nothing replaced (STRANDED) or that st cannot judge (UNKNOWN), with the next step
 st agent spawn --startup-failures [--json]   # Codex launches whose submission was not verified, once each
-st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 highest (default: the item's)
-        [--priority-reason TEXT]        # why it stands above its item; needed for P0 on a pool with priority slots
+st agent spawn --ephemeral ... --priority 0 --priority-reason TEXT   # put the job above its item, 0 highest, and
+                                        # say why; leave it out and the job follows the item's priority
 st agent spawn --ephemeral ... --track ops    # work track for queue shares: ops | short-term | roadmap | backlog (default roadmap)
 st agent spawn --drain [-n]             # launch queued tickets into free slots (the end paths run this)
 st agent spawn --drain-events FILE [-n] # one spawn per unseen chaski pr-lifecycle event (below)
@@ -1550,8 +1567,8 @@ Failed jobs and dropped or lost tickets go to their lead, with the administrator
 as fallback. A lost launch with only a grant has no known requester and
 continues to reach the administrator.
 
-**Order.** Tickets start by priority, then by board rank (ranked items first),
-then by age. A drain that claims a ticket reserves a free slot for it, so
+**Order.** Tickets start by the current priority of their item, P0 first, then by board
+rank (ranked items first), then by age. A drain that claims a ticket reserves a free slot for it, so
 concurrent drains never claim more tickets than there are slots. A reservation
 for less urgent work does not hold up a more urgent ticket, and a claimer that
 died reserves nothing.
@@ -1560,6 +1577,40 @@ A start by hand stands in the same line. When queued tickets that sort before it
 would take the free slots, it is queued behind them and a drain starts at once.
 `--retry`, scoped recruitment, workflow starts and starts exempt from host
 pressure do not wait for queued tickets.
+
+**The priority of the item counts.** A waiting ticket follows its item, up and down, and
+keeps its age. This holds for every ticket: tasks, reviews, retries, jobs that were put
+back, the recruiter's picks and bound hauls, which follow their first member. Only an
+alert's ticket stays as its signed intent froze it. A job that runs is never stopped.
+
+- **Where the number comes from.** No timer reads the board for this. Waiting jobs follow
+  priority changes on the next tend listing or the next read before a drain fills a free
+  slot. The latter is a single read of only the waiting items, at most once a minute. A full pool
+  reads nothing. The final item check before launch also sets the priority used for
+  routing and governor admission. If a demotion puts another eligible ticket first,
+  the drain returns the ticket at its new priority and tries the next one in the same
+  pass. A ticket below the governor’s priority floor stays queued.
+- **A failed read** changes nothing. The last known number counts, and `--list` says that
+  the numbers are old and since when. If a batch misses an item, its warning stays
+  until a read supplies that item’s priority or the ticket leaves the queue.
+  A job whose item was never read stands as P2, not
+  last, until it is.
+- **Above the item.** The administrator or a lead may put a job above its item with
+  `--priority N --priority-reason TEXT`. `--list` shows both numbers, who did it and why.
+  The raise is a lower limit: if the item rises above it, the item counts.
+- **Below the item** is refused. Change the item instead.
+- **A start condition beats the priority.** A task ticket is passed over while its item is
+  blocked, deferred or put off to a later date, has an open blocker, or carries a `hold`,
+  `parked` or `blocked` label. It stays in the queue, takes no slot, and `--list` says why.
+  Labels, status and dates are followed like the priority. An open blocker shows only when
+  the item itself is read, at most every five minutes. Reviews and applies are not held,
+  because the item often waits for them, and a job queued with `--despite-blocker` is not
+  held either.
+- A ticket that becomes P0, or whose item stops waiting, starts a drain when a
+  slot is free for it.
+
+`--list` begins the queue with the number of tickets that run on P0 and the age of the
+numbers.
 
 **What a start reads before it has a slot.** With a free slot, a job should be in
 it within 10 seconds. `st agent spawn` therefore parses each job record once:
@@ -1719,7 +1770,7 @@ protected-UID job, or one from before this record existed, keeps the old grace.
 queue: `--stop` and the reaper after their synchronous teardown, `--report`
 from its detached teardown once the pane is gone. The drain
 (`st agent spawn --drain`, started in its own session) claims the
-highest-priority (0 first, unranked last), oldest ticket and runs it through
+highest-priority (0 first, no priority last), oldest ticket and runs it through
 the full spawn path as its requester, so authority, governor and trust checks
 apply again at launch. A ticket whose item is closed or no longer exists is
 dropped, never launched, and kept with its reason under `queue/dropped/`; an
@@ -2702,10 +2753,11 @@ inside `max_agents`, so the host never runs more jobs.
 - A P0 that is queued while it could start kicks the drain at once.
 - The recruiter fills only ordinary slots, also when it picks a P0 item. Its P0
   ticket may then use a reserved slot like any other.
-- With slots reserved, `--priority 0` on an item that is not P0, or whose
-  priority cannot be read, needs `--priority-reason TEXT`. `--list` shows on every
-  job and ticket who raised it above its item, and why. A retry keeps the priority
-  and the raise of the job it replaces.
+- A ticket whose item becomes P0 may use a reserved slot from then on. `--priority 0` on an
+  item that is not P0 needs `--priority-reason TEXT`, and so does one whose priority
+  cannot be read while slots are reserved. `--list` shows on every job and ticket who
+  raised it above its item, and why. A retry takes the slot of the job it replaces, so
+  it starts with that job's priority and raise.
 - `--list` and `--pool status` show how many slots are reserved, how many of them
   are free, the longest wait of a P0 in the last 24 hours (time under a pause
   counts) and who raised jobs to P0 in that time. A ticket that was cancelled or
@@ -2880,6 +2932,14 @@ on as `host_admission`. Rollback: remove the `[hostcpu]` or `[hostio]` table.
 pane scope. The systemd default is 100, so 20 lets crew and desktop sessions win a
 busy host, and an idle host still gives the job every CPU. A weight that does not read
 back is reported and does not stop the job.
+
+`[ephemeral] cpu_quota_percent` sets a separate ceiling on each new job's systemd
+pane scope, even on an idle host. Use a nonnegative integer. Each 100 allows one
+CPU thread's worth of time across all processes in the scope. The default `0`
+leaves the quota untouched. Work outside the scope, such as containers and
+separate systemd units, escapes this ceiling. Neither CPU setting applies to
+crew sessions or on macOS. The job record shows each requested setting or its
+failure reason. A failed set or read-back warns and lets the job continue.
 
 Teardown that **keeps** a job's worktree because it holds work still removes the
 tree's git-ignored, untracked caches (a cargo-marked `target/`, `node_modules/`
@@ -3089,8 +3149,23 @@ A task job edits source, so it needs more than a review's sandbox:
   On GitHub each run carries its `workflow_id`; a cancelled run with a newer run of the
   same workflow on the same head is marked `superseded_by` that run and listed in
   `superseded_run_ids`, never in `blocking_run_ids`, whatever state the newer run is in.
-  Only a completed, non-green run that nothing superseded is blocking. Review jobs
-  apply the same rule to `gh pr checks`, which lists a cancelled job as a failure.
+  Only a completed, non-green run that nothing superseded is blocking. The same rule
+  reaches each check: every job of a superseded run is marked `superseded_by` and
+  listed in `superseded_job_ids`, whatever its own conclusion, FAILURE included (an
+  aggregate job in a cancelled run can conclude FAILURE). Other jobs are in
+  `blocking_job_ids` (completed, not green) or `pending_job_ids`. `ci_state` sums the
+  head: `red` if any run or job blocks, else `pending` while a run is unfinished, a
+  job is pending or no run exists, else `green`. GitHub review jobs may run this one
+  read, and their CI step judges CI from it rather than `gh pr checks`, which lists
+  the checks of superseded runs too.
+  The separate `hold` field follows the newest `hold-gate` job on this head
+  from `.github/workflows/hold-gate.yml` with a positive numeric workflow ID.
+  A same-named job with another or unknown workflow counts as ordinary CI.
+  Failure means `held`, success means `released`, and a missing, unfinished or
+  inconclusive gate means `unknown`. Removing a label alone leaves the last
+  failure in force until the gate runs again. A gate failure and its workflow
+  failure do not turn CI red. Other failed checks still block, and a gate alone
+  cannot prove CI green.
   For Forgejo, `ci-runs` returns the combined commit status after verifying the
   current PR head. `ci-run` looks up the numeric global run ID in the
   repository's head-SHA-filtered run list (up to three pages of 50 runs).
@@ -3986,11 +4061,15 @@ JobSpec (`server_defs`), so it is covered by the binding hash. It may not
 shadow a crew server name. Crew cards never render it, and the crew guard is
 unchanged.
 
-st adds one header to these servers for each job: `X-Quipu-Task` with the job's
-item ID, so the server's read log can be joined to the job. It carries only the
-ID and goes only to the servers in `server_defs`. A job without a valid item ID
-sends no such header. The header is added after the binding hash is checked, so
-the hash does not change. Declaring it in `job_servers` refuses configuration.
+After checking the binding hash, st adds provenance only to the job's own
+`server_defs`. `X-Quipu-Agent` identifies the job when its name matches the
+record and job kind. `X-Quipu-Task` carries the exact valid item ID, so two
+jobs on the same item remain distinguishable. Missing or invalid values are
+omitted independently. Neither header grants access or changes the stored
+profile. Declaring either in `job_servers` refuses configuration. Claude reads
+`headers` and Codex reads `http_headers`. If a profile supplies both, st
+merges them into the harness's native table. The native value wins when
+header names match case-insensitively.
 
 The job record keeps `launch_prompt`, measured on the first message st sends:
 
@@ -5681,7 +5760,10 @@ On an existing public PR the ending preserves authored text, including edits by
 a person. It removes an older generated section starting at the unfenced
 `<!-- st:result-summary -->` marker. Only a blank description or the checkpoint
 placeholder needs a new body. Private PRs still use the declared body or report,
-and append a marked result summary when the job set the body during its run.
+after removing internal checks from generated summaries. Repairs preserve existing
+private descriptions. An explicit `--publish --pr-body-file` edit marks that PR
+in `.work/pr-metadata.json`. On private PRs only, the ending then appends or
+refreshes the marked `## Result summary` section below the current description.
 
 The public text guard redacts tracker IDs, configured classes, credentials and
 digests in new metadata, re-scans it and records the redacted classes on
@@ -5877,7 +5959,12 @@ the existing review format applies.
 The reviewer starts the summary with `APPROVE` or `REQUEST CHANGES`, then
 uses `## In scope` and `## Out-of-scope follow-ups` in order. Each numbered
 finding includes a vertical bar and one reason for its classification.
-Leave empty sections blank. Only in-scope issues justify requesting changes.
+Put notes such as `CI unknown` under `## Out-of-scope follow-ups`, before or
+after findings. Lines starting with a digit must be findings. Other lines
+there stay in the saved report and are never filed. The in-scope section
+accepts only numbered findings. A format refusal saves nothing. Correct
+the listed errors and send the report again. Leave empty sections blank.
+Only in-scope issues justify requesting changes.
 Lost work, security holes, a broken main and mandatory stack boundary violations
 always qualify. The review preserves follow-ups for later filing and leaves
 them out of the repair prompt. The reviewer opens no items.
