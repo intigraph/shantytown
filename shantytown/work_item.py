@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import time
 from .tracker_result import phase
 
 
@@ -182,19 +181,6 @@ def _settles_lost_start(args, item_id, body):
     except Exception as error:  # noqa: BLE001 — the comment landed; report only the note
         print(f"lost-start note NOT kept ({type(error).__name__}); the comment is on the item",
               file=sys.stderr)
-
-
-def _moves_waiting_jobs(args, item_id, level, at):
-    """The item's queued jobs stand at its new priority at once, without a read."""
-    root = getattr(args, "root", None)
-    if not root:
-        return
-    try:
-        from . import queue_priority
-        queue_priority.start_now(root, queue_priority.wrote(root, item_id, level, at))
-    except Exception as error:  # noqa: BLE001 — the item is changed; the next listing moves them
-        print(f"queued jobs of {item_id} NOT moved yet ({type(error).__name__}); the next tend "
-              "pass or drain moves them", file=sys.stderr)
 
 
 def _writer(tracker):
@@ -528,7 +514,6 @@ def _command(args, tracker):
             updates["remove_labels"] = sorted(set(item.labels) - desired)
         tracker.update(item.id, **options, **updates)
         phase("READBACK")
-        read_at = time.time()
         after = exact(tracker, item.id)
         for key, value in fields.items():
             actual = getattr(after, key, object())
@@ -541,8 +526,6 @@ def _command(args, tracker):
                 continue
             if actual != value:
                 raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")
-        if type(fields.get("priority")) is int:
-            _moves_waiting_jobs(args, item.id, fields["priority"], read_at)
     result = {"id": item.id, "fields": fields,
               "result": "planned" if args.dry_run else "verified"}
     if queue_comment is not None:

@@ -1,6 +1,6 @@
 """A waiting ticket stands where its item stands NOW.
 
-# arming: library; the queue drain, the tend listing, `st work item update` and the spawn call it.
+# arming: library; the queue drain, the tend listing and the spawn call it.
 
 A ticket used to keep the number it was queued with. The item changed, the ticket did
 not, and P0 items waited for hours behind P2 work. So the item's priority is the one
@@ -8,9 +8,8 @@ truth, and the ticket holds a copy that is corrected here, up and down, without 
 its age.
 
 The board is short of capacity, so nothing here reads on a timer. The numbers come from
-the open listing a tend pass reads anyway, from a priority st itself just wrote, and
-from ONE read of only the waiting items just before a drain fills a free slot, at most
-once a minute. A full pool reads nothing.
+the open listing a tend pass reads anyway and from one read of only the waiting
+items just before a drain fills a free slot, at most once a minute. A full pool reads nothing.
 
 A failed read changes nothing: the last known number counts, and `--list` says it is old.
 """
@@ -140,7 +139,7 @@ def _freed(before: dict, after: dict) -> bool:
 
 def _superseded(state, at):
     # An unchanged ticket keeps its old timestamp, so it cannot settle this race.
-    return at < max(state.get("read_at") or 0, state.get("wrote_at") or 0)
+    return at < (state.get("read_at") or 0)
 
 
 def _accept(root, state, rows, at, now, *, wanted=None):
@@ -173,30 +172,6 @@ def listed(root, rows, at: float, *, now: float | None = None) -> list[dict]:
         freed = _accept(root, state, items, at, now)
         return freed + [t for t in eph.tickets(root) if t.get("state") == eph.QUEUED
                         and t.get("waits_on") and t["waits_on"]["until"] <= now]
-
-
-def wrote(root, item: str, level: int, at: float) -> list[dict]:
-    """st itself just wrote this item's priority: its tickets move without any read."""
-    if not any(_source(t) == item for t in eph.tickets(root)):
-        return []
-    with eph.lock(root):
-        state = _state(root)
-        # An unchanged listing leaves no ticket timestamp. A write to another
-        # item, however, says nothing about this one.
-        if at < (state.get("read_at") or 0):
-            return []
-        freed = []
-        for t in eph.tickets(root):
-            if _source(t) == item and t.get("state") == eph.QUEUED:
-                new = place(t, level, at)
-                # Even an unchanged number fences out a delayed write callback.
-                if new != t:
-                    eph.update_ticket_without_grant(root, new)
-                    if _freed(t, new):
-                        freed.append(new)
-        # One write invalidates older answers without making a whole batch fresh.
-        _save(root, dict(state, wrote_at=max(at, state.get("wrote_at") or 0)))
-        return freed
 
 
 def start_now(root, freed: list[dict]) -> bool:

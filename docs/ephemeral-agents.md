@@ -1328,10 +1328,9 @@ keeps its age. This holds for every ticket: tasks, reviews, retries, jobs that w
 back, the recruiter's picks and bound hauls, which follow their first member. Only an
 alert's ticket stays as its signed intent froze it. A job that runs is never stopped.
 
-- **Where the number comes from.** No timer reads the board for this. A ticket moves when
-  st itself writes the priority (`st work item update ID --priority N`, on the same host),
-  when a tend pass reads its open listing, and just before a drain fills a free slot. That
-  last one is a single read of only the waiting items, at most once a minute. A full pool
+- **Where the number comes from.** No timer reads the board for this. Waiting jobs follow
+  priority changes on the next tend listing or the next read before a drain fills a free
+  slot. The latter is a single read of only the waiting items, at most once a minute. A full pool
   reads nothing. So the next free slot goes to the item that is highest now.
 - **A failed read** changes nothing. The last known number counts, and `--list` says that
   the numbers are old and since when. A job whose item was never read stands as P2, not
@@ -1347,7 +1346,7 @@ alert's ticket stays as its signed intent froze it. A job that runs is never sto
   the item itself is read, at most every five minutes. Reviews and applies are not held,
   because the item often waits for them, and a job queued with `--despite-blocker` is not
   held either.
-- A ticket that becomes P0, or whose item stops waiting, starts a drain at once when a
+- A ticket that becomes P0, or whose item stops waiting, starts a drain when a
   slot is free for it.
 
 `--list` begins the queue with the number of tickets that run on P0 and the age of the

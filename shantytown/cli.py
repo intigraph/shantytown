@@ -8029,7 +8029,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Before a retried original ends: a refusal after that would lose the work.
         if ticket is not None:
             # Not one that its item has come up to since: that job stands above nothing.
-            a._raised = ticket.get("raised") if eph.raised_text(ticket) else None
+            a._raised = ticket.get("raised")
         elif not (a.retry and _spawn_keep_priority(a, old)):
             a._raised = _spawn_raise(a, policy, req.item, actor)
         if a.retry and not host_exempt:
@@ -8225,7 +8225,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if group:
                 rec["bound_haul"] = group
             if a._raised:
-                # Shown on --list for as long as the job is.
+                # A usage retry may need the raise even while the item outranks it.
                 rec["raised"] = dict(a._raised)
             if ticket is not None:
                 rec["queued_since"] = eph._waits_since(ticket)
