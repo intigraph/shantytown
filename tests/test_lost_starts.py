@@ -339,7 +339,7 @@ def test_a_crashed_review_is_lost_for_good_once_its_item_closes(root):
     ls.refresh(root, now=NOW)
     assert lost(root) == []
     (eph.ledger_dir(root) / "eph-review-abc123.json").unlink()      # archived meanwhile
-    board(root, {"id": "it-9"})
+    ls.save_board(root, [{"id": "it-1", "status": "closed"}], now=NOW)
     (row,) = ls.refresh(root, now=NOW)["lost"]
     assert (row["class"], row["priority"], row["pull"]) == ("merged-without-review", 1, "o/n#7")
     verdict(root, OTHER, NOW - 600)              # the pull request moved on, and was read
@@ -377,7 +377,7 @@ def test_a_grant_is_settled_like_the_others(root):
     assert ls.note_comment(root, "it-1", "PARKED: later", actor="lead1", now=NOW - HOUR)
     assert lost(root) == []
     grant(root, "it-2", "eph-task-fee456")
-    board(root, {"id": "it-9"})
+    board(root, {"id": "it-2", "status": "closed"})
     assert lost(root) == []
 
 
@@ -396,16 +396,6 @@ def test_a_parked_item_is_not_lost_until_it_is_unparked(root, facts):
     assert lost(root) == []
     board(root, {"id": "it-1", "defer_until": "2001-01-01T00:00:00Z"})
     assert lost(root) == ["it-1"]
-
-
-def test_only_a_listing_taken_after_the_refusal_proves_the_item_closed(root):
-    drop(root)
-    assert ls.evaluate(root, now=NOW)["lost"][0]["state"] == "unknown"     # no listing at all
-    board(root, {"id": "it-9"}, at=NOW - 9 * HOUR)
-    (row,) = ls.evaluate(root, now=NOW)["lost"]
-    assert row["state"] == "unknown" and "[item state UNKNOWN]" in ls.line(row, NOW)
-    board(root, {"id": "it-9"})
-    assert lost(root) == []
 
 
 def test_a_failed_job_start_outlives_the_archiving_of_its_record(root):
@@ -702,7 +692,7 @@ def test_an_old_listing_does_not_make_an_unread_merge_block_either(root):
     ls.refresh(root, now=NOW)
     text, aside = ls.notice(root, "boss", administrator=True, now=NOW)
     assert text == "" and "item state UNKNOWN: 1 (P0 1)" in aside
-    board(root, {"id": "it-9"})
+    board(root, {"id": "it-1", "status": "closed"})
     assert "merged without review" in ls.notice(root, "boss", administrator=True, now=NOW)[0]
 
 
@@ -771,3 +761,37 @@ def test_the_tend_metrics_push_carries_them_without_an_item_name(root, monkeypat
     body = bodies[governor_metrics.JOB]
     assert 'st_eph_lost_starts{priority="0",reason="approved-head"} 1\n' in body
     assert "it-1" not in body and "private words" not in body
+
+
+def test_exact_read_removes_closed_task_without_a_listing(root):
+    drop(root)
+    (root / "items").mkdir()
+    (root / "items/it-1.json").write_text('{"status":"closed"}')
+    assert lost(root) == []
+
+
+def test_exact_read_failure_keeps_missing_task_unknown(root):
+    drop(root)
+    board(root, {"id": "it-9"})
+    (row,) = ls.evaluate(root, now=NOW)["lost"]
+    assert row["state"] == "unknown" and "[item state UNKNOWN]" in ls.line(row, NOW)
+
+
+def test_exact_reads_only_for_distinct_uncovered_candidates(root, monkeypatch):
+    for n in range(1, 6):
+        drop(root, f"it-{n}", n=n)
+    drop(root, "it-1", n=6)
+    job(root, "it-2")
+    board(root, {"id": "it-3"}, {"id": "it-9"})
+    ls.note_comment(root, "it-4", "PARKED: later", actor="lead1", now=NOW - HOUR)
+    reads = []
+
+    def exact(tracker, item):
+        reads.append(item)
+        return SimpleNamespace(id=item, status="in_progress", priority=1)
+
+    monkeypatch.setattr(work_item, "exact", exact)
+    rows = ls.evaluate(root, now=NOW)["lost"]
+    assert sorted(reads) == ["it-1", "it-5"]
+    assert {r["item"]: r["state"] for r in rows} == dict.fromkeys(
+        ["it-1", "it-3", "it-5"], "open")

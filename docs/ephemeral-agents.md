@@ -1437,14 +1437,13 @@ directive label that is open and has no job, no ticket, no job that ended in the
 item's dependencies without naming them, so an item that may have an open blocker is
 counted apart instead of being called silent. A settled note silences the item too.
 
-st reads only its own files for this. The item facts are a copy of the open listing
-that the tend pass reads for new seeds, kept in `ephemeral/lost-starts/board.json`.
-A record that does not read is counted and named as UNKNOWN, never taken as zero. It is
-one line at a stop and never blocks one, since no turn of an agent can repair it. An
-item is taken as closed only when a listing newer than its failed start lacks it.
-Only the host that owns the fleet sweep writes the listing. Where it is missing, torn or
-over an hour old, or does not have the item yet, a lost start is still listed and counted,
-marked `[item state UNKNOWN]`, and does not block a stop: its item may be closed.
+The tend pass saves its open listing in `ephemeral/lost-starts/board.json`.
+If the copy is missing, unreadable, over an hour old or omits a candidate,
+st reads that item by exact ID from the configured tracker. Each pass makes
+at most one such read per distinct candidate, including lost reviews. A closed
+item clears a lost task. A missing or failed exact read leaves the task visible
+as `[item state UNKNOWN]`, which does not block a stop. Unreadable records
+are counted separately and never block a stop.
 
 Each tend pass publishes, with no item text in any label:
 
@@ -1485,7 +1484,7 @@ A ticket is **STRANDED** when, after `[ephemeral] stranded_grace_minutes` (defau
 - a start refused because another job held the item counts once that holder ended
   without an outcome.
 
-A read that fails (the forge, the board copy, a peer) makes the ticket **UNKNOWN**,
+A read that fails (the forge, an exact item lookup, a peer) makes the ticket **UNKNOWN**,
 never resolved. At most 20 pull requests are read in one pass; the rest are UNKNOWN until
 the next. A review dropped because its item closed stays on the plain list as merged
 without review, and is not a stranded start.

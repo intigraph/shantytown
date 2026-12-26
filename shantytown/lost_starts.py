@@ -8,10 +8,8 @@ stood still for hours. A refusal is an event, but a lost start is a STATE: it la
 until the work starts again, or somebody closes or parks the item. So it is derived
 here from st's own files each time it is asked for, and shown until it is over.
 
-Nothing here reads a tracker. The item facts come from `board.json`, a copy of the
-complete open listing that the new-seeds sweep reads on every tend pass anyway. An
-item missing from a listing taken after the failed start is closed. An item no
-listing has covered yet is shown with its state UNKNOWN, never dropped.
+The tend sweep saves its open listing in board.json. Only lost candidates missing
+from a fresh listing need an exact tracker read. Absence alone cannot prove closure.
 
 A lost REVIEW is different: merging the pull request closes the item, and that is how a
 queued review came to be dropped with nobody told that the change went in unread. So a
@@ -197,7 +195,7 @@ def _from_grant(found: dict) -> dict:
 
 def save_board(root, rows, *, now=None) -> None:
     """Keep the open listing a tend sweep just read. Only a COMPLETE listing may be
-    passed: an item missing from it is taken as closed."""
+    passed so the silent priority count covers the whole board."""
     items = {str(row["id"]): {key: row[key] for key in _BOARD_KEYS if row.get(key) is not None}
              for row in rows if isinstance(row, dict) and row.get("id")}
     _write(root, directory(root) / "board.json",
@@ -308,7 +306,7 @@ def _previous(root, unknown: list) -> list[dict]:
 
 
 def evaluate(root, *, now=None, extras: dict | None = None) -> dict:
-    """Every lost start and every silent priority item, from local files only.
+    """Every lost start and every silent priority item, with exact reads for uncovered candidates.
 
     The queue is read before the ledger: a launch moves its ticket into the ledger in
     one locked step, so work in flight is seen in at least one of the two.
@@ -444,11 +442,39 @@ def evaluate(root, *, now=None, extras: dict | None = None) -> dict:
             done_at[row["item"]] = max(done_at.get(row["item"], 0.0), row["done_at"])
     board_at, board = _board(root, unknown)
     fresh = board_at is not None and now - board_at <= BOARD_STALE_S
-    def closed(row):
-        """A listing newer than the failed start lacks the item, or says it is closed."""
-        facts = board.get(row["item"])
-        return (facts.get("status") in eph.CLOSED_STATUSES if facts is not None
-                else board_at is not None and board_at > row["at"])
+
+    # A review can also be the latest failed task. Share even a failed lookup and
+    # keep exact reads separate from the sweep used to count silent priority work.
+    checked = board.copy() if fresh else {}
+    tracker = None
+
+    def facts_for(row):
+        nonlocal tracker
+        item = row["item"]
+        if item not in checked:
+            from types import SimpleNamespace
+            from . import cli, work_item
+            from .item_status import KNOWN_STATUSES
+            try:
+                if tracker is None:
+                    tracker = cli._raw_tracker(SimpleNamespace(root=Path(root)))
+                found = work_item.exact(tracker, item)
+                if found.status not in KNOWN_STATUSES:
+                    raise ValueError("unreadable item status")
+                checked[item] = {k: getattr(found, k) for k in _BOARD_KEYS
+                                 if getattr(found, k, None) is not None}
+            except (Exception, SystemExit):  # backend selection can refuse with SystemExit
+                checked[item] = {}
+        facts = checked[item]
+        row["priority"] = facts.get("priority", row["priority"])
+        return facts
+
+    def candidate(row):
+        facts = facts_for(row)
+        if facts.get("status") in eph.CLOSED_STATUSES or (facts and _parked(facts, now)):
+            return None
+        return dict(row, state="open" if facts else "unknown")
+
     for row in (*failed.values(), *reviews.values()):
         row["priority"] = board.get(row["item"], {}).get("priority", row["priority"])
     lost = []
@@ -456,37 +482,29 @@ def evaluate(root, *, now=None, extras: dict | None = None) -> dict:
         if (item in held or ran.get(item, (0.0, 0.0))[0] > row["at"]
                 or max(settled.get(item, 0), _solved_at(root, item, unknown)) >= row["at"]):
             continue
-        facts = board.get(item)
-        if closed(row) or (facts is not None and _parked(facts, now)):
-            continue
-        # An old listing still has items that were closed since, and only the host that
-        # owns the fleet sweep writes one. So the item is open by a fresh listing alone.
-        lost.append(dict(row, state="open" if facts is not None and fresh else "unknown"))
+        if result := candidate(row):
+            lost.append(result)
     # While its item is open, a lost review is one more failed start of that item. Once
     # the item is closed nothing starts it again, so only a verdict or a holder ends it.
     unread = {key: row for key, row in reviews.items() if key not in reviewing
               and not _has_verdict(row, verdicts.get(key, ()))
               and _solved_at(root, row["item"], unknown) < row["at"]}
     for row in unread.values():
-        if row.get("closed") or closed(row):
+        if row.get("closed") or facts_for(row).get("status") in eph.CLOSED_STATUSES:
             start = row["start"]
             if "--ephemeral" in start and "--despite-blocker" not in start:
                 start += " --despite-blocker 'WHY'"     # a closed item refuses without it
-            # st's own refusal said that the item is closed, or a fresh listing does.
-            state = "closed" if row.get("closed") or fresh else "unknown"
-            lost.append(dict(row, state=state, start=start, **{"class": UNREVIEWED}))
+            lost.append(dict(row, state="closed", start=start, **{"class": UNREVIEWED}))
     lost.sort(key=lambda r: (_priority(r["priority"]), r["at"], r["item"]))
     if extras is not None:
         held_out = []
         for item, row in waited.items():
-            facts = board.get(item)
             if (item in held or item in failed or ran.get(item, (0.0, 0.0))[0] > row["at"]
                     or done_at.get(item, 0.0) > row["at"]
-                    or max(settled.get(item, 0), _solved_at(root, item, unknown)) >= row["at"]
-                    or closed(row) or (facts is not None and _parked(facts, now))):
+                    or max(settled.get(item, 0), _solved_at(root, item, unknown)) >= row["at"]):
                 continue
-            row["priority"] = (facts or {}).get("priority", row["priority"])
-            held_out.append(dict(row, state="open" if facts is not None else "unknown"))
+            if result := candidate(row):
+                held_out.append(result)
         extras.update(ended=done_at, waited=held_out, starts_unread=starts_unread)
     silent, unseen = (None, None)
     if fresh:
@@ -498,7 +516,8 @@ def evaluate(root, *, now=None, extras: dict | None = None) -> dict:
             "carried": [r for r in from_jobs
                         if (r["job"] == "review" and unread.get(_key(r)) is r)
                         or (failed.get(r["item"]) is r
-                            and ran.get(r["item"], (0.0, 0.0))[0] <= r["at"] and not closed(r))]}
+                            and ran.get(r["item"], (0.0, 0.0))[0] <= r["at"]
+                            and checked.get(r["item"], {}).get("status") not in eph.CLOSED_STATUSES)]}
 
 
 def _key(row: dict) -> str:
