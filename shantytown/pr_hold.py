@@ -243,50 +243,61 @@ def _controller_labels(api, repo, number, labels):
     from .pr_preflight import pages
     inventory = pages(api, f"repos/{repo}/labels")
     path = f"repos/{repo}/issues/{number}/labels"
-    required = {}
+    resolved = {}
+    problem = ""
     for name in labels:
-        ids = [row["id"] for row in inventory if row.get("name") == name]
+        ids = [row.get("id") for row in inventory if row.get("name") == name]
         if len(ids) != 1 or type(ids[0]) is not int or ids[0] <= 0:
-            return f"repository label {name!r} missing or ambiguous"
-        required[name] = ids[0]
+            problem = f"repository label {name!r} missing or ambiguous"
+            if name == LABEL:
+                return problem
+            break
+        resolved[name] = ids[0]
+
+    required = {}
+    for name, label_id in resolved.items():
+        required[name] = label_id
         failure = ""
         try:
-            api(path, {"labels": [ids[0]]}, method="POST")
+            api(path, {"labels": [label_id]}, method="POST")
         except Exception as error:
             failure = type(error).__name__
         seen = {row["name"]: row["id"] for row in api(path) if type(row.get("id")) is int}
         if any(seen.get(label) != value for label, value in required.items()):
             return f"{name} label read-back failed" + (f" after {failure}" if failure else "")
-    return ""
+    return problem
 
 
-def _apply_queued(rec, sender, repositories):
+def _apply_queued(rec, reader, sender, repositories):
     from .task_publication import pr_binding
     end = rec["end_publication"]
     repo, number = rec["repo"], end["pr"]
+    receipt = rec["publication"]
     binding = dict(repo=repo, pr=number, branch=f"wt/{rec['name']}", head=end["head"])
     if (rec.get("job") != "task" or rec.get("forge") != "forgejo"
             or not eph._REPO.fullmatch(repo) or type(number) is not int or number <= 0
             or end.get("state") != "published" or end.get("final") is not True
             or rec.get("publication_binding") != binding or rec.get("pr") != number
-            or rec["publication"].get("verified") is not True):
+            or receipt.get("verified") is not True or type(receipt.get("pr")) is not int
+            or any(receipt.get(key) != value for key, value in binding.items())):
         return "hold target unverified"
     if repo not in repositories:
         return "repository not configured for controller holds"
-    api = sender(rec)
-    info = api(f"repos/{repo}/pulls/{number}")
+    info = reader(rec)(f"repos/{repo}/pulls/{number}")
     if forgejo_draft(info) is not True or pr_binding(repo, number, info, forge="forgejo") != binding:
         return "draft or head changed"
-    return _controller_labels(api, repo, number, repositories[repo])
+    return _controller_labels(sender(rec), repo, number, repositories[repo])
 
 
-def settle_queued(root, name, sender, repositories):
+def settle_queued(root, name, reader, sender, repositories):
     """Claim before POST. A stopped controller may have sent it, so never replay it."""
     with eph.run_lock(root, name):
         with eph.lock(root):
             rec = eph.read(root, name)
             held = rec["end_publication"]["hold"]
             state = held.get("controller")
+            if state == "settled" and held.get("notice_pending"):
+                return rec
             if state not in ("queued", "posting") or not rec.get("result"):
                 return
             held["controller"] = "posting"
@@ -294,7 +305,7 @@ def settle_queued(root, name, sender, repositories):
         reason = "controller hold acknowledgement UNKNOWN"
         if state == "queued":
             try:
-                reason = _apply_queued(rec, sender, repositories)
+                reason = _apply_queued(rec, reader, sender, repositories)
             except Exception as error:  # Never copy credential or transport diagnostics to a job.
                 reason = f"controller hold unverified ({type(error).__name__})"
         with eph.lock(root):
@@ -302,6 +313,7 @@ def settle_queued(root, name, sender, repositories):
             outcome = {"controller": "settled", "set": not reason}
             if reason:
                 outcome["reason"] = "hold missing: " + reason
+                outcome["notice_pending"] = True
             for field in ("end_publication", "publication"):
                 current[field]["hold"].update(outcome)
             eph.write(root, current)

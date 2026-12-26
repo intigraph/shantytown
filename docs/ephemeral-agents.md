@@ -4605,11 +4605,15 @@ after 24 hours, even if the forge is offline. Renew with a new reason then.
   a `hold missing` warning. Other unproven holds still turn DONE into
   `blocked`. Only a person makes the draft ready.
 - **Controller holds on Forgejo.** With `forge_review_token_ref` set, the
-  next reap pass checks the draft, repository, branch and head, then adds
-  each label from `ephemeral.forge_hold_labels` by repository label ID in a
-  separate POST. It checks the issue labels after each addition. A lost reply
+  next reap pass matches the live draft’s repository, number, branch and head
+  to the verified publication receipt before loading the controller credential.
+  It looks up all configured label IDs before posting. A missing or ambiguous
+  `hold` prevents every write. If only the second label is missing or ambiguous,
+  the controller adds `hold` alone and names the unresolved label in the warning.
+  Each label gets a separate POST. It checks the issue labels after each addition. A lost reply
   counts only if the read confirms the labels. An interrupted write is never
-  replayed. Look in `end_publication.hold` for the controller state and result.
+  replayed. A warning stays pending until the event store saves it under a
+  stable key. Look in `end_publication.hold` for the controller state and result.
 - **Existing pull request** (`--pr`, or one the job adopted). st makes sure that
   the label is there before it pushes. On GitHub it also withdraws a merge that
   was already armed before attempting the comment, because an armed merge

@@ -5415,20 +5415,29 @@ def _spawn_post_queued_holds(a, cfg):
 
     for rec in eph.records(a.root):
         held = (rec.get("end_publication") or {}).get("hold") or {}
-        if held.get("controller") not in ("queued", "posting") or not rec.get("result"):
+        if not rec.get("result") or (
+                held.get("controller") not in ("queued", "posting") and not held.get("notice_pending")):
             continue
         name = rec["name"]
         try:
-            saved = pr_hold.settle_queued(a.root, name, sender, cfg.ephemeral.forge_hold_labels)
+            saved = pr_hold.settle_queued(
+                a.root, name, lambda record: _spawn_api(record, cfg), sender, cfg.ephemeral.forge_hold_labels)
             if not saved or saved["end_publication"]["hold"]["set"]:
                 continue
-            detail = f"hold missing on {saved['repo']}#{saved['pr']}, check the draft and labels"
+            reason = saved["end_publication"]["hold"]["reason"]
+            detail = f"{saved['repo']}#{saved['pr']} {reason}, check the draft and labels"
             to = saved.get("spawned_by")
             if not to or to == "operator":
                 to = saved["administrator"]
             FilesEvents(Path(a.root) / "events").persist(
                 to=to, frm=name, reason=eph.RESULT_REASON, rose=True, item=saved["item"],
                 item_status=None, detail=detail, key=f"ephemeral:{name}:hold")
+            # A crash before this acknowledgement retries only the keyed event.
+            with eph.lock(a.root):
+                current = eph.read(a.root, name)
+                for field in ("end_publication", "publication"):
+                    current[field]["hold"].pop("notice_pending", None)
+                eph.write(a.root, current)
         except Exception as error:
             problems.append(f"{name}: controller hold or notice unverified ({type(error).__name__})")
     return problems
