@@ -1,0 +1,119 @@
+import json
+import subprocess
+
+import pytest
+
+from shantytown import ephemeral as eph, job_reads, review_delta
+
+
+@pytest.fixture(params=['github', 'forgejo'])
+def review(tmp_path, monkeypatch, request):
+    forge = request.param
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
+    host = 'github.com' if forge == 'github' else 'forge.example'
+
+    def git(*args, code=0):
+        result = subprocess.run(['git', *args], cwd=tmp_path, capture_output=True, text=True)
+        assert result.returncode == code, result.stderr
+        return result.stdout.strip()
+
+    def commit(content):
+        (tmp_path / 'file').write_text(content + '\n')
+        git('add', 'file')
+        git('commit', '-qm', content)
+        return git('rev-parse', 'HEAD')
+
+    git('init', '-qb', 'main')
+    git('config', 'user.name', 'Test')
+    git('config', 'user.email', 'test@example.org')
+    git('remote', 'add', 'origin', f'https://{host}/owner/repo.git')
+    commit('base')
+    git('switch', '-qc', 'other')
+    foreign = commit('unrelated')
+    git('switch', '-qc', 'topic', 'main')
+    old = commit('topic')
+    git('switch', 'main')
+    main = commit('incoming')
+    git('switch', 'topic')
+    git('merge', 'main', code=1)
+    commit('resolved')
+    new = commit('repair')
+    repo = dict(full_name='owner/repo')
+    rec = dict(name='eph-review-example', job='review', harness='codex', item='it-1',
+               state=eph.LIVE, forge=forge, repo=repo['full_name'], pr=7, spawned_at=3,
+               head=new, worktree_of=str(tmp_path), administrator='lead', max_turns=40,
+               deadline=1_800_000_000, workspace=str(tmp_path))
+    info = dict(number=7, head=dict(repo=repo, sha=new), base=dict(repo=repo, sha=main, ref='main'))
+    return rec, info, old, new, foreign
+
+
+def delta(review, old, new):
+    rec, info, *_ = review
+    return job_reads.read(rec, 'pr-delta', old + '..' + new, root=rec['workspace'],
+                          request=lambda path: json.dumps(info))
+
+
+def test_compare_conflict(review):
+    rec, _, old, new, _ = review
+    result = delta(review, old, new)
+    files, rest = result.split('## Incoming main commits')
+    incoming, rest = rest.split('## Merge resolutions')
+    resolution, patch = rest.split('## Patch')
+    assert 'M\tfile' in files and 'incoming' in incoming and 'repair' not in incoming
+    assert 'remerge CONFLICT' in resolution and '+resolved' in resolution
+    assert '+repair' in patch and '-topic' in patch
+    rules = eph.codex_job_rules(rec, unattended=False)
+    assert '"--read"' in rules and 'pattern=["git"], decision="forbidden"' in rules
+
+
+def test_foreign_heads_and_unverified_reports_refused(review, monkeypatch):
+    rec, _, old, new, foreign = review
+    prior = dict(rec, spawned_at=1, observed_pr_head=foreign)
+    rows = [dict(prior, pr=8), dict(prior, repo='other/repo'),
+            dict(prior, forge='github' if rec['forge'] == 'forgejo' else 'forgejo'),
+            dict(prior, observed_pr_head=None, reviewed_head=foreign), dict(prior, spawned_at=4)]
+    monkeypatch.setattr(eph, 'review_records', lambda *a: rows)
+    with pytest.raises(eph.Refused, match='OLD'):
+        delta(review, foreign, new)
+    with pytest.raises(eph.Refused, match='NEW'):
+        delta(review, old, foreign)
+    with pytest.raises(eph.Refused, match='full'):
+        delta(review, 'main', new)
+    rows.extend([prior, dict(prior, spawned_at=2, observed_pr_head=old)])
+    assert '-unrelated' in delta(review, foreign, old)
+    with pytest.raises(eph.Refused, match='OLD'):
+        delta(review, old, foreign)
+
+
+def test_oversized_delta_refused(review, monkeypatch):
+    monkeypatch.setattr(review_delta, 'LIMIT', 64)
+    with pytest.raises(eph.Refused, match='bound'):
+        delta(review, review[2], review[3])
+
+
+def test_hold_is_explained_without_hiding_failure(review):
+    rec, info, _, new, _ = review
+    info['labels'] = [dict(name='hold')]
+    checks = [('hold-gate', 'failure'), ('test', 'success')]
+
+    def request(path):
+        if path.endswith('/pulls/7'):
+            return json.dumps(info)
+        assert f'/commits/{new}/check-runs' in path
+        return json.dumps(dict(total_count=2, check_runs=[
+            dict(head_sha=new, name=name, conclusion=state) for name, state in checks]))
+
+    def counted(path, **kw):
+        return [dict(context=name, status=state, id=i, url='/statuses/' + new)
+                for i, (name, state) in enumerate(checks)], 2
+
+    def status():
+        return json.loads(job_reads.read(rec, 'pr-status', request=request, counted=counted))
+
+    result = status()
+    assert 'prevent merging' in result['hold_gate_note'] and 'failure' in str(result)
+    prompt = eph.prompt(rec)
+    assert 'repaired pull request, use st agent spawn --read pr-delta' in prompt
+    assert 'checks still running are no reason for BLOCKED' in prompt
+    info['labels'] = []
+    assert 'hold_gate_note' not in status()

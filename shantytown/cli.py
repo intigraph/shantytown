@@ -2422,9 +2422,9 @@ def build_parser() -> argparse.ArgumentParser:
     # told to --read pr-diff/pr-commits/pr-status was refused by argparse and
     # reviewed blind. job_reads owns the list; the parser mirrors it.
     sp_mode.add_argument("--read", choices=('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log',
-                                            'pr-diff', 'pr-commits', 'pr-status'),
+                                            'pr-diff', 'pr-commits', 'pr-status', 'pr-delta'),
                          help="controller-built GET for this source job's own PR")
-    sp.add_argument("--read-id", help="CI job id, CI run id or full current PR head SHA for --read")
+    sp.add_argument("--read-id", help="CI job id, CI run id or full current PR head SHA, or OLD_SHA..NEW_SHA for pr-delta")
     sp.add_argument("--pr-title", default=None,
                     help="with --publish: set the job's own PR title (conventional type(scope): summary)")
     sp.add_argument("--pr-scope-change", action="store_true",
@@ -7277,8 +7277,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # aegis-n27d.8.2 C1: a job that created its own draft can read that
             # PR's CI before the supervisor merges its receipt into the ledger.
             record = task_publication.adopt_pending_pr(eph.read(a.root, inside))
-            options = {'root': a.root} if record.get('forge') == 'forgejo' else {}
-            print(job_reads.read(record, a.read, a.read_id, **options))
+            options = {'root': a.root} if record.get('forge') == 'forgejo' or a.read == 'pr-delta' else {}
+            output = job_reads.read(record, a.read, a.read_id, **options)
+            if a.read == 'pr-status' and eph.attended_review(record):
+                # A reported verdict SHA can be unverified. Preserve the forge
+                # observation for comparisons after a force push.
+                observed = json.loads(output)['sha']
+                if observed == record.get('head'):
+                    _spawn_record_landing(a.root, inside, observed, field="observed_pr_head")
+            print(output)
             return OK
         if getattr(a, "publish", False):
             from . import task_publication
@@ -8289,8 +8296,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if workflow is not None and head != req.head:
                 raise eph.Refused('workflow focus head moved during admission')
             rec['head'] = head
-        elif (eph.attended_review(rec) and rec.get("forge") != "forgejo"
-                and rec.get("pr") and not rec.get("head")):
+        elif (eph.attended_review(rec) and rec.get("pr") and not rec.get("head")):
             rec['head'], rec['head_pin'] = _spawn_pin_review_head(rec)
         if policy.task_publish_first and not no_pr and not group:
             # --no-pr also refuses resuming a previous job's published PR.

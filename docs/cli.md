@@ -1205,6 +1205,17 @@ Review and task jobs use controller-bound
 `SHANTY_FORGEJO_URL`. Forgejo `ci-run` and `ci-log` reads bind run/task
 identities through repository-scoped head-SHA lookup, bounded task pagination and
 fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
+On GitHub and Forgejo, attended reviewers can run
+`st agent spawn --read pr-delta --read-id OLD_SHA..NEW_SHA` with two full
+commit IDs. The controller returns a file list, incoming main commits, merge
+resolutions and the full two-tree patch within the 4 MiB diff limit. NEW must
+be the current pinned head or a head verified by an earlier review of this PR.
+OLD must be its ancestor or an earlier verified head, even after a force push.
+Run `st agent spawn --read pr-status` on each review to record the pinned head
+for later comparisons. A red `hold-gate` while the PR carries `hold` and
+checks still running do not by themselves block a review verdict. Merge
+requirements still apply.
+
 Forgejo landing is synchronous through the installed native `pr-risk.py merge
 --forge forgejo --expected-head` helper after a successful, nonempty combined
 status. Shantytown runs the helper with its Python interpreter, so a
