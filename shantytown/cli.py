@@ -2468,6 +2468,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="override the " + gate + " spawn preflight; record the reason "
                              "without changing downstream authority or delivery checks")
     _add_despite_host(sp)
+    sp.add_argument("--reclaim", default=None, metavar="REASON",
+                    help="mark this job as the one sent to free disk space: it may launch "
+                         "below [ephemeral] disk_floor_gb into a free slot, one such job at "
+                         "a time; the reason is recorded on the job and its ticket")
     sp.add_argument("--allow-root", default=None, metavar="REASON",
                     help="administrator only: let this job run sudo, su, doas or osascript "
                          "with administrator privileges, which its harness settings deny "
@@ -6661,7 +6665,8 @@ def _with_launcher_lock(spawn):
 #: Besides every --despite-*, the options a role admitted only by
 #: [ephemeral.spawn_roles] may not pass: each raises a budget or skips a check
 #: that before the setting only a lead could.
-_SETTING_ONLY_REFUSED = ("after_report", "max_context_k", "memory_max", "memory_swap_max")
+_SETTING_ONLY_REFUSED = ("after_report", "max_context_k", "memory_max", "memory_swap_max",
+                         "reclaim")
 #: Such a role queues behind P0, which stays the leads' way to jump the queue.
 SETTING_ONLY_PRIORITY_FLOOR = 1
 
@@ -7887,7 +7892,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                name=uid_launch[0]['principal'] if uid_launch else None,
                                recruiter_scope=recruiter_scope, ticket=ticket,
                                pressure="" if host_exempt else pressure.refusal,
-                               ahead=ahead)
+                               ahead=ahead, reclaim=preflight_overrides.get(eph.RECLAIM, ""))
             except eph.OverCap as over:
                 if ticket is not None and (isinstance(over, eph.LaneWait) or auto):
                     # The free lane may exclude this priority but admit the
@@ -11098,6 +11103,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 a.root, cap=r["cap"], now=time.time(),
                 harness_caps=r["harness_caps"], shares=r["shares"],
                 job_caps=r["job_caps"], disk_hold=disk_hold, host_hold=host_hold,
+                disk_reclaim=disk_mod.read(policy, a.root).state == disk_mod.LOW,
                 item_state=lambda i: states[i] if i in states else _spawn_item_state(a, i),
                 skip=skip, alert_ids=alert_readers)
         for note in notes:
@@ -11496,6 +11502,16 @@ def _spawn_floor_reap(a, policy, reading=None) -> list[str]:
     return _pressure_reap(a, policy)
 
 
+def _reclaim_waiting(eph, policy, root) -> bool:
+    """A queued --reclaim ticket could launch now and no reclaim job holds."""
+    queue = eph.tickets(root)
+    if eph.reclaim_holder(eph.records(root), queue):
+        return False
+    pool = eph.pool_state(root)
+    return not (pool["paused"] or pool["draining"]) and any(
+        eph.reclaims(t) for t in eph.route(queue, eph.live(root), **eph.routing(policy)))
+
+
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
     """Kick the queue drain when no disk, CPU, IO or memory limit holds it.
 
@@ -11506,6 +11522,14 @@ def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
     policy = eph.pooled(cfg.ephemeral, eph.pool_state(a.root))
     reading = disk_mod.read(policy, a.root)
     host = _host_verdict(cfg)
+    if (reading.state == disk_mod.LOW and not host.refusal
+            and _reclaim_waiting(eph, policy, a.root)):
+        # No job end may come while the disk is full, and the queued reclaim
+        # job is the one that can launch: drain for it now.
+        if dry_run:
+            return ["would kick the queue drain: a reclaim job may pass the disk floor"]
+        eph.kick_drain(a.root)
+        return ["queue drain kicked for a reclaim job: " + reading.line()]
     if reading.holds or host.refusal:
         # A drain leaves its own waiter; this replaces one that a reboot or an
         # upgrade ended.

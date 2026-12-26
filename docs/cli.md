@@ -91,6 +91,8 @@ st agent                      one agent
                               up to the harness ceiling in [ephemeral.max_context_k_override].
                               Jobs are denied sudo, su, doas and admin osascript in their harness
                               settings; --allow-root REASON (administrator only) lifts that.
+                              --reclaim REASON marks the job sent to free disk: one such job at a
+                              time may launch below [ephemeral] disk_floor_gb (docs/ephemeral-agents.md).
                               --list and --pool status say when this host gives jobs root, or that
                               it is UNKNOWN (`sudo -n true`, run by st at a launch, kept for a day).
                               A task job REFUSES without --repo OWNER/NAME (also when
