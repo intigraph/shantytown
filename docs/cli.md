@@ -94,6 +94,8 @@ st agent                      one agent
                               when the pool has slots only for P0.
                               Jobs are denied sudo, su, doas and admin osascript in their harness
                               settings; --allow-root REASON (administrator only) lifts that.
+                              --reclaim REASON marks the job sent to free disk: one such job at a
+                              time may launch below [ephemeral] disk_floor_gb (docs/ephemeral-agents.md).
                               --list and --pool status say when this host gives jobs root, or that
                               it is UNKNOWN (`sudo -n true`, run by st at a launch, kept for a day).
                               A job whose harness settings differ at --report from what st wrote

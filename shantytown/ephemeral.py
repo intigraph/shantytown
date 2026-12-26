@@ -1819,14 +1819,15 @@ def _job_deadline(now: float, seconds: int, ceiling: int = 360) -> float:
 
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
          role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None, ticket=None,
-         pressure="", ahead=(), priority=None) -> dict:
+         pressure="", ahead=(), priority=None, reclaim="") -> dict:
     """Admit or refuse, and build the ledger record. Writes nothing.
 
     `priority` decides which slots this launch may use. It passes only the caps:
     pause, disk, host pressure and a harness that is off refuse a P0 as well.
 
     `ahead` are the tickets whose turn for a slot comes before this launch.
-    `pressure` is host_admission's refusal, read by the caller for THIS launch."""
+    `pressure` is host_admission's refusal, read by the caller for THIS launch.
+    `reclaim` is the --reclaim reason: such a job may launch below the disk floor."""
     validate(req)
     authority(actor, role_of, require_verified=policy.require_verified_identity,
               recruiter_scope=recruiter_scope, request=req, root=root, host=host,
@@ -1856,8 +1857,16 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     # Disk below its floor QUEUES (aegis-xa6w): the work is fine, the host just
     # has nowhere to put its worktree yet. OverCap is the queueing refusal.
     from . import disk
-    if refusal := disk.read(policy, root).refusal():
-        raise OverCap(refusal)
+    reading = disk.read(policy, root)
+    if refusal := reading.refusal():
+        # One job sent to free space may pass a LOW floor (never a LOST one:
+        # blind is held). 2026-12-25 the reclaim job itself queued behind the
+        # floor it was meant to lift, and a crew member freed space by hand.
+        if not reclaim or reading.state != disk.LOW:
+            raise OverCap(refusal)
+        if holder := reclaim_holder(records(root), tickets(root),
+                                    own_ticket=(ticket or {}).get("id")):
+            raise OverCap(f"{refusal}; {holder} is already reclaiming disk, one at a time")
     if pressure:
         # Busy host: the work is fine, so it queues, exactly as for disk.
         raise OverCap(pressure)
@@ -2652,12 +2661,36 @@ def release_usage_holds(queue, jobs, now):
     return released
 
 
+#: The preflight_overrides key `--reclaim REASON` records: a job sent to free disk.
+RECLAIM = "reclaim"
+
+
+def reclaims(row) -> bool:
+    """Is this job or ticket a disk-reclaim job?"""
+    return bool(((row or {}).get("preflight_overrides") or {}).get(RECLAIM))
+
+
+def reclaim_holder(jobs, queue, *, own_ticket=None) -> str:
+    """The live job or claimed ticket already reclaiming disk, or "".
+
+    One at a time: every reclaim job provisions a worktree too, so letting
+    each one through would spend the very space the first was sent to free."""
+    for job in live_jobs(jobs):
+        if reclaims(job) and (own_ticket is None or job.get("ticket") != own_ticket):
+            return job.get("name") or "a job"
+    for t in queue:
+        if t.get("state") == CLAIMED and reclaims(t) and t.get("id") != own_ticket:
+            return t["id"]
+    return ""
+
+
 def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                pid: int | None = None, pid_alive: Callable[[int], bool] = _pid_alive,
                harness_caps: dict | None = None, shares: dict | None = None,
                job_caps: dict | None = None, priority_slots: int = 0,
                disk_hold: str = "", host_hold: str = "", skip=(),
-               alert_ids=None, age_limit_s: float = QUEUE_TTL_S) -> tuple[dict | None, list[str]]:
+               alert_ids=None, disk_reclaim: bool = False,
+               age_limit_s: float = QUEUE_TTL_S) -> tuple[dict | None, list[str]]:
     """Recover interrupted claims, then claim the best routed ticket (priority,
     track share, rank, age; within its harness's capacity) whose item is open, if
     a slot is free. The claim reserves that slot: a slot another live claim holds
@@ -2666,7 +2699,10 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     item_state(item) answers "open", "closed", "missing" or "unknown". Closed and
     missing tickets are dropped, never launched, except a closed one carrying the
     requester's --despite-blocker reason; unknown ones stay queued and are
-    skipped this pass, so a tracker hiccup does not lose work."""
+    skipped this pass, so a tracker hiccup does not lose work.
+
+    With disk_hold set only a --reclaim ticket may be claimed, and only when
+    disk_reclaim says the floor is LOW (not LOST) and no reclaim job holds."""
     from .investigate_alert import alert_ticket
     def selected(ticket):
         if alert_ids is None:
@@ -2712,11 +2748,9 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     pool = pool_state(root)
     if pool["paused"] or pool["draining"]:
         return None, lines + [pool_refusal(pool) + "; nothing launched"]
-    if disk_hold:
-        # Claiming would only bounce off plan()'s disk gate and requeue.
-        return None, lines + [disk_hold + "; nothing launched"]
-    # Only past the holds above: while one is on, a ticket's wait says nothing about it.
-    for t in tickets(root):
+    # Only with no hold on: while the pool or the disk holds, a ticket's wait says
+    # nothing about it. A disk hold does not return above: a reclaim ticket may pass.
+    for t in () if disk_hold else tickets(root):
         # Alert tickets age from their last passing recheck, not from enqueue:
         # the spawn drain sweeps them (investigate_alert.stale_reason).
         if not age_limit_s or not selected(t) or alert_ids is not None:
@@ -2727,6 +2761,12 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                               "without launching", now, lost=True))
     # Disabling alerts must also hold existing claims and queued tickets.
     queue = [t for t in tickets(root) if selected(t)]
+    if disk_hold:
+        # Claiming any other ticket would only bounce off plan()'s disk gate.
+        holder = reclaim_holder(records(root), tickets(root)) if disk_reclaim else "held"
+        queue = [] if holder else [t for t in queue if reclaims(t) and t.get("state") == QUEUED]
+        if not queue:
+            return None, lines + [disk_hold + "; nothing launched"]
     for ticket in release_usage_holds(queue, jobs, now):
         _put(root, ticket)
     held = False
@@ -2764,6 +2804,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         return claimed, lines
     if held:
         lines.append(host_hold + "; nothing launched")
+    if disk_hold:
+        lines.append(disk_hold + "; no reclaim ticket could launch")
     return None, lines
 
 

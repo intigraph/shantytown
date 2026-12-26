@@ -10,7 +10,7 @@ import pytest
 
 from shantytown import cli, config, disk, queue_wake, recruit
 from shantytown import ephemeral as eph
-from test_ephemeral import NOW, _rec, _st, _ticket, store  # noqa: F401
+from test_ephemeral import NOW, _disk, _rec, _st, _ticket, store  # noqa: F401
 
 TASK = ("--ephemeral", "--job", "task", "--repo", "o/n", "--item")
 WHY = ("--priority-reason", "a person waits")
@@ -192,6 +192,39 @@ def pool(store, monkeypatch):  # noqa: F811
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
     monkeypatch.setattr(eph, "kick_drain", lambda *a, **k: kicks.append(a))
     return types.SimpleNamespace(root=root, launched=launched, level=level, kicks=kicks)
+
+
+@pytest.fixture
+def low_disk_pool(pool, monkeypatch):
+    for n in range(3):
+        assert _st(pool.root, *TASK, f"it-{n}") == cli.OK
+    toml = pool.root / "shantytown.toml"
+    toml.write_text(toml.read_text().replace("priority_slots = 1", "priority_slots = 1\ndisk_floor_gb = 22"))
+    _disk(monkeypatch, 21)
+    pool.level["it-p0"] = 0
+    return pool
+
+
+def test_reserved_slot_does_not_bypass_the_disk_floor(low_disk_pool):
+    pool = low_disk_pool
+    assert _st(pool.root, *TASK, "it-p0") == cli.OK
+    assert _st(pool.root, "--drain") == cli.OK
+    assert len(pool.launched) == 3
+    (waiting,) = eph.tickets(pool.root)
+    assert waiting["item"] == "it-p0" and waiting["state"] == eph.QUEUED
+
+
+def test_only_p0_reclaim_can_use_the_reserved_slot(low_disk_pool):
+    pool = low_disk_pool
+    reclaim = ("--reclaim", "free build output")
+    assert _st(pool.root, *TASK, "it-normal", *reclaim) == cli.OK
+    assert _st(pool.root, "--drain") == cli.OK
+    assert len(pool.launched) == 3
+    (waiting,) = eph.tickets(pool.root)
+    assert waiting["state"] == eph.QUEUED and eph.reclaims(waiting)
+    assert _st(pool.root, *TASK, "it-p0", *reclaim) == cli.OK
+    assert len(pool.launched) == 4
+    assert [j["item"] for j in eph.live(pool.root) if eph.reclaims(j)] == ["it-p0"]
 
 
 def test_a_wish_starts_while_ordinary_work_waits_for_a_slot(pool, capsys):
