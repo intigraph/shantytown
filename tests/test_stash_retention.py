@@ -18,7 +18,7 @@ def git(tree, *args, check=True):
 
 
 @pytest.fixture
-def project(tmp_path, monkeypatch):
+def recordless(tmp_path, monkeypatch):
     primary = tmp_path / 'project'
     primary.mkdir()
     git(primary, 'init', '-q')
@@ -37,6 +37,13 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(ew, 'inventory', lambda: iter([tree]))
     monkeypatch.setattr(event_cleanup, 'in_use', lambda _: False)
     return root, primary, tree
+
+
+@pytest.fixture
+def project(recordless):
+    root, _, tree = recordless
+    eph.write(root, {'name': tree.name, 'state': eph.DONE})
+    return recordless
 
 
 def stash(tree, *, staged=False, source=False, untracked=False):
@@ -299,10 +306,10 @@ def test_an_orphan_tree_whose_only_ignored_paths_are_the_kit_is_reaped(project, 
 
 
 @pytest.mark.parametrize('case', ['unknown-file', 'changed-projection', 'changed-settings',
-                                  'receipt-link-mismatch', 'no-record'])
+                                  'receipt-link-mismatch'])
 def test_ignored_paths_that_are_not_proven_kit_keep_the_tree(project, tmp_path, case):
     root, primary, tree = project
-    _ignored_kit(root, primary, tree, tmp_path, record=case != 'no-record')
+    _ignored_kit(root, primary, tree, tmp_path)
     if case == 'unknown-file':
         (tree / 'unknown-output').mkdir()
         (tree / 'unknown-output' / 'result.bin').write_text('agent output')
@@ -318,31 +325,9 @@ def test_ignored_paths_that_are_not_proven_kit_keep_the_tree(project, tmp_path, 
         (tree / '.claude' / 'skills' / 'bobbin').unlink()
         (tree / '.claude' / 'skills' / 'bobbin').symlink_to(tmp_path)
     result = ew.reap_worktrees(root, pane_alive=lambda _: False)
-    reason = {'changed-projection': 'projected kit changed',
-              'no-record': ew.OPERATOR_DECISION + '.claude/settings.local.json, .mcp.json'}.get(
-        case, 'ignored output is not known build debris')
+    reason = ('projected kit changed' if case == 'changed-projection'
+              else 'ignored output is not known build debris')
     assert result[0].endswith(f'kept ({reason})') and tree.exists()
-
-
-@pytest.mark.parametrize('case', ['no-record', 'no-record-unknown-file', 'no-record-unpushed'])
-def test_an_orphan_without_a_record_is_named_for_an_operator_never_removed(project, tmp_path, case):
-    # A refused launch left a tree holding only st's settings file and no job
-    # record; the sweep kept it for ever as if it held build debris.
-    root, primary, tree = project
-    _ignored_kit(root, primary, tree, tmp_path, record=False)
-    if case == 'no-record-unknown-file':
-        (tree / 'unknown-output').mkdir()
-        (tree / 'unknown-output' / 'result.bin').write_text('agent output')
-    if case == 'no-record-unpushed':
-        (tree / 'source.txt').write_text('committed but private')
-        git(tree, 'add', '.')
-        git(tree, 'commit', '-qm', 'unpublished')
-    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
-    assert tree.exists() and (tree / '.claude' / 'settings.local.json').exists()
-    named = result[0].endswith(
-        f'kept ({ew.OPERATOR_DECISION}.claude/settings.local.json, .mcp.json)')
-    # Only a tree whose every other path is proven reaches the operator.
-    assert named is (case == 'no-record'), result
 
 
 def test_a_pytest_cache_listed_file_by_file_does_not_keep_an_ended_tree(project):
@@ -407,9 +392,11 @@ def _admits_within(root, seconds=2.0):
 
 
 @pytest.mark.parametrize('orphan', [True, False])
-def test_a_spawn_admits_within_2s_while_a_reap_is_mid_tree(project, monkeypatch, orphan):
-    root, _, tree = project
-    if not orphan:
+def test_a_spawn_admits_within_2s_while_a_reap_is_mid_tree(recordless, monkeypatch, orphan):
+    root, primary, tree = recordless
+    if orphan:
+        settings_only(root, primary, tree)
+    else:
         eph.write(root, {'name': tree.name, 'state': eph.DONE})
     probes = []
     real_inspect, real_git = ew.inspect_tree, event_cleanup.git
@@ -719,23 +706,92 @@ def test_the_list_shows_the_sweeps_latest_reason_for_a_kept_tree(project):
     assert eph.latest_teardown(eph.read(root, tree.name)) == 'removed orphan (later sweep)'
 
 
-def test_an_orphan_awaiting_an_operator_is_named_in_the_list(project, tmp_path):
-    root, primary, tree = project
+def test_recordless_mixed_kit_is_listed_only_after_regular_sweep(recordless, tmp_path):
+    root, primary, tree = recordless
     _ignored_kit(root, primary, tree, tmp_path, record=False)
-    assert ew.render_operator_decisions(root) == []
-    ew.reap_worktrees(root, pane_alive=lambda _: False)
-    lines = ew.render_operator_decisions(root)
-    assert len(lines) == 1 and tree.name in lines[0] and str(tree) in lines[0]
-    assert ew.OPERATOR_DECISION + '.claude/settings.local.json, .mcp.json' in lines[0]
-    # Once it holds output an operator need not judge, it is no longer theirs.
-    (tree / 'unknown-output').mkdir()
-    (tree / 'unknown-output' / 'result.bin').write_text('agent output')
-    ew.reap_worktrees(root, pane_alive=lambda _: False, interval_s=0)
-    assert ew.render_operator_decisions(root) == []
-
-
-def test_a_dry_run_names_no_orphan_for_an_operator(project, tmp_path):
-    root, primary, tree = project
-    _ignored_kit(root, primary, tree, tmp_path, record=False)
+    (eph.ledger_dir(root) / tree.name).mkdir(parents=True)
+    os.utime(tree, (1, 1))
     ew.reap_worktrees(root, pane_alive=lambda _: False, dry_run=True)
     assert not (root / 'cleanup' / ew.DECISIONS).exists()
+    ew.reap_worktrees(root, pane_alive=lambda _: False)
+    line, = ew.render_operator_decisions(root)
+    assert str(tree) in line and 'unexpected worktree status' in line and tree.exists()
+
+
+def settings_only(root, primary, tree):
+    (eph.ledger_dir(root) / tree.name).mkdir(parents=True)
+    with (primary / '.git/info/exclude').open('a') as exclude:
+        exclude.write('.claude/\n')
+    settings = tree / '.claude/settings.local.json'
+    settings.parent.mkdir()
+    settings.write_text('{"permissions":{"allow":["Read(./**)"],"deny":[]}}')
+    os.utime(tree, (1, 1))
+    return settings
+
+
+@pytest.mark.parametrize('case, reason', [
+    ('eligible', None),
+    ('extra', 'unexpected worktree status'),
+    ('changed', 'settings changed'),
+    ('nested', 'settings changed'),
+    ('unpublished', 'unpushed'),
+    ('unknown', 'process state unknown'),
+    ('young', 'too young'),
+    ('missing', 'job directory'),
+    ('link', 'job directory'),
+    ('race', 'settings changed'),
+])
+def test_recordless_sweep(recordless, monkeypatch, case, reason):
+    root, primary, tree = recordless
+    settings = settings_only(root, primary, tree)
+    if case == 'extra':
+        (settings.parent / 'private').write_text('notes')
+    if case == 'changed':
+        settings.write_text('{"permissions": {}, "hooks": {}}')
+    if case == 'nested':
+        settings.write_text('{"permissions": {"notes": "private"}}')
+    if case == 'unpublished':
+        git(tree, 'commit', '--allow-empty', '-qm', 'private')
+    if case == 'unknown':
+        monkeypatch.setattr(event_cleanup, 'in_use', lambda _: None)
+    if case == 'young':
+        os.utime(tree)
+    if case in ('missing', 'link'):
+        folder = eph.ledger_dir(root) / tree.name
+        folder.rmdir()
+        if case == 'link':
+            folder.symlink_to(primary)
+    if case == 'race':
+        claim = ew._claim
+
+        def change(*args):
+            claim(*args)
+            settings.write_text('{"private": true}')
+
+        monkeypatch.setattr(ew, '_claim', change)
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    lines = ew.render_operator_decisions(root)
+    if reason:
+        assert tree.exists() and reason in result[0], result
+        assert len(lines) == 1 and reason in lines[0], lines
+    else:
+        assert not tree.exists() and result[0].endswith(': removed'), result
+        assert not lines
+    assert git(primary, 'rev-parse', 'wt/' + tree.name)
+
+
+@pytest.mark.parametrize('retry', [False, True])
+def test_review_teardown_retains_record_with_tree(recordless, monkeypatch, retry):
+    root, _, tree = recordless
+    name = 'eph-review-abcdef'
+    rec = dict(name=name, job='review', item='it-1', workspace=str(tree),
+               state=eph.LAUNCHING if retry else eph.LIVE)
+    eph.write(root, rec)
+    monkeypatch.setattr(eph, '_teardown_io', lambda *a, **kw: {'workspace_teardown': 'kept'})
+    ticket = eph.ticket_for(eph.Request(job='review', item='it-1'), harness='claude',
+                            priority=1, requester='boss', now=1) if retry else None
+    eph.teardown(root, name, kill_session=lambda _: None, session_exists=lambda _: False,
+                 requeue=ticket)
+    assert eph.tickets(root) == ([ticket] if retry else [])
+    ended = eph.read(root, name)
+    assert ended and ended['state'] == eph.DONE and ended['workspace'] == str(tree)

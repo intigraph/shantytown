@@ -190,7 +190,12 @@ def test_requeued_launch_names_never_hand_a_job_another_prs_branch(store, monkey
     assert (a['name'], b['name']) == ('eph-task-ankylo', 'eph-task-cory')
     requeue(a)
     requeue(b)
-    assert eph.records(root) == []
+    ended = eph.records(root)
+    assert {rec['name'] for rec in ended} == {a['name'], b['name']}
+    assert all(rec['state'] == eph.DONE and eph.launch_requeued(rec['result']) for rec in ended)
+    # Simulate legacy launches whose only remaining protection is the hold.
+    for rec in ended:
+        eph.record_path(root, rec['name']).unlink()
 
     # The check can fail: without the holds the names are free again and the
     # retry for PR 2 lands on ankylo's branch at PR 1's head.
