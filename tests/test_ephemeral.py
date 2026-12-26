@@ -8961,3 +8961,18 @@ def test_refuse_invalid_job_wake_settings(tmp_path, bad):
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\n" + bad)
     with pytest.raises(config.ConfigError):
         config.load(tmp_path)
+
+
+def test_unwritten_live_receipt_preserves_the_stop_fallback(tmp_path, monkeypatch):
+    rec = _rec(tmp_path, spawned_by="requester", result={"verdict": "done"})
+    cards, up = _route({"requester": _Card("requester", "lead")}, {"requester"})
+    events = FilesEvents(tmp_path / "events")
+
+    def fail_write(path, data):
+        raise OSError("receipt unavailable")
+
+    monkeypatch.setattr(events, "_write_json", fail_write)
+    problems = eph.notify(rec, persist_event=events.persist, card_of=cards, is_up=up,
+                          wake=lambda *args: True, comment=lambda *args: None)
+    assert problems and "UNKNOWN" in problems[0]
+    assert len(FilesEvents(events.root).drain("requester")) == 1

@@ -1514,9 +1514,8 @@ for which it waits in line; a launch that takes the last account slot first
 leaves the ticket queued. Transport
 failure leaves remote tickets for the next release event or explicit drain.
 A queued ticket expires at the next drain after `[ephemeral] queue_age_limit_hours`
-(see **Queue age limit**). The requester receives
-one durable start or drop event and one live notice attempt; uncertain notice
-submissions are never resent. An unverified startup submission is torn down and
+(see **Queue age limit**). The ledger records the start or drop. A drop triggers
+one live notice attempt. Uncertain submissions are never resent. An unverified startup submission is torn down and
 queued once in a fresh pane, ahead of its priority peers. A second unverified
 submission ends terminally. The original pane never receives a second body.
 

@@ -743,6 +743,16 @@ it. Allocation and the ledger write share the existing spawn admission lock.
 The full `eph-<job>-<name>` identity remains in panes, inbox senders and comments.
 Explicit controller-bound identities retain their assigned names.
 
+#### Job notifications
+
+Under `[ephemeral]`, `legacy_job_wakes = false` keeps successful queued starts
+quiet and counts confirmed live result delivery at the next stop.
+Set it to `true` to restore start messages and stop reminders after live delivery.
+`paused_agents = []` lists agents whose job results should wait for their
+next stop even when their pane is available. Failed jobs and dropped tickets
+go to their supervisor. This list is independent of automatic feed holds.
+See [job notifications](ephemeral-agents.md#the-spawn-queue).
+
 #### Plain names
 
 `[ephemeral] plain_names = true` names every new job `<word>-<6 hex>`, for example

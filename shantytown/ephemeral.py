@@ -6691,6 +6691,7 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     # A paused requester may have no pane until its next turn.
     if paused:
         live = is_up
+
         def is_up(card):
             return card.name in paused or (live is not None and live(card))
 
@@ -6750,8 +6751,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     event = None
     try:
         event = persist_event(to=to, frm=rec["name"], reason=RESULT_REASON,
-                      rose=bool(why), item=rec["item"], item_status=None,
-                      detail=detail[:600], key=f"ephemeral:{rec['name']}:result")
+                              rose=bool(why), item=rec["item"], item_status=None,
+                              detail=detail[:600], key=f"ephemeral:{rec['name']}:result")
     except Exception as exc:  # noqa: BLE001
         problems.append(f"result event for {to} NOT written ({type(exc).__name__})")
     if wake is not None and to not in paused and (escalation or to != rec["administrator"]):
@@ -6765,13 +6766,12 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
             # elsewhere is never proof that the original recipient heard it.
             if (not legacy and isinstance(store, FilesEvents) and event is not None
                     and event.to == to and event.frm == rec["name"]
-                    and event.reason == RESULT_REASON):
+                    and event.reason == RESULT_REASON and event.item == rec["item"]):
                 woke = _SKIPPED if event.delivered else store.deliver_once(event, send)
             else:
                 woke = send()
         except Exception as exc:  # noqa: BLE001
-            woke = False
-            problems.append(f"live wake of spawner {to} NOT delivered ({type(exc).__name__})")
+            problems.append(f"live wake of spawner {to} UNKNOWN ({type(exc).__name__})")
         else:
             if woke is None:
                 # The keys went in but the submit was not confirmed: the text

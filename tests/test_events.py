@@ -195,3 +195,37 @@ def test_an_event_written_before_jms5s8_reads_as_no_detail(tmp_path):
         "to": "sattler", "frm": "malcolm", "reason": "lead-unreachable",
         "rose": True, "delivered": False, "ts": 1.0}))
     assert FilesEvents(root).pending("sattler")[0].detail is None
+
+
+def test_stop_claim_racing_live_delivery_rechecks_the_receipt(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    producer = FilesEvents(tmp_path)
+    consumer = FilesEvents(tmp_path)
+    event = producer.persist("lead", "job", "ephemeral-result", False, key="job")
+    preparing = Event()
+    sending = Event()
+
+    def send():
+        sending.set()
+        assert preparing.wait(timeout=5)
+        return True
+
+    def accept(candidate):
+        preparing.set()
+        return candidate == event
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        live = pool.submit(producer.deliver_once, event, send)
+        assert sending.wait(timeout=5)
+        assert consumer.drain("lead", accept) == []
+        assert live.result(timeout=5) is True
+    assert not producer.deliver_once(event, lambda: pytest.fail("duplicate wake"))
+
+
+def test_stop_drain_winning_before_live_send_prevents_a_duplicate(tmp_path):
+    events = FilesEvents(tmp_path)
+    event = events.persist("lead", "job", "ephemeral-result", False, key="job")
+    assert FilesEvents(tmp_path).drain("lead") == [event]
+    assert not events.deliver_once(event, lambda: pytest.fail("duplicate wake"))

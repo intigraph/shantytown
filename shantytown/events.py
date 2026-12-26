@@ -324,7 +324,7 @@ class FilesEvents:
         mine = [ev for ev in self.pending(me) if accept is None or accept(ev)]
         return [ev for ev in mine if self.deliver_once(ev, lambda: True) is True]
 
-    def deliver_once(self, event: StopEvent, send):
+    def deliver_once(self, event: StopEvent, send: Callable):
         """Serialize a live send with a stop drain of the same event.
 
         Lock the pending inode and re-read the path after waiting. The atomic
@@ -335,7 +335,8 @@ class FilesEvents:
         with path.open() as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
             data = json.loads(path.read_text())
-            if data.get("delivered") or data["to"] != event.to or data["frm"] != event.frm:
+            if (data.get("delivered") or data["to"] != event.to or data["frm"] != event.frm
+                    or data.get("reason") != event.reason or data.get("item") != event.item):
                 return False
             confirmed = send()
             if confirmed is True:
