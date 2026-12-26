@@ -158,12 +158,17 @@ def test_scoped_review_report_with_the_block_is_accepted_and_stored(store, monke
     monkeypatch.setattr(cli, "_spawn_request_changes", lambda *a, **k: ([], ""))
     heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
     inside = [] if verdict == "approve" else ["1. Data overwritten | lost work"]
-    summary = "\n".join([heading, review_scope.IN, *inside, review_scope.OUT,
+    followup = "2. Rename the button | unrelated to saving"
+    notes = ["CI unknown", followup, "Tier unknown"] if verdict == "approve" else [
+        followup, "SKIPPED: deployment check", "CI unknown"]
+    summary = "\n".join([heading, review_scope.IN, *inside, review_scope.OUT, *notes,
                          "```entities-used", *block, "```"])
     assert _st(root, "--report", "--verdict", verdict, "--head", "a" * 40,
                "--summary", summary) in (cli.OK, cli.CANNOT_TELL)
     result = eph.read(root, rec["name"])["result"]
     assert result["verdict"] == verdict and result["entities_used"]["state"] == state
+    assert result["summary"].startswith(summary)
+    assert review_scope.groups(summary) == (inside, [followup])
 
 
 def test_strip_removes_only_the_block():
