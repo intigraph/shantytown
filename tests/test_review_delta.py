@@ -85,6 +85,35 @@ def test_foreign_heads_and_unverified_reports_refused(review, monkeypatch):
         delta(review, old, foreign)
 
 
+def test_returning_head_allows_both_chronological_comparisons(review, monkeypatch):
+    rec, _, a, _, b = review
+    rec['spawned_at'] = 4
+    rows = [dict(rec, spawned_at=t, observed_pr_head=head)
+            for t, head in enumerate((a, b, a), 1)]
+    monkeypatch.setattr(eph, 'review_records', lambda *args: rows)
+    assert '+topic' in delta(review, b, a)
+    assert '+unrelated' in delta(review, a, b)
+
+
+@pytest.mark.parametrize('status', [1, 128])
+def test_ancestry_exit_status(review, monkeypatch, status):
+    original = review_delta.bounded_output
+
+    def ancestry(argv, *args, **kwargs):
+        if '--is-ancestor' in argv:
+            return status, b'', b''
+        return original(argv, *args, **kwargs)
+
+    monkeypatch.setattr(review_delta, 'bounded_output', ancestry)
+    with pytest.raises(eph.Refused, match='OLD is not' if status == 1 else 'UNKNOWN'):
+        delta(review, review[2], review[3])
+
+
+def test_missing_old_is_unknown(review):
+    with pytest.raises(eph.Refused, match='UNKNOWN'):
+        delta(review, 'a' * 40, review[3])
+
+
 def test_oversized_delta_refused(review, monkeypatch):
     monkeypatch.setattr(review_delta, 'LIMIT', 64)
     with pytest.raises(eph.Refused, match='bound'):

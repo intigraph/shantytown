@@ -64,7 +64,9 @@ def earlier_heads(rec, root):
         # A requested launch SHA by itself is no proof it ever headed the PR.
         head = row.get('observed_pr_head')
         if head and eph._SHA.fullmatch(head):
-            heads[head] = min(when, heads.get(head, when))
+            # A force-push can restore a head after another verified head.
+            first, last = heads.get(head, (when, when))
+            heads[head] = min(first, when), max(last, when)
     return heads
 
 
@@ -76,10 +78,10 @@ def compare(rec, info, old, new, *, root):
     if new == rec.get('head') and new in (info['head']['sha'], rec.get('observed_pr_head')):
         cutoff = rec.get('spawned_at')
     elif new in prior:
-        cutoff = prior[new]
+        _, cutoff = prior[new]
     else:
         raise eph.Refused('NEW is not a verified head of this PR')
-    known_old = old in prior and prior[old] < cutoff
+    known_old = old in prior and prior[old][0] < cutoff
     try:
         with tempfile.TemporaryDirectory() as directory:
             return render(rec, directory, old, new, main, known_old)
@@ -94,13 +96,15 @@ def render(rec, directory, old, new, main, known_old):
     env.update(GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1')
     deadline = time.monotonic() + 60
 
-    def git(*args, allow_failure=False):
+    def git(*args, allow_exit_one=False):
         code, data, _ = bounded_output(
             ['git', '-c', 'core.hooksPath=/dev/null', *args], deadline,
             'PR delta', LIMIT, cwd=directory, env=env)
-        if code and not allow_failure:
+        if allow_exit_one and code == 1:
+            return None
+        if code:
             raise eph.Refused('PR delta evidence unavailable; response UNKNOWN')
-        return None if code else data.decode('utf-8')
+        return data.decode('utf-8')
 
     git('init', '--bare', '--quiet')
     api = forge_lifecycle.api(rec, None)
@@ -122,11 +126,11 @@ def render(rec, directory, old, new, main, known_old):
 
     # Only fetch proven heads. An ancestor must arrive through NEW's history.
     proven = [new, main] + ([old] if known_old else [])
-    missing = [sha for sha in proven if git('cat-file', '-e', sha, allow_failure=True) is None]
+    missing = [sha for sha in proven if git('cat-file', '-e', sha, allow_exit_one=True) is None]
     if missing:
         fetch(directory, env, deadline, remote, missing)
-    if (git('cat-file', '-t', old, allow_failure=True) != 'commit\n'
-            or not known_old and git('merge-base', '--is-ancestor', old, new, allow_failure=True) is None):
+    if (git('cat-file', '-t', old) != 'commit\n'
+            or not known_old and git('merge-base', '--is-ancestor', old, new, allow_exit_one=True) is None):
         raise eph.Refused('OLD is not an ancestor or earlier head of this PR')
 
     common = git('merge-base', '--all', main, new).splitlines()
