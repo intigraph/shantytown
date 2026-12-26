@@ -66,10 +66,13 @@ def render(values, now):
                                         until=condition(values["kind"], until, now)), separators=(",", ":"))
 
 
-def newest(api, path):
+def newest(api, path, login, forge):
     from .pr_preflight import pages
     candidates = []
     for row in pages(api, path):
+        if (forge != "forgejo" and row.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR")
+                and row["user"]["login"].casefold() != login.casefold()):
+            continue
         body = row["body"]
         if body.startswith("hold-v1"):
             candidates.append((datetime.fromisoformat(row["created_at"]), row["id"], row))
@@ -81,38 +84,55 @@ def matches(row, login, body):
             and row["body"].splitlines()[0] == body)
 
 
-def write(api, repo, number, body, *, fresh=None, retry=None):
-    from .review_hold import _own_login
+def label_history(api, repo, number, forge):
+    from .pr_preflight import pages
+    endpoint = "timeline" if forge == "forgejo" else "events"
+    changes = []
+    for row in pages(api, f"repos/{repo}/issues/{number}/{endpoint}"):
+        if (row.get("label") or {}).get("name", "").casefold() != "hold":
+            continue
+        if forge == "forgejo":
+            if row.get("type") != "label":
+                continue
+            added = row.get("body", "1") == "1"
+        else:
+            if row.get("event") not in ("labeled", "unlabeled"):
+                continue
+            added = row["event"] == "labeled"
+        changes.append((row["id"], datetime.fromisoformat(row["created_at"]), added, row))
+    if not changes:
+        raise eph.Refused("hold event unreadable")
+    return sorted(changes, key=lambda change: change[0])
+
+
+def current(row, start):
+    # Forge timestamps may truncate the label and its comment to the same second.
+    return row is not None and datetime.fromisoformat(row["created_at"]) >= start.replace(microsecond=0)
+
+
+def write(api, repo, number, body, *, forge, start, login):
     from .pr_hold import labelled
     path = f"repos/{repo}/issues/{number}/comments"
-    login = _own_login(api)
-    # A newly applied label starts a new interval. An identical comment
-    # from an earlier interval cannot explain it.
-    if not fresh:
-        row = newest(api, path)
-        if matches(row, login, body) and (not retry or datetime.fromisoformat(row["created_at"]) >= retry):
-            return
-        if retry and row and datetime.fromisoformat(row["created_at"]) >= retry:
-            raise eph.Refused("a newer hold comment needs inspection")
     try:
         api(path, {"body": body})
     except Exception:  # A lost reply can still leave a readable comment.
         pass
-    row = newest(api, path)
-    if not matches(row, login, body) or (fresh and datetime.fromisoformat(row["created_at"]) < fresh.replace(microsecond=0)):
+    row = newest(api, path, login, forge)
+    if not matches(row, login, body) or not current(row, start):
         raise eph.Refused("hold-v1 comment missing or unverified")
     if not labelled(api(f"repos/{repo}/pulls/{number}")):
         raise eph.Refused("hold label no longer verified")
 
 
-def explain(api, repo, number, values, now):
+def explain(api, repo, number, values, now, *, forge):
+    from .review_hold import _own_login
     try:
         body = render(values, now)
     except eph.Refused:
         return {"reason": "hold-v1 comment missing, deadline expired before publication"}
     through = datetime.now(timezone.utc)
     try:
-        write(api, repo, number, body, fresh=now)
+        write(api, repo, number, body, forge=forge, start=now, login=_own_login(api))
     except Exception:
         return {"reason": "hold-v1 comment missing or unverified, retry pending",
                 "pending": {"body": body, "since": now.isoformat(),
@@ -120,50 +140,72 @@ def explain(api, repo, number, values, now):
     return {}
 
 
-def renew(api, repo, number, values, *, dry_run=False):
+def renew(api, repo, number, values, *, forge="github", dry_run=False):
     from .pr_hold import labelled
+    from .review_hold import _own_login
     if not PR.fullmatch(f"{repo}#{number}"):
         raise eph.Refused("expected OWNER/REPO and a positive PR number")
     if not labelled(api(f"repos/{repo}/pulls/{number}")):
         raise eph.Refused("renewal requires an existing hold label")
-    body = render(values, datetime.now(timezone.utc))
-    if not dry_run:
-        write(api, repo, number, body)
+    _, start, added, _ = label_history(api, repo, number, forge)[-1]
+    if not added:
+        raise eph.Refused("hold history ends with a removal")
+    login = _own_login(api)
+    row = newest(api, f"repos/{repo}/issues/{number}/comments", login, forge)
+    now = datetime.now(timezone.utc)
+    body = render(values, now)
+    skip = (matches(row, login, body) and current(row, start)
+            and now < datetime.fromisoformat(row["created_at"]) + DAY)
+    if dry_run:
+        return body + ("\nwould skip" if skip else "\nwould post")
+    if not skip:
+        write(api, repo, number, body, forge=forge, start=start, login=login)
     return body
+
+
+def expired(rec, pending):
+    now = datetime.now(timezone.utc)
+    if now >= datetime.fromisoformat(pending["through"]) + DAY:
+        return True
+    deadline = (rec.get("hold_details") or DEFAULT)["until"] or ""
+    if pending.get("body"):
+        deadline = json.loads(pending["body"].removeprefix("hold-v1 "))["until"].get("time", deadline)
+    return deadline.endswith("Z") and datetime.fromisoformat(deadline) <= now
 
 
 def retry_one(api, rec, pending):
     """Never replay a comment onto a replacement hold, even by the same login."""
     from .pr_hold import labelled
-    from .pr_preflight import pages
     from .review_hold import _own_login
+    if expired(rec, pending):
+        return "expired"
     repo, number = rec["repo"], rec["end_publication"]["pr"]
     info = api(f"repos/{repo}/pulls/{number}")
     if not isinstance(info.get("labels"), list):
         raise eph.Refused("labels unreadable")
-    if not labelled(info) or info.get("state") == "closed":
+    if not labelled(info) or info.get("state") == "closed" or info.get("merged"):
         return "superseded"
-    forgejo = rec.get("forge") == "forgejo"
-    endpoint = "timeline" if forgejo else "events"
-    events = pages(api, f"repos/{repo}/issues/{number}/{endpoint}")
-    changes = [row for row in events if (row.get("label") or {}).get("name", "").casefold() == "hold"
-               and (row.get("type") == "label" if forgejo else row.get("event") == "labeled")]
-    if not changes:
-        raise eph.Refused("hold event unreadable")
-    event = max(changes, key=lambda row: row["id"])
-    at = datetime.fromisoformat(event["created_at"])
-    actor = event["user" if forgejo else "actor"]["login"]
-    if (actor.casefold() != _own_login(api).casefold()
-            or at < datetime.fromisoformat(pending["since"]).replace(microsecond=0)
-            or at > datetime.fromisoformat(pending["through"])):
+    forge = rec.get("forge", "github")
+    changes = label_history(api, repo, number, forge)
+    _, at, added, event = changes[-1]
+    since = datetime.fromisoformat(pending["since"]).replace(microsecond=0)
+    through = datetime.fromisoformat(pending["through"])
+    # Concurrent jobs may share credentials, so the actor alone cannot identify the hold.
+    if (not added or not since <= at <= through
+            or any(set_label and since <= when <= through for _, when, set_label, _ in changes[:-1])):
         return "superseded"
-    now = datetime.now(timezone.utc)
-    values = rec.get("hold_details") or DEFAULT
-    deadline = values["until"] or ""
-    if now >= at + DAY or (deadline.endswith("Z") and datetime.fromisoformat(deadline) <= now):
+    login = _own_login(api)
+    if event["user" if forge == "forgejo" else "actor"]["login"].casefold() != login.casefold():
+        return "superseded"
+    if datetime.now(timezone.utc) >= at + DAY:
         return "expired"
-    body = pending.get("body") or render(values, at)
-    write(api, repo, number, body, retry=at)
+    body = pending.get("body") or render(rec.get("hold_details"), at)
+    row = newest(api, f"repos/{repo}/issues/{number}/comments", login, forge)
+    if current(row, at):
+        if not matches(row, login, body):
+            raise eph.Refused("a newer hold comment needs inspection")
+    else:
+        write(api, repo, number, body, forge=forge, start=at, login=login)
     return "verified"
 
 
@@ -181,8 +223,11 @@ def retry(root, request):
                 state = current["end_publication"]["hold"]
                 if state.get("pending") != pending:
                     continue
-                with request(current) as api:
-                    result = retry_one(api, current, pending)
+                if expired(current, pending):
+                    result = "expired"
+                else:
+                    with request(current) as api:
+                        result = retry_one(api, current, pending)
                 with eph.lock(root):
                     current = eph.read(root, name)
                     state = current["end_publication"]["hold"]

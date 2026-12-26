@@ -4136,6 +4136,8 @@ after 24 hours. Tickets and retries keep these options.
 An existing label and its comment are left alone. To explain or renew an
 existing hold, preview the comment below and remove `--dry-run` to post it.
 Use `--forge forgejo` for Forgejo. This command never changes labels.
+The preview says whether st would post or skip. It skips an identical comment
+only if st wrote it during the current hold and less than 24 hours ago.
 
 ```bash
 st repo pr example/widget --renew-hold 15 --dry-run \
@@ -4144,7 +4146,11 @@ st repo pr example/widget --renew-hold 15 --dry-run \
 
 If the comment cannot be verified, the label stays. The job result reports
 the missing comment. Reap checks the label history and existing comments
-before retrying. If the deadline has passed, renew with a new reason.
+before retrying. It requires a single application of the label during the
+recorded interval and no later removal or replacement. On GitHub, only
+comments from the posting account, owners, members and collaborators count.
+On Forgejo all comments count. Retries expire locally at the deadline or
+after 24 hours, even if the forge is offline. Renew with a new reason then.
 
 - **New pull request.** No forge creates a pull request with a label in one
   step, so st opens it as a draft, sets the label, and reads the label and the

@@ -146,7 +146,7 @@ def ensure(api, repo, number, *, forge="github", details=None):
         raise eph.Refused(f"{LABEL} label read-back failed"
                           + (f" after the label call failed ({failed})" if failed else ""))
     from .hold_comment import explain
-    return explain(api, repo, number, details, now)
+    return explain(api, repo, number, details, now, forge=forge)
 
 
 def _state(api, repo, number):

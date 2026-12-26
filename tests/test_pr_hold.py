@@ -36,6 +36,7 @@ class Forge:
         self.shas = {"main": base_sha, branch: head}
         self.log, self.pull = [], None
         self.comments = []
+        self.events = []
         if exists:
             self._open(TITLE, False)
 
@@ -63,6 +64,8 @@ class Forge:
         tail = urlsplit(path).path.removeprefix(f"repos/{self.repo}").strip("/")
         if path == "user":
             return {"login": "writer"}
+        if tail == ("issues/7/timeline" if self.forge == "forgejo" else "issues/7/events"):
+            return self.events
         if tail == "issues/7/comments":
             if body is None:
                 return self.comments[:] if "page=1" == path.split("&")[-1] else []
@@ -747,6 +750,7 @@ def test_renew_comment_only_for_held_pr():
     with pytest.raises(eph.Refused):
         hold_comment.renew(fake, "o/n", 7, values)
     fake.pull["labels"].append({"name": "hold"})
+    fake.events.append(hold_event("github", datetime.now(timezone.utc)))
     body = hold_comment.renew(fake, "o/n", 7, values, dry_run=True)
     assert not fake.log and parse_hold(body)["until"] == {"decision": True}
     for _ in range(2):
@@ -779,7 +783,7 @@ def test_retry_only_on_original_hold(ending, forge):
 
 def test_retry_ledger_clears_only_after_success(tmp_path, monkeypatch):
     from contextlib import nullcontext
-    pending = {"body": "unverified"}
+    pending = {"through": datetime.now(timezone.utc).isoformat()}
     rec = _rec(tmp_path, result={"verdict": "done"}, state=eph.DONE,
                end_publication={"hold": {"set": True, "pending": pending}})
     monkeypatch.setattr(hold_comment, "retry_one", lambda *a: 1 / 0)
@@ -803,8 +807,92 @@ def test_renew_command_dry_run(store, monkeypatch, capsys):  # noqa: F811
     root, _, _ = store
     fake = Forge("o/n", "branch", HEAD, HEAD, exists=True)
     fake.pull["labels"].append({"name": "hold"})
+    fake.events.append(hold_event("github", datetime.now(timezone.utc)))
     monkeypatch.setattr(pr_preflight, "github", fake)
     assert cli.main(["--root", str(root), "repo", "pr", "o/n", "--renew-hold", "7",
                      "--hold-kind", "decision", "--hold-until", "decision",
                      "--hold-reason", "needs a decision", "--dry-run"]) == cli.OK
     assert not fake.log and parse_hold(capsys.readouterr().out)["kind"] == "decision"
+
+
+def hold_event(forge, at, number=1, removed=False):
+    row = dict(id=number, created_at=at.isoformat(), label={"name": "hold"})
+    if forge == "github":
+        return dict(row, event="unlabeled" if removed else "labeled", actor={"login": "writer"})
+    return dict(row, type="label", body="" if removed else "1", user={"login": "writer"})
+
+
+@pytest.fixture(params=["github", "forgejo"])
+def held(request):
+    forge = request.param
+    fake = Forge("o/n", "branch", HEAD, HEAD, forge=forge, exists=True)
+    fake.pull["labels"].append({"name": "hold"})
+    at = (datetime.now(timezone.utc) - timedelta(minutes=1)).replace(microsecond=500000)
+    fake.events.append(hold_event(forge, at))
+    pending = dict(since=at.isoformat(), through=(at + timedelta(seconds=2)).isoformat())
+    rec = dict(repo="o/n", forge=forge, end_publication={"pr": 7, "hold": {"pending": pending}})
+    return fake, rec, pending, at
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+def test_retry_rejects_removal_or_shared_login_replacement(held, replacement):
+    fake, rec, pending, at = held
+    fake.events.append(hold_event(fake.forge, at, 2, removed=True))
+    if replacement:
+        fake.events.append(hold_event(fake.forge, at + timedelta(seconds=1), 3))
+    assert hold_comment.retry_one(fake, rec, pending) == "superseded"
+    assert not fake.log
+
+
+@pytest.mark.parametrize("association", ["NONE", "OWNER", "MEMBER", "COLLABORATOR"])
+def test_retry_respects_trusted_comments(held, association):
+    fake, rec, pending, at = held
+    fake.comments.append(dict(id=1, user={"login": "other"}, author_association=association,
+                              body="hold-v1 unreadable", created_at=at.isoformat()))
+    if fake.forge == "github" and association == "NONE":
+        assert hold_comment.retry_one(fake, rec, pending) == "verified"
+        assert len(fake.comments) == 2
+    else:
+        with pytest.raises(eph.Refused):
+            hold_comment.retry_one(fake, rec, pending)
+        assert not fake.log
+
+
+@pytest.mark.parametrize("age", ["same-second", "previous", "overdue"])
+def test_renew_current_interval(held, age):
+    fake, _, _, at = held
+    values = dict(kind="order", reason="waits for dependency", until="o/n#3")
+    if age == "overdue":
+        at -= timedelta(days=1)
+        fake.events = [hold_event(fake.forge, at)]
+    posted = at.replace(microsecond=0) - timedelta(seconds=int(age == "previous"))
+    fake.comments.append(dict(id=1, user={"login": "writer"}, body=hold_comment.render(values, at),
+                              created_at=posted.isoformat()))
+    preview = hold_comment.renew(fake, "o/n", 7, values, forge=fake.forge, dry_run=True)
+    assert not fake.log
+    assert ("would skip" if age == "same-second" else "would post") in preview
+    hold_comment.renew(fake, "o/n", 7, values, forge=fake.forge)
+    assert len(fake.comments) == (1 if age == "same-second" else 2)
+
+
+@pytest.mark.parametrize("deadline", ["through", "time", "live"])
+def test_retry_expiry_before_forge_access(tmp_path, held, deadline):
+    _, rec, pending, at = held
+    if deadline == "through":
+        pending["through"] = (at - timedelta(days=1)).isoformat()
+    if deadline == "time":
+        rec["hold_details"] = dict(hold_comment.DEFAULT, until=at.strftime("%Y-%m-%dT%H:%MZ"))
+    job = _rec(tmp_path, result={"verdict": "done"}, state=eph.DONE, **rec)
+    calls = []
+
+    def offline(current):
+        calls.append(current)
+        raise OSError()
+
+    problems = hold_comment.retry(tmp_path, offline)
+    state = eph.read(tmp_path, job["name"])["end_publication"]["hold"]
+    if deadline == "live":
+        assert problems and calls and state["pending"] == pending
+    else:
+        assert not calls and not problems
+        assert "pending" not in state and state["comment"] == "expired"

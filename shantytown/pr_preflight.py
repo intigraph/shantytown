@@ -1142,7 +1142,7 @@ def command(args):
                 raise Refused("renewal is an operator action on an existing held PR")
             try:
                 print(hold_comment.renew(api({"forge": args.forge}, github), args.repository,
-                                         args.renew_hold, hold_comment.details(args), dry_run=args.dry_run))
+                                         args.renew_hold, hold_comment.details(args), forge=args.forge, dry_run=args.dry_run))
             except eph.Refused as error:
                 raise Refused(str(error)) from error
             return 0
