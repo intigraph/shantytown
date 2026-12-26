@@ -600,7 +600,8 @@ def test_retry_relaunch_uses_the_item_or_first_member_read_time(bound):
     args = types.SimpleNamespace(priority=None, _spawn_priority_at=NOW,
                                  _spawn_item_snapshot=WorkItem("it-1", title="t", priority=2),
                                  _bound_first=WorkItem("it-2", title="t", priority=1) if bound else None)
-    assert cli._spawn_keep_priority(args, {"item": "it-1", "priority": 0})
+    cli._spawn_keep_priority(args, {"item": "it-1", "priority": 0})
+    assert args._kept_priority == 0 and args._raised is None
     ticket = cli._spawn_relaunch_ticket(args, {"harness": "codex", "attempt": 2}, req, "boss", None)
     assert ticket["priority"] == (1 if bound else 2)
     assert ticket["item_priority_at"] == NOW
