@@ -2018,7 +2018,18 @@ class ClaudeRuntime:
         rows = (screen or "").rstrip().splitlines()
         for i in range(len(rows) - 1, max(-1, len(rows) - 9), -1):
             if self.BACKGROUND_FOOTER.match(rows[i]):
-                return any(row.startswith(("❯", "─" * 10)) for row in rows[max(0, i - 8):i])
+                while i and not rows[i - 1].strip():
+                    i -= 1
+                if not i or not rows[i - 1].startswith("─" * 10):
+                    return bool(i and rows[i - 1].startswith("❯"))
+                # An answer can draw a divider too. Trace the lower rule back
+                # through wrapped input, stopping at the first non-input row.
+                for j in range(i - 2, -1, -1):
+                    if rows[j].startswith("❯"):
+                        return True
+                    if rows[j].strip() and not rows[j].startswith("  "):
+                        break
+                return False
             if rows[i].strip() and not rows[i].startswith("  "):
                 return False
         return False

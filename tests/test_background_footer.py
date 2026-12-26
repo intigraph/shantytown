@@ -109,6 +109,18 @@ def test_the_words_outside_the_footer_do_not_count(line):
         assert not ready(screen), screen
 
 
+@pytest.mark.parametrize("divider", ["", f"{RULE}\n"], ids=["plain", "rule"])
+def test_a_capture_ending_in_a_quoted_footer_stays_unclear(divider):
+    screen = f"❯ Show the footer\n● Example follows\n{divider}{TASKS}"
+    assert not ready(screen)
+    assert verdict(screen) == triage.UNSURE
+
+
+def test_blank_rows_between_composer_and_footer():
+    assert ready(f"❯ \n  \n\n{SHELL}")
+    assert ready(pane("\n  \n" + SHELL, box="❯ first line\n  second line\n  third line"))
+
+
 def test_this_projects_own_source_does_not_count():
     import inspect
     from shantytown import runtime
