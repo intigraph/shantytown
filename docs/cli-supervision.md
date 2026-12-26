@@ -298,8 +298,12 @@ remains visible independently of automatic enablement. Existing gaming metrics
 still describe gaming only.
 
 Scheduled probes deliver operational hold/lift transitions to live crew panes,
-separately from routine budget advice. Failed pane deliveries to crew remain
-pending. An ephemeral job's notice settles instead, with a receipt in the
+separately from routine budget advice. Crew receive an aggregate UNKNOWN notice
+on the third consecutive UNKNOWN probe. A shorter outage and its recovery
+send no crew notices. Status, metrics, administrator warnings and admission
+checks still reflect the first sample. Each sweep stops starting deliveries
+after 30 seconds. The current push finishes and remaining recipients stay
+pending for the next probe. Failed deliveries move behind other recipients. An ephemeral job's notice settles instead, with a receipt in the
 delivery ledger. If the job has ended, the notice is dropped (`recipient-ended`).
 If the job is live but has no card, it gets one try at its `st-<name>` pane
 (`delivered-pane`); when that fails, the notice is skipped (`skipped-no-card`).
