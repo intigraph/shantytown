@@ -123,7 +123,7 @@ def read_pull(repo: str, number: int, *, run=subprocess.run) -> dict:
 # --- the judgement ----------------------------------------------------------------------
 
 def judge(rows, *, now: float, grace_s: float, pulls: dict, ended: dict,
-          hosts_unread: list) -> list[dict]:
+          hosts_unread: list, starts_since: float = 0.0) -> list[dict]:
     """Each row from `lost_starts`, judged: STRANDED, UNKNOWN, or left out.
 
     `pulls` maps (repo, number) to a read_pull answer, or to the reason it was not read.
@@ -140,6 +140,8 @@ def judge(rows, *, now: float, grace_s: float, pulls: dict, ended: dict,
             why.append("item state UNKNOWN")
         if hosts_unread:
             why.append("later starts on " + ", ".join(hosts_unread) + " UNKNOWN")
+        if row["at"] < starts_since:
+            why.append("peer start history incomplete before the census window")
         named = named_pull(row["reason"])
         pull = head = None
         if named:
@@ -159,9 +161,12 @@ def judge(rows, *, now: float, grace_s: float, pulls: dict, ended: dict,
             if wait and wait[0] == "unreadable":
                 why.append("its requeue condition cannot be read")
             elif wait:
-                if ended.get(wait[1], 0.0) <= row["at"]:
-                    continue                  # still waiting for what it was withdrawn for
-                kind = "withdrawn-met"
+                if ended.get(wait[1], 0.0) > row["at"]:
+                    kind = "withdrawn-met"
+                elif not hosts_unread and row["at"] >= starts_since:
+                    continue                  # all hosts confirm it is still waiting
+                else:
+                    why.append(f"report for {wait[1]} UNKNOWN")
         step = NEXT.get(kind, NEXT["other"]).format(pull=pull or "the pull request",
                                                     head=head or "UNKNOWN")
         out.append({"ticket": row.get("source"), "item": row["item"], "at": row["at"],
@@ -200,6 +205,7 @@ def evaluate(root, *, now=None, run=subprocess.run, reads=PR_READS_PER_PASS,
             pulls[named[name]] = f"read failed ({type(error).__name__})"
     lost_starts.save_turns(root, turns_path, seen, named)
     judged = judge(rows, now=now, grace_s=grace, pulls=pulls, ended=extras["ended"],
+                   starts_since=extras["starts_since"],
                    hosts_unread=[*found["hosts_unread"], *extras["starts_unread"]])
     return {"at": now, "grace_s": grace, "tickets": judged,
             "unreadable_records": sorted(set(unknown)), "items_unread": found["items_unread"],

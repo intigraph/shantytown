@@ -228,6 +228,44 @@ def test_a_later_ticket_for_the_item_on_another_host_resolves_the_earlier_one(ro
     assert judged(root)[0] == {}
 
 
+def test_a_torn_ticket_makes_peer_history_unreadable(root):
+    (eph.queue_dir(root) / "q-000000000001.json").write_text("{")
+    assert peer_items.start_rows(root, now=NOW) is None
+
+
+def test_peer_history_expiry_keeps_seen_replacements_and_marks_gaps_unknown(root, monkeypatch):
+    board(root, {"id": "it-1"})
+    drop(root, reason=RED)
+    other = root.parent / "peer"
+    eph.queue_dir(other).mkdir(parents=True)
+    drop(other, at=NOW - HOUR, reason=RED)
+    peers(monkeypatch, peer_items.start_rows(other, now=NOW))
+    assert judged(root)[0] == {}
+
+    later = NOW + 2 * eph.DROPPED_VISIBLE_S
+    starts = peer_items.start_rows(other, now=later)
+    assert starts == []
+    peers(monkeypatch, starts)
+    drop(root, item="it-2", reason=RED, n=2)
+    board(root, {"id": "it-1"}, {"id": "it-2"}, at=later)
+    assert judged(root, now=later)[0] == {"it-2": "unknown"}
+
+    drop(root, at=later - HOUR, reason=RED, n=3)
+    assert judged(root, now=later)[0]["it-1"] == "stranded"
+
+
+def test_withdrawal_waiting_for_report_on_unreadable_peer_cannot_tell(root, monkeypatch, capsys):
+    board(root, {"id": "it-1"})
+    drop(root, reason="withdrawn by x: requeue after other-9 reports")
+    monkeypatch.setattr(ls, "_peers", lambda *a: ([], [], ["peer unreadable"]))
+    monkeypatch.setattr(ss.time, "time", lambda: NOW)
+    argv = ["--root", str(root), "agent", "spawn", "--list", "--stranded", "--json"]
+    assert cli.main(argv) == cli.CANNOT_TELL
+    ticket, = json.loads(capsys.readouterr().out)["tickets"]
+    assert ticket["state"] == "unknown"
+    assert "peer unreadable" in ticket["why"][0]
+
+
 def test_a_host_whose_starts_do_not_read_makes_the_ticket_unknown(root, monkeypatch):
     board(root, {"id": "it-1"})
     drop(root, reason=RED)

@@ -204,8 +204,18 @@ def save_board(root, rows, *, now=None) -> None:
     passed so the silent priority count covers the whole board."""
     items = {str(row["id"]): {key: row[key] for key in _BOARD_KEYS if row.get(key) is not None}
              for row in rows if isinstance(row, dict) and row.get("id")}
-    _write(root, directory(root) / "board.json",
-           {"at": time.time() if now is None else now, "items": items})
+    at = time.time() if now is None else now
+    # A listing can disappear before the next evaluation. Forget superseded
+    # closures when we see the reopening, even if no exact reads are due.
+    path = directory(root) / "item-reads.json"
+    seen = turns(path, [])
+    reopened = {item for item, was in seen.items()
+                if item in items and at > was["at"]
+                and was["facts"].get("status") in eph.CLOSED_STATUSES
+                and items[item].get("status") not in eph.CLOSED_STATUSES}
+    if reopened:
+        save_turns(root, path, seen, seen.keys() - reopened)
+    _write(root, directory(root) / "board.json", {"at": at, "items": items})
 
 
 def _board(root, unknown: list) -> tuple[float | None, dict]:
@@ -513,13 +523,25 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
         verdict(rec)
 
     # Any start on another host, whatever its kind or ending, is a later start there.
-    starts, starts_unread = _peer_starts(root, now)
+    starts, starts_unread, since = _peer_starts(root, now)
+    # Local failures outlive the rolling peer census. Keep positive evidence
+    # only for those items, so a newer failure can still outrun the replacement.
+    path = directory(root) / "peer-starts.json"
+    remembered = turns(path, unknown)
+    latest = {item: row for item, row in remembered.items()
+              if item in first and row["at"] > first[item]}
     done_at = {item: ended for item, (_began, ended) in ran.items()}
     for _host, row in starts:
-        was = ran.get(row["item"], (0.0, 0.0))
-        ran[row["item"]] = (max(was[0], row["started_at"]), was[1])
+        item = row["item"]
+        if item in first and row["started_at"] > latest.get(item, {"at": first[item]})["at"]:
+            latest[item] = {"at": row["started_at"], "facts": {}}
         if row.get("done_at") is not None:
-            done_at[row["item"]] = max(done_at.get(row["item"], 0.0), row["done_at"])
+            done_at[item] = max(done_at.get(item, 0.0), row["done_at"])
+    if latest != remembered:
+        save_turns(root, path, latest, first)
+    for item, row in latest.items():
+        began, ended = ran.get(item, (0.0, 0.0))
+        ran[item] = (max(began, row["at"]), ended)
     board_at, board = _board(root, unknown)
     fresh = board_at is not None and now - board_at <= BOARD_STALE_S
 
@@ -602,7 +624,7 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
             lost.append(dict(row, state="closed", start=start, **{"class": UNREVIEWED}))
     lost.sort(key=lambda r: (_priority(r["priority"]), r["at"], r["item"]))
     if extras is not None:
-        extras.update(ended=done_at, starts_unread=starts_unread,
+        extras.update(ended=done_at, starts_unread=starts_unread, starts_since=since,
                       waited=[found for row in waiting if (found := candidate(row))])
     silent, unseen = (None, None)
     if fresh:
@@ -661,16 +683,17 @@ def _peers(root, now) -> tuple[list, list, list]:
     return rows, reports, missing + unreported
 
 
-def _peer_starts(root, now) -> tuple[list, list]:
-    """(start rows as (host, row), hosts whose later starts are UNKNOWN)."""
+def _peer_starts(root, now) -> tuple[list, list, float]:
+    """(start rows as (host, row), unread hosts, earliest covered time)."""
     from . import config, peer_items
     try:
         peers = config.load_or_default(root)[0].host_peers
         if not peers:
-            return [], []
-        return peer_items.cached_starts(root, peers, now=now)
+            return [], [], 0.0
+        rows, missing = peer_items.cached_starts(root, peers, now=now)
+        return rows, missing, peer_items.starts_since(now)
     except Exception as error:  # noqa: BLE001 — this host's own starts are still known
-        return [], [f"every peer ({type(error).__name__})"]
+        return [], [f"every peer ({type(error).__name__})"], 0.0
 
 
 def _silent(root, board, skip, now, unknown) -> tuple[list, list]:

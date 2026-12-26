@@ -915,6 +915,12 @@ def test_a_newer_listing_that_shows_a_closed_item_reopens_it(root, exact_reads):
     assert lost(root) == []
     board(root, {"id": "it-1"}, at=NOW + 60)
     assert lost(root, NOW + 120) == ["it-1"]
+    exact_reads.answers["it-1"] = "in_progress"
+    later = NOW + 120 + ls.BOARD_STALE_S
+    board(root, at=later)
+    assert tend(root, later)["lost"] == 1
+    assert exact_reads.calls == ["it-1", "it-1"]
+
 
 
 @pytest.mark.parametrize("how", ["settled", "closed"])

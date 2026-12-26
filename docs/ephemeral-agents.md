@@ -1446,7 +1446,8 @@ configured tracker:
 - The item read longest ago comes first. The turns are kept in
   `ephemeral/lost-starts/item-reads.json`, so a restart does not begin at the front.
 - An answer is used for an hour. An item found closed is not read again, until a newer
-  start for it fails or a newer listing shows it open.
+  start for it fails or a newer listing shows it open. That listing clears the saved
+  closure permanently, even after the listing expires.
 - An item that was not reached is UNKNOWN and is counted on its own line.
 
 Nothing else reads the tracker for this. The Stop hooks, the metrics and the plain
@@ -1483,8 +1484,11 @@ each: ticket, item, age, class and the next step.
 A ticket is **STRANDED** when, after `[ephemeral] stranded_grace_minutes` (default 30):
 
 - no later ticket or job of any kind exists for its item, on this host or on any peer.
-  Peers carry every start they made per item in their census (`item_starts`). A peer
-  whose census has no such list runs an older st, and the ticket is UNKNOWN;
+  Peer censuses carry the latest start per item from the last 48 hours (`item_starts`).
+  A replacement seen there stays recorded while the earlier local failure remains.
+  If no replacement is known and the ticket predates that window or a peer's list
+  is unreadable, the ticket is UNKNOWN. This also applies when the missing history
+  could contain a report a withdrawal is waiting for.
 - the item is not closed and not parked or deferred;
 - when the refusal names a pull request, that pull request is open and auto-merge is
   not armed at the head the refusal names. One merged or closed since is resolved;

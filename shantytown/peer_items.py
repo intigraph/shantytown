@@ -219,6 +219,11 @@ def cached_census(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
 STARTS_KEY = 'item_starts'
 
 
+def starts_since(now):
+    from . import ephemeral as eph
+    return now - eph.DROPPED_VISIBLE_S * 2
+
+
 def start_rows(root, *, now=None):
     """Per item: the newest start of any job or ticket this host holds, and the
     newest end of a job that ended with an outcome. None when unreadable."""
@@ -239,15 +244,18 @@ def start_rows(root, *, now=None):
             else:
                 entry[key] = max(entry[key] or 0.0, float(at))
     try:
-        for rec in eph.records(root):
+        unreadable = []
+        for rec in eph.records(root, unreadable=unreadable):
             note(rec, 'started_at', rec.get('spawned_at'))
             if rec.get('state') == eph.DONE and ended_with_outcome(rec):
                 note(rec, 'done_at', rec.get('ended_at'))
-        for _where, ticket in eph.kept_tickets(root).values():
+        for _where, ticket in eph.kept_tickets(root, unreadable=unreadable).values():
             note(ticket, 'started_at', ticket.get('enqueued_at'))
     except (OSError, ValueError, KeyError, TypeError, eph.Refused):
         return None
-    horizon = clock - eph.DROPPED_VISIBLE_S * 2
+    if unreadable:
+        return None
+    horizon = starts_since(clock)
     return [r for r in sorted(out.values(), key=lambda r: r['item'])
             if r['started_at'] >= horizon or (r['done_at'] or 0) >= horizon]
 
