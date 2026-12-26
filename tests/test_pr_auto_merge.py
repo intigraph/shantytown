@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from forge_fixtures import FORGEJO
 from test_ephemeral import store  # noqa: F401
 
 from shantytown import cli, ephemeral as eph, pr_auto_merge as auto, pr_events as pe
@@ -617,7 +618,7 @@ def test_review_only_host_approves_and_says_landing_is_elsewhere(store, monkeypa
     from shantytown import config, gate_verdict as gv
     from test_ephemeral import _attended_review, _st
     root, job = _attended_review(store, monkeypatch)
-    if forge == "forgejo":
+    if forge == FORGEJO:
         eph.write(root, dict(eph.read(root, job["name"]), forge="forgejo"))
     monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
         config.Ephemeral(review_only=True), None))

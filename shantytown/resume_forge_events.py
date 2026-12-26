@@ -6,6 +6,7 @@ Missing, malformed, capped or failed reads remain UNKNOWN and retain the wait.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 from .deployment_values import forge_value
 
 import json
@@ -53,14 +54,15 @@ class Reader:
         if self.remaining <= 0:
             raise BudgetDeferred(BUDGET_DEFERRED)
         self.remaining -= 1
-        if forge == 'github':
+        provider = providers.lookup(forge)
+        if not provider:
+            raise ValueError('unsupported forge kind')
+        if provider.cli_transport:
             out = subprocess.run(['gh', 'api', '--method', 'GET', 'repos/' + repo + '/' + path],
                                  capture_output=True, text=True, timeout=TIMEOUT, check=False)
             if out.returncode or len(out.stdout.encode()) > MAX_BYTES:
                 raise ValueError('forge event read failed or exceeded its bound')
             return json.loads(out.stdout)
-        if forge != 'forgejo':
-            raise ValueError('unsupported forge kind')
         # Deployment configuration selects the server; item text cannot select it.
         base = forge_value('URL', os.environ) or os.environ.get('FORGEJO_URL')
         if not base or urlsplit(base).scheme not in ('http', 'https'):
@@ -86,7 +88,7 @@ def _rows(read, forge, repo, path, key=None):
         # larger limit is requested. A short *hundred*-row page is not proof
         # of completion there. Keep bounded pagination inside Reader's shared
         # request budget, and refuse repeated pages or a capped inventory.
-        size = 50 if forge == 'forgejo' else PAGE
+        size = providers.provider_for(forge).page_size
         rows, seen = [], set()
         for page in range(1, STATUS_PAGES + 1):
             doc = read(forge, repo, path + sep + f'per_page={size}&limit={size}&page={page}')
@@ -117,17 +119,13 @@ def _rows(read, forge, repo, path, key=None):
 
 
 def _ci(forge, repo, sha, read):
+    provider = providers.provider_for(forge)
     runs = _rows(read, forge, repo, 'actions/runs?head_sha=' + sha, 'workflow_runs')
     latest = {}
     for row in runs:
         if row.get('head_sha', row.get('commit_sha')) != sha:
             raise ValueError('workflow event names a different head')
-        # Forgejo's event is a legacy payload field, sometimes empty or
-        # 'push' for a scheduled/dispatched run. trigger_event is its native
-        # run identity; GitHub uses event. Retain legacy fixture/API support
-        # only when the native field is absent, never when malformed.
-        event = (row.get('trigger_event', row.get('event'))
-                 if forge == 'forgejo' else row.get('event'))
+        event = provider.workflow_event(row)
         workflow = row.get('workflow_id')
         if (type(row.get('id')) is not int
                 or type(workflow) not in (str, int) or not workflow
@@ -139,12 +137,7 @@ def _ci(forge, repo, sha, read):
     active, count = False, 0
     for row in latest.values():
         count += 1
-        state = row.get('status')
-        conclusion = row.get('conclusion')
-        if forge == 'forgejo' and state in ('success', 'failure', 'cancelled', 'skipped'):
-            conclusion, state = state, 'completed'
-        if forge == 'forgejo' and state == 'running':
-            state = 'in_progress'
+        state, conclusion = provider.workflow_state(row)
         if state not in ('completed', 'queued', 'in_progress', 'waiting', 'pending', 'requested'):
             raise ValueError('workflow state is unreadable')
         if state == 'completed' and (not isinstance(conclusion, str) or not conclusion):
@@ -157,7 +150,7 @@ def _ci(forge, repo, sha, read):
         return False, 'exact-head CI is still active'
     statuses = _rows(read, forge, repo, 'commits/' + sha + '/statuses')
     checks = (_rows(read, forge, repo, 'commits/' + sha + '/check-runs?filter=latest', 'check_runs')
-              if forge == 'github' else [])
+              if provider.check_runs else [])
     seen_checks = set()
     for row in checks:
         if row.get('head_sha') != sha or type(row.get('id')) is not int or row['id'] in seen_checks:

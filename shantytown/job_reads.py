@@ -1,4 +1,5 @@
 """Controller-built PR and main-red reads; never accept API paths."""
+from . import publication_providers as providers
 import re
 import subprocess
 
@@ -68,9 +69,10 @@ def pr_run(run, repo, pr, head, branch):
 def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
     """Bind every request to fresh forge evidence, including the CI job's run."""
     import json
+    provider = providers.lookup((rec or {}).get("forge", "github"))
     event = main_red_binding(rec)
     review_read = rec and eph.attended_review(rec) and (
-        rec.get('forge') == 'forgejo' or kind in ('pr-delta', 'pr-status'))
+        provider and provider.bound_review or kind in ('pr-delta', 'pr-status'))
     if (not rec or not (eph.source_job(rec) or review_read) or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', str(rec.get('repo', '')))
@@ -92,7 +94,9 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
             raise eph.Refused('pr-delta requires full OLD_SHA..NEW_SHA')
     elif identifier is not None:
         raise eph.Refused('this read takes no identifier')
-    if rec.get('forge', 'github') == 'forgejo':
+    if not provider:
+        raise eph.Refused('unknown job forge')
+    if provider.job_token:
         if event:
             raise eph.Refused('forge action-run identity is not admitted')
         if request is get:
@@ -102,9 +106,7 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
 
             def request(path):
                 return forge(path, raw=True) if path.endswith('.diff') else json.dumps(forge(path))
-    elif rec.get('forge', 'github') != 'github':
-        raise eph.Refused('unknown job forge')
-    if kind == 'ci-runs' and rec.get('forge') != 'forgejo':
+    if kind == 'ci-runs' and not provider.combined_status:
         transport = bounded_get if request is get else request
         budget = CI_TOTAL_BYTES
 
@@ -134,13 +136,13 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
             # A PR number adopted from the job's own receipt must still be on
             # the job's own branch at the forge.
             raise eph.Refused('PR head ref is not this job\'s own published branch')
-    if rec.get('forge') == 'forgejo' and kind in ('ci-run', 'ci-log'):
+    if provider.combined_status and kind in ('ci-run', 'ci-log'):
         return forge_ci(rec, kind, identifier, head, request, root=root)
     if kind == 'ci-runs':
         if identifier != head['sha']:
             raise eph.Refused('CI discovery is not the main-red head' if event else
                               'CI discovery is not the current job PR head')
-        if rec.get('forge') == 'forgejo':
+        if provider.combined_status:
             from .forge_lifecycle import commit_status
             status = commit_status(repo, identifier, counted)
             fresh = json.loads(request(f'{prefix}/pulls/{pr}'))
@@ -159,7 +161,7 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
     if kind == 'pr-status':
         return pr_status(rec, info, request, counted)
     if kind in ('pr-diff', 'pr-commits'):
-        if rec.get('forge') != 'forgejo':
+        if not provider.bound_review:
             raise eph.Refused('native PR evidence requires a self-hosted forge job')
         path = {'pr-diff': f'{prefix}/pulls/{pr}.diff',
                 'pr-commits': f'{prefix}/pulls/{pr}/commits?limit=100'}[kind]
@@ -168,7 +170,7 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
         if identifier != head['sha']:
             raise eph.Refused('commit is not the main-red head' if event else
                               'commit is not the current job PR head')
-        endpoint = 'git/commits' if rec.get('forge') == 'forgejo' else 'commits'
+        endpoint = provider.commit_endpoint
         path = f'{prefix}/{endpoint}/{identifier}'
     elif kind == 'ci-run':
         # The run's job list (to find a job id for ci-log), only for a run of
@@ -197,7 +199,7 @@ def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
             raise eph.Refused('CI run is not bound to this repository and main-red head/branch' if event else
                               'CI run is not bound to this repository and PR head')
         path = f'{prefix}/actions/jobs/{identifier}/logs'
-    elif kind == 'review-comments' and rec.get('forge') == 'forgejo':
+    elif kind == 'review-comments' and provider.nested_comments:
         return forge_review_comments(prefix, pr, request)
     else:
         # review-comments: the inline review comments on the job's OWN PR
@@ -212,7 +214,7 @@ def pr_status(rec, info, request, counted):
     import json
     from .forge_lifecycle import commit_status
     repo, sha = rec['repo'], info['head']['sha']
-    if rec.get('forge') == 'forgejo':
+    if providers.for_record(rec).combined_status:
         status = commit_status(repo, sha, counted)
         checks = [(row['context'], row['status']) for row in status['statuses']]
     else:

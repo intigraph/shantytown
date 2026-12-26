@@ -11,6 +11,7 @@ import pytest
 
 from shantytown import hold_comment, cli, ephemeral as eph, pr_auto_merge, pr_hold, pr_preflight
 from shantytown import publication_text, review_hold, task_checkpoint, task_publication as pub
+from forge_fixtures import FORGEJO, GITHUB
 from test_ephemeral import _rec, _st, _task, _two_slots, store  # noqa: F401 - fixture
 from test_review_changes_binding import HEAD, JOB, ReviewForge
 from test_task_checkpoint import git, source  # noqa: F401 - fixture
@@ -41,7 +42,7 @@ class Forge:
             self._open(TITLE, False)
 
     def _open(self, title, draft):
-        url = (f"https://github.com/{self.repo}/pull/7" if self.forge == "github"
+        url = (f"https://github.com/{self.repo}/pull/7" if self.forge == GITHUB
                else f"{self.base}/{self.repo}/pulls/7")
         self.pull = dict(number=7, state="open", merged=False, draft=draft, title=title, body="b",
                          labels=[{"name": "keep"}], node_id="PR_node7", html_url=url,
@@ -64,7 +65,7 @@ class Forge:
         tail = urlsplit(path).path.removeprefix(f"repos/{self.repo}").strip("/")
         if path == "user":
             return {"login": "writer"}
-        if tail == ("issues/7/timeline" if self.forge == "forgejo" else "issues/7/events"):
+        if tail == ("issues/7/timeline" if self.forge == FORGEJO else "issues/7/events"):
             return self.events if "page=1" == path.split("&")[-1] else []
         if tail == "issues/7/comments":
             if body is None:
@@ -83,14 +84,14 @@ class Forge:
             return self._get(tail, path)
         if tail == "pulls":
             title = body["title"]
-            self._open(title, body["draft"] if self.forge == "github" else title.startswith("WIP:"))
+            self._open(title, body["draft"] if self.forge == GITHUB else title.startswith("WIP:"))
             self._write("create")
             if "create-lost" in self.faults:
                 raise OSError("reply lost")
             return dict(self.pull)
         if tail == "issues/7/labels":
             assert method in (None, "POST")          # additive: never a replacement
-            assert body == {"labels": ["hold" if self.forge == "github" else 41]}
+            assert body == {"labels": ["hold" if self.forge == GITHUB else 41]}
             if "label-call" in self.faults:
                 raise pr_preflight.GitHubError("POST", path, 1, 403, "forbidden")
             if "label-ignored" not in self.faults:
@@ -109,7 +110,7 @@ class Forge:
         for prefix in ("git/ref/heads/", "branches/"):
             if tail.startswith(prefix):
                 sha = self.shas[tail.removeprefix(prefix).replace("%2F", "/")]
-                return {"object": {"sha": sha}} if self.forge == "github" else {"commit": {"id": sha}}
+                return {"object": {"sha": sha}} if self.forge == GITHUB else {"commit": {"id": sha}}
         if tail == "pulls/7":
             return json.loads(json.dumps(self.pull))
         first = parse_qs(urlsplit(path).query).get("page") == ["1"]
@@ -157,9 +158,9 @@ def ending(source, monkeypatch):  # noqa: F811
             if details:
                 rec["hold_details"] = details
         eph.write(root, rec)
-        fake = (Forge if forge == "github" else ForgejoForge)(
+        fake = (Forge if forge == GITHUB else ForgejoForge)(
             rec["repo"], branch, head, rec["worktree_base_sha"], forge=forge, faults=faults)
-        origin = f"https://{'github.com' if forge == 'github' else 'git.example'}/{rec['repo']}.git"
+        origin = f"https://{'github.com' if forge == GITHUB else 'git.example'}/{rec['repo']}.git"
         real = pr_preflight.git
 
         def read_git(tree, *args):
@@ -186,7 +187,7 @@ def test_the_label_is_read_back_before_a_merge_can_be_armed(ending, forge):
     fake, note, rec = ending(forge=forge)
     assert fake.log == [("create", False), ("label", False), ("comment", False)]
     assert fake.names == ["keep", "hold"] and fake.pull["draft"] is True
-    assert fake.pull["title"] == (TITLE if forge == "github" else "WIP: " + TITLE)
+    assert fake.pull["title"] == (TITLE if forge == GITHUB else "WIP: " + TITLE)
     assert rec["end_publication"]["hold"] == {"set": True, "draft": True}
     assert "hold label set and read back; the PR is a draft until a person" in note, note
 
@@ -824,7 +825,7 @@ def test_renew_command_dry_run(store, monkeypatch, capsys):  # noqa: F811
 
 def hold_event(forge, at, number=1, removed=False):
     row = dict(id=number, created_at=at.isoformat(), label={"name": "hold"})
-    if forge == "github":
+    if forge == GITHUB:
         return dict(row, event="unlabeled" if removed else "labeled", actor={"login": "writer"})
     return dict(row, type="label", body="" if removed else "1", user={"login": "writer"})
 
@@ -870,7 +871,7 @@ def test_retry_respects_trusted_comments(held, association):
     else:
         assert hold_comment.retry_one(request, rec, pending) == "superseded"
         assert not fake.log
-    assert len(calls) == int(fake.forge == "forgejo")
+    assert len(calls) == int(fake.forge == FORGEJO)
 
 
 @pytest.mark.parametrize("age", ["same-second", "previous", "overdue"])

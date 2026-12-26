@@ -1,16 +1,65 @@
-"""Forge-specific client, visibility and writer checks for publication.
+"""Forge adapters for job dispatch, events, publication and review.
 
 # arming: library -- selected by publication guards and spawn preflight.
 """
+import fnmatch
 import os
 import subprocess
 from typing import Protocol
 
 from . import publication_text
-from .ephemeral import Refused
 
 
 class PublicationProvider(Protocol):
+    name: str
+    page_size: int
+    page_query: str
+    commit_endpoint: str
+    apply: bool
+    associations: bool
+    bound_links: bool
+    bound_review: bool
+    branch_refs: bool
+    check_runs: bool
+    cli_transport: bool
+    combined_status: bool
+    comment_approvals: bool
+    compare_merge_base: bool
+    dismissed_flag: bool
+    green_landing: bool
+    inline_protection: bool
+    job_token: bool
+    json_writes: bool
+    legacy_origin: bool
+    local_trust: bool
+    mergeable_state: bool
+    namespaced_events: bool
+    native_landing: bool
+    nested_comments: bool
+    numeric_labels: bool
+    timeline_labels: bool
+    queue: bool
+    result_urls: bool
+    short_page_terminal: bool
+    synthetic_node: bool
+    title_drafts: bool
+    title_recheck: bool
+    whole_comments: bool
+    review_states: frozenset[str]
+    not_foreign: str
+
+    def event_repo(self, repo): ...
+
+    def workflow_state(self, row): ...
+
+    def workflow_event(self, row): ...
+
+    def required(self, name, contexts): ...
+
+    def close_superseded(self, api, comments, path, reason): ...
+
+    def branch_head(self, api, repo, branch): ...
+
     def accepts_client(self, api) -> bool: ...
 
     def repository_aliases(self, configured) -> tuple:
@@ -30,6 +79,62 @@ def read_only(info, repo):
 
 
 class GitHub:
+    apply = False
+    associations = True
+    bound_links = False
+    bound_review = False
+    branch_refs = False
+    check_runs = True
+    cli_transport = True
+    combined_status = False
+    comment_approvals = True
+    compare_merge_base = True
+    dismissed_flag = False
+    green_landing = False
+    inline_protection = False
+    job_token = False
+    json_writes = False
+    legacy_origin = True
+    local_trust = False
+    mergeable_state = True
+    namespaced_events = False
+    native_landing = False
+    nested_comments = False
+    numeric_labels = False
+    timeline_labels = False
+    queue = True
+    result_urls = True
+    short_page_terminal = True
+    synthetic_node = False
+    title_drafts = False
+    title_recheck = True
+    whole_comments = False
+    review_states = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"})
+    not_foreign = ""
+    name = "github"
+    page_size = 100
+    page_query = "per_page=100"
+    commit_endpoint = "commits"
+
+    def event_repo(self, repo):
+        return repo
+
+    def workflow_event(self, row):
+        return row.get("event")
+
+    def workflow_state(self, row):
+        return row.get("status"), row.get("conclusion")
+
+    def required(self, name, contexts):
+        return name in contexts
+
+    def close_superseded(self, api, comments, path, reason):
+        api(comments, '-X', 'POST', '-f', f'body={reason}')
+        api(path, '-X', 'PATCH', '-f', 'state=closed')
+
+    def branch_head(self, api, repo, branch):
+        return (api(f"repos/{repo}/commits/{branch}") or {}).get("sha")
+
     def accepts_client(self, api):
         from .pr_preflight import ForgejoAPI
         return not isinstance(api, ForgejoAPI)
@@ -56,7 +161,7 @@ class GitHub:
         return "", None
 
 
-class _TargetMismatch(Refused):
+class _TargetMismatch(Exception):
     pass
 
 
@@ -97,6 +202,68 @@ def _writer_target(req, root, cfg, checkout):
 
 
 class Forgejo:
+    apply = True
+    associations = False
+    bound_links = True
+    bound_review = True
+    branch_refs = True
+    check_runs = False
+    cli_transport = False
+    combined_status = True
+    comment_approvals = False
+    compare_merge_base = False
+    dismissed_flag = True
+    green_landing = True
+    inline_protection = True
+    job_token = True
+    json_writes = True
+    legacy_origin = False
+    local_trust = True
+    mergeable_state = False
+    namespaced_events = True
+    native_landing = True
+    nested_comments = True
+    numeric_labels = True
+    timeline_labels = True
+    queue = False
+    result_urls = False
+    short_page_terminal = False
+    synthetic_node = True
+    title_drafts = True
+    title_recheck = False
+    whole_comments = True
+    review_states = frozenset({"APPROVED", "REQUEST_CHANGES", "COMMENT", "PENDING", "REQUEST_REVIEW"})
+    # Regex guard: the same owner/repo written as a GitHub URL is another PR.
+    not_foreign = r"(?<!github\.com/)"
+    name = "forgejo"
+    page_size = 50
+    page_query = "limit=50"
+    commit_endpoint = "git/commits"
+
+    def event_repo(self, repo):
+        return f"{self.name}:{repo}"
+
+    def workflow_event(self, row):
+        # Legacy event can report push for a scheduled run. Fall back only
+        # when the native field is absent, never when it is malformed.
+        return row.get("trigger_event", row.get("event"))
+
+    def workflow_state(self, row):
+        state = row.get("status")
+        if state in ("success", "failure", "cancelled", "skipped"):
+            return "completed", state
+        return ("in_progress" if state == "running" else state), row.get("conclusion")
+
+    def required(self, name, contexts):
+        return any(fnmatch.fnmatchcase(name, pattern) for pattern in contexts)
+
+    def close_superseded(self, api, comments, path, reason):
+        api(comments, {'body': reason}, method='POST')
+        api(path, {'state': 'closed'}, method='PATCH')
+
+    def branch_head(self, api, repo, branch):
+        return ((api(f"repos/{repo}/branches/{branch}") or {}).get("commit") or {}).get("id")
+
     def accepts_client(self, api):
         from .pr_preflight import github
         return api is not github
@@ -123,6 +290,7 @@ class Forgejo:
         return repo.lower() in cfg.publication_public_forgejo_repos
 
     def writer_permission(self, req, info, *, root, cfg, checkout):
+        from .ephemeral import Refused
         self.target_visibility(info, req.repo, cfg)
         try:
             target = _writer_target(req, root, cfg, checkout or req.checkout)
@@ -145,10 +313,44 @@ class Forgejo:
         return "", None
 
 
-_PROVIDERS: dict[str, PublicationProvider] = {"github": GitHub(), "forgejo": Forgejo()}
+_PROVIDERS: dict[str, PublicationProvider] = {p.name: p for p in (GitHub(), Forgejo())}
+SUPPORTED = tuple(_PROVIDERS)
+DEFAULT = GitHub.name
+SELF_HOSTED = Forgejo.name
+
+
+def lookup(forge) -> PublicationProvider | None:
+    """Use at admission boundaries that own their refusal type or UNKNOWN result."""
+    return _PROVIDERS.get(forge) if isinstance(forge, str) else None
 
 
 def provider_for(forge: str) -> PublicationProvider:
-    if isinstance(forge, str) and forge in _PROVIDERS:
-        return _PROVIDERS[forge]
-    raise publication_text.Refused("publication refused: target forge mismatch (unsupported forge)")
+    provider = lookup(forge)
+    if provider is None:
+        raise publication_text.Refused("publication refused: target forge mismatch (unsupported forge)")
+    return provider
+
+
+def for_record(record) -> PublicationProvider:
+    """Only an omitted field gets the legacy default. Never coerce a bad value."""
+    return provider_for(record.get("forge", DEFAULT))
+
+
+def for_repo(repo, token_repos):
+    return provider_for(Forgejo.name if repo in token_repos else DEFAULT)
+
+
+def from_host(host):
+    from .forgejo import GITHUB_HOSTS
+    return provider_for(DEFAULT if host.lower() in GITHUB_HOSTS else Forgejo.name)
+
+
+def for_client(api):
+    from .pr_preflight import ForgejoAPI
+    return provider_for(Forgejo.name if isinstance(api, ForgejoAPI) else DEFAULT)
+
+
+def origin_client(host):
+    from .pr_preflight import ForgejoAPI, github
+    from .forgejo import GITHUB_HOSTS
+    return github if host in GITHUB_HOSTS else ForgejoAPI(host)

@@ -8,6 +8,7 @@ are checked as annotations, and cannot block opening a ready PR.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 from .deployment_values import forge_value
 
 from datetime import datetime, timezone
@@ -271,12 +272,12 @@ def canonical_identity(api, repo):
 
 def pages(api, path, *, maximum=3200):
     rows = []
-    forgejo = isinstance(api, ForgejoAPI)
+    short_page_terminal = providers.for_client(api).short_page_terminal
     seen = set()
-    comments = {} if forgejo and urlsplit(path).path.endswith("/comments") else None
+    comments = {} if not short_page_terminal and urlsplit(path).path.endswith("/comments") else None
     # Forgejo may cap limit below 100; only an empty page proves exhaustion.
     # Allow even one-row pages, but bound requests and refuse repeated pages.
-    page_bound = maximum + 1 if forgejo else maximum // 100 + 1
+    page_bound = maximum + 1 if not short_page_terminal else maximum // 100 + 1
     for page in range(1, page_bound + 1):
         join = "&" if "?" in path else "?"
         for _ in range(3):
@@ -303,7 +304,7 @@ def pages(api, path, *, maximum=3200):
                 break
         else:
             raise Refused("inventory repeated a page; cannot prove completeness")
-        if forgejo and comments is None and batch:
+        if not short_page_terminal and comments is None and batch:
             fingerprint = json.dumps(batch, sort_keys=True)
             if fingerprint in seen:
                 raise Refused("inventory repeated a page; cannot prove completeness")
@@ -311,7 +312,7 @@ def pages(api, path, *, maximum=3200):
         rows.extend(batch)
         if len(rows) >= maximum:
             raise Refused("inventory reached its coverage bound; cannot prove completeness")
-        if not batch or not forgejo and len(batch) < 100:
+        if not batch or short_page_terminal and len(batch) < 100:
             return rows
     raise Refused("inventory pagination did not terminate")
 
@@ -354,7 +355,7 @@ def automation(pull):
 def candidate_prs(api, repo, head_ref):
     """Separate duplicate-write check; no file/overlap coverage required."""
     path = f"repos/{repo}/pulls?state=open"
-    if not isinstance(api, ForgejoAPI):
+    if not providers.for_client(api).branch_refs:
         path += "&head=" + quote(repo.split("/")[0] + ":" + head_ref, safe="")
     rows = pages(api, path)
     found = []
@@ -431,7 +432,7 @@ def git(checkout, *args):
 def verify_origin(checkout, repo, api):
     """A mapped owner move still needs the forge's same-ID redirect proof."""
     parsed = parse_remote(git(checkout, "remote", "get-url", "origin"))
-    if isinstance(api, ForgejoAPI):
+    if providers.for_client(api).job_token:
         # Lifecycle clients use the canonical API host, while SSH checkouts can
         # use a declared alias. Reuse the same validated identity set here.
         if (parsed is None or parsed[0].lower() not in api.origin_hosts
@@ -591,18 +592,18 @@ def candidate(checkout, repo, base, api):
         raise Refused("candidate cannot be the base branch")
     require_clean_source(checkout)
     head = git(checkout, "rev-parse", "HEAD")
-    forgejo = isinstance(api, ForgejoAPI)
+    branches = providers.for_client(api).branch_refs
 
     def branch_head(ref):
         # GitHub's commits endpoint can reject encoded slashes in branch names.
         # Resolve the branch itself, preserving its path below heads/.
-        endpoint = "branches" if forgejo else "git/ref/heads"
-        encoded = quote(ref, safe="" if forgejo else "/")
+        endpoint = "branches" if branches else "git/ref/heads"
+        encoded = quote(ref, safe="" if branches else "/")
         try:
             row = api(f"repos/{repo}/{endpoint}/{encoded}")
         except GitHubError as error:
-            if error.status == 404 or (not forgejo and error.status == 422):
-                if not forgejo:
+            if error.status == 404 or (not branches and error.status == 422):
+                if not branches:
                     # A just-pushed ref can reach Git before the API. Exact Git
                     # read-back proves publication without retrying a write.
                     expected = f"refs/heads/{ref}"
@@ -614,7 +615,7 @@ def candidate(checkout, repo, base, api):
                         raise Refused("publication remote SHA unverified") from error
                 raise MissingBranch(ref) from error
             raise
-        return ((row.get("commit") or {}).get("id") if forgejo
+        return ((row.get("commit") or {}).get("id") if branches
                 else (row.get("object") or {}).get("sha"))
 
     remote_head = branch_head(head_ref)
@@ -714,7 +715,7 @@ def _created_matches(result, repo, candidate, api=None):
             and result["head"].get("sha") == candidate["head"]
             and result["base"].get("sha") == candidate["base"]
             and type(result.get("number")) is int and result["number"] > 0
-            and result.get("html_url") == (f"{api.base}/{repo}/pulls/{result['number']}" if isinstance(api, ForgejoAPI)
+            and result.get("html_url") == (f"{api.base}/{repo}/pulls/{result['number']}" if providers.for_client(api).bound_links
                                                else f"https://github.com/{repo}/pull/{result['number']}"))
 
 
@@ -723,7 +724,7 @@ def _read_back_created(api, repo, candidate, checkout=None):
     None. Any read-back failure or ambiguity is None: the caller stays UNKNOWN."""
     try:
         numbers = candidate_prs(api, repo, candidate["head_ref"])
-        if isinstance(api, ForgejoAPI):
+        if providers.for_client(api).bound_links:
             matches = []
             for number in numbers:
                 detail = api(f"repos/{repo}/pulls/{number}")
@@ -746,7 +747,7 @@ def _read_back_created(api, repo, candidate, checkout=None):
             return None
         detail = api(f"repos/{repo}/pulls/{numbers[0]}")
     except (Refused, OSError, subprocess.SubprocessError):
-        if isinstance(api, ForgejoAPI) and checkout is not None:
+        if providers.for_client(api).bound_links and checkout is not None:
             # A gateway can lose both the POST reply and API reads while git
             # still serves the committed pull ref. Never replay that create.
             try:
@@ -795,7 +796,7 @@ def record_overlap(api, repo, number, review, *, item_exists):
             if label is None:
                 warnings.append("Overlap label absent; skipped (no label created).")
             else:
-                value = label["id"] if isinstance(api, ForgejoAPI) else "overlap"
+                value = label["id"] if providers.for_client(api).numeric_labels else "overlap"
                 api(f"repos/{repo}/issues/{number}/labels", {"labels": [value]})
         except Exception as error:
             warnings.append("Overlap label not applied: " + str(error))
@@ -833,9 +834,9 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
         origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
         if origin is None:
             raise Refused("candidate origin forge is unverified")
-        api = github if origin[0] in ("github.com", "www.github.com") else ForgejoAPI(origin[0])
+        api = providers.origin_client(origin[0])
     patch_api = patch_api or (lambda path, value: api(path, value, method="PATCH"))
-    if isinstance(api, ForgejoAPI):
+    if providers.for_client(api).bound_links:
         try:
             if pr_lineage.declarations(body):
                 raise Refused("predecessor retirement is not supported by this forge adapter")
@@ -845,7 +846,7 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
         raise Refused("repository must be owner/name")
     repository_id = canonical_identity(api, repo)
     from . import publication_text
-    forge = "forgejo" if isinstance(api, ForgejoAPI) else "github"
+    forge = providers.for_client(api).name
     try:
         public = publication_text.public_target(api, repo, forge=forge)
     except publication_text.Refused as error:
@@ -970,7 +971,7 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     # No forge opens a pull request with a label in one call. A held one opens as
     # a draft, which nothing can merge, and stays one.
     opens_draft = draft or hold
-    if isinstance(api, ForgejoAPI) and opens_draft and not title.startswith("WIP:"):
+    if providers.for_client(api).title_drafts and opens_draft and not title.startswith("WIP:"):
         title = "WIP: " + title
     progress.update(sent=True, hold=hold)
     try:
@@ -978,7 +979,7 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
                                             "head": first_candidate["head_ref"],
                                             "base": base, "draft": opens_draft})
     except (Refused, OSError, subprocess.SubprocessError) as error:
-        if not isinstance(api, ForgejoAPI) and isinstance(error, GitHubError) and error.status is not None \
+        if not providers.for_client(api).bound_links and isinstance(error, GitHubError) and error.status is not None \
                 and 400 <= error.status < 500 and error.status not in (408, 429):
             # GitHub rejected the request itself (validation, permission): nothing
             # was created, and the call/status/stderr say why.
@@ -992,7 +993,7 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
                                 "verified PR for this head; inspect remote PR before "
                                 "retrying") from error
     else:
-        if isinstance(api, ForgejoAPI) or not _created_matches(result, repo, first_candidate, api):
+        if providers.for_client(api).bound_links or not _created_matches(result, repo, first_candidate, api):
             # A committed create can have an unusable response. Bind success
             # and its publication receipt to remote evidence even after a 201.
             result = _read_back_created(api, repo, first_candidate, checkout)
@@ -1030,7 +1031,7 @@ def created_node(api, repo, result):
     node = result.get("node_id")
     if isinstance(node, str) and node:
         return node
-    if isinstance(api, ForgejoAPI):
+    if providers.for_client(api).synthetic_node:
         from .gate_verdict import forgejo_pr_node
         return forgejo_pr_node(repo, result["number"])
     return None

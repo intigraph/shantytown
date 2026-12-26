@@ -1,6 +1,7 @@
 """Run the manual dispatcher for one frozen, protected deployment request."""
 from __future__ import annotations
 
+from . import publication_providers as providers
 from pathlib import Path
 import re
 import subprocess
@@ -25,7 +26,7 @@ def validate_scope(req):
 
 
 def require_merged(req, api, *, queued=False):
-    if req.forge != "forgejo":
+    if not ((provider := providers.lookup(req.forge)) and provider.apply):
         raise eph.Refused("the apply dispatcher requires Forgejo")
     try:
         branch = api(f"repos/{req.repo}/branches/main")

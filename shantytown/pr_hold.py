@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 
 from . import ephemeral as eph
+from . import publication_providers as providers
 
 LABEL = "hold"
 #: Patterns with the rules of .gitignore, one per line. A repository without
@@ -113,7 +114,7 @@ def labelled(info):
 
 
 def _label_value(api, repo, forge):
-    if forge != "forgejo":
+    if not providers.provider_for(forge).numeric_labels:
         return LABEL
     # Forgejo adds a label by id, so the repository must already define it.
     from .pr_preflight import pages
@@ -192,7 +193,7 @@ def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_o
         return {"set": _state(api, repo, number)[0], "reason": _why(error)}
     held = {}
     comment = prepare(details, interval)
-    if forge == "github":
+    if providers.provider_for(forge).queue:
         try:
             from .pr_auto_merge import disarm
             head = (api(f"repos/{repo}/pulls/{number}").get("head") or {}).get("sha")

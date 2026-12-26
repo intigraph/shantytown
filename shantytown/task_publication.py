@@ -1,4 +1,5 @@
 """Explicit publication by a live task job; no non-fast-forward updates or test bypasses."""
+from . import publication_providers as providers
 import json
 import os
 import re
@@ -271,7 +272,7 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     except pr_preflight.Refused as exc:
         raise eph.Refused(str(exc)) from None
     origin = parse_remote(read('remote', 'get-url', 'origin'))
-    if not origin or (origin[0].lower() not in ('github.com', 'www.github.com')) != (rec.get('forge', 'github') == 'forgejo') or '/'.join(origin[1:]).lower() != repo.lower():
+    if not origin or providers.from_host(origin[0]).name != rec.get('forge', 'github') or '/'.join(origin[1:]).lower() != repo.lower():
         raise eph.Refused('publication origin does not match this task job\'s forge repository')
 
     def advanced_by_own_publish(current):
@@ -369,7 +370,7 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
             outcome.update(pr=pr, hold={"set": False, "reason": "publication failed", **comment})
     try:
         # A merge armed before the label does not read labels again: withdraw it too.
-        if forge == "github" and (head != tip or held):
+        if providers.provider_for(forge).queue and (head != tip or held):
             from .pr_auto_merge import disarm
             state, _ = disarm(repo, pr, tip, gh=gh, run=run,
                               reason="publication moves the reviewed head")

@@ -14,7 +14,7 @@ import hashlib
 import json
 import re
 
-from . import pr_events as pe
+from . import pr_events as pe, publication_providers as providers
 from .ask_visibility import is_ask
 from .files import FilesTracker
 from .sd import SdTracker
@@ -58,7 +58,7 @@ def pending(root, heads) -> list[dict]:
 def names(text, rec) -> bool:
     """Whether an ask written by hand is about this exact PR head."""
     forge, repo, pr, head = identity(rec)
-    other = r"(?<!github\.com/)" if forge != "github" else ""
+    other = providers.provider_for(forge).not_foreign
     subject = re.search(r"(?<![\w.-])" + other + re.escape(repo) + r"(?:/pulls?/|\s*#)" + str(pr) + r"(?!\d)",
                         text, re.IGNORECASE)
     return bool(subject) and any(head.startswith(sha) for sha in re.findall(

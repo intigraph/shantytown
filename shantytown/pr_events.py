@@ -16,6 +16,7 @@ on this host.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 import fcntl
 import hashlib
 import json
@@ -150,7 +151,7 @@ def ledger_item(ev: dict, records: list[dict]) -> str | None:
                     and rec.get("pr") not in (None, "None") and int(rec["pr"]) == int(ev["pr"]))
         except (TypeError, ValueError):
             same = False
-        if not same and forge == "github":
+        if not same and providers.provider_for(forge).result_urls:
             result = rec.get("result")
             same = bool(result) and bool(url.search(json.dumps(result)))
         if not same:
@@ -294,7 +295,10 @@ def is_main_red(ev: dict) -> bool:
 
 
 def scope(ev: dict) -> tuple:
-    return (ev["repo"], "branch", ev["branch"]) if is_main_red(ev) else (("forgejo", ev["repo"], ev["pr"]) if ev.get("forge") == "forgejo" else (ev["repo"], ev["pr"]))
+    if is_main_red(ev):
+        return ev["repo"], "branch", ev["branch"]
+    provider = providers.for_record(ev)
+    return (provider.name, ev["repo"], ev["pr"]) if provider.namespaced_events else (ev["repo"], ev["pr"])
 
 
 def main_red_wire(ev: dict) -> dict:
@@ -555,7 +559,7 @@ def parse(line: str) -> dict:
         from . import stale_draft
         return stale_draft.parse(ev)
     forge = ev.get("forge", "github")
-    if forge not in ("github", "forgejo"):
+    if forge not in providers.SUPPORTED:
         raise ValueError("unknown forge")
     repo, pr, head, job = ev.get("repo"), ev.get("pr"), ev.get("head"), ev.get("job")
     if not isinstance(repo, str) or not _REPO.fullmatch(repo):
@@ -571,7 +575,7 @@ def parse(line: str) -> dict:
         raise ValueError(f"reason {reason!r} is not one of {'|'.join(REASONS)}")
     if reason not in JOB_REASONS[job]:
         raise ValueError(f"reason {reason} never recruits a {job} job")
-    if reason == "ci-green" and forge != "forgejo":
+    if reason == "ci-green" and not providers.provider_for(forge).green_landing:
         # GitHub merges still need an approval: green alone is not admission there.
         raise ValueError("reason ci-green merges only a Forgejo PR")
     item = ev.get("item")
@@ -588,19 +592,20 @@ def parse(line: str) -> dict:
             or any(not isinstance(x, str) or not x or len(x) > 512
                    or any(ord(c) < 32 for c in x) for x in failing)):
         raise ValueError(f"{job} failing checks are invalid")
+    provider = providers.provider_for(forge)
     queue = is_queue_failure(ev)
     if queue:
-        if forge != "github" or (job, reason) != ("task", "ci-red"):
+        if not provider.queue or (job, reason) != ("task", "ci-red"):
             raise ValueError("queue_run belongs only to a GitHub ci-red task")
         queue_failure_check({"head": head, "queue_run": ev[QUEUE_RUN], "failing": failing or []},
                             repo, head)
     by_checks = failing is not None and job == "triage"
     base_id = (triage_id(repo, pr, head, failing) if by_checks
                else event_id(repo, pr, head, job))
-    prefixed = forge == "forgejo" and not by_checks
+    prefixed = provider.namespaced_events and not by_checks
     want = base_id
     if prefixed:
-        want = event_id(f"forgejo:{repo}", pr, head, job)
+        want = event_id(provider.event_repo(repo), pr, head, job)
     if eid != want:
         # A mismatched id would let one line defeat idempotency for another.
         if prefixed:
@@ -608,10 +613,10 @@ def parse(line: str) -> dict:
         raise ValueError("event_id is not sha256(repo|pr|head|job)")
     out = {"event_id": eid, "repo": repo, "pr": pr, "head": head, "job": job,
            "item": item, "reason": reason, "observed_at": ev.get("observed_at")}
-    if forge == "forgejo":
+    if provider.namespaced_events:
         out["forge"] = forge
         # Keep the pre-prefix ledger key so upgrades cannot repeat a settled landing.
-        out["event_id"] = hashlib.sha256(("forgejo\n" + base_id).encode()).hexdigest()
+        out["event_id"] = hashlib.sha256((provider.name + "\n" + base_id).encode()).hexdigest()
     if failing is not None:
         out["failing"] = sorted(set(failing))
     if queue:
@@ -1170,10 +1175,11 @@ def landing_repairs(settled, heads):
     """Replay confirmed merge refusals through the normal per-head triage ledger."""
     repairs = {}
     for rec in settled.values():
-        if (rec.get("forge") != "forgejo" or rec.get("outcome") != LANDING_REFUSED
+        provider = providers.lookup(rec.get("forge"))
+        if (not provider or not provider.native_landing or rec.get("outcome") != LANDING_REFUSED
                 or not rec.get("triage") or heads.get(scope(rec)) != rec["head"]):
             continue
-        eid = event_id("forgejo:" + rec["repo"], rec["pr"], rec["head"], "triage")
+        eid = event_id(provider.event_repo(rec["repo"]), rec["pr"], rec["head"], "triage")
         repairs[scope(rec), rec["head"]] = parse(json.dumps(dict(
             rec, job="triage", reason="pr-blocked", event_id=eid)))
     return repairs

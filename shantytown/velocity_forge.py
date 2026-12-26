@@ -76,6 +76,8 @@ class Provider:
     short_page_ends = False
     pulls_filter = ""
     pull_path = "pulls"
+    # (host, path prefix) of pull request API links, when they differ from web links.
+    api_link: tuple[str, str] | None = None
 
     def __init__(self, host: str, hosts: Iterable[str], get: Callable, budget: Budget):
         self.host, self.hosts = host, frozenset(h.lower() for h in hosts)
@@ -139,8 +141,8 @@ class Provider:
             link = row["pull_request_url"]
             url = urlsplit(link if isinstance(link, str) else "")
             hosts, root = self.hosts, ""
-            if self.forge == "github":
-                hosts, root = {"api.github.com"}, "/repos"
+            if self.api_link:
+                hosts, root = {self.api_link[0]}, self.api_link[1]
             expected = f"{root}/{repo}/pulls/{match[1]}"
             if url.hostname not in hosts or url.path.lower() != expected.lower():
                 raise Unknown(f"{self.host}/{repo}: pull request URL mismatch")
@@ -214,6 +216,7 @@ class Provider:
 
 class GitHub(Provider):
     forge = "github"
+    api_link = ("api.github.com", "/repos")
     pull_path = "pull"
     short_page_ends = True
 

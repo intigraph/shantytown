@@ -1,4 +1,5 @@
 """Draft publication and durable recovery for source task jobs."""
+from . import publication_providers as providers
 import re
 from contextlib import nullcontext
 from pathlib import Path
@@ -121,7 +122,7 @@ def _draft_prefix(title):
 
 def _is_draft(info, forge):
     """Whether the PR is a draft. On Forgejo the title prefix IS the draft flag."""
-    return bool(info.get('draft')) or (forge == 'forgejo' and bool(_draft_prefix(info.get('title'))))
+    return bool(info.get('draft')) or (providers.provider_for(forge).title_drafts and bool(_draft_prefix(info.get('title'))))
 
 
 def _parked(info, forge):
@@ -152,7 +153,7 @@ def _draft_title(info, forge, title):
     A Forgejo instance may configure markers other than WIP:/[WIP]. Writing the
     bare title over such a marker un-drafted the PR before any read-back could
     refuse, so a marker this code cannot reproduce keeps the existing title."""
-    if forge != 'forgejo':
+    if not providers.provider_for(forge).title_drafts:
         return title
     prefix = _draft_prefix(info.get('title'))
     return prefix + title if prefix else None
@@ -524,7 +525,7 @@ def finalize(rec, receipt, title, body, *, api):
     if info.get('title') != title:
         patch['title'] = title
     api(path, patch, method='PATCH')
-    if forge != 'forgejo' and info.get('draft') and not parked:
+    if not providers.provider_for(forge).title_drafts and info.get('draft') and not parked:
         node = info.get('node_id')
         if not isinstance(node, str) or not node:
             raise eph.Refused('PR node identity missing; draft state unchanged')

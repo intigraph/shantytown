@@ -15,6 +15,7 @@ brakes; there is no override.
 """
 from __future__ import annotations
 
+from . import publication_providers as providers
 import json
 import re
 import time
@@ -436,10 +437,10 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
                 kind = forge_of(repo)
             except Exception:  # noqa: BLE001 — an unresolved forge is UNKNOWN
                 kind = None
-            if kind not in ("github", "forgejo"):
+            if kind not in providers.SUPPORTED:
                 heads[repo] = None
                 continue
-            if kind == "forgejo":
+            if providers.provider_for(kind).job_token:
                 forgejo.add(repo)
         if repo in forgejo and not forge_token:
             continue
@@ -525,7 +526,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
                 refused.update(eph.BALANCE_HARNESSES)
                 continue
             req = eph.Request(job="task", item=pick["item"], repo=pick["repo"], harness=harness,
-                              forge="forgejo" if pick["repo"] in forgejo else "github")
+                              forge=providers.for_repo(pick["repo"], forgejo).name)
             ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
                                     requester=REQUESTER, now=now)
             ticket["auto_harness"] = True
@@ -747,7 +748,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
             return None, "governor or harness cap refused " + ", ".join(eph.BALANCE_HARNESSES)
         if not bound:
             req = eph.Request(job="task", item=ev["item"], repo=repo, harness=harness,
-                              forge="forgejo" if repo in forgejo else "github")
+                              forge=providers.for_repo(repo, forgejo).name)
         ticket = eph.ticket_for(req, harness=harness, priority=level,
                                 requester=REQUESTER, now=now)
         ticket["rank"] = row.get("rank")
