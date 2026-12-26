@@ -21,6 +21,7 @@ from test_launch_survival import quiet  # noqa: F401
 
 HEAD = "a" * 40
 BRIEF = "- fix the parser; it's urgent"
+SPAWN_API = cli._spawn_api          # the `pull` fixture puts its own in place
 
 
 @pytest.fixture
@@ -213,6 +214,80 @@ def test_a_resumed_pull_request_nobody_could_read_is_queued_and_then_kept(pull, 
     assert _st(pull.root, "--drain") == cli.OK
     (job,) = eph.live(pull.root)
     assert (job["pr"], job["resumed_from"]) == (41, "eph-task-prior-1")
+
+
+@pytest.fixture
+def slow(pull, monkeypatch):
+    """Pull requests 41 and 42 behind the real reader. While `slow.down`, every
+    read runs into the time limit of `gh api`, the first one (which repository
+    is this?) included: a fixture that failed that one with RuntimeError hid
+    that a timeout there never reached the handling of the pull request read."""
+    pull.down, pull.reads = True, []
+
+    def gh(path, *_a):
+        pull.reads.append(path)
+        if pull.down:
+            raise subprocess.TimeoutExpired(["gh", "api", path], 60)
+        if path == "repos/o/n":
+            return {"full_name": "o/n", "default_branch": "main"}
+        for number in (41, 42):
+            if path == f"repos/o/n/pulls/{number}":
+                return dict(pull.info, number=number,
+                            head=dict(pull.info["head"], ref=f"wt/x{number}"))
+            if path.startswith((f"repos/o/n/pulls/{number}/", f"repos/o/n/issues/{number}/")):
+                return []
+        raise RuntimeError("offline fixture")
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    monkeypatch.setattr(cli, "_spawn_api", SPAWN_API)
+    return pull
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired(["gh", "api"], 60),
+                                   subprocess.SubprocessError("no answer")])
+def test_a_slow_forge_leaves_the_repository_as_it_was_given(monkeypatch, capsys, error):
+    def gh(*_a):
+        raise error
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    assert cli._spawn_canonical_repo("o/n") == "o/n"
+    assert "could not confirm --repo o/n" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extra", [(), ("--dry-run",)])
+def test_a_request_while_the_forge_times_out_is_queued_without_a_traceback(slow, capsys, extra):
+    assert _task(slow.root, "it-1", "--pr", "41", *extra) == cli.OK
+    said = capsys.readouterr()
+    assert slow.reads[0] == "repos/o/n" and "could not confirm --repo o/n" in said.err
+    assert "the launch checks the pull request again" in said.err and "Traceback" not in said.err
+    assert [t["pr"] for t in eph.tickets(slow.root)] == ([] if extra else [41])
+
+
+def test_two_tickets_outlast_a_forge_that_times_out_again_and_again(slow, capsys):
+    (slow.root / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 2\nunattended = false\nrequire_verified_identity = true\n"
+        "recruit = false\n")
+    asked = [_queue(slow.root, "it-1", pr=41), _queue(slow.root, "it-2", pr=42)]
+    _resume(slow.root)
+    slow.kicks.clear()
+    for _ in range(4):               # the second crash in a row used to drop a ticket
+        slow.reads.clear()
+        assert _st(slow.root, "--drain") == cli.OK
+        assert {"repos/o/n", "repos/o/n/pulls/41", "repos/o/n/pulls/42"} <= set(slow.reads)
+        kept = {t["id"]: t for t in eph.tickets(slow.root)}
+        assert ({(t["id"], t["enqueued_at"]) for t in kept.values()}
+                == {(t["id"], t["enqueued_at"]) for t in asked})
+        for t in kept.values():
+            assert "binding refused" in t["held"] and eph.on_hold(t, time.time())
+            assert t.get("recoveries", 0) == 0
+        assert slow.launched == [] and eph.live(slow.root) == [] and slow.kicks == []
+        # Inside the interval a drain reads nothing about them.
+        slow.reads.clear()
+        assert _st(slow.root, "--drain") == cli.OK and slow.reads == []
+        _due(slow.root)
+    assert eph.dropped(slow.root, time.time()) == [] and slow.notices == []
+    slow.down = False
+    assert _st(slow.root, "--drain") == cli.OK
+    assert {(j["item"], j["pr"]) for j in eph.live(slow.root)} == {("it-1", 41), ("it-2", 42)}
+    assert eph.tickets(slow.root) == [] and "Traceback" not in capsys.readouterr().err
 
 
 def test_an_approved_head_in_conflict_still_gets_its_job(pull, monkeypatch):

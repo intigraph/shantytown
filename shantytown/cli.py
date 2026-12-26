@@ -4592,9 +4592,12 @@ def _spawn_canonical_repo(repo: str) -> str:
     unreachable forge keeps the given slug and says so: it must not block
     every spawn, and the PR step still refuses loudly on a mismatch.
     """
+    import subprocess
     try:
         name = (_gh_json(f"repos/{repo}") or {}).get("full_name") or ""
-    except (RuntimeError, ValueError, OSError) as e:
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
+        # The time limit of `gh api` too: it is no OSError, so a slow forge ended a
+        # request in a traceback and, as a crash of st, cost a waiting ticket its place.
         print(f"  note: could not confirm --repo {repo} is canonical ({e}); using it as given",
               file=sys.stderr)
         return repo
