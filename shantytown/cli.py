@@ -12762,7 +12762,7 @@ def _record_job_scope(a, card, panes, session) -> None:
     """Name the job's own scope in its ledger while only the pane is in it.
 
     Teardown stops what the job left running there. A miss never refuses a
-    launch: that job's leftovers are then not touched, and its record says why."""
+    launch. Its record explains why cleanup needs the job environment marks."""
     from . import ephemeral as eph, job_scope
     if not eph.is_ephemeral_name(card.name) or sys.platform == "darwin":
         return
