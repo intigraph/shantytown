@@ -1111,6 +1111,8 @@ class Dispatcher:
                 "Native dependency deferral requires resume_when: closed:<blocker-id>; "
                 f"a date is not a dependency. Use sd dep add {item_id} <blocker-id> "
                 "--done-when closed")
+        if native_bead and until:
+            raise DeferRefused("Native dependencies resume on blocker closure, so omit --until.")
         if active is None or not active.testable() or (
                 active.kind == "date" and parse_stamp(active.arg) is None):
             raise DeferRefused("resume_when must name a testable closed:<id>, date:<ISO date>, event:<binding>, release:<owner>/<repo>@<tag> installed:<tool><op><version> or installed:quipu@<full40hexSHA> / cold-launch:<agent>@<UTC>")
