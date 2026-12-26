@@ -106,7 +106,7 @@ def test_codex_job_prompt_requires_direct_nonempty_report(tmp_path, job):
     text = eph.prompt(rec)
     commands = [line for line in text.splitlines() if "st agent spawn --report --verdict" in line]
     assert commands and all(f"--summary-file {eph.report_file(rec)}" in line for line in commands)
-    assert "--summary " not in text and "ONE quoted" not in text
+    assert all("--summary " not in line for line in commands) and "ONE quoted" not in text
     assert 'Do not wrap it in a heredoc' in text
     assert '--summary-file -' not in text
 

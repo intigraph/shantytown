@@ -417,7 +417,7 @@ def verify_slot(spec, record=None):
     try:
         identity = json.loads(prompt.split(marker, 1)[1])
         episode(identity)
-        if (not bound_triage(request) or prompt != frozen_prompt(identity)
+        if (not bound_triage(request) or prompt != frozen_prompt(identity, spec.get("harness"))
                 or not isinstance(request['request_id'], str)
                 or request['item'] != identity['item']
                 or any(request.get(k) is not None for k in ('repo', 'pr', 'head', 'checkout'))

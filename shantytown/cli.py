@@ -6854,6 +6854,8 @@ def _spawn_report_end(a, name, verdict, summary, *, retry_safe=False, **kw):
         except (OSError, ValueError, eph.Refused):
             current = None
         if not current or "result" not in current or current["result"] is not None:
+            if isinstance(error, OSError):
+                raise eph.Refused(str(error)) from error
             raise
         raise eph.Refused(
             f"cannot store report ({errno.errorcode[cause.errno]}). "
@@ -9323,7 +9325,7 @@ def _spawn_prompt_text(rec):
     from . import investigate_alert
     if investigate_alert.alert_ticket(rec):
         from .alert_triage_job import frozen_prompt
-        return frozen_prompt(investigate_alert.job_identity(rec))
+        return frozen_prompt(investigate_alert.job_identity(rec), rec.get("harness"))
     from . import pr_events as pe
     if not rec.get("external_thread"):
         return _spawn_main_red_prompt(rec)

@@ -91,9 +91,14 @@ def alert_input(value):
     return value
 
 
-def frozen_prompt(alert):
+def frozen_prompt(alert, harness=None):
     alert_input(alert)
-    return (CONTRACT + "\nRead the alert runbook and measure the condition. "
+    contract = CONTRACT
+    if harness == "codex":
+        contract = contract.replace("Use `st agent spawn --report --verdict done --summary-file -`",
+            "Write the summary to report.txt and run ONE plain command: "
+            "`st agent spawn --report --verdict done --summary-file report.txt`")
+    return (contract + "\nRead the alert runbook and measure the condition. "
             "Report the measurements with the cause.\nFROZEN ALERT INPUT:\n"
             + encoded(alert).decode())
 
@@ -127,7 +132,7 @@ def compile_bindings(identity, launch, source):
             or argv[-1] != PROMPT_MARKER or argv.count(PROMPT_MARKER) != 1
             or any(not isinstance(arg, str) or PROMPT_MARKER in arg for arg in argv[:-1])):
         raise IdentityError('one exact final argv prompt marker required')
-    prompt = frozen_prompt(alert)
+    prompt = frozen_prompt(alert, launch["harness"])
     extra = dict(launch, argv=[*argv[:-1], prompt])
     validate_manifest(dict(identity, **extra), principal)
     try:

@@ -9268,7 +9268,7 @@ def test_report_readonly_ledger(codex_report, monkeypatch, capsys, stage, code):
 
 def test_codex_report_only_own_plain_file(codex_report):
     root, rec, path = codex_report
-    secret = root / "other"
+    secret = path.with_name("other")
     secret.write_text("private")
     args = ("--report", "--verdict", "done", "--summary-file")
     assert _st(root, *args, str(secret)) == cli.REFUSED
