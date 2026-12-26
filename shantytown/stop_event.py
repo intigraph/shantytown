@@ -55,7 +55,7 @@ from . import triage
 from . import workflow
 from .answer import CouldNotLook, PartialAnswer
 from .deployment import deployment_default, resolve_root
-from .events import FilesEvents, StopEvent
+from .events import FilesEvents, StopEvent, warn_delivery
 from .inbox import is_deploy_operation, is_anchor, is_decision, is_board_message, is_unfeedable
 from .ask_visibility import is_ask
 from .files import FilesRegistry, FilesTracker, plate as files_plate
@@ -1455,8 +1455,17 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     if not claimed:
         return 0
     if {e.id for e in claimed} != prepared_ids:
-        payload = json.dumps({"decision": "block", "reason": _compose_reason(
-            claimed, verdicts, now, current_items=current_items, pool=pool)})
+        try:
+            reason = _compose_reason(claimed, verdicts, now,
+                                     current_items=current_items, pool=pool)
+        except Exception as exc:  # noqa: BLE001
+            # These receipts are already committed. Preserve the claimed
+            # results without replaying another reader's share of the batch.
+            warn_delivery(f"stop_event: partial batch render failed ({type(exc).__name__})")
+            reason = "\n".join(
+                f"{e.id} {e.frm} {e.reason or 'stop'} {e.item or '?'} {e.detail or ''}"
+                for e in claimed)
+        payload = json.dumps({"decision": "block", "reason": reason})
     # Deliver to the MODEL via the block protocol. reason, never systemMessage.
     print(payload, flush=True)
     return 0

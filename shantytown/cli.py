@@ -11432,7 +11432,9 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
     from . import ephemeral as eph
     from .recruit import REQUESTER as pool_requester
     to = ticket["requester"]
-    if to == pool_requester and started:
+    cfg, _err = config.load_or_default(Path(a.root))
+    paused = cfg.ephemeral.paused_agents
+    if started and (to == pool_requester or not cfg.ephemeral.legacy_job_wakes or to in paused):
         return
     if not eph.claim_queue_notice(a.root, ticket["id"]):
         return
@@ -11446,14 +11448,14 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         except Exception as error:  # noqa: BLE001 — --list still shows the failure
             print(f"  queue: {ticket['id']}: item comment not written ({type(error).__name__})",
                   file=sys.stderr)
-    if to == pool_requester:
-        # Nobody answers to "pool": its drops reach the administrator.
-        cfg, _err = config.load_or_default(Path(a.root))
-        to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+    cards, _up, wake = _spawn_result_route(a, _panes(a))
+    if to == pool_requester or to in paused:
+        # A pool ticket has no human requester. A paused requester cannot
+        # respond until another turn, so its lead handles the failure.
+        to = eph.failure_recipient(to, cards, None) if to in paused else None
         if not to:
-            return
-    _cards, _up, wake = _spawn_result_route(a, _panes(a))
-    if wake is not None and to != "operator":
+            to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+    if wake is not None and to and to != "operator" and to not in paused:
         wake(to, f"[st spawn queue] {message}")
 
 
