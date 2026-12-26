@@ -4,6 +4,7 @@ must reach those settings too. Each check here is shown saying no: a staged
 copy that lacks any one deny is MISSING, and one that cannot be read is
 UNKNOWN, never OK."""
 import json
+from textwrap import indent
 
 import pytest
 
@@ -134,3 +135,19 @@ def test_a_hash_inside_a_string_is_not_a_comment(tmp_path):
 def test_a_codex_file_with_an_unterminated_string_is_unknown(tmp_path):
     text = 'x = "\n' + urd.emit("codex")
     assert urd.check("codex", _staged(tmp_path, "codex", text))[0] == urd.UNKNOWN
+
+
+def test_codex_stray_parentheses(tmp_path):
+    text = urd.emit("codex") + "((((\n"
+    assert urd.check("codex", _staged(tmp_path, "codex", text))[0] == urd.UNKNOWN
+
+
+@pytest.mark.parametrize("header", ["def unused():", "if False:"], ids=["function", "conditional"])
+def test_codex_nested_rules(tmp_path, header):
+    text = header + "\n" + indent(urd.emit("codex"), "    ")
+    assert urd.check("codex", _staged(tmp_path, "codex", text)) == (urd.MISSING, urd.required("codex"))
+
+
+def test_codex_nonliteral_argument(tmp_path):
+    text = urd.emit("codex").replace("justification=", "justification=reason or ", 1)
+    assert urd.check("codex", _staged(tmp_path, "codex", text)) == (urd.MISSING, [urd.required("codex")[0]])

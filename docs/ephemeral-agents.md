@@ -95,14 +95,16 @@ in the harness itself, not in the brief:
   job's Codex rules file. `python -m shantytown.unattended_root_deny check
   --harness claude|codex PATH` checks a staged copy. It answers OK (exit 0)
   when every deny is there, MISSING (exit 1) with each absent one named, or
-  UNKNOWN (exit 2) when the file cannot be read or parsed. An unreadable copy
-  is never OK. In a Codex rules file, a rule behind a `#` comment or inside a
-  string literal is not in force, so it does not count as present. Run it as the job UID or as root: run as the controller, it
-  answers UNKNOWN, because the file is private to the job UID. Both commands
-  read the same lists that attended jobs get, so a deny added for attended
-  jobs is required for unattended ones too, and a test fails if the two lists
-  ever differ. That UID must still have no sudo at all: its sudoers is the
-  boundary, and these denies only slow a job down.
+  UNKNOWN (exit 2) when the file cannot be read or parsed.
+  For Codex, the check uses Python’s syntax parser and counts only top-level
+  `prefix_rule` calls with literal keyword arguments. Comments, strings and
+  nested calls do not count. This checks the staged rules without executing
+  them or validating the full Starlark language. Run the check as the job
+  UID or as root. The controller gets UNKNOWN because the file is private
+  to the job UID. Both commands read the same lists that attended jobs
+  get, so a deny added for attended jobs is required for unattended ones
+  too. A test fails if the lists ever differ. The job UID must have no
+  sudo access. Its sudoers policy is the boundary.
 
 **These deny rules are a seat belt, not a wall.** A pattern cannot see every
 spelling of a command: `bash -c` with a string built at run time, a script

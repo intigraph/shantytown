@@ -25,8 +25,8 @@ must have no sudo at all, and nothing here checks that.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -56,45 +56,28 @@ def emit(harness: str) -> str:
     return "\n".join(lines + [eph._codex_forbid(p) for p in required("codex")]) + "\n"
 
 
-# A forbidden prefix rule as st writes it. Only rules that forbid count: an
-# allow rule with the same pattern is the opposite of a deny.
-_CODEX_RULE = re.compile(r'prefix_rule\(pattern=(\[[^\]]*\]),\s*decision="forbidden"')
-_STRING_OPEN = re.compile(r"""[rRbB]{0,2}('{3}|"{3}|'|")""")
-
-
-def _codex_code(text: str) -> tuple[str, list]:
-    """The rules file with every # comment blanked out, and the spans of its
-    string literals. Matched as raw text, a staged copy with each forbid
-    commented out read as all present, so the check said OK with no deny in
-    force; text inside a string literal is no rule either."""
-    out, strings, i, n = [], [], 0, len(text)
-    while i < n:
-        c = text[i]
-        if c == "#":
-            end = text.find("\n", i)
-            end = n if end < 0 else end
-            out.append(" " * (end - i))
-            i = end
+def _codex_forbids(text: str) -> list:
+    """Inspect direct module statements only. Walking the whole tree would
+    count rules in uncalled functions and unreachable branches."""
+    patterns = []
+    for stmt in ast.parse(text).body:
+        if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
             continue
-        m = _STRING_OPEN.match(text, i) if c in "'\"rRbB" else None
-        if m and (c in "'\"" or not (i and (text[i - 1].isalnum() or text[i - 1] == "_"))):
-            quote, j = m.group(1), m.end()
-            while j < n and not text.startswith(quote, j):
-                if text[j] == "\\":
-                    j += 1
-                elif len(quote) == 1 and text[j] == "\n":
-                    raise ValueError(f"unterminated string at offset {i}")
-                j += 1
-            if j >= n:
-                raise ValueError(f"unterminated string at offset {i}")
-            j += len(quote)
-            strings.append((i, j))
-            out.append(text[i:j])
-            i = j
+        call = stmt.value
+        if not isinstance(call.func, ast.Name) or call.func.id != "prefix_rule":
             continue
-        out.append(c)
-        i += 1
-    return "".join(out), strings
+        # The emitted rules use named arguments. Positional arguments,
+        # unpacking and repeated names make the binding uncertain.
+        names = {kw.arg for kw in call.keywords}
+        if call.args or None in names or len(names) != len(call.keywords):
+            continue
+        try:
+            args = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+        except (ValueError, TypeError):
+            continue
+        if args.get("decision") == "forbidden" and "pattern" in args:
+            patterns.append(args["pattern"])
+    return patterns
 
 
 def _present(harness: str, text: str) -> list:
@@ -105,9 +88,7 @@ def _present(harness: str, text: str) -> list:
         if not isinstance(deny, list):
             raise ValueError("no permissions.deny list")
         return [d for d in deny if isinstance(d, str)]
-    code, strings = _codex_code(text)
-    return [json.loads(m.group(1)) for m in _CODEX_RULE.finditer(code)
-            if not any(start < m.start() < end for start, end in strings)]
+    return _codex_forbids(text)
 
 
 def check(harness: str, path) -> tuple[str, list]:
@@ -116,7 +97,7 @@ def check(harness: str, path) -> tuple[str, list]:
     want = required(harness)
     try:
         have = _present(harness, Path(path).read_text())
-    except (OSError, UnicodeDecodeError, ValueError) as error:
+    except (OSError, ValueError, SyntaxError, RecursionError, OverflowError, MemoryError) as error:
         return UNKNOWN, [f"{path}: {error}"]
     missing = [d for d in want if d not in have]
     return (MISSING if missing else OK), missing
