@@ -256,6 +256,9 @@ class Ephemeral:
     # Below disk_floor_gb + this margin, the job end and the reap sweep clear shared
     # tool caches that rebuild themselves (shantytown/tool_caches.py). 0 = off.
     tool_cache_margin_gb: int = 0
+    # Test workers one job may run, below its share of max(1, cores // max_agents)
+    # (shantytown/test_share.py). 0 = only the share; a larger value never raises it.
+    test_workers: int = 0
     # Temp-root globs (e.g. "mytool-test-*") of folders the cache pass may also remove.
     # Empty: st knows no other tool's data paths, so a deployment names its own.
     tool_cache_temp_globs: tuple = ()
@@ -1892,7 +1895,7 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "tool_cache_margin_gb",
+                   "disk_floor_gb", "disk_path", "tool_cache_margin_gb", "test_workers",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "cpu_weight", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "spawn_roles"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
@@ -1992,11 +1995,11 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         values['forge_review_token_ref'] = review_ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb", "tool_cache_margin_gb",
-                "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
+                "test_workers", "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
-                             "disk_floor_gb", "tool_cache_margin_gb", "cpu_weight",
+                             "disk_floor_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight",
                              "lifetime_minutes",
                              "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:

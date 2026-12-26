@@ -2396,6 +2396,7 @@ disk_path = ""              # absolute path to watch; "" = worktree storage root
 tool_cache_margin_gb = 0    # below disk_floor_gb + this, clear go/uv caches and old test temp; 0 = off
 tool_cache_temp_globs = []  # temp-root globs of other tools' test folders the pass may remove; [] = none
 tool_cache_allowed_roots = []  # absolute roots; a resolved cache path outside them is refused; [] = no limit
+test_workers = 0            # cap below each job's share of max(1, cores // max_agents) test workers; 0 = share only
 
 # Signed review verdicts (aegis-c01c.7). All empty = off.
 verdict_graph = ""          # registered Quipu graph IRI the records go into
@@ -3831,8 +3832,9 @@ default: complete suites have measured 1027 s and 1346 s with 8 workers on a
 shared laptop, so the old 900 s cut them at about 93%. A repository can declare
 its own limit as `timeout` (seconds) under `[tool.shantytown.validation]`, and
 `--timeout SECONDS` overrides both for one invocation. A job that runs a complete
-suite passes `-n 8` to pytest and keeps the default, or a `--timeout` at least
-twice its slowest measured run. The check command runs in its own process group;
+suite passes `-n auto` to pytest and keeps the default, or a `--timeout` at least
+twice its slowest measured run; `-n auto` takes the job's share of the host (see
+**Test workers and temp** below). The check command runs in its own process group;
 when the limit is reached the runner sends that whole group TERM, then KILL after
 five seconds, before the disposable checkout is removed, so no test process keeps
 running in a deleted folder. Any process the group still holds after a normal exit
@@ -3842,6 +3844,43 @@ from the cut run. Unsupported test runners retain
 their ordinary failure status. CI stays the judge; no CI or publication gate is
 waived. Apply any formatter fixes in the original
 worktree, commit and re-test. The live kit is never modified by this runner.
+
+**Test workers and temp.** Several jobs on one host each ran the whole suite with
+`pytest -n auto`, and xdist gave every one a worker per core: measured on a 10-core
+host with four jobs, the load average reached 129. At spawn st records the job's
+share, `max(1, cores // job slots)` (the pool size), and sets it as
+`PYTEST_XDIST_AUTO_NUM_WORKERS` in the job's environment, which `-n auto` reads.
+The job's start text names the number. `[ephemeral] test_workers` (default `0`) is a
+lower cap from the deployment; a larger value never raises the share. A host with one
+job slot and no `test_workers` gets nothing set. The validation step sets the same
+value from the job's record, lowered by a smaller value in the job's environment but
+never raised by a larger one, and caps an explicit `-n` above it through xdist's
+`--maxprocesses`. Its output names the command as the job gave it and every setting
+st added, and pytest prints a line when an explicit `-n` was cut.
+
+What this does not stop: the cap reads the job from `SHANTY_ROOT` and `SHANTY_AGENT`,
+so a job that unsets either, or runs pytest itself outside the validation step with an
+explicit `-n`, is not capped. It is a guard against the default and the habit, not a
+sandbox. Weighing jobs against each other for CPU is `[ephemeral] cpu_weight`.
+
+On macOS `/tmp` is a symlink to `/private/tmp`. st opens the real parent, so the job's
+temp dir and its `pytest` folder are made and removed there too; the `stj-*` folder and
+its `pytest` leaf are never followed through a symlink: a leaf replaced by one gives
+the launch no temp root, and teardown unlinks the link without deleting what it names.
+
+The same runs left gigabytes in `pytest-of-<user>` under the user's temp root, which no
+job owns. A job's pytest temp root is `PYTEST_DEBUG_TEMPROOT=<job temp dir>/pytest`: the
+private `/tmp/stj-<hash>` directory st already removes at every job's teardown. Each
+validation run makes its own `st-validation-*` folder there (outside a job, in the
+temp root) and removes it when it ends. Not under the worktree: there every test's
+`tmp_path` had the job's `.git` and `pyproject.toml` above it, so a nested pytest took
+the worktree as its rootdir, and a `git` command in an uninitialised `tmp_path` would
+reach the job's own repository. The temp root rather than `--basetemp`: pytest empties
+a `--basetemp` directory at the start of each run, so two runs in one job would delete
+each other's files, while under a temp root each run keeps its own numbered folder.
+This repository does not set `tmp_path_retention_policy = "failed"`: that removes each
+passing test's `tmp_path` at teardown, while tests that replace `os.scandir` still hold
+the patch, and those tests then fail.
 
 Repositories that need dependency preparation can declare a shell command in
 their committed `pyproject.toml`:

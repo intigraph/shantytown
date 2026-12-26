@@ -3729,7 +3729,11 @@ def make_job_tmpdir(rec: dict) -> None:
     path = job_tmpdir(rec)
     if path is None:
         return
-    parent = os.open(JOB_TMP_PARENT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    # The fixed parent's real path: on macOS /tmp is a symlink to private/tmp, and
+    # O_NOFOLLOW on it failed every call there, so no job got its private temp dir
+    # and remove_job_tmpdir kept every one. The stj-* leaf is still never followed.
+    parent = os.open(os.path.realpath(JOB_TMP_PARENT),
+                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # Shared /tmp collisions must refuse rather than repair permissions.
         try:
@@ -4604,6 +4608,10 @@ def _bounds_prompt(rec: dict) -> str:
     root = (ROOT_REFUSED + ROOT_STOP if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
+    if rec.get("test_workers"):
+        # Agents passed -n auto, or a larger -n, and several jobs overloaded one host.
+        root += (f"Test runs: this job's share of the host is {rec['test_workers']} test "
+                 f"workers. `pytest -n auto` uses that number; never pass a larger -n.\n")
     if not limits:
         return root
     suffix = ", whichever comes first" if len(limits) > 1 else ""
