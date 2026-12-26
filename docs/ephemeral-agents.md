@@ -941,6 +941,7 @@ runtime. The hook branch includes its wrappers. The Linux sandbox always counts
 as work. An enabled stdio server must match the
 configured executable and arguments, including the interpreter and optional
 argument from a script’s shebang when present. Extra matches are ambiguous.
+An `env` shebang may use `-S` to split interpreter arguments. Other `env` options or variable assignments leave the launch unknown.
 Other helpers must resolve inside the running standalone Codex
 release (`releases/<version>/bin/codex`), excluding the runtime itself and
 the sandbox. Remaining children in their own session count as work.

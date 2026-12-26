@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -94,7 +95,7 @@ def _server_launch(argv, executable, helpers):
         program = Path(path)
         if argv == command and program.samefile(executable):
             return command
-        if path not in argv[1:3] or not program.is_file():
+        if path not in argv[1:] or not program.is_file():
             continue
         with program.open("rb") as stream:
             line = stream.readline(256)
@@ -102,11 +103,24 @@ def _server_launch(argv, executable, helpers):
             continue
         prefix = tuple(os.fsdecode(line[2:]).strip().split(None, 1))
         # env replaces itself, leaving the selected interpreter as argv[0].
-        if len(prefix) == 2 and prefix[0] == "/usr/bin/env":
-            interpreter = shutil.which(prefix[1])
-            if (interpreter and argv == (prefix[1], path, *command[1:])
+        if prefix and prefix[0] == "/usr/bin/env":
+            if len(prefix) != 2:
+                continue
+            args = prefix[1].split(None, 1)
+            if args[0] == "-S" and len(args) == 2:
+                try:
+                    args = shlex.split(args[1])
+                except ValueError:
+                    continue
+            elif len(args) != 1:
+                continue
+            if not args or args[0].startswith("-") or "=" in args[0]:
+                continue
+            interpreter = shutil.which(args[0])
+            if (interpreter and argv == (*args, path, *command[1:])
                     and Path(interpreter).samefile(executable)):
                 return command
+            continue
         if (prefix and argv == (*prefix, path, *command[1:])
                 and Path(prefix[0]).samefile(executable)):
             return command
