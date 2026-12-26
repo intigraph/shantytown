@@ -110,19 +110,26 @@ def test_the_line_lets_the_most_urgent_launch_in_first(tmp_path):
     order, threads = [], []
 
     def go(entry):
-        with launch_line.turn(tmp_path, entry, time.monotonic() + 30):
+        with launch_line.turn(tmp_path, entry, time.monotonic() + 120):
             order.append(entry["id"])
 
-    with launch_line.turn(tmp_path, _entry(3, 0), time.monotonic() + 30):
+    # The wait for arrivals used to run out silently: in a serial whole-suite run
+    # q-4 was not in line yet when the front came free, q-3 took it, and the
+    # line's order was blamed for a slow arrival. Each waiter is now in line
+    # before the next starts, and one that never arrives fails as that.
+    with launch_line.turn(tmp_path, _entry(3, 0), time.monotonic() + 120):
         for entry in (_entry(2, 1), _entry(1, 2), _entry(1, 3, "5"), _entry(0, 4)):
             threads.append(threading.Thread(target=go, args=(entry,)))
             threads[-1].start()
-        until = time.monotonic() + 20
-        while len(launch_line.waiting(tmp_path)) < 5 and time.monotonic() < until:
-            time.sleep(0.02)
+            until = time.monotonic() + 60
+            while (entry["id"] not in [e["id"] for e in launch_line.waiting(tmp_path)]
+                   and time.monotonic() < until):
+                time.sleep(0.02)
+            assert entry["id"] in [e["id"] for e in launch_line.waiting(tmp_path)], \
+                f"{entry['id']} never got in line"
         assert order == []
     for t in threads:
-        t.join(30)
+        t.join(120)
     assert order == ["q-4", "q-3", "q-2", "q-1"]
     assert not list(launch_line.line_dir(tmp_path).glob("place-*"))
 

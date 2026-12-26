@@ -2498,9 +2498,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "pushes the job branch only; without it a task job adopts the "
                          "item's unique open linked PR and says so")
     sp.add_argument("--hold", action="store_true",
-                    help="with --job task: st sets the hold label on the job's pull request and "
-                         "reads it back before a merge can be armed; if it cannot, the pull "
-                         "request stays a draft and the result says so")
+                    help="with --job task: the job's pull request opens as a draft with the hold "
+                         "label, read back; if the label fails, the result is BLOCKED. The same "
+                         "happens without the flag when the item or the brief says \"opens with "
+                         "hold\", or a changed file is in the repository's .github/hold-paths.txt")
     sp.add_argument("--read-only", action=argparse.BooleanOptionalAction, default=None,
                     help="with --job task and --summary: the job may only read and report; st refuses "
                          "its publication and work-item writes and publishes nothing when it ends. "
@@ -5458,6 +5459,20 @@ def _spawn_item_context(a, item) -> str:
         return ""
 
 
+def _spawn_asks_hold(a, group) -> bool:
+    """Whether this launch's item, a haul member or the brief asks for a held PR.
+
+    Read from the whole item: the text in the job's prompt is shortened."""
+    from .job_context import acceptance_field
+    from .pr_hold import asked
+    found = getattr(a, "_spawn_item_snapshot", None)
+    _, raw = getattr(a, "_spawn_item_shown", None) or (None, {})
+    rows = (group or {}).get("members") or []
+    return asked(getattr(a, "_task_brief", None), getattr(found, "title", None),
+                 getattr(found, "description", None), acceptance_field(raw),
+                 *(row.get(key) for row in rows for key in ("title", "description", "acceptance")))
+
+
 def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     """Only complete item/comment reads can establish a unique implicit PR."""
     from dataclasses import replace
@@ -6814,7 +6829,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         for t in queued]
                 print(json.dumps(recs + rows, indent=2, sort_keys=True))
             else:
-                lines = eph.render(recs, time.time())
+                from . import lost_starts
+                # First: a line further down was missed for hours while a job that
+                # nothing replaced left a top-priority item standing still.
+                try:
+                    lines = lost_starts.render(lost_starts.evaluate(a.root))
+                except Exception as error:  # noqa: BLE001 — the jobs must still be listed
+                    lines = [f"lost starts UNKNOWN: evaluation failed ({type(error).__name__})"]
+                lines += eph.render(recs, time.time())
                 from .ephemeral_worktrees import render_operator_decisions
                 lines += render_operator_decisions(a.root)
                 lines += eph.render_tickets(queued, time.time())
@@ -7062,6 +7084,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_record_landing(a.root, me, outcome)
             if job.get("job") == "review" and a.verdict in ("approve", "request-changes", "reject"):
                 _spawn_code_change_review(a, job, a.verdict, a.head, landing, summary)
+            if (job.get("job") == "review" and a.verdict in ("approve", "request-changes")
+                    and job.get("result") is None):
+                # The PR may have moved since the launch. `head` stays the launch pin,
+                # and a verdict settles a lost review only at the head that was read.
+                _spawn_record_landing(a.root, me, a.head, field="reviewed_head")
             rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
                                        detached=True, statement=said)
             if problem:
@@ -7664,6 +7691,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise eph.Refused("grouped ready read UNKNOWN") from error
                 if not any(r["id"] == req.item and "bound_members" not in r for r in ready):
                     raise eph.Refused("item no longer independently ready")
+            if (req.job == "task" and not getattr(a, "hold", False) and not read_only
+                    and not getattr(a, "no_pr", False) and _spawn_asks_hold(a, group)):
+                if why := pr_hold.refusal(req.job, unattended=unattended):
+                    raise eph.Refused("the work item or the brief says \"opens with hold\": " + why)
+                a.hold = True
+                print("  hold: the work item or the brief says \"opens with hold\"")
             return context
 
         # Signed requests are rechecked byte-for-byte. Ordinary spawns pin
@@ -8092,6 +8125,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             from .task_checkpoint import resume
             resume(a.root, rec)
         rec['task_publish_first'] = policy.task_publish_first
+        # Each job's own `pytest -n auto` took every core of a shared host.
+        from . import test_share
+        rec['test_workers'] = test_share.for_policy(
+            policy, eph.pooled(policy, eph.pool_state(a.root)).max_agents)
         if eph.source_job(rec) and rec.get('pr') and not uid_launch:
             _spawn_drop_landed_resume(rec, cfg=cfg)
         if eph.source_job(rec) and rec.get('pr') and (not uid_launch or req.job == "task"):
@@ -11257,6 +11294,9 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                     verified = job_review.confirmed(spec, result)
                             except (IdentityError, VerdictError, OSError, ValueError):
                                 pass
+                        if verified:
+                            _spawn_record_landing(a.root, rec['name'], result['review']['head'],
+                                                  field="reviewed_head")
                         # The verdict comment goes on the PR before any landing
                         # step reads it. On Forgejo a REQUEST CHANGES comment is
                         # the only veto, and a landing that ran first had none.
@@ -11363,6 +11403,14 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             lines += _spawn_report_lost(a)
         except Exception as error:  # noqa: BLE001 — a report must never stop the reap
             problems.append(f"lost-launch check unproved ({type(error).__name__})")
+        try:
+            from . import lost_starts
+            found = lost_starts.refresh(a.root)
+            if found["lost"] or found["unknown"]:
+                lines.append(f"lost starts: {len(found['lost'])}, unreadable records: "
+                             f"{len(found['unknown'])}; `st agent spawn --list` names them")
+        except Exception as error:  # noqa: BLE001 — a report must never stop the reap
+            problems.append(f"lost-start check unproved ({type(error).__name__})")
     # The queue notice rides the same tend sweep: no poller of its own.
     try:
         cfg, _err = config.load_or_default(Path(a.root))
@@ -24317,10 +24365,11 @@ def _tend_once(a, quiet: bool = False) -> int:
                 print(f"  overdue digest delivered to {', '.join(overdue_sent)}", file=sys.stderr)
         # Batch new seeds with likely duplicates for triage before slower
         # best-effort sweeps can exhaust the remaining budget.
-        from . import seed_notify as seed_notify_mod
+        from . import lost_starts, seed_notify as seed_notify_mod
         announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
             Path(a.root), _registry(a), panes, log=_log,
-            stand_in=bool(owner_down)).sweep)
+            stand_in=bool(owner_down),
+            listed=lambda rows: lost_starts.save_board(a.root, rows)).sweep)
         if announced:
             print(f"  🌱 announced {len(announced)} new seed(s): "
                   f"{', '.join(announced)}", file=sys.stderr)

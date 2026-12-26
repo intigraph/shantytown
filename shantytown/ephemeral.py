@@ -713,12 +713,14 @@ def _skip_record(path, error):
     print(f"ledger: skipped {path.name!r} ({type(error).__name__})", file=sys.stderr)
 
 
-def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False,
+            unreadable: list | None = None) -> list[dict]:
     """Hot ledger records: every job not yet archived (aegis-wye3.2).
 
     History readers pass include_archive=True. `where(row)` then narrows the
     ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
-    files that can match are opened; hot records are always all returned."""
+    files that can match are opened; hot records are always all returned.
+    `unreadable`, when given, receives the name of each hot record left out."""
     out = []
     for p in record_files(ledger_dir(root)):
         try:
@@ -727,9 +729,14 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
                 out.append(rec)
             elif strict and not ended:
                 raise ValueError("invalid ledger record")
+            elif unreadable is not None:
+                unreadable.append(p.stem)
         except _RECORD_ERRORS as error:
             if strict:
                 raise
+            # A record that finished moving to the archive is not a damaged one.
+            if unreadable is not None and not isinstance(error, FileNotFoundError):
+                unreadable.append(p.stem)
             if ended:
                 _skip_record(p, error)
     if include_archive:
@@ -2150,8 +2157,10 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
     return sorted(out, key=lambda t: -(t.get("dropped_at") or 0))
 
 
-def kept_tickets(root) -> dict[str, tuple[str, dict]]:
-    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket)."""
+def kept_tickets(root, *, unreadable: list | None = None) -> dict[str, tuple[str, dict]]:
+    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket).
+
+    `unreadable`, when given, receives the name of each ticket file left out."""
     out = {}
     for where, place in (("queued", queue_dir(root)), ("cancelled", removed_dir(root)),
                          ("dropped", queue_dir(root) / "dropped")):
@@ -2159,18 +2168,23 @@ def kept_tickets(root) -> dict[str, tuple[str, dict]]:
             try:
                 ticket = json.loads(path.read_text())
                 out[ticket["id"]] = (where, ticket)
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                # A ticket that moved on while this was reading is not a damaged one.
+                if unreadable is not None and not isinstance(error, FileNotFoundError):
+                    unreadable.append(path.stem)
     return out
 
 
-def lost_launches(root, now: float) -> list[dict]:
+def lost_launches(root, now: float, *, jobs: list | None = None) -> list[dict]:
     """Launches of the last day that left a grant and nothing else.
 
     The grant names the job and its item but not the request, so nobody can tell
     what to queue again: these are UNKNOWN, to report and never to relaunch. A
     grant whose work went on is not one of them: the item then has a ticket, a
-    dropped or cancelled one, or a job from that launch or a later one."""
+    dropped or cancelled one, or a job from that launch or a later one.
+
+    `jobs`: the hot records, from a caller that has just read them. Reading them again
+    was most of the time that a stop took."""
     found = []
     try:
         with os.scandir(ledger_dir(root)) as entries:
@@ -2184,6 +2198,7 @@ def lost_launches(root, now: float) -> list[dict]:
             if not LAUNCH_GRACE_S < now - at <= DROPPED_VISIBLE_S or _path(root, name).exists():
                 continue
             item = json.loads(grant.read_text()).get("item")
+            item = item if isinstance(item, str) else None
         except FileNotFoundError:
             continue
         except (OSError, ValueError, AttributeError):
@@ -2197,13 +2212,20 @@ def lost_launches(root, now: float) -> list[dict]:
             kept.append(json.loads(p.read_text()))
         except (OSError, ValueError):
             continue
-    jobs = records(root, include_archive=True, where=lambda row: row.get("name") in
-                   {f["name"] for f in found})
+    from .ephemeral_archive import archived_records
+    names = {f["name"] for f in found}
+    jobs = [*(records(root) if jobs is None else jobs),
+            *archived_records(root, lambda row: row.get("name") in names)]
+    # Indexed once: hundreds of grants against thousands of jobs, at every stop.
+    job_names, last_start = {r.get("name") for r in jobs}, {}
+    for r in jobs:
+        for item in (r.get("item"), *r.get("bound_members", ())):
+            last_start[item] = max(last_start.get(item, 0), r.get("spawned_at") or 0)
+    ticketed = {item for t in kept for item in (t.get("item"), *t.get("bound_members", ()))}
     def carried(f):
         # The grant is written minutes after the reservation that dates the job.
-        return any(r["name"] == f["name"] or f["item"] in (r.get("item"), *r.get("bound_members", ()))
-                   and (r.get("spawned_at") or 0) >= f["at"] - LAUNCH_GRACE_S for r in jobs) or any(
-                       f["item"] in (t.get("item"), *t.get("bound_members", ())) for t in kept)
+        return (f["name"] in job_names or f["item"] in ticketed
+                or last_start.get(f["item"], float("-inf")) >= f["at"] - LAUNCH_GRACE_S)
     return [f for f in sorted(found, key=lambda f: f["at"]) if not carried(f)]
 
 
@@ -3749,7 +3771,11 @@ def make_job_tmpdir(rec: dict) -> None:
     path = job_tmpdir(rec)
     if path is None:
         return
-    parent = os.open(JOB_TMP_PARENT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    # The fixed parent's real path: on macOS /tmp is a symlink to private/tmp, and
+    # O_NOFOLLOW on it failed every call there, so no job got its private temp dir
+    # and remove_job_tmpdir kept every one. The stj-* leaf is still never followed.
+    parent = os.open(os.path.realpath(JOB_TMP_PARENT),
+                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # Shared /tmp collisions must refuse rather than repair permissions.
         try:
@@ -4624,6 +4650,10 @@ def _bounds_prompt(rec: dict) -> str:
     root = (ROOT_REFUSED + ROOT_STOP if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
+    if rec.get("test_workers"):
+        # Agents passed -n auto, or a larger -n, and several jobs overloaded one host.
+        root += (f"Test runs: this job's share of the host is {rec['test_workers']} test "
+                 f"workers. `pytest -n auto` uses that number; never pass a larger -n.\n")
     if not limits:
         return root
     suffix = ", whichever comes first" if len(limits) > 1 else ""
@@ -4694,7 +4724,8 @@ def prompt(rec: dict) -> str:
                      "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")
     if rec.get("hold"):
         metadata += ("\nMERGE HOLD: st sets the hold label on this job's pull request and reads it "
-                     "back before anything can arm a merge. You have no command for labels: do not try "
+                     "back before anything can arm a merge. A new one opens as a draft and stays "
+                     "one until a person lifts the hold. You have no command for labels: do not try "
                      "to set or remove one, and do not report it as missing. Never open the pull "
                      "request with `gh pr create`; it would open without the hold.")
     if rec.get("resume_branch"):
@@ -4836,6 +4867,10 @@ def _label_tail() -> str:
 _PASTE_OPEN = re.compile(_label_head() + "$")
 #: The end of a cut label OPENING a row whose head is not on the row above.
 _PASTE_TAIL = re.compile(r"^" + _label_tail())
+#: A shorter end of the label, cut before its count: `lines]`, `ines]`, ... `]`.
+#: Seen live: the row 'lines]validation on later commits without --focused; ...'
+#: with no head above it, and Enter withheld on a box that held only the job.
+_PASTE_SHORT_TAIL = re.compile(r"^(?:(?:\d+ )?lines?|ines?|nes?|es?|s)?\]")
 SUBMIT_ATTEMPTS = 3
 LOOK_S = 0.4
 SHOW_LOOKS = 20      # ~8s for the box to show the typed job
@@ -5022,7 +5057,7 @@ def _join_wrapped_paste_tokens(pieces: list[str]) -> list[str]:
     return out
 
 
-def _drop_orphan_tail(piece: str) -> tuple[str, bool]:
+def _drop_orphan_tail(piece: str, text: str) -> tuple[str, bool]:
     """(the row without a leading paste-label tail, whether it had one).
 
     Claude Code folds st's own typing into `[Pasted text #2 +12 lines]`, the label
@@ -5032,9 +5067,24 @@ def _drop_orphan_tail(piece: str) -> tuple[str, bool]:
     opens a row is Claude Code's label, not text anyone typed, so it is dropped;
     the rest of the row is still judged against the job. A HEAD with no tail
     below is not dropped: that is the half-drawn frame of a starved redraw
-    (`_cut_label` in the tests), and Enter waits for it to finish."""
+    (`_cut_label` in the tests), and Enter waits for it to finish.
+
+    A tail cut before its count (`lines]validation on later commits ...`, live
+    after the fix above shipped) carries too little of the label to stand alone:
+    a bare `lines]` row is a torn redraw and still refuses. It counts as the
+    label only when the row is not already the job's own text and the job's text
+    follows it on the same row, so a job that itself wraps at `s]` is unchanged."""
     m = _PASTE_TAIL.match(piece)
-    return (piece[m.end():], True) if m else (piece, False)
+    if m:
+        return piece[m.end():], True
+    if piece in text:
+        return piece, False
+    m = _PASTE_SHORT_TAIL.match(piece)
+    rest = piece[m.end():] if m else ""
+    runs = [run.strip("\xa0 \t") for run in PASTE_TOKEN.split(rest)]
+    if any(runs) and all(run in text for run in runs):
+        return rest, True
+    return piece, False
 
 
 def foreign_fragment(screen: str, text: str) -> str | None:
@@ -5051,7 +5101,7 @@ def foreign_fragment(screen: str, text: str) -> str | None:
     first = body[0].split(_PROMPT, 1)[1] if body else ""
     rows = [first.strip("\xa0 \t")] + [row.strip("\xa0 \t") for row in body[1:]]
     for piece in _join_wrapped_paste_tokens(rows):
-        piece, _tail = _drop_orphan_tail(piece)
+        piece, _tail = _drop_orphan_tail(piece, text)
         for rest in PASTE_TOKEN.split(piece):
             rest = rest.strip("\xa0 \t")
             if rest and rest not in text:
@@ -5084,7 +5134,7 @@ def box_state(screen: str, text: str) -> str:
     pieces = _join_wrapped_paste_tokens(pieces)
     pasted = False
     for piece in pieces:
-        piece, tail = _drop_orphan_tail(piece)
+        piece, tail = _drop_orphan_tail(piece, text)
         pasted = pasted or tail
         # A paste token can land MID-ROW: Claude Code folds part of a long
         # typed job into "[Pasted text #1 +9 lines]" between two halves of a
@@ -6901,6 +6951,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
+            held = (current.get('end_publication') or {}).get('hold') or {}
+            if verdict == 'done' and held.get('set') is False:
+                # First, so that a shortened summary still says why.
+                from . import pr_hold
+                verdict = 'blocked'
+                summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
         if current and not current.get("result"):
             group = current.get("bound_haul") or {}
             if (group.get("started") or group.get("start_pending")) and not group.get("ending"):

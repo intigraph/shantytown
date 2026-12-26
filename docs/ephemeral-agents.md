@@ -160,14 +160,17 @@ only held PRs. It does this only when the refused head is still the PR's head:
 a refusal of an older head sets no label. `st` reads the label back and
 records which review set it, at which head and when, under
 `ephemeral/review-holds/` in the ledger root. A PR that already carries `hold`
-or `do-not-merge` is left as it is and recorded as not set by `st`. Labels it
+or `do-not-merge` is left as it is, and `st` writes no record for that hold, so
+no approve removes it. If `st` already holds a record from an earlier refusal,
+that record is kept and the result says so. Labels it
 cannot read, or a label write that is refused or does not read back, put a
 `hold UNKNOWN ... set the hold label by hand now` line first in the job
 result. The result never says held without a label that was read back. This
 applies wherever the review reports, the Mac included.
 
 An approve at the PR's current head removes the `hold` label only when `st`
-set it. The label must still carry the labelling event `st` recorded. A hold
+set it. The newest `labeled hold` event must still be the one `st` recorded,
+and its actor must be the login `st`'s own credentials act as. A hold
 that a person or anything else set, or set again after `st` set it, stays.
 So does a hold whose ownership `st` cannot prove, and a hold that a task job
 launched with `--hold` took over (see "A pull request that must wait").
@@ -522,7 +525,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. Task jobs may request a [per-job context budget](#per-job-context-budget). These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
-| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake, unless a live worker or keeper queued the job itself: then that agent gets it. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, or the fix round was refused. A lifecycle job that FAILED goes to the administrator, and so does any lifecycle result whose item record could not be written. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
+| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. A PR-lifecycle job (`review`, `merge`, `triage`) is the exception: the lifecycle already acts on its result (an APPROVE arms the merge, a REQUEST-CHANGES dispatches the fix round), so its result is recorded on the item and in the ledger and sends no event and no wake, unless a live worker or keeper queued the job itself: then that agent gets it. Such a result reaches the lead only when it needs a decision: the review cap is reached, the job ended BLOCKED, the landing was refused, or the fix round was refused. A lifecycle job that FAILED goes to the administrator, unless a live worker or keeper queued it: that agent gets the failure, as it gets every other result of a job it queued. Any lifecycle result whose item record could not be written also goes to the administrator. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. Before blocking or draining, a lead’s stop hook retires queued routine results only when the matching job ledger confirms posted evidence. Uncertain records and administrator fallbacks remain deliverable. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`, whole, cut by the row wrap, or as the label's tail opening a row; any other text beside it still refuses), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
@@ -1135,7 +1138,7 @@ Stop count still governs the turn budget.
 
 ```
 st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12 [--checkout PATH]
-st agent spawn --list [--json]          # live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
+st agent spawn --list [--json]          # lost starts first (text only), then live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
 st agent spawn --startup-failures [--json]   # Codex launches whose submission was not verified, once each
 st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 highest (default: the item's)
 st agent spawn --ephemeral ... --track ops    # work track for queue shares: ops | short-term | roadmap | backlog (default roadmap)
@@ -1385,6 +1388,75 @@ stored, and lines are cut at 4096 characters. Only st's own stderr is kept: not
 stdout, and not the raw output of child processes. An error that stops the
 drain before it reads its configuration is still not recorded.
 A retry's superseded job does not drain: that slot is the retry's.
+
+## Lost starts
+
+A refused start sends one message and keeps one line on `--list` for a day. Both
+can be missed, and then the item stands still. So st also reports the state: a
+**lost start** is an item whose newest start ended before an agent worked and that
+nothing has replaced. It is shown until it is solved.
+
+- **What counts.** A ticket dropped from the queue, a job that ended as
+  `launch refused`, `launch failed`, `launch stalled` or `died`, or a launch that left
+  only its grant and no job record. The grant does not hold the request, so that line
+  has no command to copy. A spawn refused
+  directly at the prompt leaves no record, so it is not found here. Alert tickets
+  have their own replay and are left out.
+- **What solves it.** A later job (live or ended, on this host or in a peer's saved
+  census), a waiting ticket, a cancelled ticket, a closed item, or a parked one: status
+  `blocked` or `deferred`, a future defer date, or a hold, parked or decision label.
+  In progress alone does not solve it, because that is how a stuck item looks.
+- **Merged without review.** Merging a pull request closes its item, and a review still
+  in the queue is then dropped. So a closed item never solves a lost **review**: it is
+  shown as `merged without review`, with the item and the pull request. A review verdict
+  at the merged head solves it, or a settling line (below). A verdict counts at the head
+  the reviewer reported (`--report --head`, kept as `reviewed_head` in the job record),
+  not at the head the review was launched on. st takes the head that the dropped ticket
+  names as the merged one; when it names none, a review that started after the drop
+  counts. A review done on another host is not seen here.
+- **Settled without a job.** Write a comment with
+  `st work item comment ITEM --file FILE` that has a line starting `PARKED: why` or
+  `DONE BY HAND: why`. A crew signature such as `boss 2026-01-31 14:05Z. ` may stand
+  before it. The reason must not be empty. An indented line, a quote or a code block
+  does not count. st keeps a local note of it. A comment written with another
+  tool, or by a job, does not count. A newer failed start shows again.
+- **Where it shows.** First on `st agent spawn --list`, one line per item with the
+  command that starts it again, and at every stop of the requester and of the
+  administrator. A stop shows one line with the counts by priority and the newest five
+  P0 and P1 cases, never more than seven lines. The stop that answers the notice is let
+  through, so nobody loops. A lead that is held, stopped or over its session ceiling is
+  not blocked.
+  `--list --json` stays a list of jobs and does not carry lost starts.
+
+**Silent priority work** is a P0 or P1 item with the label `directive` or an operator
+directive label that is open and has no job, no ticket, no job that ended in the last
+4 hours and no stated blocker. It is on the same list. The board listing counts an
+item's dependencies without naming them, so an item that may have an open blocker is
+counted apart instead of being called silent. A settled note silences the item too.
+
+st reads only its own files for this. The item facts are a copy of the open listing
+that the tend pass reads for new seeds, kept in `ephemeral/lost-starts/board.json`.
+A record that does not read is counted and named as UNKNOWN, never taken as zero. It is
+one line at a stop and never blocks one, since no turn of an agent can repair it. An
+item is taken as closed only when a listing newer than its failed start lacks it.
+Only the host that owns the fleet sweep writes the listing. Where it is missing, torn or
+over an hour old, or does not have the item yet, a lost start is still listed and counted,
+marked `[item state UNKNOWN]`, and does not block a stop: its item may be closed.
+
+Each tend pass publishes, with no item text in any label:
+
+| Metric | Meaning |
+|---|---|
+| `st_eph_lost_starts{priority,reason}` | lost starts; reason is `approved-head`, `done-head`, `red-base`, `limit`, `crash`, `expired`, `merged-without-review` or `other` |
+| `st_eph_lost_start_oldest_age_seconds{priority}` | age of the oldest, 0 when there is none |
+| `st_eph_lost_start_unknown_records` | records that did not read |
+| `st_eph_lost_start_evaluated_timestamp_seconds` | time of the last evaluation |
+| `st_eph_lost_start_board_timestamp_seconds` | time of the board copy; absent when there is none |
+| `st_eph_silent_priority_items{priority}` | silent P0 and P1 items; absent when the board copy is over an hour old |
+| `st_eph_silent_priority_unread` | the same, but with dependencies st cannot see |
+
+An alert needs the evaluation time as well as the counts: when the evaluation
+fails, no count is published.
 
 ## The pool recruits from ready work
 
@@ -2398,6 +2470,7 @@ disk_path = ""              # absolute path to watch; "" = worktree storage root
 tool_cache_margin_gb = 0    # below disk_floor_gb + this, clear go/uv caches and old test temp; 0 = off
 tool_cache_temp_globs = []  # temp-root globs of other tools' test folders the pass may remove; [] = none
 tool_cache_allowed_roots = []  # absolute roots; a resolved cache path outside them is refused; [] = no limit
+test_workers = 0            # cap below each job's share of max(1, cores // max_agents) test workers; 0 = share only
 
 # Signed review verdicts (aegis-c01c.7). All empty = off.
 verdict_graph = ""          # registered Quipu graph IRI the records go into
@@ -3833,8 +3906,9 @@ default: complete suites have measured 1027 s and 1346 s with 8 workers on a
 shared laptop, so the old 900 s cut them at about 93%. A repository can declare
 its own limit as `timeout` (seconds) under `[tool.shantytown.validation]`, and
 `--timeout SECONDS` overrides both for one invocation. A job that runs a complete
-suite passes `-n 8` to pytest and keeps the default, or a `--timeout` at least
-twice its slowest measured run. The check command runs in its own process group;
+suite passes `-n auto` to pytest and keeps the default, or a `--timeout` at least
+twice its slowest measured run; `-n auto` takes the job's share of the host (see
+**Test workers and temp** below). The check command runs in its own process group;
 when the limit is reached the runner sends that whole group TERM, then KILL after
 five seconds, before the disposable checkout is removed, so no test process keeps
 running in a deleted folder. Any process the group still holds after a normal exit
@@ -3844,6 +3918,43 @@ from the cut run. Unsupported test runners retain
 their ordinary failure status. CI stays the judge; no CI or publication gate is
 waived. Apply any formatter fixes in the original
 worktree, commit and re-test. The live kit is never modified by this runner.
+
+**Test workers and temp.** Several jobs on one host each ran the whole suite with
+`pytest -n auto`, and xdist gave every one a worker per core: measured on a 10-core
+host with four jobs, the load average reached 129. At spawn st records the job's
+share, `max(1, cores // job slots)` (the pool size), and sets it as
+`PYTEST_XDIST_AUTO_NUM_WORKERS` in the job's environment, which `-n auto` reads.
+The job's start text names the number. `[ephemeral] test_workers` (default `0`) is a
+lower cap from the deployment; a larger value never raises the share. A host with one
+job slot and no `test_workers` gets nothing set. The validation step sets the same
+value from the job's record, lowered by a smaller value in the job's environment but
+never raised by a larger one, and caps an explicit `-n` above it through xdist's
+`--maxprocesses`. Its output names the command as the job gave it and every setting
+st added, and pytest prints a line when an explicit `-n` was cut.
+
+What this does not stop: the cap reads the job from `SHANTY_ROOT` and `SHANTY_AGENT`,
+so a job that unsets either, or runs pytest itself outside the validation step with an
+explicit `-n`, is not capped. It is a guard against the default and the habit, not a
+sandbox. Weighing jobs against each other for CPU is `[ephemeral] cpu_weight`.
+
+On macOS `/tmp` is a symlink to `/private/tmp`. st opens the real parent, so the job's
+temp dir and its `pytest` folder are made and removed there too; the `stj-*` folder and
+its `pytest` leaf are never followed through a symlink: a leaf replaced by one gives
+the launch no temp root, and teardown unlinks the link without deleting what it names.
+
+The same runs left gigabytes in `pytest-of-<user>` under the user's temp root, which no
+job owns. A job's pytest temp root is `PYTEST_DEBUG_TEMPROOT=<job temp dir>/pytest`: the
+private `/tmp/stj-<hash>` directory st already removes at every job's teardown. Each
+validation run makes its own `st-validation-*` folder there (outside a job, in the
+temp root) and removes it when it ends. Not under the worktree: there every test's
+`tmp_path` had the job's `.git` and `pyproject.toml` above it, so a nested pytest took
+the worktree as its rootdir, and a `git` command in an uninitialised `tmp_path` would
+reach the job's own repository. The temp root rather than `--basetemp`: pytest empties
+a `--basetemp` directory at the start of each run, so two runs in one job would delete
+each other's files, while under a temp root each run keeps its own numbered folder.
+This repository does not set `tmp_path_retention_policy = "failed"`: that removes each
+passing test's `tmp_path` at teardown, while tests that replace `os.scandir` still hold
+the patch, and those tests then fail.
 
 Repositories that need dependency preparation can declare a shell command in
 their committed `pyproject.toml`:
@@ -3902,8 +4013,19 @@ from that branch lands. See
 
 #### A pull request that must wait: `--hold`
 
-`--hold` on a task launch makes st set the label `hold` on the job's pull
-request. A brief that said "label hold" did not work: a job has no command for
+A new held pull request opens as a draft with the label `hold` and stays a draft:
+nothing can arm a merge on it. A person lifts the label and marks it ready. st
+holds the pull request of a task job when one of these is true:
+
+- The job was launched with `--hold`.
+- The work item (title, text or acceptance criteria), a member of its haul or
+  the `--summary` brief says "opens with hold". st reads this at launch.
+  Comments on the item are not read for it. With `--no-pr` or a read-only job
+  it has no effect.
+- The job changes a file that the repository lists in `.github/hold-paths.txt`.
+  See "The list of held paths" below.
+
+A brief that said "label hold" did not work: a job has no command for
 labels, so the pull request stood open and unheld until a person set the label.
 
 ```bash
@@ -3911,14 +4033,13 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
 ```
 
 - **New pull request.** No forge creates a pull request with a label in one
-  step, so st opens it as a draft, sets the label, reads it back, and only then
-  marks it ready. This applies to the job's DONE ending and to `st repo pr`.
+  step, so st opens it as a draft, sets the label, and reads the label and the
+  draft state back. This applies to the job's DONE ending and to `st repo pr`.
   CI that must run on the ready state needs the `ready_for_review` event.
 - **The label is not proven.** If the label call or the read-back fails, the
-  pull request stays a draft and the job's result says `HOLD LABEL NOT PROVEN`
-  with the reason. If the label is set but the draft cannot be made ready, it
-  stays a held draft and the result says that. A later job does not make either
-  draft ready; a person does.
+  pull request stays a draft. A DONE result is recorded as `blocked` and starts
+  with `BLOCKED: HOLD LABEL NOT PROVEN` and the reason. A later job does not
+  make the draft ready; a person does.
 - **Existing pull request** (`--pr`, or one the job adopted). st makes sure that
   the label is there before it pushes. On GitHub it also withdraws a merge that
   was already armed, because an armed merge does not read labels again. On
@@ -3937,8 +4058,8 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
 - The job gets no command to set or remove a label. Its prompt says that st does
   it.
 - If `st repo pr` runs under a job name that has no ledger record, st cannot tell
-  whether `--hold` was given. It says so and opens the pull request without the
-  label.
+  whether `--hold` was given. It says so, and only the list of held paths
+  decides.
 - The ledger keeps `hold: true`, `--list` shows `hold`, and a queued ticket, a
   requeued launch and a retry keep it. A new job for the same item does not
   inherit it: pass `--hold` again.
@@ -3947,6 +4068,23 @@ st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
   does not go through st.
 - On Forgejo the repository must define a label named `hold`; an organization
   label is not found, and the pull request then stays a draft.
+
+##### The list of held paths
+
+`.github/hold-paths.txt` names the files whose pull requests wait for a person:
+one pattern per line, with the rules of `.gitignore`, and `#` for comments.
+
+- st compares it with the changed files when a task job's pull request opens,
+  and again when the job pushes to a pull request on its own branch.
+  A rename counts for the old and the new name. A crew member's own `st repo pr`
+  is not affected.
+- st reads the list from the base branch. A pull request cannot take its own
+  files off the list, and the one that adds the list is not held by it.
+- A repository without the file has no path rule. A list that is there but has
+  no pattern or cannot be read, and changed files that cannot be read, hold the
+  pull request.
+- A repair job that pushes to somebody else's pull request does not add the
+  label by this rule.
 
 #### Task briefs and read-only jobs
 
