@@ -4131,6 +4131,106 @@ def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeyp
     assert 'account admission busy' in ticket['last_reason']
 
 
+def test_busy_direct_spawn_reports_one_outcome_queued_not_refused(store, monkeypatch, capsys):
+    # A direct spawn refused for busy admission was queued AND printed
+    # "refused ... retry after the current launch". The lead retried, and the
+    # queued ticket launched the same review a second time.
+    from shantytown import fleet_governor
+    root, _, _ = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
+
+    def busy(a, lock):
+        raise fleet_governor.AdmissionBusy(
+            'account admission authority desktop busy (held by desktop launch eph-task-x '
+            'for 4s); retry after the current launch')
+
+    monkeypatch.setattr(cli, '_launch', cli._launch_locked)
+    monkeypatch.setattr(cli, '_launch_admission_lock', lambda *args: None)
+    monkeypatch.setattr(cli, '_held_admission', busy)
+    capsys.readouterr()
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1') == cli.OK
+    out, err = capsys.readouterr()
+    ticket, = eph.tickets(root)
+    outcomes = [line for line in (out + err).splitlines()
+                if 'refused' in line or 'queued' in line]
+    assert outcomes == [f"  queued {ticket['id']}: task on it-1, not launched yet (account "
+                        "admission authority desktop busy (held by desktop launch eph-task-x "
+                        "for 4s)); the queue launches it when admission frees. "
+                        "Do not spawn it again."]
+    assert 'retry' not in out + err
+    # A ticket the drain launches is unchanged: its busy refusal still prints.
+    assert _st(root, '--drain') == cli.OK
+    out, err = capsys.readouterr()
+    assert "  refused: account admission authority desktop busy" in err
+    assert eph.tickets(root)[0]['id'] == ticket['id']
+
+
+def test_a_headless_review_matches_the_review_its_launch_pinned(tmp_path):
+    # Measured 2026-12-25: a headless review was requeued for busy admission
+    # while a retried headless review launched and pinned head h1. Compared
+    # exactly, None != h1, so the queued ticket launched a second review of h1.
+    live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head="h1",
+                head_pin="pinned from the open PR at launch", state=eph.LIVE)
+    _merge_ticket(tmp_path, "q-00000000000b", job="review", item="it-9", pr=9, head=None)
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, ticket="q-00000000000b",
+                              current_head="h1") == [f"{live['name']} (live)"]
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == [
+        f"{live['name']} (live)", "q-00000000000b (queued ticket)"]
+    # An explicit new head is still a new review of a pinned one.
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h2") == ["q-00000000000b (queued ticket)"]
+
+
+def test_a_headless_review_is_not_blocked_by_a_review_of_an_older_head(tmp_path):
+    # The PR moved from h1 to h2 while a review of h1 still ran. A headless
+    # request reviews h2, so the h1 review must not block it.
+    live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head="h1",
+                head_pin="pinned from the open PR at launch", state=eph.LIVE)
+    _merge_ticket(tmp_path, "q-00000000000c", job="review", item="it-9", pr=9, head="h1")
+    assert eph.pinned_review_heads(tmp_path, "it-9", "o/n", 9) == {"h1"}
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h2") == []
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h1") == [
+        f"{live['name']} (live)", "q-00000000000c (queued ticket)"]
+    # The PR's head unread: no pinned review can be proved current, so none blocks.
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None) == []
+    _merge_ticket(tmp_path, "q-00000000000d", job="review", item="it-9", pr=9, head=None)
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h2") == [
+        "q-00000000000d (queued ticket)"]
+
+
+def test_an_explicit_head_is_not_blocked_by_a_live_review_whose_pin_failed(tmp_path):
+    # A live review with no head pinned may be reviewing any head, so it does
+    # not prove that this explicit head is covered. A queued headless ticket
+    # does: it has not launched, and it reviews the PR's head when it does.
+    live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head=None, state=eph.LIVE)
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == []
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None) == [f"{live['name']} (live)"]
+    _merge_ticket(tmp_path, "q-00000000000e", job="review", item="it-9", pr=9, head=None)
+    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == ["q-00000000000e (queued ticket)"]
+
+
+@pytest.mark.parametrize("now, blocked", [("h2", False), ("h1", True)])
+def test_a_headless_review_spawn_reads_the_prs_head_before_coalescing(store, monkeypatch, now, blocked):
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
+    live = _rec(root, job="review", item="it-9", repo="o/n", pr=9, head="h1",
+                head_pin="pinned from the open PR at launch", state=eph.LIVE)
+    reads = []
+    monkeypatch.setattr(cli, '_spawn_pin_review_head',
+                        lambda rec: reads.append(rec['pr']) or (now, "pinned from the open PR at launch"))
+    rc = _st(root, '--ephemeral', '--job', 'review', '--repo', 'o/n', '--item', 'it-9',
+             '--pr', '9', '--priority', '1')
+    assert reads and reads[0] == 9
+    tickets = [t for t in eph.tickets(root) if t.get("job") == "review"]
+    held = [r["name"] for r in eph.live(root) if r.get("job") == "review"]
+    if blocked:
+        assert rc != cli.OK and tickets == [] and held == [live["name"]] and launched == []
+    else:
+        assert rc == cli.OK and (tickets or len(held) > 1 or launched)
+
+
 def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
     from shantytown import job_evidence
     root, panes, launched = store

@@ -1195,7 +1195,13 @@ Unreadable proceeds, since the guarded merge reads again before it acts.
 One per PR: a merge spawn refuses, naming the holder, when the same repo#PR
 already has a live merge job or a queued or claimed merge ticket. A review
 spawn refuses the same way for the same (item, repo#PR, head); a new head is a
-new review.
+new review. A review requested without `--head` reviews whatever head the PR has
+at launch, so the spawn reads the PR's current head and matches a headless review
+or one pinned to that head: a queued headless ticket and a live review whose
+launch pinned the current head are the same review. A review pinned to an older
+head does not block it. A request with `--head` matches a queued headless ticket,
+which reviews the PR's head when it launches, but not a live review whose launch
+could not pin a head.
 
 ## The spawn queue
 
@@ -1221,7 +1227,9 @@ and receive their prompt side by side. The order is per host: hosts that share a
 admission owner each send their first launch.
 
 A launch whose wait runs out goes back to the queue and the item stays claimed.
-Each requeue increments `attempts` and updates `last_reason`
+A direct spawn requeued that way reports one outcome, `queued <ticket>: ... not
+launched yet (...)`, and no `refused` line: the queue launches it, and spawning it
+again would launch the same work twice. Each requeue increments `attempts` and updates `last_reason`
 on the same ticket. It leaves no job record, evidence or result notification
 and starts no six-hour recruitment backoff. A refusal for any other reason does
 not wait: it ends the launch and is recorded as before.
