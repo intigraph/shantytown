@@ -1196,13 +1196,17 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
                 f"{{ ?s {_iri(predicate)} ?value . "
                 f"BIND({json.dumps(predicate)} AS ?predicate) }}"
                 for predicate in fields
-            ) + "".join(
-                f" UNION {{ {pattern} BIND({json.dumps(predicate)} AS ?predicate) }}"
-                for predicate, (_, pattern) in evidence.items()
             )
             branches.append(
                 f"{{ GRAPH {_iri(g)} {{ VALUES ?s {{ {bindings} }} {predicates} }} "
                 f"BIND({json.dumps(g)} AS ?graph) }}"
+            )
+            # A join inside the shared arm list is evaluated before the outer
+            # VALUES binds ?s: it read every edge on the board, 2s against 20ms.
+            branches.extend(
+                f"{{ GRAPH {_iri(g)} {{ VALUES ?s {{ {bindings} }} {pattern} }} "
+                f"BIND({json.dumps(predicate)} AS ?predicate) BIND({json.dumps(g)} AS ?graph) }}"
+                for predicate, (_, pattern) in evidence.items()
             )
         query = (
             "SELECT (STR(?s) AS ?subject) ?graph ?predicate ?value WHERE { "

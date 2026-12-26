@@ -219,3 +219,13 @@ def test_resume_readiness_agrees_with_the_readiness_query(board, edge, ready):
     assert row["ready"] is ready
     separate = seeds_plate.unblocked_ids(PROOF, [dict(row, status="open")])
     assert (row["id"] in separate) is ready
+
+
+def test_readiness_evidence_binds_its_own_subjects(board):
+    """An arm without its own VALUES joins the whole board before the subjects."""
+    board.item("test-next")
+    board.cycle("")
+    fields_query, = [q for q in board.queries if "openBlocker" in q]
+    for predicate in seeds_plate.readiness_evidence():
+        arm = fields_query.split(f'BIND("{predicate}" AS ?predicate)')[0].rsplit("GRAPH ", 1)[1]
+        assert "VALUES ?s { " in arm and arm.count("UNION") <= len(seeds_plate.blocked_on())
