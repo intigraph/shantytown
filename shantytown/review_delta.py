@@ -176,11 +176,22 @@ def render(rec, directory, old, new, main, known_old):
         if restored:
             note += ', '.join(map(json.dumps, sorted(restored))) + '\n'
 
+    specs = []
+    if omitted and kept:
+        specs = [':(literal)' + name for name in sorted(kept)]
+        # Even a literal file path selects descendants when the other tree
+        # has a directory there. Exclude those incoming paths explicitly.
+        for name in sorted(omitted):
+            parent = name.rpartition('/')[0]
+            while parent:
+                if parent in kept:
+                    specs.append(':(exclude,literal)' + name)
+                    break
+                parent = parent.rpartition('/')[0]
+
     def diff(*flags):
         if not kept:
             return ''
-        # Never interpret a repository filename as pathspec magic.
-        specs = [':(literal)' + name for name in sorted(kept)] if omitted else []
         return git('diff', *options, '--ignore-submodules=none', *flags, old, new, '--', *specs)
 
     incoming = (*common, '^' + old, '--')

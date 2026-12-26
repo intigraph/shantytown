@@ -149,6 +149,7 @@ def test_hold_is_explained_without_hiding_failure(review, test_state):
     assert sorted(actual) == sorted(checks)
     prompt = eph.prompt(rec)
     assert 'repaired pull request, use st agent spawn --read pr-delta' in prompt
+    assert 'intentionally omitted' in prompt and 'numbered part' in prompt
     assert 'checks still running are no reason for BLOCKED' in prompt
     info['labels'] = []
     assert 'hold_gate_note' not in status()
@@ -262,7 +263,7 @@ def test_large_merge_keeps_repairs_and_merge_edits(review, tmp_path):
         (tmp_path / f'upstream-{n}').write_text('incoming only\n' * 200)
     git('add', '.')
     git('commit', '-qm', 'oldest incoming')
-    for n in range(21):
+    for n in range(101):
         git('commit', '--allow-empty', '-qm', f'incoming number {n}')
     git('switch', 'topic')
     git('merge', '--no-commit', 'main')
@@ -275,8 +276,8 @@ def test_large_merge_keeps_repairs_and_merge_edits(review, tmp_path):
     result = delta(review, review[3], new)
     assert len(result) < 16000
     assert '149 files omitted' in result and 'upstream-149' not in result
-    assert '22 total' in result and 'oldest incoming' not in result
-    assert result.count('incoming number') == 20 and 'incoming number 20' in result
+    assert '102 total' in result and 'oldest incoming' not in result
+    assert result.count('incoming number') == 20 and 'incoming number 100' in result
     patch = result.split('## Patch')[1]
     assert '+merge edit' in patch and '+small repair' in patch
 
@@ -342,3 +343,27 @@ def test_linear_repair(review):
                                   cwd=review[0]['workspace'], text=True).strip()
     result = delta(review, old, new)
     assert 'M\tfile' in result and '-resolved\n+repair' in result
+
+
+def test_kept_file_does_not_select_incoming_deletion(review, tmp_path):
+    def git(*args):
+        subprocess.run(['git', *args], cwd=tmp_path, check=True)
+
+    git('switch', 'main')
+    (tmp_path / 'path').mkdir()
+    (tmp_path / 'path' / 'child').write_text('original')
+    git('add', 'path')
+    git('commit', '-qm', 'directory')
+    git('switch', 'topic')
+    git('merge', '-qm', 'merge', 'main')
+    old = advance(review, tmp_path)
+    git('switch', 'main')
+    git('rm', 'path/child')
+    git('commit', '-qm', 'remove')
+    git('switch', 'topic')
+    git('merge', '-qm', 'merge', 'main')
+    (tmp_path / 'path').write_text('repair')
+    git('add', 'path')
+    git('commit', '-qm', 'fix')
+    result = delta(review, old, advance(review, tmp_path))
+    assert 'path/child' not in result and '+repair' in result
