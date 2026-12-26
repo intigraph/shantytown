@@ -89,8 +89,8 @@ def requeue_condition(reason: str, item: str) -> tuple[str, str | None] | None:
     """What a withdrawn ticket waits for: None when its reason names no requeue
     condition, ("report", item) for one st can read, ("unreadable", None) otherwise.
 
-    Short item names are written as the tail of the full name ("after qtrj.6 reports"
-    for a ticket on aegis-qtrj.5), so a name without a dash takes the ticket's prefix."""
+    Short item names are written as the tail of the full name ("after q.6 reports"
+    for a ticket on demo-q.5), so a name without a dash takes the ticket's prefix."""
     wants = _REQUEUE.search(reason or "")
     if not wants or not wants[1].strip(" .;:"):
         return None

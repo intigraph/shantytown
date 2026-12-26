@@ -274,14 +274,14 @@ def test_a_start_refused_for_a_holder_that_still_works_is_not_listed(root):
 # --- withdrawn tickets -------------------------------------------------------------------
 
 def test_withdrawn_with_an_unmet_named_condition_waits_and_with_it_met_is_stranded(root):
-    board(root, {"id": "aegis-q.5"})
-    drop(root, item="aegis-q.5", reason="withdrawn by lead1: aegis-q.6 runs first; "
+    board(root, {"id": "demo-q.5"})
+    drop(root, item="demo-q.5", reason="withdrawn by lead1: demo-q.6 runs first; "
                                          "requeue after q.6 reports")
     assert judged(root)[0] == {}
-    job(root, item="aegis-q.6", name="eph-task-fff666", spawned=NOW - 1.5 * HOUR,
+    job(root, item="demo-q.6", name="eph-task-fff666", spawned=NOW - 1.5 * HOUR,
         **ended("report", NOW - HOUR))
     states, result = judged(root)
-    assert states == {"aegis-q.5": "stranded"}
+    assert states == {"demo-q.5": "stranded"}
     assert result["tickets"][0]["next"] == "requeue: the condition it was withdrawn for is met"
 
 
@@ -300,14 +300,14 @@ def test_withdrawn_without_a_condition_is_stranded_until_something_replaces_it(r
 
 
 @pytest.mark.parametrize("reason, want", [
-    ("withdrawn by x: requeue after q.6 reports", ("report", "aegis-q.6")),
-    ("withdrawn by x: Requeue by hand when q.6 reports (lead 00:53Z)", ("report", "aegis-q.6")),
+    ("withdrawn by x: requeue after q.6 reports", ("report", "demo-q.6")),
+    ("withdrawn by x: Requeue by hand when q.6 reports (lead 00:53Z)", ("report", "demo-q.6")),
     ("withdrawn by x: requeue when other-9 reports.", ("report", "other-9")),
     ("withdrawn by x: requeue after reset", ("unreadable", None)),
     ("withdrawn by x: done elsewhere", None),
 ])
 def test_the_requeue_condition_is_read_from_the_reason(reason, want):
-    assert ss.requeue_condition(reason, "aegis-q.5") == want
+    assert ss.requeue_condition(reason, "demo-q.5") == want
 
 
 # --- the alert, once per ticket ---------------------------------------------------------------
