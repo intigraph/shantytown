@@ -94,6 +94,12 @@ Every CLI command loads `[env]` after resolving its root. These values also reac
 child processes and readers that use the process environment directly. The CLI
 restores the caller's environment on return when invoked as a Python function.
 
+The governor's Pushgateway pushes, and the serial-landing metrics reader, authenticate as
+`ST_GOVERNOR_PUSHGATEWAY_USER` with the password read at push time from the absolute path in
+`ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE`. Neither has a built-in value: without the user the
+governor falls back to userinfo in the gateway URL, if any, and serial-landing admission is
+UNKNOWN (missing reader coordinates) rather than borrowing another install's account.
+
 Optional Desire Path metrics delivery uses the supported
 `DESIRE_PATH_METRICS_PUSHGATEWAY` and `DESIRE_PATH_METRICS_PASSWORD_FILE`
 pair in `[env]` (with the normal ambient fallback). Claude settings and both
@@ -211,6 +217,8 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_QUEUE_REQUESTER` | The declared operator whose explicit "now" quote permits Now promotion. No name is embedded in the library. Absence refuses promotion; unreadable configuration refuses rather than falling back. | unset (UNKNOWN) |
 | `SHANTY_BACKLOG_PICKUP` | `1` enables graph-ranked worker pickup after the current anchor ends. Requires the reviewed `seeds_work_rank_v2` stored query and the matching installed v2 consumer; there is no v1 fallback. Unknown query/revision/admission or active background custody prevents pickup. See [pickup gates](cli-dispatch.md#graph-ranked-pickup-after-an-anchor-ends). | unset (off) |
 | `SHANTY_BOARD_METRICS_QUERY` | Named query used by the fleet-owner ranking advisory for reconciled P0 created/closed counts across seven UTC calendar dates. Failed or incomplete coverage is UNKNOWN. | `seeds_board_metrics_v1` |
+| `SHANTY_METRICS_PREFIX` | the first word of every Prometheus series st writes (quiet-time, gaming and ephemeral storage textfiles). Alert rules and dashboards are keyed on series names, so a deployment that already alerts on them declares its existing prefix. A value that is not a valid metric-name start falls back to the default. Falling back, unset or invalid, is said once per process on stderr by the commands that write those textfiles, and as the `metrics prefix` row of `st ops doctor --deploy` (INCOMPLETE only when a declared value is unusable). | `shantytown` |
+| `SHANTY_FOREIGN_UNITS` | systemd user units of another launcher that supervises the same crew, whitespace- or comma-separated. `st fleet tend --install` refuses while one is active or enabled (masked units are ignored), and `--status` warns about it. | unset (no known competitor) |
 | `SHANTY_ONTO_CREW_CLASS` | the class local-name your graph uses for a crew member, resolved under `SHANTY_ONTO_NS`. Point st at your own vocabulary instead of adopting ours. | `CrewMember` |
 | `SHANTY_ONTO_REPORTS_PRED` | the predicate local-name for the supervisor edge. | `reports_to` |
 | `SHANTY_ONTO_STATUS_PRED` | the predicate local-name marking a non-live crew member (its ABSENCE means active, so a forgotten mark leaves a retiree visible rather than hiding a live agent). | `crewStatus` |

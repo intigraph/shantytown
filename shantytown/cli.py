@@ -2292,7 +2292,12 @@ def build_parser() -> argparse.ArgumentParser:
     df.add_argument("--dependency-reason", default="", help="one-line technical reason for a closed gate; queue order is not a dependency")
     df.add_argument("--window", action="store_true",
                     help="explicit real scheduled window; permits a short date instead of an event backstop")
-    df.add_argument("--sattler-reason", default="", help="Administrator rationale for an operator ask behind lower priority")
+    df.add_argument("--admin-reason", default="", help="Administrator rationale for an operator ask behind lower priority")
+    # The flag's earlier name stays accepted, hidden and deprecated: briefs and
+    # scripts written before the rename would otherwise fail on the first install
+    # that carries it. Removing it is a later step of its own, as with old env names.
+    df.add_argument("--sattler-reason", dest="admin_reason", default=argparse.SUPPRESS,
+                    help=argparse.SUPPRESS)
     df.add_argument("-n", "--dry-run", action="store_true")
 
     cr = sub.add_parser("crew", help="who exists, what state, what role")
@@ -2789,7 +2794,7 @@ def build_parser() -> argparse.ArgumentParser:
     ib.add_argument("--json", action="store_true", help="with broadcast: per-recipient durable receipts")
     ib.add_argument("-d", "--durable", action="store_true",
                     help="must-survive: deliver to the recipient's INBOX (an item "
-                         "on the aegis store with the configured backend), then "
+                         "on the work-item store of the configured backend), then "
                          "best-effort live send. Default is ephemeral send-keys.")
     ib.add_argument("--routine", action="store_true",
                     help="with -d only: opt-in batchable progress; scoped admin "
@@ -16779,7 +16784,7 @@ def _cmd_defer(a) -> int:
         r = d.defer(a.item, a.kind, reason, dry_run=a.dry_run,
                     until=getattr(a, "until", "") or "",
                     dependency_reason=getattr(a, "dependency_reason", ""),
-                    sattler_reason=getattr(a, "sattler_reason", ""),
+                    admin_reason=getattr(a, "admin_reason", ""),
                     gate_authority=_me(a) or "", window=getattr(a, "window", False))
     except (DeferRefused, LookupError) as e:
         print(f"  refused: {e}", file=sys.stderr)
@@ -16790,7 +16795,7 @@ def _cmd_defer(a) -> int:
               file=sys.stderr)
         return CANNOT_TELL
     if "gate_scope_flag:" in r.reason:
-        print("  ⚠ gate scope flagged for Sattler on the next natural tend pass.", file=sys.stderr)
+        print("  ⚠ gate scope flagged for the administrator on the next natural tend pass.", file=sys.stderr)
     if r.gate_owner:
         verb = "already has" if r.noop else "would record" if a.dry_run else "recorded and verified"
         print(f"  {a.item} {verb} external gate for {r.gate_owner}, condition {r.condition!r}.")
@@ -23906,13 +23911,15 @@ def _cmd_hold(a) -> int:
         with tempfile.NamedTemporaryFile(mode="w", dir=a.metrics.parent,
                                          delete=False) as stream:
             tmp = Path(stream.name)
-            stream.write(quiet_time_mod.metrics(status))
+            from .deployment_values import metrics_prefix
+            prefix = metrics_prefix(root)
+            stream.write(quiet_time_mod.metrics(status, prefix=prefix))
             from . import quiet_notice
             stream.write(quiet_notice.metrics(root))
             if a.slowdown:
-                stream.write("# HELP aegis_gaming_slowdown_ok Requested scope operations verified.\n"
-                             "# TYPE aegis_gaming_slowdown_ok gauge\n"
-                             f"aegis_gaming_slowdown_ok {int(not slowdown_unknown)}\n")
+                stream.write(f"# HELP {prefix}_gaming_slowdown_ok Requested scope operations verified.\n"
+                             f"# TYPE {prefix}_gaming_slowdown_ok gauge\n"
+                             f"{prefix}_gaming_slowdown_ok {int(not slowdown_unknown)}\n")
         try:
             tmp.chmod(0o644)
             tmp.replace(a.metrics)
@@ -25919,7 +25926,8 @@ def _tend_status(a) -> int:
     # fight a unit that can never run again.
     other = sup_mod.foreign_supervisor(_systemctl_user_active,
                                        _systemctl_user_enabled,
-                                       _systemctl_user_masked)
+                                       _systemctl_user_masked,
+                                       sup_mod.foreign_units(Path(a.root)))
     if other:
         print(f"  ⚠ conflict  {other[0]} is ALSO supervising this crew "
               f"({other[1]})")

@@ -424,6 +424,12 @@ def test_the_pass_log_makes_an_ABSENT_supervisor_detectable(tmp_path):
 ST_BIN = "/usr/bin/st"
 
 
+@pytest.fixture(autouse=True)
+def declared_foreign_units(monkeypatch):
+    # The competing launcher is the deployment's to name; these tests declare one.
+    monkeypatch.setenv("SHANTY_FOREIGN_UNITS", "example-crew-watchdog.timer, example-crew.service")
+
+
 @pytest.fixture
 def unit_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
@@ -469,16 +475,16 @@ def test_install_REFUSES_a_second_supervisor_for_the_same_crew(unit_home, tmp_pa
     flapping nobody can attribute. Refuse — and do NOT switch the other off."""
     changed, msg = supervisor.install(
         ST_BIN, tmp_path / "root", run=lambda c: None,
-        is_active=lambda unit: unit == "gastown-crew-watchdog.timer")
+        is_active=lambda unit: unit == "example-crew-watchdog.timer")
     assert not changed
-    assert "REFUSED" in msg and "gastown-crew-watchdog.timer" in msg
+    assert "REFUSED" in msg and "example-crew-watchdog.timer" in msg
     assert not (unit_home / supervisor.TIMER).exists(), "wrote units anyway"
 
 
 def test_install_REFUSES_a_boot_time_competitor_that_is_not_running_yet(unit_home, tmp_path):
     """THE aegis-np4x1 REGRESSION, and the reason listing the name was not enough.
 
-    gastown-crew.service is a boot-time oneshot. On a host that is up it is
+    example-crew.service is a boot-time oneshot. On a host that is up it is
     INACTIVE — so the is-active check saw nothing, --install proceeded, and the
     next boot brought up a second fleet under the retired aegis-crew-* names.
     Three agents got a twin on one workspace. Nothing errored anywhere.
@@ -486,9 +492,9 @@ def test_install_REFUSES_a_boot_time_competitor_that_is_not_running_yet(unit_hom
     changed, msg = supervisor.install(
         ST_BIN, tmp_path / "root", run=lambda c: None,
         is_active=lambda unit: False,                       # nothing running NOW
-        is_enabled=lambda unit: unit == "gastown-crew.service")
+        is_enabled=lambda unit: unit == "example-crew.service")
     assert not changed, "installed beside a competitor armed for the next boot"
-    assert "REFUSED" in msg and "gastown-crew.service" in msg
+    assert "REFUSED" in msg and "example-crew.service" in msg
     assert "next boot" in msg, "refused without saying the trap is a REBOOT away"
     assert not (unit_home / supervisor.TIMER).exists(), "wrote units anyway"
 
@@ -496,7 +502,20 @@ def test_install_REFUSES_a_boot_time_competitor_that_is_not_running_yet(unit_hom
 def test_the_boot_time_autostart_is_actually_in_the_list(unit_home, tmp_path):
     """A predicate that can see enabled units is worth nothing if the unit that
     motivated it never got named. Both halves of the fix, or neither."""
-    assert "gastown-crew.service" in supervisor.FOREIGN_UNITS
+    assert "example-crew.service" in supervisor.foreign_units()
+
+
+def test_a_fresh_install_knows_no_competitor_until_one_is_declared(unit_home, tmp_path, monkeypatch):
+    monkeypatch.delenv("SHANTY_FOREIGN_UNITS")
+    assert supervisor.foreign_units(tmp_path) == ()
+    assert supervisor.foreign_supervisor(is_active=lambda u: True) is None
+    # The file is the deployment's declaration and beats a stray export.
+    monkeypatch.setenv("SHANTY_FOREIGN_UNITS", "stray.service")
+    (tmp_path / "shantytown.toml").write_text('[env]\nSHANTY_FOREIGN_UNITS = "example-crew.service"\n')
+    assert supervisor.foreign_units(tmp_path) == ("example-crew.service",)
+    changed, msg = supervisor.install(ST_BIN, tmp_path, run=lambda c: None,
+                                      is_active=lambda u: u == "example-crew.service")
+    assert not changed and "example-crew.service" in msg
 
 
 def test_install_proceeds_when_the_competitor_is_disabled(unit_home, tmp_path):
@@ -511,7 +530,7 @@ def test_install_proceeds_when_the_competitor_is_disabled(unit_home, tmp_path):
 def test_masked_and_static_units_do_not_read_as_ARMED(monkeypatch):
     """`systemctl is-enabled` exits NON-zero for a masked unit and ZERO for a
     static one, so an exit-code reading is wrong in BOTH directions. The word is
-    the answer. Our own gastown-crew.service is masked — if `masked` read as
+    the answer. Our own example-crew.service is masked — if `masked` read as
     armed, tend would refuse forever on the unit we deliberately retired."""
     import subprocess as _sp
 
@@ -527,7 +546,7 @@ def test_masked_and_static_units_do_not_read_as_ARMED(monkeypatch):
     for state, (rc, want) in cases.items():
         monkeypatch.setattr(_sp, "run",
                             lambda *a, _s=state, _c=rc, **k: _R(_s + "\n", _c))
-        got = cli._systemctl_user_enabled("gastown-crew.service")
+        got = cli._systemctl_user_enabled("example-crew.service")
         assert got is want, f"is-enabled={state!r} (exit {rc}) read as armed={got}"
 
 
@@ -648,7 +667,7 @@ def test_resolve_st_bin_returns_None_rather_than_a_name_it_cannot_verify():
     assert supervisor.resolve_st_bin(which=lambda n: None, argv0="st") is None
 
 
-def test_gastown_crew_service_is_a_foreign_supervisor():
+def test_a_declared_boot_service_is_a_foreign_supervisor():
     """It was NOT in this list, so the boot-time competing fleet it starts
     walked straight past the check it exists to trip (aegis-np4x1).
 
@@ -657,7 +676,7 @@ def test_gastown_crew_service_is_a_foreign_supervisor():
     case — the one that made this bead — is the test further up.)
     """
     assert supervisor.foreign_supervisor(
-        lambda u: u == "gastown-crew.service") == ("gastown-crew.service",
+        lambda u: u == "example-crew.service") == ("example-crew.service",
                                                    "active now")
 
 
@@ -1059,11 +1078,11 @@ def test_the_crash_loop_retirement_ACTUALLY_WRITES_THE_CARD(tmp_path, monkeypatc
 # the operator had already made the call the refusal exists to demand.
 
 def test_a_masked_unit_is_not_a_foreign_supervisor_even_while_active():
-    """The live case: gastown-crew.service masked, but still reporting active
+    """The live case: example-crew.service masked, but still reporting active
     from its pre-mask boot run. The other FOREIGN_UNITS entry is quiet."""
     assert supervisor.foreign_supervisor(
-        is_active=lambda u: u == "gastown-crew.service",
-        is_masked=lambda u: u == "gastown-crew.service") is None
+        is_active=lambda u: u == "example-crew.service",
+        is_masked=lambda u: u == "example-crew.service") is None
 
 
 def test_masked_beats_enabled_as_well_as_active():
@@ -1076,9 +1095,9 @@ def test_masked_beats_enabled_as_well_as_active():
 def test_an_unmasked_active_unit_still_refuses():
     """The guard must not be softened into uselessness by the masked case."""
     got = supervisor.foreign_supervisor(
-        is_active=lambda u: u == "gastown-crew.service",
+        is_active=lambda u: u == "example-crew.service",
         is_masked=lambda u: False)
-    assert got == ("gastown-crew.service", "active now")
+    assert got == ("example-crew.service", "active now")
 
 
 def test_install_PROCEEDS_past_a_masked_but_still_active_foreign_unit(unit_home, tmp_path):

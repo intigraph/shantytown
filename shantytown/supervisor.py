@@ -14,6 +14,7 @@ tool that quietly wins that argument is a tool that will one day quietly lose it
 from __future__ import annotations
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -66,7 +67,18 @@ WAKE_TOLERANCE_S = 30
 # So a unit that is ENABLED counts. It will supervise this crew again; that it is
 # not doing so this second is timing, not safety. Listing the name alone would not
 # have caught this — the predicate had to change with it.
-FOREIGN_UNITS = ("gastown-crew-watchdog.timer", "gastown-crew.service")
+#
+# WHICH units compete is a fact about the host, not about st: the launcher that
+# predates this one has whatever name its deployment gave it. They are declared
+# in SHANTY_FOREIGN_UNITS (whitespace- or comma-separated); a fresh install
+# knows of no competitor and refuses nothing on that account.
+FOREIGN_UNITS: tuple[str, ...] = ()
+
+
+def foreign_units(root=None) -> tuple[str, ...]:
+    from .deployment import deployment_default
+    declared = deployment_default(root or os.environ.get("SHANTY_ROOT"), "SHANTY_FOREIGN_UNITS") or ""
+    return tuple(unit for unit in re.split(r"[\s,]+", declared) if unit) or FOREIGN_UNITS
 
 
 def unit_dir() -> Path:
@@ -195,7 +207,7 @@ def ours(path: Path) -> bool:
 
 
 def foreign_supervisor(is_active, is_enabled=lambda unit: False,
-                       is_masked=lambda unit: False):
+                       is_masked=lambda unit: False, units=None):
     """Is something else already tending this crew? Returns (unit, why) or None.
 
     THREE predicates, because a supervisor has two ways to EXIST and one way to
@@ -222,7 +234,7 @@ def foreign_supervisor(is_active, is_enabled=lambda unit: False,
     now, an ENABLED one is a trap set for the next reboot, and the second reads
     as a false alarm unless the message says otherwise.
     """
-    for unit in FOREIGN_UNITS:
+    for unit in (foreign_units() if units is None else units):
         if is_masked(unit):
             continue                  # disarmed at the strongest level systemd has
         if is_active(unit):
@@ -252,7 +264,7 @@ def install(st_bin: str, root: Path, *, interval: str = "5min", run=None,
             f"absolute path to the st you are running."
         )
 
-    other = foreign_supervisor(is_active, is_enabled, is_masked)
+    other = foreign_supervisor(is_active, is_enabled, is_masked, foreign_units(root))
     if other:
         unit, why = other
         return False, (

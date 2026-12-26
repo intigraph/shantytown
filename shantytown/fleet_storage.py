@@ -505,7 +505,7 @@ def assess(path: Path, kind: str, *, rec, job, crew, opened, open_unknown, now,
         row.update(decision="keep", reason="preservation archive: owner releases it")
         return row
     if kind in ROOT_LANE:
-        row.update(decision="keep", reason="root lane owns deletion (harding)")
+        row.update(decision="keep", reason="root lane owns deletion")
         return row
     ttl = (rec or {}).get("ttl_s", TTL_S.get(kind)) if rec else TTL_S.get(kind)
     created = (rec or {}).get("created") or row["mtime"]
@@ -701,24 +701,26 @@ def _count(st_root, trigger, n):
 
 
 def metrics(st_root, rows=None) -> str:
-    """aegis_eph_reaped_bytes_total{trigger} and, given a scan, bytes by kind and decision."""
-    out = ["# TYPE aegis_eph_reaped_bytes_total counter"]
+    """<prefix>_eph_reaped_bytes_total{trigger} and, given a scan, bytes by kind and decision."""
+    from .deployment_values import metrics_prefix
+    p = metrics_prefix(st_root)
+    out = [f"# TYPE {p}_eph_reaped_bytes_total counter"]
     try:
         totals = json.loads((Path(st_root) / "storage" / "reaped.json").read_text())
     except FileNotFoundError:
         totals = {}
     except (OSError, ValueError):
-        return "# aegis_eph_reaped_bytes_total UNKNOWN\n"
+        return f"# {p}_eph_reaped_bytes_total UNKNOWN\n"
     for t in ("job-end", "pressure"):
-        out.append(f'aegis_eph_reaped_bytes_total{{trigger="{t}"}} {int(totals.get(t, 0))}')
+        out.append(f'{p}_eph_reaped_bytes_total{{trigger="{t}"}} {int(totals.get(t, 0))}')
     if rows is not None:
-        out.append("# TYPE aegis_eph_storage_bytes gauge")
+        out.append(f"# TYPE {p}_eph_storage_bytes gauge")
         agg = {}
         for r in rows:
             k = (r["kind"], r.get("decision", "keep"))
             agg[k] = agg.get(k, 0) + (r.get("bytes") or 0)
         for (kind, decision), n in sorted(agg.items()):
-            out.append(f'aegis_eph_storage_bytes{{kind="{kind}",decision="{decision}"}} {n}')
+            out.append(f'{p}_eph_storage_bytes{{kind="{kind}",decision="{decision}"}} {n}')
     return "\n".join(out) + "\n"
 
 
