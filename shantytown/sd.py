@@ -242,24 +242,28 @@ class SdTracker(BrTracker):
             args.append(f"--recheck-at={deadline}")
         return change("gate", *args)
 
-    def defer_dependency(self, item_id, blocker, reason):
-        """Verify the native edge before releasing the active item to its gate."""
-        result = self._bd_for(item_id, "dep", "add", item_id, blocker,
-                              "--done-when", "closed", "--json")
-        # Even an error may follow commit. Observe the exact edge, never retry.
+    def _has_dependency(self, item_id, blocker):
         observed = self._bd_for(item_id, "dep", "list", item_id, "--json")
         if observed.returncode != 0:
             raise RuntimeError("dependency readback failed; edge outcome UNKNOWN")
         rows = json.loads(observed.stdout)
-        if not isinstance(rows, list) or not any(
-                isinstance(row, dict) and row.get("issue_id") == item_id
-                and row.get("depends_on_id") == blocker and row.get("type") == "blocks"
-                for row in rows):
-            raise RuntimeError("dependency edge not verified")
-        if result.returncode != 0:
-            from .br import redact_cause
-            cause = redact_cause(result.stderr.strip() or result.stdout.strip())
-            raise RuntimeError(f"sd dep add failed (exit {result.returncode}); edge observed: {cause}")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise RuntimeError("dependency list unreadable")
+        return any(row.get("issue_id") == item_id and row.get("depends_on_id") == blocker
+                   and row.get("type") == "blocks" for row in rows)
+
+    def defer_dependency(self, item_id, blocker, reason):
+        """Verify the native edge before releasing the active item to its gate."""
+        if not self._has_dependency(item_id, blocker):
+            result = self._bd_for(item_id, "dep", "add", item_id, blocker,
+                                  "--done-when", "closed", "--json")
+            # Even an error may follow commit. Observe the exact edge, never retry.
+            if not self._has_dependency(item_id, blocker):
+                raise RuntimeError("dependency edge not verified")
+            if result.returncode != 0:
+                from .br import redact_cause
+                cause = redact_cause(result.stderr.strip() or result.stdout.strip())
+                raise RuntimeError(f"sd dep add failed (exit {result.returncode}); edge observed: {cause}")
         current = self.defer_read(item_id)
         from .protocols import BLOCKER_KIND_LABELS
         notes, force = self._merged_notes(item_id, reason)
@@ -271,7 +275,7 @@ class SdTracker(BrTracker):
         updated = self._bd_for(item_id, *args)
         current = self.defer_read(item_id)
         if (updated.returncode != 0 or current.status != "open" or current.defer_until
-                or reason not in (current.notes or "")
+                or current.notes != notes
                 or set(current.labels) & set(BLOCKER_KIND_LABELS.values())):
             raise RuntimeError("dependency release update readback unproven")
 

@@ -730,9 +730,11 @@ non-success with read-back evidence and no automatic retry. An already-deferred
 item is only a no-op when all requested fields are present.
 
 On Seeds, `bead` requires `resume_when: closed:<blocker-id>` plus a
-`--dependency-reason`. It creates and reads back a native `sd dep add` edge
-with `--done-when closed`, then returns the item to `open`, clears its date
-deferral and removes old blocker-kind labels. The dependency controls readiness.
+`--dependency-reason`. It reuses an existing blocking edge or creates and
+verifies one with `sd dep add --done-when closed`. It returns the item to
+`open`, clears its date deferral, removes old blocker-kind labels and verifies
+the merged notes. The dependency controls readiness, so an explicit `--until`
+is refused before any write.
 A date-only bead request refuses before writing; no unchecked `blocked:bead`
 label is added. Dry runs validate the gate without writing either item or edge.
 
