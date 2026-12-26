@@ -1141,10 +1141,11 @@ st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12
 st agent spawn --list [--json]          # lost starts first (text only), then live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
 st agent spawn --startup-failures [--json]   # Codex launches whose submission was not verified, once each
 st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 highest (default: the item's)
+        [--priority-reason TEXT]        # why it stands above its item; needed for P0 on a pool with priority slots
 st agent spawn --ephemeral ... --track ops    # work track for queue shares: ops | short-term | roadmap | backlog (default roadmap)
 st agent spawn --drain [-n]             # launch queued tickets into free slots (the end paths run this)
 st agent spawn --drain-events FILE [-n] # one spawn per unseen chaski pr-lifecycle event (below)
-st agent spawn --pool status|size N|pause|drain|resume   # see and manage the pool (below)
+st agent spawn --pool status|size N|priority-slots N|pause|drain|resume   # see and manage the pool (below)
 st agent spawn --stop eph-review-1a2b3c # result "stopped", report, teardown
 st agent stop eph-review-1a2b3c [--reason TEXT]   # the same ending; TEXT is added to the result
 st agent spawn --stop q-3f9a1c2b4d5e    # cancel a queued or claimed ticket: moved aside to ephemeral/queue-removed/
@@ -1553,7 +1554,12 @@ re-dispatch spawn-queue". If account admission is busy, the job records the
 refusal reason and the drain stops. Remaining tickets wait for the next drain.
 
 **Pool metrics.** The governor exporter samples `st_eph_pool_live` from the
-ledger and `st_eph_pool_target` from the current size and reserve.
+ledger and `st_eph_pool_target` from the current size, less the priority
+slots and the recruit reserve. `st_eph_pool_priority_slots` and
+`st_eph_pool_priority_slots_free` count the slots only P0 may use.
+`st_eph_pool_priority_wait_max_seconds` is the longest wait of a P0 for a slot in
+the last 24 hours, tickets that still wait included, and
+`st_eph_pool_priority_raised` counts the raises to P0 in that time.
 `st_eph_pool_enabled` is one when the pool is open and zero when paused,
 draining or held by a fleet halt. It does not measure free slots or governor
 admission. `st_eph_pool_recruit_enabled` reports the configured
@@ -2218,6 +2224,7 @@ runtime without editing `shantytown.toml`:
 st agent spawn --pool status        # size, live/size, paused|draining, per-harness and per-job use, queue, TTL breaches
 st agent spawn --pool size 4        # runtime pool size, replacing [ephemeral] max_agents
 st agent spawn --pool size config   # back to the toml cap
+st agent spawn --pool priority-slots 2   # runtime count of slots only P0 may use (`config` = the toml value)
 st agent spawn --pool pause         # nothing launches; fresh spawns still QUEUE (no work lost)
 st agent spawn --pool drain         # nothing launches and fresh spawns are REFUSED; live jobs finish, queued tickets are held
 st agent spawn --pool resume        # clear pause/drain and kick the queue
@@ -2227,10 +2234,46 @@ The state is one file, `<root>/ephemeral/pool.json`, written under the ledger
 lock. A missing or unreadable file is the config's pool, so a corrupt override
 can only fall back. A runtime size never switches on a host whose config says
 `max_agents = 0`. `status` is a read anyone may run, like `--list`; every
-change needs spawn authority. `resume` and `size` kick the queue the same way
+change needs spawn authority. `resume`, `size` and `priority-slots` kick the queue the same way
 a job end does, so there is still no poller. `pool` is a mode of `spawn`
 rather than a new leaf command under `st agent`, because the command surface is pinned
 (`shantytown/surface.py`).
+
+**Priority slots.** The queue starts P0 first, but with every slot held by
+ordinary work a P0 still waits until some job ends. `[ephemeral] priority_slots
+= N` (default 0, off) keeps the last N slots of the pool for P0 jobs. They lie
+inside `max_agents`, so the host never runs more jobs.
+
+- Ordinary work may hold the pool size minus N slots. P0 work may hold all of
+  them, and it fills the reserved slots first: with 10 slots and N = 2, two P0
+  jobs and eight ordinary jobs fill the pool. A freed reserved slot stays free
+  until a P0 takes it. A job of unknown priority is ordinary.
+- One rule (`ephemeral.room`) counts slots for a start by hand, the queue, the
+  recruiter and the free slots shown to the crew. It also applies inside each
+  harness cap and each `max_concurrent`, so ordinary work cannot fill the harness
+  that a P0 needs. A P0 never exceeds those two caps.
+- A pool or cap below 4 keeps one slot, and a cap of 1 keeps none.
+  `priority_slots` at or above `max_agents` is refused. A lower runtime size
+  shrinks the reserve in the same way and ends no job.
+- A reserved slot passes the pool cap only. A pause, a drain, the disk floor, host
+  pressure, the governor and a harness capped at 0 hold a P0 too, and the
+  refusal names which one.
+- A P0 that is queued while it could start kicks the drain at once.
+- The recruiter fills only ordinary slots, also when it picks a P0 item. Its P0
+  ticket may then use a reserved slot like any other.
+- With slots reserved, `--priority 0` on an item that is not P0, or whose
+  priority cannot be read, needs `--priority-reason TEXT`. `--list` shows on every
+  job and ticket who raised it above its item, and why. A retry keeps the priority
+  and the raise of the job it replaces.
+- `--list` and `--pool status` show how many slots are reserved, how many of them
+  are free, the longest wait of a P0 in the last 24 hours (time under a pause
+  counts) and who raised jobs to P0 in that time. A ticket that was cancelled or
+  dropped is not in these two figures.
+
+No running job is ever stopped for a P0. To roll back, set `priority_slots = 0`,
+and clear a runtime value with `--pool priority-slots config`. An st from
+before this setting refuses the whole config over the unknown key, so upgrade
+every host that reads the file first.
 
 **Per-job concurrency.** `[ephemeral.limits.<job>] max_concurrent = n` caps
 live jobs of one type. Over it, a spawn queues like any over-cap spawn, and
@@ -2483,6 +2526,7 @@ recruitment_launch_ready = false # separate signed-controller gate; no runtime w
 # [ephemeral.apply] attended = false # apply jobs under this account; see "Attended apply jobs"
 queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
 queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, pauses not counted; 0 = never
+priority_slots = 0          # the last N of max_agents take only P0 jobs; must be below max_agents; 0 = off
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`
