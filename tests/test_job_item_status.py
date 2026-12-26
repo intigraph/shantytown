@@ -941,3 +941,121 @@ def test_seeds_closes_and_releases_in_one_guarded_write(quipu):
     with pytest.raises(ValueError):
         close(None)
     assert len(calls) == 3
+
+
+def prepare_binding(root, board, monkeypatch, *, enabled=True, haul=False, fault=None):
+    from shantytown import job_evidence, task_checkpoint
+
+    put(board)
+    launch(root)
+    attempt(root, board)
+    rec = eph.read(root, NAME)
+    rec.update(pr=245, publication=dict(repo="o/n", pr=245, branch=f"wt/{NAME}",
+                                        head="a" * 40, verified=True, final=True),
+               end_publication=dict(state="published", final=True, pr=245, head="a" * 40))
+    if haul:
+        rec["bound_haul"] = dict(members=[dict(id=i, outcome="done") for i in ("it-2", "it-3")])
+        put(board, "it-2")
+    if fault == "review":
+        rec["job"] = "review"
+    elif fault == "refusal":
+        rec["publication_refusal"] = "refused"
+    elif fault == "interim":
+        rec["publication"]["final"] = False
+    elif fault == "forge":
+        rec["forge"] = "forgejo"
+    elif fault == "owner":
+        rec["publication"]["branch"] = "wt/eph-task-0000bb"
+    eph.write(root, rec)
+    task_checkpoint._save(root, rec, publication_items={}, board_binding=enabled)
+    end(root, said=WAITS)
+    monkeypatch.setattr(cli, "_tracker", lambda a: board)
+    saved = job_evidence.deliver(root, NAME, create=cli._spawn_result_evidence(types.SimpleNamespace(root=root)),
+                                 comment=lambda *_: None)
+    return saved["report_evidence"]["item"]
+
+
+@pytest.mark.parametrize("haul", [True, False])
+def test_board_binding_retry(tmp_path, board, monkeypatch, haul):
+    child = prepare_binding(tmp_path, board, monkeypatch, haul=haul)
+    path = eph.ledger_dir(tmp_path) / (NAME + eph.BINDING_SUFFIX)
+    expected = json.loads(path.read_text())
+    path.unlink()  # A later repair can replace the branch owner's copy.
+    writes = []
+    update = board.update
+
+    def refuse_once(item, **fields):
+        if "notes" in fields:
+            writes.append(fields)
+            if len(writes) == 1:
+                raise RuntimeError("refused")
+        update(item, **fields)
+
+    monkeypatch.setattr(board, "update", refuse_once)
+    assert "binding" in attempt(tmp_path, board)
+    assert not row(board, child).get("notes")
+    assert "binding" in jis.line(eph.read(tmp_path, NAME))
+    assert jis.retry(tmp_path, lambda: board) == []
+    observed = row(board, child)
+    assert observed["status"] == "closed" and observed["created_by"] == NAME
+    assert observed["parent"] == expected["items"][0]
+    if haul:
+        assert expected["items"] == ["it-2", "it-3"]
+    key, payload = observed["notes"].split("\n")
+    assert key == "binding-v1 github:o/n#245;" and "github:o/n#24;" not in key
+    assert json.loads(payload) == expected
+    assert len(writes) == 2 and writes[0] == writes[1]
+    assert attempt(tmp_path, board) == "" and len(writes) == 2
+
+
+@pytest.mark.parametrize("fault", ["off", "refusal", "interim", "forge", "owner", "review"])
+def test_board_binding_absent(tmp_path, board, monkeypatch, fault):
+    child = prepare_binding(tmp_path, board, monkeypatch, enabled=fault != "off", fault=fault)
+    assert attempt(tmp_path, board) == ""
+    assert not row(board, child).get("notes")
+    assert "binding" not in eph.read(tmp_path, NAME)["item_status"]
+
+
+def test_board_binding_example():
+    from shantytown.publication_binding import board_notes
+    document = dict(version=1, forge="github", repo="example/widget", pr=245,
+                    branch="wt/raptor-3f9a1c", head="a" * 40, owner_job="raptor-3f9a1c",
+                    publisher_job="raptor-3f9a1c", items=["demo-12"], verified=True, final=True)
+    key, payload = board_notes(document).split("\n")
+    assert key == "binding-v1 github:example/widget#245;"
+    assert json.loads(payload) == document
+    assert board_notes(dict(document, pr=24)).splitlines()[0] not in key
+
+
+def test_board_binding_lost_acknowledgement(tmp_path, board, monkeypatch):
+    child = prepare_binding(tmp_path, board, monkeypatch)
+    update = board.update
+
+    def lost(item, **fields):
+        update(item, **fields)
+        if "notes" in fields:
+            raise subprocess.TimeoutExpired("update", 2)
+
+    monkeypatch.setattr(board, "update", lost)
+    assert "TimeoutExpired" in attempt(tmp_path, board)
+    landed = row(board, child)
+    assert "binding-v1" in landed["notes"]
+    assert jis.retry(tmp_path, lambda: board) == []
+    assert row(board, child) == landed
+
+
+@pytest.mark.parametrize("change", [{"status": "open"}, {"created_by": "other"}, {"notes": "occupied"}])
+def test_board_binding_refuses_unsafe_child(tmp_path, board, monkeypatch, change):
+    child = prepare_binding(tmp_path, board, monkeypatch)
+    board.update(child, **change)
+    before = row(board, child)
+    assert "binding" in attempt(tmp_path, board)
+    assert row(board, child) == before
+    assert "publication binding" in "\n".join(eph.render([eph.read(tmp_path, NAME)], NOW))
+
+
+def test_board_binding_config(tmp_path):
+    assert not config._ephemeral(tmp_path, {}).board_binding
+    assert config._ephemeral(tmp_path, {"board_binding": True}).board_binding
+    with pytest.raises(config.ConfigError, match="board_binding"):
+        config._ephemeral(tmp_path, {"board_binding": "true"})

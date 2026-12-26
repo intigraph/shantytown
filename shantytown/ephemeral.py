@@ -7778,6 +7778,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             try:
                 if note := task_checkpoint.preserve(root, current, api_context=request,
                                                      publication_items=policy.ephemeral.publication_items,
+                                                     board_binding=policy.ephemeral.board_binding,
                                                      verdict=verdict, summary=summary):
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.

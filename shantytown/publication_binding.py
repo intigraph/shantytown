@@ -1,6 +1,8 @@
 """Private GitHub lifecycle evidence produced only at final controller read-back."""
 from __future__ import annotations
 
+import json
+
 from . import ephemeral as eph
 from .pr_preflight import BEAD
 
@@ -84,3 +86,9 @@ def publish(root, rec, additional):
                     head=pub['head'], owner_job=owner, publisher_job=publisher,
                     items=linked, verified=True, final=True)
     eph._write_record(root, eph.ledger_dir(root) / (owner + eph.BINDING_SUFFIX), document)
+    return document
+
+
+def board_notes(document):
+    key = f"binding-v1 {document['forge']}:{document['repo']}#{document['pr']};"
+    return key + "\n" + json.dumps(document, separators=(',', ':'))
