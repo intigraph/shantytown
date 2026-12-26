@@ -156,7 +156,8 @@ def test_the_drain_applies_the_configured_age_limit(store, monkeypatch):
     toml = root / "shantytown.toml"
     toml.write_text("[ephemeral]\nmax_agents = 1\nqueue_age_limit_hours = 0\n")
     assert _st(root, "--drain") == cli.OK
-    assert eph.tickets(root) == [t] and not comments     # 0 = never
+    # The empty board marks the priority stale, but a zero limit never expires the ticket.
+    assert eph.tickets(root) == [dict(t, priority_missing=True)] and not comments
     toml.write_text("[ephemeral]\nmax_agents = 1\nqueue_age_limit_hours = 48\n")
     assert _st(root, "--drain") == cli.OK
     assert eph.tickets(root) == [] and not launched

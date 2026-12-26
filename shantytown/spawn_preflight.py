@@ -15,6 +15,10 @@ class GovernorExclusion(str):
     """A measured optional-work exclusion, never an account/capacity refusal."""
 
 
+class PriorityWait(GovernorExclusion):
+    """A queued item below the current governor floor may run in a later tier."""
+
+
 GATES = ('credential', 'publication', 'governor')
 
 

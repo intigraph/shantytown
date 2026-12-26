@@ -23,7 +23,7 @@ from datetime import datetime
 from functools import cache
 from types import SimpleNamespace
 
-from . import ephemeral as eph
+from . import ephemeral as eph, queue_priority
 
 #: Cap eligible candidates only after ranking the complete ready snapshot.
 PICK_LIMIT = 50
@@ -315,7 +315,7 @@ def free_slots(root, policy, live=None, queued=None) -> int:
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    used = [*eph.slot_holders(live), *queued]
+    used = [*eph.slot_holders(live), *eph.taking_slots(queued)]
     return min(max(0, policy.max_agents - policy.recruit_reserve) - len(used),
                target(policy) - sum(1 for job in used if not eph.urgent(job)))
 
@@ -324,7 +324,8 @@ def harness_room(root, policy, harness, live=None, queued=None) -> int:
     """This harness's cap minus its live jobs and queued tickets. Caller holds lock()."""
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    used = [r for r in [*eph.slot_holders(live), *queued] if r.get("harness") == harness]
+    used = [r for r in [*eph.slot_holders(live), *eph.taking_slots(queued)]
+            if r.get("harness") == harness]
     return eph.room(used, eph.harness_cap(policy, harness), policy.priority_slots)
 
 
@@ -526,8 +527,9 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
                 continue
             req = eph.Request(job="task", item=pick["item"], repo=pick["repo"], harness=harness,
                               forge="forgejo" if pick["repo"] in forgejo else "github")
-            ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
-                                    requester=REQUESTER, now=now)
+            ticket = queue_priority.place(
+                eph.ticket_for(req, harness=harness, priority=pick["priority"],
+                               requester=REQUESTER, now=now), pick["priority"], now)
             ticket["auto_harness"] = True
             ticket["rank"] = pick.get("rank")
             ticket["recruit"] = {"source": source, "tier": pick["tier"]}
@@ -699,7 +701,7 @@ READY_WORK_SOURCE = "chaski:ready-work"
 
 
 def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, forgejo=frozenset(),
-                       now=None, bound=None) -> tuple[dict | None, str]:
+                       now=None, bound=None, observed_at=0.0) -> tuple[dict | None, str]:
     """Queue ONE task ticket for a ready-work event that passed ready_work_check.
 
     Returns (ticket, "") or (None, why). The ticket is the pool's own kind
@@ -748,8 +750,9 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
         if not bound:
             req = eph.Request(job="task", item=ev["item"], repo=repo, harness=harness,
                               forge="forgejo" if repo in forgejo else "github")
-        ticket = eph.ticket_for(req, harness=harness, priority=level,
-                                requester=REQUESTER, now=now)
+        ticket = queue_priority.place(
+            eph.ticket_for(req, harness=harness, priority=level, requester=REQUESTER, now=now),
+            level, observed_at)
         ticket["rank"] = row.get("rank")
         if bound:
             from .pr_events import ready_work_wire
