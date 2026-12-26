@@ -453,7 +453,7 @@ locking and rehearsal checks. A failed leg or hold stops the sequence. Report
 the before and after measurements or the blocked step to the lead. Reconcile
 uncertain effects before considering any new request.
 
-## Terminal reconciliation (staged, disabled by default)
+## Terminal reconciliation (legacy, disabled by default)
 
 Item ownership and job execution are separate records. A task such as `task-1`
 keeps its permanent worker; `eph-task-abcdef` identifies an execution attempt.
@@ -461,7 +461,12 @@ At admission the controller captures the exact item owner and revision when
 available. An unreadable or temporary owner leaves that capture unknown. It
 does not assign a guessed owner.
 
-The first terminal result now includes a reconciliation outbox in the same
+With the consumer off, new results queue no reconciliation request. Scoped
+terminal verifiers still receive the key and result under `terminal_reconciliation`.
+These fields alone cannot trigger recovery. The separate item status writer
+continues to settle the job's claim.
+
+Only with the consumer on does the first result include an outbox in the same
 atomic, fsynced job-ledger write. Report, timeout, launch failure and stop use
 that shared result path. Duplicate endings keep the first result and request.
 Teardown retains the ledger and does not depend on tracker availability.
@@ -491,7 +496,8 @@ Held source, checkpoints, blockers and Ask metadata are retained.
 The PR event drain can retain fresh merge observations only when repository,
 PR number, exact head, default base, merge commit and explicit item/job relation
 agree. Duplicate observations are idempotent; late observations retain the
-original terminal result. PR titles, URLs and webhook text are not acceptance.
+original terminal result. Jobs without requests store the proof in `terminal_merge`.
+PR titles, URLs and webhook text are not acceptance.
 
 Automatic close from a merge proof is **not implemented or enabled** in this stage.
 (A job's own statement can close its item, see
@@ -999,14 +1005,17 @@ The job record is the source of truth. It starts at
 `<root>/ephemeral/<name>.json`. During reap, a job marked done can move to
 `<root>/ephemeral/archive/YYYY-MM/<name>.json` once it ended more than 24 hours
 ago, has a recorded result and its keyed result event was delivered. The
-worktree must be gone, any mini retired, and terminal reconciliation neither
-pending nor unknown. A job undergoing settings retirement waits until a later
-pass.
+worktree must be gone and any mini retired. Pending final verification, item
+status writes and queued or posting verdict comments keep records hot.
+Pending or unknown terminal reconciliation holds a record only while the
+consumer is enabled. Otherwise the archive preserves the request as evidence.
+A job undergoing settings retirement waits until a later pass.
 
 Under the ledger lock, reap rechecks each candidate, appends a lookup row to
 `archive/index.jsonl` and atomically renames the file. Readers use the latest
 row per name and skip missing files. A late merge can return an archived job
-to the hot directory for reconciliation. Reads by name search both locations.
+to the hot directory for reconciliation only while the consumer is enabled.
+Reads by name search both locations.
 By default `records(root)` scans only the hot directory. History callers use
 `records(root, include_archive=True)` and can pass `where` to filter archived
 index rows. The economics report scans both locations under one shared scan

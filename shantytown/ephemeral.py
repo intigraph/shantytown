@@ -6196,10 +6196,12 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
             if cause == "usage limit":
                 rec["capacity_retry"] = _usage_ticket(rec)
                 rec["result"].update(rec.get("usage_limit", {}))
-            from .terminal_reconciliation import request
-            outbox = request(rec)
-            if outbox is not None:
-                rec['terminal_reconciliation'] = outbox
+            from .terminal_reconciliation import enabled, request
+            reconcile = enabled(root)
+            if reconcile or 'terminal_scope' in rec:
+                evidence = request(rec, verification_only=not reconcile)
+                if evidence is not None:
+                    rec['terminal_reconciliation'] = evidence
             from .job_item_status import request_settle
             request_settle(rec)
             write(root, rec)
