@@ -3880,7 +3880,22 @@ def job_uv_cache_dir(rec: dict) -> Path | None:
     workspace = rec.get("workspace")
     if not workspace:
         return None
-    return Path(workspace).absolute() / ".work" / "job-env" / JOB_TOOL_ENV["UV_CACHE_DIR"]
+    # A checkout can supply a link even when the cache itself is absent.
+    # Leave missing directories for uv so other jobs create nothing.
+    path = Path(workspace).absolute()
+    for part in (".work", "job-env", JOB_TOOL_ENV["UV_CACHE_DIR"]):
+        path /= part
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise Refused(f"Cannot check UV_CACHE_DIR component {path}: {error.strerror}. "
+                          "Refusing to launch.") from error
+        if not stat.S_ISDIR(mode):
+            reason = "a symlink" if stat.S_ISLNK(mode) else "not a directory"
+            raise Refused(f"UV_CACHE_DIR component {path} is {reason}. Refusing to launch.")
+    return path
 
 
 def job_uv_cache_env(root, rec: dict) -> dict:
@@ -3893,8 +3908,8 @@ def job_uv_cache_env(root, rec: dict) -> dict:
     worktree leaves with it. Measured with uv 0.10.2 for this repository's test
     command: the first run on an empty cache took 1.2 s and wrote 80 MB.
 
-    `UV_CACHE_DIR` in the deployment's `[env]` table wins: that table does not
-    otherwise reach a job's process, so carrying it here is what makes it work.
+    `UV_CACHE_DIR` in the deployment's `[env]` table wins. Claude's
+    standard carried settings do not include this key.
     The ambient value is not read: a launcher started from a job's own shell
     would hand that job's cache path to the next job.
     """

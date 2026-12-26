@@ -27,17 +27,23 @@ def launch(tmp_path, monkeypatch):
     result = tmp_path / "seen"
     claude = bindir / "claude"
     claude.write_text(f"#!{sys.executable}\nimport os, pathlib\n"
+                      "if os.environ.get('WRITE_CACHE'):\n"
+                      "    cache = pathlib.Path(os.environ['UV_CACHE_DIR'])\n"
+                      "    cache.mkdir(parents=True, exist_ok=True)\n"
+                      "    (cache / 'marker').touch()\n"
                       f"pathlib.Path({str(result)!r}).write_text(os.environ.get('UV_CACHE_DIR', '<unset>'))\n")
     claude.chmod(0o700)
     rec = {"name": JOB, "workspace": str(workspace)}
 
-    def run(name=JOB, job=rec, ambient=None):
+    def run(name=JOB, job=rec, ambient=None, write_cache=False):
         monkeypatch.setattr(ephemeral, "read", lambda r, n: job if n == JOB else None)
         line = get("claude").launch(Agent(name, harness="claude", workspace=str(workspace)),
                                     str(tmp_path / "settings.json"), root)
         env = {"HOME": str(tmp_path), "PATH": str(bindir) + os.pathsep + os.defpath}
         if ambient:
             env["UV_CACHE_DIR"] = ambient
+        if write_cache:
+            env["WRITE_CACHE"] = "1"
         subprocess.run(["/bin/sh", "-c", line], check=True, env=env)
         return result.read_text()
     run.root, run.workspace = root, workspace
@@ -63,3 +69,16 @@ def test_a_job_without_a_worktree_still_runs(launch):
 def test_the_deployments_declared_uv_cache_wins(launch):
     (launch.root / "shantytown.toml").write_text('[env]\nUV_CACHE_DIR = "/operator/uv"\n')
     assert launch() == "/operator/uv"
+
+
+@pytest.mark.parametrize("component", [".work", ".work/job-env", ".work/job-env/uv-cache"])
+def test_launch_refuses_linked_uv_cache_component(launch, tmp_path, component):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = launch.workspace / component
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ephemeral.Refused, match="UV_CACHE_DIR.*symlink"):
+        launch(write_cache=True)
+    assert not list(outside.iterdir())
