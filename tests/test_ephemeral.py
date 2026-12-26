@@ -3366,6 +3366,47 @@ def test_spawn_reclaim_launches_below_the_floor_and_ordinary_stays_queued(
     assert len(launched) == 1 and len(eph.tickets(root)) == 2
 
 
+def test_carried_overrides_name_a_reclaim_job_by_its_own_flag():
+    # A requeued or drained reclaim ticket was audited as "--despite-reclaim",
+    # a flag that does not exist; the audit must name the one the operator typed.
+    line = cli._spawn_carried_overrides(
+        {"preflight_overrides": {eph.RECLAIM: "free build output", "ci": "known red"},
+         "requester": "hammond"})
+    assert "--reclaim 'free build output'" in line
+    assert "--despite-ci 'known red'" in line
+    assert "--despite-reclaim" not in line
+
+
+def test_drain_judges_reclaim_from_the_same_disk_reading_as_the_hold(
+        store, monkeypatch):
+    # The drain read the disk twice: once for the hold, once for reclaim. A
+    # blind first reading (hold everything) with a low second one let the
+    # claim see disk_reclaim=True under a lost floor.
+    root, _panes, _launched = store
+    (root / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 3\nunattended = false\nrequire_verified_identity = true\n"
+        "recruit = false\ndisk_floor_gb = 22\n")
+    state = _disk(monkeypatch, None)
+    real_read = disk_mod.read
+    calls = []
+    def read(policy, root_, **kw):
+        r = real_read(policy, root_, **kw)
+        calls.append(r.state)
+        state["free"] = 21          # every later reading is low, not lost
+        return r
+    monkeypatch.setattr(disk_mod, "read", read)
+    seen = []
+    def claim_next(root_, **kw):
+        seen.append((kw["disk_hold"], kw["disk_reclaim"]))
+        return None, []
+    monkeypatch.setattr(eph, "claim_next", claim_next)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _st(root, "--drain") == cli.OK
+    assert calls and calls[0] == disk_mod.LOST
+    (hold, reclaim), *_ = seen
+    assert "held" in hold and reclaim is False
+
+
 def test_setting_only_role_may_not_mark_a_reclaim_job():
     flags = {f for act in cli.setting_only_refused(cli._spawn_parser_of(object()))
              for f in act.option_strings}

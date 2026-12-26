@@ -8487,7 +8487,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
 
 def _spawn_carried_overrides(ticket) -> str:
     """The admission overrides a queued launch carries, as the audit names them."""
-    parts = [f"--despite-{gate} {reason!r}"
+    from . import ephemeral as eph
+    # reclaim shares the overrides map but its flag is --reclaim, not
+    # --despite-reclaim: the audit must name a flag the operator can type.
+    parts = [f"--{gate} {reason!r}" if gate == eph.RECLAIM else f"--despite-{gate} {reason!r}"
              for gate, reason in sorted((ticket.get("preflight_overrides") or {}).items())]
     if ticket.get("despite_blocker"):
         parts.append(f"--despite-blocker {ticket['despite_blocker']!r}")
@@ -11084,7 +11087,8 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         reading = disk_mod.read(policy, a.root)
         disk_hold = reading.refusal()
         if _spawn_floor_reap(a, policy, reading):
-            disk_hold = disk_mod.read(policy, a.root).refusal()
+            reading = disk_mod.read(policy, a.root)
+            disk_hold = reading.refusal()
         r = eph.routing(policy)
         # A job launched seconds ago is not in the CPU reading yet. Wait for it, with
         # no lock held, so one low reading cannot admit the whole queue.
@@ -11103,7 +11107,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 a.root, cap=r["cap"], now=time.time(),
                 harness_caps=r["harness_caps"], shares=r["shares"],
                 job_caps=r["job_caps"], disk_hold=disk_hold, host_hold=host_hold,
-                disk_reclaim=disk_mod.read(policy, a.root).state == disk_mod.LOW,
+                # From the same reading as disk_hold: a second read could see a
+                # different floor and admit a reclaim job the hold did not judge.
+                disk_reclaim=reading.state == disk_mod.LOW,
                 item_state=lambda i: states[i] if i in states else _spawn_item_state(a, i),
                 skip=skip, alert_ids=alert_readers)
         for note in notes:
