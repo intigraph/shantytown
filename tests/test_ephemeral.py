@@ -8873,7 +8873,7 @@ def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("case", ["idle", "busy", "reported", "stale", "helper", "duplicate", "daemon",
-                                  "release", "outside", "sandbox", "script", "script_busy"])
+                                  "release", "outside", "sandbox", "script", "script_env", "script_busy"])
 def test_local_codex_reminder(tmp_path, case):
     """A real runtime child launches the hook through a wrapper while its sibling runs."""
     import sys
@@ -8902,7 +8902,8 @@ def test_local_codex_reminder(tmp_path, case):
         runtime.symlink_to(sys.executable)
     if case.startswith("script"):
         server = tmp_path / "server"
-        server.write_text("#!/bin/sh\nread line\n")
+        interpreter = "/usr/bin/env sh" if case == "script_env" else "/bin/sh"
+        server.write_text(f"#!{interpreter}\nread line\n")
         server.chmod(0o700)
         (tmp_path / "config.toml").write_text(f'[mcp_servers.example]\ncommand="{server}"\nargs=["private"]\n')
     hook = tmp_path / "hook.py"
@@ -8933,14 +8934,15 @@ try:
     if case in ("release", "outside", "sandbox"):
         folder = root if case == "outside" else root / "releases" / "version" / "bin"
         child = "codex-linux-sandbox" if case == "sandbox" else "codex-code-mode-host"
-        children.append(subprocess.Popen([folder / child, "-c", "read private"], stdin=subprocess.PIPE))
+        children.append(subprocess.Popen([folder / child, "-c", "read private"],
+                                         stdin=subprocess.PIPE, start_new_session=case == "release"))
     if case in ("busy", "script_busy"):
         children.append(subprocess.Popen(["sleep", "31"], start_new_session=True))
     if case in ("helper", "duplicate"):
         children.append(subprocess.Popen(["sleep", "30"]))
     if case == "duplicate":
         children.append(subprocess.Popen(["sleep", "30"]))
-    for _ in range(2 if case in ("idle", "helper", "release", "script") else 1):
+    for _ in range(2 if case in ("idle", "helper", "release", "script", "script_env") else 1):
         subprocess.run(["sh", "-c", '"$1" hook.py "$2"; exit $?', "sh", python, name], check=True)
 finally:
     for child in children:
@@ -8951,7 +8953,7 @@ finally:
                             env=dict(os.environ, XDG_RUNTIME_DIR=str(tmp_path), CODEX_HOME=str(tmp_path),
                                      PYTHONPATH=str(Path(eph.__file__).resolve().parents[1])),
                             capture_output=True, text=True, check=True, timeout=25)
-    if case in ("idle", "helper", "release", "script"):
+    if case in ("idle", "helper", "release", "script", "script_env"):
         assert json.loads(result.stdout)["decision"] == "block"
         assert notify.unattended_shell_block("ready", "codex", agent=name, root=tmp_path)
     else:

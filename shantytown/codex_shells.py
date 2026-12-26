@@ -101,6 +101,12 @@ def _server_launch(argv, executable, helpers):
         if not line.startswith(b"#!") or not line.endswith(b"\n"):
             continue
         prefix = tuple(os.fsdecode(line[2:]).strip().split(None, 1))
+        # env replaces itself, leaving the selected interpreter as argv[0].
+        if len(prefix) == 2 and prefix[0] == "/usr/bin/env":
+            interpreter = shutil.which(prefix[1])
+            if (interpreter and argv == (prefix[1], path, *command[1:])
+                    and Path(interpreter).samefile(executable)):
+                return command
         if (prefix and argv == (*prefix, path, *command[1:])
                 and Path(prefix[0]).samefile(executable)):
             return command
@@ -136,7 +142,14 @@ def local_job_count(session):
     commands = claude_shells._args(children)
     if commands is None or set(commands) != set(children):
         raise InspectionError("incomplete child arguments")
-    helpers = _tool_commands() if commands else Counter()
+    busy = _count_commands(runtime, commands) if commands else 0
+    if session_process.read(session["pid"]) != session:
+        raise InspectionError("changed session")
+    return busy
+
+
+def _count_commands(runtime, commands):
+    helpers = _tool_commands()
     binary = Path("/proc", runtime, "exe").resolve(strict=True)
     # A system-wide bin directory must never make arbitrary commands helpers.
     release = binary.parent.parent
@@ -158,13 +171,13 @@ def local_job_count(session):
             helpers[helper] -= 1
             if helpers[helper] < 0:
                 raise InspectionError("ambiguous tool server count")
+        elif standalone and executable != binary and executable.is_relative_to(release):
+            continue
         elif os.getsid(int(pid)) != os.getsid(int(runtime)):
             busy += 1
-        elif not (standalone and executable != binary and executable.is_relative_to(release)):
+        else:
             safe = re.sub(r"[^a-zA-Z0-9_.+-]", "_", executable.name)
             raise InspectionError(f"unknown child {safe}")
-    if session_process.read(session["pid"]) != session:
-        raise InspectionError("changed session")
     return busy
 
 

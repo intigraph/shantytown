@@ -937,16 +937,16 @@ Protected jobs submit through the mailbox and get no reminder.
 
 For this reminder alone, a Codex job without a control daemon checks the
 recorded session process and follows the Stop hook’s ancestry to the Codex
-runtime. The hook branch includes its wrappers. The Linux sandbox and commands
-in their own session count as work. An enabled stdio server must match the
+runtime. The hook branch includes its wrappers. The Linux sandbox always counts
+as work. An enabled stdio server must match the
 configured executable and arguments, including the interpreter and optional
 argument from a script’s shebang when present. Extra matches are ambiguous.
-Other same-session helpers must resolve inside the running standalone Codex
+Other helpers must resolve inside the running standalone Codex
 release (`releases/<version>/bin/codex`), excluding the runtime itself and
-the sandbox. An unknown child skips the reminder and logs only its filename.
+the sandbox. Remaining children in their own session count as work.
+An unknown child skips the reminder and logs only its filename.
 An unreadable or ambiguous tree also skips the reminder with one diagnostic.
-A daemon identity
-file keeps the usual server check even if the file is malformed.
+A daemon identity file keeps the usual server check even if the file is malformed.
 
 Every job ending runs through one path, whichever process runs it: the job's own
 `--report`, a `--stop` or `--retry` by its lead, the tend reaper, a budget end,
