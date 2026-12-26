@@ -7113,6 +7113,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 report_unsaved = False
                 job_launch.mailbox_call(spec, digest, 'submit', message)
                 print(f"queued result for {spec['principal']}; controller delivery and teardown pending")
+                from . import entities_used
+                # A protected job's report took this early return and never saw
+                # the warning the unbound path prints, though its block is stored.
+                if entities_used.briefed(spec.get('request', {})):
+                    if warned := entities_used.warning(entities_used.parse(message['summary'])):
+                        print(warned, file=sys.stderr, flush=True)
                 return OK
         except eph.Refused as error:
             return refusal(f'  refused: {error}')
