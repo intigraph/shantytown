@@ -1219,8 +1219,19 @@ identities through repository-scoped head-SHA lookup, bounded task pagination an
 fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
 On GitHub and Forgejo, attended reviewers can run
 `st agent spawn --read pr-delta --read-id OLD_SHA..NEW_SHA` with two full
-commit IDs. The controller returns a file list, incoming main commits, merge
-resolutions and the full two-tree patch within the 4 MiB diff limit. NEW must
+commit IDs. The file list and OLD-to-NEW patch omit paths whose content and
+mode in NEW match every merge base of main and NEW. The controller counts
+these omissions and names paths OLD changed against its own main merge bases
+that now match main. If a repair undoes an incoming change so OLD and NEW
+match, Files and Patch show the merge-base-to-NEW difference under
+`incoming change taken back`. The controller reports the incoming commit count and newest 20
+commits, and shows merge resolutions independently of the path filter.
+If the terminal cuts the output, append `:1` to the read ID and read through
+the last numbered part, restarting if the displayed main SHA changes.
+Each part contains up to 16,000 characters plus a header. The controller
+checks the heads on every request and can reuse the completed comparison
+from a bounded cache while the job, commits and head evidence still match.
+The complete comparison still has a 4 MiB limit. NEW must
 be the current pinned head or a head verified by an earlier review of this PR.
 OLD must be its ancestor or an earlier verified head, even after a force push.
 If main already contains NEW, the comparison returns UNKNOWN because the

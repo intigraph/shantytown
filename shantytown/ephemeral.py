@@ -5473,6 +5473,9 @@ The controller posts the verdict. Landing uses the native forge helper, which in
             job_prompt += """
 For a repaired pull request, use st agent spawn --read pr-delta --read-id <OLD_SHA>..<NEW_SHA>
 with full commit IDs. Inspect the files, patch, incoming main commits and merge resolutions.
+Files unchanged from main are intentionally omitted. This is complete evidence and no reason for BLOCKED.
+If output is cut, append :1 to the read ID, then read every numbered part through the displayed total.
+Restart if the main SHA changes between parts.
 Use st agent spawn --read pr-status to check the hold label. A red hold-gate alone while held
 and checks still running are no reason for BLOCKED. Report them and give a review verdict.
 Other failures still count. Never lift a hold."""

@@ -1,4 +1,6 @@
 """Two-tree review evidence from controller-bound commit objects."""
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +14,7 @@ from . import ephemeral as eph, forge_lifecycle, pr_events, pr_preflight
 from .job_reads import bounded_output
 
 LIMIT = pr_preflight.DIFF_LIMIT
+PART_SIZE = 16000
 FETCH_LIMIT = 64 * 1024 * 1024
 
 
@@ -70,7 +73,7 @@ def earlier_heads(rec, root):
     return heads
 
 
-def compare(rec, info, old, new, *, root):
+def compare(rec, info, old, new, *, root, part=0):
     main = info['base'].get('sha')
     if info['base'].get('ref') != 'main' or not eph._SHA.fullmatch(main or ''):
         raise eph.Refused('PR main identity unproved')
@@ -83,10 +86,58 @@ def compare(rec, info, old, new, *, root):
         raise eph.Refused('NEW is not a verified head of this PR')
     known_old = old in prior and prior[old][0] < cutoff
     try:
-        with tempfile.TemporaryDirectory() as directory:
-            return render(rec, directory, old, new, main, known_old)
+        result = comparison(rec, root, old, new, main, known_old, part)
+        if not part:
+            return result
+        count = (len(result) + PART_SIZE - 1) // PART_SIZE
+        if part > count:
+            raise eph.Refused(f'PR delta has only {count} parts')
+        start = (part - 1) * PART_SIZE
+        page = f'Part {part}/{count} (main {main})\n' + result[start:start + PART_SIZE]
+        if len(page.encode()) > LIMIT:
+            raise eph.Refused('forge diff exceeds read bound; response UNKNOWN')
+        return page
     except (OSError, UnicodeError, subprocess.SubprocessError, pr_preflight.Refused):
         raise eph.Refused('PR delta unavailable; response UNKNOWN') from None
+
+
+def _checksum(key, data):
+    digest = hashlib.sha256(json.dumps(key, separators=(',', ':')).encode())
+    digest.update(data)
+    return digest.hexdigest()
+
+
+def comparison(rec, root, old, new, main, known_old, part):
+    # Separate CLI invocations share a bounded set of controller-owned slots.
+    # A collision costs a render. Never reuse an earlier-head exception when
+    # OLD now requires ancestry proof.
+    if root is not None:
+        slot = hashlib.sha256(rec['name'].encode()).hexdigest()[0]
+        path = Path(root) / 'review-deltas' / slot
+        key = [1, rec['name'], rec.get('spawned_at'), *pr_events.scope(rec),
+               str(rec.get('worktree_of') or rec.get('checkout')), old, new, main, known_old]
+        if part:
+            try:
+                with eph._open_record(root, path) as (stream, meta):
+                    eph._trusted_file(meta)
+                    # JSON escapes can expand a byte to six ASCII characters.
+                    if meta.st_size <= 6 * LIMIT + 8192:
+                        cached = json.load(stream)
+                        if isinstance(cached, dict) and cached.get('key') == key:
+                            result = cached.get('result')
+                            if isinstance(result, str):
+                                data = result.encode()
+                                if (len(data) <= LIMIT
+                                        and cached.get('sha256') == _checksum(key, data)):
+                                    return result
+            except (FileNotFoundError, ValueError, RecursionError):
+                pass
+    with tempfile.TemporaryDirectory() as directory:
+        result = render(rec, directory, old, new, main, known_old)
+    if root is not None and (part or len(result) > PART_SIZE):
+        checksum = _checksum(key, result.encode())
+        eph._write_record(root, path, dict(key=key, result=result, sha256=checksum))
+    return result
 
 
 def render(rec, directory, old, new, main, known_old):
@@ -137,14 +188,86 @@ def render(rec, directory, old, new, main, known_old):
     if new in common:
         raise eph.Refused('NEW is already in main; response UNKNOWN')
     options = ('--no-ext-diff', '--no-textconv', '--no-color')
+    def changed(left, right):
+        # Compare both sides of renames independently, including mode changes.
+        names = git('diff-tree', '-r', '--no-commit-id', '--no-renames', '--name-only',
+                    '-z', '--ignore-submodules=none', left, right, '--')
+        return set(names.split('\0')) - {''}
+
+    paths = changed(old, new)
+    omitted = paths.copy()
+    comparisons = []
+    for base in common:
+        against_base = changed(base, new)
+        omitted.difference_update(against_base)
+        # A later commit can undo a clean merge and leave OLD == NEW.
+        # Restrict the extra patch to changes brought in since OLD, or
+        # unchanged topic work would reappear on every linear repair.
+        candidates = against_base - paths
+        if candidates:
+            ancestors = git('merge-base', '--all', old, base, allow_exit_one=True)
+            if ancestors is not None:
+                incoming_paths = set()
+                for ancestor in ancestors.splitlines():
+                    if ancestor != base:
+                        incoming_paths.update(changed(ancestor, base))
+                candidates &= incoming_paths
+            if candidates:
+                comparisons.append((base, candidates, against_base - candidates))
+    kept = paths - omitted
+    note = ''
+    if omitted:
+        note = f'{len(omitted)} files omitted (content and mode match every main merge base).\n'
+        old_bases = git('merge-base', '--all', main, old, allow_exit_one=True)
+        restored = set()
+        if old_bases is None:
+            note += 'OLD has no common base with main. Omitted paths: '
+            restored = omitted
+        else:
+            for base in old_bases.splitlines():
+                restored.update(omitted & changed(base, old))
+            if restored:
+                note += 'OLD changed, now matches main: '
+        if restored:
+            note += ', '.join(map(json.dumps, sorted(restored))) + '\n'
+
+    def patch(left, selected, excluded, flags):
+        if not selected:
+            return ''
+        specs = []
+        if excluded:
+            specs = [':(literal)' + name for name in sorted(selected)]
+            # Even a literal file path selects descendants when the other tree
+            # has a directory there. Exclude those incoming paths explicitly.
+            for name in sorted(excluded):
+                parent = name.rpartition('/')[0]
+                while parent:
+                    if parent in selected:
+                        specs.append(':(exclude,literal)' + name)
+                        break
+                    parent = parent.rpartition('/')[0]
+
+        return git('diff', *options, '--ignore-submodules=none', *flags, left, new, '--', *specs)
+
+    def diff(*flags):
+        text = patch(old, kept, omitted, flags)
+        for base, selected, excluded in comparisons:
+            text += f'\nincoming change taken back ({base}..{new})\n'
+            text += patch(base, selected, excluded, flags)
+        return text
+
+    incoming = (*common, '^' + old, '--')
+    total = git('rev-list', '--count', *incoming).strip()
     parts = [
-        ('Files', git('diff', *options, '--name-status', old, new, '--')),
-        ('Incoming main commits', git('log', '--format=%H %s', *common, '^' + old, '--')),
+        ('Files', diff('--name-status')),
+        ('Incoming main commits', f'{total} total (newest 20 at most)\n'
+         + git('log', '-20', '--format=%H %s', *incoming)),
         ('Merge resolutions', git('log', *options, '--merges', '--remerge-diff', '-p',
                                   '--format=%H %s', new, '^' + old, '^' + main, '--')),
-        ('Patch', git('diff', *options, old, new, '--')),
+        ('Patch', diff()),
     ]
-    result = f'{old}..{new}\n' + ''.join(f'\n## {title}\n{escape_controls(text)}' for title, text in parts)
+    result = f'{old}..{new}\n{note}' + ''.join(
+        f'\n## {title}\n{escape_controls(text)}' for title, text in parts)
     if len(result.encode()) > LIMIT:
         raise eph.Refused('forge diff exceeds read bound; response UNKNOWN')
     return result

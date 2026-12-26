@@ -2493,7 +2493,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--read", choices=('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log',
                                             'pr-diff', 'pr-commits', 'pr-status', 'pr-delta'),
                          help="controller-built GET for this source job's own PR")
-    sp.add_argument("--read-id", help="CI job id, CI run id or full current PR head SHA, or OLD_SHA..NEW_SHA for pr-delta")
+    sp.add_argument("--read-id", help="CI job id, CI run id or full current PR head SHA, or OLD_SHA..NEW_SHA[:PART] for pr-delta")
     sp.add_argument("--pr-title", default=None,
                     help="with --publish: set the job's own PR title (conventional type(scope): summary)")
     sp.add_argument("--pr-scope-change", action="store_true",
