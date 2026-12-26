@@ -190,7 +190,7 @@ def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_o
         interval = ensure(api, repo, number, forge=forge)
     except Exception as error:
         return {"set": _state(api, repo, number)[0], "reason": _why(error)}
-    held = {"set": True}
+    held = {}
     comment = prepare(details, interval)
     if forge == "github":
         try:
@@ -202,6 +202,9 @@ def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_o
         except Exception as error:
             held["disarm"] = "auto-merge withdrawal unverified: " + _why(error)
     held.update(explain(api, repo, number, comment, forge=forge))
+    held["set"], _ = _state(api, repo, number)
+    if not held["set"]:
+        held["reason"] = "the label is not on the final read-back"
     return held
 
 

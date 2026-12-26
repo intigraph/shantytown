@@ -399,13 +399,6 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     except Exception as error:
         if held:
             error.needs_hold = True
-            if outcome is None and comment.get("pending"):
-                # Explicit publication cannot write the supervisor's job record.
-                from .task_checkpoint import declare_hold_retry
-                try:
-                    declare_hold_retry(rec, pr, comment["pending"])
-                except Exception as failure:
-                    error.add_note(f"hold comment retry not saved: {type(failure).__name__}")
         raise
     result = dict(repo=repo, pr=pr, branch=branch, head=head, verified=True)
     if held:

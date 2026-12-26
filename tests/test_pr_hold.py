@@ -1080,20 +1080,22 @@ def test_failed_publication_keeps_explanation(existing, monkeypatch, tmp_path, f
     assert saved["reason"] == outcome["reason"]
 
 
-def test_explicit_refusal_carries_retry_to_blocked_ending(existing, tmp_path, monkeypatch):
-    rec = {**existing.rec, "item": "it-1", "spawned_at": 1}
-    eph.write(tmp_path, rec)
-    monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **k: ("unknown", ""))
-    with pytest.raises(eph.Refused, match="disarm"):
-        pub.publish(rec, existing.head, gh=existing.gh, git=existing.git)
-    doc = task_checkpoint._declared_doc(rec)
-    marker = doc["hold_retry"]
-    marker["body"] = "untrusted"
-    task_checkpoint._write_declared(rec, doc)
-    task_checkpoint.preserve(tmp_path, eph.read(tmp_path, rec["name"]), api=existing.gh, verdict="blocked")
-    saved = eph.read(tmp_path, rec["name"])["end_publication"]
-    assert "push" not in existing.order and saved["state"] == "local"
-    assert "unknown" in saved["hold"]["disarm"]
-    pending = saved["hold"]["pending"]
-    assert parse_hold(pending["body"])["kind"] == "review"
-    assert pending["since"] == marker["since"] and pending["through"] == marker["through"]
+@pytest.mark.parametrize("fault", ["removed", "unreadable"])
+def test_hold_existing_rechecks_after_disarm(existing, monkeypatch, fault):
+    def disarm(*args, **kwargs):
+        existing.order.append("disarm")
+        if fault == "removed":
+            existing.info["labels"].clear()
+        return "unarmed", ""
+
+    def request(path, body=None, **kwargs):
+        if fault == "unreadable" and "disarm" in existing.order and path.endswith("/pulls/7"):
+            raise OSError()
+        return existing.gh(path, body, **kwargs)
+
+    monkeypatch.setattr(pr_auto_merge, "disarm", disarm)
+    held = pr_hold.hold_existing(request, "o/n", 7)
+    assert existing.order == ["label", "disarm"]
+    assert held["set"] is False
+    assert "final read-back" in held["reason"]
+    assert "NOT HELD" in pr_hold.line(held)
