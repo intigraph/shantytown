@@ -18,15 +18,7 @@ def _read(scope, run):
     values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     # systemctl's timespan renderer uses these units for CPU quota. Refuse an
     # unknown representation rather than lose the operator's original limit.
-    quota = values['CPUQuotaPerSecUSec']
-    if quota == 'infinity':
-        percent = None
-    else:
-        import re
-        match = re.fullmatch(r'([0-9.]+)(us|ms|s)', quota)
-        if not match:
-            raise ValueError(f'unrecognized CPU quota {quota!r}')
-        percent = float(match[1]) * {'us': .0001, 'ms': .1, 's': 100}[match[2]]
+    percent = panemem.quota_percent(values['CPUQuotaPerSecUSec'])
     weight = values['CPUWeight']
     if weight == '[not set]':
         weight = ''
