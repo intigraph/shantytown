@@ -4412,6 +4412,8 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
             roots.append(extra)
     if short := job_tmpdir(rec):
         roots.append(str(short))
+        if rec.get("scratch_identity"):
+            roots.append(rec["scratch_tmpdir"])
     from .job_writable_tracked import writable_files
     try:
         if not rec.get("read_only"):
@@ -4554,7 +4556,7 @@ def codex_job_tool_env(rec: dict) -> dict:
         return {}
     env = {key: str(base / leaf) for key, leaf in JOB_TOOL_ENV.items()}
     if short := job_tmpdir(rec):
-        env["TMPDIR"] = str(short)
+        env["TMPDIR"] = rec.get("scratch_tmpdir", str(short))
         # systemd 259 reaches the user manager only through
         # $XDG_RUNTIME_DIR/systemd/private and ignores DBUS_SESSION_BUS_ADDRESS
         # for --user. Under the worktree that socket path passed AF_UNIX's
@@ -4868,6 +4870,10 @@ def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
             raise Refused(f"{p} is a symlink; refusing to write the job sandbox through it")
     body = json.dumps({"schema": "st-job-sandbox/v1", "name": rec["name"], "args": args},
                       indent=2, sort_keys=True) + "\n"
+    if rec.get("scratch_identity"):
+        # Rebuilding arguments at launch would depend on the launcher's
+        # current PATH, cache location and git configuration.
+        rec["codex_sandbox_sha256"] = hashlib.sha256(body.encode()).hexdigest()
     if path.exists():
         if path.read_text() == body:
             return path
@@ -4918,7 +4924,7 @@ def codex_job_build_args() -> list:
     return args
 
 
-def codex_daemon_sandbox_args(name: str, home: Path) -> list:
+def codex_daemon_sandbox_args(name: str, home: Path, job_record=None) -> list:
     """The job's build defaults and recorded overrides; [] for other cards.
 
     Only an ephemeral card reads the file, and only the declared tool keys pass:
@@ -4930,16 +4936,27 @@ def codex_daemon_sandbox_args(name: str, home: Path) -> list:
     build_args = codex_job_build_args() + ["-c", "features.shell_snapshot=false",
                                          "-c", "features.shell_snapshot_v2=false"]
     path = Path(home) / CODEX_SANDBOX_FILE
+    alternate = job_record and job_record.get("scratch_identity")
     if not path.is_file() or path.is_symlink():
+        if alternate:
+            raise Refused(f"{path} is missing or unsafe for the recorded job sandbox")
         return build_args
     try:
-        data = json.loads(path.read_text())
+        body = path.read_bytes()
+        data = json.loads(body)
     except (OSError, ValueError):
         raise Refused(f"{path} is unreadable; refusing to guess the job sandbox") from None
+    from . import job_tmp
     args = data.get("args") if isinstance(data, dict) else None
-    if (data.get("name") != name or not isinstance(args, list) or len(args) % 2
+    if alternate:
+        if (job_record.get("name") != name
+                or hashlib.sha256(body).hexdigest() != job_record.get("codex_sandbox_sha256")):
+            raise Refused(f"{path} differs from the recorded job sandbox")
+    if (not isinstance(data, dict) or data.get("name") != name or not isinstance(args, list) or len(args) % 2
             or any(args[i] != "-c" or not isinstance(args[i + 1], str)
-                   or not (_SANDBOX_ARG.fullmatch(args[i + 1]) or _no_push_arg(args[i + 1])) for i in range(0, len(args), 2))):
+                   or not (_SANDBOX_ARG.fullmatch(args[i + 1]) or _no_push_arg(args[i + 1])
+                           or job_tmp.sandbox_arg(args[i + 1], args, job_record))
+                   for i in range(0, len(args), 2))):
         raise Refused(f"{path} is not an st job sandbox; refusing to launch with it")
     return build_args + args
 
@@ -6762,6 +6779,9 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 if evidence is not None:
                     rec['terminal_reconciliation'] = evidence
             from .job_item_status import request_settle
+            if rec.get("board_binding_intent"):
+                from .publication_binding import recover
+                recover(root, rec)
             request_settle(rec)
             write(root, rec)
     return rec
@@ -7570,6 +7590,9 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     # Workspace stashes preserve source, not unrelated database/test scratch.
     # The job has ended; TMPDIR retains its own identity checks and receipt.
     out['tmpdir_teardown'] = remove_job_tmpdir(rec)
+    if rec.get("scratch_identity"):
+        from . import job_tmp
+        out["scratch_teardown"] = job_tmp.remove(rec)
     # Exact external owner declarations also apply to scratch-only jobs.
     from . import event_cleanup
     try:
@@ -7882,6 +7905,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             try:
                 if note := task_checkpoint.preserve(root, current, api_context=request,
                                                      publication_items=policy.ephemeral.publication_items,
+                                                     board_binding=policy.ephemeral.board_binding,
                                                      verdict=verdict, summary=summary):
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.

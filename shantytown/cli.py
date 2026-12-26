@@ -6574,6 +6574,10 @@ def _spawn_result_evidence(a):
         if not getattr(tracker, '_supports_closed_children', False):
             raise RuntimeError('tracker cannot create closed evidence children')
         exact(tracker, rec['item'])
+        # The files adapter has no command-line actor flag.
+        fields = {}
+        if (rec.get('board_binding') or rec.get('binding_member')) and isinstance(tracker, FilesTracker):
+            fields['created_by'] = rec['name']
         # The generic read bound is too short for a loaded create; widen it
         # for this one write only.
         bound = getattr(tracker, 'timeout', None)
@@ -6583,7 +6587,7 @@ def _spawn_result_evidence(a):
             with _declared_actor(tracker, rec['name']):
                 child = tracker.create(f"Ephemeral run result: {rec['name']}",
                                        parent=rec['item'], description=body, status='closed',
-                                       close_reason='Completed run evidence')
+                                       close_reason='Completed run evidence', **fields)
         finally:
             if isinstance(bound, (int, float)):
                 tracker.timeout = bound
@@ -7177,11 +7181,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if eph.read(a.root, rec["name"]) != expected_launch:
             raise eph.Refused(f"{rec['name']}: launch reservation changed during admission")
 
-    def save_launch():
+    def save_launch(*, choose_scratch=False):
         nonlocal expected_launch
         with eph.lock(a.root):
             check_launch()
-            eph.write(a.root, rec)
+            if choose_scratch:
+                from . import job_tmp
+                job_tmp.reserve(a.root, rec, policy)
+            else:
+                eph.write(a.root, rec)
             expected_launch = json.loads(json.dumps(rec))
 
     if recruitment is not None:
@@ -8828,7 +8836,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["codex_rules"] = str(rules) if rules else None
             if rules:
                 rec["codex_rules_sha256"] = eph.kit_settings_sha256(rules)
-                save_launch()  # Sandbox provisioning can fail before the next ledger write.
+            choose_scratch = (not unattended and not rec.get("uid_binding") and eph.source_job(rec)
+                              and bool(eph.codex_job_tool_env(rec)))
+            if rules or choose_scratch:
+                # Sandbox provisioning can fail before the next ledger write.
+                save_launch(choose_scratch=choose_scratch)
             sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
                                                   unattended=unattended)
             rec["codex_sandbox"] = str(sandbox) if sandbox else None

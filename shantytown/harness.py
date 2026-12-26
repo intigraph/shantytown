@@ -1361,7 +1361,7 @@ class CodexHarness:
                 # roots, written by the spawner into this card's own daemon
                 # home. Every other card reads nothing here.
                 from .ephemeral import codex_daemon_sandbox_args
-                job_args = codex_daemon_sandbox_args(card.name, daemon_home)
+                job_args = codex_daemon_sandbox_args(card.name, daemon_home, job_record)
                 if job_args:
                     daemon_sandbox += " ".join(shlex.quote(x) for x in job_args) + " "
 
@@ -1448,7 +1448,7 @@ class CodexHarness:
             # StoreUnproven, the same no-network failure the profile fixes.
             from .ephemeral import codex_daemon_sandbox_args
             from .codex_daemon import runtime_home
-            job_args = codex_daemon_sandbox_args(card.name, runtime_home(card.name))
+            job_args = codex_daemon_sandbox_args(card.name, runtime_home(card.name), job_record)
             if job_args:
                 flags += " " + " ".join(shlex.quote(x) for x in job_args)
         # HONOUR THE CARD'S MODEL AT LAUNCH (GitHub #17/#9), same as claude.

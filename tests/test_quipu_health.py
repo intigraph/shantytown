@@ -1,11 +1,18 @@
 """Exercise the real HTTP boundary with a local server; never a production store."""
 import json
 import threading
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from shantytown import quipu_health as health
+
+
+@pytest.fixture(autouse=True)
+def local_transport(monkeypatch):
+    monkeypatch.setenv('no_proxy', '127.0.0.1')
+    monkeypatch.setenv('NO_PROXY', '127.0.0.1')
 
 
 @pytest.mark.parametrize('status,body,token,state,code', [
@@ -65,7 +72,9 @@ def test_real_transport_reads_token_file_each_request_and_never_follows_redirect
         server.shutdown()
         server.server_close()
         thread.join()
-    assert health.check(url, timeout=.1).state == 'unreachable'
+    # A closed ephemeral port can already belong to another listener.
+    with patch('http.client.HTTPConnection.connect', side_effect=ConnectionRefusedError):
+        assert health.check(url).state == 'unreachable'
 
 
 def test_missing_and_unsafe_url():
@@ -107,6 +116,9 @@ def test_missing_credential_cannot_report_ok_on_an_open_server(tmp_path, monkeyp
     seen = []
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            # Closing with unread POST data can reset the connection before
+            # the client has read the error body.
+            self.rfile.read(int(self.headers['Content-Length']))
             seen.append(self.path)
             self.send_response(400)
             self.end_headers()
