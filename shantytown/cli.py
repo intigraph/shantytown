@@ -7107,11 +7107,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if eph.read(a.root, rec["name"]) != expected_launch:
             raise eph.Refused(f"{rec['name']}: launch reservation changed during admission")
 
-    def save_launch():
+    def save_launch(*, choose_scratch=False):
         nonlocal expected_launch
         with eph.lock(a.root):
             check_launch()
-            eph.write(a.root, rec)
+            if choose_scratch:
+                from . import job_tmp
+                job_tmp.reserve(a.root, rec, policy)
+            else:
+                eph.write(a.root, rec)
             expected_launch = json.loads(json.dumps(rec))
 
     if recruitment is not None:
@@ -8736,7 +8740,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["codex_rules"] = str(rules) if rules else None
             if rules:
                 rec["codex_rules_sha256"] = eph.kit_settings_sha256(rules)
-                save_launch()  # Sandbox provisioning can fail before the next ledger write.
+            choose_scratch = (not unattended and not rec.get("uid_binding") and eph.source_job(rec)
+                              and bool(eph.codex_job_tool_env(rec)))
+            if rules or choose_scratch:
+                # Sandbox provisioning can fail before the next ledger write.
+                save_launch(choose_scratch=choose_scratch)
             sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
                                                   unattended=unattended)
             rec["codex_sandbox"] = str(sandbox) if sandbox else None
