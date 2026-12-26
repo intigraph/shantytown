@@ -651,7 +651,7 @@ class Publication(unittest.TestCase):
                 verifier.verify_published_event(self.publication_event())
         self.assertEqual(len(calls), 1)
 
-    def run_fixture_publication(self, *, corrupt=False, dispatch_fails=False, present=()):
+    def run_fixture_publication(self, *, corrupt=False, dispatch_fails=False, present=(), downloaded=ASSETS):
         self.add_alignment()
         tooling = self.root / "tooling"
         tooling.mkdir(exist_ok=True)
@@ -661,7 +661,7 @@ class Publication(unittest.TestCase):
         server.write_bytes(b"fixture server")
         bobbin = self.root / "bobbin"
         bobbin.write_bytes(b"fixture indexer")
-        output = self.root / "output"
+        output = Path(tempfile.mkdtemp(dir=self.root)) / "output"
         events = []
 
         def build(revision, source, tooling, binary, bobbin, stage):
@@ -682,8 +682,8 @@ class Publication(unittest.TestCase):
             if args[:3] == ["gh", "release", "download"]:
                 events.append("download")
                 folder = Path(args[args.index("--dir") + 1])
-                for path in output.iterdir():
-                    shutil.copyfile(path, folder / path.name)
+                for name in downloaded:
+                    shutil.copyfile(output / name, folder / name)
                 if corrupt:
                     next(folder.iterdir()).write_bytes(b"wrong bytes")
                 return ""
@@ -718,7 +718,7 @@ class Publication(unittest.TestCase):
                     # Refused before anything is retained, uploaded or signalled.
                     self.assertEqual(events, [])
                     self.assertFalse(output.exists())
-                elif corrupt:
+                elif corrupt or downloaded != ASSETS:
                     self.assertEqual(events, ["upload", "download"])
                     self.assertFalse((output / "delivery.json").exists())
                 else:
@@ -741,6 +741,15 @@ class Publication(unittest.TestCase):
 
     def test_publisher_reads_back_complete_set_without_upload(self):
         self.assertTrue(self.run_fixture_publication(present=ASSETS)["published_and_read_back"])
+
+    def test_publisher_names_missing_assets_before_comparing_bytes(self):
+        for downloaded in [(), *PARTIAL_SETS]:
+            with self.subTest(downloaded=downloaded):
+                with self.assertRaises(ValueError) as refusal:
+                    self.run_fixture_publication(downloaded=downloaded, corrupt=downloaded == ASSETS[:1])
+                missing = [name for name in ASSETS if name not in downloaded]
+                self.assertEqual(str(refusal.exception),
+                                 "incomplete repository pendant asset set; missing: " + ", ".join(missing))
 
     def test_publisher_does_not_signal_corrupt_readback(self):
         with self.assertRaisesRegex(ValueError, "differs"):
