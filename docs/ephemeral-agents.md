@@ -2489,8 +2489,15 @@ A task job edits source, so it needs more than a review's sandbox:
   On GitHub each run carries its `workflow_id`; a cancelled run with a newer run of the
   same workflow on the same head is marked `superseded_by` that run and listed in
   `superseded_run_ids`, never in `blocking_run_ids`, whatever state the newer run is in.
-  Only a completed, non-green run that nothing superseded is blocking. Review jobs
-  apply the same rule to `gh pr checks`, which lists a cancelled job as a failure.
+  Only a completed, non-green run that nothing superseded is blocking. The same rule
+  reaches each check: every job of a superseded run is marked `superseded_by` and
+  listed in `superseded_job_ids`, whatever its own conclusion, FAILURE included (an
+  aggregate job in a cancelled run can conclude FAILURE). Other jobs are in
+  `blocking_job_ids` (completed, not green) or `pending_job_ids`. `ci_state` sums the
+  head: `red` if any run or job blocks, else `pending` while a run is unfinished, a
+  job is pending or no run exists, else `green`. GitHub review jobs may run this one
+  read, and their CI step judges CI from it rather than `gh pr checks`, which lists
+  the checks of superseded runs too.
   For Forgejo, `ci-runs` returns the combined commit status after verifying the
   current PR head. `ci-run` looks up the numeric global run ID in the
   repository's head-SHA-filtered run list (up to three pages of 50 runs).

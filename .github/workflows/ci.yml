@@ -193,7 +193,12 @@ jobs:
   order-independence:
     needs: [order-whole, order-alone]
     # A missing/failed producer must fail the required check, never skip it.
-    if: ${{ always() }}
+    # Not always(): under always() this job also ran in a run a newer run on
+    # the same head had cancelled, found its producers cancelled and concluded
+    # FAILURE, and reviewers blocked on that superseded red. !cancelled() still
+    # runs it after a failed or timed-out producer, and skips it only when the
+    # run itself was cancelled.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-22.04
     # One disagreement makes the compare step re-run the whole serial suite
     # (about 23 minutes) before naming it. Under 20 minutes the job was

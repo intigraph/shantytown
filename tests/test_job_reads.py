@@ -902,5 +902,117 @@ def test_classify_runs(runs, superseded, blocking):
 def test_review_prompts_name_superseded_cancelled_runs_as_non_blocking():
     for job in ('review', 'review_attended'):
         text = eph._JOBS[job]
-        assert 'SUPERSEDED' in text and 'never block or request changes on it' in text
-        assert '--json name,workflow,state,bucket,startedAt,link' in text
+        assert 'st agent spawn --read ci-runs --read-id' in text and 'ci_state' in text
+        assert 'superseded_job_ids' in text and 'FAILURE included' in text
+        assert 'report it as superseded and never block or' in text
+        # Judging CI from every check-run on the head is what read superseded reds.
+        assert '--json name,workflow,state,bucket,startedAt,link' not in text
+
+
+def test_github_review_jobs_may_run_the_ci_read():
+    rec = dict(name='eph-review-abc123', job='review', repo='owner/repo', pr=7, item='aegis-x1',
+               harness='claude', state=eph.LIVE)
+    assert 'Bash(st agent spawn --read ci-runs:*)' in eph._attended_rules(rec)['allow']
+    assert 'Bash(st agent spawn --read ci-runs:*)' not in eph._attended_rules(dict(rec, job='merge'))['allow']
+    rules = eph.codex_job_rules(dict(rec, harness="codex"), unattended=False)
+    assert '"--read", "ci-runs"' in rules
+
+
+# The 2026-12-26 false red: a PR run cancelled by a newer run on the same head
+# (ids shaped like 51870290827 -> 51870413809). Its producers were cancelled,
+# yet its order-independence aggregate concluded FAILURE, and reviewers blocked.
+OLD_RUN, NEW_RUN = 51870290827, 51870413809
+PRODUCERS = ['order-whole', 'order-alone (0)', 'order-alone (1)', 'order-alone (2)',
+             'order-alone (3)', 'test (3.11)', 'test (3.14)']
+
+
+def _job(job_id, run_id, name, status, conclusion):
+    return dict(id=job_id, run_id=run_id, head_sha=SHA, name=name, status=status, conclusion=conclusion)
+
+
+def _superseded_head(discovery, *, newer=True, newer_status='completed', newer_conclusion='success',
+                     newer_aggregate=('completed', 'success'), aggregate='failure'):
+    rec, responses, calls, request = discovery
+    base = responses['repos/owner/repo/actions/runs/34']
+    old = dict(base, id=OLD_RUN, workflow_id=5, status='completed', conclusion='cancelled')
+    runs = [old]
+    old_jobs = [_job(100 + n, OLD_RUN, name, 'completed', 'cancelled') for n, name in enumerate(PRODUCERS)]
+    old_jobs.append(_job(199, OLD_RUN, 'order-independence', 'completed', aggregate))
+    responses[f'repos/owner/repo/actions/runs/{OLD_RUN}/jobs?filter=latest&per_page=100&page=1'] = {
+        'total_count': len(old_jobs), 'jobs': old_jobs}
+    if newer:
+        runs.insert(0, dict(old, id=NEW_RUN, status=newer_status, conclusion=newer_conclusion))
+        new_jobs = [_job(200 + n, NEW_RUN, name, newer_status, newer_conclusion)
+                    for n, name in enumerate(PRODUCERS)]
+        new_jobs.append(_job(299, NEW_RUN, 'order-independence', *newer_aggregate))
+        responses[f'repos/owner/repo/actions/runs/{NEW_RUN}/jobs?filter=latest&per_page=100&page=1'] = {
+            'total_count': len(new_jobs), 'jobs': new_jobs}
+    responses[f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=100&page=1'] = {
+        'total_count': len(runs), 'workflow_runs': runs}
+    return json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+
+
+def test_failed_aggregate_in_superseded_run_is_superseded_not_red(discovery):
+    body = _superseded_head(discovery)
+    assert body['ci_state'] == 'green'
+    assert 199 in body['superseded_job_ids']
+    assert body['blocking_job_ids'] == [] and body['blocking_run_ids'] == []
+    old = next(run for run in body['runs'] if run['id'] == OLD_RUN)
+    aggregate = next(job for job in old['jobs'] if job['name'] == 'order-independence')
+    assert aggregate['conclusion'] == 'failure' and aggregate['superseded_by'] == NEW_RUN
+
+
+def test_failure_in_newest_run_still_blocks(discovery):
+    body = _superseded_head(discovery, newer_aggregate=('completed', 'failure'))
+    assert body['ci_state'] == 'red' and body['blocking_job_ids'] == [299]
+    assert 199 in body['superseded_job_ids']
+
+
+def test_cancelled_run_nothing_replaced_still_blocks(discovery):
+    body = _superseded_head(discovery, newer=False)
+    assert body['ci_state'] == 'red' and body['superseded_job_ids'] == []
+    assert body['blocking_run_ids'] == [OLD_RUN] and 199 in body['blocking_job_ids']
+
+
+def test_pending_newer_run_is_pending_not_green(discovery):
+    body = _superseded_head(discovery, newer_status='in_progress', newer_conclusion=None,
+                            newer_aggregate=('queued', None))
+    assert body['ci_state'] == 'pending' and 299 in body['pending_job_ids']
+    assert body['blocking_job_ids'] == [] and 199 in body['superseded_job_ids']
+
+
+def test_newer_run_without_checks_yet_is_pending(discovery):
+    rec, responses, calls, request = discovery
+    body = _superseded_head(discovery, newer_status='queued', newer_conclusion=None,
+                            newer_aggregate=('queued', None))
+    assert body['ci_state'] == 'pending'
+    responses[f'repos/owner/repo/actions/runs/{NEW_RUN}/jobs?filter=latest&per_page=100&page=1'] = {
+        'total_count': 0, 'jobs': []}
+    body = json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+    assert body['ci_state'] == 'pending' and body['pending_job_ids'] == []
+
+
+def test_no_runs_on_head_is_pending_never_green():
+    assert reads.ci_state([], [], {'superseded': {}, 'blocking': [], 'pending': []}) == 'pending'
+
+
+def test_non_cancelled_older_failure_is_not_superseded():
+    """Only a run a newer run cancelled is superseded; a real failure stays red."""
+    runs = [dict(id=1, head_sha=SHA, workflow_id=5, status='completed', conclusion='failure',
+                 jobs=[dict(id=11, name='t', status='completed', conclusion='failure')]),
+            dict(id=2, head_sha=SHA, workflow_id=5, status='completed', conclusion='success',
+                 jobs=[dict(id=21, name='t', status='completed', conclusion='success')])]
+    jobs = reads.classify_jobs(runs)
+    assert jobs == {'superseded': {}, 'blocking': [11], 'pending': []}
+    superseded, blocking = reads.classify_runs(runs)
+    assert reads.ci_state(runs, blocking, jobs) == 'red'
+
+
+def test_github_review_job_reads_only_ci_runs(discovery):
+    rec, _, calls, request = discovery
+    review = dict(rec, name='eph-review-abc123', job='review')
+    body = json.loads(reads.read(review, 'ci-runs', SHA, request=request))
+    assert body['ci_state'] == 'red'
+    for kind, identifier in [('pr', None), ('ci-log', '12'), ('commit', SHA)]:
+        with pytest.raises(eph.Refused, match='live attended source job'):
+            reads.read(review, kind, identifier, request=request)

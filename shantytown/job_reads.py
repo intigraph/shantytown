@@ -65,11 +65,19 @@ def pr_run(run, repo, pr, head, branch):
             and run.get('head_branch') == branch)
 
 
+def github_review_ci(rec, kind):
+    """A GitHub review job may run the one CI read, so its verdict uses the same
+    superseded-run rule as every other reader instead of `gh pr checks` by hand."""
+    return (kind == 'ci-runs' and rec.get('job') == 'review'
+            and rec.get('forge', 'github') == 'github' and not rec.get('uid_binding'))
+
+
 def read(rec, kind, identifier=None, *, request=get, root=None, counted=None):
     """Bind every request to fresh forge evidence, including the CI job's run."""
     import json
     event = main_red_binding(rec)
-    if (not rec or not (eph.source_job(rec) or rec.get('forge') == 'forgejo' and eph.attended_review(rec)) or rec.get('uid_binding')
+    if (not rec or not (eph.source_job(rec) or rec.get('forge') == 'forgejo' and eph.attended_review(rec)
+                        or github_review_ci(rec, kind)) or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', str(rec.get('repo', '')))
             or not (event or type(rec.get('pr')) is int and rec['pr'] >= 1)):
@@ -470,11 +478,18 @@ def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
                        'status': label(run.get('status')), 'conclusion': label(run.get('conclusion')),
                        'jobs': projected})
     superseded, blocking = classify_runs(output)
+    jobs = classify_jobs(output)
     for run in output:
         if run['id'] in superseded:
             run['superseded_by'] = superseded[run['id']]
+        for job in run['jobs']:
+            if job['id'] in jobs['superseded']:
+                job['superseded_by'] = jobs['superseded'][job['id']]
     result = {'head_sha': head, 'complete': True, 'runs': output,
-              'superseded_run_ids': sorted(superseded), 'blocking_run_ids': blocking}
+              'superseded_run_ids': sorted(superseded), 'blocking_run_ids': blocking,
+              'superseded_job_ids': sorted(jobs['superseded']),
+              'blocking_job_ids': jobs['blocking'], 'pending_job_ids': jobs['pending'],
+              'ci_state': ci_state(output, blocking, jobs)}
     # Large matrices spend the reader budget on checks that still need attention.
     if sum(len(run['jobs']) for run in output) > CI_SUCCESS_JOB_LIMIT:
         omitted = 0
@@ -527,6 +542,44 @@ def classify_runs(runs):
         elif run.get('status') == 'completed' and run.get('conclusion') not in GREEN_CONCLUSIONS:
             blocking.append(run['id'])
     return superseded, sorted(blocking)
+
+
+def classify_jobs(runs):
+    """Per-check verdicts: {'superseded': {job: newer run}, 'blocking': [...], 'pending': [...]}.
+
+    Reviewers read `gh pr checks`, which lists every check-run on the head, and
+    blocked on the order-independence aggregate of a run that a newer run on the
+    same head had cancelled: the aggregate runs under its own `if:` and
+    concluded FAILURE while its producers were cancelled (five PRs on
+    2026-12-25/26). The run-level rule never reached that check. Every check in
+    a superseded run is superseded, whatever its own conclusion, FAILURE
+    included. Every other check stands on its own conclusion: completed and not
+    green blocks, not completed is pending."""
+    superseded_runs, _ = classify_runs(runs)
+    superseded, blocking, pending = {}, [], []
+    for run in runs:
+        for job in run.get('jobs') or ():
+            if run['id'] in superseded_runs:
+                superseded[job['id']] = superseded_runs[run['id']]
+            elif job.get('status') != 'completed':
+                pending.append(job['id'])
+            elif job.get('conclusion') not in GREEN_CONCLUSIONS:
+                blocking.append(job['id'])
+    return {'superseded': superseded, 'blocking': sorted(blocking), 'pending': sorted(pending)}
+
+
+def ci_state(runs, blocking_runs, jobs):
+    """red, pending or green for the head; a superseded run or check never decides it.
+
+    A run with no checks yet, or one still in progress, keeps the head pending:
+    a newer run that has not finished never makes a superseded red green."""
+    if blocking_runs or jobs['blocking']:
+        return 'red'
+    superseded_runs, _ = classify_runs(runs)
+    if not runs or jobs['pending'] or any(
+            run['id'] not in superseded_runs and run.get('status') != 'completed' for run in runs):
+        return 'pending'
+    return 'green'
 
 
 def metadata_fields(path):

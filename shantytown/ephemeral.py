@@ -3078,6 +3078,7 @@ def _attended_rules(rec: dict) -> dict | None:
     allow = ["Read(./**)", f"Bash(gh pr view {target}:*)", f"Bash(gh pr checks {target}:*)"]
     if job == "review":
         allow.append(f"Bash(gh pr diff {target}:*)")
+        allow.append("Bash(st agent spawn --read ci-runs:*)")
     else:
         allow.append("Bash(st agent spawn --merge:*)")
     if _ITEM.fullmatch(str(rec.get("item") or "")):
@@ -3148,6 +3149,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
                      "decision=\"allow\", justification=\"st job: declare its own session task\")")
     if rec.get("forge") == "forgejo" and rec.get("job") == "review":
         lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read"], decision="allow", justification="st job: bound forge PR reads")')
+    if rec.get("job") == "review" and rec.get("forge") != "forgejo":
+        lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read", "ci-runs"], decision="allow", '
+                     'justification="st job: bound CI verdict read")')
     if not report_only and rec.get("forge") != "forgejo":
         lines.append(f"prefix_rule(pattern=[\"gh\", \"pr\", {q(reads)}, {q(pr)}, \"--repo\", {q(repo)}], "
                      "decision=\"allow\", justification=\"st job: read its own PR\")")
@@ -4331,11 +4335,12 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
 2. If you (or the agent identity you run as) authored any commit on it, report --verdict blocked: a review must be independent.
    The commit authors are in the `commits` field of step 1's output; that is the command for them (never git).
 3. Review for correctness, tests that can fail, security and scope. Check CI with
-   `gh pr checks {pr} --repo {repo} --json name,workflow,state,bucket,startedAt,link`. It lists a CANCELLED job as a
-   failure. A cancelled run with a NEWER run of the same workflow and check name on the same head (later startedAt,
-   higher run id in its link), whatever state that newer run is in, is SUPERSEDED: report it as superseded and
-   never block or request changes on it. Only a non-cancelled failure, or a cancelled run nothing replaced, on the
-   current head counts against CI; a pending newer run is pending, not red.
+   `st agent spawn --read ci-runs --read-id <the head SHA from step 1>`. Its `ci_state` (red, pending or green) is
+   the CI line: never judge CI from `gh pr checks`, which lists checks of superseded runs too. Every check in a
+   `superseded_run_ids` run (a cancelled run with a newer run of the same workflow on the same head) is listed in
+   `superseded_job_ids`, whatever its own conclusion, FAILURE included: report it as superseded and never block or
+   request changes on it. Only `blocking_run_ids` and `blocking_job_ids` count against CI; `pending_job_ids` or a
+   newer run still running is pending, not red. If the read is refused, CI is UNKNOWN: say so, never guess it.
 4. Post ONE verdict comment on the PR naming the exact head SHA, headed APPROVE or REQUEST CHANGES with numbered
    findings: `gh pr comment {pr} --repo {repo} --body-file -`. (One shared forge account: a forge approval is
    impossible and does not count. The approval that counts is the signed verdict record st writes in step 5.)
@@ -4348,11 +4353,12 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
 2. If you (or the agent identity you run as) authored any commit on it, report --verdict blocked: a review must be independent.
    The commit authors are in the `commits` field of step 1's output; that is the command for them (never git).
 3. Review for correctness, tests that can fail, security and scope. Check CI with
-   `gh pr checks {pr} --repo {repo} --json name,workflow,state,bucket,startedAt,link`. It lists a CANCELLED job as a
-   failure. A cancelled run with a NEWER run of the same workflow and check name on the same head (later startedAt,
-   higher run id in its link), whatever state that newer run is in, is SUPERSEDED: report it as superseded and
-   never block or request changes on it. Only a non-cancelled failure, or a cancelled run nothing replaced, on the
-   current head counts against CI; a pending newer run is pending, not red.
+   `st agent spawn --read ci-runs --read-id <the head SHA from step 1>`. Its `ci_state` (red, pending or green) is
+   the CI line: never judge CI from `gh pr checks`, which lists checks of superseded runs too. Every check in a
+   `superseded_run_ids` run (a cancelled run with a newer run of the same workflow on the same head) is listed in
+   `superseded_job_ids`, whatever its own conclusion, FAILURE included: report it as superseded and never block or
+   request changes on it. Only `blocking_run_ids` and `blocking_job_ids` count against CI; `pending_job_ids` or a
+   newer run still running is pending, not red. If the read is refused, CI is UNKNOWN: say so, never guess it.
 4. Do NOT comment on the PR, push, merge or edit anything: your permissions allow only the commands above.
    st posts your summary as the ONE verdict comment on the PR.
 5. Report once, the summary as ONE quoted argument (never a file), headed APPROVE or REQUEST CHANGES with numbered findings:
