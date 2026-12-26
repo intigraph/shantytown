@@ -140,13 +140,15 @@ job has ended (state `ending` or `done`) for that same folder is left out and
 nothing is written into it. The same holds when the record turns `ending`, or
 the folder vanishes, during that job's own turn: the failure it causes (for
 example the job consent check) is not the run's. Each such card is named on stderr (`registration skipped for
-<card>: <reason>`) and in the receipt's `skipped` list (`name`, `reason`); the
-`agents` rows are unchanged. A crew card without its folder, a launching or
+<card>: <reason>`) and in the receipt's `skipped` list (`name`, `reason`), the
+`--instruction-report` receipt included; the `agents` rows are unchanged. A crew card without its folder, a launching or
 live job without its folder, and any other failure still refuse the whole run.
 A run that skips every selected card registers nothing and refuses. With
 `--json`, a refusal also prints `{"version": 1, "owner": "shantytown",
 "refused": {"name", "reason"}, "skipped": [...]}` on stdout, with no `agents`
-key, so a caller that keeps only stdout still sees the cause.
+key, so a caller that keeps only stdout still sees the cause. `name` is the
+refused card, also when the refusal is the folder check before the walk; it is
+null only for a refusal that belongs to no one card.
 
 ## Session credential refusal
 

@@ -215,3 +215,35 @@ def test_a_job_named_alone_and_gone_is_a_refusal(host, monkeypatch, capsys):
     during_listing(monkeypatch, lambda: tear_down(root, job_ws))
     assert run(root, JOB) != 0
     assert "registration refused" in capsys.readouterr().err
+
+
+def test_instruction_report_names_a_job_skipped_at_the_folder_check(host, monkeypatch, capsys):
+    """The report receipt is the only output some callers keep; a skip that
+    reached stderr alone was silent to them."""
+    root, ws, job_ws = host
+    during_listing(monkeypatch, lambda: tear_down(root, job_ws))
+    assert run(root, "--instruction-report") == 0
+    output = capsys.readouterr()
+    receipt = json.loads(output.out)
+    assert [agent["name"] for agent in receipt["agents"]] == ["ada"]
+    assert [skip["name"] for skip in receipt["skipped"]] == [JOB]
+    assert "ended" in receipt["skipped"][0]["reason"]
+    assert f"registration skipped for {JOB}" in output.err
+
+
+@pytest.mark.parametrize("crew", [True, False])
+def test_refusal_at_the_folder_check_names_the_card(host, monkeypatch, capsys, crew):
+    """refused.name carries the card, not only the prose reason."""
+    root, ws, job_ws = host
+    if crew:
+        name, folder = "ada", ws
+    else:
+        name, folder = JOB, job_ws
+    during_listing(monkeypatch, lambda: shutil.rmtree(folder))
+    assert run(root) != 0
+    output = capsys.readouterr()
+    receipt = json.loads(output.out)
+    assert "agents" not in receipt
+    assert receipt["refused"]["name"] == name
+    assert name in receipt["refused"]["reason"]
+    assert f"registration refused for {name}" in output.err

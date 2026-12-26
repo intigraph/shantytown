@@ -13767,6 +13767,9 @@ def _cmd_provision(a) -> int:
                 if reason := _ended_job(a.root, card):
                     skip(card, reason)
                     continue
+                # The refused receipt names the card in refused.name: a caller
+                # that keeps only stdout reads that field, not the prose reason.
+                current = card.name
                 raise ValueError(f"crew workspace missing for {card.name}; configure it first")
             present.append(card)
         cards = present
@@ -13790,8 +13793,11 @@ def _cmd_provision(a) -> int:
                 results.append({"name": card.name, "harness": card.harness,
                                 "tooling": "configured" if manifest is not None else "not-configured",
                                 "comparisons": comparisons})
+            # A card skipped at the folder check is named here too; without it
+            # the report hid the skip from a caller that reads stdout only.
             print(json.dumps({"version": 1, "sources": cfg.source_origins,
-                              "warning": cfg.source_warning, "agents": results}))
+                              "warning": cfg.source_warning, "agents": results,
+                              "skipped": skipped}))
             return OK
         for card in sorted(cards, key=lambda card: card.name):
             if reason := _ended_job(a.root, card):
