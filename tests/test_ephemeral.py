@@ -8433,3 +8433,25 @@ def test_stop_report_reminder_unreadable_job(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(eph, "read", unreadable)
     assert stop_event._send(None, None, None, rec["name"], tmp_path) == 0
     assert not capsys.readouterr().out
+
+
+def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatch, capsys):
+    from shantytown import job_launch
+    spec = {"principal": "eph-task-123abc", "root": str(tmp_path)}
+    monkeypatch.setattr(job_launch, "local_job", lambda: (spec, "a" * 64))
+    sent = []
+
+    def lost_ack(spec, digest, operation, message):
+        sent.append(message["summary"])
+        raise OSError("acknowledgement lost")
+
+    monkeypatch.setattr(job_launch, "mailbox_call", lost_ack)
+    args = types.SimpleNamespace(report=True, root=tmp_path, verdict="done", dry_run=False,
+                                 summary="x" * 1501)
+    assert cli._cmd_spawn(args) == cli.REFUSED
+    assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)
+    assert not sent
+    args.summary = "finished"
+    assert cli._cmd_spawn(args) == cli.REFUSED
+    assert sent == ["finished"]
+    assert capsys.readouterr().err.strip() == "refused: protected job report unproved (OSError)"
