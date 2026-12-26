@@ -12,6 +12,7 @@ import pytest
 from shantytown import governor_metrics, vocabulary_metrics
 from shantytown import cli, config, operator_policy, seeds_plate, vocabulary_doctor
 
+_REAL_LOAD = operator_policy._load
 G = "https://seeds.example/project/demo"
 PROOF = SimpleNamespace(graph=G, quipu_url="https://quipu.example")
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -198,6 +199,7 @@ def test_naming_leg_cannot_tell_on_unreadable_policy_store_or_rows(monkeypatch):
 
 
 def test_daily_vocabulary_is_local_to_each_governor_instance(tmp_path, monkeypatch):
+    monkeypatch.setattr(operator_policy, "_load", _REAL_LOAD)
     _naming_store(monkeypatch, labels=["needs-avery"], title="ASK Avery: help",
                   notes="avery_quote: help", blocker=True)
     monkeypatch.setattr(vocabulary_doctor, "tracker_proof", lambda root: PROOF)
