@@ -12,6 +12,7 @@ must be able to answer "why did my coordinator not stop?" from it alone.
 
   0  route + persist MY OWN stop event upward      (side effect, never blocks)
   1  a pending event is URGENT (governance / rose)  -> BLOCK: deliver
+     (a NOTICE, tier.is_notice, is never urgent: it rides the next block)
   1a explicit admin routine-wake budget (opt-in) -> ALLOW: batch ordinary wakes
   2  RULE ZERO: free feedable AND dispatchable      -> BLOCK once per state
      (the state is the first items by priority and rank, and the free workers)
@@ -20,6 +21,7 @@ must be able to answer "why did my coordinator not stop?" from it alone.
   2b DIRECTIVE NOT FOLLOWED (tend's evaluation)       -> BLOCK once per evidence
   3  hibernate declines                             -> ALLOW, loudly
   4  a DELIVERABLE pending event                    -> BLOCK: deliver
+     (not a notice, not a QUIET turn end: see quiet_stops)
   5  idle because a GOVERNOR TIER holds the queue   -> ALLOW, loudly
   6  otherwise                                      -> ALLOW
 
@@ -107,7 +109,7 @@ from .events import FilesEvents
 from .files import FilesRegistry
 from .hibernate import WakeLog
 from .runtime import ClaudeRuntime
-from .tier import is_governance
+from .tier import is_governance, is_notice
 from .tmux import Tmux
 
 # Which rank decided. Emitted on stderr, so "went quiet" and "is wedged" are
@@ -127,6 +129,7 @@ BY_THROTTLED = "governor-throttled"
 BY_ADMIN_BUDGET = "admin-wake-budget"
 BY_LOST_START = "lost-start"
 BY_NOTHING = "nothing-to-do"
+BY_QUIET = "quiet-turn-end"
 BY_ERROR = "fail-open"
 
 
@@ -244,6 +247,12 @@ class Inputs:
     # pane backend: refusing to act on a check we did not run would be worse than
     # the bug. See `deliverable`.
     busy_senders: set = field(default_factory=set)
+    # Ordinary stop events that are no reason to block, by event id -> why
+    # (quiet_stops). Kept pending: a later block still delivers them.
+    quiet: dict = field(default_factory=dict)
+    # Event id -> (holder, "item|status") for an item lacking a repository
+    # label, shown in this state for the first time; recorded once it blocks.
+    unlabelled: dict = field(default_factory=dict)
     # RANK 2a (aegis-c01c.1). `p0_plate` is ORDERED (seeds priority, then rank),
     # so the block reason names the top items. `p0_last` is the state rank 2a
     # last blocked or declined on, from the ledger; `p0_held` counts unassigned
@@ -283,6 +292,8 @@ class Inputs:
         """
         out = []
         for e in self.pending:
+            if is_notice(e.reason) or getattr(e, "id", None) in self.quiet:
+                continue
             if (is_governance(e.reason) or e.rose
                     or getattr(e, "frm", None) not in self.busy_senders):
                 out.append(e)
@@ -334,7 +345,8 @@ class Inputs:
         """Events that must never be slept on. A governance alert's content is
         'an agent is working RIGHT NOW outside the tracker'; a risen event means
         the tier already failed once by the time the admin sees it."""
-        return [e for e in self.pending if is_governance(e.reason) or e.rose]
+        return [e for e in self.pending if not is_notice(e.reason)
+                and (is_governance(e.reason) or e.rose)]
 
 
 def decide(inp: Inputs) -> Verdict:
@@ -479,7 +491,7 @@ def decide(inp: Inputs) -> Verdict:
         # Name the held-back remainder IN the block line. Its absence is what
         # sent a coordinator to the events directory hunting a stuck-delivery bug
         # that was disclosed design all along (aegis-d1qko).
-        note = (f" ({held} more held back — sender(s) still mid-flight)"
+        note = (f" ({held} more held back)"
                 if held else "")
         return Verdict(True,
                        f"{len(inp.deliverable)} pending event(s) to deliver."
@@ -539,6 +551,10 @@ def decide(inp: Inputs) -> Verdict:
               BY_DIRECTIVE_UNCHANGED if bad else
               BY_P0_UNKNOWN if unknown else BY_ZERO_UNCHANGED)
         return Verdict(False, unchanged, by)
+    if inp.quiet:
+        return Verdict(False, f"{len(inp.quiet)} turn end(s) not worth a block: "
+                       + "; ".join(sorted(set(inp.quiet.values())))
+                       + ". Left pending; a later block delivers them.", BY_QUIET)
     return Verdict(False, "", BY_NOTHING)
 
 
@@ -884,12 +900,19 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
     # backend. `_liveness` is imported rather than reimplemented on purpose —
     # two copies of this predicate is how rank 4 and the drain drifted apart.
     busy: set = set()
+    # Senders whose pane waits on a question, or could not be read: their stop
+    # is shown at once, never quieted (quiet_stops). Measured: a pane WAITING on
+    # a question was consumed as an idle turn end on a standing item.
+    waiting: set = set()
     for name in {e.frm for e in pending}:
         try:
-            if stop_event._liveness(reg, panes, runtime.shows_ready_ui,
-                                    name) == triage.BUSY:
+            verdict = stop_event._liveness(reg, panes, runtime.shows_ready_ui, name)
+            if verdict == triage.BUSY:
                 busy.add(name)
+            elif verdict == triage.WAITING:
+                waiting.add(name)
         except Exception as e:  # noqa: BLE001 — unreadable pane is not busy
+            waiting.add(name)
             print(f"stop_policy: could not read liveness for {name!r} ({e!r}) "
                   f"— treating as deliverable", file=sys.stderr)
     # Consume before deciding: an ALLOW must not leave obsolete events to
@@ -897,6 +920,22 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
     discarded = {e.id for e in stop_event.discard_busy(events, me, busy, pending)}
     pending = [e for e in pending if e.id not in discarded]
     inp = Inputs(me=me, role=role, pending=pending, busy_senders=busy)
+    try:
+        standing, inp.quiet, inp.unlabelled = quiet_stops(root, reg, pending, busy,
+                                                          now=now, waiting=waiting)
+    except Exception as exc:  # noqa: BLE001 — unread: every stop stays deliverable
+        print(f"stop_policy: turn-end read FAILED ({exc!r}) — every stop is "
+              "deliverable", file=sys.stderr)
+        standing = set()
+    if standing:
+        # Not delivered at all: no job can do the item and the event carries
+        # nothing else (quiet_stops checked depth, stop intent and pane). Consumed, not left to pile up one per turn of the lead.
+        dropped = events.drain(me, lambda e: e.id in standing)
+        if dropped:
+            print(f"stop_policy: consumed {len(dropped)} turn end(s) on a standing "
+                  "item no job can do: " + ", ".join(sorted({e.frm for e in dropped})),
+                  file=sys.stderr)
+        inp.pending = [e for e in pending if e.id not in standing]
 
     if role != "administrator":
         # Rule Zero and hibernate are the coordinator's. A lead's drain is how it
@@ -1029,6 +1068,172 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
         log = wake_log if wake_log is not None else WakeLog(root)
         inp.minutes_quiet = log.minutes_since(me, now or time.time())
     return inp
+
+
+class UnlabelledLedger(P0Ledger):
+    """`<root>/stop-policy/<holder>.unlabelled.json`: the item and status of
+    an item lacking a repository label that the administrator was last shown
+    for that holder. Lost or unreadable, it reads as "never shown": the worst
+    case is one extra block, never a stop that is never shown."""
+
+    kind = "unlabelled"
+
+
+def record_unlabelled(root, inp: Inputs, verdict: Verdict) -> None:
+    """Mark each item lacking a repository label as shown, holder by holder,
+    once a stop BLOCKED and so delivered it. An ALLOW records nothing: that
+    stop showed nothing, and the next one must still show it."""
+    if not (verdict.block and inp.unlabelled):
+        return
+    try:
+        ledger = UnlabelledLedger(root)
+        for holder, state in inp.unlabelled.values():
+            ledger.record(holder, state)
+    except Exception as exc:  # noqa: BLE001 — unrecorded: shown again
+        print(f"stop_policy: unlabelled-item ledger write FAILED ({exc!r})",
+              file=sys.stderr)
+
+
+# How long a lead's turn end with an unchanged plate waits before it blocks the
+# administrator: the minutes the "idle-with-ready" directive check counts as
+# idle. A deployment binds that check in `[directives.<key>] check =
+# "idle-with-ready:idle_minutes=N"`; the built-in value is only the default.
+# Below it, a lead is between two turns and takes its next message itself.
+def quiet_turn_minutes(root=None) -> float:
+    from .directive_compliance import BUILTIN_DEFAULTS, parse_check
+    default = float(BUILTIN_DEFAULTS["idle-with-ready"]["idle_minutes"])
+    if root is None:
+        return default
+    cfg, error = config.load_or_default(root)
+    if error:
+        print(f"stop_policy: config unreadable ({error}) — quiet turn ends use the "
+              f"built-in {default:g} min", file=sys.stderr)
+        return default
+    bound = []
+    for directive in getattr(cfg, "directives", ()) or ():
+        try:
+            name, values = parse_check(directive.check or "")
+        except ValueError:
+            continue
+        if name == "idle-with-ready":
+            bound.append(float(values["idle_minutes"]))
+    # Two bindings disagree: the shorter wait, so neither one is outwaited.
+    return min(bound) if bound else default
+
+
+def _spawnable_now(root) -> int:
+    queued = ephemeral_queued(root)
+    if queued is None:
+        raise RuntimeError("ephemeral queue unreadable")
+    return max(0, ephemeral_free_slots(root) - queued)
+
+
+def carries_more(e, waiting=()) -> str:
+    """Why event `e` says more than "this agent ended a turn", or "".
+
+    Measured in review: a lead past the cycle threshold, a stop whose Jev
+    intent was "blocked", and a pane waiting on a question were each consumed
+    as an idle turn end on a standing item, so the administrator never saw
+    them. Each is something the administrator must act on, so none is quiet."""
+    if e.context_k is not None and e.context_k >= triage.CYCLE_THRESHOLD_K:
+        return f"past the cycle threshold at {int(e.context_k)}k"
+    if e.detail and "Stop intent (Jev inferred" in e.detail:
+        return "carries a stop intent"
+    if e.frm in waiting:
+        return "its pane waits on a question, or could not be read"
+    return ""
+
+
+def quiet_stops(root, reg, pending, busy=(), *, now=None, plate=None,
+                spawnable=None, shown=None, limit=None,
+                waiting=()) -> tuple[set, dict, dict]:
+    """(standing, quiet, unlabelled): ordinary stop events that are no reason
+    to block, and the ones shown now for an item lacking a repository label.
+
+    Measured: six times in one day a lead ending a turn on its standing item
+    (labelled no-repo, never closes) blocked the administrator with "start a
+    job for ITEM", with the pool full each time.
+
+    standing    event ids whose sender holds, now and at the stop, an item
+                labelled no-repo (job_first.no_job_reason). Never delivered.
+    quiet       event id -> why. Left pending, so a later block delivers it:
+                - a LEAD's turn end younger than quiet_turn_minutes(root)
+                  whose plate has not changed since, unless a free slot could
+                  start its item now. Once older it blocks, but only at the
+                  next stop the administrator's hook sees: nothing wakes for it.
+                - a turn end on an item lacking a repository label, when the
+                  administrator was already shown that holder, item and status.
+    unlabelled  event id -> (holder, "item|status") for an item lacking a
+                repository label in a state not shown yet: delivered, and
+                recorded as shown once the stop blocks (run).
+
+    A risen, governance or notice event is never any of them, nor one that
+    carries more (carries_more: past the cycle threshold, a stop intent, or a
+    sender in `waiting`, whose pane waits on a question or was unread). Every
+    read that fails keeps the event deliverable: a failed read blocks, never
+    quiets. `plate`, `spawnable`, `shown` (holder -> last shown state) and
+    `limit` are injectable."""
+    import time
+    ordinary = [e for e in pending
+                if not (is_governance(e.reason) or is_notice(e.reason) or e.rose)
+                and e.frm not in busy and not carries_more(e, waiting)]
+    if not ordinary:
+        return set(), {}, {}
+    if plate is None:
+        plate = stop_event._plate_reader(root, require_complete=True,
+                                         owners=sorted({e.frm for e in ordinary}))
+    if shown is None:
+        shown = UnlabelledLedger(root).last
+    now = time.time() if now is None else now
+    limit = quiet_turn_minutes(root) if limit is None else limit
+    items: dict = {}
+    standing, quiet, unlabelled = set(), {}, {}
+    free = None
+    for e in ordinary:
+        if e.frm not in items:
+            try:
+                items[e.frm] = (True, plate(e.frm))
+            except Exception:  # noqa: BLE001 — unread plate: keep the event
+                items[e.frm] = (False, None)
+        read, item = items[e.frm]
+        if not read:
+            continue
+        now_held = (item.id, item.status) if item else (None, None)
+        if item is not None and e.item == item.id and job_first.no_job_reason(item):
+            standing.add(e.id)
+            continue
+        if item is not None and e.item == item.id and job_first.lacks_repo_label(item):
+            state = f"{item.id}|{item.status}"
+            try:
+                seen = shown(e.frm)
+            except Exception:  # noqa: BLE001 — unread ledger: show it again
+                seen = None
+            if seen == state:
+                quiet[e.id] = (f"{e.frm} on {item.id}, which lacks a repository "
+                               "label: already shown in this state")
+            else:
+                unlabelled[e.id] = (e.frm, state)
+            continue
+        try:
+            role = reg.get(e.frm).role
+        except Exception:  # noqa: BLE001 — unknown sender: deliver as before
+            continue
+        age = now - e.ts if e.ts else None
+        if (role != "lead" or age is None or age >= limit * 60
+                or now_held != (e.item, e.item_status)):
+            continue
+        if item is not None:
+            if free is None:
+                try:
+                    free = (spawnable() if spawnable is not None
+                            else _spawnable_now(root))
+                except Exception:  # noqa: BLE001 — unread pool: deliver
+                    free = 1
+            if free > 0:
+                continue      # a job could start its item now: deliver
+        quiet[e.id] = (f"{e.frm} ended a turn {int(age // 60)}m ago, plate "
+                       f"unchanged (under {limit:g} min)")
+    return standing, quiet, unlabelled
 
 
 def _lead_of(reg, name: str) -> str:
@@ -1318,6 +1523,7 @@ def run(root, me: str, **kw) -> int:
             except Exception as exc:  # noqa: BLE001 — never fails a stop
                 print(f"stop_policy: directive ledger write FAILED ({exc!r})",
                       file=sys.stderr)
+        record_unlabelled(root, inp, verdict)
         if inp.admin_wake_mode != "off":
             from .admin_wake_budget import record
             record(root, inp, verdict, now=kw.get("now"))

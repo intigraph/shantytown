@@ -65,7 +65,7 @@ from .runtime import ClaudeRuntime, live_wiring
 from .stopped import FilesStops
 from . import handoff_text
 from . import job_first
-from .tier import LeadStatus, deployment_catalog, is_governance, route_stop
+from .tier import LeadStatus, deployment_catalog, is_governance, is_notice, route_stop
 from .triage import running_shells, context_tokens_k, CYCLE_THRESHOLD_K
 from .tmux import Tmux, declared_socket
 
@@ -1255,11 +1255,23 @@ def _compose_governance(events: list[StopEvent], now: float) -> str:
     return "\n".join(failure_lines + lines)
 
 
+def _compose_notices(events: list[StopEvent], now: float) -> str:
+    """Information that blocked nothing by itself (tier.is_notice), shown once.
+    Not under "agent(s) stopped": its sender is a queue ticket, not an agent."""
+    if not events:
+        return ""
+    return "\n".join(["Notices — information only, no action needed:"] + [
+        f"  - {e.frm} ({_age(e.ts, now)}): {e.detail or e.reason}"
+        for e in sorted(events, key=lambda e: (e.ts, e.id))])
+
+
 def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
                     deferred: int = 0,
                     current_items: dict[
                         str, tuple[str | None, str | None]
-                    ] | None = None, *, pool: bool = False) -> str:
+                    ] | None = None, *, pool: bool = False,
+                    standing: dict[str, str] | None = None,
+                    unlabelled: dict[str, str] | None = None) -> str:
     """One line per AGENT, not per event — and every line carries the three facts
     the old payload lacked: when, what it held, and whether it is free now.
 
@@ -1272,9 +1284,11 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
     GOVERNANCE alerts (untracked work) are split OUT to their own section first —
     they are not stops, and the header below would misdescribe them.
     """
+    notices = _compose_notices([e for e in events if is_notice(e.reason)], now)
+    events = [e for e in events if not is_notice(e.reason)]
     gov = [e for e in events if is_governance(e.reason)]
     events = [e for e in events if not is_governance(e.reason)]
-    head = _compose_governance(gov, now)
+    head = "\n\n".join(p for p in (_compose_governance(gov, now), notices) if p)
     if not events:
         # Nothing but alerts. Return the section alone rather than an empty
         # "0 agent(s) stopped" header over it.
@@ -1297,6 +1311,12 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
         # Shell custody is informational, never a reason to leave a prompt idle.
         if e.shells:
             tag += f" — {e.shells} background shell(s) running"
+        if not e.rose and (why := (standing or {}).get(name)):
+            tag += (f" — idle on its standing item, no job can do it ({why}): "
+                    "information only")
+        elif not e.rose and (held := (unlabelled or {}).get(name)):
+            tag += (f" — {held} lacks a repository label (repo:<name>): label it, "
+                    "or label it no-repo if no job can do it; shown once per state")
         # PAST THE CYCLE THRESHOLD (aegis-h562), from the latest event's own
         # reading. The difference between "gennaro stopped" and "gennaro stopped as
         # a wall": a destination that hands the next item to a past-threshold agent
@@ -1434,17 +1454,25 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     # so disagreements are visible instead of rendering stale and live facts as
     # one current line (aegis-35tdl).  A failed read is explicit, never "empty".
     current_items: dict[str, tuple[str | None, str | None]] = {}
+    standing: dict[str, str] = {}
+    unlabelled: dict[str, str] = {}
     if plate is not None:
-        for name in {e.frm for e in got if not is_governance(e.reason)}:
+        for name in {e.frm for e in got
+                     if not (is_governance(e.reason) or is_notice(e.reason))}:
             try:
                 item = plate(name)
                 current_items[name] = ((item.id, item.status)
                                        if item else (None, None))
+                if item is not None and (why := job_first.no_job_reason(item)):
+                    standing[name] = why
+                elif item is not None and job_first.lacks_repo_label(item):
+                    unlabelled[name] = item.id
             except Exception:                    # noqa: BLE001
                 current_items[name] = (None, "?")
     pool = job_first.pool(root)
     reason = _compose_reason(got, verdicts, now,
-                             current_items=current_items, pool=pool)
+                             current_items=current_items, pool=pool, standing=standing,
+                             unlabelled=unlabelled)
     # ADMIN ENRICHMENT: only when a stop event actually fired (rides BLOCK-ONCE),
     # so a persistently-idle fleet can never re-block the admin every stop. A bare
     # _drain(events, me) is unaffected — the gate is inside _compose_workflow.
@@ -1454,7 +1482,8 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
         # card), and an untracked-work alert means the opposite — folding one in
         # would put a working agent in the admin's free-to-dispatch column.
         extra = _compose_workflow(reg, panes, plate, rank,
-                                  [e for e in got if not is_governance(e.reason)], me,
+                                  [e for e in got if not (is_governance(e.reason)
+                                                          or is_notice(e.reason))], me,
                                   stood_down=stood_down, stopped=stopped, now=now,
                                   verdicts=verdicts, pool=pool)
         if extra:
@@ -1471,7 +1500,8 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     if {e.id for e in claimed} != prepared_ids:
         try:
             reason = _compose_reason(claimed, verdicts, now,
-                                     current_items=current_items, pool=pool)
+                                     current_items=current_items, pool=pool,
+                                     standing=standing, unlabelled=unlabelled)
         except Exception as exc:  # noqa: BLE001
             # These receipts are already committed. Preserve the claimed
             # results without replaying another reader's share of the batch.
@@ -1485,19 +1515,33 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     return 0
 
 
+def _pane_up(panes, card) -> bool:
+    """Is this card's pane live? Unreadable is not up."""
+    try:
+        return bool(card.pane) and bool(panes.exists(card.pane))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
                       stood_down: bool = False, stopped=None,
                       now: float | None = None, verdicts: dict | None = None,
                       pool: bool = False) -> str:
-    """Admin-only: a prioritized workflow over fleet state, appended to the drained
-    stop events. Returns '' for a non-admin, or when nothing is actionable. NEVER
-    raises — a down ranker degrades to the rule-based order; the hook must idle or
-    deliver, never wedge on a backend."""
+    """A prioritized workflow over fleet state, appended to the drained stop
+    events. The administrator's covers the fleet; a lead's covers only its own
+    reports, and only those with capacity. Returns '' for any other role, or when
+    nothing is actionable. NEVER raises — a down ranker degrades to the
+    rule-based order; the hook must idle or deliver, never wedge on a backend.
+
+    An idle worker whose lead is UP (live pane) is that lead's to feed. Measured:
+    the administrator's block listed "assign lane work WORKER" for a lead's
+    worker at every turn of that lead."""
     try:
-        if reg.get(me).role != "administrator":
-            return ""
+        role = reg.get(me).role
     except LookupError:
         return ""                                 # unknown identity -> no enrichment
+    if role not in ("administrator", "lead"):
+        return ""
     # A short roster is still worth prioritizing, but it must SAY it is short: the
     # workflow below has no other way to show that crew members are missing from it.
     try:
@@ -1509,7 +1553,11 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
             print(f"  note: crew roster is PARTIAL ({roster.note() or 'capped read'}); "
                   "this workflow covers only the cards that were read", file=sys.stderr)
         agents = [a for a in cards if a.name != me]   # never prioritize itself
-    except OSError as exc:
+        if role == "lead":
+            agents = [a for a in agents if getattr(a, "reports_to", None) == me]
+    except Exception as exc:  # noqa: BLE001 — must never fail the drain
+        if role == "lead" or not isinstance(exc, OSError):
+            return ""                             # a lead's workflow IS its roster
         agents = []                               # no crew dir -> events-only workflow
         print(f"  note: crew registry UNREADABLE ({type(exc).__name__}); "
               "this workflow covers events only", file=sys.stderr)
@@ -1518,6 +1566,19 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
     candidates = workflow.fold_events(
         candidates, events, ready={name for name, state in (verdicts or {}).items()
                                    if state == triage.IDLE})
+    capacity = (workflow.AgentState.IDLE, workflow.AgentState.TURN_ENDED)
+    if role == "lead":
+        candidates = [c for c in candidates if c.state in capacity and not c.rose]
+    else:
+        # Only a lead that is UP feeds its worker. A lead with a card but no
+        # live pane (stopped, cycling, gone) drains nothing, so its idle
+        # worker stays on the administrator's list.
+        leads = {a.name for a in agents
+                 if getattr(a, "role", "") == "lead" and _pane_up(panes, a)}
+        lead_of = {a.name: getattr(a, "reports_to", None) for a in agents}
+        candidates = [c for c in candidates
+                      if c.rose or c.state not in capacity
+                      or lead_of.get(c.agent) not in leads]
     try:
         # `at_least()`, not `exact()`: a partial weighting is USABLE here — the
         # rule-based order still stands underneath it and an unweighed candidate
@@ -1656,6 +1717,15 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
         owners = {me, *(event.frm for event in batch)}
         if role == "administrator":
             owners.update(agent.name for agent in reg.all().exact())
+        elif role == "lead":
+            # A lead's workflow covers its own reports (_compose_workflow). An
+            # unread roster leaves them out: their plates then read UNKNOWN.
+            try:
+                owners.update(agent.name for agent in reg.all().exact()
+                              if getattr(agent, "reports_to", None) == me)
+            except Exception as error:  # noqa: BLE001
+                print(f"stop roster of my reports unreadable: {type(error).__name__}",
+                      file=sys.stderr)
         plate = _plate_reader(root, require_complete=True, owners=sorted(owners))
     except (LookupError, OSError, PartialAnswer) as error:
         if event_ids is None:

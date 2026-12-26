@@ -12024,12 +12024,12 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             stranded_starts.save(a.root, found)
         except Exception as error:  # noqa: BLE001 — a report must never stop the reap
             problems.append(f"lost-start check unproved ({type(error).__name__})")
-    # Queue TTL (aegis-za4f.3) rides the same tend sweep: no poller of its own.
+    # The queue notice rides the same tend sweep: no poller of its own.
     try:
         cfg, _err = config.load_or_default(Path(a.root))
         ttl = cfg.ephemeral.queue_ttl_minutes
         if dry_run:
-            lines += [f"would report {t['id']} past queue TTL ({ttl}m)"
+            lines += [f"would report {t['id']} past the queue notice time ({ttl}m)"
                       for t in eph.overdue(a.root, ttl, time.time())]
         elif eph.overdue(a.root, ttl, time.time()):
             from .events import FilesEvents
@@ -12037,10 +12037,11 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             with eph.lock(a.root):
                 lines += eph.report_overdue(
                     a.root, admin, ttl, time.time(),
+                    age_limit_hours=cfg.ephemeral.queue_age_limit_hours,
                     persist_event=FilesEvents(Path(a.root) / "events").persist,
                     comment=_spawn_item_comment(a))
     except Exception as error:  # noqa: BLE001 — a TTL read must never stop the reap
-        problems.append(f"queue TTL check unproved ({type(error).__name__})")
+        problems.append(f"queue notice check unproved ({type(error).__name__})")
     # Ended trees: the hourly sweep, plus the pressure reap below the floor.
     # Here and not in front of every spawn, which waited on its git I/O.
     if not dry_run:

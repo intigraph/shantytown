@@ -398,6 +398,22 @@ def is_governance(reason: str | None) -> bool:
     return reason in GOVERNANCE_REASONS
 
 
+# A queued ticket past `[ephemeral] queue_ttl_minutes` is a NOTICE, not an
+# escalation: only the separate queue age limit can expire it. It was
+# written as a risen event, so it blocked the administrator's stop under "must
+# not wait" and read as "decide q-...", and three tickets that would still have
+# launched were cancelled on it in one afternoon. The old reason is kept here so
+# a notice already queued under it stops blocking too.
+QUEUE_NOTICE = "ephemeral-queue-notice"
+NOTICE_REASONS = (QUEUE_NOTICE, "ephemeral-queue-ttl")
+
+
+def is_notice(reason: str | None) -> bool:
+    """Is this event information that never blocks a stop by itself? It rides
+    the next block that happens anyway and is consumed there, shown once."""
+    return reason in NOTICE_REASONS
+
+
 @dataclass(frozen=True)
 class LeadStatus:
     """WHY a lead is or is not reachable — not just whether.

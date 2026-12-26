@@ -2720,13 +2720,16 @@ every host that reads the file first.
 live jobs of one type. Over it, a spawn queues like any over-cap spawn, and
 the drain skips that job's tickets while other job types launch.
 
-**Queue TTL.** `[ephemeral] queue_ttl_minutes` (default 240, `0` = off). A
+**Queue notice.** `[ephemeral] queue_ttl_minutes` (default 240, `0` = off). A
 ticket queued longer than that is reported once, by the `st fleet tend` reap
-sweep: a stop event to the administrator (`ephemeral-queue-ttl`) and a comment
-on its item. It is marked `OVERDUE` on `--list` and **stays queued**, because a
-TTL makes a stuck queue visible and never throws work away. If neither report
-leg lands, the ticket stays unmarked and the next sweep tries again, so a
-breach is never silent.
+sweep: a comment on its item and a notice to the administrator
+(`ephemeral-queue-notice`). The notice is information only. It says the ticket
+keeps its place in the queue, names that place and how many P0/P1 tickets are
+ahead of it, and says to cancel the ticket only if the work is no longer wanted.
+It never blocks a stop by itself and is not listed under "must not wait": it
+rides the next block that happens anyway and is shown there once. The ticket is
+marked `OVERDUE` on `--list` and **stays queued**. If neither notice leg lands, the
+ticket stays unmarked and the next sweep tries again.
 
 **Queue age limit.** `[ephemeral] queue_age_limit_hours` (default 168, 7 days;
 `0` = never). A ticket that waited that long is dropped at the next drain. Time
@@ -2978,7 +2981,7 @@ require_verified_identity = false # opt in after protected UID migration
 unattended_uid_ready = false # unattended gate: OFF until distinct job UID isolation is verified
 recruitment_launch_ready = false # separate signed-controller gate; no runtime wiring
 # [ephemeral.apply] attended = false # apply jobs under this account; see "Attended apply jobs"
-queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays queued; 0 = off (aegis-za4f.3)
+queue_ttl_minutes = 240     # notify once and leave the ticket queued; 0 = off
 queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, pauses not counted; 0 = never
 priority_slots = 0          # the last N of max_agents take only P0 jobs; must be below max_agents; 0 = off
 stranded_grace_minutes = 30 # an ended start ticket nothing replaced is STRANDED only after this long; 0 = at once

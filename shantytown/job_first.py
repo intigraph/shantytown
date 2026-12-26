@@ -29,6 +29,44 @@ def pool(root) -> bool:
     return not error and cfg.ephemeral.declared and cfg.ephemeral.max_agents > 0
 
 
+def _read_labels(item) -> list[str]:
+    labels = item.get("labels") if isinstance(item, dict) else getattr(item, "labels", ())
+    return [v.strip().lower() for v in (labels or ()) if isinstance(v, str) and v.strip()]
+
+
+def no_job_reason(item) -> str:
+    """Why no task job can do `item` (a WorkItem or a board row), or "".
+
+    Measured: a lead's standing item (its duty: keep the pool full, own job
+    results) carries `no-repo` and never closes, and every turn the lead ended
+    on it blocked the administrator with "start a job for ITEM". A job needs a
+    repository, so the advice could only start a job that cannot finish.
+
+    Only the state work_labels calls exempt counts. An item that merely lacks
+    a repository label is "unclassified": a job can still do it with --repo,
+    and treating it as no-repo dropped its holder's stops for good. That case
+    is lacks_repo_label, shown rather than consumed.
+
+    "" also when the labels were not read: an empty label set is no evidence,
+    and a stop that used to say "start a job" keeps saying it."""
+    from .work_labels import _repo_state
+    labels = _read_labels(item)
+    if labels and _repo_state(set(labels)) == "exempt":
+        return "labelled no-repo"
+    return ""
+
+
+def lacks_repo_label(item) -> bool:
+    """Was the item read with labels and does none name a repository (no
+    repo: or project: with a value, and no no-repo either)? Such an item is
+    doable once labelled, so its stops are shown, once per state."""
+    labels = _read_labels(item)
+    if not labels or "no-repo" in labels:
+        return False
+    return not any(v.split(":", 1)[1].strip() for v in labels
+                   if v.startswith(("repo:", "project:")))
+
+
 def apply_ready(root) -> bool:
     """May this deployment start an apply job? Spawn refuses one unless unattended
     jobs are on and their UID is declared ready. An omitted `unattended` inherits

@@ -219,7 +219,7 @@ def test_an_overdue_ticket_is_reported_once_and_stays_queued(tmp_path):
                                    comment=lambda i, b: comments.append((i, b)))
     assert len(lines) == 1 and "reported" in lines[0]
     assert events[0]["to"] == "boss" and events[0]["item"] == "it-old"
-    assert comments[0][0] == "it-old" and "past the 60m queue TTL" in comments[0][1]
+    assert comments[0][0] == "it-old" and "past the 60m notice time" in comments[0][1]
     assert {t["item"] for t in eph.tickets(tmp_path)} == {"it-old", "it-new"}
     assert "OVERDUE" in eph.render_tickets(eph.tickets(tmp_path), later)[0]
     with eph.lock(tmp_path):
@@ -254,6 +254,6 @@ def test_the_tend_reap_sweep_reports_an_overdue_ticket(store, monkeypatch, capsy
                         lambda a, **_: lambda i, b: comments.append((i, b)))
     t = _ticket(root, "it-1", 1, 1.0, "1" * 12)          # enqueued near the epoch
     assert _st(root, "--reap") == cli.OK
-    assert f"{t['id']} past queue TTL (1m): reported" in capsys.readouterr().err
+    assert f"{t['id']} past the queue notice time (1m): reported" in capsys.readouterr().err
     assert comments and comments[0][0] == "it-1"
     assert eph.read_ticket(root, t["id"])["overdue_reported_at"]
