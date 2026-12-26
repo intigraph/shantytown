@@ -271,3 +271,76 @@ def test_floor_exempt_agent_is_still_monitored(tmp_path):
     clock["t"] += 960
     assert make().sweep(reg.all().exact())["nudged"] == ["weaver"]
     assert not logs
+
+
+def test_open_blocker_silences_a_day_then_closed_rearms(tmp_path):
+    edge = dict(id="upstream", dependency_type="blocks", status="in_progress")
+    row = dict(id="held", assignee="weaver", dependencies=[edge])
+    reg, panes, clock, mk = _world(tmp_path, held=[row])
+    for _ in range(97):
+        mk().sweep(reg.all().exact())
+        clock["t"] += 15 * 60
+    assert panes.sent == []
+    edge["status"] = "closed"
+    assert not mk().sweep(reg.all().exact())["nudged"]
+    clock["t"] += 15 * 60
+    assert mk().sweep(reg.all().exact())["nudged"] == ["weaver"]
+    assert "CI, review or merge" in panes.sent[0][1]
+    assert "dependency edge" in panes.sent[0][1]
+
+
+def test_only_unblocked_work_is_named_at_both_stages(tmp_path):
+    rows = [dict(id="waiting", assignee="weaver", open_blockers=["upstream"]),
+            dict(id="free", assignee="weaver", dependencies=[
+                dict(id="context", dependency_type=kind, status="open")
+                for kind in ("parent-child", "related")])]
+    reg, panes, clock, mk = _world(tmp_path, held=rows)
+    for _ in range(3):
+        mk().sweep(reg.all().exact())
+        clock["t"] += 15 * 60
+    assert len(panes.sent) == 2
+    for _, message in panes.sent:
+        assert "free" in message and "waiting" not in message
+
+
+def test_detail_only_when_due_and_rechecked_before_escalation(tmp_path, monkeypatch):
+    reads = []
+    edge = dict(id="upstream", dependency_type="blocks", status="closed")
+
+    def show(cwd, item, **kwargs):
+        reads.append(item)
+        return dict(id=item, dependencies=[edge])
+
+    monkeypatch.setattr("shantytown.feed_check.bd_show", show)
+    rows = [dict(id="held", assignee="weaver", dependency_count=1)]
+    reg, panes, clock, mk = _world(tmp_path, held=rows)
+    agents = reg.all().exact()
+    mk().sweep(agents)
+    clock["t"] += 899
+    mk().sweep(agents)
+    assert not reads
+    clock["t"] += 1
+    assert mk().sweep(agents)["nudged"]
+    edge["status"] = "open"
+    clock["t"] += 900
+    assert not mk().sweep(agents)["escalated"]
+    assert reads == ["held", "held"]
+    assert len(panes.sent) == 1
+
+
+@pytest.mark.parametrize("fields", [{}, {"unreadable_deps": 1, "open_blockers": []},
+                                    {"dependencies": [{"id": "dep", "dependency_type": "blocks"}]}])
+def test_unknown_dependency_logs_once_and_still_nudges(tmp_path, monkeypatch, fields):
+    def fail(*args, **kwargs):
+        raise TimeoutError("private details")
+
+    monkeypatch.setattr("shantytown.feed_check.bd_show", fail)
+    reg, panes, clock, mk = _world(tmp_path, held=[dict(id="held", assignee="weaver", **fields)])
+    logs = []
+    alert = mk()
+    alert._log = logs.append
+    alert.sweep(reg.all().exact())
+    clock["t"] += 900
+    assert alert.sweep(reg.all().exact())["nudged"]
+    line, = logs
+    assert "held" in line and "unreadable" in line and "private details" not in line
