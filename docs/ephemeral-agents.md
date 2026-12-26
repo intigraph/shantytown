@@ -1,5 +1,24 @@
 # Ephemeral agents
 
+## Send a line or read a job log
+
+Use the job name from `st agent spawn --list` on the host running the job.
+
+```console
+st inbox rex-123abc 'Pause before publishing and check the item.'
+st agent log rex-123abc
+```
+
+Anyone who may [queue that kind of job](#who-may-queue-a-job) can send one
+printable line. Jobs cannot steer other jobs. Delivery is live only, even
+with `-d`. Jobs have no durable inbox. A permission prompt or picker blocks
+typing. If delivery is unconfirmed, inspect the log before retrying. Delivery
+to the pane does not establish that the job acted on the message.
+
+A launching job cannot accept a line yet. An ended job reports its end time
+and item. The log shows the live pane or, after teardown, the recorded verdict,
+summary and any retained diagnostic labels. Raw pane history is not saved.
+
 ## Review to auto-merge
 
 A successful exact-head review enables GitHub auto-merge immediately, even

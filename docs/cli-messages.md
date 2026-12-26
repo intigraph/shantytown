@@ -131,6 +131,8 @@ now records them itself:
 
 ## `st inbox` — a message, and somewhere for it to land
 
+For a [local job](ephemeral-agents.md#send-a-line-or-read-a-job-log), sends are live only, including `-d`. The durable inbox below applies to crew.
+
 A Codex pane on the task list/new-task composer refuses live delivery: submitting
 there creates a parallel task instead of messaging the running one. Open the
 intended task first, or use `st inbox -d`; the durable message remains unread in

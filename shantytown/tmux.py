@@ -408,6 +408,16 @@ class PaneInMode(PaneNotAgent):
     """
 
 
+def _guard_job_line(pane, screen):
+    from . import ephemeral, triage
+    from .runtime import ClaudeRuntime
+    plain = triage.strip_attrs(screen)
+    if not plain.strip():
+        raise PaneNotAgent(f"cannot inspect {pane}")
+    if ClaudeRuntime.awaiting_answer(plain) or ephemeral.awaiting_approval(plain):
+        raise PaneNotAgent(f"{pane} is waiting on a permission prompt or picker")
+
+
 def _refuse_task_list(pane: str, screen: str) -> None:
     from .triage import strip_attrs
     from .safeguard import current
@@ -824,15 +834,15 @@ class Tmux:
             f"nothing typed. Its mode was left alone; retry once it exits, or use "
             f"st inbox -d so the message waits.")
 
-    def send(self, pane: str, text: str, *, allow_shell: bool = False) -> SubmissionObserved | None:
+    def send(self, pane: str, text: str, *, allow_shell: bool = False, job_line: bool = False) -> SubmissionObserved | None:
         if allow_shell or not self.delivery_root:
-            return self._send(pane, text, allow_shell=allow_shell)
+            return self._send(pane, text, allow_shell=allow_shell, job_line=job_line)
         from .delivery import Custody
         try:
             with Custody(self.delivery_root, pane, self.socket) as custody:
                 try:
                     runtime = self.runtime_identity(pane)
-                    observed = self._send(pane, text, custody=custody)
+                    observed = self._send(pane, text, custody=custody, job_line=job_line)
                     if (isinstance(observed, SubmissionObserved)
                             and observed.matches(pane, text)
                             and runtime and self.runtime_identity(pane) == runtime):
@@ -882,7 +892,7 @@ class Tmux:
         subprocess.run(self._cmd("send-keys", "-t", pane, "Enter"), check=True)
 
     def _send(self, pane: str, text: str, *, allow_shell: bool = False,
-              custody=None, submit: bool = True) -> SubmissionObserved | None:
+              custody=None, submit: bool = True, job_line: bool = False) -> SubmissionObserved | None:
         # REFUSE A PANE IN COPY-MODE (aegis-6jx) before anything else reads or
         # types. See PaneInMode for what each key does to a person scrolling back.
         self._refuse_in_mode(pane)
@@ -913,6 +923,8 @@ class Tmux:
                     f"the message as a shell command.")
             before = self.capture(pane, attrs=True)
             _refuse_task_list(pane, before)
+            if job_line:
+                _guard_job_line(pane, before)
             codex = self._confirmed_codex(pane, fg)
             if not codex and self._confirmed_claude(pane, fg):
                 claude_before = self._claude_history(pane)
@@ -928,7 +940,9 @@ class Tmux:
                     raise PaneCodexSignedOut(
                         f"Codex is signed out in {pane} (sign-in screen, no composer); "
                         f"nothing typed")
-                if (submit and custody is not None
+                # Jobs can disappear before idle recovery. Use the verified
+                # mid-turn submit below for an explicit live line.
+                if (submit and custody is not None and not job_line
                         and _codex_submission_busy(before)
                         and input_state(before) in (INPUT_EMPTY, INPUT_PLACEHOLDER)):
                     # Native follow-up queues can survive turn completion or
@@ -1855,7 +1869,7 @@ class NullPanes:
         # answer UNKNOWN for, not idle).
         return self.screen
 
-    def send(self, pane: str, text: str, *, allow_shell: bool = False) -> None:
+    def send(self, pane: str, text: str, *, allow_shell: bool = False, job_line: bool = False) -> None:
         # SAME REFUSAL AS THE REAL ADAPTER, and duplicated for the same reason
         # control()'s allowlist is: a double that delivered where the shipped
         # path refuses would let a test prove messages reach a dead pane safely
@@ -1869,6 +1883,8 @@ class NullPanes:
                 f"runtime — NOT DELIVERED.")
         if not allow_shell:
             _refuse_task_list(pane, self.screen)
+            if job_line:
+                _guard_job_line(pane, self.screen)
         self.sent.append((pane, text))
         # A real pane shows what was just typed into it, so capture() must
         # reflect the send — otherwise this double models a pane that silently
