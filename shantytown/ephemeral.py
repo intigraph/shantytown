@@ -4460,6 +4460,74 @@ def codex_job_tool_env(rec: dict) -> dict:
     return env
 
 
+def job_uv_cache_dir(rec: dict) -> Path | None:
+    """The job's own uv cache, under the worktree that teardown removes."""
+    workspace = rec.get("workspace")
+    if not workspace:
+        return None
+    # A checkout can supply a link even when the cache itself is absent.
+    # Leave missing directories for uv so other jobs create nothing.
+    path = Path(workspace).absolute()
+    for part in (".work", "job-env", JOB_TOOL_ENV["UV_CACHE_DIR"]):
+        path /= part
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise Refused(f"Cannot check UV_CACHE_DIR component {path}: {error.strerror}. "
+                          "Refusing to launch.") from error
+        if not stat.S_ISDIR(mode):
+            reason = "a symlink" if stat.S_ISLNK(mode) else "not a directory"
+            raise Refused(f"UV_CACHE_DIR component {path} is {reason}. Refusing to launch.")
+    return path
+
+
+def record_job_uv_cache(root, rec: dict, *, unattended: bool) -> None:
+    """Remember only a fresh default path, before Codex creates tool dirs.
+
+    Cleanup may run long after the operator has changed the Claude override.
+    An existing directory belongs to the checkout, even if uv later uses it.
+    """
+    if rec.get("harness") == "claude":
+        from .config import load_or_default
+        config, error = load_or_default(root)
+        if error or config.env.get("UV_CACHE_DIR"):
+            return
+    elif (rec.get("harness") != "codex" or unattended or rec.get("uid_binding")
+          or not source_job(rec) or not codex_job_tool_env(rec)):
+        return
+    path = job_uv_cache_dir(rec)
+    if path is not None:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            rec["job_uv_cache"] = str(path)
+
+
+def job_uv_cache_env(root, rec: dict) -> dict:
+    """UV_CACHE_DIR for a Claude job's launch line; {} for a job with no worktree.
+
+    uv keys an editable install's environment by the project's path, and every
+    job's worktree is a new path, so the shared ~/.cache/uv gained one ~38 MB
+    environment per job that nothing ever used again (3 GiB in four hours on
+    one host, which closed the job pool at the disk floor). A cache inside the
+    worktree leaves with it. Measured with uv 0.10.2 for this repository's test
+    command: the first run on an empty cache took 1.2 s and wrote 80 MB.
+
+    `UV_CACHE_DIR` in the deployment's `[env]` table wins. Claude's
+    standard carried settings do not include this key.
+    The ambient value is not read: a launcher started from a job's own shell
+    would hand that job's cache path to the next job.
+    """
+    from .config import load_or_default
+    declared = load_or_default(root)[0].env.get("UV_CACHE_DIR") if root is not None else None
+    if declared:
+        return {"UV_CACHE_DIR": declared}
+    path = job_uv_cache_dir(rec)
+    return {"UV_CACHE_DIR": str(path)} if path else {}
+
+
 #: The short tool-shell runtime dir, inside the job's private /tmp/stj-* dir.
 JOB_RUNTIME_LEAF = "run"
 #: Entries linked from the job runtime dir to the controller's real one, so the

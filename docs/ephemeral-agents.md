@@ -4835,6 +4835,27 @@ A Codex task job's tool shells get owner-only (0700) directories in
 `GOCACHE` uses `go-cache/`. Cargo fetches into its private registry using the
 existing sandbox network policy. These paths avoid read-only caches under HOME.
 
+For a Claude job with a worktree, st sets `UV_CACHE_DIR` on the launch line.
+A nonempty `UV_CACHE_DIR` in the `[env]` table of `shantytown.toml` wins.
+Otherwise st replaces any ambient value with `<worktree>/.work/job-env/uv-cache/`.
+A symlink anywhere below the worktree on that default path prevents launch.
+Claude jobs that never run uv create no cache. Codex task jobs get the path
+from st's tool-shell environment above, independent of the Claude override.
+
+uv keys editable environments by project path, so a shared cache kept a
+separate environment for every worktree. With the default per-job path,
+removing the worktree removes the cache. Cleanup also removes `uv-cache/`
+from retained trees only when the job recorded a fresh default path before
+launch, the cache tag is present, Git confirms no tracked files, and the
+cache is idle. Cleanup unlinks wheel links without following their targets.
+Pre-existing directories and Claude overrides are excluded from this cleanup.
+
+With uv 0.10.2, the first `uv run --no-project --with-editable . --with '.[test]'`
+for this repository's tests took 1.2 seconds and wrote about 80 MB to an empty
+cache. Allow about 320 MB for four concurrent cold runs in the pool's existing
+disk floor on the worktree filesystem. The launch check measures current free
+space. It makes no separate reservation for future cache writes.
+
 `TMPDIR` uses `/tmp/stj-<16 hex digits>`, derived from the job name and workspace.
 Its 25-byte path leaves more than 40 bytes within the 108-byte Unix socket limit.
 The controller creates it with mode 0700 and opens it with `O_NOFOLLOW`; a symlink,
