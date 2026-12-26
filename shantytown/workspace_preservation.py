@@ -56,7 +56,7 @@ def inspect(tree, run):
 def rescue(tree, owner, run, *, root=None):
     """Only push existing commits, through the ordinary publication policy."""
     from . import job_caller, publication_text
-    if why := job_caller.refusal(root, 'push a rescue branch'):
+    if why := job_caller.refusal(root, 'push a rescue branch', owner=owner):
         return 'refused: ' + why
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', owner):
         return 'refused: invalid rescue branch identity'

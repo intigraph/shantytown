@@ -17,6 +17,8 @@ as the operator and can run `git push` or edit files itself.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 from pathlib import Path
 import sys
@@ -110,11 +112,22 @@ def _ended(root, name: str) -> bool:
 _said_unread = False
 
 
-def refusal(root, what: str, *, ending: bool = True) -> str:
-    """One line saying why this process may not `what`, or ''.
+# An environment flag would also admit the next job. A fork copies even a
+# ContextVar, so bind the drain to its process as well as its state root.
+_drain = ContextVar("queue_drain", default=None)
 
-    `ending` says that a job's own ending may need this, so a job with a recorded
-    result is let through."""
+
+@contextmanager
+def queue_drain(root):
+    token = _drain.set((os.getpid(), root))
+    try:
+        yield
+    finally:
+        _drain.reset(token)
+
+
+def refusal(root, what: str, *, owner=None, drain_command=False) -> str:
+    """Only a recorded job's own ending and the queue drain may write for it."""
     global _said_unread
     name = current(root=root)
     if name is None:
@@ -126,21 +139,21 @@ def refusal(root, what: str, *, ending: bool = True) -> str:
                   "whether a job started this; continuing", file=sys.stderr)
         return ""
     ended = _ended(root, name)
-    if ended and ending:
+    if ended and (name == owner or drain_command or _drain.get() == (os.getpid(), root)):
         return ""
     return f"{name} is {'an ended' if ended else 'a running'} job and may not {what}; nothing was changed"
 
 
-def require(root, what: str) -> None:
-    if why := refusal(root, what):
+def require(root, what: str, *, owner=None) -> None:
+    if why := refusal(root, what, owner=owner):
         from .ephemeral import Refused
         raise Refused(why)
 
 
-def drain_refusal(root) -> str:
+def drain_refusal(root, *, source=None) -> str:
     """refusal() for a queue drain, which also leaves its line in the drain log:
     a drain runs detached, so what it prints is lost."""
-    why = refusal(root, "drain the job queue")
+    why = refusal(root, "drain the job queue", owner=source)
     if why:
         from . import drain_log
         drain_log.refused(root, why)
@@ -297,7 +310,7 @@ def command_refusal(a) -> str:
     # job is a leftover shell or a borrowed name. All of `spawn` was admitted here
     # once, so a detached shell of an ended job could stop or start other jobs.
     drain = a.cmd == "spawn" and a.drain
-    why = refusal(a.root, what, ending=drain) if what else ""
+    why = refusal(a.root, what, drain_command=drain) if what else ""
     if why and drain:
         from . import drain_log
         drain_log.refused(a.root, why)

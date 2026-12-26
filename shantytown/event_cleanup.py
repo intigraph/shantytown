@@ -541,7 +541,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
     """
     if not dry_run:
         from . import job_caller
-        if why := job_caller.refusal(root, 'clean up worktrees'):
+        if why := job_caller.refusal(root, 'clean up worktrees', owner=owner):
             log(f'cleanup {trigger}: refused: {why}')
             return [dict(path=str(root), bytes=0, reason='cleanup refused: ' + why)]
     busy = in_use if busy is None else busy

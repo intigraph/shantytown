@@ -2608,7 +2608,7 @@ def kick_drain(root, *, source=None) -> bool:
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
     # next queued job fails containment before its runtime starts (za4f.12).
     from . import job_caller
-    if why := job_caller.drain_refusal(root):
+    if why := job_caller.drain_refusal(root, source=source):
         print(f"queue drain: {why}", file=sys.stderr)
         return False
     env = _drain_environment(root, source)
@@ -2643,7 +2643,7 @@ def account_slot_released(root, *, source=None):
 
     from . import config, job_caller
     # Before the peers too: each of them would start a drain of its own.
-    if why := job_caller.drain_refusal(root):
+    if why := job_caller.drain_refusal(root, source=source):
         print(f"queue drain: {why}", file=sys.stderr)
         return
     if source is None:
@@ -6686,7 +6686,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     """Card first, then pane, then worktree. In that order so a tend pass that
     lands mid-teardown finds no card for the dead pane and cannot respawn it."""
     from . import job_caller
-    job_caller.require(root, f"tear down {name}")
+    job_caller.require(root, f"tear down {name}", owner=name)
     rec = read(root, name)
     if rec is None:
         raise Refused(f"no ledger entry for {name}")

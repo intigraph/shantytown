@@ -6771,8 +6771,11 @@ def test_usage_limit_drain_after_report(store, monkeypatch):
     eph.teardown(root, rec["name"], kill_session=lambda _: None)
     other = _rec(root, item="it-2", state=eph.LIVE, harness="codex", account=None, now=now - 3)
     eph.record_result(root, other["name"], "done", "finished", "report", now - 2)
+    from shantytown import job_caller
+    monkeypatch.setattr(job_caller, "current", lambda **kw: other["name"])
     eph.teardown(root, other["name"], kill_session=lambda _: None)
     assert _st(root, "--drain") == cli.OK
+    assert job_caller.refusal(root, "reap")
     assert len(launched) == 1
     replacement, = eph.live(root)
     assert replacement["item"] == rec["item"]

@@ -6395,7 +6395,9 @@ def _spawn_clear_assignee(a, rec):
     return None
 
 
-def _spawn_kill_session(panes, session):
+def _spawn_kill_session(panes, session, *, root=None):
+    from . import job_caller
+    job_caller.require(root, f"kill {session}", owner=session.removeprefix("st-"))
     try:
         from . import codex_daemon
         codex_daemon.stop_owned(session.removeprefix("st-"))
@@ -6420,7 +6422,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
     def kill(session):
         if verdict in ("failed", "blocked"):
             _spawn_keep_pane(a, panes, session, name)
-        _spawn_kill_session(panes, session)
+        _spawn_kill_session(panes, session, root=a.root)
 
     status_problems = []
 
@@ -6482,7 +6484,10 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
     if released := _spawn_release_assignee(a, rec):
         problems = [*problems, released]
     if drain and not detached:
-        eph.account_slot_released(a.root)
+        if name == job_caller.current(root=a.root):
+            eph.account_slot_released(a.root, source=name)
+        else:
+            eph.account_slot_released(a.root)
     # A synchronous teardown has rewritten the ledger; hand back what it says.
     return (rec if detached else eph.read(a.root, name) or rec), problems
 
@@ -6848,7 +6853,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # A read, like --list: anyone may see the pool; changing it needs authority.
             return _spawn_pool(a, cfg, None)
         if a.drain:
-            return _spawn_drain(a, policy)
+            from . import job_caller
+            with job_caller.queue_drain(a.root):
+                return _spawn_drain(a, policy)
         if getattr(a, "recruit", False):
             actor = _spawn_actor(require_verified=policy.require_verified_identity)
             inside = _spawn_inside(a, principal=actor)
@@ -8614,7 +8621,7 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
     if source_down:
         replacement["source_requeues"] = replacement.get("source_requeues", 0) + 1
         replacement["not_before"] = time.time() + _SOURCE_WAIT_S
-    eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session),
+    eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session, root=a.root),
                  requeue=replacement, session_exists=panes.exists)
     a._ticket_requeued = True
     print(f"  requeued {replacement['id']}: {req.job} on {req.item} ({why})")
@@ -11019,7 +11026,7 @@ def _spawn_recover_launches(a) -> list[str]:
                 lines.append(f"{name}: launcher died -> ended as failed, not queued again")
                 continue
             eph.teardown(a.root, name, requeue=ticket, session_exists=panes.exists,
-                         kill_session=lambda session, panes=panes: _spawn_kill_session(panes, session))
+                         kill_session=lambda session, panes=panes: _spawn_kill_session(panes, session, root=a.root))
             lines.append(f"{name}: {ticket['last_reason']}; {rec['job']} on {rec['item']} "
                          f"is back in the queue as {ticket['id']}")
         except (eph.Refused, OSError, ValueError) as error:
@@ -13440,6 +13447,10 @@ def _stop_ephemeral(a) -> int | None:
 
 
 def _cmd_stop(a) -> int:
+    from . import job_caller
+    if not a.dry_run and (why := job_caller.refusal(a.root, f"stop {a.agent}")):
+        print(f"  refused: {why}", file=sys.stderr)
+        return REFUSED
     # An internal cycle stop relaunches the same card, so it is not an ending.
     if (not getattr(a, "_cycle_internal_stop", False)
             and (ended := _stop_ephemeral(a)) is not None):

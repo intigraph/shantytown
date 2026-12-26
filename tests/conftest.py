@@ -115,9 +115,12 @@ class FleetGuard:
     def real(self, path) -> bool:
         import os
         try:
-            path = os.path.abspath(os.fsdecode(path))
+            path = os.fsdecode(path)
+            return self._protected(os.path.abspath(path)) or self._protected(os.path.realpath(path))
         except (TypeError, ValueError):
             return False                            # a descriptor, or no path at all
+
+    def _protected(self, path):
         if self._under(path, self.states):
             return True
         if self._under(path, self.allowed):

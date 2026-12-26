@@ -181,7 +181,7 @@ def test_only_a_recorded_result_lets_a_job_end_itself(tmp_path, inside):
     assert job_caller.refusal(tmp_path, "x")
     # Its report wrote the result; the teardown and the drain it starts are next.
     _record(tmp_path, state="ending", result={"verdict": "done"})
-    assert job_caller.refusal(tmp_path, "x") == ""
+    assert job_caller.refusal(tmp_path, "x")
 
 
 @pytest.fixture
@@ -242,7 +242,7 @@ def test_a_finished_job_may_report_tear_down_and_drain(tmp_path, parents, monkey
     started, killed = [], []
     with monkeypatch.context() as patch:
         patch.setattr(eph.subprocess, "Popen", lambda argv, **_kw: started.append(argv))
-        assert eph.kick_drain(tmp_path) and started[0][-1] == "--drain"
+        assert eph.kick_drain(tmp_path, source=JOB) and started[0][-1] == "--drain"
     eph.teardown(tmp_path, JOB, kill_session=killed.append)
     assert killed == [f"st-{JOB}"] and eph.read(tmp_path, JOB)["state"] == eph.DONE
 
@@ -288,7 +288,7 @@ WRITES = {
     "worktrees": lambda root: ephemeral_worktrees.reap_worktrees(root, pane_alive=_never),
     "cleanup": lambda root: event_cleanup.cleanup(root, OTHER, [root], trigger="sweep",
                                                   run=_never, dry_run=False),
-    "rescue": lambda root: workspace_preservation.rescue(root, OTHER, _never),
+    "rescue": lambda root: workspace_preservation.rescue(root, OTHER, _never, root=root),
     "storage": lambda root: fleet_storage.reap(root, root, crew=(), trigger="pressure",
                                                floor_gb=1, dry_run=False),
     "storage event": lambda root: fleet_storage.event(root, POLICY, job_end=True),
@@ -323,6 +323,45 @@ def test_worktree_removal_refuses_inside_a_job(tmp_path, inside, monkeypatch):
     monkeypatch.setattr(workspace, "worktree_for", lambda repo, agent: tmp_path)
     with pytest.raises(workspace.WorkspaceError, match="running job"):
         workspace.cleanup_worktree(tmp_path, OTHER, remove=_never, holds_work=_never, root=tmp_path)
+
+
+@pytest.mark.parametrize("write", WRITES)
+def test_a_result_does_not_authorize_other_writes(tmp_path, parents, monkeypatch, capfd, write):
+    _record(tmp_path, **ENDED)
+    _record(tmp_path, name=OTHER, state="live")
+    parents(None, JOB)
+    before = eph.read(tmp_path, OTHER)
+    monkeypatch.setattr(eph, "abandoned_launches", lambda root: ["one"])
+    monkeypatch.setattr(eph.subprocess, "Popen", _never)
+    monkeypatch.setattr(cli, "_spawn_reap_pass", _never)
+    try:
+        said = str(WRITES[write](tmp_path))
+    except eph.Refused as why:
+        said = str(why)
+    said += "".join(capfd.readouterr())
+    assert f"{JOB} is an ended job and may not " in said
+    assert eph.read(tmp_path, OTHER) == before
+
+
+def test_an_ended_job_cannot_kill_or_push_for_another(tmp_path, parents, monkeypatch):
+    remote = _strange_tree(tmp_path)
+    _record(tmp_path, **ENDED)
+    _record(tmp_path, name=OTHER, state="live")
+    parents(JOB)
+    killed = []
+    with pytest.raises(eph.Refused, match="ended job"):
+        eph.teardown(tmp_path, OTHER, kill_session=killed.append)
+    tree = tmp_path / "gt" / "app-wt" / OTHER
+    assert "ended job" in workspace_preservation.rescue(tree, OTHER, event_cleanup.git, root=tmp_path)
+    monkeypatch.setattr(cli, "_panes", lambda a: types.SimpleNamespace(kill_session=killed.append))
+    with pytest.raises(eph.Refused, match="ended job"):
+        cli._spawn_kill_session(cli._panes(None), f"st-{OTHER}", root=tmp_path)
+    args = cli._parse_args(["--root", str(tmp_path), "agent", "stop", OTHER])
+    assert cli._cmd_stop(args) == cli.REFUSED
+    for command in (["stop", OTHER], ["spawn", "--stop", OTHER], ["spawn", "--reap"]):
+        assert cli.main(["--root", str(tmp_path), "agent", *command]) == cli.REFUSED
+    assert killed == []
+    assert _branches(remote) == ["main"]
 
 
 @pytest.mark.parametrize("start", [
@@ -714,6 +753,22 @@ def test_a_test_that_reaches_the_fleet_fails_even_when_the_error_is_swallowed(tm
     finally:
         guard.storage.discard(str(fleet))
         guard.touched.clear()
+
+
+def test_a_link_cannot_hide_a_protected_target(tmp_path, _no_real_fleet):
+    target, link = tmp_path / "protected", tmp_path / "alias"
+    target.mkdir()
+    link.symlink_to(target, target_is_directory=True)
+    guard = _no_real_fleet
+    guard.storage.add(str(target))
+    try:
+        with pytest.raises(AssertionError, match="real fleet"):
+            (link / "new").write_text("unexpected")
+        assert guard.touched
+    finally:
+        guard.storage.remove(str(target))
+        guard.touched.clear()
+    assert not (target / "new").exists()
 
 
 def test_what_counts_as_the_hosts_fleet(tmp_path, monkeypatch, _no_real_fleet):

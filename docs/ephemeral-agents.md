@@ -272,7 +272,10 @@ not refused. A test fails when a new command is in neither list, and when a comm
 that is not refused leads to a call that stops or starts an agent.
 
 Reads and `--dry-run` still work. So does a job's own ending: once its result is in
-the ledger, its teardown and the drain that follows run as before. Of the commands in the
+the ledger, its teardown and the drain that follows run as before. Python callers
+must name that job as the target of teardown or cleanup. The drain can perform
+fleet writes only within its own process while handling the queue. Its children
+inherit no such permission. Of the commands in the
 table the result admits `st agent spawn --drain` and nothing else. Every other one is
 refused with `<job> is an ended job and may not ...`, also `st agent stop`, `cycle`,
 `answer` and `input` with the job's own name, and also from a shell the job left behind
