@@ -106,7 +106,7 @@ def sweep(root, cards, panes, inbox, tracker, host, registry, *, now, release, d
     return result
 
 
-def _repool(a, tracker, card, held):
+def _repool(a, tracker, card, held, *, stopped=False):
     from .stranded_work import eligible
     from . import dream_drain
     projection = getattr(tracker, 'stranded_rows', None)
@@ -116,9 +116,10 @@ def _repool(a, tracker, card, held):
         rows = dream_drain.assignments(tracker, a.agent)
         maximum = load(a.root).dream.sprint.priority_max
         if (agent_hold.store(a.root).get(a.agent) != dream
-                or dream_drain.unfinished(rows, maximum)):
+                or (not stopped and dream_drain.unfinished(rows, maximum))):
             raise ValueError('drain hold or assignments changed')
-        rows = [r for r in rows if r['status'] == 'open']
+        if not stopped:
+            rows = [r for r in rows if r['status'] == 'open']
     elif callable(projection):
         rows = projection([a.agent])
     else:
@@ -140,12 +141,23 @@ def _repool(a, tracker, card, held):
         return
     if not work:
         return
+    if dream:
+        # A batch can fail after a successful prefix, including on read-back.
+        a._release_items = [row['id'] for row in work]
+    _release(a, tracker, card, work, projection, maximum if dream and not stopped else None)
+    if dream:
+        a._release_items = []
+
+
+def _release(a, tracker, card, work, projection, maximum):
+    from . import dream_drain
+    from .stranded_work import eligible
     if not callable(projection):
         for row in work:
             if type(row.get('revision')) is not int:
                 raise ValueError('stop work revision UNKNOWN')
             tracker.update(row['id'], assignee='', if_revision=row['revision'],
-                           transition_comment=f'Dream drain returned open work from {a.agent}')
+                           transition_comment=f'Dream drain returned work from {a.agent}')
             if tracker.get(row['id']).assignee:
                 raise ValueError('stop item release not verified')
         return
@@ -158,7 +170,7 @@ def _repool(a, tracker, card, held):
         current = tracker.stranded_read(row['id'])
         if (current.get('assignee') != row.get('assignee')
                 or current.get('status') != row.get('status')
-                or (dream and dream_drain.unfinished([current], maximum))
+                or (maximum is not None and dream_drain.unfinished([current], maximum))
                 or not eligible(current, operator_stopped=True)):
             raise ValueError('stop item changed; no stop')
         comment = json.dumps(dict(original_owner=a.agent,
@@ -226,11 +238,33 @@ def guard_cli(a, proceed):
         return proceed()
     from . import cli
     from .deployment import local_host
+    dream = getattr(a, '_dream_hold', None)
+    if dream:
+        from . import dream_drain
+        if not dream_drain.authorized(a.root, a.agent, dream):
+            raise ValueError('dream drain authority expired')
     registry, panes = cli._registry(a), cli._panes(a)
     card = registry.get(a.agent)
     if card.pane and panes.exists(card.pane):
         refusal = cli._foreign_session_refusal(a, a.agent, card.pane, panes)
         if refusal:
             raise ValueError(refusal)
-    return stop_guard(a, proceed, registry=registry, panes=panes,
-                      inbox=cli._inbox(a), tracker=cli._tracker(a), host=local_host(a.root))
+    tracker = cli._tracker(a)
+
+    def drain_stop():
+        # Duty handoffs and item releases can outlast a drain window.
+        if not dream_drain.authorized(a.root, a.agent, dream):
+            raise ValueError('dream drain authority expired')
+        result = proceed()
+        if result == cli.OK:
+            # Assignments can arrive during release, even at priority zero.
+            try:
+                _repool(a, tracker, card, [], stopped=True)
+            except Exception as error:
+                print(f'Dream drain post-stop release failed: {error}')
+                agent_hold.notify_failure(a.root, a.agent, dream, stopped=True,
+                                          items=getattr(a, '_release_items', ()))
+        return result
+
+    return stop_guard(a, drain_stop if dream else proceed, registry=registry, panes=panes,
+                      inbox=cli._inbox(a), tracker=tracker, host=local_host(a.root))

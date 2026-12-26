@@ -495,11 +495,22 @@ def test_drain_parts_or_timeout(tmp_path, written):
     assert (str(path) if written else "part missing: team") in f.tracker.get(report).description
 
 
-def test_only_empty_stop_can_request_drain(tmp_path, monkeypatch):
+@pytest.fixture
+def live_usage(tmp_path, monkeypatch):
+    from shantytown import cli
+    monkeypatch.setenv("SHANTY_HOST", "local")
+    usage = SimpleNamespace(pct=80)
+    gov = SimpleNamespace(policy=SimpleNamespace(max_age_seconds=300),
+                          reader=SimpleNamespace(read_all=lambda: {"seven_day": Reading(pct=usage.pct)}))
+    monkeypatch.setattr(cli, "_local_governors", lambda a: (config.load(tmp_path), {"base": gov}))
+    return usage
+
+
+def test_only_empty_stop_can_request_drain(tmp_path, monkeypatch, live_usage):
     from shantytown import agent_hold
     f = draining(tmp_path)
     (tmp_path / "crew").mkdir()
-    (tmp_path / "crew/team.json").write_text('{"role":"lead","harness":"claude"}')
+    (tmp_path / "crew/team.json").write_text('{"role":"lead","harness":"claude","host":"local"}')
     calls = []
     monkeypatch.setattr(agent_hold.subprocess, "Popen", lambda argv, **kw: calls.append(argv))
     f.tick(base=80)
@@ -557,7 +568,7 @@ def test_drain_defers_stop_when_plate_is_unknown(tmp_path, monkeypatch):
     from shantytown import agent_hold, plate_capacity
     f = draining(tmp_path)
     (tmp_path / "crew").mkdir()
-    (tmp_path / "crew/team.json").write_text('{"role":"lead","harness":"claude"}')
+    (tmp_path / "crew/team.json").write_text('{"role":"lead","harness":"claude","host":"local"}')
     f.tick(base=80)
 
     def unavailable(*args, **kwargs):
@@ -577,14 +588,14 @@ def test_replayed_crossing_does_not_drain(tmp_path):
 
 
 @pytest.mark.parametrize("blocker", [None, "in_progress", "open"])
-def test_drain_releases_only_parked_work(tmp_path, monkeypatch, blocker):
+def test_drain_releases_only_parked_work(tmp_path, monkeypatch, blocker, live_usage):
     from shantytown import agent_hold, cli
     from shantytown.files import FilesRegistry
     from shantytown.protocols import Agent
     from shantytown.tmux import NullPanes
 
     f = draining(tmp_path)
-    FilesRegistry(tmp_path / "crew").set(Agent("team", "lead", pane="team", harness="claude"))
+    FilesRegistry(tmp_path / "crew").set(Agent("team", "lead", pane="team", harness="claude", host="local"))
     panes = NullPanes(live={"team"}, owned={"team"})
     monkeypatch.setattr(cli, "_panes", lambda a: panes)
     f.tick(base=80)
@@ -623,3 +634,87 @@ def test_overdue_drain_notice_once(tmp_path, hours):
     assert f.tracker.get(active.id).status == "in_progress"
     body = f.box.unread("team")[0].body
     assert "state and next step" in body and "back to open" in body
+
+
+@pytest.fixture
+def drain_stop(tmp_path, monkeypatch, live_usage):
+    from shantytown import agent_hold, cli
+    from shantytown.files import FilesRegistry
+    from shantytown.protocols import Agent
+    from shantytown.tmux import NullPanes
+
+    f = draining(tmp_path)
+    f.cards = FilesRegistry(tmp_path / "crew")
+    f.cards.set(Agent("team", "lead", pane="team", harness="claude", host="local"))
+    f.cards.set(Agent("ops", "administrator", host="local"))
+    f.panes = NullPanes(live={"team"}, owned={"team"})
+    monkeypatch.setenv("SHANTY_HOST", "local")
+    monkeypatch.setattr(cli, "_panes", lambda a: f.panes)
+    monkeypatch.setattr(cli, "_tracker", lambda a: f.tracker)
+    f.usage = live_usage
+    f.tick(base=80)
+    f.calls = []
+    monkeypatch.setattr(agent_hold.subprocess, "Popen", lambda argv, **kw: f.calls.append(argv))
+    assert agent_hold.finish_turn(tmp_path, "team")
+    f.stop = lambda: cli._cmd_stop(SimpleNamespace(root=tmp_path, agent="team", dry_run=False,
+                                                  repool_work=True, reason="dream drain", registry=None))
+    return f
+
+
+@pytest.mark.parametrize("path", ["retry", "child"])
+@pytest.mark.parametrize("change", ["reset", "since", "keep", "host", "harness", "lost", "low", "card"])
+def test_stale_drain_cannot_stop(tmp_path, drain_stop, change, path):
+    from shantytown import agent_hold
+
+    f = drain_stop
+    state = f.state()
+    if change == "reset":
+        state["drains"].clear()
+    elif change == "since":
+        state["drains"]["claude"]["since"] += 1
+    elif change == "keep":
+        draining_config = tmp_path / "shantytown.toml"
+        draining_config.write_text(draining_config.read_text().replace('"ops",', '"team",'))
+    elif change in ("host", "harness"):
+        card = f.cards.get("team")
+        setattr(card, change, "remote" if change == "host" else "codex")
+        f.cards.set(card)
+    elif change == "card":
+        (tmp_path / "crew/team.json").unlink()
+    else:
+        f.usage.pct = None if change == "lost" else 79
+    sprint_boundary._save(tmp_path / sprint_boundary.STATE_FILE, state)
+    if path == "retry":
+        assert not agent_hold.finish_turn(tmp_path, "team")
+        assert len(f.calls) == 1
+    else:
+        assert f.stop() != 0
+    assert f.panes.exists("team")
+    assert not agent_hold.reason(tmp_path, "team")
+
+
+@pytest.mark.parametrize("failure", [None, "second", "late"])
+def test_drain_reconciles_release(drain_stop, monkeypatch, failure):
+    f = drain_stop
+    items = [f.tracker.create("parked", priority=2, assignee="team") for _ in range(3)]
+    update = f.tracker.update
+    attempts = []
+
+    def release(key, **kwargs):
+        attempts.append(key)
+        if len(attempts) == 1:
+            items.append(f.tracker.create("urgent", priority=0, assignee="team"))
+        if (failure == "second" and len(attempts) == 2) or (failure == "late" and key == items[-1].id):
+            raise OSError("release unavailable")
+        return update(key, **kwargs)
+
+    monkeypatch.setattr(f.tracker, "update", release)
+    result = f.stop()
+    assert f.panes.exists("team") == (failure == "second")
+    if failure:
+        notice, = f.box.unread("ops")
+        assert all(item.id in notice.body for item in (items[:3] if failure == "second" else items[-1:]))
+    else:
+        assert result == 0
+        assert not f.box.unread("ops")
+        assert all(not f.tracker.get(item.id).assignee for item in items)

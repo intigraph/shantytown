@@ -51,6 +51,8 @@ class Stop:
     by: str = ""                 # who ran it, when we can tell ($SHANTY_AGENT)
     reason: str = ""             # `st agent stop --reason`, free text, may be empty
     resume_at: str | None = None  # explicit dated ownership exemption, never prose inference
+    drain_harness: str | None = None
+    drain_since: float | None = None
 
 
 class FilesStops:
@@ -59,7 +61,8 @@ class FilesStops:
     def __init__(self, root: Path):
         self.root = Path(root)
 
-    def record(self, agent: str, at: float, by: str = "", reason: str = "", *, resume_at=None) -> None:
+    def record(self, agent: str, at: float, by: str = "", reason: str = "", *, resume_at=None,
+               drain_harness=None, drain_since=None) -> None:
         """Note that `agent` was stopped deliberately, just now.
 
         Best-effort, like the launch stamp: a record that cannot be written leaves
@@ -72,6 +75,8 @@ class FilesStops:
             from .files import write_json_atomic
             write_json_atomic(self.root / f"{agent}.json",
                               {"at": float(at), "by": by, "reason": reason,
+                               **({'drain_harness': drain_harness, 'drain_since': drain_since}
+                                  if drain_harness else {}),
                                **({'resume_at': resume_at} if resume_at is not None else {})})
         except OSError:
             if resume_at is not None:
@@ -85,7 +90,8 @@ class FilesStops:
         try:
             d = json.loads(p.read_text())
             return Stop(at=float(d["at"]), by=d.get("by", "") or "",
-                        reason=d.get("reason", "") or "", resume_at=d.get('resume_at'))
+                        reason=d.get("reason", "") or "", resume_at=d.get('resume_at'),
+                        drain_harness=d.get('drain_harness'), drain_since=d.get('drain_since'))
         except (OSError, ValueError, KeyError, TypeError):
             # An unreadable record is NOT an intent. Fall through to "no record",
             # which reads the agent as ordinarily down — the honest default, and

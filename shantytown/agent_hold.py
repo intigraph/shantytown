@@ -26,20 +26,23 @@ def reason(root, agent):
     return f"held (by {record.by or 'operator'}, since {since})"
 
 
-def hold(root, agent, actor, note=""):
+def hold(root, agent, actor, note="", *, drain_harness=None, drain_since=None):
     holds = store(root)
     from .roster_events import mutation
     with mutation(root):
         if holds.get(agent) is None:
-            holds.record(agent, time.time(), by=actor, reason=note)
+            holds.record(agent, time.time(), by=actor, reason=note,
+                         drain_harness=drain_harness, drain_since=drain_since)
         if holds.get(agent) is None:
             raise OSError("could not persist after-turn hold")
 
 
-def clear(root, agent):
+def clear(root, agent, *, expected=None):
     holds = store(root)
     from .roster_events import mutation
     with mutation(root):
+        if expected is not None and holds.get(agent) != expected:
+            return
         holds.forget(agent)
         if (holds.root / f"{agent}.json").exists():
             raise OSError("could not clear after-turn hold")
@@ -66,6 +69,9 @@ def finish_turn(root, agent):
     reason = f"after-turn hold by {record.by or 'operator'}: {record.reason}"
     extra = []
     if record.by == "dream" and record.reason == "dream drain":
+        from . import dream_drain
+        if not dream_drain.authorized(root, agent, record):
+            return False
         reason = record.reason
         extra = ["--repool-work"]
     log = Path(root) / "agent-holds" / f"{agent}.stop.log"
@@ -84,15 +90,17 @@ def finish_turn(root, agent):
     return True
 
 
-def notify_failure(root, agent, record):
+def notify_failure(root, agent, record, *, items=(), stopped=False):
     from types import SimpleNamespace
     from . import cli
     args = SimpleNamespace(root=Path(root))
     try:
         admin = next(c.name for c in cli._registry(args).all().exact()
                      if c.role == "administrator")
+        status = "post-stop release failed" if stopped else "stop failed"
+        detail = f" Check item releases: {', '.join(items)}." if items else ""
         cli._inbox(args).deliver_once(
-            admin, f"Dream drain stop failed for {agent}. Hold remains set. "
+            admin, f"Dream drain {status} for {agent}.{detail} "
             f"Inspect agent-holds/{agent}.stop.log before retrying.",
             f"dream-stop-failure:{agent}:{record.at}")
     except Exception as error:

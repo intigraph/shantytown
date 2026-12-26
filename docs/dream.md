@@ -177,6 +177,8 @@ Automatic hauls and refills for draining agents
 admit only priorities numbered at most `priority_max` (default 0). While
 any harness drains, only an administrator can promote an item into that range
 with `st work item update`. The update records the actor in a tracker comment.
+This guard trusts `SHANTY_AGENT` and prevents accidental promotions, since
+agents sharing a system user can deliberately claim another identity.
 Ephemeral jobs retain their own admission rules.
 
 Each contributor named in `retro` writes a nonempty Markdown file at the

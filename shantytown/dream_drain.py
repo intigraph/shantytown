@@ -211,7 +211,8 @@ def at_stop(root, name):
     if not drains or name in policy.keep:
         return
     card = FilesRegistry(Path(root) / "crew").get(name)
-    drain = drains.get(harness.name_for(card, root=root))
+    h = harness.name_for(card, root=root)
+    drain = drains.get(h)
     if not drain or name not in drain["notified"]:
         return
     tracker = cli._raw_tracker(SimpleNamespace(root=Path(root)))
@@ -221,7 +222,42 @@ def at_stop(root, name):
     current, latest = active(root)
     if (latest.get(harness.name_for(card, root=root), {}).get("since") == drain["since"]
             and name not in current.keep and current.priority_max == policy.priority_max):
-        agent_hold.hold(root, name, "dream", "dream drain")
+        agent_hold.hold(root, name, "dream", "dream drain",
+                        drain_harness=h, drain_since=drain["since"])
+
+
+def authorized(root, name, record):
+    """A persisted hold alone cannot authorize a retry in a later window."""
+    import time
+    from types import SimpleNamespace
+    from . import agent_hold, cli, weekly_retro
+    from .deployment import local_host
+
+    if record.by != "dream" or record.reason != "dream drain":
+        return False
+    try:
+        args = SimpleNamespace(root=Path(root))
+        cfg, governors = cli._local_governors(args)
+        readings = weekly_retro._readings(cfg, governors, time.time(), lambda _: None)
+        card = cli._registry(args).get(name)
+        host = local_host(root)
+        policy, drains = active(root)
+        h = record.drain_harness
+        drain = drains.get(h)
+        if (drain and drain["since"] == record.drain_since and name in drain["notified"]
+                and name not in policy.keep and not looks_like_job(name)
+                and host and card.host == host and card.name == name
+                and harness.name_for(card, root=root) == h
+                and any(kind == h and source in drain["sources"] and reading is not None
+                        and reading.pct >= policy.drain_pct[h]
+                        for source, (kind, reading) in readings.items())
+                and agent_hold.store(root).get(name) == record):
+            return True
+    except Exception:
+        # Missing evidence leaves the harness drained but cannot stop a pane.
+        pass
+    agent_hold.clear(root, name, expected=record)
+    return False
 
 
 def status(root):

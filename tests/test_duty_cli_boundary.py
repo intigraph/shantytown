@@ -112,7 +112,13 @@ def test_anchor_renders_real_census_only_for_administrator(tmp_path, monkeypatch
     assert report.read_bytes() == before
 
 
-def test_simultaneous_drain_stops(setup, monkeypatch):
+@pytest.fixture
+def authorized_drain(monkeypatch):
+    # These tests isolate duty locking and handoff from the usage probe.
+    monkeypatch.setattr("shantytown.dream_drain.authorized", lambda *_: True)
+
+
+def test_simultaneous_drain_stops(setup, monkeypatch, authorized_drain):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
     from shantytown import agent_hold
@@ -140,7 +146,7 @@ def test_simultaneous_drain_stops(setup, monkeypatch):
     assert sorted(stopped) == ["lead", "worker"]
 
 
-def test_drain_stop_fails_closed_and_pages_admin_on_new_work(setup, monkeypatch):
+def test_drain_stop_fails_closed_and_pages_admin_on_new_work(setup, monkeypatch, authorized_drain):
     from shantytown import agent_hold
 
     world = stop_world(setup, monkeypatch)
@@ -155,7 +161,7 @@ def test_drain_stop_fails_closed_and_pages_admin_on_new_work(setup, monkeypatch)
     assert world.row["assignee"] == "worker"
 
 
-def test_drain_repools_open_work_before_stop_with_duties(setup, monkeypatch):
+def test_drain_repools_open_work_before_stop_with_duties(setup, monkeypatch, authorized_drain):
     from shantytown import agent_hold, stranded_adapter
 
     world = stop_world(setup, monkeypatch)
