@@ -171,7 +171,8 @@ def test_stop_event_header_with_and_without_a_pool():
 def test_prioritize_starts_a_job_instead_of_continuing_the_agent():
     def cands():
         return [wf.Candidate("ana", "worker", wf.AgentState.TURN_ENDED,
-                             item=WorkItem("x-1", "t", "in_progress", "ana")),
+                             item=WorkItem("x-1", "t", "in_progress", "ana",
+                                           labels=("repo:org/app",))),
                 wf.Candidate("bo", "worker", wf.AgentState.IDLE)]
     old = wf.prioritize(cands()).render()
     assert "continue x-1 ana" in old and "assign work bo" in old and SPAWN not in old
@@ -296,3 +297,75 @@ def test_no_pool_has_no_apply_jobs(tmp_path):
 
 def test_haul_help_names_the_pool_route():
     assert "st agent spawn --ephemeral --job task" in help_topics.render("haul", examples=EXAMPLES)
+
+
+@pytest.mark.parametrize("fields", [
+    {"labels": ()}, {"labels": ("no-repo", "repo:org/app")},
+    {"labels": ("repo:org/app", "standing-role")}, {"issue_type": "role"},
+    {"labels": ("repo:org/app", "hold")}, {"labels": ("repo:org/app", "blocked:human")},
+    {"labels": ("repo:org/app", "parked:by-design")}, {"status": "blocked"},
+    {"open_blockers": ("other",)}, {"blocker_kind": "human"},
+])
+def test_unavailable_items_drop_out_without_hiding_escalation(fields):
+    item = WorkItem("x", **({"labels": ("repo:org/app",)} | fields))
+    held = wf.Candidate("ana", "worker", wf.AgentState.TURN_ENDED, item)
+    assert not wf.prioritize([held], pool=True).steps
+    held.rose = True
+    assert "decide ana" in wf.prioritize([held], pool=True).render()
+
+
+def test_tracker_plate_carries_job_signals():
+    from shantytown import br
+    row = dict(id="x", status="in_progress", assignee="ana", title="fix",
+               labels=["repo:org/app", "hold"])
+    item = br._select_plate(None, "ana", [row], [], lambda: None, None)
+    assert item.labels == tuple(row["labels"])
+    assert not wf.job_item(item)
+
+
+def test_stop_advice_tracks_decision_item_and_pool(tmp_path, capsys, monkeypatch):
+    from shantytown import ephemeral
+    root = deployment(tmp_path)
+    for name, role in (("boss", "administrator"), ("ana", "worker")):
+        (root / "crew" / f"{name}.json").write_text(json.dumps(
+            {"role": role, "pane": "p-" + name}))
+    reg = FilesRegistry(root / "crew")
+    panes = NullPanes(live={"p-boss", "p-ana"})
+    events = stop_event.FilesEvents(root / "events")
+    monkeypatch.setattr(stop_event, "_liveness", lambda *args: stop_event.triage.IDLE)
+    (root / "items").mkdir()
+    path = root / "items" / "x.json"
+    row = dict(id="x", status="in_progress", assignee="ana", title="fix",
+               revision=1, labels=["repo:org/app"])
+
+    def drain(expected):
+        path.write_text(json.dumps(row))
+        events.persist(to="boss", frm="ana", reason=None, rose=False)
+        stop_event._drain(events, "boss", reg, panes, lambda _: True, root=root,
+                          plate=stop_event._plate_reader(root))
+        reason = json.loads(capsys.readouterr().out)["reason"]
+        assert reason.count("ana stopped") == 1 and not events.pending("boss")
+        assert ("start a job for x" in reason) is expected, reason
+        assert (SPAWN in reason) is expected, reason
+
+    drain(True)
+    assert stop_event._leave_on_lane(root, reg, "ana", "ana", "x") == 1
+    assert stop_event._leave_on_lane(root, reg, "boss", "ana", "other") == 1
+    drain(True)
+    assert stop_event._leave_on_lane(root, reg, "boss", "ana", "x") == 0
+    drain(False)
+    drain(False)
+    row["revision"] += 1
+    drain(True)
+    assert stop_event._leave_on_lane(root, reg, "boss", "ana", "x") == 0
+    ephemeral.set_pool(root, actor="boss", now=1, paused=True)
+    drain(False)
+    ephemeral.set_pool(root, actor="boss", now=2, paused=False)
+    drain(True)
+    for cap in (0, 1):
+        (root / "shantytown.toml").write_text(
+            "[ephemeral]\nmax_agents = 3\n[ephemeral.max_agents_by_harness]\n"
+            f"claude = 0\ncodex = {cap}\n")
+        drain(bool(cap))
+    row["labels"] = ["no-repo"]
+    drain(False)
