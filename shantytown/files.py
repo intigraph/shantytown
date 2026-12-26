@@ -334,6 +334,21 @@ class FilesTracker:
             fcntl.flock(handle, fcntl.LOCK_EX)
             yield
 
+    def handoff_statuses(self, identifiers):
+        from .item_status import ITEM_STATUSES
+
+        statuses = dict.fromkeys(identifiers)
+        for ident in statuses:
+            if Path(ident).name != ident:
+                continue
+            try:
+                status = json.loads(self._path(ident).read_text())['status']
+            except (OSError, KeyError, TypeError, ValueError):
+                continue
+            if status in ITEM_STATUSES:
+                statuses[ident] = status == 'closed'
+        return Answer.complete_read(statuses, how="local handoff status map")
+
     def get(self, item_id: str) -> WorkItem:
         p = self._path(item_id)
         if not p.is_file():

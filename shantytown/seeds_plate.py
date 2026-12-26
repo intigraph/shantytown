@@ -369,7 +369,7 @@ def pull_request_records(proof, address: str, job: str | None = None, *,
 
 
 @declared_read_operation("closed-statuses")
-def closed_statuses(proof, identifiers, *, timeout: int = 30) -> dict[str, bool | None]:
+def closed_statuses(proof, identifiers, *, timeout: int = 30, batch_size=25) -> dict[str, bool | None]:
     """Bounded candidate-only conditions; never a pre-mutation freshness check.
 
     Each target retains the single-reader's exact identity, shadow and status
@@ -378,8 +378,8 @@ def closed_statuses(proof, identifiers, *, timeout: int = 30) -> dict[str, bool 
     targets = list(dict.fromkeys(identifiers))
     verdicts = dict.fromkeys(targets)
     graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
-    for offset in range(0, len(targets), 25):
-        batch = targets[offset:offset + 25]
+    for offset in range(0, len(targets), batch_size):
+        batch = targets[offset:offset + batch_size]
         try:
             branches = []
             for identifier in batch:

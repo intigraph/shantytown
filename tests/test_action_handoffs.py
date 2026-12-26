@@ -468,3 +468,142 @@ def test_apply_scope_is_not_shared_across_items(replay):
     sweep(900)
     assert 'waiting on target: apply' in sent[0][1]
     assert 'spawn' not in sent[0][1]
+
+
+@pytest.mark.parametrize('actor,peer,removed', [
+    ('holder', 'target', True), ('target', 'holder', True),
+    ('other', 'target', False), ('holder', 'other', False),
+])
+def test_withdrawal_requires_the_two_participants(replay, actor, peer, removed):
+    store, tracker, *_ = replay
+    store.observe(tracker, 'holder', 'review work-123', target='target')
+    store.observe(tracker, actor, 'withdrawn work-123', target=peer)
+    with store.state() as data:
+        assert (not data['pending']) == removed
+
+
+@pytest.fixture
+def due_waits(tmp_path, monkeypatch):
+    from shantytown import action_handoffs, ephemeral, notify
+    from shantytown.inbox import FilesInbox
+
+    crew, active, states = crew_of(1)
+    box = FilesInbox(tmp_path / 'box')
+    monkeypatch.setattr(notify, 'agent_states', lambda *args: states)
+    monkeypatch.setattr(ephemeral, 'live', lambda root: [])
+    store = Handoffs(tmp_path)
+    scenario = NS(active=active, reads=[], pulls=[], closed=False, state='open',
+                  store=store, states=states, box=box)
+
+    def statuses(ids):
+        scenario.reads.append(ids)
+        if scenario.closed is None:
+            raise TimeoutError
+        return NS(exact=lambda: dict.fromkeys(ids, scenario.closed))
+
+    def pull(repo, number):
+        scenario.pulls.append((repo, number))
+        if scenario.state is None:
+            raise TimeoutError
+        return dict(number=number, base=dict(repo=dict(full_name=repo)),
+                    state=scenario.state, merged=scenario.state == 'merged')
+
+    tracker = NS(closed_statuses=statuses, get=lambda _: NS(**active[0]))
+
+    def add(ident):
+        store.observe(tracker, 'w0', f'review #12 {ident}', target='target', now=0)
+
+    def tick(now):
+        monkeypatch.setattr(action_handoffs, 'time', NS(time=lambda: now))
+        return action_handoffs.tend_sweep(tmp_path, crew, None, None, tracker,
+                                          lambda: active, lambda: box, pull=pull)
+
+    active[0]['labels'] = ['repo:org/project']
+    scenario.tick, scenario.add = tick, add
+    add('work-0')
+    assert tick(0) == []
+    return scenario
+
+
+def test_closed_elsewhere_disappears_from_active_and_ledger(due_waits):
+    case = due_waits
+    case.closed = True
+    case.active.clear()
+    assert case.tick(900) == []
+    assert case.reads == [['work-0']] and not case.pulls
+    with case.store.state() as data:
+        assert not data['pending']
+
+
+@pytest.mark.parametrize('state', ['closed', 'merged'])
+def test_terminal_pull_drops_old_row_without_notice(due_waits, state):
+    case = due_waits
+    case.state = state
+    assert case.tick(900) == []
+    assert case.pulls == [('org/project', 12)]
+    with case.store.state() as data:
+        assert not data['pending']
+
+
+@pytest.mark.parametrize('failed', ['tracker', 'forge', 'neither'])
+def test_open_or_unknown_wait_survives_until_next_notice(due_waits, failed):
+    case = due_waits
+    if failed == 'tracker':
+        case.closed = None
+    if failed == 'forge':
+        case.state = None
+    [(recipient, body)] = case.tick(900)
+    assert recipient == 'lead' and 'waiting on target: review #12' in body
+    assert ('UNKNOWN' in body) == (failed != 'neither')
+    assert case.tick(901) == []
+    assert case.tick(4500) == []  # Still unread.
+    assert case.reads == [['work-0']]
+    assert len(case.pulls) == (failed != 'tracker')
+    with case.store.state() as data:
+        assert len(data['pending']) == 1
+    case.box.mark_read('lead', [m.id for m in case.box.unread('lead')])
+    assert len(case.tick(4501)) == 1
+    assert len(case.reads) == 2
+
+
+def test_thirty_waits_cost_nothing_until_due_then_share_reads(due_waits):
+    case = due_waits
+    for n in range(1, 30):
+        ident = f'work-{n}'
+        case.active.append(dict(case.active[0], id=ident))
+        case.add(ident)
+    assert case.tick(899) == []
+    assert not case.reads and not case.pulls
+    case.states['lead'].state = 'offline'
+    assert case.tick(900) == []
+    assert not case.reads and not case.pulls
+    case.states['lead'].state = 'busy'
+    assert len(case.tick(901)) == 1
+    assert case.reads == [sorted(item['id'] for item in case.active)]
+    assert case.pulls == [('org/project', 12)]
+
+
+def test_new_wait_does_not_inherit_holder_idle_age(due_waits):
+    case = due_waits
+    with case.store.state() as data:
+        next(iter(data['pending'].values()))['since'] = 800
+    assert case.tick(900) == []
+    assert not case.reads and not case.pulls
+    assert len(case.tick(1700)) == 1
+
+
+def test_missing_repository_cannot_close_by_number_alone(due_waits):
+    case = due_waits
+    case.active[0]['labels'] = ['repo:org/one', 'repo:org/two']
+    case.state = 'closed'
+    assert 'UNKNOWN' in case.tick(900)[0][1]
+    assert not case.pulls
+
+
+def test_local_status_map_distinguishes_closed_and_unreadable(tmp_path):
+    from shantytown.files import FilesTracker
+    tracker = FilesTracker(tmp_path)
+    item = tracker.create('fixture')
+    tracker.update(item.id, status='closed')
+    assert tracker.handoff_statuses([item.id, 'missing']).exact() == {
+        item.id: True, 'missing': None}
