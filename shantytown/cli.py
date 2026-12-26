@@ -7724,6 +7724,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 enabled = {h for h in eph.BALANCE_HARNESSES if eph.harness_cap(policy, h) > 0}
                 admitted = (admitted & enabled) or (waiting & enabled)
         a._auto_harness = auto and not group and req.job == "task"
+        # An unattended launch is routed once before its priority is settled below.
+        a._raised = a._kept_priority = None
 
         def routed(request):
             if request.bound_members:
@@ -7783,7 +7785,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # itself, so host pressure never holds one, queued or not.
         host_exempt = req.job == "apply" or bool(preflight_overrides.get("host"))
         # Before a retried original ends: a refusal after that would lose the work.
-        a._raised = a._kept_priority = None
         if ticket is not None:
             # Not one that its item has come up to since: that job stands above nothing.
             a._raised = ticket.get("raised") if eph.raised_text(ticket) else None
