@@ -8867,3 +8867,163 @@ def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatc
     assert cli._cmd_spawn(args) == cli.REFUSED
     assert sent == ["finished"]
     assert capsys.readouterr().err.strip() == "refused: protected job report unproved (OSError)"
+
+
+@pytest.fixture
+def deferred_launch(monkeypatch):
+    from types import SimpleNamespace
+
+    row = dict(id="it-1", title="scheduled work", status="deferred", revision=5,
+               defer_until="2020-01-02T00:00:00Z", notes="scheduled work\nresume_when: date:2020-01-02T00:00:00Z",
+               assignee=None, open_blockers=(), labels=(), comments=[], comments_total=0)
+    writes = []
+
+    def show(item):
+        assert item == row["id"]
+        return SimpleNamespace(**row), row.copy()
+
+    def update(item, **fields):
+        writes.append(fields.copy())
+        assert item == row["id"]
+        if fields.pop("if_revision") != row["revision"]:
+            raise ValueError("revision conflict")
+        row.update(fields, revision=row["revision"] + 1)
+
+    tracker = SimpleNamespace(show_with_comments=show, update=update,
+                              prove_store=lambda: SimpleNamespace(graph="urn:board"))
+    monkeypatch.setattr(cli, "_spawn_reader", lambda a: tracker)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    return row, tracker, writes
+
+
+@pytest.mark.parametrize("route", ["direct", "retry", "drain", "queue"])
+def test_expired_launch(store, deferred_launch, route):
+    root, _, launched = store
+    row, tracker, writes = deferred_launch
+    until = row["defer_until"]
+    if route != "direct":
+        row.update(status="open", defer_until=None)
+        assert _task(root, "it-1" if route == "retry" else "it-2") == cli.OK
+        first, = eph.live(root)
+        if route == "drain":
+            assert _task(root, "it-1") == cli.OK
+            assert _st(root, "--stop", first["name"]) == cli.OK
+        row.update(status="deferred", defer_until=until)
+    if route == "retry":
+        assert _st(root, "--retry", first["name"]) == cli.OK
+    elif route == "drain":
+        assert _st(root, "--drain") == cli.OK
+    else:
+        assert _task(root, "it-1") == cli.OK
+    assert writes == [dict(status="open", defer_until="", if_revision=5)]
+    if route == "queue":
+        ticket, = eph.tickets(root)
+        assert ticket["deferral"] == f"deferral ended at {until}"
+        assert _st(root, "--stop", first["name"]) == cli.OK
+        assert _st(root, "--drain") == cli.OK
+    rec, = eph.live(root)
+    assert rec["item"] == "it-1" and launched
+    assert rec["deferral"] == f"deferral ended at {until}"
+    assert "status: open" in rec["item_context"]
+
+
+@pytest.mark.parametrize("changes,reason", [
+    (dict(defer_until=None, notes="wait for approval"), "no time"),
+    (dict(defer_until="2099-01-02T00:00:00Z"), "waiting until"),
+    (dict(defer_until="2020-01-02T00:00:00"), "unreadable"),
+    (dict(defer_until="soon"), "unreadable"),
+    (dict(open_blockers=("it-2",)), "it-2"),
+    (dict(unreadable_deps=1), "dependencies unknown"),
+    (dict(labels=["hold"]), "hold"),
+    (dict(labels=["parked:by-design"]), "hold"),
+    (dict(labels=["blocked:human"]), "hold"),
+    (dict(external_blockers=dict(status="unknown")), "holds unknown"),
+    (dict(blocker_kind="blocked:human"), "blocked:human"),
+    (dict(gates=dict(status="exact", gates=[dict(state="active")])), "active gate"),
+    (dict(notes="resume_when: event:approval"), "resume condition"),
+    (dict(notes="resume_when: date:2099-01-01T00:00:00Z"), "waiting until"),
+    (dict(notes="resume_when: ???"), "ambiguous"),
+    (dict(revision=None), "revision unknown"),
+])
+def test_deferred_launch_refuses(store, deferred_launch, capsys, changes, reason):
+    root, _, launched = store
+    row, _, writes = deferred_launch
+    row.update(changes)
+    assert _task(root, "it-1") == cli.REFUSED
+    err = capsys.readouterr().err
+    assert reason in err and (row["defer_until"] or "no time") in err
+    assert not launched and not writes and not eph.tickets(root)
+
+
+def test_deferred_launch_dry_run(store, deferred_launch):
+    root, _, launched = store
+    row, _, writes = deferred_launch
+    assert _task(root, "it-1", "--dry-run") == cli.OK
+    assert row["status"] == "deferred" and not writes and not launched and not eph.tickets(root)
+
+
+def test_deferred_launch_conflict_preserves_original(store, deferred_launch, monkeypatch, capsys):
+    root, _, launched = store
+    row, tracker, writes = deferred_launch
+    until = row["defer_until"]
+    row.update(status="open", defer_until=None)
+    assert _task(root, "it-1") == cli.OK
+    original, = eph.live(root)
+    row.update(status="deferred", defer_until=until)
+    update = tracker.update
+
+    def race(item, **fields):
+        row.update(revision=6, labels=["hold"])
+        update(item, **fields)
+
+    monkeypatch.setattr(tracker, "update", race)
+    assert _st(root, "--retry", original["name"]) == cli.REFUSED
+    assert "revision conflict" in capsys.readouterr().err
+    assert len(writes) == len(launched) == 1
+    assert row["status"] == "deferred" and row["labels"] == ["hold"]
+    assert [r["name"] for r in eph.live(root)] == [original["name"]]
+
+
+@pytest.mark.parametrize("kind", ["parked", "access"])
+def test_deferred_launch_from_writer(store, monkeypatch, kind):
+    from shantytown.dispatch import Dispatcher
+    from shantytown.files import FilesRegistry, FilesTracker
+    from shantytown.tmux import NullPanes
+
+    root, _, launched = store
+    tracker = FilesTracker(root / "items")
+    tracker.update("it-1", title="scheduled work", status="open", labels=["topic"])
+    dispatcher = Dispatcher(FilesRegistry(root / "crew"), tracker, NullPanes())
+    dispatcher.defer("it-1", kind, "scheduled work", until="2020-01-02T00:00:00Z")
+    monkeypatch.setattr(cli, "_spawn_reader", lambda a: tracker)
+    before = tracker.get("it-1")
+    if kind == "access":
+        assert _task(root, "it-1") == cli.REFUSED
+        assert tracker.get("it-1") == before and not launched
+    else:
+        assert _task(root, "it-1") == cli.OK
+        current = tracker.get("it-1")
+        assert launched and current.labels == ("topic",) and not current.defer_until
+        assert current.status in ("open", "in_progress")
+
+
+@pytest.mark.parametrize("status", ["open", "closed"])
+def test_deferred_launch_checks_resume_target(store, deferred_launch, status):
+    from types import SimpleNamespace
+
+    root, _, launched = store
+    row, tracker, writes = deferred_launch
+    row.update(notes="resume_when: closed:it-2")
+    tracker.get = lambda item: SimpleNamespace(id=item, status=status)
+    assert _task(root, "it-1") == (cli.OK if status == "closed" else cli.REFUSED)
+    assert bool(writes) == bool(launched) == (status == "closed")
+
+
+def test_deferred_launch_requires_readback(store, deferred_launch, capsys):
+    root, _, launched = store
+    row, tracker, writes = deferred_launch
+    tracker.update = lambda item, **fields: writes.append(fields)
+    assert _task(root, "it-1") == cli.REFUSED
+    assert "reopen not confirmed" in capsys.readouterr().err
+    assert len(writes) == 1 and not launched

@@ -1012,3 +1012,8 @@ def test_grouped_ready_requires_complete_list(monkeypatch):
                          (0, '[{"id":"it-a","issue_type":"haul"}]')]:
         with pytest.raises((RuntimeError, ValueError)):
             recruit.grouped_ready(tracker)
+
+
+def test_recruit_skips_deferred_even_after_deadline(tmp_path):
+    fill(tmp_path, [row("waiting", status="deferred", defer_until="2020-01-02T00:00:00Z")])
+    assert not eph.tickets(tmp_path)

@@ -382,6 +382,8 @@ class FilesTracker:
             raise UpdateConflict(dict(code='CONFLICT', message='item revision changed',
                                       details=dict(expected=expected, actual=revision)))
         comment = fields.pop('transition_comment', None)
+        if removed := fields.pop("remove_labels", ()):
+            d["labels"] = [label for label in d.get("labels") or () if label not in removed]
         selected = fields.pop("blocker_kind", None)
         reason = fields.pop("defer_reason", None)
         if selected is not None:

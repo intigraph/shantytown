@@ -8022,6 +8022,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     "pass --despite-live REASON for a deliberate parallel slice")
             return held
 
+        a._deferral = (ticket or {}).get("deferral")
+
         def read_spawn_item():
             nonlocal req, group
             # Avoid a tracker read for duplicates and preserve the original lane
@@ -8041,6 +8043,24 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 census.result()
             context = _spawn_item_context(a, req.item)
             snapshot = getattr(a, "_spawn_item_snapshot", None)
+            if (req.job == "task" and getattr(snapshot, "issue_type", None) != "haul"
+                    and (getattr(snapshot, "status", None) == "deferred"
+                         or (getattr(snapshot, "status", None) == "open"
+                             and getattr(snapshot, "defer_until", None)))):
+                from . import job_deferral
+                shown = getattr(a, "_spawn_item_shown", None)
+                a._deferral = job_deferral.release(
+                    snapshot, shown[1] if shown else {}, _spawn_reader(a),
+                    dry_run=a.dry_run, read_only=read_only)
+                if not a.dry_run:
+                    # PR adoption and the job claim must use the reopened revision.
+                    context = _spawn_item_context(a, req.item)
+                    current = a._spawn_item_snapshot
+                    if (getattr(current, "status", None) != "open" or current.defer_until
+                            or getattr(current, "blocker_kind", None)
+                            or current.revision != snapshot.revision + 1):
+                        raise eph.Refused(f"{req.item}: {a._deferral}, reopen not confirmed")
+                    snapshot = current
             if req.job == "task" and getattr(snapshot, "issue_type", None) == "haul":
                 if read_only or unattended or req.pr or not policy.task_publish_first:
                     raise eph.Refused("bound haul requires a writable attended task with publish-first and its own PR")
@@ -8432,6 +8452,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 delta = (rec["spawned_at"] - datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()) if stamp else None
                 rec["event_to_spawn_s"] = round(delta, 3) if delta is not None and delta >= 0 else None
             from .terminal_reconciliation import capture
+            if a._deferral:
+                rec["deferral"] = a._deferral
             rec['item_ownership'] = capture(getattr(a, '_spawn_item_snapshot', None))
             if thread_action is not None:
                 rec["external_thread"] = pe.thread_wire(thread_action)
@@ -9030,6 +9052,8 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
     replacement = eph.ticket_for(req, harness=rec["harness"], priority=priority,
                                  requester=actor, now=time.time())
     replacement["rank"] = _spawn_rank(a, req.item)
+    if rec.get("deferral"):
+        replacement["deferral"] = rec["deferral"]
     if rec.get("raised"):
         replacement["raised"] = dict(rec["raised"])
     if getattr(a, "_auto_harness", False):
@@ -9280,6 +9304,8 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
                             requester=actor, now=time.time(), despite_live=despite,
                             not_before=getattr(over, "not_before", None))
     ticket["rank"] = rank
+    if getattr(a, "_deferral", None):
+        ticket["deferral"] = a._deferral
     if getattr(a, "_raised", None):
         ticket["raised"] = dict(a._raised)
     if reservation is not None:
