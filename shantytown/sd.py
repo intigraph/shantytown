@@ -34,7 +34,7 @@ import subprocess
 from dataclasses import dataclass
 
 from .item_status import PLATE_STATUSES
-from .br import BrTracker, _failure_reason
+from .br import BrTracker, _failure_reason, _unknown_msg_ack
 from . import operator_policy
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
@@ -683,6 +683,33 @@ class SdTracker(BrTracker):
                 or {v["id"] for v in value} != set(ids)):
             raise RuntimeError("sd msg read receipts incomplete or unreadable")
         return Answer.complete_read(value, how="sd msg read: receipts cover every requested ID")
+
+    def ack_message(self, ident: str, *, to: str, window: str) -> bool | None:
+        """Conditionally mark one message read; None when this sd has no `msg ack`.
+
+        False means `to` had no unread message `ident` in `window`, and does not
+        say which part failed. Support is learned from the first call's refusal:
+        a `--help` probe would cost the call this verb exists to save.
+        """
+        if getattr(self, "_message_ack_unsupported", False):
+            return None
+        try:
+            result = self._bd("msg", "ack", ident, "--to", to, "--window", window, "--json")
+        except subprocess.TimeoutExpired as error:
+            # The mark may have landed. Repeating the same ack is safe.
+            raise RuntimeError(f"sd msg ack UNKNOWN: no answer in {error.timeout}s") from error
+        if result.returncode:
+            if _unknown_msg_ack(result):
+                self._message_ack_unsupported = True
+                return None
+            raise RuntimeError(f"sd msg ack UNKNOWN: {_failure_reason(result)}")
+        try:
+            value = json.loads(result.stdout)
+            if value["id"] != ident or type(value["marked"]) is not bool:
+                raise ValueError("receipt differs")
+        except (ValueError, KeyError, TypeError) as error:
+            raise RuntimeError("sd msg ack answer UNKNOWN") from error
+        return value["marked"]
 
     def create_inbox_message(self, title: str, *, delivery_key: str, **fields) -> WorkItem:
         """Retry only CAS conflicts, using the SDK's existing keyed create.
@@ -1922,7 +1949,7 @@ class SdTracker(BrTracker):
             finally:
                 # A write that timed out or raised may still have landed.
                 if not read_only:
-                    if (translated[:2] in (["msg", "send"], ["msg", "read"])
+                    if (translated[:2] in (["msg", "send"], ["msg", "read"], ["msg", "ack"])
                             and result is not None and result.returncode == 0):
                         seeds_read_cache.invalidate_stale(message_only=True)
                     else:
