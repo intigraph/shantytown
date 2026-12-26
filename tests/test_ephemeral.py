@@ -7605,8 +7605,11 @@ def test_report_read_only(running_haul, monkeypatch, capsys, operation):
         code = _st(root, "--report", "--verdict", "blocked", "--summary", "stop")
     assert code == cli.REFUSED
     line, = capsys.readouterr().err.splitlines()
-    assert "Nothing was saved" in line and "must stand alone" in line
-    assert "run the same command again by itself" in line
+    assert "Nothing was saved" in line
+    if operation == "handoff":
+        assert "must stand alone" in line and "run the same command again by itself" in line
+    else:
+        assert "EROFS" in line and "ONE plain command" in line
     assert tracker.calls == calls
     assert not eph.read(root, rec["name"]).get("result")
 
@@ -9327,6 +9330,98 @@ def test_report_readonly_ledger(codex_report, monkeypatch, capsys, stage, code):
         assert err.rstrip().endswith(
             "Write the report to a file in your own folder and run ONE plain command: "
             "st agent spawn --report --verdict V --summary-file FILE. Nothing was saved.")
+
+
+@pytest.mark.parametrize("code", ["EROFS", "EACCES", "EPERM"])
+@pytest.mark.parametrize("operation", ["review", "haul", "member", "begin"])
+def test_codex_first_lock_report(codex_report, monkeypatch, capsys, operation, code):
+    import errno
+    root, rec, path = codex_report
+    row = {"id": "it-a"}
+    if operation == "review":
+        rec.update(job="review", pr=1)
+        args = ["--verdict", "approve", "--head", "a" * 40]
+    else:
+        rec.update(bound_haul={"started": True, "members": [row]})
+        args = ["--member", "it-a"]
+        if operation == "begin":
+            args += ["--begin-member"]
+        elif operation == "member":
+            row.update(base="b" * 40)
+            args += ["--verdict", "done"]
+        else:
+            row.update(outcome="done", reported=True)
+            args = ["--verdict", "done"]
+    if operation != "begin":
+        args += ["--summary-file", str(path)]
+    eph.write(root, rec)
+
+    def deny(filename, directory):
+        assert filename == f".run-{rec['name']}.lock"
+        raise OSError(getattr(errno, code), "denied")
+
+    monkeypatch.setattr(eph, "_create_lock", deny)
+    assert _st(root, "--report", *args) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert code in err and "Nothing was saved" in err and "ONE plain command" in err
+    assert "st agent spawn --report " + " ".join(args) in err
+    assert eph.read(root, rec["name"]) == rec
+
+
+@pytest.mark.parametrize("state", ["stored", "unreadable", "ending", "member", "started", "unknown"])
+def test_codex_first_lock_no_replay(codex_report, monkeypatch, capsys, state):
+    import errno
+    root, rec, path = codex_report
+    row = {"id": "it-a", "base": "b" * 40}
+    rec.update(bound_haul={"started": True, "members": [row]})
+    if state == "stored":
+        rec.update(result={"verdict": "done"})
+    elif state == "ending":
+        rec["bound_haul"]["ending"] = True
+    elif state == "member":
+        row.update(outcome="done", reported=True)
+    elif state == "unknown":
+        row.update(outcome="done")
+    eph.write(root, rec)
+
+    def unreadable(*args):
+        raise PermissionError("unreadable")
+
+    def deny(filename, directory):
+        if state == "unreadable":
+            monkeypatch.setattr(eph, "read", unreadable)
+        raise OSError(errno.EROFS, "denied")
+
+    monkeypatch.setattr(eph, "_create_lock", deny)
+    args = ["--begin-member"] if state == "started" else ["--verdict", "done", "--summary-file", str(path)]
+    assert _st(root, "--report", "--member", "it-a", *args) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "EROFS" in err and "Nothing was saved" not in err
+    assert "again" not in err and "st agent spawn" not in err
+
+
+@pytest.mark.parametrize("state", ["active", "publication", "missing", "stored"])
+def test_codex_review_first_lock_no_replay(codex_report, monkeypatch, capsys, state):
+    import errno
+    root, rec, path = codex_report
+    rec.update(job="review", pr=1)
+    if state == "active":
+        monkeypatch.setattr(eph, "reporter", lambda *args: {"pid": None})
+    elif state == "publication":
+        rec["end_publication"] = {"state": "unknown"}
+    elif state == "missing":
+        del rec["result"]
+    else:
+        rec["result"] = {"verdict": "approve"}
+    eph.write(root, rec)
+
+    def deny(filename, directory):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(eph, "_create_lock", deny)
+    assert _st(root, "--report", "--verdict", "approve", "--head", "a" * 40,
+               "--summary-file", str(path)) == cli.REFUSED
+    assert capsys.readouterr().err.strip() == "cannot lock report ledger (EACCES)"
 
 
 def test_codex_report_only_own_plain_file(codex_report):

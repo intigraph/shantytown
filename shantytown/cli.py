@@ -6946,7 +6946,50 @@ def _report_identity(a, policy, actor, inside):
     return me
 
 
-def _report_ledger_read_only(root, name, *, final_report=False):
+def _first_lock_report_message(job, report, error):
+    import shlex
+    from . import bound_haul, ephemeral as eph
+
+    failure = f"cannot lock report ledger ({errno.errorcode[error.errno]})"
+    if not isinstance(job, dict) or "result" not in job or job["result"] is not None:
+        return failure
+    group = job.get("bound_haul") or {}
+    if job.get("end_publication") or not isinstance(group, dict) or group.get("ending"):
+        return failure
+    if report.member:
+        # A member can already have evidence even though the job has no result.
+        rows = group.get("members")
+        if (not group.get("started") or group.get("handoff") or group.get("context_stop")
+                or not isinstance(rows, list) or not all(isinstance(m, dict) for m in rows)):
+            return failure
+        row = bound_haul.pending(group)
+        if (not row or row.get("id") != report.member or row.get("reported") or row.get("result_child")
+                or report.begin_member == ("base" in row)):
+            return failure
+    if job.get("harness") != "codex":
+        return None
+    if job.get("job") != "review" and not group:
+        return _report_storage_message(error)
+
+    command = ["st", "agent", "spawn", "--report"]
+    if report.member:
+        command.extend(["--member", report.member])
+    if report.begin_member:
+        command.append("--begin-member")
+        action = "Run ONE plain command"
+    else:
+        action = "Write the report to the indicated file and run ONE plain command"
+        command.extend(["--verdict", report.verdict or "V"])
+        if job.get("job") == "review":
+            if report.head or report.verdict in ("approve", "request-changes"):
+                command.extend(["--head", report.head or "SHA"])
+            if report.evidence:
+                command.extend(["--evidence", report.evidence])
+        command.extend(["--summary-file", str(eph.report_file(job))])
+    return f"{failure}. Nothing was saved. {action}: {shlex.join(command)}"
+
+
+def _report_ledger_read_only(root, name, *, report=None):
     from . import ephemeral as eph
 
     # Check before posting comments or changing a member. Once delivery starts
@@ -6957,16 +7000,15 @@ def _report_ledger_read_only(root, name, *, final_report=False):
     except OSError as error:
         if error.errno not in _REPORT_STORAGE_ERRORS:
             raise
-        if final_report:
+        if report is not None:
             try:
-                job = eph.read(root, name) or {}
+                job = eph.read(root, name)
+                if eph.reporter(root, name) is not None:
+                    job = None
             except (OSError, ValueError, eph.Refused):
-                job = {}
-            if "result" not in job or job["result"] is not None:
-                print(f"cannot lock report ledger ({errno.errorcode[error.errno]})", file=sys.stderr)
-                return True
-            if job.get("harness") == "codex" and job.get("job") != "review" and not job.get("bound_haul"):
-                print(_report_storage_message(error), file=sys.stderr)
+                job = None
+            if message := _first_lock_report_message(job, report, error):
+                print(message, file=sys.stderr)
                 return True
         if error.errno != errno.EROFS:
             raise
@@ -7445,7 +7487,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # Migrated hosts require the verified job principal. Compatibility
             # mode retains the workspace/ancestry and matching-claim checks.
             me = _report_identity(a, policy, actor, inside)
-            if not a.dry_run and _report_ledger_read_only(a.root, me, final_report=not member):
+            if not a.dry_run and _report_ledger_read_only(a.root, me, report=a):
                 return REFUSED
             # Before the verdict is read: a job that dropped its own deny rules
             # has no verdict worth taking, whatever it says.
