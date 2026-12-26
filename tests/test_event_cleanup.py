@@ -1436,12 +1436,13 @@ def test_publish_keeps_stale_evidence_without_waiting_for_refresh(repo, monkeypa
 
 
 def test_sweep_bounds_a_stalled_path_probe(repo, monkeypatch):
+    import sys
     root, _, _ = repo
     preservation = _held(repo, monkeypatch)
-    popen = subprocess.Popen
 
-    def stalled_worker(argv, **kwargs):
-        code = """
+    # Start the sweep clock only once the probe stalls. Interpreter startup
+    # can otherwise consume the entire refresh allowance before the first probe.
+    code = """
 import sys, time
 from pathlib import Path
 from shantytown import workspace_preservation as p
@@ -1450,16 +1451,25 @@ def stall(path):
     (root / 'probing').touch()
     time.sleep(10)
 p._gone = stall
-p._sweep_worker(root, float(sys.argv[2]))
+p._sweep_worker(root, time.monotonic() + 60)
 """
-        return popen([argv[0], '-c', code, *argv[-2:]], **kwargs)
+    worker = subprocess.Popen([sys.executable, '-c', code, str(root)])
+    try:
+        ready_by = time.monotonic() + 60
+        while not (root / 'probing').exists():
+            assert worker.poll() is None
+            assert time.monotonic() < ready_by, 'worker never entered the probe'
+            time.sleep(0.01)
 
-    monkeypatch.setattr(subprocess, 'Popen', stalled_worker)
-    started = time.monotonic()
-    assert not preservation.sweep(root, budget_s=1.5)
-    assert (root / 'probing').exists()
-    assert time.monotonic() - started < 3
-    assert ' 1000' in c.metrics(root)
+        monkeypatch.setattr(subprocess, 'Popen', lambda argv, **kwargs: worker)
+        started = time.monotonic()
+        assert not preservation.sweep(root, budget_s=1.5)
+        assert worker.wait(timeout=1) < 0
+        assert 1.4 <= time.monotonic() - started < 3
+        assert ' 1000' in c.metrics(root)
+    finally:
+        worker.kill()
+        worker.wait()
 
 
 def test_refresh_skips_busy_write_lock(repo, monkeypatch):

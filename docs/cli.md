@@ -81,7 +81,7 @@ st agent                      one agent
   spawn --run-apply  # inside an apply job only: its one recorded request, once
   spawn --clear-apply NAME --reason TEXT  # allow applies again on the group NAME left with an unknown outcome
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
-        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold] [--allow-root REASON]
+        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold [--hold-kind KIND --hold-reason SENTENCE --hold-until END]] [--allow-root REASON]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead
                               (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
@@ -196,6 +196,7 @@ st repo                       a shared project repo
   push <repo> [agent] --branch <destination>  push wt/<agent> to EVERY remote; requires explicit destination
   context <query>             what code should I be looking at? (bobbin)
   pr <owner/repo> --bead <id>  advisory overlap inventory; --create opens ready unless --draft
+  pr <owner/repo> --renew-hold N [--forge github|forgejo] [--dry-run]  explain a held PR
 st ops                        the installation
   hygiene [paths ...] [--roots] [--json]  inspect repository coverage and unpushed work
   doctor [--install]          what's installed, stale, missing (out-of-box)

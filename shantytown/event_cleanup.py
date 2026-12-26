@@ -539,6 +539,12 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
     Returns per-path dispositions. Refusals do not interrupt a cycle/teardown.
     Caller must prove the lifecycle boundary; no periodic caller is installed.
     """
+    if not dry_run:
+        from . import job_caller
+        trees = tuple(trees)
+        if why := job_caller.refusal(root, 'clean up worktrees', owner=owner, trees=trees):
+            log(f'cleanup {trigger}: refused: {why}')
+            return [dict(path=str(root), bytes=0, reason='cleanup refused: ' + why)]
     busy = in_use if busy is None else busy
     rows = []
     state = Path(root) / 'cleanup'

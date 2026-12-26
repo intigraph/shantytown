@@ -9,10 +9,11 @@ so it can idle. A drain that re-returns delivered events wedges the tier.
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
-from shantytown.events import FilesEvents, NullEvents, StopEvent
+from shantytown.events import ALREADY_DELIVERED, FilesEvents, NullEvents, StopEvent
 
 
 @pytest.fixture(params=["files", "null"])
@@ -195,3 +196,214 @@ def test_an_event_written_before_jms5s8_reads_as_no_detail(tmp_path):
         "to": "sattler", "frm": "malcolm", "reason": "lead-unreachable",
         "rose": True, "delivered": False, "ts": 1.0}))
     assert FilesEvents(root).pending("sattler")[0].detail is None
+
+
+def test_stop_claim_racing_live_delivery_rechecks_the_receipt(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    producer = FilesEvents(tmp_path)
+    consumer = FilesEvents(tmp_path)
+    event = producer.persist("lead", "job", "ephemeral-result", False, key="job")
+    preparing = Event()
+    sending = Event()
+
+    def send():
+        sending.set()
+        assert preparing.wait(timeout=5)
+        return True
+
+    def accept(candidate):
+        preparing.set()
+        return candidate == event
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        live = pool.submit(producer.deliver_once, event, send)
+        assert sending.wait(timeout=5)
+        assert consumer.drain("lead", accept) == []
+        assert live.result(timeout=5) is True
+    assert producer.deliver_once(event, lambda: pytest.fail("duplicate wake")) is ALREADY_DELIVERED
+
+
+def test_stop_drain_winning_before_live_send_prevents_a_duplicate(tmp_path):
+    events = FilesEvents(tmp_path)
+    event = events.persist("lead", "job", "ephemeral-result", False, key="job")
+    assert FilesEvents(tmp_path).drain("lead") == [event]
+    assert events.deliver_once(event, lambda: pytest.fail("duplicate wake")) is ALREADY_DELIVERED
+
+
+def test_stalled_send_does_not_block_stop_batch(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    events = FilesEvents(tmp_path)
+    stuck = events.persist("lead", "job", "ephemeral-result", False)
+    other = events.persist("lead", "other", "stop", False)
+    sending, release = Event(), Event()
+    consumer = FilesEvents(tmp_path)
+    marked = []
+    write = consumer._write_json
+
+    def record(path, data):
+        marked.append(path.stem)
+        write(path, data)
+
+    monkeypatch.setattr(consumer, "_write_json", record)
+
+    def send():
+        sending.set()
+        return release.wait(timeout=5)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        live = pool.submit(events.deliver_once, stuck, send)
+        try:
+            assert sending.wait(timeout=2)
+            batch = pool.submit(consumer.drain, "lead")
+            assert batch.result(timeout=2) == [stuck, other]
+            assert marked == [other.id, stuck.id]
+            assert not events.pending("lead")
+        finally:
+            release.set()
+        assert live.result(timeout=2)
+    assert not events.drain("lead")
+
+
+@pytest.mark.parametrize("damage,error", [
+    ("missing", "FileNotFoundError"),
+    ("truncated", "JSONDecodeError"),
+    ("busy", "FileNotFoundError"),
+])
+def test_damaged_neighbor_during_claim(tmp_path, capsys, monkeypatch, damage, error):
+    import fcntl
+
+    store = FilesEvents(tmp_path)
+    healthy = store.persist("lead", "first", "ephemeral-result", False)
+    broken = store.persist("lead", "second", "ephemeral-result", False)
+    path = tmp_path / f"{broken.id}.json"
+    flock = fcntl.flock
+
+    def contend(stream, flags):
+        if stream.name == str(path):
+            path.unlink()
+            raise BlockingIOError
+        return flock(stream, flags)
+
+    def accept(event):
+        if event == broken:
+            if damage == "busy":
+                monkeypatch.setattr(fcntl, "flock", contend)
+            elif damage == "missing":
+                path.unlink()
+            else:
+                path.write_text('{"private":')
+        return True
+
+    assert store.drain("lead", accept) == [healthy]
+    warning = capsys.readouterr().err
+    assert path.name in warning and error in warning and "private" not in warning
+    assert store.drain("lead") == []
+    if damage == "truncated":
+        assert path.read_text() == '{"private":'
+    else:
+        assert not path.exists()
+
+
+@pytest.mark.parametrize("contents", [
+    None, "[]", '{"to":"lead","frm":"job","ts":"private"}',
+    '{"to":"lead","frm":"job","delivered":"private"}',
+])
+def test_invalid_receipt_is_not_proof(tmp_path, capsys, contents):
+    store = FilesEvents(tmp_path)
+    event = store.persist("lead", "job", None, False)
+    path = tmp_path / f"{event.id}.json"
+    if contents is None:
+        path.unlink()
+    else:
+        path.write_text(contents)
+        assert store.pending("lead") == []
+        warning = capsys.readouterr().err
+        assert path.name in warning and "private" not in warning
+    assert store.deliver_once(event, lambda: pytest.fail("invalid receipt")) is False
+    assert path.name in capsys.readouterr().err
+
+
+def test_close_error_after_receipt_preserves_claim(tmp_path, monkeypatch, capsys):
+    store = FilesEvents(tmp_path)
+    event = store.persist("lead", "first", "ephemeral-result", False)
+    lock = store._lock
+
+    def lock_with_failed_close(stream, wait, deadline):
+        close = stream.close
+
+        def failed_close():
+            close()
+            raise OSError("private")
+
+        monkeypatch.setattr(stream, "close", failed_close)
+        return lock(stream, wait, deadline)
+
+    monkeypatch.setattr(store, "_lock", lock_with_failed_close)
+    assert store.drain("lead") == [event]
+    assert "OSError" in capsys.readouterr().err
+    assert store.drain("lead") == []
+
+
+@pytest.mark.parametrize("failure", ["render", "render-broken-stderr", "missing-broken-stderr"])
+def test_partial_claim_render_failure_keeps_healthy_result(tmp_path, capsys, monkeypatch, failure):
+    from shantytown import stop_event
+
+    store = FilesEvents(tmp_path)
+    store.persist("lead", "first", "ephemeral-result", False, item="one", detail="DONE")
+    other = store.persist("lead", "second", "ephemeral-result", False, item="two")
+    compose = stop_event._compose_reason
+
+    def render(batch, *args, **kwargs):
+        if len(batch) == 1:
+            raise ValueError("private")
+        store.drain("lead", lambda event: event == other)
+        return compose(batch, *args, **kwargs)
+
+    claim = store._claim
+
+    def remove_before_claim(event, **options):
+        if event == other:
+            (tmp_path / f"{other.id}.json").unlink()
+        return claim(event, **options)
+
+    if failure == "missing-broken-stderr":
+        monkeypatch.setattr(store, "_claim", remove_before_claim)
+    else:
+        monkeypatch.setattr(stop_event, "_compose_reason", render)
+
+    def broken_pipe(text):
+        raise BrokenPipeError
+
+    with monkeypatch.context() as patch:
+        if failure != "render":
+            patch.setattr(sys.stderr, "write", broken_pipe)
+        stop_event._drain(store, "lead")
+        stop_event._drain(store, "lead")
+    captured = capsys.readouterr()
+    reason = json.loads(captured.out)["reason"]
+    assert "one" in reason and "DONE" in reason and "two" not in reason
+    if failure == "render":
+        assert "ValueError" in captured.err and "private" not in captured.err
+    assert store.drain("lead") == []
+
+
+def test_failed_claim_write_leaves_only_that_event_pending(tmp_path, monkeypatch, capsys):
+    store = FilesEvents(tmp_path)
+    first = store.persist("lead", "first", None, False)
+    second = store.persist("lead", "second", None, False)
+    write = store._write_json
+
+    def fail_second(path, data):
+        if path.stem == second.id:
+            raise OSError("private")
+        write(path, data)
+
+    monkeypatch.setattr(store, "_write_json", fail_second)
+    assert store.drain("lead") == [first]
+    warning = capsys.readouterr().err
+    assert f"{second.id}.json" in warning and "OSError" in warning and "private" not in warning
+    assert FilesEvents(tmp_path).drain("lead") == [second]

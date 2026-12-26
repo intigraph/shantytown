@@ -39,6 +39,13 @@ case. Tests exercising these settings must set them explicitly through
 `monkeypatch`. CI repeats the Python 3.14 suite with hostile operator defaults
 set, so a clean runner cannot hide a leak into deployment configuration.
 
+The suite cannot reach the fleet of the host that runs it. `tests/conftest.py`
+points the worktree folders at temporary ones and limits git to local remotes. A
+test that still opens, lists or changes the host's state root or job worktrees
+fails, even when the code under test swallowed the error. The second check sees the
+test process only; a child process is held by its environment. A scratch test
+outside `tests/` has none of this, so put a throwaway test there too.
+
 The suite collects more than 12,000 tests (measured 2026-11-27 with
 `python3 -m pytest --collect-only -q`). Older counts are still quoted in places, such as
 a CI comment that says 1770; treat any hard-coded count as a number that has already
