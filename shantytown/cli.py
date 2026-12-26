@@ -2451,12 +2451,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--run-apply", action="store_true", help="inside an apply job: execute its one recorded request")
     sp.add_argument("--item", help="the work item this job reports on")
     sp.add_argument("--priority", type=int, default=None,
-                    help="queue priority if over cap, 0 highest (default: the item's); "
-                         "0 may also use a reserved slot")
+                    help="put this job above its item, 0 highest (default: the item's priority, "
+                         "and the queued job follows it). Leads and the administrator only, with "
+                         "--priority-reason; a number below the item's is refused")
     sp.add_argument("--priority-reason", default=None, metavar="TEXT",
                     help="why --priority puts this job above its item: who waits, or what "
-                         "is down. Needed for --priority 0 on a pool with reserved slots; "
-                         "--list shows it")
+                         "is down; --list shows it")
     sp.add_argument("--despite-live", default=None, metavar="REASON",
                     help="launch a task job although the item already has a live or "
                          "queued task job (a deliberate parallel slice); the reason is "
@@ -6682,8 +6682,6 @@ def _with_launcher_lock(spawn):
 #: [ephemeral.spawn_roles] may not pass: each raises a budget or skips a check
 #: that before the setting only a lead could.
 _SETTING_ONLY_REFUSED = ("after_report", "max_context_k", "memory_max", "memory_swap_max")
-#: Such a role queues behind P0, which stays the leads' way to jump the queue.
-SETTING_ONLY_PRIORITY_FLOOR = 1
 
 
 def setting_only_refused(parser: argparse.ArgumentParser) -> list[argparse.Action]:
@@ -6703,12 +6701,6 @@ def _spawn_parser_of(a) -> argparse.ArgumentParser:
     agent = next(act for act in sub.choices["agent"]._actions
                  if isinstance(act, argparse._SubParsersAction))
     return agent.choices["spawn"]
-
-
-def _floored(a, priority):
-    """An inherited P0 (the item's) is queued at the requester's floor."""
-    floor = getattr(a, "_priority_floor", None)
-    return floor if floor is not None and priority is not None and priority < floor else priority
 
 
 @_with_launcher_lock
@@ -6841,6 +6833,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     lines = lost_starts.render(lost_starts.evaluate(a.root))
                 except Exception as error:  # noqa: BLE001 — the jobs must still be listed
                     lines = [f"lost starts UNKNOWN: evaluation failed ({type(error).__name__})"]
+                from . import queue_priority
+                lines += queue_priority.lines(a.root, time.time())
                 lines += eph.priority_lines(a.root, policy, time.time())
                 lines += eph.render(recs, time.time())
                 from .ephemeral_worktrees import render_operator_decisions
@@ -7268,11 +7262,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if waived:
                     raise eph.Refused(f"{', '.join(waived)} needs the administrator or a lead; "
                                       f"{actor} may queue this job without it")
-                if a.priority is not None and a.priority < SETTING_ONLY_PRIORITY_FLOOR:
-                    raise eph.Refused(f"--priority {a.priority} needs the administrator or a lead; "
-                                      f"{actor} may queue at P{SETTING_ONLY_PRIORITY_FLOOR} "
-                                      "or lower")
-                a._priority_floor = SETTING_ONLY_PRIORITY_FLOOR
+                # Its item's P0 counts for this role too; only a raise above the item does not.
+                a._may_not_raise = True
         if a.reap:
             return _spawn_reap(a, dry_run=a.dry_run)
         if getattr(a, "release_slot", None):
@@ -7678,12 +7669,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         raise eph.Refused("queued ready haul disabled or changed")
                 req, a._bound_first, group, a._bound_shown = bound_haul.resolve(
                     _spawn_reader(a), req, policy, expected=expected)
-                if expected and (ticket.get("haul_plan") != group["plan"]
-                                 or ticket["priority"] != a._bound_first.priority):
-                    raise eph.Refused("queued ready haul plan or priority changed")
+                if expected and ticket.get("haul_plan") != group["plan"]:
+                    raise eph.Refused("queued ready haul plan changed")
                 if ticket and ticket.get("bound_members") != list(req.bound_members):
                     raise eph.Refused("queued bound haul membership changed")
-                a.priority = a._bound_first.priority
             elif (ticket or {}).get("bound_members") or "ready_haul" in (ticket or {}):
                 raise eph.Refused("queued bound haul identity unproved")
             elif (req.job == "task" and policy.ready_hauls and ticket
@@ -7784,10 +7773,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # itself, so host pressure never holds one, queued or not.
         host_exempt = req.job == "apply" or bool(preflight_overrides.get("host"))
         # Before a retried original ends: a refusal after that would lose the work.
-        a._raised = None
+        a._raised = a._kept_priority = None
         if ticket is not None:
-            a._raised = ticket.get("raised")
-        elif not group and not (a.retry and _spawn_keep_priority(a, old)):
+            # Not one that its item has come up to since: that job stands above nothing.
+            a._raised = ticket.get("raised") if eph.raised_text(ticket) else None
+        elif not (a.retry and _spawn_keep_priority(a, old)):
             a._raised = _spawn_raise(a, policy, req.item, actor)
         if a.retry and not host_exempt:
             if busy := _host_verdict(cfg).refusal:
@@ -7969,7 +7959,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         rec[flag] = True
             if group:
                 rec["bound_haul"] = group
-                rec["priority"] = _floored(a, a._bound_first.priority)
             if a._raised:
                 # Shown on --list for as long as the job is.
                 rec["raised"] = dict(a._raised)
@@ -8076,10 +8065,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         and recruitment is None and recruiter_scope is None and workflow is None):
                     # Written now, while the request is known: if this process
                     # dies, nobody else can work out what it was asked to do.
-                    rec["relaunch"] = _spawn_relaunch_ticket(
-                        a, rec, req, actor, ticket,
-                        a.priority if a.priority is not None
-                        else getattr(snapshot, "priority", None))
+                    rec["relaunch"] = _spawn_relaunch_ticket(a, rec, req, actor, ticket)
                 if ticket is not None:
                     # A crashed claimer or capacity wait can release this same ticket.
                     eph.carry_scope(ticket, rec)
@@ -8565,50 +8551,92 @@ def _spawn_rank(a, item):
     return getattr(snapshot, "rank", None)
 
 
+def _spawn_item_level(a, item) -> int | None:
+    """The item's priority from the read this launch already made, or None. A bound
+    haul stands where its first member does."""
+    first = getattr(a, "_bound_first", None)
+    snapshot = first or getattr(a, "_spawn_item_snapshot", None)
+    if first is None and getattr(snapshot, "id", None) != item:
+        return None
+    return getattr(snapshot, "priority", None)
+
+
+def _spawn_stand(a, req, ticket, *, read=False) -> dict:
+    """The ticket at its item's current priority and this launch's raise. With `read`,
+    an item this launch could not read is asked for once more. A failed read leaves
+    the last known number, never "after everything else"."""
+    from . import queue_priority
+    level, at = _spawn_item_level(a, req.item), time.time()
+    if level is None and read:
+        from .work_item import exact
+        source = req.bound_members[0] if req.bound_members else req.item
+        try:
+            level = exact(_tracker(a), source).priority
+        except Exception:  # noqa: BLE001 — the last listing may still know it
+            level, at = queue_priority.last_known(a.root, source)
+            if level is None and ticket.get("priority") is None:
+                return dict(ticket, item_unread=True)
+    return queue_priority.place(ticket, level, at)
+
+
 def _spawn_place(a, req, ticket) -> dict:
     """Where this launch stands: its ticket, or for a start by hand the same fields."""
     if ticket is not None:
         return ticket
-    priority = a.priority
-    if priority is None:
-        priority = getattr(getattr(a, "_spawn_item_snapshot", None), "priority", None)
-    return dict(id=f"direct-{os.getpid()}", priority=_floored(a, priority),
-                rank=_spawn_rank(a, req.item), enqueued_at=time.time())
+    place = dict(id=f"direct-{os.getpid()}", priority=a.priority,
+                 rank=_spawn_rank(a, req.item), enqueued_at=time.time())
+    if a._raised:
+        place["raised"] = a._raised
+    if a._kept_priority is not None:
+        return dict(place, priority=a._kept_priority)
+    return _spawn_stand(a, req, place)
 
 
 def _spawn_raise(a, policy, item, actor) -> dict | None:
     """Who puts this job above its item's priority, and why; None when nobody does.
 
-    P0 decides who gets a reserved slot. Taken without a word, every job becomes
-    P0 and a slot is worth nothing, so there it needs a reason that --list shows."""
+    The item's priority is the one truth for its jobs. Below it a job is refused:
+    such tickets waited for hours behind work that mattered less. Above it a lead
+    may put one, with a reason that --list shows; taken without a word, every job
+    becomes P0 and a reserved slot is worth nothing."""
     reason = " ".join((getattr(a, "priority_reason", None) or "").split())[:200]
     if a.priority is None:
         if reason:
             from . import ephemeral as eph
             raise eph.Refused("--priority-reason needs --priority")
         return None
-    snapshot = getattr(a, "_spawn_item_snapshot", None)
-    level = snapshot.priority if getattr(snapshot, "id", None) == item else None
-    if level is not None and a.priority >= level or level is None and a.priority > 0:
+    from . import ephemeral as eph
+    level, asked = _spawn_item_level(a, item), a.priority
+    if level == asked:
         return None
-    if policy.priority_slots > 0 and a.priority <= 0 and not reason:
-        from . import ephemeral as eph
-        shown = "of UNKNOWN priority" if level is None else f"P{level}"
-        raise eph.Refused(f"{item} is {shown} and --priority {a.priority} may take a slot kept for "
-                          "urgent work; say why with --priority-reason TEXT (a person waits, an "
-                          "outage, an order with a time). Nothing was launched or queued")
-    return {"from": level, "by": actor or "operator", "at": time.time(),
-            **({"reason": reason} if reason else {})}
+    if level is not None and asked > level:
+        raise eph.Refused(f"{item} is P{level} and its jobs are too, so --priority {asked} is refused; "
+                          f"change the item: st work item update {item} --priority {asked}")
+    lead = not getattr(a, "_may_not_raise", False)
+    if level is None and asked > 0 and not (reason and lead):
+        return None             # stands in until the item is read, and then the item counts
+    shown = "of UNKNOWN priority" if level is None else f"P{level}"
+    if not lead:
+        raise eph.Refused(f"--priority {asked} needs the administrator or a lead: {item} is {shown}. "
+                          "Nothing was launched or queued")
+    if not reason:
+        if level is None and policy.priority_slots <= 0:
+            return None
+        raise eph.Refused(f"{item} is {shown} and --priority {asked} puts its job above it; say why "
+                          "with --priority-reason TEXT (a person waits, an outage, an order with a "
+                          "time). Nothing was launched or queued")
+    return {"from": level, "to": asked, "by": actor or "operator", "at": time.time(),
+            "reason": reason}
 
 
 def _spawn_keep_priority(a, old) -> bool:
-    """A retry stands no lower than the job it replaces. As ordinary work it
-    could find no slot, after the original in a reserved one had ended."""
-    snapshot = getattr(a, "_spawn_item_snapshot", None)
-    kept, level = old.get("priority"), getattr(snapshot, "priority", None)
+    """A retry takes the slot of the job it replaces, so it stands no lower for this
+    start. As ordinary work it could find no slot, after the original in a reserved one
+    had ended. Queued again, it stands where its item does."""
+    kept, level = old.get("priority"), _spawn_item_level(a, old.get("item"))
     if a.priority is not None or kept is None or (level is not None and kept >= level):
         return False
-    a.priority, a._raised = kept, old.get("raised")
+    a._kept_priority, a._raised = kept, old.get("raised")
     return True
 
 
@@ -8620,10 +8648,10 @@ def _spawn_urgent_now(a, policy) -> bool:
             and queue_wake.state(a.root) == queue_wake.CLEAR)
 
 
-def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
+def _spawn_relaunch_ticket(a, rec, req, actor, ticket, *, read=False) -> dict:
     """The queue ticket that asks for exactly what this launch was asked for."""
     from . import ephemeral as eph
-    replacement = eph.ticket_for(req, harness=rec["harness"], priority=priority,
+    replacement = eph.ticket_for(req, harness=rec["harness"], priority=a.priority,
                                  requester=actor, now=time.time())
     replacement["rank"] = _spawn_rank(a, req.item)
     if rec.get("raised"):
@@ -8633,10 +8661,8 @@ def _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority) -> dict:
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
                             if k not in ("state", "claimed_by", "claimed_at", "claim_id")})
-    # Floored here, after the claimed ticket is folded in, so that no caller
-    # can forget it: the requeue path re-read the item's P0 without the floor,
-    # and a setting-only role's requeued launch went back to the queue at P0.
-    replacement["priority"] = _floored(a, replacement.get("priority"))
+    # After the claimed ticket is folded in: this launch read the item later.
+    replacement = _spawn_stand(a, req, replacement, read=read)
     if getattr(a, "_automatic_pr", False):
         replacement["automatic_pr"] = True
     if rec.get("attempt", 1) > 1:
@@ -8687,14 +8713,7 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
         # Even an uncertain delivery may have produced evidence in this tree.
         _spawn_end(a, name, "failed", why, "launch failed", detached=False)
         return REFUSED
-    priority = a.priority
-    if priority is None and not req.bound_members:
-        try:
-            from .work_item import exact
-            priority = exact(_tracker(a), req.item).priority
-        except Exception:  # noqa: BLE001 — unreadable priority sorts last
-            priority = None
-    replacement = _spawn_relaunch_ticket(a, rec, req, actor, ticket, priority)
+    replacement = _spawn_relaunch_ticket(a, rec, req, actor, ticket, read=True)
     replacement["attempts"] = replacement.get("attempts", 0) + 1
     replacement["last_reason"] = why
     if unverified:
@@ -8810,15 +8829,16 @@ def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip, host_hold: str
             continue
         if host_hold and not host_admission.overridden(t):
             continue
-        states[t["item"]] = _spawn_item_state(a, t["item"])
-        if states[t["item"]] == "open":
+        state = states[t["item"]] = _spawn_item_state(a, t["item"])
+        if state == "open" or state.startswith(eph.WAITS) and not eph.holds_back(t):
             break
     return states
 
 
 def _spawn_item_state(a, item) -> str:
-    """open | closed | missing | unknown, for the drain (aegis-cui). Only a
-    definite answer drops a ticket: a tracker that cannot tell keeps it."""
+    """open | closed | missing | unknown, for the drain, or eph.WAITS and
+    what keeps the open item from starting. Only a definite answer drops a ticket: a
+    tracker that cannot tell keeps it."""
     from .tracker_result import ItemNotFound
     from .work_item import exact
     try:
@@ -8831,8 +8851,12 @@ def _spawn_item_state(a, item) -> str:
         return "missing" if str(e).startswith("no such item") else "unknown"
     except Exception:  # noqa: BLE001 — unreadable is unknown, never absent
         return "unknown"
-    from .ephemeral import CLOSED_STATUSES
-    return "closed" if (found.status or "").lower() in CLOSED_STATUSES else "open"
+    from .ephemeral import CLOSED_STATUSES, WAITS
+    from .queue_priority import start_condition
+    if (getattr(found, "status", None) or "").lower() in CLOSED_STATUSES:
+        return "closed"
+    why = start_condition(vars(found), time.time())
+    return WAITS + why if why else "open"
 
 
 def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
@@ -8849,14 +8873,6 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
         req = dataclasses.replace(req, checkout=str(shared.resolve()))
         if refusal := _spawn_checkout_refusal(req):
             raise eph.Refused(refusal)
-    priority = a.priority
-    if priority is None and not req.bound_members:
-        try:
-            from .work_item import exact
-            priority = exact(_tracker(a), req.item).priority
-        except Exception:  # noqa: BLE001 — no priority sorts it last, by age
-            priority = None
-    priority = _floored(a, priority)
     rank = _spawn_rank(a, req.item)
     despite = (getattr(a, "despite_live", None) or "").strip() or None
     if (_spawn_item_state(a, req.item) == "closed"
@@ -8865,12 +8881,14 @@ def _spawn_enqueue(a, req, policy, actor, over, *, reservation=None) -> int:
         # queued for a CLOSED item); refuse now, where the requester sees it.
         # Missing and unknown keep the drain's existing handling.
         raise eph.Refused(f"item {req.item} is closed; nothing was queued")
-    ticket = eph.ticket_for(req, harness=eph.harness_for(req, policy), priority=priority,
+    ticket = eph.ticket_for(req, harness=eph.harness_for(req, policy), priority=a.priority,
                             requester=actor, now=time.time(), despite_live=despite,
                             not_before=getattr(over, "not_before", None))
     ticket["rank"] = rank
     if getattr(a, "_raised", None):
         ticket["raised"] = dict(a._raised)
+    ticket = _spawn_stand(a, req, ticket, read=True)
+    priority = ticket["priority"]
     if reservation is not None:
         eph.carry_scope(ticket, reservation)
     if getattr(a, "_auto_harness", False):
@@ -11178,6 +11196,16 @@ def _spawn_recover_launches(a) -> list[str]:
     return lines
 
 
+def _board_listed(root, rows, asked_at, log) -> None:
+    """Every reader of the one open listing a tend pass makes."""
+    from . import lost_starts, queue_priority
+    lost_starts.save_board(root, rows)
+    try:
+        queue_priority.start_now(root, queue_priority.listed(root, rows, asked_at))
+    except Exception as error:  # noqa: BLE001 — the next listing or drain moves the tickets
+        log(f"queue priorities NOT followed ({type(error).__name__}: {str(error)[:160]})")
+
+
 def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     """Drain the queue; if the host holds what is left, leave a waiter behind.
 
@@ -11198,7 +11226,7 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
     end paths through eph.kick_drain; there is no poller. Each ticket goes
     through the full spawn path as its requester; see ephemeral.py for the
     crash semantics."""
-    from . import drain_log, ephemeral as eph
+    from . import drain_log, ephemeral as eph, queue_priority
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
     from . import host_admission
@@ -11248,6 +11276,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 and (wait := host_admission.settle_wait(host_cfg, eph.live(a.root), time.time()))):
             time.sleep(wait)
         host_hold = _host_verdict(host_cfg).refusal
+        if not disk_hold and not host_hold:
+            queue_priority.refresh(a.root, policy,
+                                   lambda items: queue_priority.read_items(_tracker(a), items))
         # Tracker reads happen OUTSIDE the ledger lock (aegis-wye3.2): every
         # spawn, report and teardown queues on it. The claim below uses these
         # answers and reads live only for an item the queue gained meanwhile.
@@ -24492,11 +24523,12 @@ def _tend_once(a, quiet: bool = False) -> int:
                 print(f"  overdue digest delivered to {', '.join(overdue_sent)}", file=sys.stderr)
         # Batch new seeds with likely duplicates for triage before slower
         # best-effort sweeps can exhaust the remaining budget.
-        from . import lost_starts, seed_notify as seed_notify_mod
+        from . import seed_notify as seed_notify_mod
+        asked_at = time.time()
         announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
             Path(a.root), _registry(a), panes, log=_log,
             stand_in=bool(owner_down),
-            listed=lambda rows: lost_starts.save_board(a.root, rows)).sweep)
+            listed=lambda rows: _board_listed(a.root, rows, asked_at, _log)).sweep)
         if announced:
             print(f"  🌱 announced {len(announced)} new seed(s): "
                   f"{', '.join(announced)}", file=sys.stderr)

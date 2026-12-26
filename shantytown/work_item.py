@@ -183,6 +183,19 @@ def _settles_lost_start(args, item_id, body):
               file=sys.stderr)
 
 
+def _moves_waiting_jobs(args, item_id, level):
+    """The item's queued jobs stand at its new priority at once, without a read."""
+    root = getattr(args, "root", None)
+    if not root:
+        return
+    try:
+        from . import queue_priority
+        queue_priority.start_now(root, queue_priority.wrote(root, item_id, level))
+    except Exception as error:  # noqa: BLE001 — the item is changed; the next listing moves them
+        print(f"queued jobs of {item_id} NOT moved yet ({type(error).__name__}); the next tend "
+              "pass or drain moves them", file=sys.stderr)
+
+
 def _writer(tracker):
     """The actor st wrote the comment as, or None when st does not choose it.
 
@@ -526,6 +539,8 @@ def _command(args, tracker):
                 continue
             if actual != value:
                 raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")
+        if type(fields.get("priority")) is int:
+            _moves_waiting_jobs(args, item.id, fields["priority"])
     result = {"id": item.id, "fields": fields,
               "result": "planned" if args.dry_run else "verified"}
     if queue_comment is not None:

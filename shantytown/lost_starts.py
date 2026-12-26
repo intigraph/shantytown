@@ -213,9 +213,8 @@ def _board(root, unknown: list) -> tuple[float | None, dict]:
         return None, {}
 
 
-def _parked(row: dict, now: float) -> bool:
-    """The item itself says that no job should start on it now."""
-    from .recruit import State, skip_reason
+def deferred(row: dict, now: float) -> bool:
+    """Whether the item is put off to a later date, or without one."""
     if row.get("status") == "deferred":
         return True
     until = row.get("defer_until")
@@ -226,9 +225,14 @@ def _parked(row: dict, now: float) -> bool:
             return False      # a date nobody can read parks nothing
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
-        if when.timestamp() > now:
-            return True
-    return skip_reason(dict(row, assignee=None), State()) in (
+        return when.timestamp() > now
+    return False
+
+
+def _parked(row: dict, now: float) -> bool:
+    """The item itself says that no job should start on it now."""
+    from .recruit import State, skip_reason
+    return deferred(row, now) or skip_reason(dict(row, assignee=None), State()) in (
         "held", "blocked", "parked", "decision-needed")
 
 

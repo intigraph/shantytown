@@ -86,12 +86,12 @@ st agent                      one agent
                               (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
                               and the governor, reports its verdict to the administrator and the
-                              item, then is torn down. Over cap it QUEUES a ticket (--priority N)
+                              item, then is torn down. Over cap it QUEUES a ticket
                               that the job end paths drain, routed by harness cap and --track
                               share. Tasks can request --max-context-k N in thousands of tokens
                               up to the harness ceiling in [ephemeral.max_context_k_override].
-                              --priority 0 on an item that is not P0 needs --priority-reason TEXT
-                              when the pool has slots only for P0.
+                              A queued job follows its item's priority. --priority N puts it above
+                              the item, needs --priority-reason TEXT, and is refused below it.
                               Jobs are denied sudo, su, doas and admin osascript in their harness
                               settings; --allow-root REASON (administrator only) lifts that.
                               --list and --pool status say when this host gives jobs root, or that
