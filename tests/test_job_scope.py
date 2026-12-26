@@ -669,13 +669,15 @@ with http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandl
 import sys
 sys.path.insert(0, sys.argv[1])
 from shantytown import ephemeral as eph
-root, name = sys.argv[2:]
+from pathlib import Path
+root, name, parent = sys.argv[2:]
+eph.JOB_TMP_PARENT = Path(parent)
 eph._stop_left_over(root, name, eph.read(root, name))
-""", SOURCE, str(tmp_path), rec["name"]], check=True, timeout=30)
+""", SOURCE, str(tmp_path), rec["name"], str(eph.JOB_TMP_PARENT)], check=True, timeout=30)
         after = eph.read(tmp_path, rec["name"])
         assert after["result"] == rec["result"]
         receipt, = after["scope_stops"]
-        assert {p["pid"] for p in receipt["processes"]} == {server.pid, child}
+        assert {p["pid"] for p in receipt["processes"]} == {server.pid, child}, receipt
         assert server.wait(timeout=3) == -signal.SIGTERM and not _alive(child)
         assert other.poll() is None
     finally:
@@ -685,3 +687,26 @@ eph._stop_left_over(root, name, eph.read(root, name))
             proc.kill()
             proc.wait()
         server.stdout.close()
+
+
+def test_kill_requires_ten_seconds_after_term(monkeypatch):
+    assert job_scope.TERM_WAIT_S == 10
+    rec = _fake_scope(monkeypatch, [4242])
+    monkeypatch.setattr(job_scope, "TERM_WAIT_S", 10)
+    monkeypatch.setattr(job_scope, "started", lambda pid: "1")
+    monkeypatch.setattr(job_scope, "_describe", lambda pid: "sleep")
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda seconds: setattr(clock, "now", clock.now + seconds)
+    monkeypatch.setattr(job_scope, "time", SimpleNamespace(time=time.time, monotonic=clock.monotonic,
+                                                         sleep=clock.sleep))
+    sent = []
+
+    def send(pid, path, sig):
+        sent.append((sig, clock.now))
+        return True
+
+    monkeypatch.setattr(job_scope, "_signal", send)
+    job_scope.stop_left_over(rec)
+    assert [sig for sig, _ in sent] == [signal.SIGTERM, signal.SIGKILL]
+    assert sent[1][1] - sent[0][1] >= 10
