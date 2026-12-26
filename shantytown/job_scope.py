@@ -18,6 +18,7 @@ import os
 import re
 import signal
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import panemem
@@ -111,7 +112,15 @@ def _marked(pid: int, marks: tuple[bytes, bytes]) -> bool:
     if proc.stat().st_uid != os.getuid():
         return False
     env = (proc / "environ").read_bytes().split(b"\0")
-    return all(mark in env for mark in marks)
+    if not all(mark in env for mark in marks):
+        return False
+    # A separately launched pane can inherit both marks. Its own scope or
+    # pane identity takes precedence over the environment fallback.
+    group = panemem._cgroup_path_of_pid(pid)
+    if group is None:
+        raise ValueError("unreadable membership")
+    return not (any(_SCOPE.fullmatch(part) for part in group.split("/"))
+                or any(item.startswith(b"TMUX_PANE=") for item in env))
 
 
 def _candidates(path, unknown):
@@ -126,7 +135,7 @@ def _candidates(path, unknown):
                 matches.append(pid)
         except (FileNotFoundError, ProcessLookupError):
             continue
-        except OSError:
+        except (OSError, ValueError):
             unknown.add(pid)
     return matches
 
@@ -146,33 +155,40 @@ def _describe(pid: int) -> str:
         return "?"
 
 
-def _signal(pid: int, path: str | tuple[bytes, bytes], sig: int, start: str) -> bool:
-    """Signal `pid` only while it is in the scope. The pidfd pins the process
-    before the check, so a pid reused in between cannot receive the signal."""
+@contextmanager
+def _pin(pid: int):
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise OSError("pidfd signalling unavailable")
     try:
         fd = os.pidfd_open(pid)
     except ProcessLookupError:
-        return False
+        yield None
+        return
     try:
-        # A replacement in the very same scope has not had its TERM grace.
-        if started(pid) != start:
-            return False
-        if isinstance(path, str):
-            current = panemem._cgroup_path_of_pid(pid)
-            if current is None:
-                raise ValueError("unreadable membership")
-            if current != path:
-                return False
-        elif not _marked(pid, path):
-            return False
-        signal.pidfd_send_signal(fd, sig)
-        return True
-    except (FileNotFoundError, ProcessLookupError):
-        return False
+        yield fd
     finally:
         os.close(fd)
+
+
+def _signal(pid, path, sig, start, fd, protected) -> bool:
+    # A replacement in the very same scope has not had its TERM grace.
+    if started(pid) != start:
+        return False
+    if isinstance(path, str):
+        current = panemem._cgroup_path_of_pid(pid)
+        if current is None:
+            raise ValueError("unreadable membership")
+        if current != path:
+            return False
+    elif not _marked(pid, path):
+        return False
+    if _protected(pid, protected):
+        return False
+    try:
+        signal.pidfd_send_signal(fd, sig)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
@@ -211,7 +227,23 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
     # Checking every same-user environment costs more than reading one cgroup.
     interval = POLL_S if isinstance(path, str) else 0.5
 
-    def look():
+    def stop(pid, fd, protected):
+        start = started(pid)
+        command = _describe(pid)
+        if not start or command == "?":
+            raise ValueError("unreadable process")
+        previous = term.get(pid)
+        sig = signal.SIGTERM
+        if previous and previous[0] == start:
+            if time.monotonic() < previous[1] or seen[pid]["signal"] == "SIGKILL":
+                return
+            sig = signal.SIGKILL
+        if _signal(pid, path, sig, start, fd, protected):
+            seen[pid] = {"pid": pid, "command": command, "signal": sig.name}
+            if sig == signal.SIGTERM:
+                term[pid] = (start, time.monotonic() + TERM_WAIT_S)
+
+    def look(*, send=False):
         protected = {os.getpid()}
         if (who := reporter()) is not None:
             if who["pid"] is None:
@@ -222,11 +254,14 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
             if pid <= 1 or pid in unknown:
                 continue
             try:
-                if not _protected(pid, protected):
+                with _pin(pid) as fd:
+                    if fd is None or _protected(pid, protected):
+                        continue
+                    if send:
+                        stop(pid, fd, protected)
                     targets.append(pid)
-            except (FileNotFoundError, ProcessLookupError):
-                continue
             except (OSError, ValueError, IndexError):
+                # A missing stat may belong to an ancestor of a live target.
                 unknown.add(pid)
         return targets
 
@@ -237,26 +272,10 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
         # A late fork gets its own grace period. If the bounded sweep expires
         # first, record the survivor instead of sending an early KILL.
         while left and time.monotonic() < deadline:
-            for pid in left:
-                start = started(pid)
-                command = _describe(pid)
-                if not start or command == "?":
-                    unknown.add(pid)
-                    continue
-                previous = term.get(pid)
-                sig = signal.SIGTERM
-                if previous and previous[0] == start:
-                    if time.monotonic() < previous[1] or seen[pid]["signal"] == "SIGKILL":
-                        continue
-                    sig = signal.SIGKILL
-                try:
-                    if _signal(pid, path, sig, start):
-                        seen[pid] = {"pid": pid, "command": command, "signal": sig.name}
-                        if sig == signal.SIGTERM:
-                            term[pid] = (start, time.monotonic() + TERM_WAIT_S)
-                except (OSError, ValueError):
-                    unknown.add(pid)
-            time.sleep(interval)
+            left = look(send=True)
+            if left:
+                time.sleep(interval)
+        if left:
             left = look()
     except (OSError, ValueError) as error:
         receipt.update(result="unknown", reason=(

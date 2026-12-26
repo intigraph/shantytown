@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -452,7 +453,9 @@ def test_only_a_recorded_private_scope_is_ever_read_or_signalled(monkeypatch, en
     assert receipt["result"] == "not touched" and receipt["reason"]
 
 
-def _fake_scope(monkeypatch, pids):
+def _fake_scope(monkeypatch, pids, *, fake_pin=True):
+    if fake_pin:
+        monkeypatch.setattr(job_scope, "_pin", lambda pid: nullcontext(-1))
     monkeypatch.setattr(job_scope, "_left", lambda path: list(pids))
     monkeypatch.setattr(job_scope, "_protected", lambda *args: False)
     for name in ("SETTLE_S", "TERM_WAIT_S", "KILL_WAIT_S"):
@@ -465,7 +468,7 @@ def test_a_process_that_survives_is_reported_and_not_called_stopped(monkeypatch)
     rec = _fake_scope(monkeypatch, [4242])
     monkeypatch.setattr(job_scope, "started", lambda pid: "1")
     monkeypatch.setattr(job_scope, "_describe", lambda pid: "sleep")
-    monkeypatch.setattr(job_scope, "_signal", lambda pid, path, sig, start: False)
+    monkeypatch.setattr(job_scope, "_signal", lambda *args: False)
     receipt = job_scope.stop_left_over(rec)
     assert receipt["left_count"] == 1
     assert (receipt["result"], receipt["left"], receipt["count"]) == ("still running", [4242], 0)
@@ -648,6 +651,7 @@ def test_detached_server_and_grandchild_without_scope(tmp_path):
                process_scope={"scope": None, "reason": "no private scope"},
                result={"verdict": "done", "summary": "saved", "at": 1.0})
     env = dict(os.environ, SHANTY_AGENT=rec["name"], TMPDIR=str(eph.job_tmpdir(rec)))
+    env.pop("TMUX_PANE", None)
     program = """
 import http.server, subprocess, sys
 with http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler) as server:
@@ -702,7 +706,7 @@ def test_kill_requires_ten_seconds_after_term(monkeypatch):
                                                          sleep=clock.sleep))
     sent = []
 
-    def send(pid, path, sig, start):
+    def send(pid, path, sig, start, fd, protected):
         sent.append((sig, clock.now))
         return True
 
@@ -716,7 +720,7 @@ def test_kill_requires_ten_seconds_after_term(monkeypatch):
 def test_reused_pid_in_same_scope_does_not_inherit_kill(monkeypatch):
     monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: _path(GOOD))
     monkeypatch.setattr(signal, "pidfd_send_signal", lambda *args: pytest.fail("signalled"))
-    assert not job_scope._signal(os.getpid(), _path(GOOD), signal.SIGKILL, "old")
+    assert not job_scope._signal(os.getpid(), _path(GOOD), signal.SIGKILL, "old", -1, set())
 
 
 @pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
@@ -734,3 +738,59 @@ def test_active_report_excluded_from_scope(tmp_path, held, monkeypatch):
     assert after["result"] == rec["result"]
     assert after["scope_stops"][0]["reporter"]["pid"] == process.pid
     assert process.poll() is None
+
+
+@pytest.mark.parametrize("race", ["reuse", "lost_parent", "late_protection"])
+def test_protection_is_checked_under_pin(monkeypatch, race):
+    protected = job_scope._protected
+    rec = _fake_scope(monkeypatch, [4242], fake_pin=False)
+    monkeypatch.setattr(job_scope, "SETTLE_S", 0)
+    started = []
+    pinned = []
+    checks = []
+    sent = []
+
+    def stat(path):
+        if path == "/proc/77/stat":
+            raise FileNotFoundError("parent gone")
+        assert path == "/proc/4242/stat"
+        if race == "lost_parent":
+            return b"4242 (helper) S 77"
+        # A reporter child replaces the listed process before its first start
+        # read, or its protected parent becomes visible at the final check.
+        if pinned and (race == "reuse" or started):
+            checks.append(path)
+            return b"4242 (helper) S 101"
+        return b"4242 (helper) S 1"
+
+    monkeypatch.setattr(job_scope, "_protected", protected)
+    monkeypatch.setattr(job_scope, "Path", lambda path: SimpleNamespace(read_bytes=lambda: stat(path)))
+    monkeypatch.setattr(job_scope, "os", SimpleNamespace(
+        getpid=lambda: 100, pidfd_open=lambda pid: pinned.append(pid) or 17,
+        close=lambda fd: pinned.pop()))
+    monkeypatch.setattr(job_scope, "started", lambda pid: started.append(pid) or "replacement")
+    monkeypatch.setattr(job_scope, "_describe", lambda pid: "helper")
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: _path(GOOD))
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda *args: sent.append(args),
+                        raising=False)
+    receipt = job_scope.stop_left_over(rec, reporter=lambda: {"pid": 101})
+    assert not sent and not pinned
+    if race == "lost_parent":
+        assert receipt["result"] == "unknown" and receipt["unknown"] == [4242]
+    else:
+        assert checks and receipt["count"] == 0
+
+
+@pytest.mark.parametrize("foreign", ["scope", "pane", "neither"])
+def test_matching_marks_do_not_claim_an_independent_pane(monkeypatch, tmp_path, foreign):
+    proc = tmp_path / "4242"
+    proc.mkdir()
+    marks = (b"SHANTY_AGENT=test", b"TMPDIR=/job")
+    env = list(marks)
+    if foreign == "pane":
+        env.append(b"TMUX_PANE=%99")
+    (proc / "environ").write_bytes(b"\0".join(env))
+    monkeypatch.setattr(job_scope, "Path", lambda path: proc)
+    group = _path(GOOD) if foreign == "scope" else "/user.slice"
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: group)
+    assert job_scope._marked(4242, marks) is (foreign == "neither")

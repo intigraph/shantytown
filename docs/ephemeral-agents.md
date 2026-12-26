@@ -1227,6 +1227,10 @@ still in that scope except a running report (below) and, after ten seconds, KILL
 If launch explicitly recorded a missing scope, teardown on Linux checks same-user
 processes for both the exact `SHANTY_AGENT` and the job-specific `TMPDIR`. This
 fallback requires a workspace and excludes jobs running under a separate UID.
+A process in a tmux pane scope or carrying `TMUX_PANE` is excluded even if it
+inherited both marks. Teardown pins each target with a pidfd before checking
+ancestry and checks again before signalling. If an ancestor disappears during
+either check, the receipt lists the target as unknown and teardown spares it.
 An unreadable recorded scope never triggers the fallback. Neither executable
 names nor working directories establish ownership. Each pass appends a receipt to `scope_stops`, with the pid, executable
 basename (or `?` if unreadable) and last signal of each process it stopped.
