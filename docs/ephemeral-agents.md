@@ -1328,6 +1328,11 @@ are retained in `worktree_teardowns`. Provisioning after a job ends is refused.
 
 ### The session process
 
+The published identity interface consists of `identity_version` (integer `1`
+from the first write), `name`, `state` and, once the pane can be identified,
+`session_process`. Active states are `launching`, `live` and `ending`. st still
+reads unversioned records without upgrading them.
+
 A job's record, `<root>/ephemeral/<name>.json`, names the process that is its
 session, so that another program can check whether it runs inside the job:
 
