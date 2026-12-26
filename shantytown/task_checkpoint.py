@@ -183,6 +183,23 @@ def kept_title(current, proposed, *, scope_change=False):
     return existing
 
 
+def _description(summary):
+    """Keep report bookkeeping on the evidence item, including appended receipts."""
+    from .entities_used import FENCE
+    lines = []
+    in_block = False
+    for line in summary.splitlines():
+        if in_block:
+            in_block = line.strip() != '```'
+        elif line.strip() == '```' + FENCE:
+            in_block = True
+        elif not re.search(r'publication recorded|publication receipt retained:|'
+                           r'shuttle key check|internal gates?\b|deployment preflight|'
+                           r'per-job shuttle|shuttle_run|task-order', line, re.I):
+            lines.append(line)
+    return '\n'.join(lines).strip()
+
+
 def final_metadata(rec, head, summary):
     """Title and body for a DONE ending, taken from the job's own record.
 
@@ -217,6 +234,8 @@ def final_metadata(rec, head, summary):
     body = (declared_body or summary or '').strip()
     if not body:
         raise eph.Refused('DONE publication refused: the result summary is empty')
+    if not declared_body:
+        body = _description(body) or title
     if rec.get("bound_haul"):
         # Public metadata must not include tracker identifiers.
         body += "\n\nCompleted members\n" + "".join(
@@ -502,16 +521,24 @@ def finalize(rec, receipt, title, body, *, api):
 
     info = bound(api(path))
     body_kept = None
+    current = info.get('body')
     if body_set_on(rec) == pr:
         # The job wrote this body during its run; replacing it with the summary
         # silently lost its install notes and deployment values.
-        composed = kept_body(info.get('body'), body)
+        composed = kept_body(current, body)
         if composed is not None and len(composed.encode()) > METADATA_BODY_MAX:
             body, body_kept = info.get('body') or '', 'kept as is; the summary would pass the size limit'
         elif composed is not None:
             body, body_kept = composed, f'kept; summary added under {SUMMARY_HEADING!r}'
+    elif 'body' not in info or (current or '').strip().replace('\r\n', '\n') not in (
+            '', WIP_BODY, WIP_BODY + '\n\nBead: ' + rec['item']):
+        # A repair has no local marker for the author's description. Omit the
+        # field entirely so a concurrent edit cannot be rolled back either.
+        body_kept = 'existing description preserved'
+        body = None
     try:
-        body += preflight.item_trailer(body, rec['item'], public)
+        if body is not None:
+            body += preflight.item_trailer(body, rec['item'], public)
     except preflight.Refused as error:
         raise eph.Refused(str(error)) from None
     parked = _parked(info, forge)
@@ -520,10 +547,11 @@ def finalize(rec, receipt, title, body, *, api):
     title = kept_title(info.get('title'), title)
     if parked:
         title = _draft_title(info, forge, title) or info.get('title')
-    patch = {'body': body}
+    patch = {'body': body} if body is not None else {}
     if info.get('title') != title:
         patch['title'] = title
-    api(path, patch, method='PATCH')
+    if patch:
+        api(path, patch, method='PATCH')
     if forge != 'forgejo' and info.get('draft') and not parked:
         node = info.get('node_id')
         if not isinstance(node, str) or not node:
@@ -533,7 +561,7 @@ def finalize(rec, receipt, title, body, *, api):
                         'variables': {'id': node}})
     info = bound(api(path))
     if (info.get('title') != title or _still_draft(info, forge) != parked
-            or (info.get('body') or '').strip() != body.strip()):
+            or body is not None and (info.get('body') or '').strip() != body.strip()):
         raise eph.Refused('final publication read-back UNKNOWN; inspect the PR before retrying')
     return {**receipt, 'final': True, **({'redacted': redacted} if redacted else {}),
             **({'body_kept': body_kept} if body_kept else {}),

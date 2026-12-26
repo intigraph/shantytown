@@ -5629,22 +5629,24 @@ from its last `style` commit was released under Style. The automatic `wip(task)`
 snapshot commit never titles a PR, and neither does the checkpoint placeholder
 `chore(task): preserve source progress`, even when a commit copies that lint-valid
 subject; a job with no other conventional subject refuses with
-that reason rather than inventing a title. The body is the declared body, else the result summary. Instead of refusing, the public
+that reason rather than inventing a title. Without a declared body, the ending
+uses the result summary after removing entity blocks, publication receipts and
+internal gate checks. If only bookkeeping remains, it uses the title. Instead of refusing, the public
 text guard redacts what it finds in the final title and body (tracker IDs, configured
 classes, credentials, digests) to `[redacted]`, re-scans the result, and records the
 redacted classes as `redacted` on `end_publication`. A job's own `--publish`
 title and body updates are sanitized the same way. A new PR is created ready
-for review, after the ending pushes the branch at the final head; an existing job PR (including one already published at this head) has
-its body replaced and is marked ready for review, then read back. A body the job
+for review, after the ending pushes the branch at the final head; an existing job PR
+keeps its description byte for byte across repairs. The ending fills an empty
+description or replaces the exact checkpoint placeholder, including its optional
+private item link. Use `--publish --pr-body-file` for intentional edits. A body the job
 set on that PR during its run with `--publish --pr-body-file` is kept instead:
 that `--publish` marks the PR in `.work/pr-metadata.json`, and the ending keeps
 the PR's current body and adds the summary under `## Result summary`, preceded
 by the marker line `<!-- st:result-summary -->`. A later ending replaces only the
 section that marker starts, never one inside a fenced code block, so a body that
 quotes the heading or has a report section of its own keeps it. The ending once replaced install notes
-and deployment values a job had written there. A body the job never set is
-replaced as before, and a new PR still opens with the declared body, else the
-summary. Its title is
+and deployment values a job had written there. The existing PR title is
 replaced only when it is the WIP placeholder or not conventional: a follow-on job
 keeps the title the PR already carries. A job's own `--publish --pr-title` on an
 existing PR obeys the same rule, and replaces a real title only with

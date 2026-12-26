@@ -622,7 +622,7 @@ def test_done_missing_node_warns_without_retracting_pr(source, monkeypatch, caps
 
 
 def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visibility='public',
-                 title=None, marker='WIP: ', markers=('wip:', '[wip]')):
+                 title=None, marker='WIP: ', markers=('wip:', '[wip]'), body=checkpoint.WIP_BODY):
     """A job PR already published as the WIP draft, at the tested head.
 
     On Forgejo the draft flag follows the title and the instance's configured
@@ -644,7 +644,7 @@ def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visib
         repo=record['repo'], pr=7, branch=branch, head=h, verified=True))
     title = (marker if forge == 'forgejo' and draft else '') + (title or checkpoint.WIP_TITLE)
     pull = dict(number=7, state='open', draft=draft, node_id='PR_node7', title=title,
-                body=checkpoint.WIP_BODY, head=dict(ref=branch, sha=head, repo={'full_name': rec['repo']}),
+                body=body, head=dict(ref=branch, sha=head, repo={'full_name': rec['repo']}),
                 base=dict(ref='main', repo={'full_name': rec['repo']}))
     writes = []
 
@@ -1019,14 +1019,39 @@ def test_kept_body_on_a_private_target_carries_one_item_link(source, monkeypatch
     assert body.count('Bead: ') == 1 and body.endswith(SUMMARY + '\n\nBead: ' + rec['item'])
 
 
-def test_unchanged_body_on_an_existing_pr_is_still_replaced_by_the_summary(source, monkeypatch):
-    """Without the job's own body write there is nothing of its to keep."""
-    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+@pytest.mark.parametrize('draft', [True, False])
+def test_repair_preserves_authored_body(source, monkeypatch, forge, draft):
+    body = checkpoint.WIP_BODY + '\r\n' + NOTES + '  \r\n'
+    root, rec, head, api, writes, _ = _existing_pr(
+        source, monkeypatch, forge, draft=draft, title=FEAT, body=body)
     rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
     eph.write(root, rec)
     assert checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY) == (
         'end publication: published')
-    assert writes == [('patch', {'body': SUMMARY})]
+    assert writes == []
+    assert api(f"repos/{rec['repo']}/pulls/7")['body'] == body
+
+
+@pytest.mark.parametrize('body', [None, '', '  ', checkpoint.WIP_BODY])
+def test_repair_fills_empty_or_checkpoint_body(source, monkeypatch, body):
+    _, rec, head, api, writes, _ = _existing_pr(
+        source, monkeypatch, 'github', draft=False, title=FEAT, visibility='private', body=body)
+    receipt = dict(pr=7, branch=f"wt/{rec['name']}", head=head)
+    if body:
+        api(f"repos/{rec['repo']}/pulls/7", {'body': body + '\n\nBead: ' + rec['item']}, method='PATCH')
+        writes.clear()
+    checkpoint.finalize(rec, receipt, FEAT, SUMMARY, api=api)
+    assert writes == [('patch', {'body': SUMMARY + '\n\nBead: ' + rec['item']})]
+
+
+def test_new_pr_omits_internal_report_lines(source):
+    _, ws, rec = source
+    git(ws, 'commit', '--allow-empty', '-qm', 'fix(module): finish the change')
+    head = git(ws, 'rev-parse', 'HEAD')
+    report = (SUMMARY + '\nSKIPPED: per-job Shuttle key check (source-only work)\n'
+              'Internal gate: passed\n```entities-used\nnone\n```\npublication recorded')
+    assert checkpoint.final_metadata(rec, head, report)[1] == SUMMARY
 
 
 def test_a_body_marker_for_another_pr_does_not_keep_this_body(source, monkeypatch):
