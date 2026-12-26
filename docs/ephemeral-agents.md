@@ -3779,6 +3779,31 @@ that same grid. Missing, duplicate, reordered, nonfinite or future samples
 cannot pass, and a changed identity supersedes the run. An incomplete ended
 window is UNKNOWN. A measured bound breach survives another missing metric.
 
+A specification may add a `before` window, so that the program and not a
+person compares the deployment to what came before it:
+
+```toml
+[before]
+start = 1767200000        # its own original start, in epoch seconds
+window_seconds = 1800     # sampled at the watch's own cadence
+[before.maximum_increase]
+error_fraction = 0.01     # largest allowed rise, in the metric's own unit
+```
+
+It must end before the watch starts, and it may name only metrics that the
+watch already limits. When the watch window is complete, each named metric's
+AFTER mean is compared to its BEFORE mean. A rise equal to the limit is allowed
+and a larger one is a BREACH, which has the same consequences as any other
+breach. A missing sample on either side of the comparison is UNKNOWN, never a
+smaller average. `watch_runner` samples BEFORE first, keeps it in its state file
+and does not measure it again after a restart. A specification without
+`before` behaves as it did, and its state and result have no added fields.
+
+BEFORE samples carry no deployment identity: the identity probe answers only
+for the present. Whoever writes the window vouches for what was running then and
+for comparable load. A query that looks back (`rate(...[5m])`) mixes both sides
+near the boundary, so leave a gap of at least its range.
+
 The result separates safety, native activation and improvement. Configuration
 true is not an activation input. An inactive capability can have a safe watch,
 while improvement stays NOT_EVALUATED. An active capability needs positive,

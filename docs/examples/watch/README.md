@@ -30,6 +30,11 @@ prefix has no resume cursor. Replaying evidence never resets the start time.
 JSON duplicate keys, non-finite constants, unknown fields, files over 4 MiB,
 symlinks and non-regular inputs refuse. Both source formats call one validator.
 
+A specification may add a `[before]` table (see "Watch evidence evaluator" in
+[Ephemeral agents](../../ephemeral-agents.md)). The evidence then needs a
+`before` list of `{"at": ..., "metrics": {...}}` rows on that window's own grid,
+and the output adds the comparison. Without the table, `before` is refused.
+
 The runtime integration still needs an admitted source/reader, managed-unit
 custody, authenticated clock and activation probes, durable signed callback,
 and the common pre-approved revert Action plus breach-only triage job. This
