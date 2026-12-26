@@ -844,10 +844,24 @@ def test_items_not_read_yet_are_counted_where_people_look(root, exact_reads):
     assert "st_eph_lost_start_unread_items 1\n" in ls.metrics(root, now=NOW)
 
 
-def test_slow_reads_end_together_at_the_time_limit_and_the_rest_come_first_next(root, monkeypatch):
+def test_equal_read_times_favor_the_oldest_start_before_item_name(root, exact_reads):
+    drop(root, "it-0", n=0, at=NOW - HOUR)
+    drop(root, "it-1", n=1, at=NOW - 2 * HOUR, priority=2)
+    ls.evaluate(root, now=NOW, reads=1)
+    assert exact_reads.calls == ["it-1"]
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0)])
+def test_slow_reads_end_together_at_the_time_limit_and_the_rest_come_first_next(
+        root, monkeypatch, order):
     from threading import Event
-    for n in range(3):
-        drop(root, f"it-{n}", n=n)
+    tickets = [drop(root, f"it-{n}", n=n) for n in order]
+    # Directory iteration need not follow creation order. Exercise both orders everywhere.
+    kept = eph.kept_tickets
+    def ordered(*args, **kwargs):
+        rows = kept(*args, **kwargs)
+        return {t["id"]: rows[t["id"]] for t in tickets}
+    monkeypatch.setattr(eph, "kept_tickets", ordered)
     calls, release = [], Event()
 
     def exact(tracker, item):

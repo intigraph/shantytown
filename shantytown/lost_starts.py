@@ -636,7 +636,9 @@ def evaluate(root, *, now=None, extras: dict | None = None, reads: int = 0) -> d
                                  *waiting)
                  if not (fresh and row["item"] in board) and not over(row)]
     if reads > 0:
-        uncovered.sort(key=lambda r: _priority(r["priority"]))
+        # longest_ago is stable. Break equal read times by the oldest start,
+        # then by item, so directory order cannot decide who gets the last read.
+        uncovered.sort(key=lambda r: (r["at"], r["item"]))
         order = longest_ago(dict.fromkeys(row["item"] for row in uncovered), seen)[:reads]
         if order:
             answers = _read_items(root, order)
