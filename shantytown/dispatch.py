@@ -1020,7 +1020,7 @@ class Dispatcher:
 
     def defer(self, item_id: str, kind: str, reason: str,
               dry_run: bool = False, until: str = "", dependency_reason: str = "",
-              sattler_reason: str = "", gate_authority: str = "",
+              admin_reason: str = "", gate_authority: str = "",
               window: bool = False) -> Deferred:
         """Persist and verify the resume condition before hiding an item.
 
@@ -1150,18 +1150,18 @@ class Dispatcher:
             try:
                 from .tier import local_administrator
                 inherited_priority = validate_gate(
-                    item, gate_target, dependency_reason, sattler_reason, gate_authority,
+                    item, gate_target, dependency_reason, admin_reason, gate_authority,
                     administrator=lambda: local_administrator(self.registry, self.root))
             except (ValueError, LookupError) as exc:
                 raise DeferRefused(str(exc)) from exc
             reason += "\ndependency_reason: " + dependency_reason.strip()
             own_scope, target_scope = scope(item.notes or ""), scope(gate_target.notes or "")
             if any(a and b and a != b for a,b in zip(own_scope, target_scope)):
-                reason += "\ngate_scope_flag: cross-repo/epic; Sattler notification pending natural tend"
+                reason += "\ngate_scope_flag: cross-repo/epic; administrator notification pending natural tend"
             elif not any(a and b for a,b in zip(own_scope, target_scope)):
-                reason += "\ngate_scope_flag: UNKNOWN repo/epic; Sattler verification pending natural tend"
-            if sattler_reason:
-                reason += "\nsattler_gate_reason: " + sattler_reason.strip()
+                reason += "\ngate_scope_flag: UNKNOWN repo/epic; administrator verification pending natural tend"
+            if admin_reason:
+                reason += "\nadministrator_gate_reason: " + admin_reason.strip()
         if window:
             reason += "\ndefer_window: scheduled"
         reason = canonical_reason(reason, active.render())

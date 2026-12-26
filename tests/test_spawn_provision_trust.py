@@ -100,6 +100,8 @@ def exercise_spawn(store, monkeypatch, harness, tracked_mcp, tamper, *, reposito
     ws = Path(rec['workspace'])
     assert (ws / '.git').is_file()  # Exercise Git's linked-worktree layout.
     assert rec['worktree_base_sha'] == base
+    if job == 'task' and harness in ('claude', 'codex'):
+        assert rec['job_uv_cache'] == str(ws / '.work/job-env/uv-cache')
     if tracked_mcp:
         assert subprocess.check_output(['git', '-C', str(ws), 'show', f'{base}:.mcp.json']) == (ws / '.mcp.json').read_bytes()
     if tamper:

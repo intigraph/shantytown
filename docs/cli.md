@@ -81,7 +81,7 @@ st agent                      one agent
   spawn --run-apply  # inside an apply job only: its one recorded request, once
   spawn --clear-apply NAME --reason TEXT  # allow applies again on the group NAME left with an unknown outcome
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
-        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold] [--allow-root REASON]
+        [--summary BRIEF | --summary-file FILE] [--read-only | --no-read-only] [--hold [--hold-kind KIND --hold-reason SENTENCE --hold-until END]] [--allow-root REASON]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead
                               (other roles may queue one if [ephemeral.spawn_roles] names them):
                               own worktree, deadline + turn/context budget, counted in the cap
@@ -196,6 +196,7 @@ st repo                       a shared project repo
   push <repo> [agent] --branch <destination>  push wt/<agent> to EVERY remote; requires explicit destination
   context <query>             what code should I be looking at? (bobbin)
   pr <owner/repo> --bead <id>  advisory overlap inventory; --create opens ready unless --draft
+  pr <owner/repo> --renew-hold N [--forge github|forgejo] [--dry-run]  explain a held PR
 st ops                        the installation
   hygiene [paths ...] [--roots] [--json]  inspect repository coverage and unpushed work
   doctor [--install]          what's installed, stale, missing (out-of-box)
@@ -493,6 +494,17 @@ session opens small and knows where to look rather than opening large. It is
 delivered exactly once: a brief that survived its own delivery would be re-read
 at every later session start, telling an agent to resume work it finished two
 sessions ago.
+
+**What a cycle does not resume.** An in-hand item whose Seeds gate has a recheck
+date in the future is not put back on the hook. The cycle dispatches the next
+eligible item instead, and the brief and the prompt both name the held item, who
+holds it and until when. The item, its gate and its checkpoint are not changed.
+The brief names a provisional choice. Dispatch checks the plate again, so a
+checkpoint that becomes due between reads can resume instead. If the gate state of the
+item that would resume cannot be read, the cycle reports it as UNKNOWN and submits
+a status prompt, not a dispatch. The gates come from the plate read the cycle
+already makes; a board read through the `sd` command line does not carry them, and
+keeps the earlier behaviour.
 
 Before accepting a self-cycle, optional Jev advice checks the checkpoint's exact
 next step, landed versus local work, and decisions made. Configure

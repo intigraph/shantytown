@@ -265,21 +265,21 @@ def test_busy_codex_deferral_is_recorded_retried_and_cleared_on_idle(tmp_path):
     assert data['deferred'] == {'worker': {'first_deferred': 1000, 'reason': 'busy-codex'}}
     assert logged == ['quiet-time transition deferred: worker (busy-codex)']
     metric = quiet_notice.metrics(tmp_path, now=1000)
-    assert 'aegis_quiet_time_notice_pending 1\n' in metric
-    assert 'aegis_quiet_time_notice_pending_by_reason{reason="busy-codex"} 1\n' in metric
+    assert 'shantytown_quiet_time_notice_pending 1\n' in metric
+    assert 'shantytown_quiet_time_notice_pending_by_reason{reason="busy-codex"} 1\n' in metric
     # Retried while still busy: the first deferral keeps its time and the gauge ages.
     assert run(1090) == []
     assert json.loads(ledger.read_text())['deferred']['worker']['first_deferred'] == 1000
     assert len(logged) == 2
-    assert 'aegis_quiet_time_notice_pending_oldest_seconds 90\n' in quiet_notice.metrics(tmp_path, now=1090)
+    assert 'shantytown_quiet_time_notice_pending_oldest_seconds 90\n' in quiet_notice.metrics(tmp_path, now=1090)
     busy.clear()
     assert run(1120) == ['worker']
     data = json.loads(ledger.read_text())
     assert data['pending'] == [] and data['deferred'] == {}
     assert typed == ['%sattler', '%worker']
     metric = quiet_notice.metrics(tmp_path, now=1200)
-    assert 'aegis_quiet_time_notice_pending 0\n' in metric
-    assert 'aegis_quiet_time_notice_pending_oldest_seconds 0\n' in metric
+    assert 'shantytown_quiet_time_notice_pending 0\n' in metric
+    assert 'shantytown_quiet_time_notice_pending_oldest_seconds 0\n' in metric
     assert 'pending_by_reason{' not in metric
 
 
@@ -319,8 +319,8 @@ def test_unreadable_ledger_is_still_pending_and_ages(tmp_path):
     ledger.write_text('broken')
     os.utime(ledger, (500, 500))
     metric = quiet_notice.metrics(tmp_path, now=800)
-    assert 'aegis_quiet_time_notice_pending 1\n' in metric
-    assert 'aegis_quiet_time_notice_pending_oldest_seconds 300\n' in metric
+    assert 'shantytown_quiet_time_notice_pending 1\n' in metric
+    assert 'shantytown_quiet_time_notice_pending_oldest_seconds 300\n' in metric
     assert 'pending_by_reason{reason="unreadable"} 1\n' in metric
 
 
@@ -374,7 +374,7 @@ def test_an_ended_job_is_dropped_with_a_receipt_and_crew_stays_pending(tmp_path,
     # The crew deferral is untouched: only the gone job is settled.
     assert data['pending'] == ['worker']
     metric = quiet_notice.metrics(tmp_path, now=1030)
-    assert 'aegis_quiet_time_notice_pending 1\n' in metric
+    assert 'shantytown_quiet_time_notice_pending 1\n' in metric
     assert 'reason="no-card"' not in metric
 
 

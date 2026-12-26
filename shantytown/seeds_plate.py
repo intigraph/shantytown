@@ -732,6 +732,7 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
                include_messages: bool = False, shape_reads=None,
                decision: bool = False, messages_only: bool = False,
                include_closed: bool = False, only_specs: bool = False,
+               readiness: bool = False,
                recovery_tokens: int = 3, field_batch_size: int = 250,
                candidate_batch_size: int | None = None) -> Answer[list[dict]]:
     how = (
@@ -908,6 +909,8 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
             # field read. Do not hydrate individual items to recover it.
             field_options["fields"] = {**field_options.get("fields", FIELDS),
                                        SCHEMA + "version": "revision"}
+        if readiness:
+            field_options["evidence"] = readiness_evidence()
         grouped = _project_fields(proof, selected, graphs, timeout, **field_options)
         while True:
             try:
@@ -969,6 +972,8 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
                 or subject != SEEDS + "item/" + quote(row["id"], safe="")
             ):
                 raise ValueError("incomplete or unsupported plate candidate")
+            if readiness:
+                row["ready"] = _evidence_ready(row)
             if messages_only:
                 from .inbox import is_message
                 if not is_message(row["title"]) or row["status"] == "tombstone":
@@ -1158,13 +1163,17 @@ def blocked_alert_rows(proof, *, timeout=30):
 
 
 def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_size=500,
-                    recover_timeouts=False, fields=None):
+                    recover_timeouts=False, fields=None, evidence=None):
     """Bind every selected subject to the lean FIELDS; never hydrate bodies.
+
+    `evidence` maps an extra predicate IRI -> (row key, pattern binding ?value).
+    Those arms may repeat, so each is collected as a set.
 
     `selected` maps subject IRI -> the one graph that holds it. Raises on any
     budget, identity or ambiguity problem; callers turn that into UNKNOWN.
     """
     fields = FIELDS if fields is None else fields
+    evidence = evidence or {}
     wire = []
     pairs = list(selected.items())
     # Discover scoped IDs first, then bind every subject and predicate.
@@ -1192,6 +1201,13 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
                 f"{{ GRAPH {_iri(g)} {{ VALUES ?s {{ {bindings} }} {predicates} }} "
                 f"BIND({json.dumps(g)} AS ?graph) }}"
             )
+            # A join inside the shared arm list is evaluated before the outer
+            # VALUES binds ?s: it read every edge on the board, 2s against 20ms.
+            branches.extend(
+                f"{{ GRAPH {_iri(g)} {{ VALUES ?s {{ {bindings} }} {pattern} }} "
+                f"BIND({json.dumps(predicate)} AS ?predicate) BIND({json.dumps(g)} AS ?graph) }}"
+                for predicate, (_, pattern) in evidence.items()
+            )
         query = (
             "SELECT (STR(?s) AS ?subject) ?graph ?predicate ?value WHERE { "
             + " UNION ".join(branches) + " } LIMIT 10000"
@@ -1207,7 +1223,7 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
         # The old UNION emitted graph then predicate then subject. Sharing
         # VALUES can interleave predicates by subject, changing which item
         # appears first when only some carry optional spec metadata.
-        buckets = {(g, p): [] for g in graphs for p in fields}
+        buckets = {(g, p): [] for g in graphs for p in (*fields, *evidence)}
         for field in part:
             key = (field.get("graph"), field.get("predicate"))
             if key not in buckets:
@@ -1226,13 +1242,16 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
             or not subject.startswith(SEEDS + "item/")
             or g not in graphs
             or selected.get(subject) != g
-            or p not in fields
+            or p not in fields and p not in evidence
         ):
             raise ValueError("invalid plate field")
         if subject in subjects and subjects[subject] != g:
             raise ValueError("seed appears in shared and ephemeral graphs")
         subjects[subject] = g
         row = grouped.setdefault(subject, {"labels": []})
+        if p in evidence:
+            row.setdefault(evidence[p][0], set()).add(value)
+            continue
         key = fields[p]
         if key == "revision":
             # Revision is advisory for prompt backoff, never admission. Missing,
@@ -1782,6 +1801,36 @@ def unlocks_idle(proof, *, timeout: int) -> bool:
                for gate in ledger["gates"]):
             return False
     return True
+
+
+def readiness_evidence():
+    """What unblocked_ids asks for, as extra arms of one owner field read.
+
+    A cycle that skips held work must know which queued item is runnable. The
+    separate readiness query would charge that pane one more store request than
+    its neighbours, so the resume read carries the evidence itself. The edge arm
+    keeps a literal in the IRI position distinct: "" never matches a ledger key.
+    """
+    return {
+        SEEDS + "ontology/openBlocker": ("open_blockers",
+            blocked_on_pattern("?s", "?blocker")
+            + f"?blocker <{SEEDS}ontology/status> ?value . "
+            'FILTER(?value != "closed" && ?value != "tombstone")'),
+        SEEDS + "ontology/externalBlockedOn": ("external_edges",
+            f"?s <{SEEDS}ontology/externalBlockedOn> ?edge . "
+            'BIND(IF(isIRI(?edge), STR(?edge), "") AS ?value)'),
+    }
+
+
+def _evidence_ready(row) -> bool:
+    """unblocked_ids' verdict from readiness_evidence; consumes that evidence."""
+    from .plate_capacity import _utcnow
+    blockers, edges = row.pop("open_blockers", None), row.pop("external_edges", set())
+    state = row.get("external_blocker_state")
+    if blockers or (state is None and edges):
+        return False
+    now = _utcnow().isoformat().replace("+00:00", "Z")
+    return state is None or _external_state_ready(state, now, edges=edges, identifier=row["id"])
 
 
 @declared_read_operation("capacity-waiting")

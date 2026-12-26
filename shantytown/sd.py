@@ -20,7 +20,7 @@ Selected by SHANTY_BACKEND=seeds (opt-in). Configuration, from the deployment
 env like the other SHANTY_* keys:
   SHANTY_SD_STORE  path to a local seeds store, or
   SHANTY_SD_QUIPU  base URL of the quipu server holding the board
-  SHANTY_SD_PREFIX the board's id prefix (e.g. aegis). REQUIRED: a fresh or
+  SHANTY_SD_PREFIX the board's id prefix (e.g. proj). REQUIRED: a fresh or
                    wrong store reports sd's default prefix, so this is what
                    catches a mistyped store in quipu mode
   SHANTY_SD_BIN    the sd binary (default: sd)
@@ -1266,8 +1266,11 @@ class SdTracker(BrTracker):
                 self._directive_index = None
         return annotate(rows, self._directive_index)
 
-    def plate_rows(self, agent: str) -> Answer[list[dict]]:
+    def plate_rows(self, agent: str, *, readiness: bool = False) -> Answer[list[dict]]:
         """Query both accepted owner spellings before selecting the plate.
+
+        `readiness` adds a `ready` verdict to each projected row, inside the
+        same requests. Other transports cannot and return their rows without it.
 
         Reading every active issue and filtering its owner locally costs a
         whole-board read on a remote store. Selection still uses br's ranking,
@@ -1284,7 +1287,8 @@ class SdTracker(BrTracker):
         if projected:
             from .seeds_plate import owner_rows
             self._plate_projection_candidates.pop(agent, None)
-            full = owner_rows(self.prove_store(), agent, timeout=self.timeout, decision=True)
+            full = owner_rows(self.prove_store(), agent, timeout=self.timeout, decision=True,
+                              **({"readiness": True} if readiness else {}))
             self._decision_candidates[agent] = full
             answer = (Answer.complete_read([row for row in full.exact()
                       if row["status"] in PLATE_STATUSES], how=full.how)

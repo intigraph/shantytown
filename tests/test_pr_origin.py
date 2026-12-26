@@ -77,6 +77,7 @@ def preflight(moved, forge, **kwargs):
                  "Concrete title", [], api=forge, **kwargs)
 
 
+@pytest.mark.usefixtures("dead_forge_transport")
 @pytest.mark.parametrize("origin", ["git@github.com:legacy-owner/yupana.git",
     "https://github.com/legacy-owner/yupana.git", "ssh://git@github.com/legacy-owner/yupana.git"])
 def test_mapped_legacy_origin_passes_full_readonly_preflight(moved, origin):

@@ -73,7 +73,7 @@ def test_one_lift_cannot_cancel_other_hold_or_hide_unknown(tmp_path):
     gaming.manual(tmp_path)
     assert quiet.read(tmp_path, now=1200).reasons == ('gaming',)
     assert 'UNKNOWN detectors: media' in quiet.read(tmp_path, now=1200).render()
-    assert 'aegis_quiet_time_probe_ok{reason="media"} 0' in quiet.metrics(quiet.read(tmp_path, now=1200))
+    assert 'shantytown_quiet_time_probe_ok{reason="media"} 0' in quiet.metrics(quiet.read(tmp_path, now=1200))
 
 
 def test_manual_works_when_detection_disabled_and_clear_preserves_auto(tmp_path):
@@ -189,9 +189,9 @@ def test_media_probe_exports_its_actual_reader_result(tmp_path, monkeypatch, bod
     value = quiet._probe(tmp_path, http_spec(), tmp_path, 1000)
     status = quiet.Status((('gaming', gaming.Status('clear')), ('media', value)))
     text = quiet.metrics(status)
-    assert 'aegis_quiet_time_probe_enabled{reason="media"} 1\n' in text
-    assert f'aegis_quiet_time_probe_ok{{reason="media"}} {expected_ok}\n' in text
-    assert 'aegis_quiet_time_probe_timestamp_seconds{reason="media"} 1000\n' in text
+    assert 'shantytown_quiet_time_probe_enabled{reason="media"} 1\n' in text
+    assert f'shantytown_quiet_time_probe_ok{{reason="media"}} {expected_ok}\n' in text
+    assert 'shantytown_quiet_time_probe_timestamp_seconds{reason="media"} 1000\n' in text
     assert value.state == ('clear' if expected_ok else 'unknown')
 
 
@@ -204,24 +204,24 @@ def test_disabled_media_never_calls_reader_or_claims_a_fresh_probe(tmp_path, mon
     value = quiet._probe(tmp_path, spec, tmp_path, 1000)
     assert value.state == 'off' and value.observed == 0
     text = quiet.metrics(quiet.Status((('media', value),)))
-    assert 'aegis_quiet_time_probe_enabled{reason="media"} 0\n' in text
-    assert 'aegis_quiet_time_probe_ok{reason="media"}' not in text
-    assert 'aegis_quiet_time_probe_timestamp_seconds{reason="media"}' not in text
+    assert 'shantytown_quiet_time_probe_enabled{reason="media"} 0\n' in text
+    assert 'shantytown_quiet_time_probe_ok{reason="media"}' not in text
+    assert 'shantytown_quiet_time_probe_timestamp_seconds{reason="media"}' not in text
 
 
 def test_probe_enablement_is_independent_of_manual_hold_and_first_read(tmp_path):
     configure(tmp_path, 'enabled = false\n')
     quiet.manual(tmp_path, 'media')
     text = quiet.metrics(quiet.read(tmp_path, now=1000))
-    assert 'aegis_quiet_time_detector_active{reason="media"} 1\n' in text
-    assert 'aegis_quiet_time_probe_enabled{reason="media"} 0\n' in text
-    assert 'aegis_quiet_time_probe_ok{reason="media"}' not in text
+    assert 'shantytown_quiet_time_detector_active{reason="media"} 1\n' in text
+    assert 'shantytown_quiet_time_probe_enabled{reason="media"} 0\n' in text
+    assert 'shantytown_quiet_time_probe_ok{reason="media"}' not in text
     quiet.manual(tmp_path, 'media', clear=True)
     configure(tmp_path)
     text = quiet.metrics(quiet.read(tmp_path, now=1001))
-    assert 'aegis_quiet_time_probe_enabled{reason="media"} 1\n' in text
-    assert 'aegis_quiet_time_probe_ok{reason="media"} 0\n' in text
-    assert 'aegis_quiet_time_probe_timestamp_seconds{reason="media"} 0\n' in text
+    assert 'shantytown_quiet_time_probe_enabled{reason="media"} 1\n' in text
+    assert 'shantytown_quiet_time_probe_ok{reason="media"} 0\n' in text
+    assert 'shantytown_quiet_time_probe_timestamp_seconds{reason="media"} 0\n' in text
 
 
 @pytest.mark.parametrize('lift,held', [('inactive', False), ('absent', True)])
@@ -343,7 +343,7 @@ def test_healthy_clear_detector_keeps_aggregate_usable(tmp_path, monkeypatch, ca
     monkeypatch.setattr(quiet, '_read', lambda *a, **k: quiet.Observation(other))
     status = quiet.read(tmp_path, now=1000)
     assert status.state == 'clear' and not status.held
-    assert 'aegis_quiet_time_probe_ok{reason="media"} 0' in quiet.metrics(status)
+    assert 'shantytown_quiet_time_probe_ok{reason="media"} 0' in quiet.metrics(status)
     if other == 'unknown':
         assert 'UNKNOWN detectors: media' in status.render()
     monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
@@ -400,8 +400,8 @@ def test_builds_only_hold_refuses_heavy_builds_naming_the_hold(tmp_path, monkeyp
     status = quiet.probe(tmp_path, proc=proc, now=1000)
     assert status.builds_held and 'media' in status.build_refusal and 'Retry' in status.build_refusal
     text = quiet.metrics(status)
-    assert 'aegis_quiet_time_hold_active 0' in text
-    assert 'aegis_quiet_time_build_hold_active 1' in text
+    assert 'shantytown_quiet_time_hold_active 0' in text
+    assert 'shantytown_quiet_time_build_hold_active 1' in text
     monkeypatch.setattr(quiet, 'read', lambda root, now=None: quiet._collect(root, now=1010))
     assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--status']) == 1
     assert 'HEAVY BUILDS HELD — media' in capsys.readouterr().out
@@ -412,7 +412,7 @@ def test_builds_only_hold_refuses_heavy_builds_naming_the_hold(tmp_path, monkeyp
     assert not lifted.builds_held and not lifted.build_refusal
     monkeypatch.setattr(quiet, 'read', lambda root, now=None: quiet._collect(root, now=1100))
     assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--status']) == 0
-    assert 'aegis_quiet_time_build_hold_active 0' in quiet.metrics(lifted)
+    assert 'shantytown_quiet_time_build_hold_active 0' in quiet.metrics(lifted)
 
 
 def test_unknown_builds_only_detector_fails_open_with_diagnostics(tmp_path, monkeypatch, capsys):
@@ -422,7 +422,7 @@ def test_unknown_builds_only_detector_fails_open_with_diagnostics(tmp_path, monk
     assert status.state == 'clear' and not status.held and not status.launch_unknown
     assert not status.builds_held and not status.build_refusal
     assert 'UNKNOWN detectors: media' in status.render()
-    assert 'aegis_quiet_time_build_hold_active 0' in quiet.metrics(status)
+    assert 'shantytown_quiet_time_build_hold_active 0' in quiet.metrics(status)
     monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
     assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--status']) == 0
     from shantytown.feed_check import governor_admits
@@ -451,7 +451,7 @@ def test_gaming_defers_builds_but_admits_work(tmp_path, monkeypatch, capsys, eff
     status = quiet.probe(tmp_path, proc=proc)
     assert status.build_reasons == ('gaming',)
     assert not status.throttled and not status.held and not status.refusal
-    assert 'aegis_quiet_time_hold_active 0' in quiet.metrics(status)
+    assert 'shantytown_quiet_time_hold_active 0' in quiet.metrics(status)
     monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
     assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--status']) == 1
     output = capsys.readouterr().out
@@ -557,9 +557,9 @@ def test_builds_only_hold_does_not_throttle_crew(tmp_path):
     assert not builds_only.throttled and builds_only.builds_held
     assert 'crew CPU throttled' not in builds_only.render()
     text = quiet.metrics(builds_only)
-    assert 'aegis_quiet_time_throttled 0' in text
+    assert 'shantytown_quiet_time_throttled 0' in text
     full = quiet.Status((('gaming', gaming.Status('clear')), ('media', media)))
-    assert full.throttled and 'aegis_quiet_time_throttled 1' in quiet.metrics(full)
+    assert full.throttled and 'shantytown_quiet_time_throttled 1' in quiet.metrics(full)
     # A shader compile still throttles alongside a builds-only hold, and says so.
     shader = quiet.Status((('gaming', gaming.Status('shader')), ('media', media)),
                           (('media', 'no-heavy-builds'),))
@@ -567,15 +567,15 @@ def test_builds_only_hold_does_not_throttle_crew(tmp_path):
 
 
 def test_launch_hold_series_keeps_its_unlabelled_meaning(tmp_path):
-    # Existing rules query `aegis_quiet_time_hold_active == 1`; a builds-only hold
+    # Existing rules query `shantytown_quiet_time_hold_active == 1`; a builds-only hold
     # must not add a series under that name, or those rules fire on a film.
     status = quiet.Status((('gaming', gaming.Status('clear')), ('media', quiet.Observation('manual'))),
                           (('media', 'no-heavy-builds'),))
     lines = [l for l in quiet.metrics(status).splitlines() if not l.startswith('#')]
-    assert [l for l in lines if l.startswith('aegis_quiet_time_hold_active')] == [
-        'aegis_quiet_time_hold_active 0']
-    assert 'aegis_quiet_time_build_hold_active 1' in lines
-    assert 'aegis_quiet_time_detector_active{reason="media"} 1' in lines
+    assert [l for l in lines if l.startswith('shantytown_quiet_time_hold_active')] == [
+        'shantytown_quiet_time_hold_active 0']
+    assert 'shantytown_quiet_time_build_hold_active 1' in lines
+    assert 'shantytown_quiet_time_detector_active{reason="media"} 1' in lines
 
 
 @pytest.mark.parametrize('initial', [False, True])
@@ -592,7 +592,7 @@ def test_failed_media_keeps_last_good_and_bounded_failure_history(tmp_path, monk
         status = quiet.Status((('media', value),), (('media', 'no-heavy-builds'),))
         assert status.builds_held == initial
         assert 'UNKNOWN detectors: media' in status.render()
-        assert 'aegis_quiet_time_probe_ok{reason="media"} 0' in quiet.metrics(status)
+        assert 'shantytown_quiet_time_probe_ok{reason="media"} 0' in quiet.metrics(status)
     assert quiet._read(tmp_path, spec, 1119).held == initial
     assert not quiet._read(tmp_path, spec, 1120).held
     assert not quiet._probe(tmp_path, spec, tmp_path, 1300).held
