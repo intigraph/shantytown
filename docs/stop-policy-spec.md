@@ -146,8 +146,13 @@ that cannot finish. Three rules, all read at the stop:
   shown there once, under "Notices", never as "decide". A ticket dropped at the
   24 hour limit is reported as before.
 
+None of these rules applies to a stop that carries more than a turn end: one
+past the 400k cycle threshold, one whose detail carries a Jev stop intent, or
+one whose sender's pane waits on a question. Each is delivered at once, never
+consumed and never held for the quiet time.
+
 Every read these rules make fails toward a block: an unreadable plate, sender
-card, pool or ledger leaves the stop deliverable, and an error in the whole
+card, pane, pool or ledger leaves the stop deliverable, and an error in the whole
 check makes every stop deliverable.
 
 An idle worker whose lead is UP (a live pane) is that lead's to feed: the

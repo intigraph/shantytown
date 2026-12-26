@@ -893,12 +893,19 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
     # backend. `_liveness` is imported rather than reimplemented on purpose —
     # two copies of this predicate is how rank 4 and the drain drifted apart.
     busy: set = set()
+    # Senders whose pane waits on a question, or could not be read: their stop
+    # is shown at once, never quieted (quiet_stops). Measured: a pane WAITING on
+    # a question was consumed as an idle turn end on a standing item.
+    waiting: set = set()
     for name in {e.frm for e in pending}:
         try:
-            if stop_event._liveness(reg, panes, runtime.shows_ready_ui,
-                                    name) == triage.BUSY:
+            verdict = stop_event._liveness(reg, panes, runtime.shows_ready_ui, name)
+            if verdict == triage.BUSY:
                 busy.add(name)
+            elif verdict == triage.WAITING:
+                waiting.add(name)
         except Exception as e:  # noqa: BLE001 — unreadable pane is not busy
+            waiting.add(name)
             print(f"stop_policy: could not read liveness for {name!r} ({e!r}) "
                   f"— treating as deliverable", file=sys.stderr)
     # Consume before deciding: an ALLOW must not leave obsolete events to
@@ -908,14 +915,14 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
     inp = Inputs(me=me, role=role, pending=pending, busy_senders=busy)
     try:
         standing, inp.quiet, inp.unlabelled = quiet_stops(root, reg, pending, busy,
-                                                          now=now)
+                                                          now=now, waiting=waiting)
     except Exception as exc:  # noqa: BLE001 — unread: every stop stays deliverable
         print(f"stop_policy: turn-end read FAILED ({exc!r}) — every stop is "
               "deliverable", file=sys.stderr)
         standing = set()
     if standing:
-        # Not delivered at all: no job can do the item and nothing else is in
-        # the event. Consumed, not left to pile up one per turn of the lead.
+        # Not delivered at all: no job can do the item and the event carries
+        # nothing else (quiet_stops checked depth, stop intent and pane). Consumed, not left to pile up one per turn of the lead.
         dropped = events.drain(me, lambda e: e.id in standing)
         if dropped:
             print(f"stop_policy: consumed {len(dropped)} turn end(s) on a standing "
@@ -1114,8 +1121,25 @@ def _spawnable_now(root) -> int:
     return max(0, ephemeral_free_slots(root) - queued)
 
 
+def carries_more(e, waiting=()) -> str:
+    """Why event `e` says more than "this agent ended a turn", or "".
+
+    Measured in review: a lead past the cycle threshold, a stop whose Jev
+    intent was "blocked", and a pane waiting on a question were each consumed
+    as an idle turn end on a standing item, so the administrator never saw
+    them. Each is something the administrator must act on, so none is quiet."""
+    if e.context_k is not None and e.context_k >= triage.CYCLE_THRESHOLD_K:
+        return f"past the cycle threshold at {int(e.context_k)}k"
+    if e.detail and "Stop intent (Jev inferred" in e.detail:
+        return "carries a stop intent"
+    if e.frm in waiting:
+        return "its pane waits on a question, or could not be read"
+    return ""
+
+
 def quiet_stops(root, reg, pending, busy=(), *, now=None, plate=None,
-                spawnable=None, shown=None, limit=None) -> tuple[set, dict, dict]:
+                spawnable=None, shown=None, limit=None,
+                waiting=()) -> tuple[set, dict, dict]:
     """(standing, quiet, unlabelled): ordinary stop events that are no reason
     to block, and the ones shown now for an item lacking a repository label.
 
@@ -1136,14 +1160,16 @@ def quiet_stops(root, reg, pending, busy=(), *, now=None, plate=None,
                 repository label in a state not shown yet: delivered, and
                 recorded as shown once the stop blocks (run).
 
-    A risen, governance or notice event is never any of them. Every read that
-    fails keeps the event deliverable: a failed read blocks, never quiets.
-    `plate`, `spawnable`, `shown` (holder -> last shown state) and `limit`
-    are injectable."""
+    A risen, governance or notice event is never any of them, nor one that
+    carries more (carries_more: past the cycle threshold, a stop intent, or a
+    sender in `waiting`, whose pane waits on a question or was unread). Every
+    read that fails keeps the event deliverable: a failed read blocks, never
+    quiets. `plate`, `spawnable`, `shown` (holder -> last shown state) and
+    `limit` are injectable."""
     import time
     ordinary = [e for e in pending
                 if not (is_governance(e.reason) or is_notice(e.reason) or e.rose)
-                and e.frm not in busy]
+                and e.frm not in busy and not carries_more(e, waiting)]
     if not ordinary:
         return set(), {}, {}
     if plate is None:

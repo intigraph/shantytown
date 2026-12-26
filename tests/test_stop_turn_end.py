@@ -44,16 +44,19 @@ class _Reg:
         return Agent(name=name, role=self.roles[name], pane="p-" + name)
 
 
-def _ev(item, *, age_s=60.0, frm="lee", eid="ev-1", reason=None, rose=False):
+def _ev(item, *, age_s=60.0, frm="lee", eid="ev-1", reason=None, rose=False,
+        context_k=None, detail=None):
     return StopEvent(id=eid, to="boss", frm=frm, reason=reason, rose=rose,
                      ts=NOW - age_s, item=item.id if item else None,
-                     item_status=item.status if item else None)
+                     item_status=item.status if item else None,
+                     context_k=context_k, detail=detail)
 
 
-def _quiet(events, held, *, free=0, roles=None, shown=None, limit=15.0):
+def _quiet(events, held, *, free=0, roles=None, shown=None, limit=15.0, waiting=()):
     return sp.quiet_stops(None, _Reg(roles or {"lee": "lead"}), events, now=NOW,
                           plate=lambda who: held, spawnable=lambda: free,
-                          shown=shown or (lambda who: None), limit=limit)[:2]
+                          shown=shown or (lambda who: None), limit=limit,
+                          waiting=waiting)[:2]
 
 
 # --- which items no job can do ------------------------------------------------
@@ -396,3 +399,68 @@ def test_an_unreadable_pool_in_quiet_stops_delivers(tmp_path):
                                  plate=lambda who: REPO_ITEM, spawnable=spawnable,
                                  shown=lambda who: None, limit=15.0)
     assert quiet == {}
+
+
+# --- an event that carries more than a turn end is never quiet --------------------
+
+BLOCKED_INTENT = ("Stop intent (Jev inferred, as of stop): blocked; lead: resolve "
+                  "the named blocker")
+
+
+@pytest.mark.parametrize("held", [STANDING, REPO_ITEM])
+@pytest.mark.parametrize("carry", [
+    {"context_k": 450.0},                 # past the 400k cycle threshold
+    {"detail": BLOCKED_INTENT},           # Jev says the author is blocked
+])
+def test_a_stop_that_carries_more_is_delivered_not_consumed_or_held(held, carry):
+    """Measured in review: both were consumed on a standing item, for good."""
+    standing, quiet = _quiet([_ev(held, **carry)], held)
+    assert standing == set() and quiet == {}
+    # The control: the same stop without what it carries is consumed or held.
+    assert _quiet([_ev(held)], held) != (set(), {})
+    # Under the threshold it is still an ordinary turn end.
+    assert _quiet([_ev(held, context_k=399.0)], held) != (set(), {})
+
+
+@pytest.mark.parametrize("held", [STANDING, REPO_ITEM])
+def test_a_stop_whose_pane_waits_on_a_question_is_delivered_at_once(held):
+    standing, quiet = _quiet([_ev(held)], held, waiting={"lee"})
+    assert standing == set() and quiet == {}
+    assert _quiet([_ev(held)], held, waiting={"other"}) != (set(), {})
+
+
+def test_an_unlabelled_item_already_shown_is_delivered_when_the_stop_carries_more():
+    unlabelled = WorkItem("u-1", "tidy", "in_progress", "lee", labels=("lane:ops",))
+    shown = lambda who: "u-1|in_progress"   # noqa: E731
+    assert _quiet([_ev(unlabelled)], unlabelled, shown=shown)[1]
+    assert _quiet([_ev(unlabelled, context_k=450.0)], unlabelled, shown=shown)[1] == {}
+
+
+def _gather_verdict(tmp_path, monkeypatch, verdict):
+    events = FilesEvents(tmp_path / "events")
+    events.persist(to="boss", frm="lee", reason=None, rose=False,
+                   item=STANDING.id, item_status=STANDING.status)
+
+    def liveness(reg, panes, ready, name, *a, **k):
+        if verdict == "raise" and name == "lee":
+            raise RuntimeError("pane unreadable")
+        return verdict if name == "lee" else "idle"
+    monkeypatch.setattr(se, "_liveness", liveness)
+    monkeypatch.setattr(se, "_plate_reader", lambda *a, **k: lambda who: STANDING)
+    monkeypatch.setattr(sp, "ephemeral_free_slots", lambda root: 0)
+    reg = _Reg({"boss": "administrator", "lee": "lead"})
+    reg.all = lambda: None
+    inp = sp.gather(tmp_path, "boss", reg=reg, panes=object(), runtime=_Runtime(),
+                    events=events)
+    return inp, events
+
+
+@pytest.mark.parametrize("verdict", ["waiting", "raise"])
+def test_a_standing_stop_from_a_waiting_or_unread_pane_blocks_and_is_kept(
+        tmp_path, monkeypatch, verdict):
+    inp, events = _gather_verdict(tmp_path, monkeypatch, verdict)
+    assert len(inp.pending) == 1 and len(events.pending("boss")) == 1
+    assert sp.decide(inp).block
+    # The control: an idle pane on the same standing item is consumed.
+    idle, kept = _gather_verdict(tmp_path / "idle", monkeypatch, "idle")
+    assert idle.pending == [] and kept.pending("boss") == []
