@@ -59,6 +59,42 @@ def emit(harness: str) -> str:
 # A forbidden prefix rule as st writes it. Only rules that forbid count: an
 # allow rule with the same pattern is the opposite of a deny.
 _CODEX_RULE = re.compile(r'prefix_rule\(pattern=(\[[^\]]*\]),\s*decision="forbidden"')
+_STRING_OPEN = re.compile(r"""[rRbB]{0,2}('{3}|"{3}|'|")""")
+
+
+def _codex_code(text: str) -> tuple[str, list]:
+    """The rules file with every # comment blanked out, and the spans of its
+    string literals. Matched as raw text, a staged copy with each forbid
+    commented out read as all present, so the check said OK with no deny in
+    force; text inside a string literal is no rule either."""
+    out, strings, i, n = [], [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "#":
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            out.append(" " * (end - i))
+            i = end
+            continue
+        m = _STRING_OPEN.match(text, i) if c in "'\"rRbB" else None
+        if m and (c in "'\"" or not (i and (text[i - 1].isalnum() or text[i - 1] == "_"))):
+            quote, j = m.group(1), m.end()
+            while j < n and not text.startswith(quote, j):
+                if text[j] == "\\":
+                    j += 1
+                elif len(quote) == 1 and text[j] == "\n":
+                    raise ValueError(f"unterminated string at offset {i}")
+                j += 1
+            if j >= n:
+                raise ValueError(f"unterminated string at offset {i}")
+            j += len(quote)
+            strings.append((i, j))
+            out.append(text[i:j])
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out), strings
 
 
 def _present(harness: str, text: str) -> list:
@@ -69,7 +105,9 @@ def _present(harness: str, text: str) -> list:
         if not isinstance(deny, list):
             raise ValueError("no permissions.deny list")
         return [d for d in deny if isinstance(d, str)]
-    return [json.loads(m.group(1)) for m in _CODEX_RULE.finditer(text)]
+    code, strings = _codex_code(text)
+    return [json.loads(m.group(1)) for m in _CODEX_RULE.finditer(code)
+            if not any(start < m.start() < end for start, end in strings)]
 
 
 def check(harness: str, path) -> tuple[str, list]:

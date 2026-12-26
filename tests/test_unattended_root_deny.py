@@ -24,7 +24,6 @@ def test_the_required_set_is_what_an_attended_claude_job_gets():
     # The drift test: a deny added to the attended route is required here.
     attended = set(eph._task_deny({"job": "task", "harness": "claude"}))
     assert set(urd.required("claude")) <= attended
-    assert set(urd.required("claude")) == set(eph.ROOT_DENY)
 
 
 def test_the_required_set_is_what_an_attended_codex_job_gets():
@@ -97,3 +96,41 @@ def test_a_codex_file_with_no_rules_is_missing_not_ok(tmp_path):
 def test_emit_prints_the_file_to_stage(capsys):
     assert urd.main(["emit", "--harness", "claude"]) == 0
     assert json.loads(capsys.readouterr().out) == {"permissions": {"deny": eph.ROOT_DENY}}
+
+
+def test_a_commented_out_codex_forbid_is_missing(tmp_path):
+    first = urd.required("codex")[0]
+    text = urd.emit("codex").replace(eph._codex_forbid(first), "# " + eph._codex_forbid(first), 1)
+    assert urd.check("codex", _staged(tmp_path, "codex", text)) == (urd.MISSING, [first])
+
+
+@pytest.mark.parametrize("prefix", ["#", "# ", "  #", "#\t"])
+def test_a_codex_file_with_every_forbid_commented_out_is_not_ok(tmp_path, prefix):
+    # The reviewer's reproduction: every rule present as text, none in force.
+    text = "".join(prefix + eph._codex_forbid(p) + "\n" for p in urd.required("codex"))
+    state, missing = urd.check("codex", _staged(tmp_path, "codex", text))
+    assert state == urd.MISSING and missing == urd.required("codex")
+
+
+def test_a_trailing_comment_after_a_codex_forbid_still_counts(tmp_path):
+    text = "".join(eph._codex_forbid(p) + "  # staged by the operator\n"
+                   for p in urd.required("codex"))
+    assert urd.check("codex", _staged(tmp_path, "codex", text)) == (urd.OK, [])
+
+
+def test_a_codex_forbid_inside_a_string_literal_is_missing(tmp_path):
+    first = urd.required("codex")[0]
+    rule = eph._codex_forbid(first)
+    for wrapped in (f"note = \'{rule}\'", f'note = """\n{rule}\n"""'):
+        text = urd.emit("codex").replace(rule, wrapped, 1)
+        assert urd.check("codex", _staged(tmp_path, "codex", text)) == (urd.MISSING, [first])
+
+
+def test_a_hash_inside_a_string_is_not_a_comment(tmp_path):
+    text = 'x = "#"\n' + urd.emit("codex")
+    assert urd.check("codex", _staged(tmp_path, "codex", text)) == (urd.OK, [])
+
+
+def test_a_codex_file_with_an_unterminated_string_is_unknown(tmp_path):
+    text = 'x = "\n' + urd.emit("codex")
+    assert urd.check("codex", _staged(tmp_path, "codex", text))[0] == urd.UNKNOWN

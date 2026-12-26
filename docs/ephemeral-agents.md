@@ -96,7 +96,8 @@ in the harness itself, not in the brief:
   --harness claude|codex PATH` checks a staged copy. It answers OK (exit 0)
   when every deny is there, MISSING (exit 1) with each absent one named, or
   UNKNOWN (exit 2) when the file cannot be read or parsed. An unreadable copy
-  is never OK. Run it as the job UID or as root: run as the controller, it
+  is never OK. In a Codex rules file, a rule behind a `#` comment or inside a
+  string literal is not in force, so it does not count as present. Run it as the job UID or as root: run as the controller, it
   answers UNKNOWN, because the file is private to the job UID. Both commands
   read the same lists that attended jobs get, so a deny added for attended
   jobs is required for unattended ones too, and a test fails if the two lists
