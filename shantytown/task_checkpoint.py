@@ -531,7 +531,7 @@ def finalize(rec, receipt, title, body, *, api):
         elif composed is not None:
             body, body_kept = composed, f'kept; summary added under {SUMMARY_HEADING!r}'
     elif 'body' not in info or (current or '').strip().replace('\r\n', '\n') not in (
-            '', WIP_BODY, WIP_BODY + '\n\nBead: ' + rec['item']):
+            '', 'Bead: ' + rec['item'], WIP_BODY, WIP_BODY + '\n\nBead: ' + rec['item']):
         # A repair has no local marker for the author's description. Omit the
         # field entirely so a concurrent edit cannot be rolled back either.
         body_kept = 'existing description preserved'

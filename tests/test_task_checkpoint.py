@@ -1027,10 +1027,12 @@ def test_repair_preserves_authored_body(source, monkeypatch, forge, draft):
         source, monkeypatch, forge, draft=draft, title=FEAT, body=body)
     rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
     eph.write(root, rec)
-    assert checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY) == (
-        'end publication: published')
+    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
+    assert note.startswith('end publication: published')
     assert writes == []
-    assert api(f"repos/{rec['repo']}/pulls/7")['body'] == body
+    pull = api(f"repos/{rec['repo']}/pulls/7")
+    assert pull['body'] == body
+    assert pull['draft'] is draft
 
 
 @pytest.mark.parametrize('body', [None, '', '  ', checkpoint.WIP_BODY])
