@@ -465,7 +465,7 @@ def test_a_process_that_survives_is_reported_and_not_called_stopped(monkeypatch)
     rec = _fake_scope(monkeypatch, [4242])
     monkeypatch.setattr(job_scope, "started", lambda pid: "1")
     monkeypatch.setattr(job_scope, "_describe", lambda pid: "sleep")
-    monkeypatch.setattr(job_scope, "_signal", lambda pid, path, sig: False)
+    monkeypatch.setattr(job_scope, "_signal", lambda pid, path, sig, start: False)
     receipt = job_scope.stop_left_over(rec)
     assert receipt["left_count"] == 1
     assert (receipt["result"], receipt["left"], receipt["count"]) == ("still running", [4242], 0)
@@ -702,7 +702,7 @@ def test_kill_requires_ten_seconds_after_term(monkeypatch):
                                                          sleep=clock.sleep))
     sent = []
 
-    def send(pid, path, sig):
+    def send(pid, path, sig, start):
         sent.append((sig, clock.now))
         return True
 
@@ -710,3 +710,27 @@ def test_kill_requires_ten_seconds_after_term(monkeypatch):
     job_scope.stop_left_over(rec)
     assert [sig for sig, _ in sent] == [signal.SIGTERM, signal.SIGKILL]
     assert sent[1][1] - sent[0][1] >= 10
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+def test_reused_pid_in_same_scope_does_not_inherit_kill(monkeypatch):
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: _path(GOOD))
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda *args: pytest.fail("signalled"))
+    assert not job_scope._signal(os.getpid(), _path(GOOD), signal.SIGKILL, "old")
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+def test_active_report_excluded_from_scope(tmp_path, held, monkeypatch):
+    rec, process = held
+    rec.update(process_scope={"scope": GOOD, "cgroup": _path(GOOD)})
+    monkeypatch.setattr(job_scope, "_left", lambda path: [process.pid])
+    # The fixture is also our child. Exercise report protection on its own.
+    protected = job_scope._protected
+    monkeypatch.setattr(job_scope, "_protected",
+                        lambda pid, spared: protected(pid, spared - {os.getpid()}))
+    monkeypatch.setattr(job_scope, "_signal", lambda *args: pytest.fail("signalled reporter"))
+    eph._stop_left_over(tmp_path, rec["name"], rec)
+    after = eph.read(tmp_path, rec["name"])
+    assert after["result"] == rec["result"]
+    assert after["scope_stops"][0]["reporter"]["pid"] == process.pid
+    assert process.poll() is None

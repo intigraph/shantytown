@@ -131,10 +131,10 @@ def _candidates(path, unknown):
     return matches
 
 
-def _wait_empty(look, seconds: float) -> list[int]:
+def _wait_empty(look, seconds: float, interval: float) -> list[int]:
     deadline = time.monotonic() + seconds
     while (left := look()) and time.monotonic() < deadline:
-        time.sleep(POLL_S)
+        time.sleep(interval)
     return left
 
 
@@ -146,14 +146,19 @@ def _describe(pid: int) -> str:
         return "?"
 
 
-def _signal(pid: int, path: str | tuple[bytes, bytes], sig: int) -> bool:
+def _signal(pid: int, path: str | tuple[bytes, bytes], sig: int, start: str) -> bool:
     """Signal `pid` only while it is in the scope. The pidfd pins the process
     before the check, so a pid reused in between cannot receive the signal."""
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise OSError("pidfd signalling unavailable")
     try:
         fd = os.pidfd_open(pid)
     except ProcessLookupError:
         return False
     try:
+        # A replacement in the very same scope has not had its TERM grace.
+        if started(pid) != start:
+            return False
         if isinstance(path, str):
             current = panemem._cgroup_path_of_pid(pid)
             if current is None:
@@ -171,7 +176,7 @@ def _signal(pid: int, path: str | tuple[bytes, bytes], sig: int) -> bool:
 
 
 def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
-    """TERM, then KILL, what is left in an ended job's recorded scope -> receipt.
+    """TERM, then KILL, verified leftovers of an ended job and return a receipt.
 
     Only a job that is being torn down with a stored result has ended. Anything
     else may still be running, or be about to be launched again: not touched.
@@ -203,6 +208,9 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
     unknown: set[int] = set()
     term: dict[int, tuple[str, float]] = {}
 
+    # Checking every same-user environment costs more than reading one cgroup.
+    interval = POLL_S if isinstance(path, str) else 0.5
+
     def look():
         protected = {os.getpid()}
         if (who := reporter()) is not None:
@@ -224,7 +232,7 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
 
     left = []
     try:
-        left = _wait_empty(look, SETTLE_S)
+        left = _wait_empty(look, SETTLE_S, interval)
         deadline = time.monotonic() + TERM_WAIT_S + KILL_WAIT_S
         # A late fork gets its own grace period. If the bounded sweep expires
         # first, record the survivor instead of sending an early KILL.
@@ -242,13 +250,13 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
                         continue
                     sig = signal.SIGKILL
                 try:
-                    if _signal(pid, path, sig):
+                    if _signal(pid, path, sig, start):
                         seen[pid] = {"pid": pid, "command": command, "signal": sig.name}
                         if sig == signal.SIGTERM:
                             term[pid] = (start, time.monotonic() + TERM_WAIT_S)
                 except (OSError, ValueError):
                     unknown.add(pid)
-            time.sleep(POLL_S)
+            time.sleep(interval)
             left = look()
     except (OSError, ValueError) as error:
         receipt.update(result="unknown", reason=(
