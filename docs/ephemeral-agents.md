@@ -582,10 +582,20 @@ A completed member needs a new commit. A `blocked` or `failed` member
 skips its dependents. After recording evidence the controller reports the
 counts, measured tokens against the window, plan budget, next estimate fit
 and ranking. Follow its instruction. The haul yields between members only
-when releasing its slot lets a higher-ranked READY item start. Both the
-pool total and harness limits count queued tickets as reservations. If the
-item can start now, the report says `free slot`. Unreadable counts or
-ranking print `UNKNOWN`. In either case continue if context allows.
+when releasing its slot lets higher-ranked work start:
+
+- Queued tickets decide first, by the drain's own routing: the current pool
+  size, the harness and job limits, and slots that a running launch has
+  claimed. The haul yields when a ticket with a strictly higher priority than
+  the next member starts only without this haul. A ticket of equal or lower
+  priority never ends a haul.
+- When no ticket decides, a higher-ranked READY item without a ticket can.
+  For such an item, queued tickets count as reserved slots.
+
+If the higher-ranked work can start now, the report says `free slot`. While the
+pool is paused or draining, or a host limit (load, memory, disk) stops launches,
+the report says `held` with the reason. Unreadable counts, items or ranking
+print `UNKNOWN`. In each of these cases continue if context allows.
 
 A `yield` ends the job with the result `yielded`, which only the controller
 can record. It is neither a failure nor a block. It starts no recruitment
