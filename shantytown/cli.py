@@ -6500,6 +6500,10 @@ def _spawn_result_evidence(a):
         if not getattr(tracker, '_supports_closed_children', False):
             raise RuntimeError('tracker cannot create closed evidence children')
         exact(tracker, rec['item'])
+        # The files adapter has no command-line actor flag.
+        fields = {}
+        if (rec.get('board_binding') or rec.get('binding_member')) and isinstance(tracker, FilesTracker):
+            fields['created_by'] = rec['name']
         # The generic read bound is too short for a loaded create; widen it
         # for this one write only.
         bound = getattr(tracker, 'timeout', None)
@@ -6509,7 +6513,7 @@ def _spawn_result_evidence(a):
             with _declared_actor(tracker, rec['name']):
                 child = tracker.create(f"Ephemeral run result: {rec['name']}",
                                        parent=rec['item'], description=body, status='closed',
-                                       close_reason='Completed run evidence')
+                                       close_reason='Completed run evidence', **fields)
         finally:
             if isinstance(bound, (int, float)):
                 tracker.timeout = bound

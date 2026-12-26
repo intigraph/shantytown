@@ -873,6 +873,19 @@ keep the original branch owner's item, even when the repair has a different
 item. The controller refuses unsafe records, including group-writable legacy
 files. It does not backfill historical bindings.
 
+Set `[ephemeral] board_binding = true` to share verified final GitHub
+publications with merge workers on other hosts. This defaults to `false`.
+The publisher's closed result child gets two lines in its otherwise empty
+notes, a search key such as `binding-v1 github:owner/repo#245;` followed by
+the same document as the local file in compact JSON. A bound haul uses one
+existing result child of its first completed item. The controller checks the creator and
+revision before updating notes. Failed writes appear in `st agent spawn --list`
+and retry on the normal tick. Turning the switch off also stops pending retries.
+Existing different notes are never replaced. After an interrupted checkpoint,
+the controller recovers the pending document only if the local file still
+matches it. If sharing was off when the first completed haul member reported,
+the controller records the missing receipt and skips sharing for that haul.
+
 To link additional items, set a private controller table before the DONE report.
 Each quoted key combines the repository and original item. The ordered list
 may contain up to four other distinct item IDs. The setting applies to every
