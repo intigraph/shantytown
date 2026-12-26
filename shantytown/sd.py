@@ -369,9 +369,12 @@ class SdTracker(BrTracker):
         write. Not update(): its capacity notice reads the owner's whole plate,
         and giving an item back to its owner assigns no new work.
         """
-        if type(revision) is not int or revision < 1 or set(fields) - {'status', 'assignee', 'external_ref'}:
+        if type(revision) is not int or revision < 1 or set(fields) - {
+                'status', 'assignee', 'external_ref', 'add_labels', 'remove_labels'}:
             raise ValueError('job status write requires an exact revision and known fields')
         guard = []
+        labels = [f'--{verb}-label={label}' for verb in ('add', 'remove')
+                  for label in fields.pop(verb + '_labels', ())]
         if fields.get('status') == 'closed':
             from .crew_velocity import valid_children
             if not comment or not valid_children(item_id, closed_children):
@@ -382,7 +385,7 @@ class SdTracker(BrTracker):
         result = self._bd_for(
             item_id, 'update', item_id,
             *(f"--{key.replace('_', '-')}={value}" for key, value in fields.items()),
-            f'--if-revision={revision}', *guard,
+            *labels, f'--if-revision={revision}', *guard,
             *(['--transition-comment=' + comment] if comment else []), '--json')
         if result.returncode == 4:
             from .br import UpdateConflict

@@ -1059,7 +1059,24 @@ read, nothing changes, and `--list` shows it as `UNKNOWN` until a retry can read
 
 An item that was in review before the job is still in review after unfinished work,
 and the merge of its earlier pull request can still close it. Move it by hand if
-that merge no longer completes it.
+that merge no longer completes it, or set `part_label`.
+
+**A label keeps unfinished work open.** What closes an item on a merge reads its
+labels, not its comments. First configure the merge consumer to keep items with a
+dedicated label such as `work-left` open, then set `[ephemeral] part_label` to that
+label. Do not set or remove this label by hand — use your own label to keep an
+item open. With the default empty value or an unreadable configuration, st
+settles the item without changing labels.
+
+- `--item-outcome part` adds the label, in the same write as the status and the
+  comment. An ending without the word `part` adds none: no statement, `blocked`
+  without a statement, or a job that died.
+- A later job removes the label only when st accepts its `completes` or
+  `waits-for-merge` statement. The label stays if the job only pushed a branch
+  without a pull request, the item has an open child, or a separate hold applies.
+- A refused write leaves label, status and comment as they were. It stays in
+  `--list` and is retried, like every write below.
+- After a change of `part_label`, st no longer takes off the label with the old name.
 
 st checks the statement against its own ledger. `completes` with a known pull
 request becomes `waits-for-merge`, unless the verdict is `merged`.
@@ -1071,9 +1088,9 @@ anything is written, so the job can report again.
 **A pushed branch is not merged work.** st decides by what the job published, not
 by `--no-pr` and not by the statement, so such an item stays open. Whoever opens
 the pull request puts its address on the item with
-`sd update ITEM --status in_review --external-ref URL`. The merge consumer then
-closes the item when that pull request lands, or a person closes it. st does not
-look for the head in the default branch, because a squash merge never contains it.
+`sd update ITEM --status in_review --external-ref URL`. The merge consumer can close
+the item when that pull request lands if no label or other hold prevents closure.
+st does not look for the head in the default branch, because a squash merge never contains it.
 Until then a second task job on the item is refused: see
 [Already-landed items](#already-landed-items).
 
@@ -2946,6 +2963,7 @@ queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, 
 priority_slots = 0          # the last N of max_agents take only P0 jobs; must be below max_agents; 0 = off
 stranded_grace_minutes = 30 # an ended start ticket nothing replaced is STRANDED only after this long; 0 = at once
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
+part_label = ""             # label for an item whose job ended with `part`, so a merge leaves it open; "" = off
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
                             # rollback: disk_floor_gb = 0, then `st agent spawn --pool resume`
 disk_path = ""              # absolute path to watch; "" = worktree storage root, else the st root
