@@ -1,7 +1,10 @@
 """Two-tree review evidence from controller-bound commit objects."""
 import os
 from pathlib import Path
+import re
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -9,6 +12,40 @@ from . import ephemeral as eph, forge_lifecycle, pr_events, pr_preflight
 from .job_reads import bounded_output
 
 LIMIT = pr_preflight.DIFF_LIMIT
+FETCH_LIMIT = 64 * 1024 * 1024
+
+
+def escape_controls(text):
+    return re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]',
+                  lambda m: f'\\x{ord(m[0]):02x}', text)
+
+
+def fetch(directory, env, deadline, remote, missing):
+    # Set the inherited limit before Git can start helpers, without running
+    # Python in preexec_fn in a potentially threaded controller. Keep even
+    # small transfers packed so loose objects cannot each use the allowance.
+    setup = (
+        'import os, resource, signal, sys\n'
+        'size = int(sys.argv[1])\n'
+        'resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))\n'
+        'signal.signal(signal.SIGXFSZ, signal.SIG_DFL)\n'
+        'os.execvp("git", sys.argv[2:])'
+    )
+    argv = [sys.executable, '-I', '-S', '-c', setup, str(FETCH_LIMIT),
+            'git', '-c', 'core.hooksPath=/dev/null', '-c', 'fetch.unpackLimit=1',
+            'fetch', '--quiet', '--no-tags', '--no-recurse-submodules',
+            '--no-auto-maintenance', '--', remote, *missing]
+    with subprocess.Popen(argv, cwd=directory, env=env, start_new_session=True,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+        try:
+            if child.wait(timeout=deadline - time.monotonic()):
+                raise eph.Refused('PR delta fetch failed; response UNKNOWN')
+        finally:
+            if child.returncode != 0:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 def earlier_heads(rec, root):
@@ -87,12 +124,14 @@ def render(rec, directory, old, new, main, known_old):
     proven = [new, main] + ([old] if known_old else [])
     missing = [sha for sha in proven if git('cat-file', '-e', sha, allow_failure=True) is None]
     if missing:
-        git('fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--', remote, *missing)
+        fetch(directory, env, deadline, remote, missing)
     if (git('cat-file', '-t', old, allow_failure=True) != 'commit\n'
             or not known_old and git('merge-base', '--is-ancestor', old, new, allow_failure=True) is None):
         raise eph.Refused('OLD is not an ancestor or earlier head of this PR')
 
     common = git('merge-base', '--all', main, new).splitlines()
+    if new in common:
+        raise eph.Refused('NEW is already in main; response UNKNOWN')
     options = ('--no-ext-diff', '--no-textconv', '--no-color')
     parts = [
         ('Files', git('diff', *options, '--name-status', old, new, '--')),
@@ -101,7 +140,7 @@ def render(rec, directory, old, new, main, known_old):
                                   '--format=%H %s', new, '^' + old, '^' + main, '--')),
         ('Patch', git('diff', *options, old, new, '--')),
     ]
-    result = f'{old}..{new}\n' + ''.join(f'\n## {title}\n{text}' for title, text in parts)
+    result = f'{old}..{new}\n' + ''.join(f'\n## {title}\n{escape_controls(text)}' for title, text in parts)
     if len(result.encode()) > LIMIT:
         raise eph.Refused('forge diff exceeds read bound; response UNKNOWN')
     return result

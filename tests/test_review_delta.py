@@ -91,10 +91,11 @@ def test_oversized_delta_refused(review, monkeypatch):
         delta(review, review[2], review[3])
 
 
-def test_hold_is_explained_without_hiding_failure(review):
+@pytest.mark.parametrize('test_state', ['success', 'failure'])
+def test_hold_is_explained_without_hiding_failure(review, test_state):
     rec, info, _, new, _ = review
     info['labels'] = [dict(name='hold')]
-    checks = [('hold-gate', 'failure'), ('test', 'success')]
+    checks = [('hold-gate', 'failure'), ('test', test_state)]
 
     def request(path):
         if path.endswith('/pulls/7'):
@@ -111,7 +112,12 @@ def test_hold_is_explained_without_hiding_failure(review):
         return json.loads(job_reads.read(rec, 'pr-status', request=request, counted=counted))
 
     result = status()
-    assert 'prevent merging' in result['hold_gate_note'] and 'failure' in str(result)
+    assert 'prevent merging' in result['hold_gate_note']
+    if rec['forge'] == 'forgejo':
+        actual = [(row['context'], row['status']) for row in result['statuses']]
+    else:
+        actual = [(row['name'], row['conclusion']) for row in result['check_runs']]
+    assert sorted(actual) == sorted(checks)
     prompt = eph.prompt(rec)
     assert 'repaired pull request, use st agent spawn --read pr-delta' in prompt
     assert 'checks still running are no reason for BLOCKED' in prompt
@@ -156,3 +162,52 @@ def test_cli_preserves_only_verified_pin(review, tmp_path, monkeypatch):
     assert eph.read(root, rec['name'])['observed_pr_head'] == new
     info['head']['sha'] = old
     assert _st(root, '--read', 'pr-delta', '--read-id', old + '..' + new) == cli.OK
+
+
+@pytest.mark.parametrize('over_limit', [False, True])
+def test_missing_objects_fetch(review, tmp_path, monkeypatch, over_limit):
+    rec, _, old, new, _ = review
+    del rec['worktree_of']
+    # Route the controller's normal remote to a real local upload-pack.
+    host = 'github.com' if rec['forge'] == 'github' else 'forge.example'
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    (home / '.gitconfig').write_text(
+        f'[url "{tmp_path.as_uri()}"]\n    insteadOf = https://{host}/owner/repo.git\n')
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    monkeypatch.setattr(review_delta.tempfile, 'tempdir', str(scratch))
+    if over_limit:
+        monkeypatch.setattr(review_delta, 'FETCH_LIMIT', 256)
+        with pytest.raises(eph.Refused, match='fetch failed.*UNKNOWN'):
+            delta(review, old, new)
+    else:
+        assert '+repair' in delta(review, old, new)
+    assert not list(scratch.iterdir())
+
+
+@pytest.mark.parametrize('section', ['Files', 'Incoming main commits', 'Merge resolutions', 'Patch'])
+def test_controls_escaped_in_each_section(review, monkeypatch, section):
+    original = review_delta.bounded_output
+
+    def with_controls(argv, *args, **kwargs):
+        code, data, diagnostic = original(argv, *args, **kwargs)
+        if argv[3] in ('diff', 'log'):
+            data += b'M\tfile\x1b[2J\r\x7f\xc2\x9b\n'
+        return code, data, diagnostic
+
+    monkeypatch.setattr(review_delta, 'bounded_output', with_controls)
+    output = delta(review, review[2], review[3])
+    part = output.split(f'## {section}\n')[1].split('\n## ')[0]
+    assert 'M\tfile' + r'\x1b[2J\x0d\x7f\x9b' + '\n' in part
+
+
+def test_main_advanced_past_new(review, tmp_path):
+    _, info, old, new, _ = review
+    subprocess.run(['git', 'switch', 'main'], cwd=tmp_path, check=True)
+    subprocess.run(['git', 'merge', '--no-ff', '-m', 'land', new], cwd=tmp_path, check=True)
+    info['base']['sha'] = subprocess.check_output(
+        ['git', 'rev-parse', 'main'], cwd=tmp_path, text=True).strip()
+    with pytest.raises(eph.Refused, match='NEW is already in main.*UNKNOWN'):
+        delta(review, old, new)

@@ -1211,6 +1211,10 @@ commit IDs. The controller returns a file list, incoming main commits, merge
 resolutions and the full two-tree patch within the 4 MiB diff limit. NEW must
 be the current pinned head or a head verified by an earlier review of this PR.
 OLD must be its ancestor or an earlier verified head, even after a force push.
+If main already contains NEW, the comparison returns UNKNOWN because the
+current history cannot distinguish incoming commits from repairs. The controller
+escapes control characters except tabs and newlines and limits missing-object
+fetches to 64 MiB per file within the 60-second comparison deadline.
 Run `st agent spawn --read pr-status` on each review to record the pinned head
 for later comparisons. A red `hold-gate` while the PR carries `hold` and
 checks still running do not by themselves block a review verdict. Merge
