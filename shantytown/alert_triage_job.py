@@ -47,7 +47,7 @@ Record: exact fingerprint kind/value, onset, alertname/service/host, evidence
 source UTC and bounded coverage, observed cause vs INFERRED vs UNKNOWN, named
 keeper/owner (UNKNOWN if not established), and remaining owner action/gate.
 """ + _REPORT_RULE + """
-Use `st agent spawn --report --verdict done --summary-file -`
+{report_command}
 (choose --verdict blocked when unresolved). It writes the ORIGINAL item and reports to the
 administrator; do not also post a comment or create a repair item. Then EXIT.
 Triage done is not repair or alert-clear acceptance. Preserve refused intents.
@@ -91,13 +91,16 @@ def alert_input(value):
     return value
 
 
+def alert_contract(harness):
+    command = ("Write the summary to report.txt and run ONE plain command: "
+               "`st agent spawn --report --verdict done --summary-file report.txt`"
+               if harness == "codex" else "Use `st agent spawn --report --verdict done --summary-file -`")
+    return CONTRACT.format(report_command=command)
+
+
 def frozen_prompt(alert, harness=None):
     alert_input(alert)
-    contract = CONTRACT
-    if harness == "codex":
-        contract = contract.replace("Use `st agent spawn --report --verdict done --summary-file -`",
-            "Write the summary to report.txt and run ONE plain command: "
-            "`st agent spawn --report --verdict done --summary-file report.txt`")
+    contract = alert_contract(harness)
     return (contract + "\nRead the alert runbook and measure the condition. "
             "Report the measurements with the cause.\nFROZEN ALERT INPUT:\n"
             + encoded(alert).decode())
@@ -141,7 +144,7 @@ def compile_bindings(identity, launch, source):
         raise IdentityError('invalid frozen triage request') from error
     bindings = {principal: extra}
     proof = {'version': 1, 'definition_sha256': digest(encoded({
-        'catalog': CATALOG_ENTRY, 'contract': CONTRACT})),
+        'catalog': CATALOG_ENTRY, 'contract': alert_contract(launch['harness'])})),
         'input_sha256': digest(encoded(alert)), 'prompt_sha256': digest(prompt.encode()),
         'bindings_sha256': digest(encoded(bindings)), 'runtime_admitted': False}
     return bindings, proof

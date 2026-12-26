@@ -30,6 +30,12 @@ def inputs():
     return identity, launch, alert
 
 
+def test_codex_alert_report_is_a_plain_file_command(inputs):
+    prompt = job.frozen_prompt(inputs[2], "codex")
+    assert "st agent spawn --report --verdict done --summary-file report.txt" in prompt
+    assert "--summary-file -" not in prompt
+
+
 def test_compiler_is_deterministic_and_does_not_mutate_or_execute(inputs, monkeypatch):
     before = deepcopy(inputs)
     def forbidden(*args, **kwargs):

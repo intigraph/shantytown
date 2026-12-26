@@ -24,7 +24,7 @@ def _literals(code):
 # Where st's fixed wording lives. tests/test_launch_prompt.py walks from the
 # prompt builder and fails when a text it uses is missing from these two lists.
 CONSTANTS = (
-    "ephemeral._COMMON", "ephemeral._BOUND_COMMON", "ephemeral._STACK_BOUNDARY_REVIEW",
+    "ephemeral._REPORT_RULE", "ephemeral._COMMON", "ephemeral._BOUND_COMMON", "ephemeral._STACK_BOUNDARY_REVIEW",
     "ephemeral._BUILD_HOLD", "ephemeral._TASK_VALIDATION", "ephemeral._JOBS", "ephemeral._PR_TRIAGE",
     "ephemeral._PROTECTED_TRIAGE", "ephemeral._SLIM_TASK", "ephemeral._SLIM_REPORT",
     "ephemeral.TEST_DEPS_LINE", "ephemeral.WORKER_READ_GUIDANCE", "ephemeral.VERDICTS",
@@ -35,11 +35,12 @@ CONSTANTS = (
 )
 WRITERS = (
     "cli._spawn_prompt_text", "cli._spawn_main_red_prompt", "ephemeral.prompt",
+    "ephemeral.report_args", "ephemeral.report_instruction", "ephemeral.report_file",
     "ephemeral.task_pr_metadata", "ephemeral._bounds_prompt", "ephemeral._item_block",
     "ephemeral._boundary_read", "ephemeral._directive_read",
     "ephemeral.validation_command", "read_only_job.job_text",
     "ephemeral.landing_guidance", "read_only_job.brief_block", "pr_events.thread_prompt", "pr_events.queue_failure_prompt",
-    "alert_triage_job.frozen_prompt", "mini_dispatch.proposal_instructions",
+    "alert_triage_job.alert_contract", "alert_triage_job.frozen_prompt", "mini_dispatch.proposal_instructions",
     "bound_haul.instructions", "bound_haul.brief", "review_scope.prompt", "job_context.render",
     "job_context.render_comments", "job_context.render_lead_comments", "job_context.render_haul_checkpoint",
     "stale_draft.prompt_addendum", "grants.briefing", "job_item_status.instructions",
