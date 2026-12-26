@@ -598,3 +598,136 @@ def test_a_second_report_over_a_malformed_entry_does_not_raise(tmp_path):
     rec = _job(tmp_path, review_comment="queued")
     _url, note = cli._spawn_queue_review_comment(tmp_path, rec["name"], "approve", HEAD, "1.")
     assert "already handed" in note
+
+
+# --- the body is built without the ledger lock --------------------------------
+
+def _while_rendering(monkeypatch, act):
+    """Run `act` once at the point where the body is redacted. The redaction
+    reads the tracker, which can take minutes when the tracker is slow."""
+    from shantytown import publication_text
+    real, ran = publication_text.redact, []
+
+    def redact(*args, **kwargs):
+        if not ran:
+            ran.append(True)
+            act()
+        return real(*args, **kwargs)
+    monkeypatch.setattr(publication_text, "redact", redact)
+    return ran
+
+
+def _change(root, name, **fields):
+    eph.write(root, {**eph.read(root, name), **fields})
+
+
+@pytest.mark.parametrize("path", ["drain", "mailbox"])
+def test_the_ledger_is_not_locked_while_the_body_is_built(tmp_path, monkeypatch, quiet_items, path):
+    held = []
+    if path == "mailbox":
+        reap = Reap(tmp_path, monkeypatch, "approve")
+        name, run = reap.rec["name"], reap.run
+    else:
+        name = _job(tmp_path)["name"]
+        cli._spawn_queue_review_comment(tmp_path, name, "approve", HEAD, "1. sound")
+        run = lambda: _drain(tmp_path, Forge())  # noqa: E731
+    _while_rendering(monkeypatch, lambda: held.append(eph.lock_held(tmp_path)))
+    run()
+    assert held == [False]
+    assert eph.read(tmp_path, name)["review_comment"]["state"] == "posted"
+
+
+@pytest.mark.parametrize("fields, reason", [
+    ({"pr": 8}, "pr is not the one bound at launch"),
+    ({"repo": "example/other"}, "repo is not the one bound at launch"),
+    ({"forge": "github"}, "not a Forgejo job"),
+    ({"job": "task"}, "not a review job"),
+    ({"review_comment": {**GOOD, "head": "e" * 40}}, "head is not the one bound at launch"),
+    ({"review_comment": {**GOOD, "summary": 7}}, "malformed entry"),
+])
+def test_a_record_that_goes_wrong_while_the_body_is_built_is_refused(
+        tmp_path, monkeypatch, quiet_items, fields, reason):
+    name = _job(tmp_path)["name"]
+    cli._spawn_queue_review_comment(tmp_path, name, "approve", HEAD, "1. sound")
+    ran = _while_rendering(monkeypatch, lambda: _change(tmp_path, name, **fields))
+    _refused_once(tmp_path, name, Forge(), reason)
+    assert ran
+
+
+def test_a_target_removed_while_the_body_is_built_is_refused(tmp_path, monkeypatch, quiet_items):
+    name = _job(tmp_path)["name"]
+    cli._spawn_queue_review_comment(tmp_path, name, "approve", HEAD, "1. sound")
+    ran = _while_rendering(monkeypatch, lambda: eph.review_target_path(tmp_path, name).unlink())
+    _refused_once(tmp_path, name, Forge(), "no pull request was bound at launch")
+    assert ran
+
+
+@pytest.mark.parametrize("change", ["summary", "verdict", "item", "target"])
+def test_a_body_built_from_an_older_record_is_not_sent(tmp_path, monkeypatch, quiet_items, change):
+    """Still valid, but not what the body says or where it was to go: nothing
+    is sent, the entry stays queued and the next pass posts the current one."""
+    name = _job(tmp_path)["name"]
+    cli._spawn_queue_review_comment(tmp_path, name, "approve", HEAD, "1. sound it-2")
+
+    def act():
+        if change == "item":
+            _change(tmp_path, name, item="it-2")
+        elif change == "target":
+            _change(tmp_path, name, pr=8)
+            eph.bind_review_target(tmp_path, dict(name=name, forge="forgejo",
+                                                  repo="example/project", pr=8, head=HEAD))
+        else:
+            _change(tmp_path, name, review_comment={
+                **GOOD, change: {"summary": "2. broken", "verdict": "request-changes"}[change]})
+    ran = _while_rendering(monkeypatch, act)
+    forge = Forge()
+    problems = _drain(tmp_path, forge)
+    assert ran and forge.calls == []
+    assert problems == [f"{name}: {cli.REVIEW_COMMENT_CHANGED}"]
+    # Not settled, so nothing goes to the item yet.
+    assert quiet_items == []
+    rec = eph.read(tmp_path, name)
+    entry = rec["review_comment"]
+    assert entry["state"] == "queued"
+    assert _drain(tmp_path, forge) == [] and len(forge.calls) == 2
+    assert forge.calls[0] == (
+        f"repos/example/project/issues/{rec['pr']}/comments",
+        {"body": cli._public_review_body(rec, entry["verdict"], HEAD, entry["summary"])})
+
+
+def test_an_entry_another_pass_took_while_the_body_is_built_is_not_sent_twice(
+        tmp_path, monkeypatch, quiet_items):
+    name = _job(tmp_path)["name"]
+    cli._spawn_queue_review_comment(tmp_path, name, "approve", HEAD, "1. sound")
+    forge = Forge()
+
+    def other_pass():
+        # Fail here: a second pass would wait for this lock for ever.
+        if eph.lock_held(tmp_path):
+            pytest.fail("the ledger is locked while the body is built")
+        _drain(tmp_path, forge)
+    ran = _while_rendering(monkeypatch, other_pass)
+    assert _drain(tmp_path, forge) == []
+    assert ran and len(forge.calls) == 2, "one post and its read back"
+    assert eph.read(tmp_path, name)["review_comment"]["state"] == "posted"
+
+
+def test_a_change_the_body_does_not_use_is_kept_and_does_not_delay_the_post(
+        tmp_path, monkeypatch, quiet_items):
+    name = _job(tmp_path)["name"]
+    cli._spawn_queue_review_comment(tmp_path, name, "approve", HEAD, "1. sound")
+    ran = _while_rendering(monkeypatch, lambda: _change(tmp_path, name, last_reap_at=5.0))
+    assert _drain(tmp_path, Forge()) == []
+    stored = eph.read(tmp_path, name)
+    assert ran and stored["review_comment"]["state"] == "posted" and stored["last_reap_at"] == 5.0
+
+
+def test_a_mailbox_approve_whose_record_changes_meanwhile_runs_no_landing_step(
+        tmp_path, monkeypatch, quiet_items):
+    reap = Reap(tmp_path, monkeypatch, "approve")
+    monkeypatch.setattr(cli, "_spawn_post_queued_review_comments", lambda *a, **k: [])
+    ran = _while_rendering(monkeypatch, lambda: _change(
+        tmp_path, reap.rec["name"], review_comment={**GOOD, "summary": "2."}))
+    ending = reap.run()
+    assert ran and reap.order == []
+    assert cli.REVIEW_COMMENT_CHANGED in ending[3] and cli.REVIEW_COMMENT_LANDING_HELD in ending[3]

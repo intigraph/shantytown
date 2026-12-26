@@ -2576,6 +2576,36 @@ def test_a_forgejo_review_launch_binds_its_verdict_target(
     assert eph.review_target(root, rec["name"])["pr"] == 7
 
 
+@pytest.mark.parametrize("cause", ["refused", "not a directory"])
+def test_a_forgejo_review_whose_target_cannot_be_bound_ends_its_launch(
+        store, monkeypatch, tmp_path, capsys, cause):
+    """The binding ran after the launch write. Its refusal then met a record
+    that was no longer the one admission compares, so nothing ended the launch
+    and it held its slot as LAUNCHING until the recovery pass."""
+    root, _panes, launched = store
+    checkout = _checkout_with_origin(tmp_path / "native", "git@forge.example:owner/repo.git")
+    subprocess.run(["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    info = dict(number=7, state='open',
+                head=dict(sha='a' * 40, ref='repair', repo={'full_name': 'owner/repo'}),
+                base=dict(ref='main', repo={'full_name': 'owner/repo'}))
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: info)
+    monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
+    if cause == "refused":
+        def refuse(*_args):
+            raise eph.Refused("unsafe ledger record")
+        monkeypatch.setattr(eph, "bind_review_target", refuse)
+    else:
+        eph.ledger_dir(root).mkdir(parents=True, exist_ok=True)
+        (eph.ledger_dir(root) / "review-targets").write_text("")
+    assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "codex",
+               "--repo", "owner/repo", "--pr", "7") == cli.REFUSED
+    (rec,) = eph.records(root)
+    assert rec["state"] == eph.DONE and rec["result"]["verdict"] == "failed"
+    assert launched == [] and eph.live(root) == [] and eph.free_slots(root) == 1
+    assert ("unsafe ledger record" if cause == "refused" else "not bound") in capsys.readouterr().err
+
+
 def test_a_review_on_a_github_repo_still_spawns_dry_run(store, monkeypatch, capsys, tmp_path):
     root, _panes, launched = store
     checkout = _checkout_with_origin(tmp_path / "n", "git@github.com:o/n.git")

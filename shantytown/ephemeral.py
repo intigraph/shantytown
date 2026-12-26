@@ -783,10 +783,16 @@ def bind_review_target(root, rec: dict) -> None:
     A job's own report rewrites its record, so a repo or PR read from there
     could aim the controller's verdict comment at another pull request. Only
     the launch writes this file. It is protected by its place, not by a
-    signature: a process of the same user can still change it."""
-    _write_record(root, review_target_path(root, rec["name"]),
-                  {"name": rec["name"], "forge": rec["forge"], "repo": rec["repo"],
-                   "pr": rec["pr"], "head": rec.get("head")})
+    signature: a process of the same user can still change it.
+
+    An unusable directory is a refusal too: the launch ends a refused job, but
+    an OSError would leave it LAUNCHING until the recovery pass."""
+    try:
+        _write_record(root, review_target_path(root, rec["name"]),
+                      {"name": rec["name"], "forge": rec["forge"], "repo": rec["repo"],
+                       "pr": rec["pr"], "head": rec.get("head")})
+    except OSError as error:
+        raise Refused(f"the review target is not bound ({type(error).__name__})") from None
 
 
 def review_target(root, name: str) -> dict:

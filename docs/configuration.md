@@ -818,7 +818,10 @@ there. An entry is `refused` when the record names another repository or PR, whe
 the verdict is for another head, or when no whole target was bound, which
 includes every review launched before this file existed. A malformed entry is
 marked once, `refused` or, when it may already have been sent, `acknowledgement
-UNKNOWN`, and the other entries are still posted.
+UNKNOWN`, and the other entries are still posted. When the record changes while
+its comment is being built, nothing is sent: the entry stays queued, the pass
+reports it, and the next pass posts it from the current record. A review whose
+target cannot be written is refused at launch and frees its slot.
 
 The target file is protected by its place and mode, not by a signature. A
 finished record whose comment is still queued stays out of the ledger archive,
