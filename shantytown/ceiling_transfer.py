@@ -88,7 +88,7 @@ class Move:
 
     def comment(self) -> str:
         """The one item comment recording the move."""
-        return (f"st ceiling-transfer (aegis-qbl): moved {self.item} from {self.frm} "
+        return (f"st ceiling-transfer: moved {self.item} from {self.frm} "
                 f"to {self.to}. Why: {self.frm} is at its {self.why}: {self.evidence}. "
                 f"{self.frm}'s notes and checkpoint stay on this item; {self.to} "
                 f"continues from them.")

@@ -23,7 +23,7 @@ from datetime import datetime
 from functools import cache
 from types import SimpleNamespace
 
-from . import ephemeral as eph
+from . import ephemeral as eph, queue_priority
 
 #: Cap eligible candidates only after ranking the complete ready snapshot.
 PICK_LIMIT = 50
@@ -274,6 +274,11 @@ def metrics(root):
                  f"st_eph_pool_target {target(policy)}",
                  f"st_eph_pool_enabled {int(enabled)}",
                  f"st_eph_pool_recruit_enabled {int(policy.recruit)}"]
+        use = eph.priority_use(root, policy, time.time())
+        lines += [f"st_eph_pool_priority_slots {use['slots']}",
+                  f"st_eph_pool_priority_slots_free {use['free']}",
+                  f"st_eph_pool_priority_wait_max_seconds {use['longest'][0] if use['longest'] else 0:.0f}",
+                  f"st_eph_pool_priority_raised {sum(use['raised'].values())}"]
     except (OSError, ValueError, TypeError, AttributeError):
         return "# ephemeral pool UNKNOWN\n"
     try:
@@ -295,27 +300,33 @@ def metrics(root):
 
 
 def target(policy) -> int:
-    """Keep room for review launches even when ranked work is plentiful."""
-    return max(0, policy.max_agents - policy.recruit_reserve)
+    """Keep room for review launches even when ranked work is plentiful, and the
+    reserved slots free: the pool filling itself is never the P0 somebody waits for."""
+    return max(0, policy.max_agents - policy.recruit_reserve
+               - eph.reserved_slots(policy.max_agents, policy.priority_slots))
 
 
 def free_slots(root, policy, live=None, queued=None) -> int:
-    """target - live - queued. A count that decides needs eph.lock(). Pass the live records
+    """target - live - queued, where P0 work counts against the reserved slots
+    first. A count that decides needs eph.lock(). Pass the live records
     and tickets already read under that lock to avoid reading them again."""
     pool = eph.pool_state(root)
     if pool["paused"] or pool["draining"] or policy.max_agents <= 0:
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    return target(policy) - len(eph.slot_holders(live)) - len(queued)
+    used = [*eph.slot_holders(live), *eph.taking_slots(queued)]
+    return min(max(0, policy.max_agents - policy.recruit_reserve) - len(used),
+               target(policy) - sum(1 for job in used if not eph.urgent(job)))
 
 
 def harness_room(root, policy, harness, live=None, queued=None) -> int:
     """This harness's cap minus its live jobs and queued tickets. Caller holds lock()."""
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    used = sum(1 for r in [*eph.slot_holders(live), *queued] if r.get("harness") == harness)
-    return eph.harness_cap(policy, harness) - used
+    used = [r for r in [*eph.slot_holders(live), *eph.taking_slots(queued)]
+            if r.get("harness") == harness]
+    return eph.room(used, eph.harness_cap(policy, harness), policy.priority_slots)
 
 
 def _live(recs) -> list[dict]:
@@ -516,8 +527,9 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
                 continue
             req = eph.Request(job="task", item=pick["item"], repo=pick["repo"], harness=harness,
                               forge="forgejo" if pick["repo"] in forgejo else "github")
-            ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
-                                    requester=REQUESTER, now=now)
+            ticket = queue_priority.place(
+                eph.ticket_for(req, harness=harness, priority=pick["priority"],
+                               requester=REQUESTER, now=now), pick["priority"], now)
             ticket["auto_harness"] = True
             ticket["rank"] = pick.get("rank")
             ticket["recruit"] = {"source": source, "tier": pick["tier"]}
@@ -689,7 +701,7 @@ READY_WORK_SOURCE = "chaski:ready-work"
 
 
 def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, forgejo=frozenset(),
-                       now=None, bound=None) -> tuple[dict | None, str]:
+                       now=None, bound=None, observed_at=0.0) -> tuple[dict | None, str]:
     """Queue ONE task ticket for a ready-work event that passed ready_work_check.
 
     Returns (ticket, "") or (None, why). The ticket is the pool's own kind
@@ -738,8 +750,9 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
         if not bound:
             req = eph.Request(job="task", item=ev["item"], repo=repo, harness=harness,
                               forge="forgejo" if repo in forgejo else "github")
-        ticket = eph.ticket_for(req, harness=harness, priority=level,
-                                requester=REQUESTER, now=now)
+        ticket = queue_priority.place(
+            eph.ticket_for(req, harness=harness, priority=level, requester=REQUESTER, now=now),
+            level, observed_at)
         ticket["rank"] = row.get("rank")
         if bound:
             from .pr_events import ready_work_wire

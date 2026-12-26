@@ -158,12 +158,17 @@ def test_scoped_review_report_with_the_block_is_accepted_and_stored(store, monke
     monkeypatch.setattr(cli, "_spawn_request_changes", lambda *a, **k: ([], ""))
     heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
     inside = [] if verdict == "approve" else ["1. Data overwritten | lost work"]
-    summary = "\n".join([heading, review_scope.IN, *inside, review_scope.OUT,
+    followup = "2. Rename the button | unrelated to saving"
+    notes = ["CI unknown", followup, "Tier unknown"] if verdict == "approve" else [
+        followup, "SKIPPED: deployment check", "CI unknown"]
+    summary = "\n".join([heading, review_scope.IN, *inside, review_scope.OUT, *notes,
                          "```entities-used", *block, "```"])
     assert _st(root, "--report", "--verdict", verdict, "--head", "a" * 40,
                "--summary", summary) in (cli.OK, cli.CANNOT_TELL)
     result = eph.read(root, rec["name"])["result"]
     assert result["verdict"] == verdict and result["entities_used"]["state"] == state
+    assert result["summary"].startswith(summary)
+    assert review_scope.groups(summary) == (inside, [followup])
 
 
 def test_strip_removes_only_the_block():
@@ -214,3 +219,65 @@ def test_scoped_review_accepts_the_block_placed_first(verdict, heading):
     # The heading is still checked: the other verdict disagrees with it.
     with pytest.raises(ValueError, match="heading disagrees"):
         review_scope.validate("request-changes" if verdict == "approve" else "approve", summary)
+
+
+@pytest.mark.parametrize("job, summary, warned", [
+    ("task", "own result", True),
+    ("review", "own result\n```entities-used\nRulingA decided-by\nprose line here\n```", True),
+    ("task", "own result\n```entities-used\nnone\n```", False),
+    ("triage", "own result", False),
+])
+def test_protected_mailbox_report_prints_the_same_warning(tmp_path, monkeypatch, capsys,
+                                                          job, summary, warned):
+    """A protected job account's report returned after the mailbox submit and
+    never printed the warning the unbound report path prints."""
+    from types import SimpleNamespace
+    from shantytown import cli, job_launch
+    spec = {"principal": "eph-task-123abc", "root": str(tmp_path), "request": {"job": job}}
+    monkeypatch.setattr(job_launch, "local_job", lambda: (spec, "a" * 64))
+    calls = []
+    monkeypatch.setattr(job_launch, "mailbox_call", lambda *a: calls.append(a))
+    args = SimpleNamespace(report=True, root=tmp_path, verdict="done", dry_run=False,
+                           summary=summary, summary_file=None)
+    assert cli._cmd_spawn(args) == cli.OK
+    assert calls and calls[0][3]["summary"] == summary
+    err = capsys.readouterr().err
+    assert ("warning:" in err and "entities-used" in err) is warned
+    if warned:
+        assert err.strip() == eu.warning(eu.parse(summary))
+
+
+def _close(tmp_path, reason, dry_run=False):
+    from argparse import Namespace
+    from shantytown import work_item
+    from shantytown.files import FilesTracker
+    tracker = FilesTracker(tmp_path / "items")
+    item = tracker.create("controlled fixture")
+    body = tmp_path / "reason.txt"
+    body.write_text(reason)
+    result = work_item.command(Namespace(item=item.id, item_action="close", dry_run=dry_run,
+                                         reason_file=body), tracker)
+    return tracker.get(item.id), result
+
+
+@pytest.mark.parametrize("reason, warned", [
+    ("Measured 1 -> 0", "has no ```entities-used block"),
+    ("Measured 1 -> 0\n```entities-used\njust prose here\n```", "recorded as invalid"),
+    ("Measured 1 -> 0\n```entities-used\nRulingA reused\n```", ""),
+    ("Measured 1 -> 0\n```entities-used\nnone\n```", ""),
+])
+def test_close_reason_is_parsed_and_warned_never_refused(tmp_path, capsys, reason, warned):
+    item, result = _close(tmp_path, reason)
+    assert result["result"] == "verified" and item.status == "closed"
+    assert item.close_reason == reason
+    err = capsys.readouterr().err
+    if warned:
+        assert "warning:" in err and "close reason" in err and warned in err
+    else:
+        assert "entities-used" not in err
+
+
+def test_dry_run_close_does_not_warn(tmp_path, capsys):
+    item, _ = _close(tmp_path, "no block", dry_run=True)
+    assert item.status == "open"
+    assert "entities-used" not in capsys.readouterr().err

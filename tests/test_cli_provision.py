@@ -108,7 +108,8 @@ def test_instruction_report_refuses_unknown_tooling(rig, monkeypatch, capsys):
     monkeypatch.setattr(tooling, "load", unavailable)
     assert run(root, "--instruction-report") != 0
     output = capsys.readouterr()
-    assert not output.out
+    receipt = json.loads(output.out)
+    assert "agents" not in receipt and "tooling unavailable" in receipt["refused"]["reason"]
     assert "tooling unavailable" in output.err
     assert not list(ws.iterdir())
 

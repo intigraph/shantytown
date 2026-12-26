@@ -148,3 +148,13 @@ def test_reparented_process_with_foreign_identity_names_the_refusal(monkeypatch)
     owned, why = scopes.owned_scope('/test', 'worker', 1, '/test-scope')
     assert not owned
     assert 'pid 2 history_worker ppid 1' in why
+
+
+def test_lift_restores_job_cpu_ceiling(tmp_path, monkeypatch):
+    state, writes, run = setup(monkeypatch)
+    state.update(quota=500, weight='20')
+    scopes.reconcile(tmp_path, True, [("eph-task-example-1", 1)], run=run)
+    assert state == {'quota': 25, 'weight': '10'}
+    scopes.reconcile(tmp_path, False, [], run=run)
+    assert state == {'quota': 500, 'weight': '20'}
+    assert 'CPUQuota=500%' in writes[-1]

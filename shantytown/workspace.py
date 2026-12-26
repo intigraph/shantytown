@@ -1779,6 +1779,9 @@ def cleanup_worktree(repo: Path | str, agent: str, base: str = "origin/main",
     dest = worktree_for(repo, agent)
     if not dest.is_dir():
         return False                     # nothing to clean — idempotent
+    from . import job_caller
+    if why := job_caller.refusal(root, "remove a worktree"):
+        raise WorkspaceError(why)
     # A RELOCATED worktree (root relief moved it and left a symlink) cannot be
     # removed by `git worktree remove`: git deletes the contents THROUGH the link,
     # then fails on the link, leaving an empty target and a dangling registry
@@ -1787,7 +1790,7 @@ def cleanup_worktree(repo: Path | str, agent: str, base: str = "origin/main",
         raise WorkspaceError(
             f"{dest} is a relocated worktree (symlink to {dest.resolve()}); "
             f"--gc refuses BEFORE removing anything, because `git worktree remove` "
-            f"would delete its contents through the link (aegis-5ox). Nothing was "
+            f"would delete its contents through the link. Nothing was "
             f"changed. Retire it deliberately: remove the target with its owner, "
             f"then `git worktree prune` and the link."
         )

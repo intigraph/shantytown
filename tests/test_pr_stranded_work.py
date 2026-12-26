@@ -144,6 +144,7 @@ def provision(root, *, edit_outside_block=False):
     (root / ".shantytown-tooling.json").write_text("{}")
 
 
+@pytest.mark.usefixtures("dead_forge_transport")
 def test_provisioning_only_dirt_passes_dry_run(tmp_path):
     world = World(tmp_path)
     provision(tmp_path)

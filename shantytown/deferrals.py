@@ -626,10 +626,14 @@ def _mechanical_notes(notes: str, condition: Condition) -> bool:
     reason = lines[1][len(prefix):]
     if not reason or reason != reason.strip():
         return False
-    return len(lines) == 2 or lines[2] in (
-        "gate_scope_flag: cross-repo/epic; Sattler notification pending natural tend",
-        "gate_scope_flag: UNKNOWN repo/epic; Sattler verification pending natural tend",
-    )
+    return len(lines) == 2 or _SCOPE_FLAG.fullmatch(lines[2]) is not None
+
+
+# The flag once named whoever administered the deployment that wrote it. Items
+# deferred then still carry that wording, and a reader that knew only today's
+# would leave them held forever, so the addressee is any one word.
+_SCOPE_FLAG = re.compile(r"gate_scope_flag: (?:cross-repo/epic; \w+ notification"
+                         r"|UNKNOWN repo/epic; \w+ verification) pending natural tend")
 
 
 def can_release(row: dict, finding: Finding, now: datetime) -> bool:

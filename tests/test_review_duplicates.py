@@ -36,7 +36,7 @@ def _review(root, item, *extra, pr="3"):
 def forge(store, monkeypatch):
     root = store[0]
     state = {"head": HEAD}
-    monkeypatch.setattr(cli, "_gh_json", lambda path: _pull(state["head"]))
+    monkeypatch.setattr(cli, "_gh_json", lambda path: dict(_pull(state["head"]), number=int(path.rsplit("/", 1)[-1])))
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
     monkeypatch.setattr(eph, "kick_drain", lambda r: None)
     return root, state, store[2]
@@ -201,3 +201,53 @@ def test_ledger_helpers_match_on_pr_and_head_not_item(tmp_path):
     eph.write(tmp_path, rec)
     assert eph.review_verdicts_at(tmp_path, "o/n", 3, NEW) == []
     assert json.dumps(eph.review_verdicts_at(tmp_path, "o/n", 3, None)) == "[]"
+
+
+@pytest.mark.parametrize("reported", [False, True])
+def test_drain_defers_unknown_reviews_until_recovery(forge, monkeypatch, reported):
+    root, _, launched = forge
+    assert _review(root, "it-0", pr="9") == cli.OK
+    reads = []
+
+    def offline(path):
+        reads.append(path)
+        raise RuntimeError("offline")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(cli, "_gh_json", offline)
+        assert _review(root, "it-1") == cli.OK
+        assert _review(root, "it-2") == cli.OK
+        ids = [t["id"] for t in eph.tickets(root)]
+        assert len(ids) == 2
+        if reported:
+            _verdict(root)
+        _slots(root, 3)
+        for _ in range(2):
+            reads.clear()
+            _st(root, "--drain")
+            assert len(launched) == 1
+            assert [t["id"] for t in eph.tickets(root)] == ids
+            assert all(t["state"] == eph.QUEUED for t in eph.tickets(root))
+            assert reads.count("repos/o/n/pulls/3") == 2
+
+    _st(root, "--drain")
+    assert eph.tickets(root) == []
+    assert [r["head"] for r in eph.live(root) if r["pr"] == 3] == ([] if reported else [HEAD])
+    assert len(launched) == (1 if reported else 2)
+
+
+def test_later_second_opinion_preserves_the_original_review(forge):
+    root, _, launched = forge
+    assert _review(root, "it-0", pr="9") == cli.OK
+    assert _review(root, "it-1") == cli.OK
+    assert _review(root, "it-2", "--despite-live", "check independently") == cli.OK
+    assert [t["item"] for t in eph.tickets(root)] == ["it-1", "it-2"]
+    _slots(root, 3)
+    _st(root, "--drain")
+    assert eph.tickets(root) == []
+    assert len(launched) == 3
+    jobs = {r["item"]: r for r in eph.live(root)}
+    first = jobs["it-1"]
+    assert first["head"] == jobs["it-2"]["head"] == HEAD
+    assert jobs["it-2"]["despite_live"] == {
+        "reason": "check independently", "by": "boss", "held": [f"{first['name']} (live)"]}

@@ -15,6 +15,10 @@ class GovernorExclusion(str):
     """A measured optional-work exclusion, never an account/capacity refusal."""
 
 
+class PriorityWait(GovernorExclusion):
+    """A queued item below the current governor floor may run in a later tier."""
+
+
 GATES = ('credential', 'publication', 'governor')
 
 
@@ -26,6 +30,13 @@ def overrides(args, inherited=None):
             if not value.strip():
                 raise Refused(f'--despite-{gate} needs a nonempty REASON')
             result[gate] = value.strip()
+    # Not a --despite-* gate: it marks the job as the one sent to free disk,
+    # which alone may launch below the disk floor (ephemeral.reclaims).
+    value = getattr(args, 'reclaim', None)
+    if value is not None:
+        if not value.strip():
+            raise Refused('--reclaim needs a nonempty REASON')
+        result['reclaim'] = value.strip()
     return result
 
 

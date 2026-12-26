@@ -163,7 +163,10 @@ def instructions(rec):
                 + "\nPlan: " + json.dumps(group["plan"]))
     return """
 This is one bound haul. Work in order in this session and worktree, with ONE pull request.
+Run each st agent spawn --report or st haul handoff command alone in its own call, with no ;, &&, pipe or wrapper.
 Before working each member run st agent spawn --report --member ID --begin-member
+If you cannot begin the first member, run st haul handoff --reason blocked with
+--note ID "nothing started" "what is left" for every member. No push is needed.
 Finish it, make at least one commit per completed member, test, then record its result:
 st agent spawn --report --member ID --verdict done|blocked|failed --summary 'before -> after'
 Follow the boundary instruction. A yield ends the job inside that report and opens the
@@ -248,9 +251,17 @@ def save(root, rec):
         eph.write(root, current)
 
 
-def result(rec, member, create, comment):
+def result(root, rec, member, create, comment):
     body = f"{rec['name']} {member['outcome']}: {member['summary']}"
-    evidence = create(dict(rec, item=member["id"]), body)
+    from .config import load_or_default
+    settings, _ = load_or_default(root)
+    target = dict(rec, item=member["id"])
+    if settings.ephemeral.board_binding:
+        target["binding_member"] = True
+    evidence = create(target, body)
+    if settings.ephemeral.board_binding:
+        # A final publication can come much later than the first member report.
+        member["result_child"] = evidence
     comment(member["id"], f"{body} (evidence {evidence})")
 
 
@@ -278,11 +289,7 @@ def boundary(root, rec, row, challenger):
             elif type(estimate) is int:
                 fit = "yes" if used + estimate * 1000 <= ceiling else "no"
         try:
-            candidate = challenger(rec, following)
-            higher, waiting = candidate or (None, False)
-            rank = higher or "clear"
-            if higher and not waiting:
-                rank += " free slot"
+            rank, waiting = challenger(rec, following) or ("clear", False)
         except Exception:
             waiting, rank = False, "UNKNOWN"
         if waiting:
@@ -323,6 +330,12 @@ def handoff(root, name, tracker, reason, notes):
         if missing := unfinished - checkpoint.keys():
             raise eph.Refused("missing --note ID DONE LEFT for " + ", ".join(sorted(missing)))
         if reason == "blocked":
+            # Before the first begin there is no member work to publish or mark blocked.
+            if all("base" not in m and "outcome" not in m for m in group["members"]):
+                group.update(handoff=reason, checkpoint=checkpoint)
+                save(root, rec)
+                return "haul handoff (blocked), nothing started" + "".join(
+                    f"\n{k}: {v}" for k, v in checkpoint.items())
             for member in group["members"]:
                 if "outcome" in member:
                     continue
@@ -376,23 +389,23 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary, c
         group = (rec or {}).get("bound_haul") or {}
         if (not group.get("started") or group.get("ending") or rec.get("result")
                 or rec["state"] not in (eph.LAUNCHING, eph.LIVE)):
-            raise eph.Refused("member report requires a running bound haul")
+            raise eph.MemberNotSaved("member report requires a running bound haul")
         if group.get("handoff") or group.get("context_stop"):
-            raise eph.Refused("stop, haul handoff required")
+            raise eph.MemberNotSaved("stop, haul handoff required")
         row = pending(group)
         if not row or row["id"] != key:
-            raise eph.Refused("expected next bound haul member " + (row["id"] if row else "none"))
+            raise eph.MemberNotSaved("expected next bound haul member " + (row["id"] if row else "none"))
         if begin == ("base" in row):
-            raise eph.Refused("member already started" if begin else "begin the member first")
+            raise eph.MemberNotSaved("member already started" if begin else "begin the member first")
         if not begin and (verdict not in ("done", "blocked", "failed")
                           or not all(part.strip() for part in summary.partition("->"))):
-            raise eph.Refused("member needs done|blocked|failed and --summary 'before -> after'")
+            raise eph.MemberNotSaved("member needs done|blocked|failed and --summary 'before -> after'")
         try:
             if begin:
                 base = pr_preflight.git(rec["workspace"], "rev-parse", "HEAD")
                 item, _ = tracker.show_with_comments(key)
                 if item.id != key or item.status in eph.CLOSED_STATUSES:
-                    raise eph.Refused(f"member {key} is closed or changed")
+                    raise eph.MemberNotSaved(f"member {key} is closed or changed")
                 fields = {"if_revision": item.revision} if item.revision else {}
                 tracker.update(key, status="in_progress", **fields)
                 row["base"] = base
@@ -403,7 +416,7 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary, c
             if verdict == "done":
                 head = pr_preflight.git(rec["workspace"], "rev-parse", "HEAD")
                 if head == row["base"]:
-                    raise eph.Refused("completed member requires a new commit")
+                    raise eph.MemberNotSaved("completed member requires a new commit")
                 pr_preflight.git(rec["workspace"], "merge-base", "--is-ancestor", row["base"], head)
                 row["commit"] = head
             if (tokens := measure(root, rec)) is not None:
@@ -426,7 +439,7 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary, c
                 if reason == "yield" and member["outcome"] == "done":
                     continue
                 try:
-                    result(rec, member, create, comment)
+                    result(root, rec, member, create, comment)
                     member["reported"] = True
                 except Exception as error:
                     errors.append(f"{member['id']} result UNKNOWN ({error})")
@@ -519,7 +532,7 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
                 row.update(outcome="blocked", summary=row["summary"] + " — " + location)
             if not row.get("reported"):
                 try:
-                    result(rec, row, create, comment)
+                    result(root, rec, row, create, comment)
                     row["reported"] = True
                 except Exception as error:
                     row["report_error"] = str(error)
@@ -560,7 +573,7 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
             if (tokens := measure(root, rec)) is not None:
                 row["context_after"] = tokens
             try:
-                result(rec, row, create, comment)
+                result(root, rec, row, create, comment)
             except Exception as error:
                 problems.append(f"{key} result UNKNOWN ({error})")
         if url and row.get("outcome") == "done":

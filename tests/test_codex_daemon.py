@@ -262,7 +262,9 @@ def test_real_cli_stop_of_down_card_reaps_helper_and_preserves_peer(tmp_path):
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
 
+        # A job may run this suite, and there a real child st refuses to stop anyone.
         command = [sys.executable, "-c",
+                   "from shantytown import job_caller; job_caller.current = lambda **_: None; "
                    "from shantytown.cli import main; raise SystemExit(main())",
                    "--root", str(root),
                    "--backend", "files", "agent", "stop", agent]

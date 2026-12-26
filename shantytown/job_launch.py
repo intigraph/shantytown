@@ -130,6 +130,17 @@ def validate_manifest(spec, name, *, allow_identity=False):
             or any(not isinstance(x, str) or not x or len(x) > 8192 or '\0' in x for x in argv)
             or not Path(argv[0]).is_absolute()):
         raise IdentityError('invalid pinned job argv')
+    # Prepared jobs bypass the harness that normally keeps hooks under the pane.
+    switches = ('--remote',)
+    commands = ('remote-control',)
+    if spec['harness'] == 'claude':
+        switches += ('--remote-control', '--rc')
+        commands += ('rc', 'bridge')
+    for arg in argv[1:]:
+        if arg == '--':
+            break
+        if arg in commands or arg.partition('=')[0] in switches:
+            raise IdentityError('Prepared jobs must run locally without Remote Control.')
     env = spec['environment']
     if (not isinstance(env, dict) or set(env) - ENVIRONMENT
             or any(not isinstance(v, str) or '\0' in v for v in env.values())):

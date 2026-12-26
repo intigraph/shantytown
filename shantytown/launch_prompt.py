@@ -31,7 +31,7 @@ CONSTANTS = (
     "read_only_job._JOB", "read_only_job._BRIEF_OPEN", "read_only_job._BRIEF_CLOSE",
     "alert_triage_job.CONTRACT", "job_context.COMMENTS_UNREAD", "stale_draft.FINISH_TASK",
     "review_scope.IN", "review_scope.OUT", "read_only_job.VERDICTS", "ephemeral.ROOT_REFUSED",
-    "ephemeral.ROOT_STOP", "entities_used.BRIEF",
+    "ephemeral.ROOT_STOP", "job_ssh.START_TEXT", "entities_used.BRIEF",
 )
 WRITERS = (
     "cli._spawn_prompt_text", "cli._spawn_main_red_prompt", "ephemeral.prompt",
@@ -43,6 +43,7 @@ WRITERS = (
     "bound_haul.instructions", "bound_haul.brief", "review_scope.prompt", "job_context.render",
     "job_context.render_comments", "job_context.render_lead_comments", "job_context.render_haul_checkpoint",
     "stale_draft.prompt_addendum", "grants.briefing", "job_item_status.instructions",
+    "job_ssh.start_text",
 )
 
 

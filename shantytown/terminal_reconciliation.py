@@ -27,7 +27,7 @@ def capture(item):
     return dict(item=row['id'], owner=owner, revision=revision)
 
 
-def request(rec):
+def request(rec, *, verification_only=False):
     """The outbox entry for a first result, or None when no item is bound.
 
     A job without a work item (a review or free-standing task) owns nothing to
@@ -37,6 +37,9 @@ def request(rec):
         return None
     payload = dict(job=rec['name'], item=rec['item'], result=rec['result'])
     key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    if verification_only:
+        # Scoped adapters read these two fields directly from the ledger.
+        return dict(key=key, result=rec['result'])
     return dict(version=1, key=key, state='pending', created_at=rec['result']['at'],
                 binding=rec.get('item_ownership'), result=rec['result'])
 
@@ -45,7 +48,7 @@ def enabled(root):
     """Removing this marker stops consumption without discarding evidence."""
     try:
         return (Path(root) / 'ephemeral/reconciliation-enabled').read_text() == 'v1\n'
-    except FileNotFoundError:
+    except (OSError, UnicodeError):
         return False
 
 
@@ -133,6 +136,8 @@ def consume(root, name, tracker, *, now=None):
         from .terminal_verification import finalized
         if not finalized(rec):
             return 'final-verification-pending'
+        if 'state' not in out:
+            return 'missing-ledger-proof'
         out['attempted_at'] = time.time() if now is None else now
         try:
             row = tracker.terminal_read(rec['item'])
@@ -196,7 +201,7 @@ def recover(root, tracker, *, limit=20):
     from . import ephemeral as eph
     if not enabled(root):
         return []
-    # A late merge restores the record before reopening it. Older index
+    # A merge observed while disabled can leave pending evidence archived. Older index
     # rows only tell us whether an outbox existed.
     candidates = eph.records(root, include_archive=True,
                              where=lambda row: row.get('needs_recovery', row.get('has_outbox', True)))
@@ -218,10 +223,19 @@ def offer_merge(root, event, info):
     with eph.lock(root):
         for rec in eph.records(root, include_archive=True, where=matches_binding):
             out = rec.get('terminal_reconciliation')
-            if not out or not rec.get('result'):
+            if not rec.get('result') or not isinstance(rec.get('item'), str) or not rec['item']:
                 continue
             proof = verified_merge(rec, event, info)
-            if proof is None or out.get('merge') == proof:
+            if proof is None:
+                continue
+            if not out or 'state' not in out:
+                # A merge is evidence even for jobs that never queued a repair.
+                if rec.get('terminal_merge') != proof:
+                    rec['terminal_merge'] = proof
+                    eph.write(root, rec)
+                    offered.append(rec['name'])
+                continue
+            if out.get('merge') == proof:
                 continue
             # Never rewrite a prepared ownership transaction after submission.
             # A late merge still belongs in its retained evidence.
@@ -229,8 +243,7 @@ def offer_merge(root, event, info):
             if not out.get('prepared'):
                 out.update(state='pending', reason='merge-observed')
             eph.write(root, rec)
-            if out.get('state') in ('pending', 'unknown'):
-                # Back to the hot directory: an unsettled outbox is never archived.
+            if out.get('state') in ('pending', 'unknown') and enabled(root):
                 restore(root, rec["name"])
             offered.append(rec['name'])
     return offered

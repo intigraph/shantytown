@@ -102,15 +102,20 @@ replayed over past records.
 A crew member who closes a work item writes the same fenced block in the close
 reason (`st work item close --reason-file`, or the tracker's own close). The
 tracker stores the close reason verbatim, so the exporter runs the same parser
-(`shantytown.entities_used.parse`) over it. Close-reason parsing and its
-warning are not part of this first slice. They follow once the report path has
-been measured, so both paths use one parser and one format.
+(`shantytown.entities_used.parse`) over it. `st work item close` runs that
+parser over the close reason after the close is verified and prints the same
+kind of warning line when the block is missing or malformed. It never refuses
+the close, and a dry run prints nothing. A close made with the tracker's own
+command bypasses st and gets no warning; the exporter still parses its stored
+reason.
 
 ## Enforcement
 
 st **warns and never refuses**. A report with a missing, invalid or partly
 malformed block is accepted. st prints one warning line to the reporting job,
-and the parsed state is recorded. The chosen defaults:
+and the parsed state is recorded. A protected job account's report is queued through
+its mailbox and stored by the controller; st prints the same warning to the job
+once the report is queued. The chosen defaults:
 
 1. **Warn for two weeks** from the release that ships this.
 2. **Measure the share** of task and review reports whose `entities_used.state`

@@ -1712,6 +1712,24 @@ class ClaudeRuntime:
     # that configuration. Re-swept, both are kept — "? for shortcuts" is still
     # what a default-mode pane shows.
     READY_MARKERS = ("? for shortcuts", "Claude Code v", "shift+tab to cycle")
+    # THE SAME MODE LINE WHILE BACKGROUND WORK RUNS. Claude Code then drops the
+    # "(shift+tab to cycle)" hint, so none of the markers above is on the pane:
+    #     ⏵⏵ bypass permissions on · 12 background tasks · ↓ to manage
+    #     ⏵⏵ auto mode on · 2 shells · esc to interrupt · ↓ to manage
+    # Such a pane read `?` on every look, and one of them voided the whole idle
+    # count. Read off live panes; an open artifact's title can sit between the
+    # count and the arrow. The mode's words are not listed, so every mode that
+    # draws this line is covered. A narrow pane cuts the end with "…". The arrow
+    # must still be visible: "esc to interrupt" is drawn before it, so a line cut
+    # earlier cannot say whether the turn has ended and stays unsure.
+    # Matched by _background_footer() at the footer's place only, never as a
+    # substring: this comment holds the line twice.
+    BACKGROUND_FOOTER = re.compile(
+        r"\s{0,4}(?:[^\w\s]{1,3}\s+)?[a-z][a-z'’ ]* on\s+·\s+"
+        r"\d+\s+(?:shells?|background tasks?)\s+·\s+(?:.*\s·\s+)?"
+        r"(?:↓ to manage(?!\S)|(?:"
+        + "|".join("↓ to manage"[:n] for n in range(11, 0, -1))
+        + r")(?:…|\.\.\.))", re.IGNORECASE)
     # Definitely-not-live signals — a failed launch, seen as loudly as possible.
     DEAD_MARKERS = ("command not found", "no such file", "not found", "Traceback")
     # A first-run consent screen (e.g. "Claude in Chrome extension detected") is a
@@ -1979,6 +1997,8 @@ class ClaudeRuntime:
             return False  # a live new-task composer is not ready for task input
         if any(mark in screen for mark in self.READY_MARKERS):
             return True
+        if self._background_footer(screen):
+            return True
         # Codex's positive signal is a structured status line rather than a
         # stable literal. Tail-only: an agent discussing that line in scrollback
         # is not evidence that the runtime is currently ready.
@@ -1986,6 +2006,33 @@ class ClaudeRuntime:
         tail = "\n".join((screen or "").splitlines()[-10:])
         return any(re.search(pattern, tail)
                    for pattern in harness_mod.ready_patterns())
+
+    def _background_footer(self, screen: str) -> bool:
+        """Is the mode line with a background-work count drawn AS THE FOOTER?
+
+        The words alone prove nothing: an answer, a typed message or this source
+        file can hold the whole line. The place does. The footer sits under the
+        composer (its `❯` row or its rule), and only indented notices come below
+        it. An answer always has the composer below it, and a runtime that died
+        leaves its last footer above a shell prompt; both start at column 0."""
+        rows = (screen or "").rstrip().splitlines()
+        for i in range(len(rows) - 1, max(-1, len(rows) - 9), -1):
+            if self.BACKGROUND_FOOTER.match(rows[i]):
+                while i and not rows[i - 1].strip():
+                    i -= 1
+                if not i or not rows[i - 1].startswith("─" * 10):
+                    return bool(i and rows[i - 1].startswith("❯"))
+                # An answer can draw a divider too. Trace the lower rule back
+                # through wrapped input, stopping at the first non-input row.
+                for j in range(i - 2, -1, -1):
+                    if rows[j].startswith("❯"):
+                        return True
+                    if rows[j].strip() and not rows[j].startswith("  "):
+                        break
+                return False
+            if rows[i].strip() and not rows[i].startswith("  "):
+                return False
+        return False
 
     def trust_prompt(self, screen: str) -> bool:
         """Is the folder-trust dialog up? Distinguished from waiting_for_human
