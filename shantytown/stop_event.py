@@ -1194,7 +1194,8 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
                     current_items: dict[
                         str, tuple[str | None, str | None]
                     ] | None = None, *, pool: bool = False,
-                    standing: dict[str, str] | None = None) -> str:
+                    standing: dict[str, str] | None = None,
+                    unlabelled: dict[str, str] | None = None) -> str:
     """One line per AGENT, not per event — and every line carries the three facts
     the old payload lacked: when, what it held, and whether it is free now.
 
@@ -1237,6 +1238,9 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
         if not e.rose and (why := (standing or {}).get(name)):
             tag += (f" — idle on its standing item, no job can do it ({why}): "
                     "information only")
+        elif not e.rose and (held := (unlabelled or {}).get(name)):
+            tag += (f" — {held} lacks a repository label (repo:<name>): label it, "
+                    "or label it no-repo if no job can do it; shown once per state")
         # PAST THE CYCLE THRESHOLD (aegis-h562), from the latest event's own
         # reading. The difference between "gennaro stopped" and "gennaro stopped as
         # a wall": a destination that hands the next item to a past-threshold agent
@@ -1375,6 +1379,7 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     # one current line (aegis-35tdl).  A failed read is explicit, never "empty".
     current_items: dict[str, tuple[str | None, str | None]] = {}
     standing: dict[str, str] = {}
+    unlabelled: dict[str, str] = {}
     if plate is not None:
         for name in {e.frm for e in got
                      if not (is_governance(e.reason) or is_notice(e.reason))}:
@@ -1384,11 +1389,14 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
                                        if item else (None, None))
                 if item is not None and (why := job_first.no_job_reason(item)):
                     standing[name] = why
+                elif item is not None and job_first.lacks_repo_label(item):
+                    unlabelled[name] = item.id
             except Exception:                    # noqa: BLE001
                 current_items[name] = (None, "?")
     pool = job_first.pool(root)
     reason = _compose_reason(got, verdicts, now,
-                             current_items=current_items, pool=pool, standing=standing)
+                             current_items=current_items, pool=pool, standing=standing,
+                             unlabelled=unlabelled)
     # ADMIN ENRICHMENT: only when a stop event actually fired (rides BLOCK-ONCE),
     # so a persistently-idle fleet can never re-block the admin every stop. A bare
     # _drain(events, me) is unaffected — the gate is inside _compose_workflow.
@@ -1416,10 +1424,18 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
     if {e.id for e in claimed} != prepared_ids:
         payload = json.dumps({"decision": "block", "reason": _compose_reason(
             claimed, verdicts, now, current_items=current_items, pool=pool,
-            standing=standing)})
+            standing=standing, unlabelled=unlabelled)})
     # Deliver to the MODEL via the block protocol. reason, never systemMessage.
     print(payload, flush=True)
     return 0
+
+
+def _pane_up(panes, card) -> bool:
+    """Is this card's pane live? Unreadable is not up."""
+    try:
+        return bool(card.pane) and bool(panes.exists(card.pane))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
@@ -1432,7 +1448,7 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
     nothing is actionable. NEVER raises — a down ranker degrades to the
     rule-based order; the hook must idle or deliver, never wedge on a backend.
 
-    An idle worker whose lead is on this host is that lead's to feed. Measured:
+    An idle worker whose lead is UP (live pane) is that lead's to feed. Measured:
     the administrator's block listed "assign lane work WORKER" for a lead's
     worker at every turn of that lead."""
     try:
@@ -1469,7 +1485,11 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
     if role == "lead":
         candidates = [c for c in candidates if c.state in capacity and not c.rose]
     else:
-        leads = {a.name for a in agents if getattr(a, "role", "") == "lead"}
+        # Only a lead that is UP feeds its worker. A lead with a card but no
+        # live pane (stopped, cycling, gone) drains nothing, so its idle
+        # worker stays on the administrator's list.
+        leads = {a.name for a in agents
+                 if getattr(a, "role", "") == "lead" and _pane_up(panes, a)}
         lead_of = {a.name: getattr(a, "reports_to", None) for a in agents}
         candidates = [c for c in candidates
                       if c.rose or c.state not in capacity

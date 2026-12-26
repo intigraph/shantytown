@@ -37,7 +37,7 @@ from enum import Enum
 from typing import Callable
 
 from .ephemeral import is_ephemeral_name
-from .job_first import command, no_job_reason
+from .job_first import command, lacks_repo_label, no_job_reason
 from .tmux import shell_foreground
 from .protocols import Agent, Panes, WorkItem
 
@@ -326,6 +326,9 @@ def _action(c: Candidate, pool: bool = False) -> str:
     if c.state == AgentState.STOPPED:
         return "re-dispatch"
     if c.state == AgentState.TURN_ENDED:
+        if c.item and pool and lacks_repo_label(c.item):
+            return (f"start a job for {c.item.id} (it lacks a repository label: "
+                    "add repo:<name> or pass --repo), held by")
         if c.item and pool:
             return f"start a job for {c.item.id}, held by"
         return f"continue {c.item.id}" if c.item else assign
