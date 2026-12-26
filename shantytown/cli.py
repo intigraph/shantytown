@@ -7881,6 +7881,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # aegis-1jtb: one merge job per PR and one review per (item, PR,
             # head), live or queued. #753 got three merge jobs; aegis-1i5h1j.5
             # got five review tickets in two minutes.
+            # The review key has since dropped the item: two requesters'
+            # tickets for one head, on different items, both launched.
             own = ticket["id"] if ticket is not None else None
             if req.job == "merge" and (dup := eph.merge_holders(
                     a.root, req.repo, req.pr, ticket=own, superseded=retry_of)):
@@ -7891,7 +7893,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 head, note = req.head, None
                 if not head and a._review_head_pin is not None:
                     head, note = a._review_head_pin
-                if not head:
+                if not head and req.repo and req.pr:
                     print(f"  review head UNKNOWN for {req.repo}#{req.pr} ({note or 'not read'}); "
                           "the duplicate-review check was skipped", file=sys.stderr)
                 dup = eph.review_holders(a.root, req.repo, req.pr, head, forge=req.forge,

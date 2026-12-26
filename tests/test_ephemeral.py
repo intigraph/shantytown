@@ -3677,12 +3677,15 @@ def test_despite_live_rides_a_queued_ticket_into_the_drain(store, monkeypatch, c
                for r in eph.live(root))
 
 
-@pytest.mark.parametrize("job", ["review", "triage"])
-def test_despite_live_is_for_task_jobs_only(store, capsys, job):
+def test_despite_live_is_for_task_and_review_jobs_only(store, capsys):
     root, _panes, _launched = store
-    assert _st(root, "--ephemeral", "--job", job, "--item", "it-1", "--harness", "claude",
+    assert _st(root, "--ephemeral", "--job", "triage", "--item", "it-1", "--harness", "claude",
                "--despite-live", "why", "-n") == cli.REFUSED
-    assert "task jobs only" in capsys.readouterr().err
+    assert "task and review jobs only" in capsys.readouterr().err
+    # A review takes it as a deliberate second opinion of a head already reviewed.
+    assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "claude",
+               "--despite-live", "why", "-n") == cli.REFUSED
+    assert "jobs only" not in capsys.readouterr().err
 
 
 def test_a_refused_retry_leaves_the_original_running(store, monkeypatch, capsys):
