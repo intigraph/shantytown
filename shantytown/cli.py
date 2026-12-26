@@ -6906,6 +6906,23 @@ def _report_identity(a, policy, actor, inside):
     return me
 
 
+def _report_ledger_read_only(root, name):
+    import errno
+    from . import ephemeral as eph
+
+    # Check before posting comments or changing a member. Once delivery starts
+    # even a read-only error cannot prove that a retry is safe.
+    try:
+        with eph.run_lock(root, name):
+            return False
+    except OSError as error:
+        if error.errno != errno.EROFS:
+            raise
+        print("Nothing was saved. The ledger is read-only. The command must stand alone. Please "
+              "run the same command again by itself.", file=sys.stderr)
+        return True
+
+
 def _end_haul(a, me, summary, verdict="blocked"):
     _, problems = _spawn_report_end(a, me, verdict, summary)
     for problem in problems:
@@ -6923,6 +6940,8 @@ def _cmd_haul(a):
         actor = _spawn_actor(require_verified=policy.require_verified_identity)
         inside = _spawn_inside(a, principal=actor if policy.require_verified_identity else None)
         me = _report_identity(a, policy, actor, inside)
+        if _report_ledger_read_only(a.root, me):
+            return REFUSED
         summary = bound_haul.handoff(a.root, me, _tracker(a), a.reason, a.note)
         print("stop — haul handoff requested", flush=True)
         return _end_haul(a, me, summary)
@@ -7380,6 +7399,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # Migrated hosts require the verified job principal. Compatibility
             # mode retains the workspace/ancestry and matching-claim checks.
             me = _report_identity(a, policy, actor, inside)
+            if not a.dry_run and _report_ledger_read_only(a.root, me):
+                return REFUSED
             # Before the verdict is read: a job that dropped its own deny rules
             # has no verdict worth taking, whatever it says.
             if changed := eph.changed_harness_settings(eph.read(a.root, me) or {}):
