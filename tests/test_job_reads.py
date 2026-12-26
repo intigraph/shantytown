@@ -1018,6 +1018,32 @@ def test_github_review_job_reads_only_ci_runs(discovery):
             reads.read(review, kind, identifier, request=request)
 
 
+GATE_PATH = '.github/workflows/hold-gate.yml'
+
+
+@pytest.mark.parametrize('workflow_id,path', [
+    (1, '.github/workflows/ci.yml'),
+    (1, None),
+    (None, GATE_PATH),
+])
+def test_unrelated_hold_gate_still_blocks_ci(workflow_id, path):
+    failed = dict(id=10, head_sha=SHA, workflow_id=workflow_id, path=path,
+                  status='completed', conclusion='failure', jobs=[
+                      _job(101, 10, 'hold-gate', 'completed', 'failure'),
+                      _job(102, 10, 'test', 'completed', 'success')])
+    released = dict(id=11, head_sha=SHA, workflow_id=2, path=GATE_PATH,
+                    status='completed', conclusion='success',
+                    jobs=[_job(103, 11, 'hold-gate', 'completed', 'success')])
+    runs = [failed, released]
+    superseded, blocking = reads.classify_runs(runs)
+    jobs = reads.classify_jobs(runs)
+    assert reads.ci_state(runs, blocking, jobs) == 'red'
+    assert (superseded, blocking) == ({}, [10])
+    assert jobs['blocking'] == [101]
+    assert reads.hold_state(runs) == 'released'
+    assert reads.hold_state([failed]) == 'unknown'
+
+
 @pytest.mark.parametrize('label, gates, test, hold, state', [
     (True, ['failure'], 'success', 'held', 'green'),
     (False, ['failure', 'success'], 'success', 'released', 'green'),
@@ -1037,7 +1063,7 @@ def test_hold_gate_is_separate_from_ci(discovery, label, gates, test, hold, stat
     responses[f'{prefix}/actions/runs/34/jobs?filter=latest&per_page=100&page=1']['jobs'][0]['conclusion'] = test
     for rid, result in enumerate(gates, 35):
         status = 'completed' if result else 'queued'
-        runs.insert(0, dict(base, id=rid, workflow_id=2, status=status, conclusion=result))
+        runs.insert(0, dict(base, id=rid, workflow_id=2, path=GATE_PATH, status=status, conclusion=result))
         responses[f'{prefix}/actions/runs/{rid}/jobs?filter=latest&per_page=100&page=1'] = {
             'total_count': 1, 'jobs': [_job(rid + 100, rid, 'hold-gate', status, result)]}
     listing['total_count'] = len(runs)
@@ -1051,7 +1077,8 @@ def test_hold_gate_is_separate_from_ci(discovery, label, gates, test, hold, stat
 
 def test_hold_alone_cannot_prove_green_or_hide_sibling_failure():
     gate = _job(1, 10, 'hold-gate', 'completed', 'failure')
-    runs = [dict(id=10, head_sha=SHA, status='completed', conclusion='failure', jobs=[gate])]
+    runs = [dict(id=10, head_sha=SHA, workflow_id=2, path=GATE_PATH,
+                 status='completed', conclusion='failure', jobs=[gate])]
     _, blocking = reads.classify_runs(runs)
     assert reads.ci_state(runs, blocking, reads.classify_jobs(runs)) == 'pending'
     runs[0]['jobs'].append(_job(2, 10, 'test', 'completed', 'failure'))

@@ -506,6 +506,7 @@ def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
                               for key in ('id', 'name', 'status', 'conclusion')})
         workflow = run.get('workflow_id')
         output.append({'id': run_id, 'head_sha': head,
+                       'path': label(run.get('path')),
                        'workflow_id': workflow if type(workflow) is int and workflow > 0 else None,
                        'status': label(run.get('status')), 'conclusion': label(run.get('conclusion')),
                        'jobs': projected})
@@ -548,10 +549,18 @@ def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
 GREEN_CONCLUSIONS = ('success', 'neutral', 'skipped')
 
 
+def _hold_gate(run, job):
+    # A different workflow can use the same job name even on the same head.
+    workflow = run.get('workflow_id')
+    return (type(workflow) is int and workflow > 0
+            and run.get('path') == '.github/workflows/hold-gate.yml'
+            and job.get('name') == 'hold-gate')
+
+
 def hold_state(runs):
     """Only a fresh successful gate proves release after a label change."""
     gates = [(run['id'], job) for run in runs for job in run.get('jobs') or ()
-             if job.get('name') == 'hold-gate']
+             if _hold_gate(run, job)]
     if not gates:
         return 'unknown'
     _, gate = max(gates, key=lambda pair: pair[0])
@@ -562,7 +571,7 @@ def hold_state(runs):
 
 def _hold_only(run):
     jobs = run.get('jobs')
-    return bool(jobs) and all(job.get('name') == 'hold-gate' for job in jobs)
+    return bool(jobs) and all(_hold_gate(run, job) for job in jobs)
 
 
 def classify_runs(runs):
@@ -592,9 +601,9 @@ def classify_runs(runs):
             # A failed gate also turns its parent workflow red. Keep unrelated
             # workflow errors and unreplaced cancellations blocking.
             if (run.get('conclusion') == 'failure'
-                    and any(job.get('name') == 'hold-gate' and job.get('conclusion') == 'failure'
+                    and any(_hold_gate(run, job) and job.get('conclusion') == 'failure'
                             for job in run.get('jobs') or ())
-                    and all(job.get('name') == 'hold-gate' or job.get('conclusion') in GREEN_CONCLUSIONS
+                    and all(_hold_gate(run, job) or job.get('conclusion') in GREEN_CONCLUSIONS
                             for job in run['jobs'])):
                 continue
             blocking.append(run['id'])
@@ -618,7 +627,7 @@ def classify_jobs(runs):
         for job in run.get('jobs') or ():
             if run['id'] in superseded_runs:
                 superseded[job['id']] = superseded_runs[run['id']]
-            elif job.get('name') == 'hold-gate':
+            elif _hold_gate(run, job):
                 continue
             elif job.get('status') != 'completed':
                 pending.append(job['id'])
@@ -648,7 +657,7 @@ def metadata_fields(path):
     if '/actions/runs?' in path:
         return 'workflow_runs', ('id', 'head_sha', 'repository', 'head_repository',
                                  'pull_requests', 'event', 'head_branch', 'status', 'conclusion',
-                                 'workflow_id')
+                                 'workflow_id', 'path')
     if re.search(r'/actions/runs/[^/]+/jobs(?:\?|$)', path):
         return 'jobs', ('id', 'run_id', 'head_sha', 'name', 'status', 'conclusion')
     return None, ()
