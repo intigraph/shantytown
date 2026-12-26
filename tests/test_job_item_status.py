@@ -410,8 +410,6 @@ def test_part_adds_the_label_in_the_one_settling_write(tmp_path, labelled, monke
 @pytest.mark.parametrize("said, extra, status", [
     (WAITS, PUBLISHED, "in_review"),
     (COMPLETES, {}, "closed"),
-    # Its comment promises that the merge of the later pull request closes the item.
-    (COMPLETES, {"end_publication": BRANCH}, "open"),
 ])
 def test_a_later_job_that_finishes_takes_the_label_off(tmp_path, labelled, said, extra, status):
     assert job(tmp_path, labelled, said=PARTLY) == ["lane:x", LABEL]
@@ -419,6 +417,30 @@ def test_a_later_job_that_finishes_takes_the_label_off(tmp_path, labelled, said,
     (eph.ledger_dir(tmp_path) / f"{NAME}.json").unlink()
     assert job(tmp_path, labelled, OTHER, said=said, **extra) == ["lane:x"]
     assert row(labelled)["status"] == status
+
+
+@pytest.mark.parametrize("said", [COMPLETES, WAITS])
+@pytest.mark.parametrize("guard", [None, "child", "hold"])
+def test_a_pushed_branch_keeps_the_label(tmp_path, labelled, said, guard):
+    labels = job(tmp_path, labelled, said=PARTLY)
+    assert labels == ["lane:x", LABEL]
+    if guard == "child":
+        put(labelled, "it-2", parent="it-1")
+    elif guard == "hold":
+        labels = [*labels, "hold"]
+        labelled.update("it-1", labels=labels)
+    assert job(tmp_path, labelled, OTHER, said=said, end_publication=BRANCH) == labels
+    assert row(labelled)["status"] == "open"
+    assert last(labelled).startswith(NOT_MERGED)
+    assert "its merge closes" not in last(labelled)
+
+
+def test_unreadable_config_does_not_prevent_settlement(tmp_path, board):
+    put(board)
+    (tmp_path / "shantytown.toml").mkdir()
+    assert not job(tmp_path, board, said=PARTLY)
+    assert row(board)["status"] == "open"
+    assert last(board).startswith("Not finished: the second host")
 
 
 @pytest.mark.parametrize("said, extra", [(WAITS, PUBLISHED), (COMPLETES, {})])

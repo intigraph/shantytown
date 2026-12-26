@@ -862,14 +862,15 @@ that merge no longer completes it, or set `part_label`.
 **A label keeps unfinished work open.** What closes an item on a merge reads its
 labels, not its comments. Set `[ephemeral] part_label` to a label that your merge
 consumer leaves open, for example `post-merge-acceptance`. The default is empty, and
-st then changes no label.
+st then changes no label. If st cannot read the configuration, it still settles
+the item and leaves labels unchanged.
 
 - `--item-outcome part` adds the label, in the same write as the status and the
   comment. An ending without the word `part` adds none: no statement, `blocked`
   without a statement, or a job that died.
-- A later job that ends with `completes` or `waits-for-merge` takes the label off,
-  also when all it published is a pushed branch. It stays on when st does not
-  accept that statement, for example because the item has an open child.
+- A later job removes the label only when st accepts its `completes` or
+  `waits-for-merge` statement. The label stays if the job only pushed a branch
+  without a pull request, the item has an open child, or a separate hold applies.
 - st takes off only a label that it added. The comment of that write says so, and
   st reads it back from the item, so the later job can run on another host. A label that a person or another tool set stays. One case st
   cannot see: a person takes st's label off and later sets the same label again.
@@ -887,9 +888,9 @@ anything is written, so the job can report again.
 **A pushed branch is not merged work.** st decides by what the job published, not
 by `--no-pr` and not by the statement, so such an item stays open. Whoever opens
 the pull request puts its address on the item with
-`sd update ITEM --status in_review --external-ref URL`. The merge consumer then
-closes the item when that pull request lands, or a person closes it. st does not
-look for the head in the default branch, because a squash merge never contains it.
+`sd update ITEM --status in_review --external-ref URL`. The merge consumer can close
+the item when that pull request lands if no label or other hold prevents closure.
+st does not look for the head in the default branch, because a squash merge never contains it.
 Until then a second task job on the item is refused: see
 [Already-landed items](#already-landed-items).
 

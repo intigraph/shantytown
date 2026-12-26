@@ -196,7 +196,7 @@ def stated(rec):
     if branch := eph.unmerged_branch(rec):
         return UNMERGED, (f"Not merged: branch {branch[0]}, head {branch[1]}, needs a pull request.\n"
                           "Whoever opens the pull request puts its address on the item (sd update "
-                          f"{rec['item']} --status in_review --external-ref URL); its merge closes the item.")
+                          f"{rec['item']} --status in_review --external-ref URL). Existing holds still apply.")
     ending, pr = rec.get("end_publication") or {}, pull_request(rec)
     # Commits that no pull request holds are neither complete nor waiting for one.
     if ending.get("state") not in (None, "no-work", "published"):
@@ -286,7 +286,7 @@ def decide(rec, row, *, heir="", busy=False, label=""):
     # The job's own word only: an ending without one never said that work is missing.
     said_part = (rec["result"]["cause"] == "report"
                  and (rec.get("item_statement") or {}).get("outcome") == PART)
-    finished, own = outcome != PART, own_label(row, label)
+    own = own_label(row, label)
     if outcome == UNMERGED:
         outcome, first = PART, missing
     if not mine:
@@ -307,7 +307,7 @@ def decide(rec, row, *, heir="", busy=False, label=""):
         if why:
             # In review would close it on merge, so a merge cannot be promised either.
             first = f"Not closed: {why}." + (f" The work waits in {ref}." if outcome == WAITS else "")
-            outcome, finished = PART, False
+            outcome = PART
     if outcome == COMPLETES:
         fields["status"], first = "closed", "Completed: the job states that every done-line is met."
     elif outcome == WAITS:
@@ -323,7 +323,7 @@ def decide(rec, row, *, heir="", busy=False, label=""):
     note = ""
     if label and said_part and label not in label_names(row.get("labels")):
         fields["add_labels"], note = [label], _label_line("added", label)
-    elif own and finished:
+    elif own and outcome in (COMPLETES, WAITS):
         fields["remove_labels"], note = [label], _label_line("removed", label)
     return dict(fields, comment=_comment(rec, first, ref, note), children=children)
 
@@ -477,7 +477,9 @@ def _settle(root, rec, tracker):
         return "done", f"status {row['status']}"
     others = _others(root, rec)
     # Read here and not at the launch: a retry must use the label that is set now.
-    label = config.load(root).ephemeral.part_label
+    # An unreadable optional setting must not strand the claim or change labels.
+    settings, error = config.load_or_default(root)
+    label = "" if error else settings.ephemeral.part_label
     change = decide(rec, row, heir=_heir(others), busy=bool(others), label=label)
     if change is None:
         return "left", f"status {row['status']} kept"
