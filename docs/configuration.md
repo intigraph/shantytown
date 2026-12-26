@@ -810,8 +810,23 @@ Any job token is readable by the job: pair it with branch protection so it can o
 PRs without pushing the default branch. Configure and verify that protection before
 enabling the reference.
 
+To let the controller add labels to new Forgejo task drafts, set
+`forge_review_token_ref` and list each allowed repository under
+`[ephemeral.forge_hold_labels]`. The list defaults to empty. Each entry names
+`hold` first and optionally one more required repository label.
+
+```toml
+[ephemeral.forge_hold_labels]
+"example/project" = ["hold"]
+"example/library" = ["hold", "do-not-merge"]
+```
+
+With the controller credential configured, task endings queue new holds for
+the next reap pass. An unlisted repository gets no controller write. Without
+the credential, the existing job-token path remains in use.
+
 `[ephemeral] forge_review_token_ref` optionally names a second credential, the
-controller's own, for a review job's Forgejo verdict comment. It is unset by
+controller's own, for Forgejo review verdicts and new draft holds. It is unset by
 default, and then the review job posts the comment with its own token, as before.
 When it is set, a Forgejo review job posts nothing. The controller posts the
 comment with this credential and reads it back. For a verified verdict in the
@@ -872,6 +887,19 @@ directory is owner-only (0700) and new records and bindings use 0600. Repairs
 keep the original branch owner's item, even when the repair has a different
 item. The controller refuses unsafe records, including group-writable legacy
 files. It does not backfill historical bindings.
+
+Set `[ephemeral] board_binding = true` to share verified final GitHub
+publications with merge workers on other hosts. This defaults to `false`.
+The publisher's closed result child gets two lines in its otherwise empty
+notes, a search key such as `binding-v1 github:owner/repo#245;` followed by
+the same document as the local file in compact JSON. A bound haul uses one
+existing result child of its first completed item. The controller checks the creator and
+revision before updating notes. Failed writes appear in `st agent spawn --list`
+and retry on the normal tick. Turning the switch off also stops pending retries.
+Existing different notes are never replaced. After an interrupted checkpoint,
+the controller recovers the pending document only if the local file still
+matches it. If sharing was off when the first completed haul member reported,
+the controller records the missing receipt and skips sharing for that haul.
 
 To link additional items, set a private controller table before the DONE report.
 Each quoted key combines the repository and original item. The ordered list

@@ -5400,6 +5400,49 @@ def _spawn_settle_review_entry(root, name, now):
                         "posting; not sent again")}[marked["error"]]
 
 
+def _spawn_post_queued_holds(a, cfg):
+    """Only the controller's reap pass may resolve the credential for a new draft."""
+    from . import ephemeral as eph, pr_hold
+    problems = []
+
+    def sender(rec):
+        if not cfg.ephemeral.forge_review_token_ref:
+            raise eph.Refused("controller credential disabled")
+        send, problem = _spawn_review_comment_sender(a, cfg)
+        if not send:
+            raise eph.Refused(problem)
+        return send(rec)
+
+    for rec in eph.records(a.root):
+        held = (rec.get("end_publication") or {}).get("hold") or {}
+        if not rec.get("result") or (
+                held.get("controller") not in ("queued", "posting") and not held.get("notice_pending")):
+            continue
+        name = rec["name"]
+        try:
+            saved = pr_hold.settle_queued(
+                a.root, name, lambda record: _spawn_api(record, cfg), sender, cfg.ephemeral.forge_hold_labels)
+            if not saved or saved["end_publication"]["hold"]["set"]:
+                continue
+            reason = saved["end_publication"]["hold"]["reason"]
+            detail = f"{saved['repo']}#{saved['pr']} {reason}, check the draft and labels"
+            to = saved.get("spawned_by")
+            if not to or to == "operator":
+                to = saved["administrator"]
+            FilesEvents(Path(a.root) / "events").persist(
+                to=to, frm=name, reason=eph.RESULT_REASON, rose=True, item=saved["item"],
+                item_status=None, detail=detail, key=f"ephemeral:{name}:hold")
+            # A crash before this acknowledgement retries only the keyed event.
+            with eph.lock(a.root):
+                current = eph.read(a.root, name)
+                for field in ("end_publication", "publication"):
+                    current[field]["hold"].pop("notice_pending", None)
+                eph.write(a.root, current)
+        except Exception as error:
+            problems.append(f"{name}: controller hold or notice unverified ({type(error).__name__})")
+    return problems
+
+
 def _spawn_post_queued_review_comments(a, cfg, *, environ=None, request=None, now=None):
     """Post every queued Forgejo verdict comment with the controller's credential.
 
@@ -6500,6 +6543,10 @@ def _spawn_result_evidence(a):
         if not getattr(tracker, '_supports_closed_children', False):
             raise RuntimeError('tracker cannot create closed evidence children')
         exact(tracker, rec['item'])
+        # The files adapter has no command-line actor flag.
+        fields = {}
+        if (rec.get('board_binding') or rec.get('binding_member')) and isinstance(tracker, FilesTracker):
+            fields['created_by'] = rec['name']
         # The generic read bound is too short for a loaded create; widen it
         # for this one write only.
         bound = getattr(tracker, 'timeout', None)
@@ -6509,7 +6556,7 @@ def _spawn_result_evidence(a):
             with _declared_actor(tracker, rec['name']):
                 child = tracker.create(f"Ephemeral run result: {rec['name']}",
                                        parent=rec['item'], description=body, status='closed',
-                                       close_reason='Completed run evidence')
+                                       close_reason='Completed run evidence', **fields)
         finally:
             if isinstance(bound, (int, float)):
                 tracker.timeout = bound
@@ -7103,11 +7150,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if eph.read(a.root, rec["name"]) != expected_launch:
             raise eph.Refused(f"{rec['name']}: launch reservation changed during admission")
 
-    def save_launch():
+    def save_launch(*, choose_scratch=False):
         nonlocal expected_launch
         with eph.lock(a.root):
             check_launch()
-            eph.write(a.root, rec)
+            if choose_scratch:
+                from . import job_tmp
+                job_tmp.reserve(a.root, rec, policy)
+            else:
+                eph.write(a.root, rec)
             expected_launch = json.loads(json.dumps(rec))
 
     if recruitment is not None:
@@ -8732,7 +8783,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["codex_rules"] = str(rules) if rules else None
             if rules:
                 rec["codex_rules_sha256"] = eph.kit_settings_sha256(rules)
-                save_launch()  # Sandbox provisioning can fail before the next ledger write.
+            choose_scratch = (not unattended and not rec.get("uid_binding") and eph.source_job(rec)
+                              and bool(eph.codex_job_tool_env(rec)))
+            if rules or choose_scratch:
+                # Sandbox provisioning can fail before the next ledger write.
+                save_launch(choose_scratch=choose_scratch)
             sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
                                                   unattended=unattended)
             rec["codex_sandbox"] = str(sandbox) if sandbox else None
@@ -11960,6 +12015,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                cause, detached=False)
             except (IdentityError, eph.Refused, OSError, ValueError, subprocess.SubprocessError) as error:
                 problems.append(f"{rec['name']}: mailbox/lifecycle unproved ({type(error).__name__})")
+        try:
+            problems.extend(_spawn_post_queued_holds(a, reap_cfg))
+        except (eph.Refused, OSError, ValueError) as error:
+            problems.append(f"queued draft holds unproved ({type(error).__name__})")
         try:
             problems.extend(_spawn_post_queued_review_comments(a, reap_cfg))
         except (eph.Refused, OSError, ValueError) as error:

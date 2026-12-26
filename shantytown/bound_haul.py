@@ -248,9 +248,17 @@ def save(root, rec):
         eph.write(root, current)
 
 
-def result(rec, member, create, comment):
+def result(root, rec, member, create, comment):
     body = f"{rec['name']} {member['outcome']}: {member['summary']}"
-    evidence = create(dict(rec, item=member["id"]), body)
+    from .config import load_or_default
+    settings, _ = load_or_default(root)
+    target = dict(rec, item=member["id"])
+    if settings.ephemeral.board_binding:
+        target["binding_member"] = True
+    evidence = create(target, body)
+    if settings.ephemeral.board_binding:
+        # A final publication can come much later than the first member report.
+        member["result_child"] = evidence
     comment(member["id"], f"{body} (evidence {evidence})")
 
 
@@ -422,7 +430,7 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary, c
                 if reason == "yield" and member["outcome"] == "done":
                     continue
                 try:
-                    result(rec, member, create, comment)
+                    result(root, rec, member, create, comment)
                     member["reported"] = True
                 except Exception as error:
                     errors.append(f"{member['id']} result UNKNOWN ({error})")
@@ -515,7 +523,7 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
                 row.update(outcome="blocked", summary=row["summary"] + " — " + location)
             if not row.get("reported"):
                 try:
-                    result(rec, row, create, comment)
+                    result(root, rec, row, create, comment)
                     row["reported"] = True
                 except Exception as error:
                     row["report_error"] = str(error)
@@ -556,7 +564,7 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
             if (tokens := measure(root, rec)) is not None:
                 row["context_after"] = tokens
             try:
-                result(rec, row, create, comment)
+                result(root, rec, row, create, comment)
             except Exception as error:
                 problems.append(f"{key} result UNKNOWN ({error})")
         if url and row.get("outcome") == "done":

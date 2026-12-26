@@ -2982,6 +2982,9 @@ queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays q
 queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, pauses not counted; 0 = never
 priority_slots = 0          # the last N of max_agents take only P0 jobs; must be below max_agents; 0 = off
 stranded_grace_minutes = 30 # an ended start ticket nothing replaced is STRANDED only after this long; 0 = at once
+scratch_parent = ""
+scratch_jobs = 0
+scratch_min_free_gb = 0
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 part_label = ""             # label for an item whose job ended with `part`, so a merge leaves it open; "" = off
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
@@ -3983,11 +3986,15 @@ JobSpec (`server_defs`), so it is covered by the binding hash. It may not
 shadow a crew server name. Crew cards never render it, and the crew guard is
 unchanged.
 
-st adds one header to these servers for each job: `X-Quipu-Task` with the job's
-item ID, so the server's read log can be joined to the job. It carries only the
-ID and goes only to the servers in `server_defs`. A job without a valid item ID
-sends no such header. The header is added after the binding hash is checked, so
-the hash does not change. Declaring it in `job_servers` refuses configuration.
+After checking the binding hash, st adds provenance only to the job's own
+`server_defs`. `X-Quipu-Agent` identifies the job when its name matches the
+record and job kind. `X-Quipu-Task` carries the exact valid item ID, so two
+jobs on the same item remain distinguishable. Missing or invalid values are
+omitted independently. Neither header grants access or changes the stored
+profile. Declaring either in `job_servers` refuses configuration. Claude reads
+`headers` and Codex reads `http_headers`. If a profile supplies both, st
+merges them into the harness's native table. The native value wins when
+header names match case-insensitively.
 
 The job record keeps `launch_prompt`, measured on the first message st sends:
 
@@ -4556,7 +4563,8 @@ labels, so the pull request stood open and unheld until a person set the label.
 st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
 ```
 
-When st adds the label it also posts a one-line `hold-v1` comment. The owner
+The controller's Forgejo draft path only adds labels. Other paths also
+post a one-line `hold-v1` comment when st adds the label. The owner
 is the role `lead`. With just `--hold`, the kind is `review`, the reason is
 "waits for an independent review" and the deadline is 24 hours from labelling,
 rounded down to a UTC minute. To change these details, give all three options.
@@ -4605,9 +4613,20 @@ after 24 hours, even if the forge is offline. Renew with a new reason then.
   draft state back. This applies to the job's DONE ending and to `st repo pr`.
   CI that must run on the ready state needs the `ready_for_review` event.
 - **The label is not proven.** If the label call or the read-back fails, the
-  pull request stays a draft. A DONE result is recorded as `blocked` and starts
-  with `BLOCKED: HOLD LABEL NOT PROVEN` and the reason. A later job does not
-  make the draft ready; a person does.
+  pull request stays a draft. A verified final Forgejo publication with a
+  confirmed draft keeps DONE when only the label failed. The requester gets
+  a `hold missing` warning. Other unproven holds still turn DONE into
+  `blocked`. Only a person makes the draft ready.
+- **Controller holds on Forgejo.** With `forge_review_token_ref` set, the
+  next reap pass matches the live draft’s repository, number, branch and head
+  to the verified publication receipt before loading the controller credential.
+  It looks up all configured label IDs before posting. A missing or ambiguous
+  `hold` prevents every write. If only the second label is missing or ambiguous,
+  the controller adds `hold` alone and names the unresolved label in the warning.
+  Each label gets a separate POST. It checks the issue labels after each addition. A lost reply
+  counts only if the read confirms the labels. An interrupted write is never
+  replayed. A warning stays pending until the event store saves it under a
+  stable key. Look in `end_publication.hold` for the controller state and result.
 - **Existing pull request** (`--pr`, or one the job adopted). st makes sure that
   the label is there before it pushes. On GitHub it also withdraws a merge that
   was already armed before attempting the comment, because an armed merge
@@ -4895,13 +4914,39 @@ cache. Allow about 320 MB for four concurrent cold runs in the pool's existing
 disk floor on the worktree filesystem. The launch check measures current free
 space. It makes no separate reservation for future cache writes.
 
-`TMPDIR` uses `/tmp/stj-<16 hex digits>`, derived from the job name and workspace.
+By default, `TMPDIR` uses `/tmp/stj-<16 hex digits>`, derived from the job name and workspace.
 Its 25-byte path leaves more than 40 bytes within the 108-byte Unix socket limit.
 The controller creates it with mode 0700 and opens it with `O_NOFOLLOW`; a symlink,
 foreign owner or unexpected mode refuses launch. It is an explicit writable root
 and teardown removes it even when the worktree is retained. Uncertain cleanup
 preserves the directory and records that result. The worktree scratch is excluded
 from the clean-tree check.
+
+For attended Codex source jobs, set `[ephemeral] scratch_parent` to an existing
+absolute directory owned by the controller user with mode 0700. Use letters,
+digits, underscores, dots, hyphens and slashes only, with no symlinks.
+Set `scratch_jobs` to a positive integer for a concurrent trial or `"all"`.
+An empty parent or a count of zero or `""` disables placement. Launching and
+ending jobs count until teardown. `scratch_min_free_gb` sets the minimum free
+space in GiB at launch. Even at zero a full disk falls back to the default.
+Disabled placement adds no scratch fields to the job record. When enabled,
+the record gives the selected `scratch_tmpdir`. A full allocation, unsafe
+path or creation failure also logs and records `scratch_fallback`.
+
+Only the private job subdirectory becomes an additional writable root.
+Queued tasks use the same placement policy when the pool admits them.
+Launch checks the sandbox arguments against the job record. If the record
+write fails, the controller rolls back only the empty directory it created.
+Teardown checks its recorded device and inode, owner and mode before removal.
+It leaves the whole directory untouched if it cannot read the Linux mount
+table or finds a mount at or below the job directory, including a bind mount.
+It stops if an opened directory is on a different device.
+It can restore owner write access on read-only cache directories without
+following symlinks. The record reports `removed` after verifying absence,
+`none` for an already absent directory, or `kept` with the reason.
+Runtime sockets keep the short path below. Tools creating their own sockets in
+`TMPDIR` still need a short parent to fit the Unix socket limit.
+Claude scratch and standing sessions are unchanged.
 
 `scripts/clean-job-tmpdirs.py --root <st root>` counts leftover directories, such as
 those from test runs before the suite cleaned up after itself. `--apply` removes them.
