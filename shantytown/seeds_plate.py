@@ -332,7 +332,7 @@ def comment_landed(proof, identifier: str, index: int, body: str, *,
 
 @declared_read_operation("pull-request-records")
 def pull_request_records(proof, address: str, job: str | None = None, *,
-                         timeout: int = 30) -> list[dict]:
+                         timeout: int = 30) -> Answer[list[dict]]:
     """What st wrote on items about one pull request; raises when unreadable.
 
     `waiting`: the "Waiting for merge" comments on the items whose external
@@ -365,7 +365,7 @@ def pull_request_records(proof, address: str, job: str | None = None, *,
         records.append(dict(kind=row["kind"], text=row["text"],
                             item=unquote(row["item"].removeprefix(SEEDS + "item/")),
                             author=unquote(row["author"].removeprefix(SEEDS + "principal/"))))
-    return records
+    return Answer.complete_read(records, how="Seeds records of one exact pull request address")
 
 
 @declared_read_operation("closed-statuses")

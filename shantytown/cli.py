@@ -10412,7 +10412,7 @@ def _drain_event_shared_item(a, ev, info):
         own = (head.get("repo") or {}).get("full_name") == ev["repo"]
         branch = head["ref"] if own else None
         rows = read(pe.pr_address(ev), pe.job_of_branch(branch))
-        return (None, pe.ITEMLESS) if rows is None else pe.shared_item(ev, branch, rows)
+        return (None, pe.ITEMLESS) if rows is None else pe.shared_item(ev, branch, rows.exact())
     except Exception as error:  # noqa: BLE001 - an unread record is UNKNOWN, never an item
         # One try per drain: each of many events would wait for the same timeout.
         a._shared_unread = f"{pe.SHARED_UNREAD} ({type(error).__name__})"

@@ -4,12 +4,12 @@ That host keeps the job's record, and a public pull request must not name its
 item, so the drain left such a pull request without a review for ever."""
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import pytest
 
 from shantytown import cli, ephemeral as eph, job_item_status, pr_events as pe, seeds_plate
+from shantytown.answer import Answer
 
 from test_ephemeral import _st, store  # noqa: F401
 from test_pr_events import (HEAD, _ev, _publication_binding, _write, no_discovery,  # noqa: F401
@@ -103,7 +103,7 @@ def _wire(monkeypatch, rows):
 def test_the_read_is_by_the_full_address_and_the_exact_job(monkeypatch):
     seen = _wire(monkeypatch, [dict(kind="run", item=SEEDS + "item/it-9", author=SEEDS + "principal/" + JOB, text="t")])
     address = pe.pr_address(EV)
-    assert seeds_plate.pull_request_records(PROOF, address, JOB) == [
+    assert seeds_plate.pull_request_records(PROOF, address, JOB).exact() == [
         dict(kind="run", item="it-9", author=JOB, text="t")]
     assert f'ontology/externalRef> "{address}" .' in seen[0]
     assert f'"Waiting for merge: {address}\\n"' in seen[0]          # 16 is not a prefix of 168
@@ -139,7 +139,7 @@ def lane(store, tmp_path, monkeypatch):
         s.reads.append((address, job))
         if s.error:
             raise s.error
-        return s.rows
+        return Answer.complete_read(s.rows, how="test")
 
     def tracker(a, *args):
         made = make(a, *args)
