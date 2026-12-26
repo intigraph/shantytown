@@ -495,6 +495,17 @@ delivered exactly once: a brief that survived its own delivery would be re-read
 at every later session start, telling an agent to resume work it finished two
 sessions ago.
 
+**What a cycle does not resume.** An in-hand item whose Seeds gate has a recheck
+date in the future is not put back on the hook. The cycle dispatches the next
+eligible item instead, and the brief and the prompt both name the held item, who
+holds it and until when. The item, its gate and its checkpoint are not changed.
+The brief names a provisional choice. Dispatch checks the plate again, so a
+checkpoint that becomes due between reads can resume instead. If the gate state of the
+item that would resume cannot be read, the cycle reports it as UNKNOWN and submits
+a status prompt, not a dispatch. The gates come from the plate read the cycle
+already makes; a board read through the `sd` command line does not carry them, and
+keeps the earlier behaviour.
+
 Before accepting a self-cycle, optional Jev advice checks the checkpoint's exact
 next step, landed versus local work, and decisions made. Configure
 `SHANTY_CHECKPOINT_JEV_COMMAND` as the installed Jev MCP server command in `[env]`;
