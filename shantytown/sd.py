@@ -1387,6 +1387,13 @@ class SdTracker(BrTracker):
         from .seeds_plate import comment_landed
         return comment_landed(self.prove_store(), identifier, index, body, timeout=self.timeout)
 
+    def pull_request_records(self, address: str, job: str | None = None) -> Answer[list[dict]] | None:
+        """None when this board is not the shared one, so nothing is recorded there."""
+        if not self._use_remote_projection():
+            return None
+        from .seeds_plate import pull_request_records
+        return pull_request_records(self.prove_store(), address, job, timeout=self.timeout)
+
     def closed_statuses(self, identifiers) -> Answer[dict[str, bool | None]] | None:
         if not self._use_remote_projection():
             return None

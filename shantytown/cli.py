@@ -2502,9 +2502,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "pushes the job branch only; without it a task job adopts the "
                          "item's unique open linked PR and says so")
     sp.add_argument("--hold", action="store_true",
-                    help="with --job task: st sets the hold label on the job's pull request and "
-                         "reads it back before a merge can be armed; if it cannot, the pull "
-                         "request stays a draft and the result says so")
+                    help="with --job task: the job's pull request opens as a draft with the hold "
+                         "label, read back; if the label fails, the result is BLOCKED. The same "
+                         "happens without the flag when the item or the brief says \"opens with "
+                         "hold\", or a changed file is in the repository's .github/hold-paths.txt")
     sp.add_argument("--read-only", action=argparse.BooleanOptionalAction, default=None,
                     help="with --job task and --summary: the job may only read and report; st refuses "
                          "its publication and work-item writes and publishes nothing when it ends. "
@@ -5462,6 +5463,20 @@ def _spawn_item_context(a, item) -> str:
         return ""
 
 
+def _spawn_asks_hold(a, group) -> bool:
+    """Whether this launch's item, a haul member or the brief asks for a held PR.
+
+    Read from the whole item: the text in the job's prompt is shortened."""
+    from .job_context import acceptance_field
+    from .pr_hold import asked
+    found = getattr(a, "_spawn_item_snapshot", None)
+    _, raw = getattr(a, "_spawn_item_shown", None) or (None, {})
+    rows = (group or {}).get("members") or []
+    return asked(getattr(a, "_task_brief", None), getattr(found, "title", None),
+                 getattr(found, "description", None), acceptance_field(raw),
+                 *(row.get(key) for row in rows for key in ("title", "description", "acceptance")))
+
+
 def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     """Only complete item/comment reads can establish a unique implicit PR."""
     from dataclasses import replace
@@ -6819,7 +6834,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         for t in queued]
                 print(json.dumps(recs + rows, indent=2, sort_keys=True))
             else:
-                lines = eph.render(recs, time.time())
+                from . import lost_starts
+                # First: a line further down was missed for hours while a job that
+                # nothing replaced left a top-priority item standing still.
+                try:
+                    lines = lost_starts.render(lost_starts.evaluate(a.root))
+                except Exception as error:  # noqa: BLE001 — the jobs must still be listed
+                    lines = [f"lost starts UNKNOWN: evaluation failed ({type(error).__name__})"]
+                lines += eph.render(recs, time.time())
                 from .ephemeral_worktrees import render_operator_decisions
                 lines += render_operator_decisions(a.root)
                 lines += eph.render_tickets(queued, time.time())
@@ -7067,6 +7089,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_record_landing(a.root, me, outcome)
             if job.get("job") == "review" and a.verdict in ("approve", "request-changes", "reject"):
                 _spawn_code_change_review(a, job, a.verdict, a.head, landing, summary)
+            if (job.get("job") == "review" and a.verdict in ("approve", "request-changes")
+                    and job.get("result") is None):
+                # The PR may have moved since the launch. `head` stays the launch pin,
+                # and a verdict settles a lost review only at the head that was read.
+                _spawn_record_landing(a.root, me, a.head, field="reviewed_head")
             rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
                                        detached=True, statement=said)
             if problem:
@@ -7669,6 +7696,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise eph.Refused("grouped ready read UNKNOWN") from error
                 if not any(r["id"] == req.item and "bound_members" not in r for r in ready):
                     raise eph.Refused("item no longer independently ready")
+            if (req.job == "task" and not getattr(a, "hold", False) and not read_only
+                    and not getattr(a, "no_pr", False) and _spawn_asks_hold(a, group)):
+                if why := pr_hold.refusal(req.job, unattended=unattended):
+                    raise eph.Refused("the work item or the brief says \"opens with hold\": " + why)
+                a.hold = True
+                print("  hold: the work item or the brief says \"opens with hold\"")
             return context
 
         # Signed requests are rechecked byte-for-byte. Ordinary spawns pin
@@ -8097,6 +8130,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             from .task_checkpoint import resume
             resume(a.root, rec)
         rec['task_publish_first'] = policy.task_publish_first
+        # Each job's own `pytest -n auto` took every core of a shared host.
+        from . import test_share
+        rec['test_workers'] = test_share.for_policy(
+            policy, eph.pooled(policy, eph.pool_state(a.root)).max_agents)
         if eph.source_job(rec) and rec.get('pr') and not uid_launch:
             _spawn_drop_landed_resume(rec, cfg=cfg)
         if eph.source_job(rec) and rec.get('pr') and (not uid_launch or req.job == "task"):
@@ -9239,8 +9276,11 @@ def _drain_stale_drafts(a, events, policy, role_of) -> int:
         if ev["item"] is None and (item := _drain_event_job_item(a.root, ev)):
             ev = {**ev, "item": item}
         if ev["item"] is None:
-            pending(pe.ITEMLESS)
-            continue
+            item, why = _drain_event_shared_item(a, ev, info)
+            if item is None:
+                pending(why)
+                continue
+            ev = {**ev, "item": item}
         try:
             why = _drain_event_held(a, pe, ev, info)
         except _HoldUnknown as error:
@@ -9775,6 +9815,16 @@ def _drain_events(a, discovery=None) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300],
                                          execution=execution.receipt() if execution else None)
                     continue
+            if ev["job"] == "review" and (pe.scope(ev), ev["head"]) in completed_reviews:
+                # A review started by hand can finish while this event waits, for
+                # example for its item. A second one of the same head decides nothing
+                # new, and disarming would undo the merge that the first one allowed.
+                why = "a finished review job already approved this head"
+                if not a.dry_run:
+                    pe.settle(a.root, ev, "superseded", time.time(), why)
+                counts["superseded"] += 1
+                print(f"  superseded {label}: {why}; no second review")
+                continue
             if ev["job"] == "review" and ev.get("forge", "github") == "github":
                 try:
                     from .pr_auto_merge import disarm
@@ -9831,12 +9881,16 @@ def _drain_events(a, discovery=None) -> int:
                 # last worked this PR); the PR's own title/body marker is the
                 # fallback. Crew PRs carry no tracker IDs, so without the
                 # ledger most red heads were item-less. Never mint an item.
-                item = _drain_event_job_item(a.root, ev)
+                forge_info = {}
+                item, why = _drain_event_job_item(a.root, ev, forge_info), pe.ITEMLESS
+                if not item and ev["item"] is None:
+                    item, why = _drain_event_shared_item(a, ev, forge_info)
                 if item:
                     ev = {**ev, "item": item}
             if ev["item"] is None:
                 rc = CANNOT_TELL
-                _drain_event_pending(a, pe, ev, label, refused, counts, pe.ITEMLESS)
+                _drain_event_pending(a, pe, ev, label, refused, counts,
+                                     pe.ITEMLESS if main_red or thread else why)
                 continue
             running = (pe.in_flight(ev, eph.live(a.root), eph.tickets(a.root), tried[eid])
                        if eid in tried else None)
@@ -10354,7 +10408,38 @@ def pe_recruit_sources():
     return pe.RECRUIT_SOURCE_NAMES
 
 
-def _drain_event_job_item(root, ev):
+def _drain_event_shared_item(a, ev, info):
+    """(item, why) for a PR this host's job records do not know.
+
+    A job on another host leaves its record there, and a public PR must not name
+    its item, so such a PR stayed without a review for ever. What st wrote on the
+    item itself is readable everywhere. `info` is the PR as the forge gave it."""
+    from . import pr_events as pe
+    if ev.get("forge", "github") != "github" or not ev.get("pr"):
+        return None, pe.ITEMLESS
+    if unread := getattr(a, "_shared_unread", ""):
+        return None, unread
+    try:
+        tracker = getattr(a, "_shared_tracker", None) or _tracker(a)
+        a._shared_tracker = tracker
+        read = getattr(tracker, "pull_request_records", None)
+        if read is None:
+            return None, pe.ITEMLESS
+        head = info.get("head") if isinstance(info, dict) else None
+        if not isinstance(head, dict) or not isinstance(head.get("ref"), str):
+            return None, f"{pe.SHARED_UNREAD} (the forge did not give its branch)"
+        # A fork can use any branch name, so its name proves nothing here.
+        own = (head.get("repo") or {}).get("full_name") == ev["repo"]
+        branch = head["ref"] if own else None
+        rows = read(pe.pr_address(ev), pe.job_of_branch(branch))
+        return (None, pe.ITEMLESS) if rows is None else pe.shared_item(ev, branch, rows.exact())
+    except Exception as error:  # noqa: BLE001 - an unread record is UNKNOWN, never an item
+        # One try per drain: each of many events would wait for the same timeout.
+        a._shared_unread = f"{pe.SHARED_UNREAD} ({type(error).__name__})"
+        return None, a._shared_unread
+
+
+def _drain_event_job_item(root, ev, seen=None):
     """Resolve public PRs through private job records, never publishing the item.
 
     First the newest job record that worked this PR (its repo and PR, or a
@@ -10381,6 +10466,8 @@ def _drain_event_job_item(root, ev):
         return item
     try:
         info = _lifecycle_api(ev)(f"repos/{ev['repo']}/pulls/{ev['pr']}") or {}
+        if seen is not None:
+            seen.update(info)       # reused by the shared lookup
         branch = info.get("head", {}).get("ref", "")
         if not isinstance(branch, str) or not branch.startswith("wt/"):
             return None
@@ -11111,7 +11198,8 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
                 # different floor and admit a reclaim job the hold did not judge.
                 disk_reclaim=reading.state == disk_mod.LOW,
                 item_state=lambda i: states[i] if i in states else _spawn_item_state(a, i),
-                skip=skip, alert_ids=alert_readers)
+                skip=skip, alert_ids=alert_readers,
+                age_limit_s=policy.queue_age_limit_hours * 3600)
         for note in notes:
             print(f"  queue: {note}", file=sys.stderr)
         for dropped in eph.dropped(a.root, time.time()):
@@ -11269,6 +11357,9 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                     verified = job_review.confirmed(spec, result)
                             except (IdentityError, VerdictError, OSError, ValueError):
                                 pass
+                        if verified:
+                            _spawn_record_landing(a.root, rec['name'], result['review']['head'],
+                                                  field="reviewed_head")
                         # The verdict comment goes on the PR before any landing
                         # step reads it. On Forgejo a REQUEST CHANGES comment is
                         # the only veto, and a landing that ran first had none.
@@ -11375,6 +11466,14 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
             lines += _spawn_report_lost(a)
         except Exception as error:  # noqa: BLE001 — a report must never stop the reap
             problems.append(f"lost-launch check unproved ({type(error).__name__})")
+        try:
+            from . import lost_starts
+            found = lost_starts.refresh(a.root)
+            if found["lost"] or found["unknown"]:
+                lines.append(f"lost starts: {len(found['lost'])}, unreadable records: "
+                             f"{len(found['unknown'])}; `st agent spawn --list` names them")
+        except Exception as error:  # noqa: BLE001 — a report must never stop the reap
+            problems.append(f"lost-start check unproved ({type(error).__name__})")
     # Queue TTL (aegis-za4f.3) rides the same tend sweep: no poller of its own.
     try:
         cfg, _err = config.load_or_default(Path(a.root))
@@ -24347,10 +24446,11 @@ def _tend_once(a, quiet: bool = False) -> int:
                 print(f"  overdue digest delivered to {', '.join(overdue_sent)}", file=sys.stderr)
         # Batch new seeds with likely duplicates for triage before slower
         # best-effort sweeps can exhaust the remaining budget.
-        from . import seed_notify as seed_notify_mod
+        from . import lost_starts, seed_notify as seed_notify_mod
         announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
             Path(a.root), _registry(a), panes, log=_log,
-            stand_in=bool(owner_down)).sweep)
+            stand_in=bool(owner_down),
+            listed=lambda rows: lost_starts.save_board(a.root, rows)).sweep)
         if announced:
             print(f"  🌱 announced {len(announced)} new seed(s): "
                   f"{', '.join(announced)}", file=sys.stderr)

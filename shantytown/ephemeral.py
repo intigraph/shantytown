@@ -713,12 +713,14 @@ def _skip_record(path, error):
     print(f"ledger: skipped {path.name!r} ({type(error).__name__})", file=sys.stderr)
 
 
-def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None, ended=False, strict=False,
+            unreadable: list | None = None) -> list[dict]:
     """Hot ledger records: every job not yet archived (aegis-wye3.2).
 
     History readers pass include_archive=True. `where(row)` then narrows the
     ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
-    files that can match are opened; hot records are always all returned."""
+    files that can match are opened; hot records are always all returned.
+    `unreadable`, when given, receives the name of each hot record left out."""
     out = []
     for p in record_files(ledger_dir(root)):
         try:
@@ -727,9 +729,14 @@ def records(root, *, include_archive: bool = False, where=None, ended=False, str
                 out.append(rec)
             elif strict and not ended:
                 raise ValueError("invalid ledger record")
+            elif unreadable is not None:
+                unreadable.append(p.stem)
         except _RECORD_ERRORS as error:
             if strict:
                 raise
+            # A record that finished moving to the archive is not a damaged one.
+            if unreadable is not None and not isinstance(error, FileNotFoundError):
+                unreadable.append(p.stem)
             if ended:
                 _skip_record(p, error)
     if include_archive:
@@ -1885,7 +1892,9 @@ QUEUED, CLAIMED = "queued", "claimed"
 MAX_RECOVERIES = 1
 #: How long a dropped ticket stays on --list.
 DROPPED_VISIBLE_S = 24 * 3600
-QUEUE_TTL_S = 24 * 3600
+#: Default of [ephemeral] queue_age_limit_hours. It was one day: shorter than a weekend
+#: pause or a deep queue, so tickets that only waited for a slot were thrown away.
+QUEUE_TTL_S = 7 * 24 * 3600
 #: Priority a ticket sorts at when neither --priority nor the item gave one:
 #: after every real tracker priority (0 is the highest, bd's convention).
 UNRANKED = 99
@@ -2159,8 +2168,10 @@ def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
     return sorted(out, key=lambda t: -(t.get("dropped_at") or 0))
 
 
-def kept_tickets(root) -> dict[str, tuple[str, dict]]:
-    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket)."""
+def kept_tickets(root, *, unreadable: list | None = None) -> dict[str, tuple[str, dict]]:
+    """Every ticket file still on disk by id, as (queued | cancelled | dropped, ticket).
+
+    `unreadable`, when given, receives the name of each ticket file left out."""
     out = {}
     for where, place in (("queued", queue_dir(root)), ("cancelled", removed_dir(root)),
                          ("dropped", queue_dir(root) / "dropped")):
@@ -2168,18 +2179,23 @@ def kept_tickets(root) -> dict[str, tuple[str, dict]]:
             try:
                 ticket = json.loads(path.read_text())
                 out[ticket["id"]] = (where, ticket)
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                # A ticket that moved on while this was reading is not a damaged one.
+                if unreadable is not None and not isinstance(error, FileNotFoundError):
+                    unreadable.append(path.stem)
     return out
 
 
-def lost_launches(root, now: float) -> list[dict]:
+def lost_launches(root, now: float, *, jobs: list | None = None) -> list[dict]:
     """Launches of the last day that left a grant and nothing else.
 
     The grant names the job and its item but not the request, so nobody can tell
     what to queue again: these are UNKNOWN, to report and never to relaunch. A
     grant whose work went on is not one of them: the item then has a ticket, a
-    dropped or cancelled one, or a job from that launch or a later one."""
+    dropped or cancelled one, or a job from that launch or a later one.
+
+    `jobs`: the hot records, from a caller that has just read them. Reading them again
+    was most of the time that a stop took."""
     found = []
     try:
         with os.scandir(ledger_dir(root)) as entries:
@@ -2193,6 +2209,7 @@ def lost_launches(root, now: float) -> list[dict]:
             if not LAUNCH_GRACE_S < now - at <= DROPPED_VISIBLE_S or _path(root, name).exists():
                 continue
             item = json.loads(grant.read_text()).get("item")
+            item = item if isinstance(item, str) else None
         except FileNotFoundError:
             continue
         except (OSError, ValueError, AttributeError):
@@ -2206,13 +2223,20 @@ def lost_launches(root, now: float) -> list[dict]:
             kept.append(json.loads(p.read_text()))
         except (OSError, ValueError):
             continue
-    jobs = records(root, include_archive=True, where=lambda row: row.get("name") in
-                   {f["name"] for f in found})
+    from .ephemeral_archive import archived_records
+    names = {f["name"] for f in found}
+    jobs = [*(records(root) if jobs is None else jobs),
+            *archived_records(root, lambda row: row.get("name") in names)]
+    # Indexed once: hundreds of grants against thousands of jobs, at every stop.
+    job_names, last_start = {r.get("name") for r in jobs}, {}
+    for r in jobs:
+        for item in (r.get("item"), *r.get("bound_members", ())):
+            last_start[item] = max(last_start.get(item, 0), r.get("spawned_at") or 0)
+    ticketed = {item for t in kept for item in (t.get("item"), *t.get("bound_members", ()))}
     def carried(f):
         # The grant is written minutes after the reservation that dates the job.
-        return any(r["name"] == f["name"] or f["item"] in (r.get("item"), *r.get("bound_members", ()))
-                   and (r.get("spawned_at") or 0) >= f["at"] - LAUNCH_GRACE_S for r in jobs) or any(
-                       f["item"] in (t.get("item"), *t.get("bound_members", ())) for t in kept)
+        return (f["name"] in job_names or f["item"] in ticketed
+                or last_start.get(f["item"], float("-inf")) >= f["at"] - LAUNCH_GRACE_S)
     return [f for f in sorted(found, key=lambda f: f["at"]) if not carried(f)]
 
 
@@ -2418,6 +2442,20 @@ def routing(policy) -> dict:
                          if isinstance(b, dict) and b.get("max_concurrent") is not None}}
 
 
+def _waits_since(t: dict) -> float:
+    return t.get("capacity_ready_at", t["enqueued_at"])
+
+
+def _credit_hold(root, since: float, now: float) -> None:
+    """Take the pause or drain that began at `since` out of each ticket's age.
+    Caller holds lock()."""
+    from .investigate_alert import alert_ticket
+    for t in tickets(root):
+        held = now - max(since, _waits_since(t))
+        if held > 0 and not alert_ticket(t):
+            _put(root, dict(t, held_s=t.get("held_s", 0) + held))
+
+
 def release_usage_holds(queue, jobs, now):
     """Update the drain snapshot and return changed tickets for the locked claim."""
     held = [t for t in queue if t.get("state") == QUEUED and t.get("harness") == "codex"
@@ -2475,7 +2513,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                harness_caps: dict | None = None, shares: dict | None = None,
                job_caps: dict | None = None,
                disk_hold: str = "", host_hold: str = "", skip=(),
-               alert_ids=None, disk_reclaim: bool = False) -> tuple[dict | None, list[str]]:
+               alert_ids=None, disk_reclaim: bool = False,
+               age_limit_s: float = QUEUE_TTL_S) -> tuple[dict | None, list[str]]:
     """Recover interrupted claims, then claim the best routed ticket (priority,
     track share, rank, age; within its harness's capacity) whose item is open, if
     a slot is free. The claim reserves that slot: a slot another live claim holds
@@ -2530,17 +2569,20 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             else:
                 release(root, t["id"], recovered=True)
                 lines.append(f"{t['id']}: claimer gone before launch; back in the queue")
-    for t in tickets(root):
-        # Alert tickets age from their last passing recheck, not from enqueue:
-        # the spawn drain sweeps them (investigate_alert.stale_reason).
-        if not selected(t) or alert_ids is not None:
-            continue
-        if t.get("state") == QUEUED and now - t.get("capacity_ready_at", t["enqueued_at"]) >= QUEUE_TTL_S:
-            lines.append(drop(root, t["id"], f"queue age limit: waited {QUEUE_TTL_S // 3600}h "
-                              "without launching", now))
     pool = pool_state(root)
     if pool["paused"] or pool["draining"]:
         return None, lines + [pool_refusal(pool) + "; nothing launched"]
+    # Only with no hold on: while the pool or the disk holds, a ticket's wait says
+    # nothing about it. A disk hold does not return above: a reclaim ticket may pass.
+    for t in () if disk_hold else tickets(root):
+        # Alert tickets age from their last passing recheck, not from enqueue:
+        # the spawn drain sweeps them (investigate_alert.stale_reason).
+        if not age_limit_s or not selected(t) or alert_ids is not None:
+            continue
+        if t.get("state") == QUEUED and now - _waits_since(t) - t.get("held_s", 0) >= age_limit_s:
+            # Lost, not ended: nothing starts this work again, so the item must hear it.
+            lines.append(drop(root, t["id"], f"queue age limit: waited {age_limit_s / 3600:g}h "
+                              "without launching", now, lost=True))
     # Disabling alerts must also hold existing claims and queued tickets.
     queue = [t for t in tickets(root) if selected(t)]
     if disk_hold:
@@ -2761,10 +2803,14 @@ def _with_halt(root, out: dict) -> dict:
 
 def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
     """Caller holds lock(). `size=None` returns the pool to the config's cap."""
-    state = {**_pool_file_state(root), **changes}
+    before = _pool_file_state(root)
+    state = {**before, **changes}
     if "size" in changes:
         state.update(size_by=actor or "operator", size_at=now)
     if "paused" in changes or "draining" in changes:
+        # `at` moves on each change, so a pause that turns into a drain is credited in two parts.
+        if (before["paused"] or before["draining"]) and isinstance(before.get("at"), (int, float)):
+            _credit_hold(root, before["at"], now)
         state.update(by=actor or "operator", at=now)
     p = pool_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -3769,7 +3815,11 @@ def make_job_tmpdir(rec: dict) -> None:
     path = job_tmpdir(rec)
     if path is None:
         return
-    parent = os.open(JOB_TMP_PARENT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    # The fixed parent's real path: on macOS /tmp is a symlink to private/tmp, and
+    # O_NOFOLLOW on it failed every call there, so no job got its private temp dir
+    # and remove_job_tmpdir kept every one. The stj-* leaf is still never followed.
+    parent = os.open(os.path.realpath(JOB_TMP_PARENT),
+                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # Shared /tmp collisions must refuse rather than repair permissions.
         try:
@@ -4644,6 +4694,10 @@ def _bounds_prompt(rec: dict) -> str:
     root = (ROOT_REFUSED + ROOT_STOP if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
+    if rec.get("test_workers"):
+        # Agents passed -n auto, or a larger -n, and several jobs overloaded one host.
+        root += (f"Test runs: this job's share of the host is {rec['test_workers']} test "
+                 f"workers. `pytest -n auto` uses that number; never pass a larger -n.\n")
     if not limits:
         return root
     suffix = ", whichever comes first" if len(limits) > 1 else ""
@@ -4714,7 +4768,8 @@ def prompt(rec: dict) -> str:
                      "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")
     if rec.get("hold"):
         metadata += ("\nMERGE HOLD: st sets the hold label on this job's pull request and reads it "
-                     "back before anything can arm a merge. You have no command for labels: do not try "
+                     "back before anything can arm a merge. A new one opens as a draft and stays "
+                     "one until a person lifts the hold. You have no command for labels: do not try "
                      "to set or remove one, and do not report it as missing. Never open the pull "
                      "request with `gh pr create`; it would open without the hold.")
     if rec.get("resume_branch"):
@@ -4860,6 +4915,10 @@ _PASTE_TAIL = re.compile(r"^" + _label_tail())
 #: Seen live: the row 'lines]validation on later commits without --focused; ...'
 #: with no head above it, and Enter withheld on a box that held only the job.
 _PASTE_SHORT_TAIL = re.compile(r"^(?:(?:\d+ )?lines?|ines?|nes?|es?|s)?\]")
+#: A label head cut at the end of a row that carries at least its number:
+#: `[Pasted text #5`, `[Pasted text #5 +11`. Shorter heads (`[P`, `[Pasted`)
+#: say too little to be read as the label on their own.
+_PASTE_CUT_HEAD = re.compile(r"\[Pasted text #\d+(?: \+?\d*(?: l(?:i(?:n(?:es?)?)?)?)?)?$")
 SUBMIT_ATTEMPTS = 3
 LOOK_S = 0.4
 SHOW_LOOKS = 20      # ~8s for the box to show the typed job
@@ -5076,14 +5135,33 @@ def _drop_orphan_tail(piece: str, text: str) -> tuple[str, bool]:
     return piece, False
 
 
-def foreign_fragment(screen: str, text: str) -> str | None:
+def _drop_cut_head(piece: str, settled: bool) -> tuple[str, bool]:
+    """(the row without a trailing cut label head, whether it had one).
+
+    Live on the Mac: Claude Code folded the typed job into `[Pasted text #5 +11
+    lines]`, drew the row ending `[Pasted text #5 +11` and never drew the row
+    with `lines]`. The box stood still through the whole stall wait, and Enter
+    was withheld on a box that held only the job, five launches requeued.
+    While the box may still be redrawing, the head is a half-drawn frame and
+    the wait goes on. Once it has stood still for the stall wait, the head is
+    Claude Code's own label for st's typing (st typed into an EMPTY box), so it
+    is dropped and the rest of the row is still judged against the job."""
+    if not settled:
+        return piece, False
+    m = _PASTE_CUT_HEAD.search(piece)
+    if not m:
+        return piece, False
+    return piece[:m.start()], True
+
+
+def foreign_fragment(screen: str, text: str, *, settled: bool = False) -> str | None:
     """The first composer fragment st did not type, for a refusal reason.
 
     box_state answers FOREIGN without saying what it saw, and the frame is gone
     by the time anyone reads the report (aegis-za4f.2: a Claude job was refused
     "holds text that is not the job's" with nothing left to diagnose). Same
     reading as box_state; None when nothing is foreign."""
-    if box_state(screen, text) != FOREIGN:
+    if box_state(screen, text, settled=settled) != FOREIGN:
         return None
     frame = _composer(screen)
     _prompt_raw, body, _above = frame
@@ -5091,6 +5169,7 @@ def foreign_fragment(screen: str, text: str) -> str | None:
     rows = [first.strip("\xa0 \t")] + [row.strip("\xa0 \t") for row in body[1:]]
     for piece in _join_wrapped_paste_tokens(rows):
         piece, _tail = _drop_orphan_tail(piece, text)
+        piece, _head = _drop_cut_head(piece, settled)
         for rest in PASTE_TOKEN.split(piece):
             rest = rest.strip("\xa0 \t")
             if rest and rest not in text:
@@ -5098,12 +5177,14 @@ def foreign_fragment(screen: str, text: str) -> str | None:
     return None
 
 
-def box_state(screen: str, text: str) -> str:
+def box_state(screen: str, text: str, *, settled: bool = False) -> str:
     """What the composer holds, judged against the job text we typed.
 
     EMPTY (nothing, or only the dimmed suggestion), OURS (only our text and the
     job's last line is in), PARTIAL (only our text, still arriving), FOREIGN
-    (anything we did not type) or UNSEEN (no composer frame on screen)."""
+    (anything we did not type) or UNSEEN (no composer frame on screen).
+    `settled` says the box has stood still through the stall wait, so a paste
+    label head with no tail drawn is read as the label (`_drop_cut_head`)."""
     from .triage import INPUT_EMPTY, INPUT_PLACEHOLDER, input_state
     frame = _composer(screen)
     if frame is None:
@@ -5124,7 +5205,8 @@ def box_state(screen: str, text: str) -> str:
     pasted = False
     for piece in pieces:
         piece, tail = _drop_orphan_tail(piece, text)
-        pasted = pasted or tail
+        piece, head = _drop_cut_head(piece, settled)
+        pasted = pasted or tail or head
         # A paste token can land MID-ROW: Claude Code folds part of a long
         # typed job into "[Pasted text #1 +9 lines]" between two halves of a
         # line (aegis-e579 finding 4). Each side is a separate run of our text;
@@ -5219,6 +5301,7 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
         # end of the wait, and Enter is pressed only on a frame that is OURS.
         if state == OURS:
             break
+    settled = False
     if state != OURS:
         # On a loaded host a frame read mid-redraw can show half of a paste token
         # ("lines]" alone) or no box at all. One such frame proves nothing, so
@@ -5236,9 +5319,11 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
             still = still + 1 if now == rows else 0
             rows = now
             if still >= stall_looks:
+                settled = now is not None
+                state = box_state(screen, text, settled=settled)
                 break
     if state == FOREIGN:
-        seen = foreign_fragment(screen, text) or ""
+        seen = foreign_fragment(screen, text, settled=settled) or ""
         shown = seen if len(seen) <= 80 else seen[:77] + "..."
         return False, ("the composer holds text that is not the job's; Enter withheld"
                        + (f" (first foreign row: {shown!r})" if shown else ""))
@@ -5257,7 +5342,7 @@ def deliver(text: str, *, type_text, submit, capture, alive, sleep=time.sleep,
                                "not started")
             if live and turn_started(before, screen, text):
                 return True, f"turn started after {n} Enter(s)"
-        state = box_state(screen, text)
+        state = box_state(screen, text, settled=settled)
         if state != OURS:
             return False, (f"no turn started and the composer no longer holds just "
                            f"the job ({state}); Enter not pressed again")
@@ -6940,6 +7025,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
+            held = (current.get('end_publication') or {}).get('hold') or {}
+            if verdict == 'done' and held.get('set') is False:
+                # First, so that a shortened summary still says why.
+                from . import pr_hold
+                verdict = 'blocked'
+                summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
         if current and not current.get("result"):
             group = current.get("bound_haul") or {}
             if (group.get("started") or group.get("start_pending")) and not group.get("ending"):
