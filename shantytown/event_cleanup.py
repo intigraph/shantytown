@@ -328,6 +328,18 @@ def validation_copies(tree, run=git):
         yield p
 
 
+def job_tool_caches(tree):
+    """The job's own uv cache under `.work/job-env`, which st set for the job.
+
+    Git lists an ignored `.work/` as one entry, so `ignored_directories` never
+    names it; and a tree held for work or diagnosis would otherwise keep a
+    cache that no later job reads (a new job gets a new worktree)."""
+    from .ephemeral import JOB_TOOL_ENV
+    p = Path(tree) / '.work' / 'job-env' / JOB_TOOL_ENV['UV_CACHE_DIR']
+    if real_directory(p):       # never through a symlinked component
+        yield p
+
+
 # Beside held work only output whose name or mark proves it is a cache: `build`
 # and `dist` may hold something a job meant to keep, and an ignored `target/`
 # without cargo's mark is someone's output, not debris (#765).
@@ -620,6 +632,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                                       if tree not in blocked or held_rebuildable(p))
                     if trigger in ENDED:
                         candidates.extend((p, 'validation copy') for p in validation_copies(tree, run))
+                        candidates.extend((p, 'job tool cache') for p in job_tool_caches(tree))
                 except ValueError as error:
                     # One unreadable inventory must not stop other trees.
                     rows.append(dict(path=str(tree), bytes=0, reason=str(error)))

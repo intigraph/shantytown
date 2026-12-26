@@ -4295,6 +4295,20 @@ A Codex task job's tool shells get owner-only (0700) directories in
 `GOCACHE` uses `go-cache/`. Cargo fetches into its private registry using the
 existing sandbox network policy. These paths avoid read-only caches under HOME.
 
+A Claude job's launch line sets `UV_CACHE_DIR` to the same
+`<worktree>/.work/job-env/uv-cache/`. uv puts the project's path into the key of
+an editable install's environment, so with a shared cache every job left one
+whole environment (about 38 MB) that no later job read. With uv 0.10.2, the first
+`uv run --no-project --with-editable . --with '.[test]'` of this repository on an
+empty cache took 1.2 s and wrote 80 MB. uv has a single cache directory and no
+shared read-only layer, so the cache is per job rather than split. st creates
+nothing at launch: a job that never runs uv leaves nothing. `UV_CACHE_DIR` in the
+`[env]` table of `shantytown.toml` wins and is carried into the launch line, which
+is the only way that table reaches a job's process. The ambient value is not read.
+Codex jobs keep the job-local path, because their sandbox cannot write anywhere
+else. When a job ends, its tree goes and the cache with it. A tree kept for its
+work or for diagnosis still loses `uv-cache/`, unless a process is using it.
+
 `TMPDIR` uses `/tmp/stj-<16 hex digits>`, derived from the job name and workspace.
 Its 25-byte path leaves more than 40 bytes within the 108-byte Unix socket limit.
 The controller creates it with mode 0700 and opens it with `O_NOFOLLOW`; a symlink,

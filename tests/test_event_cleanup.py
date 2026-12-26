@@ -1663,3 +1663,49 @@ def test_validation_copy_stays_when_live_in_use_or_not_ours(validated):
     (tree / '.work/validation-link').symlink_to(outside)
     reap(validated, **window)
     assert copy.exists() and outside.exists()
+
+
+def uv_cache(tree):
+    cache = tree / '.work/job-env/uv-cache'
+    (cache / 'archive-v0/env').mkdir(parents=True)
+    (cache / 'archive-v0/env/blob').write_bytes(b'x' * 65536)
+    return cache
+
+
+@pytest.mark.parametrize('held', ['work', 'diagnosis'])
+def test_a_kept_tree_loses_the_job_uv_cache(validated, held):
+    # A new job gets a new worktree, so no later job reads this cache.
+    _, _, tree = validated
+    cache = uv_cache(tree)
+    window = {}
+    if held == 'work':
+        (tree / 'source').write_text('uncommitted\n')
+    else:
+        window = dict(retain_until=time.time() + 3600)
+    rows = reap(validated, **window)
+    assert tree.exists() and not cache.exists(), rows
+    assert any(r['path'] == str(cache) and r['reason'] == 'job tool cache' for r in rows)
+
+
+def test_a_clean_tree_goes_with_its_job_uv_cache(validated):
+    _, _, tree = validated
+    uv_cache(tree)
+    reap(validated)
+    assert not tree.exists()
+
+
+def test_job_uv_cache_stays_for_a_cycle_in_use_or_through_a_link(validated):
+    _, _, tree = validated
+    window = dict(retain_until=time.time() + 3600)
+    cache = uv_cache(tree)
+    reap(validated, trigger='cycle', **window)
+    reap(validated, busy=lambda p: True, **window)
+    assert cache.exists()
+    outside = tree.parent / 'outside-cache'
+    outside.mkdir()
+    (outside / 'kept').write_text('not the job\'s\n')
+    import shutil
+    shutil.rmtree(cache)
+    cache.symlink_to(outside)
+    reap(validated, **window)
+    assert (outside / 'kept').exists()

@@ -604,6 +604,10 @@ class ClaudeHarness:
         carried_env += "".join(f"{key}={shlex.quote(value)} "
                                for key, value in grant_environment(root, card.name).items())
         root_env = f"SHANTY_ROOT={Path(root).resolve()} " if root else ""
+        # A job's uv cache leaves with its worktree (ephemeral.job_uv_cache_env).
+        if job:
+            root_env += "".join(f"{key}={shlex.quote(value)} "
+                                for key, value in ephemeral.job_uv_cache_env(root, job).items())
         # Carry the same declared actor for Seeds and the legacy tracker.
         # This is attribution, not an authenticated signing identity.
         # BEADS_ACTOR is WHO the tracker records for a create/close/reassign
