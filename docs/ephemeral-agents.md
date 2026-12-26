@@ -1587,8 +1587,9 @@ A launch whose wait runs out goes back to the queue and the item stays claimed.
 A direct spawn requeued that way reports one outcome, `queued <ticket>: ... not
 launched yet (...)`, and no `refused` line: the queue launches it, and spawning it
 again would launch the same work twice. Each requeue increments `attempts` and updates `last_reason`
-on the same ticket. It leaves no job record, evidence or result notification
-and starts no six-hour recruitment backoff. A refusal for any other reason does
+on the same ticket. It sends no result notification and starts no six-hour
+recruitment backoff. A review or a job with verified delivery or recorded turns
+keeps its record if teardown leaves a worktree behind. A refusal for any other reason does
 not wait: it ends the launch and is recorded as before.
 
 A drain whose ticket finds no room in its harness, or a harness nobody is signed
@@ -4276,7 +4277,7 @@ composer/footer frame).
 Unavailable observations remain null, with capture errors recorded by type.
 Diagnostic storage errors warn without replacing the original delivery failure.
 
-A launch that fails this way is normally requeued once, and the requeue removes its
+A launch that fails this way is normally requeued once, and the requeue can remove its
 job ledger. Each unverified launch therefore also writes one private (0600) receipt,
 `ephemeral/launch-failures/<job>.<launch time in ms>.json`, when the failure is
 observed. It holds the job, item, attempt and ticket, the elapsed time, the prompt
@@ -5198,7 +5199,7 @@ kept in `cleanup/worktree-sweep.json` under the st root. They are written once p
 pass, never by a dry run, and an unreadable file makes all trees eligible.
 Live or bound jobs are never deferred.
 
-Removal requires a completed ledger record, absent pane and crew card, the
+Removal normally requires a completed ledger record, absent pane and crew card, the
 expected job branch and registered Git source, no source changes,
 verified projected kit bytes, and no process using the tree. Stashes require the
 kit-only proof and retained bundle described above; their HEAD must be contained
@@ -5214,15 +5215,21 @@ A regular pass records its latest word on a job's tree in the job's record
 rewritten only when the reason changes. `st agent spawn --list` shows that
 result, marked `(later sweep)`, in place of the end-of-job text.
 
-A tree with no job record cannot prove the kit files whose proof is a hash in
-that record, such as the `.claude/settings.local.json` st writes at launch. What
-st writes there depends on the job (its repository, PR and allowlist), so it
-cannot be rebuilt without the record either. Such a tree is never removed on a
-guess. When everything else about it is proven, the reap keeps it with
-`operator decision: no job record proves st wrote <paths>`, and `st agent spawn
---list` names it on an `orphan` line with its path until an operator removes it
-or it stops qualifying. These names are kept in `cleanup/orphan-decisions.json`,
-written by a regular pass and never by a dry run.
+When a review or a job with verified delivery or recorded turns is requeued
+and its worktree remains, the ended attempt keeps its ledger record and kit
+hashes. The replacement ticket owns the retry. Once the tree is gone, the
+record can age into the archive without a separate result notification.
+
+For older trees with no record, the sweep requires a job name, a real job
+directory and a worktree directory last modified at least 24 hours ago.
+Git status including ignored files must show only the ignored regular file
+`.claude/settings.local.json`. Without the original repository, PR and item,
+st cannot reconstruct the exact allowlist. It requires a JSON object containing
+only `permissions` with `allow` and `deny` string lists, and checks that the bytes
+stay unchanged across inspections. The usual branch, origin, pane, crew and
+process checks still apply. Removal uses no force. A regular pass saves the
+failed condition in `cleanup/orphan-decisions.json` for `st agent spawn --list`.
+A dry run does not update this file.
 Unknown checks retain the tree. Reap records successful removals in the job's
 worktree teardown entries. It does not delete branches.
 
