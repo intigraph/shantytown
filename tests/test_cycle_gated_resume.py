@@ -7,6 +7,7 @@ an RDF board and count every store query it makes.
 """
 import json
 from argparse import Namespace
+from pathlib import Path
 from datetime import datetime, timezone
 
 import pytest
@@ -14,6 +15,7 @@ from rdflib import RDF, Dataset, Literal, URIRef
 
 import shantytown.cli as cli
 from shantytown import plate_capacity, seeds_plate
+from shantytown.ask_visibility import is_ask
 from shantytown.dispatch import Dispatcher
 from shantytown.files import FilesRegistry, FilesTracker
 from shantytown.sd import SdTracker, StoreProof
@@ -63,12 +65,14 @@ class Board:
                 for row in self.data.query(query)]
         return {"rows": rows, "count": len(rows), "truncated": False}
 
-    def item(self, name, status="open", gates=None, priority=2, blocked_on=None, owner="worker"):
+    def item(self, name, status="open", gates=None, priority=2, blocked_on=None, owner="worker",
+             **fields):
         graph, subject = self.data.graph(URIRef(G)), URIRef(seeds_plate.SEEDS + "item/" + name)
         graph.add((subject, RDF.type, URIRef(seeds_plate.SCHEMA + "Action")))
         predicates = {key: iri for iri, key in seeds_plate.FIELDS.items()}
         values = dict(id=name, title="work " + name, status=status, assignee=owner,
                       priority=priority, issue_type="task", created_at="2029-12-01T00:00:00Z")
+        values.update(fields)
         if gates is not None:
             values["external_blocker_state"] = gates
         for key, value in values.items():
@@ -77,7 +81,24 @@ class Board:
             graph.add((subject, URIRef(seeds_plate.BLOCKED_ON[0]),
                        URIRef(seeds_plate.SEEDS + "item/" + blocked_on)))
         (self.root / "items" / f"{name}.json").write_text(json.dumps(
-            dict(title="work " + name, status=status, assignee=owner, priority=priority)))
+            dict(title="work " + name, status=status, assignee=owner, priority=priority, **fields)))
+
+    def needs_you(self):
+        """Project open Asks directly from the fixture, outside the worker plate."""
+        graph = self.data.graph(URIRef(G))
+        visible = {}
+        for subject in graph.subjects(RDF.type, URIRef(seeds_plate.SCHEMA + "Action")):
+            row = {seeds_plate.FIELDS[str(key)]: value.toPython()
+                   for key, value in graph.predicate_objects(subject)
+                   if str(key) in seeds_plate.FIELDS}
+            if is_ask(row) and row["status"] == "open" and not row.get("defer_until"):
+                visible[row["id"]] = (row["revision"], row.get("defer_until"))
+        return visible
+
+    def brief(self):
+        args = Namespace(root=self.root, checkpoint_bead="test-held", quipu_node=["example"])
+        path = cli._write_resume_brief(args, self.card, "worker", "half way through")
+        return json.loads(Path(path).read_text())["text"]
 
     def state(self, name):
         subject = URIRef(seeds_plate.SEEDS + "item/" + name)
@@ -105,6 +126,9 @@ def dispatched(text):
 def test_future_gated_checkpoint_yields_to_eligible_work(board):
     board.item("test-held", "in_progress", ledger(FUTURE), priority=0)
     board.item("test-next")
+    board.item("test-ask", issue_type="ask", revision=7, priority=0)
+    ask_before = board.state("test-ask")
+    assert board.needs_you() == {"test-ask": (7, None)}
     before = board.state("test-held")
     text, _ = board.cycle()
     assert dispatched(text) == "test-next"
@@ -112,6 +136,8 @@ def test_future_gated_checkpoint_yields_to_eligible_work(board):
     assert "checkpoint: test-held" in text
     assert "test-held stays open" in text and FUTURE in text
     assert board.state("test-held") == before
+    assert board.needs_you() == {"test-ask": (7, None)}
+    assert board.state("test-ask") == ask_before
 
 
 def test_ungated_checkpoint_resumes_as_before(board):
@@ -206,15 +232,39 @@ def test_gated_and_ungated_cycles_cost_the_same_single_read(tmp_path, monkeypatc
     assert counts == {"ungated": (0, 2, 1), "gated": (0, 2, 1)}
 
 
-def test_resume_brief_names_the_same_selection(board):
+def test_unknown_winner_survives_both_five_item_limits(board):
+    for number in range(5):
+        board.item(f"test-other-{number}", "in_progress", ledger(FUTURE))
+    board.item("test-held", "in_progress", "not-json")
+    brief = board.brief()
+    assert len(board.queries) == 2
+    prompt, queries = board.cycle()
+    assert queries == 2 and dispatched(prompt) is None
+    for text in (brief, prompt):
+        assert "test-held gate state UNKNOWN" in text
+        assert text.count("stays open") == 4
+
+
+@pytest.mark.parametrize("read_fails", [False, True])
+def test_brief_choice_is_provisional_until_dispatch(board, monkeypatch, read_fails):
     board.item("test-held", "in_progress", ledger(FUTURE))
     board.item("test-next")
-    path = cli._write_resume_brief(Namespace(root=board.root, checkpoint_bead="test-held"),
-                                   board.card, "worker", "half way through")
-    text = json.loads(open(path).read())["text"]
-    assert "on your plate: test-next" in text
+    text = board.brief()
+    assert "chosen: test-next, not started yet" in text
+    assert "re-dispatched" not in text and "is not resumed" not in text
     assert "checkpoint item: test-held" in text and "test-held stays open" in text
     assert len(board.queries) == 2
+
+    monkeypatch.setattr(plate_capacity, "_utcnow", lambda: datetime.fromisoformat(FUTURE))
+    if read_fails:
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("plate unavailable")
+        monkeypatch.setattr(board.tracker, "plate_rows", unavailable)
+    prompt, queries = board.cycle()
+    if read_fails:
+        assert dispatched(prompt) is None and "UNKNOWN" in prompt
+    else:
+        assert dispatched(prompt) == "test-held" and queries == 2
 
 
 @pytest.mark.parametrize("edge,ready", [(None, True), ("https://example.test/undeclared", False)])

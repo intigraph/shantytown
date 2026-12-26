@@ -104,8 +104,8 @@ def compose(agent: str, checkpoint: str = "", checkpoint_bead: str = "",
         pointers.append(f"  checkpoint item: {checkpoint_bead} — `st work item show "
                         f"{checkpoint_bead}`. The full notes are a comment on it.")
     if item:
-        pointers.append(f"  on your plate: {item} — it was re-dispatched to you "
-                        f"as part of the cycle.")
+        # Dispatch reads the plate again and may find a newly due gate.
+        pointers.append(f"  chosen: {item}, not started yet. Check your hook after the cycle.")
     for line in held[:5]:
         pointers.append(f"  held: {line}")
     for node in quipu_nodes:

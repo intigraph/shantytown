@@ -466,7 +466,7 @@ def _drop_held(mine, held):
         if gate is None:
             free.append(row)
         elif row.get("status") in _PLATE_RANK:
-            held.append(f"{row['id']} stays open but is not resumed: {seeds_gates.describe(gate)}")
+            held.append(f"{row['id']} stays open (held at selection): {seeds_gates.describe(gate)}")
     return free, unknown
 
 
@@ -512,7 +512,9 @@ def _select_plate(tracker, agent, seen, failures, read_ready, warn, *, held=None
     if row.get("id") in unknown:
         # Neither "held" nor "free" is proven. Only a loser may be ignored.
         reason = f"{row['id']} gate state UNKNOWN ({unknown[row['id']]})"
-        held.append(f"{reason}; read its exact gates before resuming it")
+        # Both resume prompts cap the list at five. The reason dispatch
+        # stopped must survive even when five other items are held.
+        held.insert(0, f"{reason}; read its exact gates before resuming it")
         raise RuntimeError(reason)
     revision, tx = row.get("revision"), row.get("tx")
     item = WorkItem(id=row.get("id", ""), title=row.get("title", ""),

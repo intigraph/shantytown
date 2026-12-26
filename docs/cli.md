@@ -496,7 +496,8 @@ sessions ago.
 date in the future is not put back on the hook. The cycle dispatches the next
 eligible item instead, and the brief and the prompt both name the held item, who
 holds it and until when. The item, its gate and its checkpoint are not changed.
-When the recheck date arrives the item resumes as usual. If the gate state of the
+The brief names a provisional choice. Dispatch checks the plate again, so a
+checkpoint that becomes due between reads can resume instead. If the gate state of the
 item that would resume cannot be read, the cycle reports it as UNKNOWN and submits
 a status prompt, not a dispatch. The gates come from the plate read the cycle
 already makes; a board read through the `sd` command line does not carry them, and
