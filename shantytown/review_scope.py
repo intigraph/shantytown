@@ -35,6 +35,8 @@ justify REQUEST CHANGES. With only follow-ups, APPROVE if all checks allow it.
 Never file follow-ups yourself. Give enough detail to file each independently.
 Use this exact summary format, starting with APPROVE or REQUEST CHANGES alone.
 Keep both headings, leaving empty sections blank. Use one line per finding.
+Put unnumbered notes only under {OUT}. Start notes with words, not digits.
+If refused for format, nothing was saved. Correct the summary and send it again.
 Example with findings:
 ```
 REQUEST CHANGES
@@ -51,32 +53,53 @@ APPROVE
 ```"""
 
 
-def groups(summary):
-    """Parse the two sections without guessing the disposition of prose."""
+def _quote(line):
+    from .jobs import mask_secrets
+    return repr(mask_secrets(line)[:120])
+
+
+def groups(summary, *, verdict=None):
+    """Keep notes in the report but never return them for follow-up filing."""
     from .entities_used import strip
     lines = [line.strip() for line in strip(summary).splitlines() if line.strip()]
-    if (len(lines) < 3 or lines[1] != IN or lines.count(IN) != 1 or lines.count(OUT) != 1
-            or lines[0] not in ("APPROVE", "REQUEST CHANGES")):
-        raise ValueError("expected verdict, in-scope findings and out-of-scope follow-ups")
-    split = lines.index(OUT)
-    inside, outside = lines[2:split], lines[split + 1:]
-    for line in inside + outside:
+    heading = lines[0] if lines else ""
+    errors = []
+    if heading not in ("APPROVE", "REQUEST CHANGES"):
+        errors.append(f"expected APPROVE or REQUEST CHANGES, got {_quote(heading)}")
+    elif verdict is not None and heading != ("APPROVE" if verdict == "approve" else "REQUEST CHANGES"):
+        errors.append(f"review heading disagrees with verdict: {_quote(heading)}")
+
+    inside, outside = [], []
+    section = None
+    for position, line in enumerate(lines[1:], 1):
+        if line in (IN, OUT):
+            if (line == IN and position != 1) or (line == OUT and section != IN):
+                errors.append(f"unexpected {_quote(line)}, expected {IN} then {OUT} once each")
+            section = line
+            continue
+        if section is None:
+            errors.append(f"expected {IN} after verdict, got {_quote(line)}")
+            continue
+        if section == OUT and not line[0].isdigit():
+            continue
         finding, _, reason = line.partition("|")
         if not re.fullmatch(r"\d+\.\s+\S.*", finding) or not reason.strip():
-            raise ValueError("each numbered finding needs | and a scope reason")
+            errors.append(f"{section}: {_quote(line)} expected '1. Finding | scope reason'")
+            continue
+        (inside if section == IN else outside).append(line)
+
+    for required in (IN, OUT):
+        if required not in lines[1:]:
+            errors.append(f"missing {required}")
+    if verdict == "request-changes" and not inside:
+        errors.append("REQUEST CHANGES needs an in-scope finding")
+    if errors:
+        raise ValueError("; ".join(errors))
     return inside, outside
 
 
 def validate(verdict, summary):
-    inside, _ = groups(summary)
-    # The briefing lets the entities-used block stand anywhere, so a block
-    # placed first must not be read as the heading.
-    from .entities_used import strip
-    if strip(summary).strip().splitlines()[0].strip() != ("APPROVE" if verdict == "approve" else "REQUEST CHANGES"):
-        raise ValueError("review heading disagrees with verdict")
-    if verdict == "request-changes" and not inside:
-        # Never manufacture a signed approval from an inconsistent report.
-        raise ValueError("REQUEST CHANGES needs an in-scope finding")
+    groups(summary, verdict=verdict)
 
 
 def repair_summary(review):

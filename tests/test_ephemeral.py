@@ -8878,6 +8878,44 @@ def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatc
     assert capsys.readouterr().err.strip() == "refused: protected job report unproved (OSError)"
 
 
+def test_review_scope_reports_all_bad_lines_and_verdict_errors():
+    from shantytown import review_scope as scope
+    summary = f"APPROVE\n{scope.IN}\nCI unknown\n1. Missing bar\n{scope.OUT}\n2. Empty |\n3) Wrong | reason"
+    with pytest.raises(ValueError) as error:
+        scope.validate("request-changes", summary)
+    message = str(error.value)
+    assert message.index("CI unknown") < message.index("1. Missing bar") < message.index("2. Empty")
+    assert "3) Wrong" in message and "scope reason" in message
+    assert "disagrees" in message and "needs an in-scope finding" in message
+
+
+def test_review_scope_limits_and_masks_bad_line():
+    from shantytown import review_scope as scope
+    line = "token=hidden-value " + "x" * 150
+    with pytest.raises(ValueError) as error:
+        scope.groups(f"APPROVE\n{scope.IN}\n{line}\n{scope.OUT}")
+    message = str(error.value)
+    assert "hidden-value" not in message and "[REDACTED]" in message
+    assert "x" * 90 in message and "x" * 120 not in message
+    assert len(message.splitlines()) == 1
+
+
+def test_review_scope_notes_alone_cannot_request_changes():
+    from shantytown import review_scope as scope
+    summary = f"REQUEST CHANGES\n{scope.IN}\n{scope.OUT}\nCI unknown"
+    with pytest.raises(ValueError, match="needs an in-scope finding"):
+        scope.validate("request-changes", summary)
+
+
+@pytest.mark.parametrize("sections", [
+    ["OUT", "IN"], ["IN", "IN", "OUT"], ["IN", "OUT", "OUT"], ["IN"], ["OUT"],
+])
+def test_review_scope_requires_both_sections_once_in_order(sections):
+    from shantytown import review_scope as scope
+    with pytest.raises(ValueError):
+        scope.validate("approve", "\n".join(["APPROVE", *(getattr(scope, name) for name in sections)]))
+
+
 @pytest.mark.parametrize("answer", [True, False, None, 1, OSError()])
 def test_result_delivery_survives_restart_and_repeated_ending(tmp_path, answer, capsys):
     from shantytown.stop_event import _drain
