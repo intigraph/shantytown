@@ -1415,7 +1415,7 @@ count = 10
 Both thresholds are positive integers. Claude and Codex prompt hooks attach
 pending notices to an existing turn. Otherwise the count threshold sends one
 pane message, and the first non-dry-run job reap at or after the age threshold
-does the same. A regular `st tend` pass counts as a reap. With a pass every
+does the same. A regular `st fleet tend` pass counts as a reap. With a pass every
 12 minutes, delivery can run up to 12 minutes past the threshold (up to 42
 minutes total at the default), assuming successful passes and an available
 pane. Run the reaper regularly on each host. Stopped recipients route
