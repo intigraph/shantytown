@@ -12138,6 +12138,7 @@ def _pressure_reap(a, policy) -> list[str]:
     from . import job_scratch
     try:
         with _measure_sweep('job-scratch'):
+            job_scratch.observe(a.root)
             for row in job_scratch.sweep(a.root, policy):
                 print(f"  disk: {row['line']}", file=sys.stderr)
     except (OSError, ValueError, subprocess.SubprocessError, eph.Refused) as error:

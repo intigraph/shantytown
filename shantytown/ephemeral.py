@@ -5344,6 +5344,11 @@ def _bounds_prompt(rec: dict) -> str:
     root = (ROOT_REFUSED + ROOT_STOP + job_ssh.start_text(rec) if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
+    root += ("For test trees in your own scratch folder use `git worktree add --detach` "
+             "or `git clone --shared`, never `cp -a`. Link node_modules read-only, never copy it. "
+             "Keep at most 2 trees at once. Before reporting, remove only your own test trees. "
+             "Never delete another session's folder or uncommitted or unpushed work. "
+             "Keep review logs and small results.\n")
     if rec.get("test_workers"):
         # Agents passed -n auto, or a larger -n, and several jobs overloaded one host.
         root += (f"Test runs: this job's share of the host is {rec['test_workers']} test "
