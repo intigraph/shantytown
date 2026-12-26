@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts/check-pr-title.py'
@@ -66,8 +67,32 @@ def test_push_does_not_require_pr_payload(monkeypatch):
     assert subprocess.run([sys.executable, str(SCRIPT)], capture_output=True).returncode == 0
 
 
-def test_title_edit_rechecks_already_required_jobs():
-    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-    assert 'types: [opened, synchronize, reopened, edited, ready_for_review]' in workflow
-    test_job = workflow.split('  test:', 1)[1].split('\n  order-independence:', 1)[0]
-    assert 'python scripts/check-pr-title.py' in test_job
+@pytest.mark.parametrize('head,accepted', [('a', True), ('b', False), ('', False)])
+def test_merge_group_requires_matching_head(monkeypatch, head, accepted):
+    monkeypatch.setenv('GITHUB_EVENT_NAME', 'merge_group')
+    monkeypatch.setenv('GITHUB_SHA', 'a')
+    monkeypatch.setenv('GROUP_HEAD', head)
+    assert (policy.main() == 0) is accepted
+
+
+def test_edits_only_trigger_the_standalone_title_check():
+    workflows = ROOT / '.github/workflows'
+    suite = yaml.safe_load((workflows / 'ci.yml').read_text())
+    actions = {'opened', 'synchronize', 'reopened', 'ready_for_review'}
+    assert suite[True]['push'] == {'branches': ['main']}
+    assert suite[True]['pull_request']['branches'] == ['main']
+    assert set(suite[True]['pull_request']['types']) == actions
+    assert 'check-pr-title.py' not in str(suite['jobs'])
+
+    title = yaml.safe_load((workflows / 'pr-title.yml').read_text())
+    assert title[True]['pull_request']['branches'] == ['main']
+    assert set(title[True]['pull_request']['types']) == actions | {'edited'}
+    assert title[True]['merge_group'] == {'types': ['checks_requested']}
+    job = title['jobs']['pr-title']
+    assert job['name'] == 'pr-title'
+    assert 'if' not in job and 'needs' not in job
+    assert not job.get('continue-on-error')
+    step, = [s for s in job['steps'] if s.get('name') == 'Conventional squash title']
+    assert 'if' not in step and not step.get('continue-on-error')
+    assert step['run'] == 'python scripts/check-pr-title.py'
+    assert step['env']['GROUP_HEAD'] == '${{ github.event.merge_group.head_sha }}'
