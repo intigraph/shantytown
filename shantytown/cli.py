@@ -25164,6 +25164,12 @@ def _tend_once(a, quiet: bool = False) -> int:
         if announced:
             print(f"  🌱 announced {len(announced)} new seed(s): "
                   f"{', '.join(announced)}", file=sys.stderr)
+        # Each host can have different [operator] settings, even on a shared board.
+        gateway = gov_metrics_mod.PUSHGATEWAY_ENV
+        if gov_metric_lanes and cfg.env.get(gateway, os.environ.get(gateway, "")).strip():
+            from . import vocabulary_metrics
+            _sweep("stored-vocabulary", lambda: vocabulary_metrics.refresh(a.root))
+
         def _priority_report():
             for note in _priority_fleet_notes(a, _registry(a), panes):
                 _log(note)

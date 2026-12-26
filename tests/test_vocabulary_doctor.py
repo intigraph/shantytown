@@ -9,8 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from shantytown import governor_metrics, vocabulary_metrics
 from shantytown import cli, config, operator_policy, seeds_plate, vocabulary_doctor
 
+_REAL_LOAD = operator_policy._load
 G = "https://seeds.example/project/demo"
 PROOF = SimpleNamespace(graph=G, quipu_url="https://quipu.example")
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -111,7 +113,7 @@ def test_doctor_reads_aliases_from_the_callers_root(monkeypatch, tmp_path):
 
 # --- stored operator naming ---------------------------------------------------
 
-def _naming_store(monkeypatch, *, labels=(), title=None, notes=None):
+def _naming_store(monkeypatch, *, labels=(), title=None, notes=None, blocker=False):
     """One item carrying the given labels, title and notes, in a real store."""
     rdflib = pytest.importorskip("rdflib")
     dataset = rdflib.Dataset()
@@ -119,6 +121,8 @@ def _naming_store(monkeypatch, *, labels=(), title=None, notes=None):
     schema = rdflib.Namespace(seeds_plate.SCHEMA)
     item = rdflib.URIRef(seeds_plate.SEEDS + "item/one")
     graph.add((item, schema.name, rdflib.Literal(title or "ordinary work")))
+    if blocker:
+        dataset.graph(rdflib.URIRef(G)).add((item, rdflib.URIRef(OLD + "blockedOn"), item))
     for label in labels:
         graph.add((item, schema.keywords, rdflib.Literal(label)))
     if notes:
@@ -192,3 +196,58 @@ def test_naming_leg_cannot_tell_on_unreadable_policy_store_or_rows(monkeypatch):
         monkeypatch.setattr(seeds_plate, "_query", lambda *a, rows=rows: {"rows": rows})
         assert vocabulary_doctor.check_naming(lambda: PROOF)[0] == vocabulary_doctor.CANNOT_TELL
     assert vocabulary_doctor.check_naming(lambda: None)[0] == vocabulary_doctor.OK
+
+
+def test_daily_vocabulary_is_local_to_each_governor_instance(tmp_path, monkeypatch):
+    monkeypatch.setattr(operator_policy, "_load", _REAL_LOAD)
+    _naming_store(monkeypatch, labels=["needs-avery"], title="ASK Avery: help",
+                  notes="avery_quote: help", blocker=True)
+    monkeypatch.setattr(vocabulary_doctor, "tracker_proof", lambda root: PROOF)
+    reads = []
+    query = seeds_plate._query
+
+    def counted(*args):
+        reads.append(1)
+        return query(*args)
+
+    monkeypatch.setattr(seeds_plate, "_query", counted)
+    sent = {}
+    monkeypatch.setattr(governor_metrics, "_push", lambda url, job, instance, body, **kw:
+                        sent.update({(job, instance): body}))
+    for host, expected in (("default", 4), ("configured", 0)):
+        root = tmp_path / host
+        root.mkdir()
+        if host == "configured":
+            config.config_path(root).write_text(
+                f'[operator]\nname = "avery"\nvocabulary_aliases = ["{OLD}"]\n')
+        vocabulary_metrics.refresh(root, now=100)
+        vocabulary_metrics.refresh(root, now=101)
+        assert governor_metrics.publish(root, [], now=102, instance=host,
+                                        url="http://gw.invalid") == governor_metrics.OK
+        body = sent[governor_metrics.JOB, host]
+        assert f"st_unread_stored_spellings {expected}" in body.splitlines()
+        assert "[operator]" in body
+    assert len(reads) == 2
+
+
+def test_failed_daily_read_drops_old_zero_and_does_not_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(vocabulary_doctor, "tracker_proof", lambda root: PROOF)
+    reads = []
+
+    def query(*args):
+        reads.append(1)
+        if len(reads) > 1:
+            raise TimeoutError
+        return dict(rows=[], count=0, truncated=False)
+
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    assert vocabulary_metrics.metrics(tmp_path, 0) == ""
+    vocabulary_metrics.refresh(tmp_path, now=0)
+    assert "st_unread_stored_spellings 0" in vocabulary_metrics.metrics(tmp_path, 1)
+    day = vocabulary_metrics.DAY
+    assert vocabulary_metrics.metrics(tmp_path, day) == ""
+    with pytest.raises(TimeoutError):
+        vocabulary_metrics.refresh(tmp_path, now=day)
+    vocabulary_metrics.refresh(tmp_path, now=day + 60)
+    assert vocabulary_metrics.metrics(tmp_path, day + 60) == ""
+    assert len(reads) == 2
