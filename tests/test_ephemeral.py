@@ -9294,7 +9294,7 @@ def codex_report(store, monkeypatch):
     return root, rec, eph.report_file(rec)
 
 
-@pytest.mark.parametrize("stage", ["lock", "result", "after"])
+@pytest.mark.parametrize("stage", ["run", "lock", "result", "after"])
 @pytest.mark.parametrize("code", ["EROFS", "EACCES", "EPERM"])
 def test_report_readonly_ledger(codex_report, monkeypatch, capsys, stage, code):
     import errno
@@ -9303,6 +9303,8 @@ def test_report_readonly_ledger(codex_report, monkeypatch, capsys, stage, code):
     create, write = eph._create_lock, eph._write_record
 
     def lock(filename, directory):
+        if stage == "run" and filename == f".run-{rec['name']}.lock":
+            raise OSError(getattr(errno, code), "denied")
         if stage == "lock" and filename == eph._reporter_file(rec["name"]):
             raise OSError(getattr(errno, code), "denied")
         return create(filename, directory)

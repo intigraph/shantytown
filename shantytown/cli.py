@@ -171,6 +171,7 @@ from __future__ import annotations
 
 from .plate_capacity import PlateFull, CapacityUnknown
 import argparse
+import errno
 import contextlib
 import dataclasses
 import functools
@@ -6830,6 +6831,17 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
     return (rec if detached else eph.read(a.root, name) or rec), problems
 
 
+_REPORT_STORAGE_ERRORS = (errno.EROFS, errno.EACCES, errno.EPERM)
+
+
+def _report_storage_message(error):
+    return (
+        f"cannot store report ({errno.errorcode[error.errno]}). "
+        "Write the report to a file in your own folder and run ONE plain command: "
+        "st agent spawn --report --verdict V --summary-file FILE. Nothing was saved."
+    )
+
+
 def _spawn_report_end(a, name, verdict, summary, *, retry_safe=False, **kw):
     """The ending a job reports from inside its own pane. Marked until it has
     returned, so that the teardown it starts, or a reaper, does not stop it."""
@@ -6844,10 +6856,8 @@ def _spawn_report_end(a, name, verdict, summary, *, retry_safe=False, **kw):
             entered = True
             return _spawn_end(a, name, verdict, summary, "report", detached=True, **kw)
     except (eph.Refused, OSError) as error:
-        import errno
         cause = error.__cause__ if isinstance(error, eph.Refused) else error
-        if not retry_safe or not isinstance(cause, OSError) or cause.errno not in (
-                errno.EROFS, errno.EACCES, errno.EPERM):
+        if not retry_safe or not isinstance(cause, OSError) or cause.errno not in _REPORT_STORAGE_ERRORS:
             raise
         # A directory sync or teardown can fail after the atomic replacement.
         # An absent or unreadable record proves nothing about delivery.
@@ -6861,11 +6871,7 @@ def _spawn_report_end(a, name, verdict, summary, *, retry_safe=False, **kw):
             if isinstance(error, OSError):
                 raise eph.Refused(str(error)) from error
             raise
-        raise eph.Refused(
-            f"cannot store report ({errno.errorcode[cause.errno]}). "
-            "Write the report to a file in your own folder and run ONE plain command: "
-            "st agent spawn --report --verdict V --summary-file FILE. Nothing was saved."
-        ) from error
+        raise eph.Refused(_report_storage_message(cause)) from error
 
 
 def _spawn_release_slot(a, policy, actor, role_of):
@@ -6940,8 +6946,7 @@ def _report_identity(a, policy, actor, inside):
     return me
 
 
-def _report_ledger_read_only(root, name):
-    import errno
+def _report_ledger_read_only(root, name, *, final_report=False):
     from . import ephemeral as eph
 
     # Check before posting comments or changing a member. Once delivery starts
@@ -6950,6 +6955,19 @@ def _report_ledger_read_only(root, name):
         with eph.run_lock(root, name):
             return False
     except OSError as error:
+        if error.errno not in _REPORT_STORAGE_ERRORS:
+            raise
+        if final_report:
+            try:
+                job = eph.read(root, name) or {}
+            except (OSError, ValueError, eph.Refused):
+                job = {}
+            if "result" not in job or job["result"] is not None:
+                print(f"cannot lock report ledger ({errno.errorcode[error.errno]})", file=sys.stderr)
+                return True
+            if job.get("harness") == "codex" and job.get("job") != "review":
+                print(_report_storage_message(error), file=sys.stderr)
+                return True
         if error.errno != errno.EROFS:
             raise
         print("Nothing was saved. The ledger is read-only. The command must stand alone. Please "
@@ -7427,7 +7445,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # Migrated hosts require the verified job principal. Compatibility
             # mode retains the workspace/ancestry and matching-claim checks.
             me = _report_identity(a, policy, actor, inside)
-            if not a.dry_run and _report_ledger_read_only(a.root, me):
+            if not a.dry_run and _report_ledger_read_only(a.root, me, final_report=not member):
                 return REFUSED
             # Before the verdict is read: a job that dropped its own deny rules
             # has no verdict worth taking, whatever it says.
