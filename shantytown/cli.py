@@ -14175,9 +14175,10 @@ def _cmd_stop(a) -> int:
             result = _stop_command(a)
             return result
         finally:
-            if result != OK and agent_hold.store(a.root).get(a.agent) == record:
-                agent_hold.notify_failure(a.root, a.agent, record,
-                                          items=getattr(a, '_release_items', ()))
+            # A replacement hold cancels the stop but cannot undo a partial release.
+            items = getattr(a, "_release_items", ())
+            if result != OK and (items or agent_hold.store(a.root).get(a.agent) == record):
+                agent_hold.notify_failure(a.root, a.agent, record, items=items)
     return _stop_command(a)
 
 

@@ -742,3 +742,72 @@ def test_drain_rechecks_after_handoff(tmp_path, drain_stop, monkeypatch, operato
     assert f.panes.exists("team")
     record = agent_hold.store(tmp_path).get("team")
     assert (record.by == "operator") if operator else record is None
+
+
+def test_drain_failed_batch_survives_hold_change(tmp_path, drain_stop, monkeypatch):
+    from shantytown import agent_hold
+
+    f = drain_stop
+    items = [f.tracker.create("parked", priority=2, assignee="team") for _ in range(3)]
+    update = f.tracker.update
+    returned = []
+
+    def release(key, **kwargs):
+        if returned:
+            raise OSError("second release failed")
+        result = update(key, **kwargs)
+        returned.append(key)
+        agent_hold.clear(tmp_path, "team")
+        agent_hold.hold(tmp_path, "team", "operator")
+        return result
+
+    monkeypatch.setattr(f.tracker, "update", release)
+    assert f.stop() != 0
+    assert f.panes.exists("team")
+    assert agent_hold.store(tmp_path).get("team").by == "operator"
+    assert not f.tracker.get(returned[0]).assignee
+    notice, = f.box.unread("ops")
+    assert all(item.id in notice.body for item in items)
+
+
+def test_drain_failed_batch_after_refusal(tmp_path, drain_stop, monkeypatch, capsys):
+    from shantytown import agent_hold
+
+    f = drain_stop
+    hold = agent_hold.store(tmp_path).get("team")
+    urgent = f.tracker.create("urgent", priority=0, assignee="team")
+    assert f.stop() != 0
+    first, = f.box.unread("ops")
+    assert "stop failed" in first.body
+    assert agent_hold.store(tmp_path).get("team") == hold
+    f.tracker.update(urgent.id, assignee="")
+    f.tracker.create("parked", priority=2, assignee="team")
+    update = f.tracker.update
+    late = []
+
+    def release(key, **kwargs):
+        if late:
+            raise OSError("late release failed")
+        late.append(f.tracker.create("late", priority=0, assignee="team").id)
+        return update(key, **kwargs)
+
+    monkeypatch.setattr(f.tracker, "update", release)
+    assert f.stop() == 0
+    assert not f.panes.exists("team")
+    notices = f.box.unread("ops")
+    assert len(notices) == 2
+    assert any("post-stop" in n.body and late[0] in n.body for n in notices)
+    agent_hold.notify_failure(tmp_path, "team", hold, stopped=True, items=late)
+    assert len(f.box.unread("ops")) == 2
+    assert "administrator notice failed" not in capsys.readouterr().err
+
+
+def test_drain_failure_key_tracks_phase_and_batch(tmp_path, drain_stop, capsys):
+    from shantytown import agent_hold
+
+    hold = agent_hold.store(tmp_path).get("team")
+    for stopped, items in [(False, ["b", "a"]), (False, ["a", "b"]),
+                           (True, ["a", "b"]), (True, ["a"])]:
+        agent_hold.notify_failure(tmp_path, "team", hold, stopped=stopped, items=items)
+    assert len(drain_stop.box.unread("ops")) == 3
+    assert "administrator notice failed" not in capsys.readouterr().err

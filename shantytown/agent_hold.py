@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -98,10 +100,13 @@ def notify_failure(root, agent, record, *, items=(), stopped=False):
         admin = next(c.name for c in cli._registry(args).all().exact()
                      if c.role == "administrator")
         status = "post-stop release failed" if stopped else "stop failed"
+        items = sorted(items)
+        identity = json.dumps([agent, record.at, stopped, items], separators=(",", ":"))
+        key = hashlib.sha256(identity.encode()).hexdigest()
         detail = f" Check item releases: {', '.join(items)}." if items else ""
         cli._inbox(args).deliver_once(
             admin, f"Dream drain {status} for {agent}.{detail} "
             f"Inspect agent-holds/{agent}.stop.log before retrying.",
-            f"dream-stop-failure:{agent}:{record.at}")
+            f"dream-stop-failure:{key}")
     except Exception as error:
         print(f"dream drain: administrator notice failed ({error!r})", file=sys.stderr)
