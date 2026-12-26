@@ -367,3 +367,67 @@ def test_kept_file_does_not_select_incoming_deletion(review, tmp_path):
     git('commit', '-qm', 'fix')
     result = delta(review, old, advance(review, tmp_path))
     assert 'path/child' not in result and '+repair' in result
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_incoming_change_taken_back_after_clean_merge(review, tmp_path, existing):
+    def git(*args):
+        subprocess.run(['git', *args], cwd=tmp_path, check=True)
+
+    path = tmp_path / 'x'
+    if existing:
+        git('switch', 'main')
+        path.write_text('original\n')
+        git('add', 'x')
+        git('commit', '-qm', 'original')
+        git('switch', 'topic')
+        git('merge', '-qm', 'initial merge', 'main')
+    old = advance(review, tmp_path)
+    git('switch', 'main')
+    path.write_text('incoming\n')
+    git('add', 'x')
+    git('commit', '-qm', 'incoming')
+    git('switch', 'topic')
+    git('merge', '-qm', 'clean merge', 'main')
+    git('restore', '--source', old, '--staged', '--worktree', 'x')
+    git('commit', '-qm', 'take back')
+    result = delta(review, old, advance(review, tmp_path))
+    files, rest = result.split('## Incoming main commits')
+    patch = rest.split('## Patch')[1]
+    assert ('M\tx' if existing else 'D\tx') in files
+    assert 'incoming change taken back' in files and 'incoming change taken back' in patch
+    assert '-incoming' in patch
+    assert ('+original' if existing else 'deleted file mode') in patch
+    assert 'a/file' not in patch
+
+
+def test_large_parts_render_once(review, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    old = review[3]
+    (tmp_path / 'file').write_text('a' * 69715 + '\n')
+    subprocess.run(['git', 'commit', '-qam', 'large'], cwd=tmp_path, check=True)
+    new = advance(review, tmp_path)
+    render = Mock(wraps=review_delta.render)
+    monkeypatch.setattr(review_delta, 'render', render)
+    full = delta(review, old, new)
+    count = (len(full) + review_delta.PART_SIZE - 1) // review_delta.PART_SIZE
+    pieces = [delta(review, old, new + f':{i}').split('\n', 1)[1]
+              for i in range(1, count + 1)]
+    assert ''.join(pieces) == full
+    assert count == 5 and len(pieces[0]) == 16000
+    assert render.call_count == 1
+
+
+def test_cached_part_requires_current_proof(review, monkeypatch):
+    rec, info, _, new, foreign = review
+    rows = [dict(rec, spawned_at=1, observed_pr_head=foreign)]
+    monkeypatch.setattr(eph, 'review_records', lambda *args: rows)
+    assert '-unrelated' in delta(review, foreign, new + ':1')
+    rows.clear()
+    with pytest.raises(eph.Refused, match='OLD'):
+        delta(review, foreign, new + ':1')
+    rows.append(dict(rec, spawned_at=1, observed_pr_head=foreign))
+    info['base']['sha'] = new
+    with pytest.raises(eph.Refused, match='NEW is already in main'):
+        delta(review, foreign, new + ':1')

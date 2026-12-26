@@ -1,4 +1,5 @@
 """Two-tree review evidence from controller-bound commit objects."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from . import ephemeral as eph, forge_lifecycle, pr_events, pr_preflight
 from .job_reads import bounded_output
 
 LIMIT = pr_preflight.DIFF_LIMIT
-PART_SIZE = 4000
+PART_SIZE = 16000
 FETCH_LIMIT = 64 * 1024 * 1024
 
 
@@ -85,20 +86,48 @@ def compare(rec, info, old, new, *, root, part=0):
         raise eph.Refused('NEW is not a verified head of this PR')
     known_old = old in prior and prior[old][0] < cutoff
     try:
-        with tempfile.TemporaryDirectory() as directory:
-            result = render(rec, directory, old, new, main, known_old)
-            if not part:
-                return result
-            count = (len(result) + PART_SIZE - 1) // PART_SIZE
-            if part > count:
-                raise eph.Refused(f'PR delta has only {count} parts')
-            start = (part - 1) * PART_SIZE
-            page = f'Part {part}/{count} (main {main})\n' + result[start:start + PART_SIZE]
-            if len(page.encode()) > LIMIT:
-                raise eph.Refused('forge diff exceeds read bound; response UNKNOWN')
-            return page
+        result = comparison(rec, root, old, new, main, known_old, part)
+        if not part:
+            return result
+        count = (len(result) + PART_SIZE - 1) // PART_SIZE
+        if part > count:
+            raise eph.Refused(f'PR delta has only {count} parts')
+        start = (part - 1) * PART_SIZE
+        page = f'Part {part}/{count} (main {main})\n' + result[start:start + PART_SIZE]
+        if len(page.encode()) > LIMIT:
+            raise eph.Refused('forge diff exceeds read bound; response UNKNOWN')
+        return page
     except (OSError, UnicodeError, subprocess.SubprocessError, pr_preflight.Refused):
         raise eph.Refused('PR delta unavailable; response UNKNOWN') from None
+
+
+def comparison(rec, root, old, new, main, known_old, part):
+    # Separate CLI invocations share a bounded set of controller-owned slots.
+    # A collision costs a render. Never reuse an earlier-head exception when
+    # OLD now requires ancestry proof.
+    if root is not None:
+        slot = hashlib.sha256(rec['name'].encode()).hexdigest()[0]
+        path = Path(root) / 'review-deltas' / slot
+        key = [1, rec['name'], rec.get('spawned_at'), *pr_events.scope(rec),
+               str(rec.get('worktree_of') or rec.get('checkout')), old, new, main, known_old]
+        if part:
+            try:
+                with eph._open_record(root, path) as (stream, meta):
+                    eph._trusted_file(meta)
+                    # JSON escapes can expand a byte to six ASCII characters.
+                    if meta.st_size <= 6 * LIMIT + 8192:
+                        cached = json.load(stream)
+                        if isinstance(cached, dict) and cached.get('key') == key:
+                            result = cached.get('result')
+                            if isinstance(result, str) and len(result.encode()) <= LIMIT:
+                                return result
+            except (FileNotFoundError, json.JSONDecodeError):
+                pass
+    with tempfile.TemporaryDirectory() as directory:
+        result = render(rec, directory, old, new, main, known_old)
+    if root is not None and (part or len(result) > PART_SIZE):
+        eph._write_record(root, path, dict(key=key, result=result))
+    return result
 
 
 def render(rec, directory, old, new, main, known_old):
@@ -157,8 +186,24 @@ def render(rec, directory, old, new, main, known_old):
 
     paths = changed(old, new)
     omitted = paths.copy()
+    comparisons = []
     for base in common:
-        omitted.difference_update(changed(base, new))
+        against_base = changed(base, new)
+        omitted.difference_update(against_base)
+        # A later commit can undo a clean merge and leave OLD == NEW.
+        # Restrict the extra patch to changes brought in since OLD, or
+        # unchanged topic work would reappear on every linear repair.
+        candidates = against_base - paths
+        if candidates:
+            ancestors = git('merge-base', '--all', old, base, allow_exit_one=True)
+            if ancestors is not None:
+                incoming_paths = set()
+                for ancestor in ancestors.splitlines():
+                    if ancestor != base:
+                        incoming_paths.update(changed(ancestor, base))
+                candidates &= incoming_paths
+            if candidates:
+                comparisons.append((base, candidates, against_base - candidates))
     kept = paths - omitted
     note = ''
     if omitted:
@@ -176,23 +221,30 @@ def render(rec, directory, old, new, main, known_old):
         if restored:
             note += ', '.join(map(json.dumps, sorted(restored))) + '\n'
 
-    specs = []
-    if omitted and kept:
-        specs = [':(literal)' + name for name in sorted(kept)]
-        # Even a literal file path selects descendants when the other tree
-        # has a directory there. Exclude those incoming paths explicitly.
-        for name in sorted(omitted):
-            parent = name.rpartition('/')[0]
-            while parent:
-                if parent in kept:
-                    specs.append(':(exclude,literal)' + name)
-                    break
-                parent = parent.rpartition('/')[0]
+    def patch(left, selected, excluded, flags):
+        if not selected:
+            return ''
+        specs = []
+        if excluded:
+            specs = [':(literal)' + name for name in sorted(selected)]
+            # Even a literal file path selects descendants when the other tree
+            # has a directory there. Exclude those incoming paths explicitly.
+            for name in sorted(excluded):
+                parent = name.rpartition('/')[0]
+                while parent:
+                    if parent in selected:
+                        specs.append(':(exclude,literal)' + name)
+                        break
+                    parent = parent.rpartition('/')[0]
+
+        return git('diff', *options, '--ignore-submodules=none', *flags, left, new, '--', *specs)
 
     def diff(*flags):
-        if not kept:
-            return ''
-        return git('diff', *options, '--ignore-submodules=none', *flags, old, new, '--', *specs)
+        text = patch(old, kept, omitted, flags)
+        for base, selected, excluded in comparisons:
+            text += f'\nincoming change taken back ({base}..{new})\n'
+            text += patch(base, selected, excluded, flags)
+        return text
 
     incoming = (*common, '^' + old, '--')
     total = git('rev-list', '--count', *incoming).strip()
