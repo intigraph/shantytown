@@ -1013,9 +1013,9 @@ def test_kept_body_cuts_at_the_marker_when_no_fence_hides_it():
     """The red case: a body whose only marker is st's loses that section."""
     body = f'Notes.\n\n{checkpoint.SUMMARY_SECTION}\n\nold summary'
     assert checkpoint.kept_body(body, 'new') == f'Notes.\n\n{checkpoint.SUMMARY_SECTION}\n\nnew'
-    # An unclosed fence hides everything after it, so nothing is cut.
     open_fence = f'Notes.\n\n```\n{checkpoint.SUMMARY_MARKER}\nold'
-    assert checkpoint.kept_body(open_fence, 'new').startswith(open_fence + '\n\n')
+    assert checkpoint.kept_body(open_fence, 'new') == (
+        f'Notes.\n\n```\n```\n\n{checkpoint.SUMMARY_SECTION}\n\nnew')
 
 
 def test_kept_body_on_a_private_target_carries_one_item_link(source, monkeypatch):
@@ -2425,7 +2425,7 @@ def test_public_repair_removes_private_trailer_without_replacing_prose(
     assert api(f"repos/{rec['repo']}/pulls/7")['body'] == prose
 
 
-@pytest.mark.parametrize('example', ['Notes.\n\n{}\nMore notes.', '```text\n\n{}\n```', '~~~\n\n{}\n'])
+@pytest.mark.parametrize('example', ['Notes.\n\n{}\nMore notes.', '```text\n\n{}\n```', '~~~\n\n{}\n~~~'])
 def test_public_repair_preserves_authored_item_examples(source, monkeypatch, example):
     body = example.format('Bead: ' + source[2]['item'])
     _, rec, head, api, writes, _ = _existing_pr(
@@ -2441,3 +2441,30 @@ def test_private_repair_keeps_terminated_item_link(source, monkeypatch):
     checkpoint.record_body_set(rec, 7)
     checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
     assert writes[0][1]['body'] == checkpoint.kept_body(body, SUMMARY) + '\n\nBead: ' + rec['item']
+
+
+@pytest.mark.parametrize('fence', ['~~~', '```'])
+def test_private_ending_closes_fence_before_report_and_public_repair(source, monkeypatch, fence):
+    prose = f'Notes.\n\n{fence}text\nsample'
+    _, rec, _, api, writes = _job_set_body(source, monkeypatch, body=prose, visibility='private')
+    path = f"repos/{rec['repo']}/pulls/7"
+    checkpoint.finalize(rec, rec['publication'], FEAT, SUMMARY, api=api)
+    private = api(path)['body']
+    assert SUMMARY in private and rec['item'] in private
+    checkpoint.finalize(rec, rec['publication'], FEAT, SUMMARY, api=api, public=True)
+    assert api(path)['body'] == f'{prose}\n{fence}'
+    assert private.startswith(f'{prose}\n{fence}\n\n{checkpoint.SUMMARY_SECTION}')
+    writes.clear()
+    checkpoint.finalize(rec, rec['publication'], FEAT, SUMMARY, api=api, public=True)
+    assert writes == []
+
+
+@pytest.mark.parametrize('fence', ['~~~', '```'])
+@pytest.mark.parametrize('section', ['', f'\n\n{checkpoint.SUMMARY_SECTION}\n\n{SUMMARY}'])
+def test_public_repair_removes_legacy_values_inside_unclosed_fence(source, monkeypatch, fence, section):
+    prose = f'Notes.\n\n{fence}'
+    body = prose + section + '\n\nBead: ' + source[2]['item'] + '\r\n'
+    _, rec, head, api, writes, _ = _existing_pr(
+        source, monkeypatch, 'github', draft=False, title=FEAT, body=body)
+    checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert writes == [('patch', {'body': prose})]

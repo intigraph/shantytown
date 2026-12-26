@@ -386,11 +386,12 @@ _FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
 
 
 def _last_unfenced_marker(body, marker):
-    """Offset of the last unfenced line holding the marker, or None.
+    """Return the last marker offset and the fence to close before appending.
 
-    A marker inside a fenced code block is text the job wrote, not st's. The
-    last unfenced marker is taken because st appends its section at the end."""
-    fence, start, offset = None, None, 0
+    Only a completed example protects a marker. Older private endings could
+    append a real report or link after an unmatched opening fence.
+    """
+    fence, pending, start, offset = None, None, None, 0
     for line in body.splitlines(keepends=True):
         bare = line.rstrip('\r\n')
         opened = _FENCE.match(bare)
@@ -399,11 +400,16 @@ def _last_unfenced_marker(body, marker):
         elif fence is not None:
             if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence) \
                     and not bare[opened.end():].strip():
-                fence = None
+                fence = pending = None
+            elif bare.strip() == marker:
+                pending = offset
         elif bare.strip() == marker:
             start = offset
         offset += len(line)
-    return start
+    if pending is not None:
+        return pending, fence
+    # A fence opened in the discarded report needs no closer in the prefix.
+    return start, fence if start is None else None
 
 
 def kept_body(current, summary):
@@ -414,12 +420,14 @@ def kept_body(current, summary):
     nothing of the job's own body remains, or when the result would exceed the
     forge limit (then the caller keeps the current body as it is)."""
     base = re.sub(r'(?:\n|\A)\s*Bead:\s*\S+\s*\Z', '', current or '')
-    start = _last_unfenced_marker(base, SUMMARY_MARKER)
+    start, fence = _last_unfenced_marker(base, SUMMARY_MARKER)
     if start is not None:
         base = base[:start]
     base = base.rstrip()
     if not base.strip():
         return None
+    if fence:
+        base += f'\n{fence}'
     return f'{base}\n\n{SUMMARY_SECTION}\n\n{summary.strip()}'
 
 
@@ -436,7 +444,7 @@ def _ending_public(api, repo, forge):
 
 def _public_copy(text):
     from .entities_used import public_text
-    start = _last_unfenced_marker(text, SUMMARY_MARKER)
+    start, _ = _last_unfenced_marker(text, SUMMARY_MARKER)
     if start is not None:
         text = text[:start].rstrip()
     return public_text(text)
@@ -449,7 +457,8 @@ def _without_item_trailer(text, trailer):
     for suffix in (trailer, trailer.replace('\n', '\r\n')):
         if end.endswith(suffix):
             link = trailer.strip()
-            if _last_unfenced_marker(end, link) == len(end) - len(link):
+            start, _ = _last_unfenced_marker(end, link)
+            if start == len(end) - len(link):
                 return end[:-len(suffix)]
     return text
 
