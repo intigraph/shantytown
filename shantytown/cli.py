@@ -25156,7 +25156,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
             Path(a.root), _registry(a), panes, log=_log,
             stand_in=bool(owner_down),
-            listed=lambda rows: lost_starts.save_board(a.root, rows)).sweep)
+            listed=lambda rows, tracker: lost_starts.save_board(a.root, rows, tracker=tracker)).sweep)
         if announced:
             print(f"  🌱 announced {len(announced)} new seed(s): "
                   f"{', '.join(announced)}", file=sys.stderr)

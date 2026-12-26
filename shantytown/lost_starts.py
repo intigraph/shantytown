@@ -211,12 +211,53 @@ def _item_cache_lock(root):
         yield
 
 
-def save_board(root, rows, *, now=None) -> None:
+def _resolve_blockers(root, items, now, tracker):
+    from .item_status import ITEM_STATUSES
+
+    read = getattr(tracker, "board_dependencies", None)
+    if read is None:
+        return
+    _, unread = _silent(root, items, set(), now, [])
+    ids = [r["item"] for r in unread if eph._ITEM.fullmatch(r["item"])][:125]
+    if not ids:
+        return
+    try:
+        details = read(ids)
+    except Exception:  # A failed detail read must not cost the complete listing.
+        return
+    if not isinstance(details, list):
+        return
+    seen = set()
+    for row in details:
+        if not isinstance(row, dict) or (item := row.get("id")) not in ids:
+            continue
+        facts = items[item]
+        if item in seen:
+            facts.pop("has_open_blocker", None)
+            continue
+        seen.add(item)
+        deps = row.get("dependencies")
+        if (row.get("status") != "open" or not isinstance(deps, list)
+                or row.get("dependency_count") != len(deps)
+                or facts.get("dependency_count") != len(deps)):
+            continue
+        if any(not isinstance(d, dict) or not d.get("dependency_type")
+               or (d["dependency_type"] == "blocks" and
+                   (d.get("status") not in ITEM_STATUSES or not d.get("id")
+                    or str(d["id"]).startswith("external:"))) for d in deps):
+            continue
+        # Keep this evidence separate from the fields used for job admission.
+        facts["has_open_blocker"] = any(
+            d["dependency_type"] == "blocks" and d["status"] != "closed" for d in deps)
+
+
+def save_board(root, rows, *, now=None, tracker=None) -> None:
     """Keep the open listing a tend sweep just read. Only a COMPLETE listing may be
     passed so the silent priority count covers the whole board."""
     items = {str(row["id"]): {key: row[key] for key in _BOARD_KEYS if row.get(key) is not None}
              for row in rows if isinstance(row, dict) and row.get("id")}
     at = time.time() if now is None else now
+    _resolve_blockers(root, items, at, tracker)
     # A listing can disappear before the next evaluation. Forget superseded
     # closures when we see the reopening, even if no exact reads are due.
     path = directory(root) / "item-reads.json"
@@ -732,9 +773,8 @@ def _peer_starts(root, now) -> tuple[list, list, float]:
 def _silent(root, board, skip, now, unknown) -> tuple[list, list]:
     """(P0 and P1 directive items nobody works on, those whose blockers st cannot see).
 
-    The listing counts an item's links and does not name them, and the link to its
-    parent is one of them. More links than that may be an open blocker, so such an
-    item is counted as unread and not called silent."""
+    A parent link alone needs no detail read. Other links need evidence
+    from the same board refresh before we can call the item silent."""
     from .feed_check import dispatchable
     from . import operator_policy
     labels = {"directive", *operator_policy.current(root).directive_labels}
@@ -747,7 +787,10 @@ def _silent(root, board, skip, now, unknown) -> tuple[list, list]:
             continue
         links = facts.get("dependency_count")
         row = {"item": item, "priority": facts["priority"]}
-        known = type(links) is int and links <= (1 if facts.get("parent") else 0)
+        if facts.get("has_open_blocker") is True:
+            continue
+        known = (facts.get("has_open_blocker") is False
+                 or type(links) is int and 0 <= links <= (1 if facts.get("parent") else 0))
         (silent if known else unread).append(row)
     return silent, unread
 
