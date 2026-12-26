@@ -1129,7 +1129,8 @@ session, so that another program can check whether it runs inside the job:
 
 The recorded process is the shell of the job's tmux pane. Codex and Claude
 jobs always start locally without Remote Control, regardless of
-`SHANTY_REMOTE_CONTROL`, so their hooks descend from that shell. A crew session
+`SHANTY_REMOTE_CONTROL`, so their hooks descend from that shell.
+st refuses prepared commands that enable Remote Control. A crew session
 using Remote Control has no such guarantee because a separate server can run
 the hooks. Only the hook process can check this ancestry for Codex because
 tool shells run in a PID namespace where the recorded PID is invisible.
