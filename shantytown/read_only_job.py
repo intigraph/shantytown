@@ -172,8 +172,12 @@ _CONFIG = ((f"url.{_NOWHERE}.pushInsteadOf", ""), ("url./.pushInsteadOf", "/"),
 def reading_ssh(command: str = "$(git config --get core.sshCommand || echo ssh)") -> str:
     """`command` as a GIT_SSH_COMMAND that fetches and refuses a push.
 
-    A list of what is allowed: `git push --receive-pack=X` names its own program."""
-    return ('f() { for last; do :; done; case $last in "git-upload-pack "*|"git-upload-archive "*) '
+    A list of what is allowed: `git push --receive-pack=X` names its own program,
+    and X may begin with a reading one. So the whole command must be what git sends
+    for a read: the program and one quoted path. The first pattern refuses a third
+    quote, so that nothing can stand outside the pair."""
+    return ("""f() { for last; do :; done; case $last in *\\'*\\'*\\'*) ;; """
+            """"git-upload-pack '"*"'"|"git-upload-archive '"*"'") """
             f'eval "{command} \\"\\$@\\""; exit;; esac; '
             f'echo "{_NOWHERE} this job is read-only; ssh was not started" >&2; exit 1; }}; f')
 

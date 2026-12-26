@@ -169,13 +169,31 @@ def _unless(what: str, *flags: str):
 
 
 def _to_another(what: str, *flags: str):
-    """`what`, unless the agent is this job itself or none is named."""
+    """`what`, unless the agent is this job itself or none is named.
+
+    A command that names nobody is about the agent in the environment, and a
+    scratch test may have put a crew member there."""
     asked = _when(what, *flags)
-    return lambda a: "" if getattr(a, "agent", None) in (None, current()) else asked(a)
+    return lambda a: "" if (getattr(a, "agent", None) or os.environ.get("SHANTY_AGENT")
+                            or None) in (None, current()) else asked(a)
+
+
+#: `tend` acts on one flag and ignores the others, so `--uninstall --status` ran
+#: the uninstaller past a check that was content with --status.
+TEND_REFUSED = ("retire", "unretire", "uninstall", "reauth", "loop")
+#: Installing the timer belongs to deployment jobs. The others read.
+TEND_ALLOWED = ("install", "status", "directives")
+
+
+def _tend(a) -> str:
+    refused = any(getattr(a, f, None) for f in TEND_REFUSED)
+    if not refused and any(getattr(a, f, None) for f in TEND_ALLOWED):
+        return ""
+    return "run or remove fleet supervision"
 
 
 #: Commands that can stop, start or remove what is not the caller's -> what the
-#: given arguments would do, or ''. A --dry-run is never refused.
+#: given arguments would do, or ''. A preview (_previews) is never refused.
 FLEET_WRITES = {
     "spawn": _spawn,
     # The job's own Stop hook carries out an operator's after-turn stop.
@@ -190,8 +208,7 @@ FLEET_WRITES = {
     "input": _to_another("clear another agent's input", "clear", "dismiss"),
     "failure": _when("clear an agent's failure hold", "clear"),
     "hold-feed": _unless("change an agent's work feed", "status"),
-    # Installing the timer belongs to deployment jobs.
-    "tend": _unless("run or remove fleet supervision", "install", "status", "directives"),
+    "tend": _tend,
     "halt": _when("change the fleet halt", "set", "clear"),
     "hold": _when("change a fleet hold", "set", "clear", "enable_detection",
                   "disable_detection", "slowdown"),
@@ -228,9 +245,18 @@ _SUBCOMMAND = {"window": "window_action", "hooks": "hooks_cmd", "jobs": "jobs_su
                "roles": "roles_sub", "remote": "remote_action", "grant": "grant_action"}
 
 
+def _previews(a) -> bool:
+    """Is this a --dry-run of something that can be previewed?
+
+    Serving a recorded cycle request and recording one are not: both went ahead
+    with the flag given, and cycled another agent."""
+    return bool(getattr(a, "dry_run", False)) and not (
+        a.cmd == "cycle" and (getattr(a, "serve_request", False) or getattr(a, "self_", False)))
+
+
 def _fleet_write(a) -> str:
     """What this st command would do to the fleet, or ''."""
-    if getattr(a, "dry_run", False):
+    if _previews(a):
         return ""
     step = getattr(a, _SUBCOMMAND.get(a.cmd, ""), None)
     check = FLEET_WRITES.get(f"{a.cmd} {step}" if step else a.cmd)

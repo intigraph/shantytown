@@ -450,6 +450,20 @@ def test_uninstall_removes_everything_it_wrote(unit_home, tmp_path):
     assert not again and "not installed" in msg
 
 
+def test_a_dry_run_of_uninstall_leaves_the_units(unit_home, tmp_path, monkeypatch, capsys):
+    """It skipped systemctl and still deleted both files: supervision ended at the next reboot."""
+    from shantytown import cli
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli, "_run_cmd", lambda argv: None)
+    supervisor.install(ST_BIN, tmp_path / "root", run=lambda c: None)
+    command = ["--root", str(tmp_path), "fleet", "tend", "--uninstall"]
+    assert cli.main([*command, "--dry-run"]) == cli.OK
+    assert "would remove" in capsys.readouterr().out
+    assert (unit_home / supervisor.TIMER).exists() and (unit_home / supervisor.SERVICE).exists()
+    assert cli.main(command) == cli.OK                      # and the real one still removes them
+    assert not (unit_home / supervisor.TIMER).exists()
+
+
 def test_install_REFUSES_a_second_supervisor_for_the_same_crew(unit_home, tmp_path):
     """Two things respawning the same agents fight, and the fight looks like
     flapping nobody can attribute. Refuse — and do NOT switch the other off."""

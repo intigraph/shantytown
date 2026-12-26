@@ -291,7 +291,7 @@ def install(st_bin: str, root: Path, *, interval: str = "5min", run=None,
     return True, f"installed {SERVICE} + {TIMER} (every {interval})."
 
 
-def uninstall(*, run=None) -> tuple[bool, str]:
+def uninstall(*, run=None, dry_run: bool = False) -> tuple[bool, str]:
     """Remove OUR units. Never touches one we did not write."""
     d = unit_dir()
     svc, tmr = d / SERVICE, d / TIMER
@@ -302,6 +302,8 @@ def uninstall(*, run=None) -> tuple[bool, str]:
     if foreign:
         return False, (f"REFUSED: {', '.join(str(p) for p in foreign)} was not "
                        f"written by st fleet tend. Leaving it alone.")
+    if dry_run:
+        return True, f"would remove {', '.join(p.name for p in present)}."
     if run is not None:
         run(["systemctl", "--user", "disable", "--now", TIMER])
     for p in present:
@@ -402,12 +404,14 @@ def install_launchd(st_bin: str, root: Path, *, interval: str = "5min", run=None
 
 
 def uninstall_launchd(*, run=None, agents_dir: Path | None = None,
-                      uid: int | None = None) -> tuple[bool, str]:
+                      uid: int | None = None, dry_run: bool = False) -> tuple[bool, str]:
     path = (agents_dir or launch_agents_dir()) / f"{LAUNCHD_LABEL}.plist"
     if not path.exists():
         return False, "not installed — nothing to remove."
     if not ours(path):
         return False, f"REFUSED: {path} was not written by st fleet tend. Leaving it alone."
+    if dry_run:
+        return True, f"would remove {path.name}."
     if run is not None:
         run(["launchctl", "bootout", f"gui/{os.getuid() if uid is None else uid}", str(path)])
     path.unlink()

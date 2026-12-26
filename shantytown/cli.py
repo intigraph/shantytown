@@ -19531,8 +19531,13 @@ def _cycle_stop_refusal(a, agent_name) -> str:
     return ""
 
 
-def _record_cycle_refusal(root, agent, reason, risks, *, expected=None):
-    """A receipt failure must not hide or replace the already printed refusal."""
+def _record_cycle_refusal(root, agent, reason, risks, *, expected=None, preview=False):
+    """A receipt failure must not hide or replace the already printed refusal.
+
+    A preview leaves none: tend withdraws a request that is marked refused, so
+    looking at another agent's cycle could cancel the one it had asked for."""
+    if preview:
+        return
     from .cycle import Requests
     try:
         Requests(root).mark_refused(agent, reason, risks, expected=expected)
@@ -19541,7 +19546,9 @@ def _record_cycle_refusal(root, agent, reason, risks, *, expected=None):
               "cycle remains refused", file=sys.stderr)
 
 
-def _record_cycle_unknown(root, agent, reason):
+def _record_cycle_unknown(root, agent, reason, *, preview=False):
+    if preview:
+        return
     try:
         cycle_mod.Requests(root).mark_unknown(agent, reason)
     except (OSError, ValueError) as error:
@@ -19624,6 +19631,13 @@ def _cmd_cycle(a) -> int:
     """
     if getattr(a, "cancel", False):
         return _cancel_cycle_request(a)
+    preview = bool(getattr(a, "dry_run", False))
+    if preview and (getattr(a, "serve_request", False) or getattr(a, "self_", False)):
+        # Both ignored the flag: one performed the pending cycle, the other
+        # recorded a request that tend then performed.
+        print("  refused: --dry-run has no preview with --self or --serve-request; "
+              "`st agent cycle <agent> --dry-run` shows what a cycle would do", file=sys.stderr)
+        return REFUSED
     gaming = quiet_time_mod.read(Path(a.root))
     if gaming.held and not _despite_hold(a) and not _administrator_launch(a):
         return _refuse_gaming(a, gaming)
@@ -19900,21 +19914,21 @@ def _cmd_cycle(a) -> int:
     except subprocess.TimeoutExpired as e:
         command = e.cmd if isinstance(e.cmd, (list, tuple)) else []
         operation = "fetch" if "fetch" in command else "Git preflight"
-        _record_cycle_unknown(a.root, agent_name, f"{operation} timed out after {e.timeout:g}s")
+        _record_cycle_unknown(a.root, agent_name, f"{operation} timed out after {e.timeout:g}s", preview=preview)
         print(f"  UNKNOWN: tree is stale: {operation} timed out after {e.timeout:g}s; "
               "request pending for the next natural tick", file=sys.stderr)
         return CANNOT_TELL
     except config.ConfigError as e:
-        _record_cycle_refusal(a.root, agent_name, f"cycle preflight: {str(e).splitlines()[0]}", [])
+        _record_cycle_refusal(a.root, agent_name, f"cycle preflight: {str(e).splitlines()[0]}", [], preview=preview)
         print(f"  refused: cycle preflight: {str(e).splitlines()[0]}", file=sys.stderr)
         return REFUSED
     except (OSError, ValueError) as e:
         from urllib.error import HTTPError
         if isinstance(e, HTTPError) and 400 <= e.code < 500 and e.code not in (408, 429):
-            _record_cycle_refusal(a.root, agent_name, f"cycle preflight: {e}", [])
+            _record_cycle_refusal(a.root, agent_name, f"cycle preflight: {e}", [], preview=preview)
             print(f"  refused: cycle preflight: {e}", file=sys.stderr)
             return REFUSED
-        _record_cycle_unknown(a.root, agent_name, f"cycle preflight: {e}")
+        _record_cycle_unknown(a.root, agent_name, f"cycle preflight: {e}", preview=preview)
         print(f"  UNKNOWN: cycle preflight: {e}; request pending for the next natural tick",
               file=sys.stderr)
         return CANNOT_TELL
@@ -19926,7 +19940,7 @@ def _cmd_cycle(a) -> int:
         # tell "in flight" from "refused an hour ago". A no-op when nothing is
         # pending, so an operator's ad-hoc cycle of an agent that never asked
         # cannot mint a request.
-        _record_cycle_refusal(a.root, agent_name, verdict.reason, verdict.risks)
+        _record_cycle_refusal(a.root, agent_name, verdict.reason, verdict.risks, preview=preview)
         return REFUSED
     if verdict.risks:
         # --allow-loss was used. SAY WHAT IS BEING SPENT — an override that prints
@@ -19953,7 +19967,7 @@ def _cmd_cycle(a) -> int:
     gate = _durable_checkpoint_gate(a, agent_name)
     if gate.ok is False and not a.allow_loss:
         print(f"  refused: {gate.render()}", file=sys.stderr)
-        _record_cycle_refusal(a.root, agent_name, gate.render(), [])
+        _record_cycle_refusal(a.root, agent_name, gate.render(), [], preview=preview)
         return REFUSED
     if gate.ok is None:
         # COULD NOT TELL never refuses — an agent that cannot cycle keeps filling,
@@ -23360,10 +23374,10 @@ def _cmd_tend(a) -> int:
         return OK if changed or "already installed" in msg or a.dry_run else REFUSED
     if a.uninstall:
         if sys.platform == "darwin":
-            changed, msg = sup_mod.uninstall_launchd(run=None if a.dry_run else _run_cmd)
+            changed, msg = sup_mod.uninstall_launchd(run=_run_cmd, dry_run=a.dry_run)
             print(f"  {msg}")
             return OK if changed or "not installed" in msg else REFUSED
-        changed, msg = sup_mod.uninstall(run=None if a.dry_run else _run_cmd)
+        changed, msg = sup_mod.uninstall(run=_run_cmd, dry_run=a.dry_run)
         print(f"  {msg}")
         return OK if changed or "not installed" in msg else REFUSED
     if a.status:

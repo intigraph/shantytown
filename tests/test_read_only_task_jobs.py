@@ -384,6 +384,48 @@ def test_no_push_from_a_read_only_job_reaches_the_forge(tmp_path, forge, harness
     assert refs() == ["main"] and "receive-pack" in commands()[0]
 
 
+@pytest.mark.parametrize("program", [
+    "git-upload-pack '{0}' </dev/null; git-receive-pack", "git-upload-pack {0} </dev/null; git-receive-pack",
+    "git-upload-pack --advertise-refs {0}; git-receive-pack", "git-upload-archive {0} </dev/null; git-receive-pack",
+    "git-upload-pack $(git-receive-pack {0} </dev/null)", "git-upload-pack x || git-receive-pack",
+    "git-upload-pack x\ngit-receive-pack"])
+def test_a_push_cannot_pass_as_a_read_by_how_its_command_begins(forge, program):
+    """--receive-pack names any command, and only its first word was looked at."""
+    run, address, commands, refs = forge
+    program = program.format(address.partition(":")[2])
+    run("config", "remote.origin.url", DEAD, env={})
+    run("config", "remote.origin.pushurl", address, env={})
+    done = run("push", "-q", "--receive-pack=" + program, "origin", "main", env=ro.NO_PUSH_ENV)
+    assert done.returncode and ro._NOWHERE in done.stderr, done.stderr
+    assert commands() == [] and refs() == []
+    run("push", "-q", "--receive-pack=" + program, "origin", "main", env={})
+    assert "git-receive-pack" in "\n".join(commands())      # an ordinary job's ssh does get it
+
+
+@pytest.mark.parametrize("command, starts", [
+    ("git-upload-pack 'o/n.git'", True), ("git-upload-pack '/a b/n;x.git'", True),
+    ("git-upload-pack '~me/$HOME'", True), ("git-upload-archive 'o/n.git'", True),
+    ("git-receive-pack 'o/n.git'", False), ("git-upload-pack o/n.git", False), ("git-upload-pack ", False),
+    ("git-upload-pack '", False), ("git-upload-pack 'o/n.git' x", False), ("git-upload-pack x'o/n.git'", False),
+    ("git-upload-pack 'a'\\''b'", False), ("git-upload-pack 'a';'b'", False),
+    ("git-upload-pack 'a' && x 'b'", False), ("git upload-pack 'o/n.git'", False),
+    ("git-upload-pack-x 'o/n.git'", False), ("x; git-upload-pack 'o/n.git'", False), ("", False)])
+def test_ssh_starts_for_a_read_of_one_quoted_path_only(forge, command, starts):
+    _run, _address, commands, _refs = forge
+    done = subprocess.run(["sh", "-c", ro.reading_ssh("ssh") + ' "$@"', "x", "-o", "SendEnv=GIT_PROTOCOL",
+                           "git@fixture.invalid", command], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    assert commands() == ([command] if starts else [])
+    assert (ro._NOWHERE in done.stderr) is not starts
+
+
+def test_git_archive_still_reads_over_ssh(forge):
+    run, address, commands, _refs = forge
+    assert run("push", "-q", address, "main", env={}).returncode == 0
+    done = run("archive", "--remote=" + address, "main", env=ro.NO_PUSH_ENV)
+    assert done.returncode == 0, done.stderr
+    assert commands()[-1].startswith("git-upload-archive '")
+
+
 def test_an_https_push_is_rewritten_unless_the_checkout_names_a_push_address(forge):
     run, _address, commands, _refs = forge
     run("config", "remote.origin.url", DEAD, env={})

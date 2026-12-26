@@ -262,6 +262,14 @@ COMMANDS = [
     ["work", "hold-feed", "crewone", "--clear"],
     ["fleet", "tend"], ["fleet", "tend", "--reauth"], ["fleet", "tend", "--uninstall"],
     ["fleet", "tend", "--retire", "crewone"], ["fleet", "halt", "--clear"],
+    # The handler acts on the first flag; a safe one beside it changes nothing.
+    ["fleet", "tend", "--uninstall", "--status"], ["fleet", "tend", "--uninstall", "--directives"],
+    ["fleet", "tend", "--retire", "crewone", "--status"], ["fleet", "tend", "--retire", "crewone", "--install"],
+    ["fleet", "tend", "--unretire", "crewone", "--directives"],
+    # Neither of these is a preview: one serves a recorded request, one records it.
+    ["agent", "cycle", "crewone", "--serve-request"],
+    ["agent", "cycle", "crewone", "--serve-request", "--dry-run"],
+    ["agent", "cycle", "crewone", "--self", "-r", "x", "--dry-run"],
     ["fleet", "hold", "gaming", "--set"], ["fleet", "init", "--force"], ["fleet", "watch"],
     *(["fleet", "window", step, "w1"] for step in ("plan", "drain", "clear", "release", "abort")),
     ["fleet", "reclaim-builds", "--item", "it-1", "--reason", "x", "--apply"],
@@ -392,6 +400,9 @@ def test_the_timer_and_the_crew_are_not_refused(tmp_path, command):
     ["agent", "spawn", "--list"], ["agent", "spawn", "--pool", "status"],
     ["agent", "spawn", "--reap", "--dry-run"], ["agent", "spawn", "--report", "--verdict", "done"],
     ["agent", "stop", JOB], ["agent", "cycle", "--self"], ["fleet", "tend", "--status"],
+    ["agent", "cycle", JOB, "--serve-request"], ["agent", "cycle", "crewone", "-r", "x", "--dry-run"],
+    ["fleet", "tend", "--directives"], ["fleet", "tend", "--dry-run"],
+    ["fleet", "tend", "--uninstall", "--dry-run"], ["fleet", "tend", "--retire", "crewone", "--dry-run"],
     ["fleet", "halt", "--status"], ["fleet", "tend", "--install"], ["fleet", "hold", "gaming"],
     ["agent", "harness", "crewone"], ["agent", "harness", "crewone", "codex", "--now", "--dry-run"],
     ["attach", "crewone", "--no-start"], ["agent", "input", "crewone"], ["fleet", "watch", "--no-repair"],
@@ -399,6 +410,65 @@ def test_the_timer_and_the_crew_are_not_refused(tmp_path, command):
     ["work", "jobs", "run", "x", "--dry-run"], ["ops", "hooks", "register", "x"]], ids=" ".join)
 def test_a_job_keeps_its_reads_and_its_own_ending(tmp_path, inside, command):
     a = cli._parse_args(["--root", str(tmp_path), *command])
+    assert job_caller.command_refusal(a) == ""
+
+
+def test_every_tend_flag_says_whether_it_writes():
+    """--uninstall with --status ran the uninstaller: only the safe flag was looked at."""
+    (tend,) = (action.choices["tend"] for group in cli.build_parser()._actions
+               if isinstance(group, argparse._SubParsersAction)
+               for action in group.choices["fleet"]._actions if isinstance(action, argparse._SubParsersAction))
+    changes_how = {"help", "force", "interval", "target", "dry_run"}    # and starts nothing alone
+    assert {a.dest for a in tend._actions} == {
+        *job_caller.TEND_REFUSED, *job_caller.TEND_ALLOWED, *changes_how}
+
+
+@pytest.mark.parametrize("command", [
+    ["fleet", "tend", "--uninstall", "--status"], ["fleet", "tend", "--retire", "crewone", "--status"]],
+    ids=" ".join)
+def test_a_safe_tend_flag_does_not_carry_a_write_past_the_check(tmp_path, inside, monkeypatch, capsys, command):
+    from shantytown.protocols import Agent
+    crew = cli.FilesRegistry(tmp_path / "crew")
+    crew.set(Agent(name="crewone", role="worker", pane="st-crewone", harness="claude"))
+    card = (tmp_path / "crew" / "crewone.json").read_bytes()
+    removed = []
+    for name in ("uninstall", "uninstall_launchd"):
+        monkeypatch.setattr(cli.sup_mod, name, lambda **_kw: removed.append(1) or (True, "removed"))
+    monkeypatch.setattr(cli, "_tracker_rows", lambda tracker: [])
+    command = ["--root", str(tmp_path), "--registry", "files", *command]
+    assert cli.main(command) == cli.REFUSED
+    assert not removed and (tmp_path / "crew" / "crewone.json").read_bytes() == card
+    assert f"{JOB} is a running job and may not " in capsys.readouterr().err
+    monkeypatch.setattr(job_caller, "current", lambda **_kw: None)      # the crew still can
+    assert cli.main(command) == cli.OK
+    assert removed or (tmp_path / "crew" / "crewone.json").read_bytes() != card
+
+
+@pytest.mark.parametrize("mode", [["--serve-request"], ["--self", "-r", "x"]], ids=" ".join)
+@pytest.mark.parametrize("caller", [JOB, None])
+def test_a_dry_run_never_serves_or_records_a_cycle(tmp_path, monkeypatch, capsys, mode, caller):
+    """The waiter served another agent's request with dry_run False, whatever was asked."""
+    monkeypatch.setattr(job_caller, "current", lambda **_kw: caller)
+    requests = cli.cycle_mod.Requests(tmp_path)
+    requests.request("crewone", "their checkpoint")
+    before = requests.path.read_bytes()
+    monkeypatch.setattr(cli, "_serve_own_request", _never)
+    monkeypatch.setattr(cli, "_serve_cycle_request", _never)
+    monkeypatch.setattr(cli, "_spawn_self_cycle_server", _never)
+    assert cli.main(["--root", str(tmp_path), "--registry", "files", "agent", "cycle", "crewone",
+                     *mode, "--dry-run"]) == cli.REFUSED
+    said = capsys.readouterr().err
+    assert (f"{JOB} is a running job and may not cycle another agent" if caller else "--dry-run") in said
+    assert requests.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("mode", ["--self", "--serve-request", "--cancel"])
+def test_a_cycle_that_names_nobody_is_of_the_agent_in_the_environment(tmp_path, inside, monkeypatch, mode):
+    """A scratch test sets SHANTY_AGENT to a crew member; the handler then acts on that one."""
+    a = cli._parse_args(["--root", str(tmp_path), "agent", "cycle", mode])
+    monkeypatch.setenv("SHANTY_AGENT", "crewone")
+    assert "may not cycle another agent" in job_caller.command_refusal(a)
+    monkeypatch.setenv("SHANTY_AGENT", JOB)
     assert job_caller.command_refusal(a) == ""
 
 

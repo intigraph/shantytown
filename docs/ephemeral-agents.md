@@ -249,7 +249,7 @@ the reaper pushed one tree's commits to a public repository.
 | Command | Refused inside a job |
 |---|---|
 | `st agent spawn` | `--ephemeral`, `--retry`, `--stop`, `--drain`, `--drain-events`, `--recruit`, `--reap`, `--release-slot`, `--clear-apply`, a `--pool` change |
-| `st agent stop`, `cycle`, `answer` | for another agent |
+| `st agent stop`, `cycle`, `answer` | for another agent, also one that only `SHANTY_AGENT` names |
 | `st agent input` | `--clear` and `--dismiss` for another agent |
 | `st agent harness`, `account` | with `--now`, which restarts the agent |
 | `st agent new`, `st fleet start` | always |
@@ -257,7 +257,7 @@ the reaper pushed one tree's commits to a public repository.
 | `st agent failure` | with `--clear` |
 | `st work hold-feed` | without `--status` |
 | `st work jobs run` | always: a scheduled job can be any command |
-| `st fleet tend` | all but `--install`, `--status` and `--directives` |
+| `st fleet tend` | all but `--install`, `--status` and `--directives`; also those together with `--retire`, `--unretire`, `--uninstall`, `--reauth` or `--loop` |
 | `st fleet halt` | `--set`, `--clear` |
 | `st fleet hold` | `--set`, `--clear`, `--enable-detection`, `--disable-detection`, `--slowdown` |
 | `st fleet window` | every step |
@@ -275,6 +275,8 @@ Reads and `--dry-run` still work. So does a job's own ending: once its result is
 the ledger, its teardown and the drain that follows run as before. The timer and the
 crew are not affected. A refused drain leaves one line in the
 drain's log, `<root>/ephemeral/queue-drain.log`, because it has no terminal to print to.
+`st agent cycle` has no preview with `--self` or `--serve-request`, so `--dry-run` does not
+admit those here, and `st` refuses the combination outside a job too.
 
 The caller is a job when `SHANTY_AGENT` names one in this process or in any parent
 process up to the tmux server or the user's service manager, so `env -u SHANTY_AGENT`
@@ -4048,8 +4050,10 @@ pattern cannot match every spelling of a write.
 
 The settings are environment variables (`NO_PUSH_ENV` in `shantytown/read_only_job.py`).
 git starts ssh only to read, whatever remote, `pushurl` or `pushInsteadOf` the address
-came from. Other push addresses are rewritten to one that does not exist, and git has
-no stored login.
+came from. The command must be `git-upload-pack` or `git-upload-archive` with one quoted
+path and nothing else, so a `--receive-pack` that begins with a reading program is refused.
+So is a fetch from a path that holds `'` or `!`, or one with its own `--upload-pack`.
+Other push addresses are rewritten to one that does not exist, and git has no stored login.
 
 | Push | Result |
 |---|---|
@@ -4059,6 +4063,7 @@ no stored login.
 | the same, with a login in the address, in `.netrc` or in `http.extraHeader` | **not closed** |
 | `git://`, or a local folder that is another checkout | **not closed** |
 | a command that clears or replaces these variables | **not closed** |
+| a `core.sshCommand` in the checkout that itself pushes: a read starts it as it is written | **not closed** |
 | `gh`, `curl` or `ssh` with the operator's login | **not closed** by these settings; the command rules above cover only some spellings |
 
 A fetch from a private repository over https fails too, because it needs a login. The
