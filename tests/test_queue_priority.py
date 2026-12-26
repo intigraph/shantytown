@@ -496,6 +496,7 @@ def test_launch_rechecks_order_and_keeps_demoted_ticket(board, monkeypatch, comp
     if not competitor:
         assert kept["not_before"] > cli.time.time()
         monkeypatch.setattr(cli.time, "time", lambda: kept["not_before"] + 1)
+        qp.listed(root, [vars(i) for i in board.items.values()], cli.time.time())
         assert _st(root, "--drain") == cli.OK
         assert _order(root) == [("it-a", 2)]
         assert checked == [("it-a", 2, 2)] * 2
