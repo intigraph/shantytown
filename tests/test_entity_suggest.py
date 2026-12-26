@@ -174,21 +174,21 @@ def _brief_args(tmp_path, nodes=()):
 def test_the_resume_brief_suggests_for_the_plate_and_logs_it(tmp_path, monkeypatch):
     from shantytown import cli
     monkeypatch.setattr(cli, "_tracker", lambda a: None)
-    monkeypatch.setattr(cli, "_tracker_plate", lambda trk, who: SimpleNamespace(id="aegis-x1"))
+    monkeypatch.setattr(cli, "_tracker_plate", lambda trk, who, held: SimpleNamespace(id="x-1"))
     monkeypatch.setattr(cli.entity_suggest, "suggest",
                         lambda root, item, **kw: es.Suggestion(node="dolt-server", confidence=0.8))
     path = cli._write_resume_brief(_brief_args(tmp_path), SimpleNamespace(workspace=""),
                                    "ellie", "was mid-way")
     assert "suggested graph context: dolt-server" in open(path).read()
     row = ga.read_rows(tmp_path)[0]
-    assert row["event"] == ga.SUGGEST and row["item"] == "aegis-x1"
+    assert row["event"] == ga.SUGGEST and row["item"] == "x-1"
     assert row["suggested"] == "dolt-server" and row["nodes"] == []
 
 
 def test_a_brief_with_asserted_nodes_asks_for_no_suggestion(tmp_path, monkeypatch):
     from shantytown import cli
     monkeypatch.setattr(cli, "_tracker", lambda a: None)
-    monkeypatch.setattr(cli, "_tracker_plate", lambda trk, who: SimpleNamespace(id="aegis-x1"))
+    monkeypatch.setattr(cli, "_tracker_plate", lambda trk, who, held: SimpleNamespace(id="x-1"))
     monkeypatch.setattr(cli.entity_suggest, "suggest",
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("asked")))
     cli._write_resume_brief(_brief_args(tmp_path, ["real"]), SimpleNamespace(workspace=""),
@@ -199,7 +199,7 @@ def test_a_brief_with_asserted_nodes_asks_for_no_suggestion(tmp_path, monkeypatc
 def test_a_crashing_suggestion_never_costs_the_brief(tmp_path, monkeypatch):
     from shantytown import cli
     monkeypatch.setattr(cli, "_tracker", lambda a: None)
-    monkeypatch.setattr(cli, "_tracker_plate", lambda trk, who: SimpleNamespace(id="aegis-x1"))
+    monkeypatch.setattr(cli, "_tracker_plate", lambda trk, who, held: SimpleNamespace(id="x-1"))
     monkeypatch.setattr(cli.entity_suggest, "suggest",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     path = cli._write_resume_brief(_brief_args(tmp_path), SimpleNamespace(workspace=""),

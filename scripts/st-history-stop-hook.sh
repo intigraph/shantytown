@@ -67,31 +67,35 @@ PY_LAUNCH
   exit "$?"
 fi
 
-# One worker per agent, never a queue of archive rescans after rapid stops.
-# A skipped overlapping launch is not an archival success; the active worker's
-# completion is recorded in hook.log and the next stop can launch again.
+# One capture and one scrub per agent, never a queue of archive rescans after
+# rapid stops. An overlapping launch leaves a mark and exits; the active worker
+# sees the mark when it is done and runs once more, for however many stops came in
+# between. Without the mark, the records of an agent's LAST stop stayed uncaptured
+# when that stop overlapped: there was no next stop to pick them up.
+#
+# The two have SEPARATE locks because only the scrub waits for other agents. With
+# one lock for both, a worker that waited there kept its own agent's later stops
+# from capturing, so one stuck scrub stopped the raw archive of every agent.
 RAW="${ST_HISTORY_DIR:-$HOME/gt/shantytown/.shanty/history}"
-record_run() {
-  local verdict="$1"
-  { printf '%s\t%s\t%s\trc=%s\n' \
-      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$AGENT" "${SHANTY_ROLE:-?}" "$verdict" \
+record_run() {   # <rc> [reason]
+  { printf '%s\t%s\t%s\trc=%s%s\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$AGENT" "${SHANTY_ROLE:-?}" "$1" "${2:+$'\t'$2}" \
       >> "$RAW/hook.log" && chmod 600 "$RAW/hook.log"; } 2>/dev/null || true
 }
 mkdir -p "$RAW" || exit 1
 exec 9> "$RAW/.stop-worker-$AGENT.lock" || { record_run 1; exit 1; }
 chmod 600 "$RAW/.stop-worker-$AGENT.lock" || { record_run 1; exit 1; }
-# Use an explicit conflict code outside flock's sysexits error range. Missing
-# flock (127), I/O failures and usage errors are failures, not active workers.
-lock_rc=0
-flock -n -E 200 9 || lock_rc=$?
-if [ "$lock_rc" -eq 200 ]; then
-  echo "st-history: worker already active for $AGENT" >&2
-  exit 0
-elif [ "$lock_rc" -ne 0 ]; then
-  echo "st-history: worker lock failed for $AGENT (flock rc=$lock_rc)" >&2
-  record_run 1
-  exit 1
-fi
+PENDING="$RAW/.stop-worker-$AGENT.pending"
+SCRUB_PENDING="$RAW/.stop-scrub-$AGENT.pending"
+# Seconds a scrub waits for those of other agents. MEASURED: a full scrub of a
+# 2.4 GB folder takes 150 CPU seconds, about four minutes on a loaded host, and
+# after a policy change every agent needs one. 1800 s is seven of those in a row.
+# Less would log a healthy queue as a failure; more would only delay the notice,
+# because the capture does not wait. The next stop tries again in either case.
+SCRUB_WAIT="${ST_HISTORY_SCRUB_WAIT:-1800}"
+# Mark first, then try the lock: in the other order the active worker could look
+# for the mark and leave between the two steps.
+(umask 077; : > "$PENDING") || { record_run 1; exit 1; }
 
 # ⚠️ STDOUT BELONGS TO THE HARNESS ON A STOP HOOK — SEND THE CHILDREN TO STDERR.
 #
@@ -120,29 +124,103 @@ fi
 # symptom is a red line in a pane, and it is buried whenever a later hook in the
 # group blocks. It was visible for ~16h before anyone read a pane at the one
 # moment — an empty haul — when nothing followed it to push it off screen.
-rc=0
-phase_start=$SECONDS
-"$HERE/st-history-capture.sh" --agent "$AGENT" >&2 || rc=$?
-echo "st-history: agent=$AGENT phase=capture seconds=$((SECONDS-phase_start)) rc=$rc" >&2
-if [ "$rc" -eq 0 ]; then
-  phase_start=$SECONDS
-  "$HERE/st-history-scrub.sh" --agent "$AGENT" >&2 || rc=$?
-  echo "st-history: agent=$AGENT phase=scrub seconds=$((SECONDS-phase_start)) rc=$rc" >&2
-fi
-
-# The remap. See the warning above — 2 is Claude Code's blocking code and this
-# hook has no business using it.
-[ "$rc" -eq 2 ] && rc=1
-
-# A RUN LOG, and it is not test scaffolding — it is the only thing that can tell
-# "the hook is live" from "the */30 timer is quietly covering for it". Both
-# produce archive entries; only the hook writes here. That distinction is the
-# precondition for retiring the timer at all: without it, removing the timer and
-# watching captures continue would prove nothing, because a working timer and a
-# working hook leave the same archive behind.
 #
-# Failure to log is never allowed to change the hook's verdict — an unwritable
-# log is not a reason to disturb a stop.
-record_run "$rc"
+# NO CHILD INHERITS AN AGENT LOCK (7 and 9 are closed for each). When a worker
+# shell was killed, its waiting `flock` lived on with the lock: every later stop
+# saw an active worker, left its mark for nobody and was lost.
+capture_once() {
+  local phase_start=$SECONDS run=0
+  "$HERE/st-history-capture.sh" --agent "$AGENT" >&2 9>&- || run=$?
+  echo "st-history: agent=$AGENT phase=capture seconds=$((SECONDS-phase_start)) rc=$run" >&2
+  if [ "$run" -eq 0 ]; then
+    (umask 077; : > "$SCRUB_PENDING") || run=1
+  fi
+  [ "$run" -eq 0 ] || { rc=1; record_run 1; }
+}
 
+# ONE SCRUB AT A TIME PER HOST. Six stops ran six scrubs at once, and a policy
+# change makes every agent's next one a full scrub. The kernel drops the lock with
+# the last process that holds it, so a killed holder cannot block. A holder that is
+# alive but stuck can, so the wait has a limit and its end is a logged failure.
+# The scrub does inherit 8: if this shell is killed, the lock lasts as long as it.
+scrub_once() {
+  local phase_start=$SECONDS run=0 reason="" waited
+  if (umask 077; : >> "$RAW/.scrub.lock") && exec 8< "$RAW/.scrub.lock"; then
+    flock -w "$SCRUB_WAIT" -E 200 8 7>&- 9>&- || run=$?
+  else
+    run=1
+  fi
+  waited=$((SECONDS-phase_start))
+  if [ "$run" -eq 0 ]; then
+    echo "st-history: agent=$AGENT phase=scrub-wait seconds=$waited" >&2
+    phase_start=$SECONDS
+    # Stops during the wait have captured already, so this scrub covers them.
+    if rm -f -- "$SCRUB_PENDING"; then
+      "$HERE/st-history-scrub.sh" --agent "$AGENT" >&2 7>&- 9>&- || run=$?
+    else
+      run=1
+    fi
+    echo "st-history: agent=$AGENT phase=scrub seconds=$((SECONDS-phase_start)) rc=$run" >&2
+  elif [ "$run" -eq 200 ]; then
+    reason="not scrubbed: another scrub held .scrub.lock for the whole wait of ${waited}s"
+    echo "st-history: agent=$AGENT $reason; the next stop tries again" >&2
+  else
+    echo "st-history: scrub lock failed for $AGENT" >&2
+  fi
+  exec 8<&-
+
+  # The remap. See the warning above — 2 is Claude Code's blocking code and this
+  # hook has no business using it.
+  [ "$run" -eq 0 ] || { run=1; rc=1; }
+
+  # A RUN LOG, and it is not test scaffolding — it is the only thing that can tell
+  # "the hook is live" from "the */30 timer is quietly covering for it". Both
+  # produce archive entries; only the hook writes here. That distinction is the
+  # precondition for retiring the timer at all: without it, removing the timer and
+  # watching captures continue would prove nothing, because a working timer and a
+  # working hook leave the same archive behind.
+  #
+  # Failure to log is never allowed to change the hook's verdict — an unwritable
+  # log is not a reason to disturb a stop.
+  record_run "$run" "$reason"
+}
+
+take() {   # <fd>: false when another worker of this agent holds it
+  # Use an explicit conflict code outside flock's sysexits error range. Missing
+  # flock (127), I/O failures and usage errors are failures, not active workers.
+  local lock_rc=0
+  flock -n -E 200 "$1" || lock_rc=$?
+  [ "$lock_rc" -ne 200 ] || return 1
+  [ "$lock_rc" -ne 0 ] || return 0
+  echo "st-history: worker lock failed for $AGENT (flock rc=$lock_rc)" >&2
+  record_run 1
+  exit 1
+}
+
+# Both loops unlock BEFORE they look for a mark: a stop that marks after the look
+# then finds the lock free and does the run itself. A mark that cannot be removed
+# would repeat a loop for ever, so that ends the worker.
+rc=0
+while :; do
+  if ! take 9; then
+    echo "st-history: capture already active for $AGENT; it will run once more" >&2
+    break
+  fi
+  rm -f -- "$PENDING" || { record_run 1; exit 1; }
+  capture_once
+  flock -u 9 || exit 1
+  [ -e "$PENDING" ] || break
+done
+
+while [ -e "$SCRUB_PENDING" ]; do
+  exec 7> "$RAW/.stop-scrub-$AGENT.lock" || { record_run 1; exit 1; }
+  chmod 600 "$RAW/.stop-scrub-$AGENT.lock" || { record_run 1; exit 1; }
+  if ! take 7; then
+    echo "st-history: scrub already active for $AGENT; it will cover this stop" >&2
+    break
+  fi
+  rm -f -- "$SCRUB_PENDING" || { record_run 1; exit 1; }
+  scrub_once
+  flock -u 7 || exit 1
+done
 exit "$rc"

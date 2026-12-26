@@ -20,7 +20,7 @@ Selected by SHANTY_BACKEND=seeds (opt-in). Configuration, from the deployment
 env like the other SHANTY_* keys:
   SHANTY_SD_STORE  path to a local seeds store, or
   SHANTY_SD_QUIPU  base URL of the quipu server holding the board
-  SHANTY_SD_PREFIX the board's id prefix (e.g. aegis). REQUIRED: a fresh or
+  SHANTY_SD_PREFIX the board's id prefix (e.g. proj). REQUIRED: a fresh or
                    wrong store reports sd's default prefix, so this is what
                    catches a mistyped store in quipu mode
   SHANTY_SD_BIN    the sd binary (default: sd)
@@ -369,9 +369,12 @@ class SdTracker(BrTracker):
         write. Not update(): its capacity notice reads the owner's whole plate,
         and giving an item back to its owner assigns no new work.
         """
-        if type(revision) is not int or revision < 1 or set(fields) - {'status', 'assignee', 'external_ref'}:
+        if type(revision) is not int or revision < 1 or set(fields) - {
+                'status', 'assignee', 'external_ref', 'add_labels', 'remove_labels'}:
             raise ValueError('job status write requires an exact revision and known fields')
         guard = []
+        labels = [f'--{verb}-label={label}' for verb in ('add', 'remove')
+                  for label in fields.pop(verb + '_labels', ())]
         if fields.get('status') == 'closed':
             from .crew_velocity import valid_children
             if not comment or not valid_children(item_id, closed_children):
@@ -382,7 +385,7 @@ class SdTracker(BrTracker):
         result = self._bd_for(
             item_id, 'update', item_id,
             *(f"--{key.replace('_', '-')}={value}" for key, value in fields.items()),
-            f'--if-revision={revision}', *guard,
+            *labels, f'--if-revision={revision}', *guard,
             *(['--transition-comment=' + comment] if comment else []), '--json')
         if result.returncode == 4:
             from .br import UpdateConflict
@@ -1260,8 +1263,11 @@ class SdTracker(BrTracker):
                 self._directive_index = None
         return annotate(rows, self._directive_index)
 
-    def plate_rows(self, agent: str) -> Answer[list[dict]]:
+    def plate_rows(self, agent: str, *, readiness: bool = False) -> Answer[list[dict]]:
         """Query both accepted owner spellings before selecting the plate.
+
+        `readiness` adds a `ready` verdict to each projected row, inside the
+        same requests. Other transports cannot and return their rows without it.
 
         Reading every active issue and filtering its owner locally costs a
         whole-board read on a remote store. Selection still uses br's ranking,
@@ -1278,7 +1284,8 @@ class SdTracker(BrTracker):
         if projected:
             from .seeds_plate import owner_rows
             self._plate_projection_candidates.pop(agent, None)
-            full = owner_rows(self.prove_store(), agent, timeout=self.timeout, decision=True)
+            full = owner_rows(self.prove_store(), agent, timeout=self.timeout, decision=True,
+                              **({"readiness": True} if readiness else {}))
             self._decision_candidates[agent] = full
             answer = (Answer.complete_read([row for row in full.exact()
                       if row["status"] in PLATE_STATUSES], how=full.how)
@@ -1386,6 +1393,13 @@ class SdTracker(BrTracker):
             return None
         from .seeds_plate import comment_landed
         return comment_landed(self.prove_store(), identifier, index, body, timeout=self.timeout)
+
+    def pull_request_records(self, address: str, job: str | None = None) -> Answer[list[dict]] | None:
+        """None when this board is not the shared one, so nothing is recorded there."""
+        if not self._use_remote_projection():
+            return None
+        from .seeds_plate import pull_request_records
+        return pull_request_records(self.prove_store(), address, job, timeout=self.timeout)
 
     def closed_statuses(self, identifiers) -> Answer[dict[str, bool | None]] | None:
         if not self._use_remote_projection():

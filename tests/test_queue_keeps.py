@@ -81,7 +81,7 @@ def pull(q, monkeypatch):
         raise RuntimeError("offline fixture")
     monkeypatch.setattr(cli, "_spawn_api", lambda rec, cfg=None: api)
     monkeypatch.setattr(ci_red_notify, "checks", lambda ev, _api: [])
-    monkeypatch.setattr(cli, "_spawn_base_ci", lambda req, cfg=None: None)
+    monkeypatch.setattr(cli, "_spawn_base_ci", lambda req, cfg=None, api=None: None)
     q.info = info
     q.report = lambda: eph.write(q.root, {
         "name": "eph-task-prior-1", "job": "task", "item": "it-1", "repo": "o/n", "forge": "github",
@@ -318,7 +318,7 @@ def test_a_red_base_keeps_the_ticket_and_lets_others_pass(q, monkeypatch, capsys
     _queue(q.root, "it-3", priority=2, preflight_overrides={"red-base": "a doc"})
     reads = []
     monkeypatch.setattr(cli, "_spawn_base_ci",
-                        lambda req, cfg=None, real=cli._spawn_base_ci: reads.append(req.item) or real(req))
+                        lambda req, real=cli._spawn_base_ci, **kw: reads.append(req.item) or real(req, **kw))
     assert _st(q.root, "--drain") == cli.OK
     assert [r["item"] for r in eph.live(q.root)] == ["it-3"] and q.notices == []
     kept = {t["id"]: t for t in eph.tickets(q.root)}

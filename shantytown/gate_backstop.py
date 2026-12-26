@@ -45,7 +45,7 @@ def scope(notes):
     return tuple(field(notes, k) for k in ('repo', 'epic'))
 
 
-def validate_gate(item, target, reason, sattler_reason='', authority='', administrator=None):
+def validate_gate(item, target, reason, admin_reason='', authority='', administrator=None):
     """`administrator` is the administrator card's name, or a callable that
     resolves it only when needed (it may raise AmbiguousRole); None refuses."""
     if not reason.strip() or '\n' in reason.strip() or '\r' in reason.strip():
@@ -58,8 +58,8 @@ def validate_gate(item, target, reason, sattler_reason='', authority='', adminis
     notes = item.notes or ''
     if (operator_ask(notes) or field(notes, _note('quote', notes))) and target.priority > item.priority:
         admin = administrator() if callable(administrator) else administrator
-        if not admin or authority != admin or not sattler_reason.strip() or '\n' in sattler_reason.strip():
-            raise ValueError('Operator ask behind lower priority requires Sattler --sattler-reason before inheritance')
+        if not admin or authority != admin or not admin_reason.strip() or '\n' in admin_reason.strip():
+            raise ValueError('Operator ask behind lower priority requires the administrator with --admin-reason before inheritance')
     # A dependency may wait on an exclusive operation without editing its
     # admitted item. Such a write invalidates existing BEGIN/CAS custody.
     raw = getattr(target, 'agent_context', None)
@@ -213,9 +213,9 @@ class Backstop:
                         target_scope = scope(target.get('notes') or '')
                         own_scope = scope(current.get('notes') or '')
                         if any(a and b and a != b for a,b in zip(own_scope,target_scope)):
-                            reasons.append('cross-repo/epic gate requires Sattler ruling')
+                            reasons.append('cross-repo/epic gate requires an administrator ruling')
                         elif not any(a and b for a,b in zip(own_scope,target_scope)):
-                            reasons.append('repo/epic scope UNKNOWN; Sattler must verify technical gate')
+                            reasons.append('repo/epic scope UNKNOWN; the administrator must verify technical gate')
                         if target['status'] in ('deferred', 'blocked') or target.get('defer_until') or any(
                                 str(x).startswith('blocked:') for x in target.get('labels', [])):
                             reasons.append('gate target is deferred/blocked')

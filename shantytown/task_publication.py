@@ -370,40 +370,63 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     # Keep hooks and push the immutable tested commit only once.
     if read('rev-parse', 'HEAD') != head:
         raise eph.Refused('local HEAD moved before publication')
-    from . import pr_hold
+    from . import pr_hold, hold_comment
+    forge = rec.get("forge", "github")
     held = pr_hold.wanted(rec)
+    if not held and branch == f"wt/{name}":
+        # A PR this job opened earlier: a listed file may have come after that.
+        held = bool(pr_hold.branch_reason(read, (info.get("base") or {}).get("ref"), head))
     if held:
         # Before the push: a new head must never reach a pull request that was
         # to wait and does not show it.
         try:
-            pr_hold.ensure(gh, repo, pr, forge=rec.get("forge", "github"))
+            interval = pr_hold.ensure(gh, repo, pr, forge=forge)
         except Exception as error:
-            raise eph.Refused(f"PR #{pr} is NOT HELD: {error}; nothing was pushed; "
-                              "set the hold label by hand") from error
-    # A merge armed before the label does not read labels again: withdraw it too.
-    if rec.get("forge", "github") == "github" and (head != tip or held):
-        from .pr_auto_merge import disarm
-        state, _ = disarm(repo, pr, tip, gh=gh, run=run,
-                          reason="publication moves the reviewed head")
-        if state != "unarmed":
-            raise eph.Refused("publication disarm is unproved: " + state)
+            refused = eph.Refused(f"PR #{pr} is NOT HELD: {error}; nothing was pushed; "
+                                  "set the hold label by hand")
+            refused.needs_hold = True
+            raise refused from error
+        comment = hold_comment.prepare(rec.get("hold_details"), interval)
+        outcome = rec.get("end_publication")
+        if outcome is not None:
+            # Finalization can fail even after the push and its read-back succeeded.
+            outcome.update(pr=pr, hold={"set": False, "reason": "publication failed", **comment})
     try:
-        result = git('-C', workspace, 'push',
-                     f'--force-with-lease=refs/heads/{branch}:{tip}',
-                     'origin', f'{head}:refs/heads/{branch}')
-    except (OSError, subprocess.SubprocessError):
-        raise eph.Refused('publication acknowledgement UNKNOWN; inspect the remote before any retry') from None
-    if result.returncode:
-        raise eph.Refused('normal publication push refused or unacknowledged; inspect remote and hook result, never bypass')
-    try:
-        remote = read('ls-remote', '--heads', 'origin', f'refs/heads/{branch}')
-    except (eph.Refused, OSError, subprocess.SubprocessError):
-        raise eph.Refused('publication read-back UNKNOWN; inspect remote before any retry') from None
-    if remote.split() != [head, f'refs/heads/{branch}']:
-        raise eph.Refused('publication read-back UNKNOWN; inspect remote, never blindly repeat the push')
+        # A merge armed before the label does not read labels again: withdraw it too.
+        if forge == "github" and (head != tip or held):
+            from .pr_auto_merge import disarm
+            state, _ = disarm(repo, pr, tip, gh=gh, run=run,
+                              reason="publication moves the reviewed head")
+            if state != "unarmed":
+                raise eph.Refused("publication disarm is unproved: " + state)
+        if held:
+            comment = hold_comment.explain(gh, repo, pr, comment, forge=forge)
+            if outcome is not None:
+                outcome["hold"] = {"set": False, "reason": "publication failed", **comment}
+            # A failed comment is retryable, but the label may have vanished during it.
+            if not pr_hold._state(gh, repo, pr)[0]:
+                raise eph.Refused(f"PR #{pr} is NOT HELD: final label read-back failed; nothing was pushed")
+        try:
+            result = git('-C', workspace, 'push',
+                         f'--force-with-lease=refs/heads/{branch}:{tip}',
+                         'origin', f'{head}:refs/heads/{branch}')
+        except (OSError, subprocess.SubprocessError):
+            raise eph.Refused('publication acknowledgement UNKNOWN; inspect the remote before any retry') from None
+        if result.returncode:
+            raise eph.Refused('normal publication push refused or unacknowledged; inspect remote and hook result, never bypass')
+        try:
+            remote = read('ls-remote', '--heads', 'origin', f'refs/heads/{branch}')
+        except (eph.Refused, OSError, subprocess.SubprocessError):
+            raise eph.Refused('publication read-back UNKNOWN; inspect remote before any retry') from None
+        if remote.split() != [head, f'refs/heads/{branch}']:
+            raise eph.Refused('publication read-back UNKNOWN; inspect remote, never blindly repeat the push')
+    except Exception as error:
+        if held:
+            error.needs_hold = True
+        raise
     result = dict(repo=repo, pr=pr, branch=branch, head=head, verified=True)
     if held:
-        result["hold"] = {"set": True}
+        result["hold"] = {"set": True, **comment}
     if warnings:
         result["warnings"] = warnings
     return result

@@ -121,6 +121,49 @@ def test_claim_next_launches_nothing_while_paused(tmp_path):
     assert t is not None and t["item"] == "it-1"
 
 
+def test_time_under_a_pause_or_drain_does_not_age_a_ticket(tmp_path):
+    hour, limit = 3600, 10 * 3600
+    _ticket(tmp_path, "it-1", 0, NOW, "a" * 12)
+    def pool(at, **change):
+        with eph.lock(tmp_path):
+            eph.set_pool(tmp_path, actor="boss", now=NOW + at * hour, **change)
+    def drain(at, **kw):
+        return eph.claim_next(tmp_path, cap=0, item_state=lambda i: "open",
+                              now=NOW + at * hour, age_limit_s=limit, **kw)[1]
+    pool(4, paused=True)
+    _ticket(tmp_path, "it-2", 0, NOW + 20 * hour, "b" * 12)      # queued during the pause
+    assert "paused" in drain(30)[-1] and len(eph.tickets(tmp_path)) == 2
+    pool(30, draining=True)                                      # the pause becomes a drain
+    assert "draining" in drain(50)[-1] and len(eph.tickets(tmp_path)) == 2
+    pool(54, paused=False, draining=False)
+    pool(55, paused=False, draining=False)                       # a second resume adds nothing
+    pool(56, size=3)                                             # nor does a resize
+    assert drain(59.9) == [] and len(eph.tickets(tmp_path)) == 2
+    assert "disk" in drain(60, disk_hold="disk is low")[-1] and len(eph.tickets(tmp_path)) == 2
+    # 4 h before the pause and 6 h after it reach the limit for the first ticket only.
+    assert "waited 10h" in drain(60)[0]
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["it-2"]
+    assert "waited 10h" in drain(64)[0] and eph.tickets(tmp_path) == []
+
+
+def test_the_drain_applies_the_configured_age_limit(store, monkeypatch):
+    root, _panes, launched = store
+    comments = []
+    monkeypatch.setattr(cli, "_spawn_item_comment",
+                        lambda a, **_: lambda i, b: comments.append((i, b)))
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "unknown")
+    t = _ticket(root, "it-1", 1, 1.0, "1" * 12)          # enqueued near the epoch
+    toml = root / "shantytown.toml"
+    toml.write_text("[ephemeral]\nmax_agents = 1\nqueue_age_limit_hours = 0\n")
+    assert _st(root, "--drain") == cli.OK
+    assert eph.tickets(root) == [t] and not comments     # 0 = never
+    toml.write_text("[ephemeral]\nmax_agents = 1\nqueue_age_limit_hours = 48\n")
+    assert _st(root, "--drain") == cli.OK
+    assert eph.tickets(root) == [] and not launched
+    # Lost work is told on the item, like a launch whose claimer died.
+    assert comments[0][0] == "it-1" and "waited 48h" in comments[0][1]
+
+
 # --- per-job concurrency -------------------------------------------------------------
 
 def test_per_job_concurrency_queues_over_its_own_cap(tmp_path):
@@ -151,9 +194,11 @@ def test_the_drain_skips_a_ticket_whose_job_is_at_its_concurrency(tmp_path):
 
 def test_config_reads_max_concurrent_and_queue_ttl(tmp_path):
     (tmp_path / "shantytown.toml").write_text(
-        "[ephemeral]\nqueue_ttl_minutes = 30\n[ephemeral.limits.review]\nmax_concurrent = 2\n")
+        "[ephemeral]\nqueue_ttl_minutes = 30\nqueue_age_limit_hours = 48\n[ephemeral.limits.review]\nmax_concurrent = 2\n")
     cfg = config.load(tmp_path)
     assert cfg.ephemeral.queue_ttl_minutes == 30
+    assert cfg.ephemeral.queue_age_limit_hours == 48
+    assert config.Ephemeral().queue_age_limit_hours * 3600 == eph.QUEUE_TTL_S
     assert cfg.ephemeral.limits["review"]["max_concurrent"] == 2
     (tmp_path / "shantytown.toml").write_text(
         "[ephemeral.limits.review]\nmax_concurrent = 0\n")

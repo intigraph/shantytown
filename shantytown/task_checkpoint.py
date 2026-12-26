@@ -733,9 +733,11 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     reconcile_resumed_pr(rec, api)
     from . import pr_hold
     options = {'hold': True} if pr_hold.wanted(rec) else {}
+    if options and rec.get('hold_details'):
+        options['hold_details'] = rec['hold_details']
     try:
         result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
-                               create=True, draft=as_draft, api=api, **options)
+                               create=True, draft=as_draft, api=api, hold_paths=True, **options)
     except Exception as error:
         # The forge may have created the PR and lost only the reply: its
         # existence is UNKNOWN, never absent, until a forge read settles it.
@@ -750,7 +752,9 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                                               forge=rec.get('forge', 'github'))
         if binding['head'] != head or binding['branch'] != branch:
             raise eph.Refused('draft publication read-back UNKNOWN')
-    except Exception:
+    except Exception as error:
+        if (result.get('hold') or {}).get('set') is False:
+            error.needs_hold = True
         # The create answered #N, so a PR exists as far as the forge said; only
         # its read-back or binding failed. Keep the number as UNVERIFIED for
         # reconciliation and never fall back to claiming no PR.
@@ -758,7 +762,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': unverified_pr(number)}
         raise
     receipt = {**binding, 'verified': True, 'url': result['created']}
-    if options:
+    if options or result.get('hold'):
         receipt['hold'] = result.get('hold') or {'set': False, 'reason': 'no hold outcome'}
     if redacted:
         receipt['redacted'] = redacted
@@ -866,7 +870,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
                 # Nothing is published, but the pull request must still wait.
                 with (api_context() if api_context else nullcontext(api)) as request:
                     outcome['hold'] = pr_hold.hold_existing(
-                        request, rec['repo'], pr, forge=rec.get('forge', 'github'))
+                        request, rec['repo'], pr, forge=rec.get('forge', 'github'),
+                        details=rec.get('hold_details'))
         else:
             if receipt.get('verified') and receipt.get('pr'):
                 rec['pr'] = receipt['pr']
@@ -907,8 +912,15 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
         if head and head != rec.get('worktree_base_sha'):
             # Not `head`: readers of the ledger take that key as a pushed commit.
             outcome['local_head'] = head
-        if pr_hold.wanted(rec):
-            outcome['hold'] = {'set': False, 'reason': 'publication failed'}
+        if pr_hold.wanted(rec) or getattr(error, 'needs_hold', False):
+            outcome.setdefault('hold', {'set': False, 'reason': 'publication failed'})
+    retry = rec.get('hold_retry')
+    if retry and retry['pr'] == outcome.get('pr') and not (outcome.get('hold') or {}).get('comment_reason'):
+        from datetime import datetime, timezone
+        outcome['hold'] = {**outcome.get('hold', {'set': True}),
+                           'comment_reason': 'hold-v1 comment missing or unverified, retry pending',
+                           'pending': {'since': datetime.fromtimestamp(rec['spawned_at'], timezone.utc).isoformat(),
+                                       'through': datetime.fromtimestamp(retry['through'], timezone.utc).isoformat()}}
     if left:
         # Reported, never committed: provisioning's block is not the job's source.
         outcome['uncommitted'] = list(left)

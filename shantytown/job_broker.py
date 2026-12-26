@@ -12,7 +12,7 @@ import time
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from . import ephemeral, job_runs
+from . import ephemeral, job_names, job_runs
 from .job_runs import RunRefused
 
 
@@ -64,11 +64,27 @@ def _check(event, registration, state, step, target):
     return dict(zip(names, fields), signature=event["signature"])
 
 
+def _identity(name):
+    """The signer's identity for a job. It is not a job name: the run, the job
+    field and the capability file keep the real one.
+
+    Shuttle signs only for `eph-task-*`, so that a token can never sign as a crew
+    member. A plain name without the prefix would be refused and get no run.
+
+    The broker gives each identity one key and refuses it a second time. With the
+    prefix alone, raptor-3f9a1c and eph-raptor-3f9a1c were one identity, and the
+    second job got no run. No older name can give an identity that ends like this.
+    """
+    if job_names.is_plain(name):
+        return f"eph-task-{name}-plain"
+    return name if name.startswith("eph-task-") else "eph-task-" + name.removeprefix("eph-")
+
+
 class BrokerSigner:
     def __init__(self, root, rec):
         self.rec = rec
         name = rec["name"]
-        self.identity = name if name.startswith("eph-task-") else "eph-task-" + name.removeprefix("eph-")
+        self.identity = _identity(name)
         self.root = Path(root)
         self.path = ephemeral._path(self.root, name).with_name(f".{name}.cap")
         self.iri = os.environ.get("SHUTTLE_ENTITY_NS", "urn:shuttle:") + "run:" + name

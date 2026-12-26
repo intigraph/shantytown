@@ -156,6 +156,26 @@ def cached_jobs(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
     return rows, unknown
 
 
+def _read_census(root, peer, clock, max_age):
+    """(census, problem): a fresh validated census, or None and why it is UNKNOWN."""
+    import json
+    from . import fleet_governor as fg
+    try:
+        record = json.loads(fg._peer_cache(root, peer).read_text())
+        if not isinstance(record, dict) or record.get('error'):
+            raise ValueError('last census read was invalid')
+        census = record['snapshot']
+        fg.validate(census, peer.name, now=census['observed_at'])
+    except FileNotFoundError:
+        return None, f'{peer.name} (no census recorded)'
+    except Exception:  # noqa: BLE001 - any unreadable record is UNKNOWN
+        return None, f'{peer.name} (census record unreadable)'
+    age = clock - census['observed_at']
+    if age > max_age or age < -fg.CLOCK_SKEW_SECONDS:
+        return None, f'{peer.name} (census {_age_text(age)} old)'
+    return census, ''
+
+
 def cached_census(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
     """(rows, reports, unknown, unreported) from the peer censuses this host
     last saved. No ssh.
@@ -169,28 +189,15 @@ def cached_census(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
     lists every readable peer report row as (host, row); `unreported` names
     each peer whose otherwise readable census carries no report list (an older
     st), so its finished jobs are UNKNOWN."""
-    import json
     import time
-    from . import fleet_governor as fg
     clock = time.time() if now is None else now
     rows, reports, unknown, unreported = [], [], [], []
     for peer in sorted(peers.values(), key=lambda p: p.name):
-        try:
-            record = json.loads(fg._peer_cache(root, peer).read_text())
-            if not isinstance(record, dict) or record.get('error'):
-                raise ValueError('last census read was invalid')
-            census = record['snapshot']
-            fg.validate(census, peer.name, now=census['observed_at'])
-        except FileNotFoundError:
-            unknown.append(f'{peer.name} (no census recorded)')
-            continue
-        except Exception:  # noqa: BLE001 - any unreadable record is UNKNOWN
-            unknown.append(f'{peer.name} (census record unreadable)')
+        census, problem = _read_census(root, peer, clock, max_age)
+        if census is None:
+            unknown.append(problem)
             continue
         age = clock - census['observed_at']
-        if age > max_age or age < -fg.CLOCK_SKEW_SECONDS:
-            unknown.append(f'{peer.name} (census {_age_text(age)} old)')
-            continue
         jobs = census.get(KEY)
         if not isinstance(jobs, list) or not all(_valid(r) for r in jobs):
             unknown.append(f'{peer.name} (census carries no readable job list, '
@@ -203,3 +210,77 @@ def cached_census(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
             continue
         reports += [(peer.name, r) for r in done]
     return rows, reports, unknown, unreported
+
+
+# Every start a host made per item, whatever its kind or ending. The job and
+# report lists above carry only task work that holds an item, so a later review,
+# or a later start that also failed, on another host was invisible here, and a
+# start refused on this host looked replaced by nothing. A census without this
+# key comes from an older st: whether that host started the item again is UNKNOWN.
+STARTS_KEY = 'item_starts'
+
+
+def starts_since(now):
+    from . import ephemeral as eph
+    return now - eph.DROPPED_VISIBLE_S * 2
+
+
+def start_rows(root, *, now=None):
+    """Per item: the newest start of any job or ticket this host holds, and the
+    newest end of a job that ended with an outcome. None when unreadable."""
+    import time
+    from . import ephemeral as eph
+    from .lost_starts import ended_with_outcome
+    clock = time.time() if now is None else now
+    out: dict[str, dict] = {}
+
+    def note(row, key, at):
+        if type(at) not in (int, float):
+            return
+        for item in {row.get('item'), *(row.get('bound_members') or ())} - {None}:
+            entry = out.setdefault(str(item), {'item': str(item), 'started_at': 0.0,
+                                               'done_at': None})
+            if key == 'started_at':
+                entry[key] = max(entry[key], float(at))
+            else:
+                entry[key] = max(entry[key] or 0.0, float(at))
+    try:
+        unreadable = []
+        for rec in eph.records(root, unreadable=unreadable):
+            note(rec, 'started_at', rec.get('spawned_at'))
+            if rec.get('state') == eph.DONE and ended_with_outcome(rec):
+                note(rec, 'done_at', rec.get('ended_at'))
+        for _where, ticket in eph.kept_tickets(root, unreadable=unreadable).values():
+            note(ticket, 'started_at', ticket.get('enqueued_at'))
+    except (OSError, ValueError, KeyError, TypeError, eph.Refused):
+        return None
+    if unreadable:
+        return None
+    horizon = starts_since(clock)
+    return [r for r in sorted(out.values(), key=lambda r: r['item'])
+            if r['started_at'] >= horizon or (r['done_at'] or 0) >= horizon]
+
+
+def _valid_start(row):
+    return (isinstance(row, dict) and isinstance(row.get('item'), str)
+            and type(row.get('started_at')) in (int, float)
+            and (row.get('done_at') is None or type(row.get('done_at')) in (int, float)))
+
+
+def cached_starts(root, peers, *, now=None, max_age=JOBS_MAX_AGE):
+    """(rows, unknown): every peer's start rows as (host, row), and each peer
+    whose starts the saved census cannot show."""
+    import time
+    clock = time.time() if now is None else now
+    rows, unknown = [], []
+    for peer in sorted(peers.values(), key=lambda p: p.name):
+        census, problem = _read_census(root, peer, clock, max_age)
+        starts = None if census is None else census.get(STARTS_KEY)
+        if census is not None and (not isinstance(starts, list)
+                                   or not all(_valid_start(r) for r in starts)):
+            problem = f'{peer.name} (census carries no start list)'
+        if problem:
+            unknown.append(problem)
+            continue
+        rows += [(peer.name, r) for r in starts]
+    return rows, unknown

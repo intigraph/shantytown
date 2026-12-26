@@ -100,11 +100,37 @@ def refuse_publication(rec) -> None:
 #: --read; its write modes refuse on the job record.
 _COMMANDS = frozenset({"spawn", "stats", "prime", "help", "anchor", "context", "log", "cost"})
 
+#: What a hold command may carry and still only read. A build wrapper asks
+#: `st hold NAME --status` before every build and takes exit 1 as "held", so
+#: refusing the question put off every build of a read-only job while no hold
+#: existed. An allowlist over the whole parsed command: an option nobody listed
+#: here, alone or next to a reading one, is refused.
+_HOLD_READS = frozenset({"status", "launch_status", "builds_status"})
+_HOLD_CONTEXT = frozenset({"cmd", "group", "fleet_cmd", "kind", "version", "invocation",
+                           "root", "root_how", "backend", "repo", "registry"})
+
+
+def _reads_hold(a) -> bool:
+    # Identity, not truth: `--option 0` and `--option ''` were still given.
+    return a.cmd == "hold" and all(
+        value is None or value is False
+        for name, value in vars(a).items() if name not in _HOLD_READS | _HOLD_CONTEXT)
+
+
+def asks_status(a) -> bool:
+    """A status question, whose exit 1 is an answer ("held", "halted").
+
+    Refused, it must exit "could not tell" instead. `is True` because on other
+    commands --status takes a value to write."""
+    return any(getattr(a, name, None) is True for name in _HOLD_READS)
+
 
 def command_refusal(a, *, environ=None, cwd=None) -> str:
     """Why this st command must not run here, or ''."""
     from . import ephemeral as eph
     if a.cmd in _COMMANDS or a.cmd == "item" and getattr(a, "item_action", None) == "show":
+        return ""
+    if _reads_hold(a):
         return ""
     environ = os.environ if environ is None else environ
     names = [environ.get("SHANTY_AGENT")]
@@ -150,6 +176,56 @@ CODEX_FORBID = (
     ("sd", ["create", "q", "update", "close", "reopen", "delete", "defer", "undefer",
             "rescope", "ack", "comments", "label", "dep", "msg"]),
 )
+
+#: The environment that keeps every git a read-only job starts from pushing. The
+#: deny rules above see only the command the harness runs: a push started by python
+#: inside a test run went to a public repository past all of them.
+#:
+#: 1. pushInsteadOf rewrites the address of a push, by remote or in full, to one
+#:    that does not exist. The empty prefix matches any address, and the longer
+#:    ones keep pushes to local folders, which test suites need.
+#: 2. git ignores pushInsteadOf where a remote has a pushurl, and lets a longer
+#:    prefix in the checkout's own settings win. Many checkouts have an ssh
+#:    pushurl, and their pushes reached the forge. So ssh starts for git's reading
+#:    services only, whatever remote or setting the address came from.
+#: 3. An https pushurl passes both. git gets no stored login and asks for none, so
+#:    the forge refuses. Reading a private repository over https fails with it.
+_NOWHERE = "read-only-job-may-not-push:"
+_CONFIG = ((f"url.{_NOWHERE}.pushInsteadOf", ""), ("url./.pushInsteadOf", "/"),
+           ("url.file://.pushInsteadOf", "file://"), ("credential.helper", ""))
+
+
+def reading_ssh(command: str = "$(git config --get core.sshCommand || echo ssh)") -> str:
+    """`command` as a GIT_SSH_COMMAND that fetches and refuses a push.
+
+    A list of what is allowed: `git push --receive-pack=X` names its own program,
+    and X may begin with a reading one. So the whole command must be what git sends
+    for a read: the program and one quoted path. The first pattern refuses a third
+    quote, so that nothing can stand outside the pair."""
+    return ("""f() { for last; do :; done; case $last in *\\'*\\'*\\'*) ;; """
+            """"git-upload-pack '"*"'"|"git-upload-archive '"*"'") """
+            f'eval "{command} \\"\\$@\\""; exit;; esac; '
+            f'echo "{_NOWHERE} this job is read-only; ssh was not started" >&2; exit 1; }}; f')
+
+
+NO_PUSH_ENV = {"GIT_CONFIG_COUNT": str(len(_CONFIG)), "GIT_SSH_COMMAND": reading_ssh(),
+               "GIT_SSH_VARIANT": "ssh", "GIT_ASKPASS": "", "GIT_TERMINAL_PROMPT": "0"}
+for _i, (_key, _value) in enumerate(_CONFIG):
+    NO_PUSH_ENV[f"GIT_CONFIG_KEY_{_i}"] = _key
+    NO_PUSH_ENV[f"GIT_CONFIG_VALUE_{_i}"] = _value
+
+
+def no_push_env(ssh: str | None = None) -> dict:
+    """NO_PUSH_ENV around the ssh command this job's git must use, if it has one."""
+    return {**NO_PUSH_ENV, "GIT_SSH_COMMAND": reading_ssh(ssh)} if ssh else dict(NO_PUSH_ENV)
+
+
+def without_no_push(env: dict) -> dict:
+    """The environment for what follows an ended read-only job, such as the drain
+    that launches the next one: that job may push."""
+    if env.get("GIT_CONFIG_KEY_0") != NO_PUSH_ENV["GIT_CONFIG_KEY_0"]:
+        return env
+    return {key: value for key, value in env.items() if key not in NO_PUSH_ENV}
 
 
 # --- the prompt ---------------------------------------------------------------
