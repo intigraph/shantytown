@@ -239,7 +239,8 @@ def test_a_parked_item_does_not_start_because_it_became_p0(tmp_path):
     assert _claim(tmp_path)[0] == "it-next"
     assert _claim(tmp_path)[0] is None
     # The label goes: it starts, and its claim no longer says that it waits.
-    assert [t["item"] for t in qp.listed(tmp_path, [_row("it-parked", 0)], NOW + 5, now=NOW + 5)] == []
+    assert [t["item"] for t in qp.listed(tmp_path, [_row("it-parked", 0)], NOW + 5, now=NOW + 5)] == [
+        "it-parked"]
     assert _claim(tmp_path, NOW + 5)[0] == "it-parked"
     assert all("waits_on" not in t for t in eph.tickets(tmp_path))
 
@@ -258,6 +259,9 @@ def test_a_blocker_seen_at_the_claim_passes_the_slot_on_and_is_asked_again_later
     qp.listed(tmp_path, [_row("it-p0", 0)], NOW + 9, now=NOW + 9)
     asked.clear()
     assert eph.claim_next(tmp_path, cap=1, now=NOW + 60, item_state=state)[0] is None and asked == []
+    # With an idle pool only the tend pass can ask again, and it does when the time is up.
+    assert qp.listed(tmp_path, [_row("it-p0", 0)], NOW + 299, now=NOW + 299) == []
+    assert [t["item"] for t in qp.listed(tmp_path, [_row("it-p0", 0)], NOW + 300, now=NOW + 300)] == ["it-p0"]
     blocked.clear()
     ticket, _ = eph.claim_next(tmp_path, cap=1, now=NOW + qp.HOLD_S, item_state=state)
     assert ticket["item"] == "it-p0"

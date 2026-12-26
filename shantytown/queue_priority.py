@@ -106,8 +106,9 @@ def follow(root, rows: dict, at: float, now: float) -> list[dict]:
     """Move every waiting ticket to where its item stood at `at`. Caller holds lock().
 
     `rows` maps item IDs to listing rows; an item that is not in it keeps its last known
-    number. Returns the tickets that became P0 and may start."""
-    became = []
+    number. Returns the tickets that may start now and could not before: they became P0,
+    or their item stopped waiting."""
+    freed = []
     for t in eph.tickets(root):
         if t.get("state") != eph.QUEUED or at < (t.get("item_priority_at") or 0):
             continue            # launching already, or this listing is older than what it knows
@@ -122,23 +123,31 @@ def follow(root, rows: dict, at: float, now: float) -> list[dict]:
         if {**new, "item_priority_at": None} == {**t, "item_priority_at": None}:
             continue            # a pass that changes nothing writes nothing
         eph.enqueue(root, new)
-        if eph.urgent(new) and not eph.urgent(t) and not new.get("waits_on"):
-            became.append(new)
-    return became
+        if _freed(t, new):
+            freed.append(new)
+    return freed
+
+
+def _freed(before: dict, after: dict) -> bool:
+    return not after.get("waits_on") and bool(
+        before.get("waits_on") or eph.urgent(after) and not eph.urgent(before))
 
 
 def listed(root, rows, at: float, *, now: float | None = None) -> list[dict]:
-    """Follow a complete open listing that was asked for at `at`."""
+    """Follow a complete open listing that was asked for at `at`. Also returns the
+    tickets whose item is due to be asked again: with an idle pool no job end comes to
+    start them after their blocker closed."""
     if not eph.tickets(root):
         return []
     now = time.time() if now is None else now
     with eph.lock(root):
         if at < (_state(root).get("read_at") or 0):
             return []
-        became = follow(root, {str(r["id"]): r for r in rows
-                               if isinstance(r, dict) and r.get("id")}, at, now)
+        freed = follow(root, {str(r["id"]): r for r in rows
+                              if isinstance(r, dict) and r.get("id")}, at, now)
         _save(root, {"read_at": at, "tried_at": at})
-    return became
+        return freed + [t for t in eph.tickets(root) if t.get("state") == eph.QUEUED
+                        and t.get("waits_on") and t["waits_on"]["until"] <= now]
 
 
 def wrote(root, item: str, level: int) -> list[dict]:
@@ -146,20 +155,20 @@ def wrote(root, item: str, level: int) -> list[dict]:
     if not any(_source(t) == item for t in eph.tickets(root)):
         return []
     with eph.lock(root):
-        now, became = time.time(), []
+        now, freed = time.time(), []
         for t in eph.tickets(root):
             if _source(t) == item and t.get("state") == eph.QUEUED:
                 new = place(t, level, now)
                 eph.enqueue(root, new)
-                if eph.urgent(new) and not eph.urgent(t) and not new.get("waits_on"):
-                    became.append(new)
-    return became
+                if _freed(t, new):
+                    freed.append(new)
+    return freed
 
 
-def start_now(root, became: list[dict]) -> bool:
-    """Kick the drain for tickets that became P0, if one of the queue could start."""
+def start_now(root, freed: list[dict]) -> bool:
+    """Kick the drain for tickets that may start now, if a slot is free for one."""
     from . import queue_wake
-    return bool(became) and queue_wake.state(root) == queue_wake.CLEAR and eph.kick_drain(root)
+    return bool(freed) and queue_wake.state(root) == queue_wake.CLEAR and eph.kick_drain(root)
 
 
 def _slot_free(root, policy, waiting: list[dict], now: float) -> bool:

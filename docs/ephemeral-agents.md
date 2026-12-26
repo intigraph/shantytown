@@ -1233,7 +1233,8 @@ alert's ticket stays as its signed intent froze it. A job that runs is never sto
   the item itself is read, at most every five minutes. Reviews and applies are not held,
   because the item often waits for them, and a job queued with `--despite-blocker` is not
   held either.
-- A ticket that becomes P0 starts a drain at once when a slot is free for it.
+- A ticket that becomes P0, or whose item stops waiting, starts a drain at once when a
+  slot is free for it.
 
 `--list` begins the queue with the number of tickets that run on P0 and the age of the
 numbers.
