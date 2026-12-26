@@ -4035,13 +4035,20 @@ def test_the_suite_starts_no_real_queue_drain(store, monkeypatch):
     assert eph.kick_drain(root) is True and started[0][-1] == '--drain'
 
 
-def test_queue_expiry_drops_even_without_pool_capacity(tmp_path):
+def test_queue_expiry_drops_as_lost_even_without_pool_capacity(tmp_path):
     t = _ticket(tmp_path, 'it-old', 0, NOW, '000000000001')
-    claimed, notes = eph.claim_next(tmp_path, cap=0, now=NOW + 86400,
-                                    item_state=lambda i: pytest.fail('expired first'))
+    late = NOW + eph.QUEUE_TTL_S
+    def drain(now):
+        return eph.claim_next(tmp_path, cap=0, now=now,
+                              item_state=lambda i: pytest.fail('no slot to claim'))
+    # A day in a full pool is waiting, not failure.
+    assert drain(NOW + 25 * 3600) == (None, []) and drain(late - 1) == (None, [])
+    assert eph.tickets(tmp_path) == [t]
+    claimed, notes = drain(late)
     assert claimed is None and eph.tickets(tmp_path) == []
-    assert 'queue age limit: waited 24h without launching' in notes[0]
-    assert eph.dropped(tmp_path, NOW + 86400)[0]['id'] == t['id']
+    assert 'queue age limit: waited 168h without launching' in notes[0]
+    lost, = eph.dropped(tmp_path, late)
+    assert lost['id'] == t['id'] and lost['lost'] is True
 
 
 def test_closed_item_ticket_with_despite_blocker_is_claimed_not_dropped(tmp_path):
