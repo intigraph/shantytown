@@ -1263,8 +1263,8 @@ def apply_holders(root, req: Request, *, ticket: str | None = None) -> list[str]
 
 def free_slots(root) -> int:
     """Slots free for ordinary work on this host. The plug
-    stop_policy.ephemeral_free_slots reads. Reserved
-    slots are left out: an agent told to fill one could only queue behind it."""
+    stop_policy.ephemeral_free_slots reads. Reserved slots are left out: an agent
+    told to fill one could only queue behind it."""
     from . import config
     cfg, _err = config.load_or_default(root)
     pool = pool_state(root)
@@ -2830,13 +2830,11 @@ def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
 
 def pooled(policy, pool: dict):
     """The policy with the administrator's runtime size and priority slots applied."""
-    # A persisted pool resize may predate offload registration.
-    if getattr(policy, "foreground_signal", None) or policy.max_agents <= 0:
-        return policy
     changes = {key: pool[name] for key, name in (("max_agents", "size"),
                                                  ("priority_slots", "priority_slots"))
                if pool.get(name) is not None}
-    if not changes:
+    # A persisted pool resize may predate offload registration.
+    if not changes or getattr(policy, "foreground_signal", None) or policy.max_agents <= 0:
         return policy
     import dataclasses
     return dataclasses.replace(policy, **changes)
