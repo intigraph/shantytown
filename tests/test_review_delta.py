@@ -431,3 +431,21 @@ def test_cached_part_requires_current_proof(review, monkeypatch):
     info['base']['sha'] = new
     with pytest.raises(eph.Refused, match='NEW is already in main'):
         delta(review, foreign, new + ':1')
+
+
+@pytest.mark.parametrize('damage', ['patch', 'nesting', 'integer'])
+def test_damaged_cache_recomputes_part(review, tmp_path, damage):
+    _, _, old, new, _ = review
+    expected = delta(review, old, new + ':1')
+    slot, = (tmp_path / 'review-deltas').iterdir()
+    if damage == 'patch':
+        record = json.loads(slot.read_text())
+        assert '+repair' in record['result']
+        record['result'] = record['result'].replace('+repair', '+Repair', 1)
+        slot.write_text(json.dumps(record))
+    elif damage == 'nesting':
+        slot.write_text('[' * 10000 + ']' * 10000)
+    else:
+        slot.write_text('9' * 10000)
+    assert delta(review, old, new + ':1') == expected
+    assert '+repair' in json.loads(slot.read_text())['result']

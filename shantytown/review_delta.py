@@ -101,6 +101,12 @@ def compare(rec, info, old, new, *, root, part=0):
         raise eph.Refused('PR delta unavailable; response UNKNOWN') from None
 
 
+def _checksum(key, data):
+    digest = hashlib.sha256(json.dumps(key, separators=(',', ':')).encode())
+    digest.update(data)
+    return digest.hexdigest()
+
+
 def comparison(rec, root, old, new, main, known_old, part):
     # Separate CLI invocations share a bounded set of controller-owned slots.
     # A collision costs a render. Never reuse an earlier-head exception when
@@ -119,14 +125,18 @@ def comparison(rec, root, old, new, main, known_old, part):
                         cached = json.load(stream)
                         if isinstance(cached, dict) and cached.get('key') == key:
                             result = cached.get('result')
-                            if isinstance(result, str) and len(result.encode()) <= LIMIT:
-                                return result
-            except (FileNotFoundError, json.JSONDecodeError):
+                            if isinstance(result, str):
+                                data = result.encode()
+                                if (len(data) <= LIMIT
+                                        and cached.get('sha256') == _checksum(key, data)):
+                                    return result
+            except (FileNotFoundError, ValueError, RecursionError):
                 pass
     with tempfile.TemporaryDirectory() as directory:
         result = render(rec, directory, old, new, main, known_old)
     if root is not None and (part or len(result) > PART_SIZE):
-        eph._write_record(root, path, dict(key=key, result=result))
+        checksum = _checksum(key, result.encode())
+        eph._write_record(root, path, dict(key=key, result=result, sha256=checksum))
     return result
 
 
