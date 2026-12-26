@@ -1262,14 +1262,16 @@ def apply_holders(root, req: Request, *, ticket: str | None = None) -> list[str]
 
 
 def free_slots(root) -> int:
-    """Ephemeral slots free on this host: the cap minus live jobs. The plug
-    stop_policy.ephemeral_free_slots reads (aegis-c01c.1, Rule Zero)."""
+    """Slots free for ordinary work on this host. The plug
+    stop_policy.ephemeral_free_slots reads. Reserved slots are left out: an agent
+    told to fill one could only queue behind it."""
     from . import config
     cfg, _err = config.load_or_default(root)
     pool = pool_state(root)
     if pool["paused"] or pool["draining"]:
         return 0
-    return max(0, pooled(cfg.ephemeral, pool).max_agents - len(slot_holders(live(root))))
+    policy = pooled(cfg.ephemeral, pool)
+    return max(0, room(slot_holders(live(root)), policy.max_agents, policy.priority_slots))
 
 
 def is_ephemeral(root, name: str | None) -> bool:
@@ -1493,14 +1495,12 @@ def foreign_forge_line(job: str, repo: str, forge: str, pr: int | None = None,
 BALANCE_HARNESSES = ("claude", "codex")
 
 
-def harness_rooms(policy, live, queued):
-    """Count tickets as reservations so a burst cannot all pick the same slot."""
-    room = {h: harness_cap(policy, h) for h in BALANCE_HARNESSES}
-    for record in (*slot_holders(live), *queued):
-        harness = record.get("harness")
-        if harness in room:
-            room[harness] -= 1
-    return room
+def harness_rooms(policy, live, queued, job=None):
+    """Count tickets as reservations so a burst cannot all pick the same slot.
+    The room is for `job`; without one, for ordinary work."""
+    used = [*slot_holders(live), *queued]
+    return {h: room([r for r in used if r.get("harness") == h], harness_cap(policy, h),
+                    policy.priority_slots, job) for h in BALANCE_HARNESSES}
 
 
 def harness_profile(job):
@@ -1629,9 +1629,41 @@ def _slot(row) -> str:
     return row["name"]
 
 
+def urgent(job: dict | None) -> bool:
+    """Whether this ticket or job may use a reserved slot: P0, and nothing else.
+    A job from before records carried a priority counts as ordinary."""
+    return _priority(job or {}) <= 0
+
+
+def reserved_slots(cap: int, wanted: int) -> int:
+    """How many of `cap` slots take only P0. A small cap keeps one, and a cap of
+    one keeps none: a pool that ordinary work can never enter is not a pool."""
+    return max(0, min(wanted, 1 if cap < 4 else wanted, cap - 1))
+
+
+def room(running: list[dict], cap: int, wanted: int, job: dict | None = None) -> int:
+    """How many more jobs like `job` fit under one cap, the one rule for the pool,
+    a harness and a job type. Ordinary work may hold the cap less the reserved
+    slots; P0 may hold all of it, and what it holds counts as reserved first."""
+    free = cap - len(running)
+    if urgent(job):
+        return free
+    ordinary = sum(1 for r in running if not urgent(r))
+    return min(free, cap - reserved_slots(cap, wanted) - ordinary)
+
+
+def reserved_free(running: list[dict], cap: int, wanted: int) -> int:
+    """The free slots that only a P0 can take."""
+    return max(0, cap - len(running)) - max(0, room(running, cap, wanted))
+
+
 def cap_refusal(root, policy, harness: str | None = None, job: str | None = None,
-                ahead=()) -> str:
+                ahead=(), priority: int | None = None) -> str:
     """`ahead`: tickets that take a slot before this launch does (slots_ahead)."""
+    me, wanted = {"priority": priority}, policy.priority_slots
+    def kept(mine, limit):
+        # Without this the line reads "8/10 taken" and looks like a fault.
+        return (f", {n} more only for P0" if (n := reserved_free(mine, limit, wanted)) else "")
     cap = policy.max_agents
     if cap <= 0:
         return "ephemeral spawning is off ([ephemeral] max_agents = 0)"
@@ -1639,24 +1671,24 @@ def cap_refusal(root, policy, harness: str | None = None, job: str | None = None
         return (f"{harness} ephemeral spawning is off "
                 f"([ephemeral.max_agents_by_harness] {harness} = 0)")
     running = [*slot_holders(live(root)), *ahead]
-    if len(running) >= cap:
+    if room(running, cap, wanted, me) <= 0:
         names = ", ".join(map(_slot, running))
-        return (f"over cap: {len(running)}/{cap} ephemeral slot(s) taken ({names}); "
+        return (f"over cap: {len(running)}/{cap} ephemeral slot(s) taken{kept(running, cap)} ({names}); "
                 "stop one or raise [ephemeral] max_agents")
     if harness is not None:
         hcap = harness_cap(policy, harness)
         mine = [r for r in running if r.get("harness") == harness]
-        if len(mine) >= hcap:
+        if room(mine, hcap, wanted, me) <= 0:
             names = ", ".join(map(_slot, mine))
             return (f"over {harness} cap: {len(mine)}/{hcap} {harness} ephemeral agent(s) "
-                    f"live ({names}); stop one or raise "
+                    f"live{kept(mine, hcap)} ({names}); stop one or raise "
                     f"[ephemeral.max_agents_by_harness] {harness}")
     if (jcap := job_cap(policy, job)) is not None:
         mine = [r for r in running if r.get("job") == job]
-        if len(mine) >= jcap:
+        if room(mine, jcap, wanted, me) <= 0:
             names = ", ".join(map(_slot, mine))
-            return (f"over {job} concurrency: {len(mine)}/{jcap} {job} job(s) live "
-                    f"({names}); raise [ephemeral.limits.{job}] max_concurrent")
+            return (f"over {job} concurrency: {len(mine)}/{jcap} {job} job(s) live"
+                    f"{kept(mine, jcap)} ({names}); raise [ephemeral.limits.{job}] max_concurrent")
     return ""
 
 
@@ -1714,8 +1746,11 @@ def _job_deadline(now: float, seconds: int, ceiling: int = 360) -> float:
 
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
          role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None, ticket=None,
-         pressure="", ahead=()) -> dict:
+         pressure="", ahead=(), priority=None) -> dict:
     """Admit or refuse, and build the ledger record. Writes nothing.
+
+    `priority` decides which slots this launch may use. It passes only the caps:
+    pause, disk, host pressure and a harness that is off refuse a P0 as well.
 
     `ahead` are the tickets whose turn for a slot comes before this launch.
     `pressure` is host_admission's refusal, read by the caller for THIS launch."""
@@ -1759,7 +1794,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
             # Queue, never drop: the work is fine once someone signs in. Each
             # launch let through here spent ~30 s typing into the sign-in menu.
             raise OverCap(refusal)
-    if refusal := cap_refusal(root, policy, harness, req.job, ahead):
+    if refusal := cap_refusal(root, policy, harness, req.job, ahead, priority):
         over = policy.max_agents > 0 and not harness_off(policy, harness)
         raise (OverCap if over else Refused)(refusal)
     if getattr(policy, "foreground_signal", None):
@@ -1824,6 +1859,9 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "workspace": None, "worktree_of": None, "result": None,
         "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
     }
+    if priority is not None:
+        # The next launch reads it here to know which slots this job holds.
+        record["priority"] = priority
     if scope:
         record["terminal_scope"] = dict(scope)
     if req.job == "apply":
@@ -2383,24 +2421,27 @@ def automatic_task(ticket):
 
 
 def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
-          shares: dict, job_caps: dict | None = None) -> list[dict]:
+          shares: dict, job_caps: dict | None = None, priority_slots: int = 0) -> list[dict]:
     """Queued tickets that could launch NOW, best first. Pure: the caller reads
-    the queue and the live jobs. Automatic tasks can use either enabled lane."""
+    the queue and the live jobs. Automatic tasks can use either enabled lane.
+    With only reserved slots free, that is the P0 tickets (room)."""
     running = slot_holders(running)
     if cap <= 0 or len(running) >= cap:
         return []
-    by_harness = {}
+    by_harness, by_job = {}, {}
     for r in running:
-        by_harness[r.get("harness")] = by_harness.get(r.get("harness"), 0) + 1
-    by_job = {}
-    for r in running:
-        by_job[r.get("job")] = by_job.get(r.get("job"), 0) + 1
+        by_harness.setdefault(r.get("harness"), []).append(r)
+        by_job.setdefault(r.get("job"), []).append(r)
     job_caps = job_caps or {}
     deficit = track_deficits(running, shares)
-    ready = [t for t in ts if t.get("state") == QUEUED
-             and any(by_harness.get(h, 0) < harness_caps.get(h, cap)
+    def fits(t, held, limit):
+        return room(held, limit, priority_slots, t) > 0
+    ready = [t for t in ts if t.get("state") == QUEUED and fits(t, running, cap)
+             and any(fits(t, by_harness.get(h, []), harness_caps.get(h, cap))
                      for h in (BALANCE_HARNESSES if automatic_task(t) else (t.get("harness"),)))
-             and by_job.get(t.get("job"), 0) < job_caps.get(t.get("job"), cap)]
+             # Only a cap of its own: the pool's cap was checked above, on every job.
+             and (t.get("job") not in job_caps
+                  or fits(t, by_job.get(t.get("job"), []), job_caps[t.get("job")]))]
     return sorted(ready, key=lambda t: (_priority(t), -deficit.get(track_of(t), 0.0),
                                         *_order(t)))
 
@@ -2414,8 +2455,9 @@ def drain_plan(ts: list[dict], running: list[dict], **routing) -> list[dict]:
         ts.remove(ticket)
         if automatic_task(ticket):
             lane = ticket["harness"]
-            used = sum(r.get("harness") == lane for r in running)
-            if used >= routing["harness_caps"].get(lane, routing["cap"]):
+            used = [r for r in slot_holders(running) if r.get("harness") == lane]
+            if room(used, routing["harness_caps"].get(lane, routing["cap"]),
+                    routing.get("priority_slots", 0), ticket) <= 0:
                 ticket = dict(ticket, harness=next(h for h in BALANCE_HARNESSES if h != lane))
         out.append(ticket)
         running.append(ticket)
@@ -2425,7 +2467,7 @@ def drain_plan(ts: list[dict], running: list[dict], **routing) -> list[dict]:
 def routing(policy) -> dict:
     """route()'s keyword arguments from [ephemeral]. An unset harness cap is
     absent here and route() gives it the host cap."""
-    return {"cap": policy.max_agents,
+    return {"cap": policy.max_agents, "priority_slots": policy.priority_slots,
             "harness_caps": dict(getattr(policy, "max_agents_by_harness", {}) or {}),
             "shares": dict(getattr(policy, "track_shares", {}) or {}),
             "job_caps": {job: b["max_concurrent"]
@@ -2479,7 +2521,7 @@ def release_usage_holds(queue, jobs, now):
 def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                pid: int | None = None, pid_alive: Callable[[int], bool] = _pid_alive,
                harness_caps: dict | None = None, shares: dict | None = None,
-               job_caps: dict | None = None,
+               job_caps: dict | None = None, priority_slots: int = 0,
                disk_hold: str = "", host_hold: str = "", skip=(),
                alert_ids=None, age_limit_s: float = QUEUE_TTL_S) -> tuple[dict | None, list[str]]:
     """Recover interrupted claims, then claim the best routed ticket (priority,
@@ -2557,7 +2599,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     from . import host_admission
     running = live_jobs(jobs)
     routes = dict(cap=cap, harness_caps=harness_caps or {}, shares=shares or {},
-                  job_caps=job_caps or {})
+                  job_caps=job_caps or {}, priority_slots=priority_slots)
     reserved = starting(root, jobs, now, pid_alive=pid_alive)
     candidates = route(queue, running, **routes)
     for t in candidates:
@@ -2706,6 +2748,7 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
                    + ("  OVERDUE" if t.get("overdue_reported_at") else "")
                    + ("  read-only" if t.get("read_only") else "")
                    + ("  hold" if t.get("hold") else "")
+                   + (f"  {why}" if (why := raised_text(t)) else "")
                    + (f"  ROOT allowed: {t['allow_root']}" if t.get("allow_root") else "")
                    + (f"  {t.get('limit')}/{t.get('tags')} at {(t.get('head') or '?')[:12]}"
                       if t["job"] == "apply" else ""))
@@ -2721,6 +2764,7 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
 # administrator's runtime override, written under lock():
 #   size     : replaces max_agents (config's 0 still means off: a runtime file
 #              must not switch on what the host's config turned off).
+#   priority_slots : replaces the config's count of slots only P0 may use.
 #   paused   : nothing launches; fresh spawns still QUEUE, so no work is lost.
 #   draining : nothing launches and fresh spawns are REFUSED; live jobs finish
 #              and queued tickets are held. For emptying the pool (maintenance).
@@ -2745,9 +2789,13 @@ def _pool_file_state(root) -> dict:
         return out
     size = raw.get("size")
     out["size"] = size if isinstance(size, int) and not isinstance(size, bool) and size >= 1 else None
+    slots = raw.get("priority_slots")
+    if isinstance(slots, int) and not isinstance(slots, bool) and slots >= 0:
+        out["priority_slots"] = slots
     out["paused"] = raw.get("paused") is True
     out["draining"] = raw.get("draining") is True
-    out.update({k: raw[k] for k in ("by", "at", "size_by", "size_at") if k in raw})
+    out.update({k: raw[k] for k in ("by", "at", "size_by", "size_at",
+                                      "priority_slots_by", "priority_slots_at") if k in raw})
     return out
 
 
@@ -2760,11 +2808,13 @@ def _with_halt(root, out: dict) -> dict:
 
 
 def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
-    """Caller holds lock(). `size=None` returns the pool to the config's cap."""
+    """Caller holds lock(). None for `size` or `priority_slots` returns that one
+    to the config's value."""
     before = _pool_file_state(root)
     state = {**before, **changes}
-    if "size" in changes:
-        state.update(size_by=actor or "operator", size_at=now)
+    for key in ("size", "priority_slots"):
+        if key in changes:
+            state.update({key + "_by": actor or "operator", key + "_at": now})
     if "paused" in changes or "draining" in changes:
         # `at` moves on each change, so a pause that turns into a drain is credited in two parts.
         if (before["paused"] or before["draining"]) and isinstance(before.get("at"), (int, float)):
@@ -2779,12 +2829,73 @@ def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
 
 
 def pooled(policy, pool: dict):
-    """The policy with the administrator's runtime size applied."""
+    """The policy with the administrator's runtime size and priority slots applied."""
+    changes = {key: pool[name] for key, name in (("max_agents", "size"),
+                                                 ("priority_slots", "priority_slots"))
+               if pool.get(name) is not None}
     # A persisted pool resize may predate offload registration.
-    if getattr(policy, "foreground_signal", None) or pool.get("size") is None or policy.max_agents <= 0:
+    if not changes or getattr(policy, "foreground_signal", None) or policy.max_agents <= 0:
         return policy
     import dataclasses
-    return dataclasses.replace(policy, max_agents=pool["size"])
+    return dataclasses.replace(policy, **changes)
+
+
+def raised_text(job: dict) -> str:
+    """Who put this above its item's priority, or "". A P0 that nobody has to
+    answer for soon makes every job a P0, and the reserved slots worth nothing."""
+    raised = job.get("raised")
+    if not raised:
+        return ""
+    level = "?" if raised.get("from") is None else raised["from"]
+    return (f"P{job.get('priority')} raised by {raised.get('by')}, item is P{level}"
+            + (f": {raised['reason']}" if raised.get("reason") else ""))
+
+
+#: The window of the priority figures on --list, --pool status and the exporter.
+PRIORITY_WINDOW_S = 24 * 3600
+
+
+def priority_use(root, policy, now: float) -> dict:
+    """The reserved slots, and what P0 work met in the last day: the longest wait
+    for a slot, of started jobs and of tickets that still wait, and the raises
+    to P0. Hot records only: a job stays hot for a day after it ends."""
+    jobs, queued = records(root), tickets(root)
+    holders, cap = slot_holders(live_jobs(jobs)), policy.max_agents
+    since = now - PRIORITY_WINDOW_S
+    waits = [(r["spawned_at"] - r["queued_since"], r["item"], False) for r in jobs
+             if urgent(r) and r.get("queued_since") and (r.get("spawned_at") or 0) >= since]
+    # A ticket whose launch has its record already waits no longer.
+    started = {r["ticket"] for r in live_jobs(jobs) if r.get("ticket")}
+    waits += [(now - _waits_since(t), t["item"], True) for t in queued
+              if urgent(t) and t["id"] not in started and now > _waits_since(t)]
+    # A ticket, its job and a retry carry one raise: count it once.
+    raises = {(r["raised"].get("at"), r["raised"].get("by"), r["item"])
+              for r in (*jobs, *queued)
+              if urgent(r) and r.get("raised") and (r["raised"].get("at") or 0) >= since}
+    by = {}
+    for _at, who, _item in raises:
+        by[who] = by.get(who, 0) + 1
+    return {"slots": reserved_slots(cap, policy.priority_slots),
+            "free": reserved_free(holders, cap, policy.priority_slots),
+            "longest": max(waits, default=None), "raised": by}
+
+
+def priority_lines(root, policy, now: float) -> list[str]:
+    """One line for --list and --pool status; none while no slot is reserved."""
+    if policy.priority_slots <= 0 or policy.max_agents <= 0:
+        return []
+    use = priority_use(root, policy, now)
+    line = f"priority slots: {use['slots']} only for P0, {use['free']} free"
+    if use["longest"] is None:
+        line += "; no P0 waited in 24h"
+    else:
+        wait, item, waiting = use["longest"]
+        line += (f"; longest P0 wait in 24h {int(wait // 60)}m{int(wait % 60):02d}s ({item}"
+                 + (", still waiting)" if waiting else ")"))
+    line += f"; {sum(use['raised'].values())} raised to P0 in 24h"
+    if use["raised"]:
+        line += " (" + ", ".join(f"{who} {n}" for who, n in sorted(use["raised"].items())) + ")"
+    return [line]
 
 
 def pool_refusal(pool: dict) -> str:
@@ -2818,6 +2929,7 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
         lines[0] += "; drained (no live jobs)"
     if reason := pool_refusal(pool):
         lines.append(reason)
+    lines += priority_lines(root, pooled(policy, pool), now)
     caps = routing(policy)
     if caps["harness_caps"]:
         lines.append("per harness: " + ", ".join(
@@ -6729,7 +6841,7 @@ def _usage_ticket(rec):
         ticket["account"] = rec["account"]
     for key in ("request_id", "recruit", "main_red_event", "external_thread", "merge_queue_failure",
                 "preflight_overrides", "preflight_override_by", "task_brief",
-                "read_only", "no_pr", "hold", "automatic_pr", "auto_harness"):
+                "read_only", "no_pr", "hold", "automatic_pr", "auto_harness", "raised"):
         if rec.get(key):
             ticket[key] = rec[key]
     for key in ("despite_live", "despite_blocker"):
@@ -7473,6 +7585,7 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
                      f"{track_of(r)} · {r['state']} · turn {turns}/{r['max_turns']} · {_left(r, now)}"
                      + (" · read-only" if r.get("read_only") else "")
                      + (" · hold" if r.get("hold") else "")
+                     + (f" · {why}" if (why := raised_text(r)) else "")
                      + (f" · ROOT allowed by {r['allow_root'].get('by')}: "
                         f"{r['allow_root'].get('reason')}" if r.get("allow_root") else "")
                      + (f" · slot released by {r['terminal_release']['actor']}, evidence retained"
