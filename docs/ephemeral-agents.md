@@ -1228,10 +1228,12 @@ If launch explicitly recorded a missing scope, teardown on Linux checks same-use
 processes for both the exact `SHANTY_AGENT` and the job-specific `TMPDIR`. This
 fallback requires a workspace and excludes jobs running under a separate UID.
 A process in a tmux pane scope is excluded even if it inherited both marks.
-Detached children can inherit `TMUX_PANE`. When present, it must match the
-single pane ID recorded at launch. A foreign pane is spared, and an ambiguous
-pane identity or unreadable start time leaves the PID unknown and excluded
-for the rest of the pass. Teardown pins each target with a pidfd before checking
+Detached children must also inherit the launch pane ID in `TMUX_PANE` and the
+server socket path and PID in `TMUX`. Launch records all three together because
+different servers can use the same pane number. Teardown spares foreign panes.
+If the identity is missing, conflicting or ambiguous, or the start time is
+unreadable, teardown lists the PID as unknown and skips it for the rest of
+the pass. Teardown pins each target with a pidfd before checking
 ancestry and checks again before signalling. If an ancestor disappears during
 either check, the receipt lists the target as unknown and teardown spares it.
 An unreadable recorded scope never triggers the fallback. Neither executable

@@ -112,6 +112,8 @@ class _Marks(NamedTuple):
     agent: bytes
     tmpdir: bytes
     pane_id: str | None
+    server_pid: str | None
+    socket_path: str | None
 
 
 def _marked(pid: int, marks: _Marks) -> bool:
@@ -129,12 +131,22 @@ def _marked(pid: int, marks: _Marks) -> bool:
     if any(_SCOPE.fullmatch(part) for part in group.split("/")):
         return False
     panes = [item for item in env if item.startswith(b"TMUX_PANE=")]
-    if not panes:
-        return True
-    if (len(panes) != 1 or not re.fullmatch(rb"TMUX_PANE=%[0-9]+", panes[0])
-            or not isinstance(marks.pane_id, str) or not re.fullmatch(r"%[0-9]+", marks.pane_id)):
+    servers = [item for item in env if item.startswith(b"TMUX=")]
+    if (len(panes) != 1 or len(servers) != 1
+            or not re.fullmatch(rb"TMUX_PANE=%[0-9]+", panes[0])
+            or not isinstance(marks.pane_id, str) or not re.fullmatch(r"%[0-9]+", marks.pane_id)
+            or not isinstance(marks.server_pid, str) or not re.fullmatch(r"[1-9][0-9]*", marks.server_pid)
+            or not isinstance(marks.socket_path, str) or not re.fullmatch(r"/[^\r\n\0]+", marks.socket_path)):
         raise ValueError("ambiguous pane identity")
-    return panes[0] == b"TMUX_PANE=" + marks.pane_id.encode()
+    # TMUX ends in the server PID and session index. A socket can contain commas.
+    server = re.fullmatch(rb"TMUX=(/[^\r\n]+),([1-9][0-9]*),[0-9]+", servers[0])
+    if not server:
+        raise ValueError("ambiguous pane identity")
+    same_socket = server[1] == os.fsencode(marks.socket_path)
+    same_pid = server[2] == marks.server_pid.encode()
+    if same_socket != same_pid:
+        raise ValueError("inconsistent tmux server identity")
+    return same_socket and panes[0] == b"TMUX_PANE=" + marks.pane_id.encode()
 
 
 def _candidates(path, unknown):
@@ -234,7 +246,7 @@ def stop_left_over(rec: dict, reporter=lambda: None) -> dict:
                 and "uid_binding" not in rec and (tmp := job_tmpdir(rec))):
             return dict(receipt, reason=why)
         path = _Marks(b"SHANTY_AGENT=" + name.encode(), b"TMPDIR=" + os.fsencode(tmp),
-                      entry.get("pane_id"))
+                      entry.get("pane_id"), entry.get("server_pid"), entry.get("socket_path"))
         receipt.update(selector="environment", scope_reason=why)
     else:
         receipt["scope"], path = entry["scope"], entry["cgroup"]

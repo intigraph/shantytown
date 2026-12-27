@@ -12768,8 +12768,9 @@ def _record_job_scope(a, card, panes, session) -> None:
         return
     try:
         if hasattr(panes, "pane_identity"):
-            pid, pane_id = panes.pane_identity(session)
-            entry = dict(job_scope.observe(pid), pane_id=pane_id)
+            pid, pane_id, server_pid, socket_path = panes.pane_identity(session)
+            entry = dict(job_scope.observe(pid), pane_id=pane_id,
+                         server_pid=server_pid, socket_path=socket_path)
         else:
             entry = job_scope.observe(panes.pane_pid(session))
     except (AttributeError, OSError, RuntimeError, ValueError) as error:

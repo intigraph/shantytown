@@ -9,6 +9,7 @@ needs no systemd and covers what must never select a target.
 import errno
 import functools
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -660,13 +661,42 @@ def test_transient_unreadable_identity_is_never_retried(monkeypatch):
     assert receipt["unknown"] == [4242] and receipt["unknown_count"] == 1
 
 
+@pytest.fixture(params=["fixture", "tmux"])
+def pane_servers(request, monkeypatch, tmp_path):
+    if request.param == "fixture":
+        return [("123", "/tmp/origin"), ("456", "/tmp/other")]
+    if not shutil.which("tmux"):
+        pytest.skip("requires tmux")
+    from shantytown.tmux import Tmux
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR"):
+        monkeypatch.delenv(key, raising=False)
+    servers = []
+    for _ in range(2):
+        socket = f"test-{uuid.uuid4().hex}"
+        cmd = ["tmux", "-L", socket]
+        subprocess.run([*cmd, "-f", "/dev/null", "new-session", "-d", "-s", "test",
+                        "sleep 60"], check=True, timeout=5)
+        request.addfinalizer(lambda cmd=cmd: subprocess.run([*cmd, "kill-server"], timeout=5))
+        shell, pane, pid, path = Tmux(socket).pane_identity("test")
+        assert pane == "%0"
+        env = Path(f"/proc/{shell}/environ").read_bytes().split(b"\0")
+        assert b"TMUX_PANE=%0" in env and os.fsencode(f"TMUX={path},{pid},0") in env
+        servers.append((pid, path))
+    assert servers[0][0] != servers[1][0] and servers[0][1] != servers[1][1]
+    return servers
+
+
 @pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
-def test_detached_server_and_grandchild_without_scope(tmp_path):
+def test_detached_server_and_grandchild_without_scope(tmp_path, pane_servers):
+    (pid, path), (other_pid, other_path) = pane_servers
     rec = _rec(tmp_path, workspace=str(tmp_path / "checkout"), state=eph.ENDING,
-               process_scope={"scope": None, "reason": "no private scope", "pane_id": "%42"},
+               process_scope={"scope": None, "reason": "no private scope", "pane_id": "%0",
+                              "socket_path": path, "server_pid": pid},
                result={"verdict": "done", "summary": "saved", "at": 1.0})
-    env = dict(os.environ, SHANTY_AGENT=rec["name"], TMPDIR=str(eph.job_tmpdir(rec)))
-    env["TMUX_PANE"] = "%42"
+    env = dict(os.environ, SHANTY_AGENT=rec["name"], TMPDIR=str(eph.job_tmpdir(rec)),
+               TMUX_PANE="%0", TMUX=f"{path},{pid},0")
     program = """
 import http.server, subprocess, sys
 with http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler) as server:
@@ -679,6 +709,8 @@ with http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandl
                              env=dict(env, SHANTY_AGENT=rec["name"] + "2"))
     foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
                                env=dict(env, TMUX_PANE="%99"))
+    twin = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                            env=dict(env, TMUX=f"{other_path},{other_pid},0"))
     server = subprocess.Popen([sys.executable, "-c", program], env=env, start_new_session=True,
                               stdout=subprocess.PIPE, text=True)
     child = None
@@ -689,27 +721,37 @@ with http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandl
         subprocess.run([sys.executable, "-c", """
 import sys
 sys.path.insert(0, sys.argv[1])
-from shantytown import ephemeral as eph, panemem
+from shantytown import ephemeral as eph, panemem, job_scope
 from pathlib import Path
 root, name, parent, *pids = sys.argv[2:]
-# The runner itself may be in a tmux scope. Model a scopeless launch
-# only for the fixture processes, keeping their real environments and pidfds.
-membership = panemem._cgroup_path_of_pid
-panemem._cgroup_path_of_pid = lambda pid: "/user.slice" if str(pid) in pids else membership(pid)
+# Restrict discovery to the fixture and catch any foreign signal before delivery.
+class FixturePath(type(Path())):
+    def iterdir(self):
+        assert self == Path("/proc")
+        return (self / pid for pid in pids)
+
+job_scope.Path = FixturePath
+panemem._cgroup_path_of_pid = lambda pid: "/user.slice"
+send = job_scope._signal
+def guarded(pid, *args):
+    assert str(pid) in pids[:2], f"foreign signal to {pid}"
+    return send(pid, *args)
+job_scope._signal = guarded
 eph.JOB_TMP_PARENT = Path(parent)
 eph._stop_left_over(root, name, eph.read(root, name))
 """, SOURCE, str(tmp_path), rec["name"], str(eph.JOB_TMP_PARENT),
-            str(server.pid), str(child), str(foreign.pid), str(other.pid)], check=True, timeout=30)
+            str(server.pid), str(child), str(twin.pid), str(foreign.pid), str(other.pid)],
+            check=True, timeout=30)
         after = eph.read(tmp_path, rec["name"])
         assert after["result"] == rec["result"]
         receipt, = after["scope_stops"]
         assert {p["pid"] for p in receipt["processes"]} == {server.pid, child}, receipt
         assert server.wait(timeout=3) == -signal.SIGTERM and not _alive(child)
-        assert other.poll() is None and foreign.poll() is None
+        assert other.poll() is None and foreign.poll() is None and twin.poll() is None
     finally:
         if child and _alive(child):
             os.kill(child, signal.SIGKILL)
-        for proc in (server, other, foreign):
+        for proc in (server, other, foreign, twin):
             proc.kill()
             proc.wait()
         server.stdout.close()
@@ -807,12 +849,9 @@ def test_protection_is_checked_under_pin(monkeypatch, race):
 def test_matching_marks_do_not_claim_an_independent_pane(monkeypatch, tmp_path, foreign):
     proc = tmp_path / "4242"
     proc.mkdir()
-    marks = job_scope._Marks(b"SHANTY_AGENT=test", b"TMPDIR=/job", "%42")
-    env = [marks.agent, marks.tmpdir]
-    if foreign == "scope":
-        env.append(b"TMUX_PANE=%42")
-    if foreign == "pane":
-        env.append(b"TMUX_PANE=%99")
+    marks = job_scope._Marks(b"SHANTY_AGENT=test", b"TMPDIR=/job", "%42", "123", "/tmp/a,b")
+    env = [marks.agent, marks.tmpdir, b"TMUX=/tmp/a,b,123,2"]
+    env.append(b"TMUX_PANE=%99" if foreign == "pane" else b"TMUX_PANE=%42")
     (proc / "environ").write_bytes(b"\0".join(env))
     monkeypatch.setattr(job_scope, "Path", lambda path: proc)
     group = _path(GOOD) if foreign == "scope" else "/user.slice"
@@ -820,7 +859,10 @@ def test_matching_marks_do_not_claim_an_independent_pane(monkeypatch, tmp_path, 
     assert job_scope._marked(4242, marks) is (foreign == "neither")
 
 
-@pytest.mark.parametrize("output, expected", [("7 %42\n", "%42"), ("7 %42\n8 %99\n", None)])
+@pytest.mark.parametrize("output, expected", [
+    ("7 %42 123 /tmp/a b\n", "%42"), ("7 %42\n", None),
+    ("7 %42 123 /tmp/a\n8 %99 123 /tmp/a\n", None),
+])
 def test_launch_records_only_an_unambiguous_pane(tmp_path, monkeypatch, output, expected):
     from shantytown.tmux import Tmux
 
@@ -833,15 +875,36 @@ def test_launch_records_only_an_unambiguous_pane(tmp_path, monkeypatch, output, 
                           Tmux(), "s")
     entry = eph.read(tmp_path, rec["name"])["process_scope"]
     assert entry["scope"] is None and entry.get("pane_id") == expected
+    assert entry.get("server_pid") == ("123" if expected else None)
+    assert entry.get("socket_path") == ("/tmp/a b" if expected else None)
 
 
-@pytest.mark.parametrize("origin, panes", [(None, ["%42"]), ("%42", ["%42", "%99"]),
-                                            ("bad", ["bad"]), ("%42", [""])])
-def test_ambiguous_pane_is_spared(tmp_path, monkeypatch, origin, panes):
-    marks = job_scope._Marks(b"SHANTY_AGENT=test", b"TMPDIR=/job", origin)
-    env = [marks.agent, marks.tmpdir, *(b"TMUX_PANE=" + p.encode() for p in panes)]
-    (tmp_path / "environ").write_bytes(b"\0".join(env))
-    monkeypatch.setattr(job_scope, "Path", lambda path: tmp_path)
+@pytest.mark.parametrize("changes, identity", [
+    ({"pane_id": None}, b"TMUX_PANE=%0\0TMUX=/a,123,0"),
+    ({"server_pid": None}, b"TMUX_PANE=%0\0TMUX=/a,123,0"),
+    ({"socket_path": None}, b"TMUX_PANE=%0\0TMUX=/a,123,0"),
+    ({}, b""),
+    ({}, b"TMUX_PANE=%0"),
+    ({}, b"TMUX=/a,123,0"),
+    ({}, b"TMUX_PANE=%0\0TMUX=/a,456,0"),
+    ({}, b"TMUX_PANE=%0\0TMUX=/b,123,0"),
+    ({}, b"TMUX_PANE=%0\0TMUX=/a,123,0\0TMUX=/b,456,0"),
+    ({}, b"TMUX_PANE=%0\0TMUX_PANE=%1\0TMUX=/a,123,0"),
+    ({}, b"TMUX_PANE=bad\0TMUX=/a,123,0"),
+    ({}, b"TMUX_PANE=%0\0TMUX=/a,123"),
+])
+def test_ambiguous_pane_is_named_and_spared(tmp_path, monkeypatch, changes, identity):
+    entry = {"scope": None, "pane_id": "%0", "server_pid": "123", "socket_path": "/a"}
+    rec = _rec(tmp_path, workspace=str(tmp_path / "checkout"), state=eph.ENDING,
+               process_scope=entry | changes, result={"verdict": "done"})
+    proc = tmp_path / "4242"
+    proc.mkdir()
+    env = [b"SHANTY_AGENT=" + rec["name"].encode(), b"TMPDIR=" + os.fsencode(eph.job_tmpdir(rec)),
+           identity]
+    (proc / "environ").write_bytes(b"\0".join(env))
+    monkeypatch.setattr(job_scope, "Path", lambda path: tmp_path if path == "/proc" else proc)
     monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: "/user.slice")
-    with pytest.raises(ValueError, match="ambiguous pane"):
-        job_scope._marked(4242, marks)
+    monkeypatch.setattr(job_scope, "_pin", lambda pid: pytest.fail("selected ambiguous target"))
+    receipt = job_scope.stop_left_over(rec)
+    assert receipt["result"] == "unknown" and receipt["unknown"] == [4242]
+    assert receipt["unknown_count"] == 1 and receipt["count"] == 0

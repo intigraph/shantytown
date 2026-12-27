@@ -1583,16 +1583,17 @@ class Tmux:
         except Exception:
             pass                # a launch must never fail because a log could not be written
 
-    def pane_identity(self, name: str) -> tuple[str, str]:
-        """Read both identifiers together so a pane switch cannot mix them."""
+    def pane_identity(self, name: str) -> tuple[str, str, str, str]:
+        """Read pane and server together because pane numbers are local to a server."""
         result = subprocess.run(
-            self._cmd("list-panes", "-t", name, "-F", "#{pane_pid} #{pane_id}"),
+            self._cmd("list-panes", "-t", name, "-F",
+                      "#{pane_pid} #{pane_id} #{pid} #{socket_path}"),
             capture_output=True, text=True,
         )
-        match = re.fullmatch(r"([1-9][0-9]*) (%[0-9]+)\n?", result.stdout)
+        match = re.fullmatch(r"([1-9][0-9]*) (%[0-9]+) ([1-9][0-9]*) (/[^\r\n]+)\n?", result.stdout)
         if result.returncode or not match:
             raise ValueError("missing or ambiguous launch pane")
-        return match[1], match[2]
+        return match[1], match[2], match[3], match[4]
 
     def pane_pid(self, name: str) -> str | None:
         """The pid of the pane's shell, or None when it cannot be read."""
