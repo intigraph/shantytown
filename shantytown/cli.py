@@ -21675,15 +21675,21 @@ def _self_serve_blocker(read) -> str:
     return f"never idle (last read: {read.state})"
 
 
-def _cycle_input_empty(screen: str, card, root=None) -> bool:
+def _cycle_running_name(panes, session):
+    try:
+        return harness_mod.running_name(panes.cmdline(session))
+    except Exception:  # A failed process read must never select the launch default.
+        return None
+
+
+def _cycle_input_empty(screen: str, harness_name: str | None) -> bool:
     state = triage_mod.input_state(screen)
     if state == triage_mod.INPUT_EMPTY:
         return True
     # Codex paints this dim prompt while its buffer is empty (aegis-apk6dv).
     # Match only the observed placeholder, after the attribute classifier has
     # ruled out every non-dim run. Other suggestions remain a refusal.
-    if (state != triage_mod.INPUT_PLACEHOLDER
-            or harness_mod.name_for(card, root) != "codex"):
+    if state != triage_mod.INPUT_PLACEHOLDER or harness_name != "codex":
         return False
     prompt = triage_mod.strip_attrs(triage_mod.input_evidence(screen)).strip()
     return prompt == "› Ask Codex to do anything"
@@ -21701,7 +21707,7 @@ def _soft_marker_owned(root, agent: str) -> bool:
     return not isinstance(asked, (int, float)) or sent >= asked
 
 
-def _cycle_plan(a, card, session: str, panes, runtime):
+def _cycle_plan(a, card, session: str, panes, runtime, running=None):
     """Observe the pane, then ask cycle.plan. Observation here, policy there.
 
     Every fact is read ONCE and passed in. A policy that reaches for its own
@@ -21720,6 +21726,10 @@ def _cycle_plan(a, card, session: str, panes, runtime):
               file=sys.stderr)
     live = bool(session) and panes.exists(session)
     idle = input_empty = False
+    target = harness_mod.name_for(card, a.root)
+    if running is None:
+        running = (_cycle_running_name(panes, session)
+                   if live and getattr(a, "_automatic_cycle", False) else target)
     if live:
         try:
             # attrs=True: work_state's input-box check needs the RENDERING
@@ -21738,15 +21748,15 @@ def _cycle_plan(a, card, session: str, panes, runtime):
         # branch, and it is the very state a cycle exists for. Reading it as not
         # idle planned every saturated cycle as a RESPAWN "mid-turn".
         idle = state in (triage_mod.IDLE, triage_mod.SATURATED)
-        input_empty = _cycle_input_empty(screen, card, a.root)
+        input_empty = _cycle_input_empty(screen, running)
     return cycle_mod.plan(
-        clear_command=harness_mod.clear_command_for(card, a.root),
+        clear_command=harness_mod.clear_command_for(card, a.root) if running == target else None,
         session_live=live,
         owned=live and not _foreign_session_refusal(a, card.name, session, panes),
         idle=idle,
         input_empty=input_empty,
         dangerous=bool(getattr(card, "dangerous", False)),
-        bypass_verifiable=harness_mod.bypass_verifiable(card, a.root),
+        bypass_verifiable=running == target and harness_mod.bypass_verifiable(card, a.root),
         prefer_soft=not getattr(a, "no_in_place", False))
 
 
@@ -21938,13 +21948,18 @@ def _page_operator_for_holds(a, findings, administrator, log) -> list[str]:
 
 def _automatic_cycle_refusal(card, session: str, panes, runtime, root=None,
                              *, allow_limited=False, allow_shell_grace=False,
-                             advance_shell_grace=False) -> str:
+                             advance_shell_grace=False, running=None) -> str:
     """Observe a quiet pane and fresh shell ownership under the lifecycle lock."""
     if not session or not panes.exists(session):
         return ""
     from .stop_failure import state as failure_state
     if failure_state(root, card.name) == "safeguard-blocked":
         return "pane reads safeguard-blocked, held for administrator review"
+
+    # A pending switch changes the launch card before it changes the process.
+    name = _cycle_running_name(panes, session) if running is None else running
+    if not name:
+        return "running harness unreadable, so zero is not visible"
 
     def pane_refusal(screen):
         plain = triage_mod.strip_attrs(screen)
@@ -21958,7 +21973,7 @@ def _automatic_cycle_refusal(card, session: str, panes, runtime, root=None,
                             and not asks_a_question(runtime, plain))
         if state not in (triage_mod.IDLE, triage_mod.SATURATED) and not limited_boundary:
             return f"pane reads {state}, not idle"
-        if not _cycle_input_empty(screen, card, root):
+        if not _cycle_input_empty(screen, name):
             return "the input box is not empty"
         return ""
 
@@ -21966,13 +21981,13 @@ def _automatic_cycle_refusal(card, session: str, panes, runtime, root=None,
         screen = panes.capture(session, attrs=True)
         if refusal := pane_refusal(screen):
             return refusal
-        name = harness_mod.name_for(card, root)
         from . import claude_shells
         refusal = notify_mod.unattended_shell_block(
             triage_mod.strip_attrs(screen), name, agent=card.name, root=root,
             process_shells=claude_shells.counter(panes, session))
         def shell_boundary(reason):
-            if not reason or not allow_shell_grace or root is None:
+            if (not reason or not allow_shell_grace or root is None
+                    or name != harness_mod.name_for(card, root)):
                 return reason
             if 'zero is not visible' in reason and name != 'codex':
                 return reason
@@ -22009,8 +22024,10 @@ def _perform_cycle(a, card, agent_name: str, session: str, panes, runtime,
             opts = {'allow_limited': True} if getattr(a, '_account_card', None) else {}
             if not getattr(a, 'no_in_place', False) and not getattr(a, '_runtime_update', False):
                 opts.update(allow_shell_grace=True)
+            # Plan against the same process whose shell count we verified.
+            running = (_cycle_running_name(panes, session) or "") if session and panes.exists(session) else ""
             if refusal := _automatic_cycle_refusal(card, session, panes, runtime,
-                                                   a.root, **opts):
+                                                   a.root, running=running, **opts):
                 if 'unreadable' in refusal or 'zero is not visible' in refusal:
                     _record_cycle_unknown(a.root, agent_name, refusal)
                     print(f"  UNKNOWN: {agent_name}: {refusal}; request remains pending",
@@ -22026,7 +22043,7 @@ def _perform_cycle(a, card, agent_name: str, session: str, panes, runtime,
                     _record_cycle_refusal(a.root, agent_name,
                                           "runtime checkpoint/session no longer verified", [])
                     return REFUSED, chosen.mode
-            chosen = _cycle_plan(a, card, session, panes, runtime)
+            chosen = _cycle_plan(a, card, session, panes, runtime, running)
         rc, performed = _perform_cycle_locked(a, card, agent_name, session, panes,
                                               runtime, chosen, verdict)
         if rc == OK:
