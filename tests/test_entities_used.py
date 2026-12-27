@@ -295,6 +295,14 @@ def test_public_text_preserves_authored_lines(text):
     assert eu.public_text(text) == text
 
 
+@pytest.mark.parametrize("closing", ["", "\n```"])
+def test_public_text_removes_real_block_after_example(closing):
+    example = "~~~\n```entities-used\n~~~"
+    text = example + "\n```entities-used\nInternal reused" + closing
+    assert eu.public_text(text) == example
+    assert eu.strip(text) == "~~~"
+
+
 @pytest.mark.parametrize("docs_only", [True, False])
 def test_public_text_removes_generated_receipt(docs_only):
     from shantytown.publication_receipt import _delta_note

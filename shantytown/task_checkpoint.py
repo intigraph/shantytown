@@ -382,7 +382,6 @@ SUMMARY_HEADING = '## Result summary'
 # its first occurrence. The marker line is st's, so only st's section is cut.
 SUMMARY_MARKER = '<!-- st:result-summary -->'
 SUMMARY_SECTION = f'{SUMMARY_MARKER}\n{SUMMARY_HEADING}'
-_FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
 
 
 def _last_unfenced_marker(body, marker):
@@ -391,20 +390,17 @@ def _last_unfenced_marker(body, marker):
     Only a completed example protects a marker. Older private endings could
     append a real report or link after an unmatched opening fence.
     """
+    from .entities_used import markdown_fence_after
     fence, pending, start, offset = None, None, None, 0
     for line in body.splitlines(keepends=True):
         bare = line.rstrip('\r\n')
-        opened = _FENCE.match(bare)
-        if fence is None and opened:
-            fence = opened.group(1)
-        elif fence is not None:
-            if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence) \
-                    and not bare[opened.end():].strip():
-                fence = pending = None
-            elif bare.strip() == marker:
-                pending = offset
-        elif bare.strip() == marker:
-            start = offset
+        fence = markdown_fence_after(bare, fence)
+        if fence is None:
+            pending = None
+            if bare.rstrip() == marker:
+                start = offset
+        elif bare.rstrip() == marker:
+            pending = offset
         offset += len(line)
     if pending is not None:
         return pending, fence

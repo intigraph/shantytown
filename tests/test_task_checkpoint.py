@@ -2334,6 +2334,20 @@ def test_public_ending_respects_persons_body(source, monkeypatch, visibility, su
     assert writes == ([('patch', {'body': NOTES})] if suffix else [])
 
 
+@pytest.mark.parametrize('visibility', ['public', 'unknown'])
+@pytest.mark.parametrize('body', [
+    'Notes\n\n~~~\n```entities-used\n~~~\n\nInstall instructions',
+    'Notes\r\n````markdown\r\n```entities-used\r\nnone\r\n```\r\n````\r\nInstall instructions',
+    'Example\n\n    <!-- st:result-summary -->\n\nRun setup',
+])
+def test_public_ending_preserves_markdown_examples(source, monkeypatch, visibility, body):
+    _, rec, head, api, writes, _ = _existing_pr(
+        source, monkeypatch, 'github', draft=False, title=FEAT, visibility=visibility, body=body)
+    checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert api(f"repos/{rec['repo']}/pulls/7")['body'] == body
+    assert writes == []
+
+
 def test_metadata_follows_verified_own_push(source, monkeypatch):
     _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
     _pending(source[1], rec, head=head)
