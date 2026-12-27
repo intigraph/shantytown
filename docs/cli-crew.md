@@ -515,8 +515,10 @@ itself still arrives once.
 An administrator can run
 `python -m shantytown.stop_event leave-on-lane HOLDER ITEM` from their pane
 to silence the current suggestion on this host. The decision applies to the
-holder and item for up to 24 hours. It ends sooner if the observed status,
-labels, assignee, priority, due date or blockers change. Pool changes,
+holder and item for up to 24 hours while the status, labels, assignee,
+priority and blockers match the saved values. If a field changes and then
+changes back within those 24 hours, the decision applies again for the
+rest of the original period. Pool changes,
 including a pause and resume, leave the decision in effect. Tracker
 ownership and escalations stay intact.
 

@@ -1410,7 +1410,7 @@ def _stop_pool(root):
 def _lane_decision(root, holder, item):
     # Pool availability controls advice independently of the holder's decision.
     snapshot = json.dumps([holder, item.id, item.status, sorted(item.labels),
-                           item.assignee, item.priority, item.due_at, item.blocker_kind,
+                           item.assignee, item.priority, item.blocker_kind,
                            sorted(item.open_blockers), item.unreadable_deps])
     key = hashlib.sha256(json.dumps([holder, item.id]).encode()).hexdigest()
     path = root / "stop-lanes" / (key + ".json")
@@ -1426,8 +1426,6 @@ def _lane_silenced(root, holder, item, now):
             if (saved.get("stamp") == stamp and type(at) in (int, float)
                     and now - 86400 < at <= now):
                 return True
-            # A field reverting later must not revive an expired decision.
-            path.unlink()
     except (OSError, ValueError):
         pass
     return False

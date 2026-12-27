@@ -361,8 +361,14 @@ def test_stop_advice_tracks_decision_item_and_pool(tmp_path, capsys, monkeypatch
     drain(False)
     row["revision"] += 1
     drain(False)
+    decision = next((root / "stop-lanes").glob("*.json"))
+    saved = decision.read_bytes()
     row["priority"] = 1
     drain(True)
+    assert decision.read_bytes() == saved
+    del row["priority"]
+    drain(False)
+    row["priority"] = 1
     clock = stop_event.time.time()
     monkeypatch.setattr(stop_event.time, "time", lambda: clock)
     assert stop_event._leave_on_lane(root, reg, "boss", "ana", "x") == 0
@@ -381,7 +387,7 @@ def test_stop_advice_tracks_decision_item_and_pool(tmp_path, capsys, monkeypatch
     drain(True)
     assert stop_event._leave_on_lane(root, reg, "boss", "ana", "x") == 0
     drain(False)
-    next((root / "stop-lanes").glob("*.json")).write_text("{")
+    decision.write_text("{")
     drain(True)
     ephemeral.set_pool(root, actor="boss", now=3, paused=True)
     drain(False)
@@ -400,9 +406,10 @@ def test_lane_decision_is_scoped_to_holder_and_item(tmp_path):
     assert decision("bo", first)[0] != path
     assert decision("ana", replace(first, id="y"))[0] != path
     for change in (dict(status="hooked"), dict(labels=()), dict(assignee="bo"),
-                   dict(priority=2), dict(due_at="2030-01-01"), dict(blocker_kind="human"),
+                   dict(priority=2), dict(blocker_kind="human"),
                    dict(open_blockers=("y",)), dict(unreadable_deps=1)):
         assert decision("ana", replace(first, **change))[1] != stamp
+    assert decision("ana", replace(first, due_at="2030-01-01"))[1] == stamp
     assert decision("ana", replace(first, tx=2, labels=first.labels[::-1]))[1] == stamp
 
 
