@@ -8420,6 +8420,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         return OK
                     print(f"  review head UNKNOWN for {req.repo}#{req.pr} ({note or 'not read'}); "
                           "the duplicate-review check was skipped", file=sys.stderr)
+                # Routing may have seen a stale or unknown head. Check the fresh
+                # observation under lock without pinning the next drain attempt.
+                if (ticket is not None and despite and eph.review_waits_for_original(
+                        dict(ticket, seen_head=head), eph.tickets(a.root))):
+                    eph.release(a.root, own)
+                    a._ticket_yielded = "waiting for the original review"
+                    return OK
                 dup = eph.review_holders(a.root, req.repo, req.pr, head, forge=req.forge,
                                          ticket=ticket, superseded=retry_of)
                 dup += eph.review_verdicts_at(a.root, req.repo, req.pr, head, forge=req.forge,

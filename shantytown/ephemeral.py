@@ -1481,7 +1481,7 @@ def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
     return held
 
 
-def _waits_for_original(ticket, queue):
+def review_waits_for_original(ticket, queue):
     """A priority override must not launch first and invalidate its own original."""
     if ticket.get("job") != "review" or not ticket.get("despite_live"):
         return False
@@ -2868,7 +2868,7 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
                   or fits(t, by_job.get(t.get("job"), []), job_caps[t.get("job")]))]
     # Include claimed originals until their launch settles. Skipping only the
     # dependent ticket leaves unrelated work eligible even in reserved slots.
-    ready = [t for t in ready if not _waits_for_original(t, ts)]
+    ready = [t for t in ready if not review_waits_for_original(t, ts)]
     return sorted(ready, key=lambda t: (_priority(t), -deficit.get(track_of(t), 0.0),
                                         *_order(t)))
 
