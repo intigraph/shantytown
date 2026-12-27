@@ -120,7 +120,7 @@ def markdown_fence_after(line: str, fence: str | None) -> str | None:
         return fence
     delimiter = match.group(1)
     if fence is None:
-        return delimiter
+        return None if delimiter[0] == "`" and "`" in line[match.end():] else delimiter
     if delimiter.startswith(fence) and not line[match.end():].strip():
         return None
     return fence

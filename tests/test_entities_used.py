@@ -290,9 +290,16 @@ def test_dry_run_close_does_not_warn(tmp_path, capsys):
     "publication recorded; details",
     "Publication recorded",
     "publication recorded\nMore text",
+    "````\n```sample```\n```entities-used\nInternal reused\n```\n````",
+    "~~~ `example`\n```sample```\n```entities-used\nInternal reused\n```\n~~~",
 ])
 def test_public_text_preserves_authored_lines(text):
     assert eu.public_text(text) == text
+
+
+def test_public_text_removes_block_after_inline_code():
+    text = "```sample```\n```entities-used\nInternal reused\n```"
+    assert eu.public_text(text) == "```sample```"
 
 
 @pytest.mark.parametrize("closing", ["", "\n```"])
