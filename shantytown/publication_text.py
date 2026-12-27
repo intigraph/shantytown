@@ -715,22 +715,22 @@ def _scan_script_lock(read, commit, path, item_exists):
                 or path.startswith("/") or ".." in PurePosixPath(path).parts):
             raise ValueError
         paths = ("--", ":(literal)" + script, ":(literal)" + path)
-        entries = (read("ls-tree", "-z", commit, *paths) if commit else
-                   read("ls-files", "--stage", "-z", *paths))
+        # An intent-to-add entry looks like a staged empty file in ls-files,
+        # but only a genuinely staged file survives in the commit tree.
+        tree = commit or read("write-tree").strip()
+        entries = read("ls-tree", "-z", tree, *paths)
         modes = {}
         for entry in entries.removesuffix("\0").split("\0"):
             meta, name = entry.split("\t", 1)
-            mode, second, third = meta.split()
-            if mode not in ("100644", "100755") or name in modes:
+            mode, kind, oid = meta.split()
+            if mode not in ("100644", "100755") or kind != "blob" or name in modes:
                 raise ValueError
-            if not commit and third != "0":
-                raise ValueError
-            modes[name] = third if commit else second
+            modes[name] = oid
         if modes.keys() != {script, path}:
             raise ValueError
         if not commit and read("hash-object", "--no-filters", "--", path).strip() != modes[path]:
             raise ValueError
-        text = read("show", f"{commit}:{path}")
+        text = read("show", f"{tree}:{path}")
         spans = _script_hash_spans(text)
     except Exception:
         raise Refused("public publication refused: unproved script lock digest") from None

@@ -1520,6 +1520,31 @@ def test_script_lock_refuses_unproved_content(script_repo, old, new, stage):
         check(stage)
 
 
+@pytest.mark.parametrize("case", ["intent", "deleted", "empty", "nonempty"])
+def test_script_lock_staged_script_membership(script_repo, case):
+    read, script, lock, check = script_repo
+    if case == "intent":
+        read("add", "-N", str(script))
+    elif case == "deleted":
+        read("add", str(script))
+        read("commit", "-qm", "script")
+        read("rm", "--cached", str(script))
+    else:
+        if case == "nonempty":
+            script.write_text("pass\n")
+        read("add", str(script))
+        script.unlink()  # The index still contains the script.
+    read("add", str(lock))
+    if case in ("intent", "deleted"):
+        with pytest.raises(guard.Refused):
+            check(True)
+        with pytest.raises(guard.Refused):
+            check(False)
+    else:
+        check(True)
+        check(False)
+
+
 @pytest.mark.parametrize("case", ["missing", "untracked", "other", "partial", "symlink"])
 def test_script_lock_requires_complete_tracked_pair(script_repo, case):
     read, script, lock, check = script_repo
