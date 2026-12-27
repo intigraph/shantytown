@@ -15,10 +15,10 @@ def profile(**kw):
     return jobs.validate_specs({"task": dict(mcp_servers=["bobbin"], skills=[], **kw)}, eph.JOBS)["task"]
 
 
-def record(root, ws, harness="claude", spec=None):
-    policy = config.Ephemeral(jobs={"task": spec or profile()})
-    rec = {"name": "eph-task-a1b2c3", "job": "task", "harness": harness,
-           "workspace": str(ws), "state": eph.LAUNCHING, "jobspec": jobs.bind(policy, "task")}
+def record(root, ws, harness="claude", spec=None, job="task"):
+    policy = config.Ephemeral(jobs={job: spec or profile()})
+    rec = {"name": f"eph-{job}-a1b2c3", "job": job, "harness": harness,
+           "workspace": str(ws), "state": eph.LAUNCHING, "jobspec": jobs.bind(policy, job, harness)}
     eph.write(root, rec)
     return rec, Agent(name=rec["name"], role="worker", harness=harness, workspace=str(ws))
 
@@ -314,6 +314,10 @@ ANON = {"type": "http", "url": "https://quipu.example.invalid/mcp",
         "headers": {"X-Quipu-Client": "st-job"}}
 
 
+def _attributed(name):
+    return dict(ANON, headers={"X-Quipu-Client": "st-job", "X-Quipu-Agent": name})
+
+
 def _job_server_spec(server=None, tools=("quipu_query",), job="task"):
     return jobs.validate_specs(
         {job: {"mcp_servers": ["quipu-read"], "mcp_tools": {"quipu-read": list(tools)}}},
@@ -332,8 +336,9 @@ def test_job_only_server_is_bound_into_the_spec_and_provisioned_without_the_crew
     (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
         "bobbin": {"type": "http", "url": "https://bobbin.example.invalid/mcp"}}}))
     assert provision.provision(card, tmp_path) == ["quipu-read"]
-    assert json.loads((ws / ".mcp.json").read_text())["mcpServers"] == {"quipu-read": ANON}
-    assert jobs.selected(tmp_path, card.name)["server_defs"] == {"quipu-read": ANON}
+    assert json.loads((ws / ".mcp.json").read_text())["mcpServers"] == {
+        "quipu-read": _attributed(card.name)}
+    assert jobs.selected(tmp_path, card.name)["server_defs"] == {"quipu-read": _attributed(card.name)}
 
 
 def test_unselected_job_server_is_never_bound():
@@ -417,23 +422,61 @@ def _task_job(tmp_path, item, server=None):
     return rec, card, ws
 
 
-def test_a_jobs_quipu_reads_name_its_item_and_the_bound_hash_is_unchanged(tmp_path):
-    rec, card, ws = _task_job(tmp_path, "it-7")
+@pytest.mark.parametrize("job,item", [("task", "it-7"), ("review", "it-8"), ("task", None)])
+def test_codex_launch_keeps_native_quipu_headers(tmp_path, monkeypatch, job, item):
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rec, card = record(tmp_path, ws, "codex", _job_server_spec(job=job), job)
+    if item:
+        eph.write(tmp_path, dict(rec, item=item))
+    base = tmp_path / "config.toml"
+    base.write_text('model="fixture"\n')
+    target = Path(jobs.prepare_settings(tmp_path, card, str(base)))
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
+        "bobbin": {"type": "http", "url": "http://bobbin.invalid/mcp"}}}))
+    assert provision.provision(card, tmp_path) == ["quipu-read"]
+    headers = {**ANON["headers"], "X-Quipu-Agent": rec["name"]}
+    if item:
+        headers["X-Quipu-Task"] = item
+    expected = {"quipu-read": {"url": ANON["url"], "enabled_tools": ["quipu_query"],
+                               "http_headers": headers}}
+    assert tomllib.loads(target.read_text())["mcp_servers"]["quipu-read"]["http_headers"] == headers
+    # Launch filters the already provisioned job file again.
+    final = Path(jobs.prepare_settings(tmp_path, card, str(target)))
+    assert tomllib.loads(final.read_text())["mcp_servers"] == expected
+
+
+HTTP_ONLY = {"type": "http", "url": ANON["url"], "http_headers": ANON["headers"]}
+MIXED = dict(ANON, headers={"X-Quipu-Client": "claude", "Accept": "application/json"},
+             http_headers={"x-quipu-client": "codex", "Content-Type": "application/json"})
+MEDIA = {"Accept": "application/json", "Content-Type": "application/json"}
+
+
+@pytest.mark.parametrize("server, expected", [
+    (ANON, ANON["headers"]), (HTTP_ONLY, ANON["headers"]),
+    (MIXED, {**MEDIA, "X-Quipu-Client": "claude"}),
+])
+def test_a_jobs_quipu_reads_name_its_item_and_the_bound_hash_is_unchanged(tmp_path, server, expected):
+    rec, card, ws = _task_job(tmp_path, "it-7", server)
     templates = tmp_path / "provision"; templates.mkdir()
     (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": {
         "bobbin": {"type": "http", "url": "https://bobbin.example.invalid/mcp"}}}))
     provision.provision(card, tmp_path)
     kit = json.loads((ws / ".mcp.json").read_text())["mcpServers"]
-    assert kit == {"quipu-read": dict(ANON, headers={"X-Quipu-Client": "st-job", "X-Quipu-Task": "it-7"})}
+    assert kit == {"quipu-read": dict(ANON, headers={
+        **expected, "X-Quipu-Agent": card.name, "X-Quipu-Task": "it-7"})}
     stored = eph.read(tmp_path, card.name)["jobspec"]
-    assert stored == rec["jobspec"] and stored["resolved"]["server_defs"] == {"quipu-read": ANON}
+    assert stored == rec["jobspec"] and stored["resolved"]["server_defs"] == {"quipu-read": server}
     assert provision.provision(card, tmp_path) == ["quipu-read"]  # a second pass admits its own kit
 
 
 @pytest.mark.parametrize("item", [None, "", "no_dash", "it-7\nX-Other: 1", "https://x.invalid/it-7", 7])
 def test_a_job_without_a_valid_item_id_sends_no_task_header(tmp_path, item):
     _, card, _ = _task_job(tmp_path, item)
-    assert jobs.selected(tmp_path, card.name)["server_defs"] == {"quipu-read": ANON}
+    assert jobs.selected(tmp_path, card.name)["server_defs"] == {"quipu-read": _attributed(card.name)}
 
 
 def test_the_task_header_goes_only_to_the_bound_quipu_server():
@@ -441,7 +484,7 @@ def test_the_task_header_goes_only_to_the_bound_quipu_server():
     spec = jobs.validate_specs({"task": {"mcp_servers": ["bobbin", "quipu-read"],
                                          "mcp_tools": {"quipu-read": ["quipu_query"]}}}, eph.JOBS,
                                jobs.validate_job_servers({"quipu-read": dict(ANON)}))["task"]
-    kit = jobs.filter_servers(crew, jobs._with_task_header(spec, "it-7"))
+    kit = jobs.filter_servers(crew, jobs._with_job_headers(spec, "it-7"))
     assert kit["bobbin"] == crew["bobbin"]
     assert kit["quipu-read"]["headers"]["X-Quipu-Task"] == "it-7"
     assert spec["server_defs"] == {"quipu-read": ANON}  # the input is not changed
@@ -449,13 +492,13 @@ def test_the_task_header_goes_only_to_the_bound_quipu_server():
 
 def test_the_task_header_joins_the_header_table_the_server_already_uses():
     server = {"url": ANON["url"], "http_headers": {"X-Quipu-Client": "st-job"}}
-    spec = jobs._with_task_header(_job_server_spec(server), "it-7")
+    spec = jobs._with_job_headers(_job_server_spec(server), "it-7")
     assert spec["server_defs"]["quipu-read"] == {
         "url": ANON["url"], "http_headers": {"X-Quipu-Client": "st-job", "X-Quipu-Task": "it-7"}}
 
 
 def test_a_kit_from_before_the_header_is_admitted_but_another_items_kit_is_not():
-    spec = jobs._with_task_header(_job_server_spec(), "it-7")
+    spec = jobs._with_job_headers(_job_server_spec(), "it-7")
     assert jobs.filter_servers({"quipu-read": ANON}, spec) == spec["server_defs"]
     other = dict(ANON, headers=dict(ANON["headers"], **{"X-Quipu-Task": "it-8"}))
     with pytest.raises(ValueError, match="shadow"):
@@ -463,9 +506,10 @@ def test_a_kit_from_before_the_header_is_admitted_but_another_items_kit_is_not()
 
 
 @pytest.mark.parametrize("key", ["headers", "http_headers"])
-def test_an_operator_cannot_declare_the_task_header(key):
+@pytest.mark.parametrize("header", ["x-quipu-task", "X-QUIPU-Agent"])
+def test_an_operator_cannot_declare_job_headers(key, header):
     with pytest.raises(ValueError, match="set by st"):
-        jobs.validate_job_servers({"quipu-read": {"url": ANON["url"], key: {"x-quipu-task": "it-7"}}})
+        jobs.validate_job_servers({"quipu-read": {"url": ANON["url"], key: {header: "it-7"}}})
 
 
 def _git_repo(root):
@@ -970,7 +1014,7 @@ def test_quipu_review_provisioning_passes_launch_guard_and_refuses_extra_server(
     assert guard() == ""
     path = ws / ".mcp.json"
     data = json.loads(path.read_text())
-    assert data["mcpServers"] == {"bobbin": servers["bobbin"], "quipu-read": ANON}
+    assert data["mcpServers"] == {"bobbin": servers["bobbin"], "quipu-read": _attributed(card.name)}
     data["mcpServers"]["extra"] = {"command": "extra"}
     path.write_text(json.dumps(data))
     assert "outside the provisioned kit: extra" in guard()
@@ -995,3 +1039,51 @@ def test_projection_cannot_publish_or_receipt_an_extra_server(tmp_path, monkeypa
         provision.provision(card, tmp_path)
     assert not (ws / ".mcp.json").exists()
     assert "kit_mcp_sha256" not in eph.read(tmp_path, rec["name"])
+
+
+@pytest.mark.parametrize("server, expected", [
+    (ANON, ANON["headers"]), (HTTP_ONLY, ANON["headers"]),
+    (MIXED, {**MEDIA, "x-quipu-client": "codex"}),
+])
+def test_codex_launch_keeps_each_jobs_anonymous_read_headers(tmp_path, monkeypatch, server, expected):
+    monkeypatch.setattr(CodexHarness, "provision", lambda *a, **kw: [])
+    monkeypatch.setenv("QUIPU_AGENT", "ambient")
+    monkeypatch.setenv("QUIPU_TASK", "ambient-1")
+    base = tmp_path / "config.toml"
+    base.write_text('model="fixture"\n')
+    before = base.read_bytes(), base.stat().st_mtime_ns
+    spec = _job_server_spec(server)
+    targets = {}
+    for name in ("eph-task-example-2", "raptor-abc123"):
+        ws = tmp_path / name
+        ws.mkdir()
+        card = Agent(name=name, role="worker", harness="codex", workspace=str(ws))
+        eph.write(tmp_path, {"name": name, "job": "task", "item": "Work-7.2",
+                             "harness": "codex", "workspace": str(ws), "state": eph.LAUNCHING,
+                             "jobspec": jobs.bind(config.Ephemeral(jobs={"task": spec}), "task")})
+        target = jobs.prepare_settings(tmp_path, card, str(base))
+        targets[name] = Path(jobs.prepare_settings(tmp_path, card, target))
+    for name, path in targets.items():
+        assert tomllib.loads(path.read_text())["mcp_servers"] == {"quipu-read": {
+            "url": ANON["url"], "enabled_tools": ["quipu_query"],
+            "http_headers": {**expected, "X-Quipu-Agent": name,
+                             "X-Quipu-Task": "Work-7.2"}}}
+    assert (base.read_bytes(), base.stat().st_mtime_ns) == before
+    assert spec["server_defs"] == {"quipu-read": server}
+
+
+@pytest.mark.parametrize("identity", [None, 7, "bad\nheader", "eph-task-other-3"])
+def test_invalid_record_identity_never_borrows_an_agent(tmp_path, monkeypatch, identity):
+    rec, card, _ = _task_job(tmp_path, "it-7")
+    monkeypatch.setenv("QUIPU_AGENT", "ambient")
+    monkeypatch.setattr(eph, "read", lambda *_: dict(rec, name=identity, item="it-7"))
+    server = jobs.selected(tmp_path, card.name)["server_defs"]["quipu-read"]
+    assert server["headers"] == {"X-Quipu-Client": "st-job", "X-Quipu-Task": "it-7"}
+
+
+def test_refilter_upgrades_old_kit_but_refuses_another_agent(tmp_path):
+    _, card, _ = _task_job(tmp_path, None)
+    spec = jobs.selected(tmp_path, card.name)
+    assert jobs.filter_servers({"quipu-read": ANON}, spec) == spec["server_defs"]
+    with pytest.raises(ValueError, match="shadow"):
+        jobs.filter_servers({"quipu-read": _attributed("eph-task-other-3")}, spec)

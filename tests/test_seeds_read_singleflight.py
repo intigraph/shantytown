@@ -4,6 +4,7 @@ import threading
 import time
 from urllib.error import HTTPError
 import os
+import select
 import subprocess
 import sys
 
@@ -61,9 +62,36 @@ def test_exact_and_disabled_stale_reads_do_not_enter_singleflight(service, monke
     assert state['queries'] == 2
 
 
-def test_simultaneous_failed_fetches_share_one_refusal(service):
+def hold_failed_request_until_joined(monkeypatch):
+    from shantytown import seeds_plate, seeds_read_flight
+
+    flight = seeds_read_flight.flight
+    send = seeds_plate.urlopen
+    joined = threading.Event()
+    readers = set()
+    lock = threading.Lock()
+
+    def register(*args, **kwargs):
+        # coalesce records the start before requesting the lock. Count each
+        # reader once even when an owner lookup makes a nested query.
+        with lock:
+            readers.add(threading.get_ident())
+            if len(readers) == 8:
+                joined.set()
+        return flight(*args, **kwargs)
+
+    def wait_for_readers(*args, **kwargs):
+        assert joined.wait(timeout=5), 'missing flight waiters'
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(seeds_read_flight, 'flight', register)
+    monkeypatch.setattr(seeds_plate, 'urlopen', wait_for_readers)
+
+
+def test_simultaneous_failed_fetches_share_one_refusal(service, monkeypatch):
     proof, state = service
-    state.update(fail_query=True, delay=.2)
+    state['fail_query'] = True
+    hold_failed_request_until_joined(monkeypatch)
     barrier = threading.Barrier(8)
 
     def caller():
@@ -190,13 +218,20 @@ def test_failure_does_not_block_another_key_in_the_same_stripe(tmp_path):
 
 def test_failed_flight_is_shared_between_processes(service):
     proof, state = service
-    state.update(fail_query=True, delay=.3)
+    state['fail_query'] = True
     script = """
 import sys
 from types import SimpleNamespace
-from shantytown import seeds_plate, seeds_read_cache
+from shantytown import seeds_plate, seeds_read_cache, seeds_read_flight
 from urllib.error import HTTPError
-sys.stdin.readline()
+
+flight = seeds_read_flight.flight
+def register(*args, **kwargs):
+    print('joined', flush=True)
+    assert sys.stdin.readline()
+    return flight(*args, **kwargs)
+
+seeds_read_flight.flight = register
 try:
     with seeds_read_cache.stale_ok():
         seeds_plate._query(SimpleNamespace(quipu_url=sys.argv[1]), "SELECT failed-processes", 5)
@@ -209,6 +244,11 @@ sys.exit(1)
                                 stderr=subprocess.PIPE, text=True, env=dict(os.environ))
                 for _ in range(4)]
     try:
+        # Hold lock acquisition until all four processes have a flight
+        # start time. A slow import can otherwise outlast failure backoff.
+        for child in children:
+            assert select.select([child.stdout], [], [], 5)[0]
+            assert child.stdout.readline().strip() == 'joined'
         for child in children:
             child.stdin.write('\n')
             child.stdin.flush()

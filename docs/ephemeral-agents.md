@@ -93,8 +93,26 @@ in the harness itself, not in the brief:
   after `timeout 60` or `stdbuf -oL`: a prefix rule has no wildcard for the
   duration or option in between.
 - Unattended jobs run as a protected job UID whose settings the operator
-  stages and only that UID can read; `st` does not write them. That UID is
-  expected to have no sudo.
+  stages and only that UID can read; `st` does not write them. The operator
+  stages the same denies: `python -m shantytown.unattended_root_deny emit
+  --harness claude` prints the `permissions.deny` list to put in the staged
+  Claude settings, and `--harness codex` prints the `forbidden` rules for the
+  job's Codex rules file. `python -m shantytown.unattended_root_deny check
+  --harness claude|codex PATH` checks a staged copy. It answers OK (exit 0)
+  when every deny is there, MISSING (exit 1) with each absent one named, or
+  UNKNOWN (exit 2) when the file cannot be read or parsed.
+  For Codex, the check uses Python’s syntax parser and counts only top-level
+  `prefix_rule` calls with literal keyword arguments. A module binding of
+  `prefix_rule` or a wildcard import makes the result UNKNOWN. A supplied
+  `justification` must be a string literal. Rules in comments, strings or
+  nested blocks and rules with calls in their arguments do not count.
+  The checker never executes staged rules and does not validate the full
+  Starlark language. Run the check as the job
+  UID or as root. The controller gets UNKNOWN because the file is private
+  to the job UID. Both commands read the same lists that attended jobs
+  get, so a deny added for attended jobs is required for unattended ones
+  too. A test fails if the lists ever differ. The job UID must have no
+  sudo access. Its sudoers policy is the boundary.
 
 **These deny rules are a seat belt, not a wall.** A pattern cannot see every
 spelling of a command: `bash -c` with a string built at run time, a script
@@ -434,16 +452,15 @@ refused.
   job: `--job`, `--item`, `--repo`, `--pr`, `--head`, `--checkout`, `--harness`,
   `--track`, `--summary` or `--summary-file`, `--no-pr`, `--read-only` or
   `--no-read-only`, `--quipu-node`, the apply scope (`--ref`, `--limit`, `--tags`),
-  `--dry-run`, and `--priority` 1 to 4. It may not pass:
+  `--dry-run`, and a `--priority` equal to the item's. It may not pass:
   - any `--despite-*` override (`--despite-governor`, `--despite-host`,
     `--despite-credential`, `--despite-publication`, `--despite-blocker`,
     `--despite-red-base`, `--despite-live`, `--despite-landed`, `--despite-done`),
     nor one added later: the list is read from the parser, so a new override is
     refused to these roles until someone decides otherwise;
   - `--after-report`, `--reclaim`, `--max-context-k`, `--memory-max` or `--memory-swap-max`;
-  - `--priority 0`. Its floor is P1, so P0 stays the leads' way to put a job at
-    the front. A job whose item is P0 is queued at P1 when such a role asks for it,
-    and so is the ticket that puts its launch back in the queue.
+  - a `--priority` above the item's. A job whose item is P0 is queued at P0 for such
+    a role as for anybody else: the priority of the item counts, whoever asks.
 
   The refusal names the flag and changes nothing: no job, no ticket.
 - **The result goes to the agent that queued the job**, with a live wake unless paused. That
@@ -756,7 +773,15 @@ the inline allowance, the prompt keeps the notices and points to the text in
 the job's private temporary directory.
 
 Inside the job, begin each member when you reach it. Work on it, commit,
-test and record the result before moving on.
+test and record the result before moving on. Run each `st agent spawn --report`
+and `st haul handoff` command alone in its own call. Codex cannot grant ledger
+access through a wrapper, pipe, `;` or `&&`. If st says the ledger is read-only
+and nothing was saved, run the same command again by itself.
+
+If you still cannot begin the first member, use `st haul handoff --reason blocked`
+with one `--note ID "nothing started" "what is left"` per member. This records
+one blocked result and leaves every member open. No push is required before
+the first member begins.
 
 ```sh
 st agent spawn --report --member example-one --begin-member
@@ -1223,11 +1248,26 @@ shell started runs in a session of its own and outlives that, so teardown also
 stops what is left in the job's systemd scope, before it removes the worktree.
 The launch records that scope in `process_scope` while the pane is the only thing
 in it. Once the job has a stored result, teardown sends TERM to every process
-still in that scope except a running report (below) and, after five seconds, KILL.
-The recorded scope is the only selector: never a process name, a directory or an
-environment. Each pass appends a receipt to `scope_stops`, with the pid, executable
+still in that scope except a running report (below) and, after ten seconds, KILL.
+If launch explicitly recorded a missing scope, teardown on Linux checks same-user
+processes for both the exact `SHANTY_AGENT` and the job-specific `TMPDIR`. This
+fallback requires a workspace and excludes jobs running under a separate UID.
+A process in a tmux pane scope is excluded even if it inherited both marks.
+Detached children must also inherit the launch pane ID in `TMUX_PANE` and the
+server socket path and PID in `TMUX`. Launch records all three together because
+different servers can use the same pane number. Teardown spares foreign panes.
+If the identity is missing, conflicting or ambiguous, or the start time is
+unreadable, teardown lists the PID as unknown and skips it for the rest of
+the pass. Teardown pins each target with a pidfd before checking
+ancestry and checks again before signalling. If an ancestor disappears during
+either check, the receipt lists the target as unknown and teardown spares it.
+An unreadable recorded scope never triggers the fallback. Neither executable
+names nor working directories establish ownership. Each pass appends a receipt to `scope_stops`, with the pid, executable
 basename (or `?` if unreadable) and last signal of each process it stopped.
-The receipt excludes arguments and environment variables. Each pass reports
+The receipt excludes arguments and environment variables. It counts survivors
+in `left_count` and unreadable processes in `unknown_count`. The corresponding
+`left` and `unknown` lists each name up to 40 PIDs. Unreadable processes are
+left alone and may include unrelated processes when checking environment marks. Each pass reports
 one of these results:
 
 | `result` | Meaning |
@@ -1236,7 +1276,7 @@ one of these results:
 | `stopped` | the listed processes were stopped and the scope read back empty, except for a report named in `reporter` |
 | `still running` | the pids in `left` survived KILL, or st may not signal them |
 | `not touched` | no stored result, an attended apply that has not finished, or no usable scope record; `reason` says which |
-| `unknown` | the scope could not be read, or a report runs in it that cannot be recognised; `reason` says which |
+| `unknown` | a process or scope could not be read, or a report runs in it that cannot be recognised; `reason` says which |
 
 A job reports from inside that same scope: after the result is stored, the report
 still writes the evidence, the item comment and the event, and frees the lane and
@@ -1328,6 +1368,11 @@ are retained in `worktree_teardowns`. Provisioning after a job ends is refused.
 
 ### The session process
 
+The published identity interface consists of `identity_version` (integer `1`
+from the first write), `name`, `state` and, once the pane can be identified,
+`session_process`. Active states are `launching`, `live` and `ending`. st still
+reads unversioned records without upgrading them.
+
 A job's record, `<root>/ephemeral/<name>.json`, names the process that is its
 session, so that another program can check whether it runs inside the job:
 
@@ -1402,9 +1447,28 @@ is dropped with that reason. aegis-8dda.12 and aegis-xjh each ran two task jobs
 at once because two leads filled from the ready list concurrently. For a
 deliberate parallel slice, pass `--despite-live REASON`. The reason, the
 requester and the jobs it overrode are recorded on the ledger record as
-`despite_live`, and a queued ticket carries the reason into the drain. Review,
-merge and triage jobs keep their own rules, and `--despite-live` is refused for
-them.
+`despite_live`, and a queued ticket carries the reason into the drain. Merge
+and triage jobs keep their own rules, and `--despite-live` is refused for them.
+
+One review per pull request head. A review spawn refuses, naming what it found,
+when the same forge repository, pull request and head already has a queued or
+claimed review ticket, a launching or live review job, or a finished review
+that reported approve or request-changes at that exact head. The item does not
+matter: two requesters once queued a review each for one PR at one head, and
+both launched into a full pool. A spawn without `--head` reads the PR's head
+first, for this check only; the ticket keeps that head as `seen_head` and still
+replays no `--head`, so the drain reviews the PR as it is then. A head that
+cannot be read is UNKNOWN: the spawn says so, the ticket records it as
+`head_pin`, and nothing is refused. A new head is always admitted, so delta
+reviews pass. If the drain cannot read the head, it prints UNKNOWN and
+starts the review, so two reviews of the same head can run during an outage.
+When the head is known, the drain checks again under the queue lock and
+drops an overtaken ticket with a line on its item naming the holder or verdict.
+
+For a deliberate second opinion, pass `--despite-live REASON`. The job records
+the reason, requester and holders in `despite_live`. A higher-priority second
+opinion can run first, in which case the drain drops the original ticket
+for that head and names the second opinion on the item.
 
 With declared `[host.peers]`, the check also covers the other hosts. Each
 host's governor census (`st crew --governor --json --local`, the census launch
@@ -1466,10 +1530,11 @@ st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12
 st agent spawn --list [--json]          # lost starts first (text only), then live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
 st agent spawn --list --stranded [--json]  # only start tickets nothing replaced (STRANDED) or that st cannot judge (UNKNOWN), with the next step
 st agent spawn --startup-failures [--json]   # Codex launches whose submission was not verified, once each
-st agent spawn --ephemeral ... --priority 0   # over cap: queue priority, 0 highest (default: the item's)
-        [--priority-reason TEXT]        # why it stands above its item; needed for P0 on a pool with priority slots
+st agent spawn --ephemeral ... --priority 0 --priority-reason TEXT   # put the job above its item, 0 highest, and
+                                        # say why; leave it out and the job follows the item's priority
 st agent spawn --ephemeral ... --track ops    # work track for queue shares: ops | short-term | roadmap | backlog (default roadmap)
 st agent spawn --drain [-n]             # launch queued tickets into free slots (the end paths run this)
+st agent spawn --requeue TICKET [-n]   # queue a dropped or cancelled ticket again, with its text and overrides
 st agent spawn --drain-events FILE [-n] # one spawn per unseen chaski pr-lifecycle event (below)
 st agent spawn --pool status|size N|priority-slots N|pause|drain|resume   # see and manage the pool (below)
 st agent spawn --stop eph-review-1a2b3c # result "stopped", report, teardown
@@ -1483,11 +1548,13 @@ st agent spawn --merge --head <sha>     # legacy live jobs only; no new merge jo
 st agent spawn --reap                   # the sweep tend runs; by hand for a dry look with -n
 ```
 
-Run the report command directly with one quoted summary argument. In attended
-Codex jobs, heredocs, pipes and shell wrappers can fail to match the report-only
-permission and leave the ledger read-only. An empty summary is refused before
-publishing a verdict or ending the job. Existing stdin reports remain supported
-for callers that can supply stdin without wrapping the command.
+In Codex jobs, write the summary to the file named in the brief and run
+`st agent spawn --report --verdict done --summary-file FILE` directly, replacing
+`FILE` with that exact path. Attended Codex jobs accept only their private
+temporary directory’s `report.txt` as a file, with no links. Heredocs, pipes
+and shell wrappers can miss the report permission and leave the ledger read-only.
+Retry a corrected command only when st confirms nothing was saved. An empty
+summary is refused before publication. Inline and stdin reports remain supported.
 
 For attended reviews, st posts the verdict, full head SHA, scrubbed findings
 and generic attribution. The item report keeps the comment URL and signing
@@ -1519,15 +1586,7 @@ A merge spawn does the same read first and launches nothing for such a PR
 Unreadable proceeds, since the guarded merge reads again before it acts.
 
 One per PR: a merge spawn refuses, naming the holder, when the same repo#PR
-already has a live merge job or a queued or claimed merge ticket. A review
-spawn refuses the same way for the same (item, repo#PR, head); a new head is a
-new review. A review requested without `--head` reviews whatever head the PR has
-at launch, so the spawn reads the PR's current head and matches a headless review
-or one pinned to that head: a queued headless ticket and a live review whose
-launch pinned the current head are the same review. A review pinned to an older
-head does not block it. A request with `--head` matches a queued headless ticket,
-which reviews the PR's head when it launches, but not a live review whose launch
-could not pin a head.
+already has a live merge job or a queued or claimed merge ticket.
 
 ## The spawn queue
 
@@ -1550,8 +1609,8 @@ Failed jobs and dropped or lost tickets go to their lead, with the administrator
 as fallback. A lost launch with only a grant has no known requester and
 continues to reach the administrator.
 
-**Order.** Tickets start by priority, then by board rank (ranked items first),
-then by age. A drain that claims a ticket reserves a free slot for it, so
+**Order.** Tickets start by the current priority of their item, P0 first, then by board
+rank (ranked items first), then by age. A drain that claims a ticket reserves a free slot for it, so
 concurrent drains never claim more tickets than there are slots. A reservation
 for less urgent work does not hold up a more urgent ticket, and a claimer that
 died reserves nothing.
@@ -1560,6 +1619,40 @@ A start by hand stands in the same line. When queued tickets that sort before it
 would take the free slots, it is queued behind them and a drain starts at once.
 `--retry`, scoped recruitment, workflow starts and starts exempt from host
 pressure do not wait for queued tickets.
+
+**The priority of the item counts.** A waiting ticket follows its item, up and down, and
+keeps its age. This holds for every ticket: tasks, reviews, retries, jobs that were put
+back, the recruiter's picks and bound hauls, which follow their first member. Only an
+alert's ticket stays as its signed intent froze it. A job that runs is never stopped.
+
+- **Where the number comes from.** No timer reads the board for this. Waiting jobs follow
+  priority changes on the next tend listing or the next read before a drain fills a free
+  slot. The latter is a single read of only the waiting items, at most once a minute. A full pool
+  reads nothing. The final item check before launch also sets the priority used for
+  routing and governor admission. If a demotion puts another eligible ticket first,
+  the drain returns the ticket at its new priority and tries the next one in the same
+  pass. A ticket below the governor’s priority floor stays queued.
+- **A failed read** changes nothing. The last known number counts, and `--list` says that
+  the numbers are old and since when. If a batch misses an item, its warning stays
+  until a read supplies that item’s priority or the ticket leaves the queue.
+  A job whose item was never read stands as P2, not
+  last, until it is.
+- **Above the item.** The administrator or a lead may put a job above its item with
+  `--priority N --priority-reason TEXT`. `--list` shows both numbers, who did it and why.
+  The raise is a lower limit: if the item rises above it, the item counts.
+- **Below the item** is refused. Change the item instead.
+- **A start condition beats the priority.** A task ticket is passed over while its item is
+  blocked, deferred or put off to a later date, has an open blocker, or carries a `hold`,
+  `parked` or `blocked` label. It stays in the queue, takes no slot, and `--list` says why.
+  Labels, status and dates are followed like the priority. An open blocker shows only when
+  the item itself is read, at most every five minutes. Reviews and applies are not held,
+  because the item often waits for them, and a job queued with `--despite-blocker` is not
+  held either.
+- A ticket that becomes P0, or whose item stops waiting, starts a drain when a
+  slot is free for it.
+
+`--list` begins the queue with the number of tickets that run on P0 and the age of the
+numbers.
 
 **What a start reads before it has a slot.** With a free slot, a job should be in
 it within 10 seconds. `st agent spawn` therefore parses each job record once:
@@ -1642,7 +1735,8 @@ is the next job end. Before this, both refusals dropped the ticket as failed
 without a human respawn. Nothing is queued for a CLOSED item: the spawn refuses
 where the requester sees it, instead of leaving the drain to drop the ticket.
 Proved account-capacity refusals queue too, with `queued #N` and exit 0.
-Policy holds and unknown governor admission remain terminal.
+For a new request, policy holds and unknown governor admission are terminal. A
+ticket that already waits is kept (see "What keeps a ticket").
 Every other refusal (authority, no administrator, governor policy, `max_agents = 0`)
 still refuses, as do `--retry` and scoped recruitment.
 
@@ -1719,25 +1813,63 @@ protected-UID job, or one from before this record existed, keeps the old grace.
 queue: `--stop` and the reaper after their synchronous teardown, `--report`
 from its detached teardown once the pane is gone. The drain
 (`st agent spawn --drain`, started in its own session) claims the
-highest-priority (0 first, unranked last), oldest ticket and runs it through
+highest-priority (0 first, no priority last), oldest ticket and runs it through
 the full spawn path as its requester, so authority, governor and trust checks
 apply again at launch. A ticket whose item is closed or no longer exists is
 dropped, never launched, and kept with its reason under `queue/dropped/`; an
 item the tracker cannot read keeps its ticket queued. A ticket the spawn
-refuses at launch is dropped the same way with the refusal as its reason,
-except a name collision: when the job's Codex daemon home already holds
+refuses at launch for a lasting reason is dropped the same way with the refusal
+as its reason. A name collision does not drop it: when the job's Codex daemon home already holds
 another job's rules (`already exists with other rules`), the ticket goes back
 to the queue at its age. The name was the problem, not the work. Name
 allocation skips any name that already has a Codex runtime home
 (`$XDG_RUNTIME_DIR/shantytown/codex/<name>`). That home is keyed by name
 alone and shared by every root on the host, so the next launch gets a fresh
 name, and the leftover file stays where it is as evidence.
-A ticket whose launch raises before its reservation is dropped the same way
-(`launch crashed: <error>`). One that raises after it is queued again once, with
-that error as its reason, and a second time ends as failed. In both cases the
-drain goes on to the next ticket: one bad ticket never ends a drain.
 Tickets dropped in the last 24h show
 on `--list` as `failed` with their reason.
+
+**What keeps a ticket.** A request is refused at once when the reason is known
+then. A ticket that already waits is dropped at launch only for a reason that
+does not end by itself. For these it stays queued, keeps its age and takes no
+slot, also none from recruitment:
+
+| Reason | Tried again |
+|---|---|
+| a required check on the default branch is red | after the interval; one read answers for every waiting task of that repository |
+| a full stop or a freeze of the usage governor, or an answer nobody could read | after the interval; the same drain tries no other ticket of that harness |
+| the priority floor of a usage tier | after the interval; it holds this task only, and other tickets of the harness still launch |
+| the forge, a peer host or the item's comments cannot be read | after the interval |
+| the launch crashed in st itself | once, by a fresh process |
+
+The interval is five minutes (`HOLD_RETRY_S`). Nothing about the ticket is read
+before it is over. The next drain after that tries it: a job end starts one, and
+so does a tend pass when a kept ticket is due. `--pool status` and `--list` show
+`KEPT`, the reason and the earliest next try. The queue's 24-hour age limit still
+applies. An `apply` is never kept, and an alert ticket comes back with its event.
+
+A drain whose launch crashes takes no other ticket. It puts this one back, ends,
+and starts a fresh process. The ticket waits for the interval, unless st was
+updated in the meantime. A second crash in a row drops it, or ends the job as
+failed if the launch already had a job record. A drain also compares st's source
+files with those at its own start before it takes a ticket, and hands over to a
+fresh process when they changed: it would mix old modules with new ones.
+
+**Queue a dropped ticket again.** The requester's message names the kept file and
+the command:
+
+```
+st agent spawn --requeue q-3f9a1c2b4d5e [--despite-done REASON ...]
+```
+
+It is a new request by the caller with the ticket's text and overrides. It uses
+the item's current priority. If the ticket recorded a raise, admission checks
+the original target and reason again for the current caller.
+Overrides given on the command are added. Permission
+for root requires a fresh administrator decision. A dropped or cancelled ticket
+can be requeued once. A refusal releases the claim. If the process stops before
+recording the outcome, the claim stays in the kept file to prevent a duplicate.
+Check `st agent spawn --list` for the job or ticket.
 
 **The drain's log.** A drain is detached, so nobody sees what it prints. Every
 `--drain` therefore also appends its stderr lines to
@@ -1796,9 +1928,14 @@ nothing has replaced. It is shown until it is solved.
 
 **Silent priority work** is a P0 or P1 item with the label `directive` or an operator
 directive label that is open and has no job, no ticket, no job that ended in the last
-4 hours and no stated blocker. It is on the same list. The board listing counts an
-item's dependencies without naming them, so an item that may have an open blocker is
-counted apart instead of being called silent. A settled note silences the item too.
+4 hours and no stated blocker. It is on the same list. A settled note silences the item too.
+
+The Seeds listing counts links. A parent alone needs no further read. When tend
+renews the board copy, it checks up to 125 ambiguous priority items in one
+batch without comments and saves whether each has an open blocking dependency.
+Closed blockers, family links and plain relations do not block work. Missing,
+incomplete or unreadable answers and items beyond the batch limit count as
+unread. Stop hooks and metrics use only the saved evidence.
 
 The tend pass saves its open listing in `ephemeral/lost-starts/board.json`.
 If the copy is missing, unreadable, over an hour old or omits a candidate,
@@ -2697,10 +2834,11 @@ inside `max_agents`, so the host never runs more jobs.
 - A P0 that is queued while it could start kicks the drain at once.
 - The recruiter fills only ordinary slots, also when it picks a P0 item. Its P0
   ticket may then use a reserved slot like any other.
-- With slots reserved, `--priority 0` on an item that is not P0, or whose
-  priority cannot be read, needs `--priority-reason TEXT`. `--list` shows on every
-  job and ticket who raised it above its item, and why. A retry keeps the priority
-  and the raise of the job it replaces.
+- A ticket whose item becomes P0 may use a reserved slot from then on. `--priority 0` on an
+  item that is not P0 needs `--priority-reason TEXT`, and so does one whose priority
+  cannot be read while slots are reserved. `--list` shows on every job and ticket who
+  raised it above its item, and why. A retry takes the slot of the job it replaces, so
+  it starts with that job's priority and raise.
 - `--list` and `--pool status` show how many slots are reserved, how many of them
   are free, the longest wait of a P0 in the last 24 hours (time under a pause
   counts) and who raised jobs to P0 in that time. A ticket that was cancelled or
@@ -2830,10 +2968,22 @@ CPU. New work is held when either the 60 s or the 300 s average is at or above
 `pressure_pct` and both are at or above `clear_pct` (default 75% of it), so one short
 burst does not hold and a long hold clears once the last minute is calm.
 
-`[hostio]` applies the same rule and the same keys to `/proc/pressure/io`, the share of
+`[hostio]` uses the same trigger and keys for `/proc/pressure/io`, the share of
 time a task waited for the disk. Its numbers are its own and nothing is inherited from
 `[hostcpu]`. CPU pressure does not count a task that waits for the disk, so a host can
 be blocked on its disk while its CPU reading is calm.
+
+Once disk pressure holds new work, both averages must fall strictly below
+`clear_pct` to release it. Admissions and queue drains share `hostio.state` beside
+`shantytown.toml`. A missing, unreadable or invalid file counts as held until a
+clear reading, including on first use. If reading the locked file fails, the
+drain truncates it under the lock so the next drain cannot reuse an old clear
+marker. If opening, locking or truncating fails, the current check assumes a
+hold but cannot guarantee that the next drain remembers it.
+
+With the settings below, 55% on both
+windows admits after a calm reading and holds after a 70%/65% reading. With
+`[hostio]` off, the state file is left untouched.
 
 ```toml
 [hostio]
@@ -2875,6 +3025,14 @@ on as `host_admission`. Rollback: remove the `[hostcpu]` or `[hostio]` table.
 pane scope. The systemd default is 100, so 20 lets crew and desktop sessions win a
 busy host, and an idle host still gives the job every CPU. A weight that does not read
 back is reported and does not stop the job.
+
+`[ephemeral] cpu_quota_percent` sets a separate ceiling on each new job's systemd
+pane scope, even on an idle host. Use a nonnegative integer. Each 100 allows one
+CPU thread's worth of time across all processes in the scope. The default `0`
+leaves the quota untouched. Work outside the scope, such as containers and
+separate systemd units, escapes this ceiling. Neither CPU setting applies to
+crew sessions or on macOS. The job record shows each requested setting or its
+failure reason. A failed set or read-back warns and lets the job continue.
 
 Teardown that **keeps** a job's worktree because it holds work still removes the
 tree's git-ignored, untracked caches (a cargo-marked `target/`, `node_modules/`
@@ -2977,6 +3135,9 @@ queue_ttl_minutes = 240     # report a ticket queued this long, once; it stays q
 queue_age_limit_hours = 168 # drop a ticket that waited this long as lost work, pauses not counted; 0 = never
 priority_slots = 0          # the last N of max_agents take only P0 jobs; must be below max_agents; 0 = off
 stranded_grace_minutes = 30 # an ended start ticket nothing replaced is STRANDED only after this long; 0 = at once
+scratch_parent = ""
+scratch_jobs = 0
+scratch_min_free_gb = 0
 scratch_reap = "off"        # Claude Code scratch folder of an ended job: off, list or remove
 part_label = ""             # label for an item whose job ended with `part`, so a merge leaves it open; "" = off
 disk_floor_gb = 0           # free GB to keep on the worktree filesystem; below it spawns queue; 0 = off (aegis-xa6w)
@@ -3081,8 +3242,23 @@ A task job edits source, so it needs more than a review's sandbox:
   On GitHub each run carries its `workflow_id`; a cancelled run with a newer run of the
   same workflow on the same head is marked `superseded_by` that run and listed in
   `superseded_run_ids`, never in `blocking_run_ids`, whatever state the newer run is in.
-  Only a completed, non-green run that nothing superseded is blocking. Review jobs
-  apply the same rule to `gh pr checks`, which lists a cancelled job as a failure.
+  Only a completed, non-green run that nothing superseded is blocking. The same rule
+  reaches each check: every job of a superseded run is marked `superseded_by` and
+  listed in `superseded_job_ids`, whatever its own conclusion, FAILURE included (an
+  aggregate job in a cancelled run can conclude FAILURE). Other jobs are in
+  `blocking_job_ids` (completed, not green) or `pending_job_ids`. `ci_state` sums the
+  head: `red` if any run or job blocks, else `pending` while a run is unfinished, a
+  job is pending or no run exists, else `green`. GitHub review jobs may run this one
+  read, and their CI step judges CI from it rather than `gh pr checks`, which lists
+  the checks of superseded runs too.
+  The separate `hold` field follows the newest `hold-gate` job on this head
+  from `.github/workflows/hold-gate.yml` with a positive numeric workflow ID.
+  A same-named job with another or unknown workflow counts as ordinary CI.
+  Failure means `held`, success means `released`, and a missing, unfinished or
+  inconclusive gate means `unknown`. Removing a label alone leaves the last
+  failure in force until the gate runs again. A gate failure and its workflow
+  failure do not turn CI red. Other failed checks still block, and a gate alone
+  cannot prove CI green.
   For Forgejo, `ci-runs` returns the combined commit status after verifying the
   current PR head. `ci-run` looks up the numeric global run ID in the
   repository's head-SHA-filtered run list (up to three pages of 50 runs).
@@ -3978,11 +4154,15 @@ JobSpec (`server_defs`), so it is covered by the binding hash. It may not
 shadow a crew server name. Crew cards never render it, and the crew guard is
 unchanged.
 
-st adds one header to these servers for each job: `X-Quipu-Task` with the job's
-item ID, so the server's read log can be joined to the job. It carries only the
-ID and goes only to the servers in `server_defs`. A job without a valid item ID
-sends no such header. The header is added after the binding hash is checked, so
-the hash does not change. Declaring it in `job_servers` refuses configuration.
+After checking the binding hash, st adds provenance only to the job's own
+`server_defs`. `X-Quipu-Agent` identifies the job when its name matches the
+record and job kind. `X-Quipu-Task` carries the exact valid item ID, so two
+jobs on the same item remain distinguishable. Missing or invalid values are
+omitted independently. Neither header grants access or changes the stored
+profile. Declaring either in `job_servers` refuses configuration. Claude reads
+`headers` and Codex reads `http_headers`. If a profile supplies both, st
+merges them into the harness's native table. The native value wins when
+header names match case-insensitively.
 
 The job record keeps `launch_prompt`, measured on the first message st sends:
 
@@ -4390,6 +4570,24 @@ Teardown removes the attended Codex rules file only when its recorded location
 and contents still match the job. A changed file or symlink is retained and
 the cleanup outcome is recorded in the ledger.
 
+### Deciding whether main moved
+
+A source job told to merge the newest main decides with
+`<st's own interpreter> -I -m shantytown.main_check` in its worktree.
+Isolated mode keeps an older checkout from shadowing the installed helper. The
+command fetches `origin/main` at that moment, with a forced refspec into
+`refs/remotes/origin/main`, and prints one line naming the exact sha it
+compared against: `MAIN CHECK origin/main=<sha> fetched=<time> head=<sha>
+verdict=moved|contained`. It exits 0 when HEAD already contains main, 1 when
+main moved past it (merge the named sha), and 2 with `verdict=UNKNOWN` when the
+fetch or a read fails. UNKNOWN never counts as "not moved". The job quotes the line
+in its result.
+
+Without the fetch, repair jobs reported "main had not moved" and skipped the
+merge while main had landed two PRs. They had compared against a local `main`
+or an `origin/main` fetched when the worktree was cut, and the PR went
+CONFLICTING.
+
 ### Publishing an existing-PR task repair
 
 Task PR titles use `type(scope): description` without a tracker ID. For public
@@ -4551,7 +4749,8 @@ labels, so the pull request stood open and unheld until a person set the label.
 st agent spawn --ephemeral --job task --item ID --repo OWNER/NAME --hold
 ```
 
-When st adds the label it also posts a one-line `hold-v1` comment. The owner
+The controller's Forgejo draft path only adds labels. Other paths also
+post a one-line `hold-v1` comment when st adds the label. The owner
 is the role `lead`. With just `--hold`, the kind is `review`, the reason is
 "waits for an independent review" and the deadline is 24 hours from labelling,
 rounded down to a UTC minute. To change these details, give all three options.
@@ -4600,9 +4799,20 @@ after 24 hours, even if the forge is offline. Renew with a new reason then.
   draft state back. This applies to the job's DONE ending and to `st repo pr`.
   CI that must run on the ready state needs the `ready_for_review` event.
 - **The label is not proven.** If the label call or the read-back fails, the
-  pull request stays a draft. A DONE result is recorded as `blocked` and starts
-  with `BLOCKED: HOLD LABEL NOT PROVEN` and the reason. A later job does not
-  make the draft ready; a person does.
+  pull request stays a draft. A verified final Forgejo publication with a
+  confirmed draft keeps DONE when only the label failed. The requester gets
+  a `hold missing` warning. Other unproven holds still turn DONE into
+  `blocked`. Only a person makes the draft ready.
+- **Controller holds on Forgejo.** With `forge_review_token_ref` set, the
+  next reap pass matches the live draft’s repository, number, branch and head
+  to the verified publication receipt before loading the controller credential.
+  It looks up all configured label IDs before posting. A missing or ambiguous
+  `hold` prevents every write. If only the second label is missing or ambiguous,
+  the controller adds `hold` alone and names the unresolved label in the warning.
+  Each label gets a separate POST. It checks the issue labels after each addition. A lost reply
+  counts only if the read confirms the labels. An interrupted write is never
+  replayed. A warning stays pending until the event store saves it under a
+  stable key. Look in `end_publication.hold` for the controller state and result.
 - **Existing pull request** (`--pr`, or one the job adopted). st makes sure that
   the label is there before it pushes. On GitHub it also withdraws a merge that
   was already armed before attempting the comment, because an armed merge
@@ -4890,13 +5100,39 @@ cache. Allow about 320 MB for four concurrent cold runs in the pool's existing
 disk floor on the worktree filesystem. The launch check measures current free
 space. It makes no separate reservation for future cache writes.
 
-`TMPDIR` uses `/tmp/stj-<16 hex digits>`, derived from the job name and workspace.
+By default, `TMPDIR` uses `/tmp/stj-<16 hex digits>`, derived from the job name and workspace.
 Its 25-byte path leaves more than 40 bytes within the 108-byte Unix socket limit.
 The controller creates it with mode 0700 and opens it with `O_NOFOLLOW`; a symlink,
 foreign owner or unexpected mode refuses launch. It is an explicit writable root
 and teardown removes it even when the worktree is retained. Uncertain cleanup
 preserves the directory and records that result. The worktree scratch is excluded
 from the clean-tree check.
+
+For attended Codex source jobs, set `[ephemeral] scratch_parent` to an existing
+absolute directory owned by the controller user with mode 0700. Use letters,
+digits, underscores, dots, hyphens and slashes only, with no symlinks.
+Set `scratch_jobs` to a positive integer for a concurrent trial or `"all"`.
+An empty parent or a count of zero or `""` disables placement. Launching and
+ending jobs count until teardown. `scratch_min_free_gb` sets the minimum free
+space in GiB at launch. Even at zero a full disk falls back to the default.
+Disabled placement adds no scratch fields to the job record. When enabled,
+the record gives the selected `scratch_tmpdir`. A full allocation, unsafe
+path or creation failure also logs and records `scratch_fallback`.
+
+Only the private job subdirectory becomes an additional writable root.
+Queued tasks use the same placement policy when the pool admits them.
+Launch checks the sandbox arguments against the job record. If the record
+write fails, the controller rolls back only the empty directory it created.
+Teardown checks its recorded device and inode, owner and mode before removal.
+It leaves the whole directory untouched if it cannot read the Linux mount
+table or finds a mount at or below the job directory, including a bind mount.
+It stops if an opened directory is on a different device.
+It can restore owner write access on read-only cache directories without
+following symlinks. The record reports `removed` after verifying absence,
+`none` for an already absent directory, or `kept` with the reason.
+Runtime sockets keep the short path below. Tools creating their own sockets in
+`TMPDIR` still need a short parent to fit the Unix socket limit.
+Claude scratch and standing sessions are unchanged.
 
 `scripts/clean-job-tmpdirs.py --root <st root>` counts leftover directories, such as
 those from test runs before the suite cleaned up after itself. `--apply` removes them.
@@ -5302,9 +5538,10 @@ The usage governor already runs before launch. A measured usage exclusion can be
 explicitly overridden; unknown accounting, account identity and capacity waits
 retain their existing handling. The existing red-default-branch CI check also runs
 on retries and queue drains, before releasing the retried job. A red result
-does not block an explicit `--read-only` task. Unknown CI is
-reported, not called green. Dry runs perform local presence and publication
-readiness checks but retain the existing no-base-CI-query behavior.
+does not block an explicit `--read-only` task. It skips this check because it
+has no change to show green. Unknown CI is reported, not called green.
+Dry runs perform the same local presence, publication readiness and base CI
+checks as live requests.
 
 Each preflight has a reasoned override, validated as nonempty:
 `--despite-credential REASON`, `--despite-publication REASON`,
@@ -5358,10 +5595,14 @@ open PR, so each new job worked a head with nothing left to do. Only the job's
 own report counts as the latest report: a refused launch is not one. The hold
 lifts when the PR has new commits (a different head), when CI on the head is
 red, or when a changes-requested review, on the forge or from a review job in
-the ledger, is newer than the report. UNKNOWN CI proves nothing red and does not
-lift it. The refusal names the prior job, the PR and the head. `--despite-done
+the ledger, is newer than the report, or when the forge proves a conflict with the
+base branch. The job records such a conflict under `lifted_by_conflict`, and it
+lifts the refusal of an approved head too. UNKNOWN CI proves nothing red and does
+not lift it, nor does UNKNOWN mergeability. The refusal names the prior job, the PR and the head. `--despite-done
 REASON` overrides; the job records it under `despite_done` with that job, PR and
-head, and queued tickets keep it. A retry is not checked.
+head, and queued tickets keep it. A retry is not checked. A new request and its
+dry run get this answer before they are queued, as they do for a closed or merged
+pull request. The launch asks again, since things change while a ticket waits.
 
 Use `--despite-landed REASON` for a follow-up slice. This does not make a
 closed PR writable. Omit `--pr` to start fresh after a merge. The existing
@@ -5624,22 +5865,28 @@ from its last `style` commit was released under Style. The automatic `wip(task)`
 snapshot commit never titles a PR, and neither does the checkpoint placeholder
 `chore(task): preserve source progress`, even when a commit copies that lint-valid
 subject; a job with no other conventional subject refuses with
-that reason rather than inventing a title. The body is the declared body, else the result summary. Instead of refusing, the public
-text guard redacts what it finds in the final title and body (tracker IDs, configured
-classes, credentials, digests) to `[redacted]`, re-scans the result, and records the
-redacted classes as `redacted` on `end_publication`. A job's own `--publish`
-title and body updates are sanitized the same way. A new PR is created ready
-for review, after the ending pushes the branch at the final head; an existing job PR (including one already published at this head) has
-its body replaced and is marked ready for review, then read back. A body the job
-set on that PR during its run with `--publish --pr-body-file` is kept instead:
-that `--publish` marks the PR in `.work/pr-metadata.json`, and the ending keeps
-the PR's current body and adds the summary under `## Result summary`, preceded
-by the marker line `<!-- st:result-summary -->`. A later ending replaces only the
-section that marker starts, never one inside a fenced code block, so a body that
-quotes the heading or has a report section of its own keeps it. The ending once replaced install notes
-and deployment values a job had written there. A body the job never set is
-replaced as before, and a new PR still opens with the declared body, else the
-summary. Its title is
+that reason rather than inventing a title. The ending reads repository visibility from the forge.
+Public repositories and unreadable visibility use the declared `--pr-body-file`.
+Without one, the description lists the title, changed files and
+“Tests: see the checks of this pull request”. The full job report stays in the
+item evidence. Public descriptions and review comments omit the
+`entities-used` block and publication receipt line.
+
+On an existing public PR the ending preserves authored text, including edits by
+a person. It removes an older generated section starting at the unfenced
+`<!-- st:result-summary -->` marker. Only a blank description or the checkpoint
+placeholder needs a new body. Private PRs still use the declared body or report,
+after removing internal checks from generated summaries. Repairs preserve existing
+private descriptions. An explicit `--publish --pr-body-file` edit marks that PR
+in `.work/pr-metadata.json`. On private PRs only, the ending then appends or
+refreshes the marked `## Result summary` section below the current description.
+
+The public text guard redacts tracker IDs, configured classes, credentials and
+digests in new metadata, re-scans it and records the redacted classes on
+`end_publication`. A metadata update can follow a head advance on the same
+branch only with this job's verified publication receipt and local proof that
+the new commit descends from the earlier one. The controller reads the edit back.
+Its title is
 replaced only when it is the WIP placeholder or not conventional: a follow-on job
 keeps the title the PR already carries. A job's own `--publish --pr-title` on an
 existing PR obeys the same rule, and replaces a real title only with
@@ -5828,7 +6075,12 @@ the existing review format applies.
 The reviewer starts the summary with `APPROVE` or `REQUEST CHANGES`, then
 uses `## In scope` and `## Out-of-scope follow-ups` in order. Each numbered
 finding includes a vertical bar and one reason for its classification.
-Leave empty sections blank. Only in-scope issues justify requesting changes.
+Put notes such as `CI unknown` under `## Out-of-scope follow-ups`, before or
+after findings. Lines starting with a digit must be findings. Other lines
+there stay in the saved report and are never filed. The in-scope section
+accepts only numbered findings. A format refusal saves nothing. Correct
+the listed errors and send the report again. Leave empty sections blank.
+Only in-scope issues justify requesting changes.
 Lost work, security holes, a broken main and mandatory stack boundary violations
 always qualify. The review preserves follow-ups for later filing and leaves
 them out of the repair prompt. The reviewer opens no items.

@@ -177,12 +177,12 @@ def test_an_admitted_lead_is_refused_allow_root_under_spawn_admit(worker, capsys
     assert eph.tickets(worker.root) == []
 
 
-def test_a_setting_only_role_may_not_queue_at_p0(worker, capsys):
+def test_a_setting_only_role_may_not_raise_a_job_to_p0(worker, capsys):
     _allow(worker.root, 'jobs = ["worker"]\n')
     assert _st(worker.root, *TASK, "it-1", "--priority", "0") == cli.REFUSED
     assert "--priority 0 needs the administrator or a lead" in capsys.readouterr().err
     assert not worker.launched and eph.tickets(worker.root) == []
-    # P1 is its floor: it launches, and over cap it queues at P1.
+    # The item's priority is unknown here: a number above P0 stands in until it is read.
     assert _st(worker.root, *TASK, "it-1", "--priority", "1") == cli.OK
     assert _st(worker.root, *TASK, "it-2", "--priority", "1") == cli.OK
     assert [t["priority"] for t in eph.tickets(worker.root)] == [1]
@@ -202,18 +202,14 @@ def test_a_setting_only_role_cannot_jump_a_lead_p0_with_a_track(worker, capsys):
     assert [(t["item"], t["requester"], t["priority"]) for t in plan] == [("it-3", "lea", 0)]
 
 
-def test_an_inherited_p0_is_queued_at_the_floor(worker, monkeypatch, capsys):
+def test_an_inherited_p0_counts_for_whoever_queued_it(worker, monkeypatch, capsys):
     from shantytown import work_item
     monkeypatch.setattr(work_item, "exact", lambda tracker, item: types.SimpleNamespace(priority=0))
     _allow(worker.root, 'jobs = ["worker"]\n')
     assert _st(worker.root, *TASK, "it-1") == cli.OK
     assert _st(worker.root, *TASK, "it-2") == cli.OK
-    assert [t["priority"] for t in eph.tickets(worker.root)] == [1]
-    toml = worker.root / "shantytown.toml"
-    toml.write_text(toml.read_text().replace('jobs = ["worker"]', 'jobs = ["lead", "worker"]'))
-    worker.act("lea")
-    assert _st(worker.root, *TASK, "it-3") == cli.OK
-    assert sorted(t["priority"] for t in eph.tickets(worker.root)) == [0, 1]
+    (ticket,) = eph.tickets(worker.root)
+    assert (ticket["requester"], ticket["priority"], ticket["item_priority"]) == ("wkr", 0, 0)
 
 
 def test_a_job_cannot_start_a_job_whatever_the_setting_says(worker, monkeypatch, capsys):
@@ -403,10 +399,9 @@ def test_an_unreadable_main_still_refuses_a_queued_apply():
 # --- requeued launches --------------------------------------------------------
 
 @pytest.mark.parametrize("cause", ["admission", "unverified"])
-def test_a_requeued_launch_of_an_inherited_p0_keeps_the_floor(worker, monkeypatch, cause):
-    # The first launch is direct (no ticket yet). When it is put back in the
-    # queue, the replacement ticket re-reads the item's P0 and once skipped the
-    # floor, so a worker's job jumped the shared queue after all.
+def test_a_requeued_launch_of_an_inherited_p0_stays_at_p0(worker, monkeypatch, cause):
+    # The first launch is direct (no ticket yet). Put back in the queue, it stands
+    # where its item does, whoever asked for it.
     from shantytown import work_item
     monkeypatch.setattr(work_item, "exact", lambda tracker, item: types.SimpleNamespace(priority=0))
     _allow(worker.root, 'jobs = ["worker"]\n')
@@ -421,7 +416,7 @@ def test_a_requeued_launch_of_an_inherited_p0_keeps_the_floor(worker, monkeypatc
                                   delivered=False, during=busy)
     assert _st(worker.root, *TASK, "it-1") == cli.OK
     (ticket,) = eph.tickets(worker.root)
-    assert ticket["requester"] == "wkr" and ticket["priority"] == 1
+    assert ticket["requester"] == "wkr" and ticket["priority"] == 0
     assert not eph.live(worker.root)
 
 

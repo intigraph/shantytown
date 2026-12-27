@@ -245,15 +245,15 @@ class NewSeedNotifier:
                 "seen": {str(row["id"]): t.isoformat() for t, row in created
                          if floor <= t <= at}}
 
-    def _board(self) -> list[dict]:
+    def _board(self):
         if self._rows is not None:
-            return self._rows()
+            return self._rows(), None
         from .br import rows
         from .feed_check import _br_tracker
         tracker = _br_tracker(self._root, self._reg)
         if tracker is None:
             raise RuntimeError("no br-like tracker configured")
-        return rows(tracker)
+        return rows(tracker), tracker
 
     def sweep(self) -> list[str]:
         """Return the ids carried by a notice that landed on this pass, else []."""
@@ -263,13 +263,13 @@ class NewSeedNotifier:
             return []
         now = self._clock()
         try:
-            board = self._board()
+            board, tracker = self._board()
         except Exception as e:
             self._log(f"new-seeds: could not read the board ({e!r}); retry next pass")
             return []
         if self._listed is not None:
             try:
-                self._listed(board)
+                self._listed(board, tracker)
             except Exception as e:  # noqa: BLE001 — a side reader never costs the notice
                 self._log(f"new-seeds: board copy NOT kept ({type(e).__name__})")
         from functools import partial

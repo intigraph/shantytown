@@ -20,6 +20,8 @@ class PublicationProvider(Protocol):
     bound_links: bool
     bound_review: bool
     branch_refs: bool
+    controller_hold: bool
+    review_ci: bool
     check_runs: bool
     cli_transport: bool
     combined_status: bool
@@ -84,6 +86,8 @@ class GitHub:
     bound_links = False
     bound_review = False
     branch_refs = False
+    controller_hold = False
+    review_ci = True
     check_runs = True
     cli_transport = True
     combined_status = False
@@ -207,6 +211,8 @@ class Forgejo:
     bound_links = True
     bound_review = True
     branch_refs = True
+    controller_hold = True
+    review_ci = False
     check_runs = False
     cli_transport = False
     combined_status = True

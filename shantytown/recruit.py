@@ -24,7 +24,7 @@ from datetime import datetime
 from functools import cache
 from types import SimpleNamespace
 
-from . import ephemeral as eph
+from . import ephemeral as eph, queue_priority
 
 #: Cap eligible candidates only after ranking the complete ready snapshot.
 PICK_LIMIT = 50
@@ -91,15 +91,8 @@ def tier(row, focus, by_id) -> str:
     return lane(row) or "unlaned"
 
 
-def skip_reason(row, state: State) -> str | None:
-    """Why the pool must not recruit this row, or None. Order matters only for
-    the counts: the first reason that applies is the one recorded."""
-    from .ask_visibility import is_ask
-    from .priority_advisory import priority
-    if state.max_priority is not None:
-        level = priority(row)
-        if level is None or not 0 <= level <= state.max_priority:
-            return "priority"
+def wait_reason(row) -> str | None:
+    """Explicit waits apply even when a person already holds the work."""
     labels = [v.lower() for v in (row.get("labels") or []) if isinstance(v, str)]
     title = str(row.get("title") or "")
     if str(row.get("status") or "").lower() in _CLOSED:
@@ -115,12 +108,29 @@ def skip_reason(row, state: State) -> str | None:
         return "decision-needed"
     if row.get("unreadable_deps"):
         return "dependencies-unknown"
-    if row.get("blocker_kind") or row.get("open_blockers") or is_ask(row):
+    if row.get("blocker_kind") or row.get("open_blockers"):
         return "blocked"
     if any(_WAITING.fullmatch(re.sub(r"[-_:]+", " ", label)) for label in labels):
         return "blocked"
     if _WAITING.search(title.replace("-", " ")):
         return "blocked"
+    return None
+
+
+def skip_reason(row, state: State) -> str | None:
+    """Why the pool must not recruit this row, or None. Order matters only for
+    the counts: the first reason that applies is the one recorded."""
+    from .ask_visibility import is_ask
+    from .priority_advisory import priority
+    if state.max_priority is not None:
+        level = priority(row)
+        if level is None or not 0 <= level <= state.max_priority:
+            return "priority"
+    if reason := wait_reason(row):
+        return reason
+    if is_ask(row):
+        return "blocked"
+    labels = [v.lower() for v in (row.get("labels") or []) if isinstance(v, str)]
     assignee = row.get("assignee")
     if (assignee is not None and not isinstance(assignee, str)) or (assignee or "").strip():
         # A crew plate is that member's own queue; the pool never takes it. An
@@ -316,7 +326,10 @@ def free_slots(root, policy, live=None, queued=None) -> int:
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    used = [*eph.slot_holders(live), *queued]
+    # A ticket kept for a passing reason wants no slot until it is due. Counting
+    # it let one red repository stop recruitment for all the others.
+    now = time.time()
+    used = [*eph.slot_holders(live), *(t for t in eph.taking_slots(queued) if not eph.on_hold(t, now))]
     return min(max(0, policy.max_agents - policy.recruit_reserve) - len(used),
                target(policy) - sum(1 for job in used if not eph.urgent(job)))
 
@@ -325,7 +338,9 @@ def harness_room(root, policy, harness, live=None, queued=None) -> int:
     """This harness's cap minus its live jobs and queued tickets. Caller holds lock()."""
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    used = [r for r in [*eph.slot_holders(live), *queued] if r.get("harness") == harness]
+    now = time.time()
+    used = [r for r in [*eph.slot_holders(live), *(t for t in eph.taking_slots(queued) if not eph.on_hold(t, now))]
+            if r.get("harness") == harness]
     return eph.room(used, eph.harness_cap(policy, harness), policy.priority_slots)
 
 
@@ -527,8 +542,9 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
                 continue
             req = eph.Request(job="task", item=pick["item"], repo=pick["repo"], harness=harness,
                               forge=providers.for_repo(pick["repo"], forgejo).name)
-            ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
-                                    requester=REQUESTER, now=now)
+            ticket = queue_priority.place(
+                eph.ticket_for(req, harness=harness, priority=pick["priority"],
+                               requester=REQUESTER, now=now), pick["priority"], now)
             ticket["auto_harness"] = True
             ticket["rank"] = pick.get("rank")
             ticket["recruit"] = {"source": source, "tier": pick["tier"]}
@@ -700,7 +716,7 @@ READY_WORK_SOURCE = "chaski:ready-work"
 
 
 def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, forgejo=frozenset(),
-                       now=None, bound=None) -> tuple[dict | None, str]:
+                       now=None, bound=None, observed_at=0.0) -> tuple[dict | None, str]:
     """Queue ONE task ticket for a ready-work event that passed ready_work_check.
 
     Returns (ticket, "") or (None, why). The ticket is the pool's own kind
@@ -749,8 +765,9 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
         if not bound:
             req = eph.Request(job="task", item=ev["item"], repo=repo, harness=harness,
                               forge=providers.for_repo(repo, forgejo).name)
-        ticket = eph.ticket_for(req, harness=harness, priority=level,
-                                requester=REQUESTER, now=now)
+        ticket = queue_priority.place(
+            eph.ticket_for(req, harness=harness, priority=level, requester=REQUESTER, now=now),
+            level, observed_at)
         ticket["rank"] = row.get("rank")
         if bound:
             from .pr_events import ready_work_wire

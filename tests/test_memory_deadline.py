@@ -133,12 +133,30 @@ def test_exact_worker_refuses_missing_identity_without_network(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_real_default_two_second_budget(tmp_path):
+def test_real_default_two_second_budget(tmp_path, monkeypatch):
+    import signal
+    import subprocess
+
+    # Measure the live worker deadline separately from scheduling its reap.
+    # A delayed SIGKILL cleanup otherwise replaces the deadline exception.
+    expired = []
+
+    class Worker(subprocess.Popen):
+        def communicate(self, input=None, timeout=None):
+            if input is None:
+                assert self.wait(timeout=_FIXTURE_TIMEOUT) == -signal.SIGKILL
+            try:
+                return super().communicate(input, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                expired.append(time.monotonic())
+                raise
+
+    monkeypatch.setattr(deadline.subprocess, 'Popen', Worker)
     command = worker(tmp_path, 'import time; time.sleep(20)')
     before = time.monotonic()
     with pytest.raises(Unproven, match='outcome unknown'):
         deadline._supervise(command, b'{}')
-    elapsed = time.monotonic() - before
+    elapsed = expired.pop() - before
     assert 1.9 <= elapsed < 3.3, elapsed
 
 

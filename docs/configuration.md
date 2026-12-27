@@ -403,6 +403,14 @@ listed in `ignore_handles`
 (for a crew name or a generic word such as `needs-review`); it exits 2 when the
 store or `[operator]` cannot be read.
 
+On each host with governor publication enabled, a local `st fleet tend` sweep
+checks both sets of spellings in one board query at most once every 24 hours.
+The next governor push and subsequent pushes include
+`st_unread_stored_spellings` for that instance. Zero means every stored spelling
+was recognized. A positive value can indicate a missing or incomplete
+`[operator]` table. Run `st ops doctor` for the individual spellings.
+A failed, incomplete, expired or missing observation produces no sample.
+
 The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
 the `directive_label` parameter. Reload the stored queries before installing a
 shantytown that passes it.
@@ -718,8 +726,8 @@ raise this limit. Other peers retain normal pool sizing and launch behavior.
 `lead`, `worker`, `keeper` or `administrator`; a key left out keeps the default,
 the administrator and leads. A list replaces that default, so name `lead` in it to
 keep leads. A role admitted only by this setting may not pass any `--despite-*`
-override, `--after-report`, `--max-context-k` or the memory caps, and may not queue
-at P0. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
+override, `--after-report`, `--max-context-k` or the memory caps, and may not put a job
+above the priority of its item. See [Who may queue a job](ephemeral-agents.md#who-may-queue-a-job).
 
 ### Read gates on other hosts
 
@@ -810,8 +818,23 @@ Any job token is readable by the job: pair it with branch protection so it can o
 PRs without pushing the default branch. Configure and verify that protection before
 enabling the reference.
 
+To let the controller add labels to new Forgejo task drafts, set
+`forge_review_token_ref` and list each allowed repository under
+`[ephemeral.forge_hold_labels]`. The list defaults to empty. Each entry names
+`hold` first and optionally one more required repository label.
+
+```toml
+[ephemeral.forge_hold_labels]
+"example/project" = ["hold"]
+"example/library" = ["hold", "do-not-merge"]
+```
+
+With the controller credential configured, task endings queue new holds for
+the next reap pass. An unlisted repository gets no controller write. Without
+the credential, the existing job-token path remains in use.
+
 `[ephemeral] forge_review_token_ref` optionally names a second credential, the
-controller's own, for a review job's Forgejo verdict comment. It is unset by
+controller's own, for Forgejo review verdicts and new draft holds. It is unset by
 default, and then the review job posts the comment with its own token, as before.
 When it is set, a Forgejo review job posts nothing. The controller posts the
 comment with this credential and reads it back. For a verified verdict in the
@@ -872,6 +895,19 @@ directory is owner-only (0700) and new records and bindings use 0600. Repairs
 keep the original branch owner's item, even when the repair has a different
 item. The controller refuses unsafe records, including group-writable legacy
 files. It does not backfill historical bindings.
+
+Set `[ephemeral] board_binding = true` to share verified final GitHub
+publications with merge workers on other hosts. This defaults to `false`.
+The publisher's closed result child gets two lines in its otherwise empty
+notes, a search key such as `binding-v1 github:owner/repo#245;` followed by
+the same document as the local file in compact JSON. A bound haul uses one
+existing result child of its first completed item. The controller checks the creator and
+revision before updating notes. Failed writes appear in `st agent spawn --list`
+and retry on the normal tick. Turning the switch off also stops pending retries.
+Existing different notes are never replaced. After an interrupted checkpoint,
+the controller recovers the pending document only if the local file still
+matches it. If sharing was off when the first completed haul member reported,
+the controller records the missing receipt and skips sharing for that haul.
 
 To link additional items, set a private controller table before the DONE report.
 Each quoted key combines the repository and original item. The ordered list
@@ -1220,6 +1256,37 @@ failed read writes `complete: false` instead, so the consumer drops the sample
 rather than alerting on a number nobody could read. The idle clock only
 advances on complete passes.
 
+The optional `repos[repo].work` and `lead_work[lead]` records share the census
+timestamp. A missing record leaves the original rate or idle signal in force.
+The pass reads the open GitHub inventory in one GraphQL request per repository
+(up to 50 PRs, 50 labels, 50 latest reviews and 100 check contexts per PR).
+Green or approved changes need a clean merge state. Each required check
+listed by branch protection must have one successful result on the head
+from the specified app, if any. A blocked merge or missing required result
+leaves eligibility unknown.
+Pending checks add one repository-wide read for the nearest-rank p95 duration
+of successful pull request workflows created in the last seven days, including
+queue time. More than 100 runs or any incomplete inventory leaves that
+repository unknown. A timed-out base GitHub read can retry once across the
+whole pass within the original 90 seconds.
+
+A locked or archived GitHub repository, or an archived Forgejo repository
+or one with pull requests disabled, reports a frozen queue. The counted
+Forgejo pull listing proves holds and drafts, including the extra hold
+label configured for that repository in `[ephemeral.forge_hold_labels]`. Other Forgejo changes leave
+the record unknown because the listing lacks head checks and reviews.
+The private `velocity/work.json` keeps continuous clocks by repository, PR,
+head and phase, and by lead and ready item. The first observation after
+release starts a fresh wait. A change from queued to running preserves it.
+Feed expiry uses the recorded deadline. An early clear records its actual
+release time beside the hold.
+After a gap of 15 minutes or more or an incomplete saved clock map, the
+first observation seeds wait clocks while raw alerting continues. Queue
+tickets must pass the job ledger reader. A symlink or unreadable ticket
+leaves raw idle in force across leads. An unreadable or conditional
+feed hold leaves raw idle in force. The producer reads the local job queue once and reuses live jobs and
+ready rows without further tracker requests.
+
 A lead's idle clock restarts on an empty ready queue, a live ephemeral job, a
 new ephemeral spawn, a crew dispatch, or a turn running in the lead's own pane.
 A turn that waits for a deploy or another long command is a running turn. A
@@ -1362,3 +1429,54 @@ to the composed endpoint. Split reads bypass the local projection, cache,
 watermark and change feed. Multi-query owner projections repeat their queries
 to detect changed results. This costs additional requests and does not provide
 a pinned historical snapshot.
+
+## Bundling crew notices
+
+By default the usual stop events and live job wakes are unchanged. To opt in,
+name the recipients in `shantytown.toml` and refresh their workspaces on launch.
+Any role can opt in. Removing a name removes its hook on the next workspace refresh.
+
+```toml
+[notice_bundle]
+agents = ["coordinator", "team_lead"]
+minutes = 30
+count = 10
+```
+
+Both thresholds are positive integers. Claude and Codex prompt hooks attach
+pending notices to an existing turn. Otherwise the count threshold sends one
+pane message, and the first non-dry-run job reap at or after the age threshold
+does the same. A regular `st fleet tend` pass counts as a reap. With a pass every
+12 minutes, delivery can run up to 12 minutes past the threshold (up to 42
+minutes total at the default), assuming successful passes and an available
+pane. Run the reaper regularly on each host. Stopped recipients route
+to their supervisor. The existing remote stop relay remains in use across hosts.
+
+Job records remain immediate. Routine results, lead stops and dropped starts
+share a recipient queue. The first section, “Needs a decision”, includes change
+requests and blocked or failed jobs. A passed deadline or a known empty due
+date does not make a notice urgent.
+
+Lead stops always wait without a tracker lookup, and repeated stops by the
+same lead on the same item count once toward the threshold and appear on one
+line with the count and latest stop time.
+
+For results and dropped starts, P0, deadlines in the next two hours,
+unreadable priority or deadline, missing
+records, unproven authorship, review caps and first alerts bypass the wait.
+A blocked job, failed job or lost start on P1 also bypasses it unless a live or
+queued job covers the same target. Governance events and human questions retain
+their usual path.
+If a queue insert fails, the usual immediate path can deliver a notice twice
+because suppressing it could lose the notice.
+
+Inspect `notice-bundles.sqlite3` under the state root with
+`SELECT * FROM counters` for cumulative recipient and kind counts. A mixed
+wake counts once per represented kind. Count distinct sent pane batches in
+`notices` for a combined total. Compare result IDs against the job ledger.
+A delivery interrupted after claim stays `UNKNOWN`. After two minutes, subsequent
+bundles for that recipient list the count, attempt time and items until one
+is confirmed, without resending the entries. Check its destination and
+attempt time against the pane transcript before intervening. A confirmed
+non-send remains pending. The reaper warns once after twice the age threshold.
+Remove the table to disable batching and reap to flush remaining notices.

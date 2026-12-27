@@ -145,7 +145,8 @@ def test_task_start_after_base_or_pr_change(live, monkeypatch, capsys, queued, m
         assert rec.get("read_only", False) is (mode == "read-only")
         assert not rec.get("pr") and not rec.get("preflight_overrides")
         if state == "unknown-ci":
-            assert "base CI UNKNOWN" in err
+            # A read-only job has no change to show green: base CI is not read.
+            assert ("base CI UNKNOWN" in err) is (mode != "read-only")
     else:
         assert not jobs
         assert {"red": "main is red", "merged": "already merged",
@@ -673,6 +674,33 @@ def test_a_read_only_report_publishes_nothing_and_leaves_the_item_alone(live, mo
     assert ("local commits" in done["result"]["summary"]) is wrote
     assert git("-C", ws, "rev-parse", "HEAD").stdout.strip() == head   # no snapshot commit
     assert not {"publication", "branch_checkpoint"} & set(done) and done.get("pr") is None
+
+
+def test_codex_read_only_report_uses_the_delivered_file(live, monkeypatch):
+    import hashlib
+    from pathlib import Path
+    from shantytown.protocols import SubmissionObserved
+    root, panes, typed = live
+    _no_publication(monkeypatch)
+
+    def send(session, text):
+        typed.append(text)
+        return SubmissionObserved(session, hashlib.sha256(text.encode()).hexdigest())
+
+    monkeypatch.setattr(panes, "capture", lambda *a, **kw: "› ")
+    monkeypatch.setattr(panes, "send", send)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--harness", "codex",
+               "--item", "it-1", "--no-pr", "--read-only", "--summary", BRIEF) == cli.OK
+    rec, = eph.live(root)
+    _enter(monkeypatch, panes, rec)
+    command, = [line.strip() for line in typed[0].splitlines()
+                if line.strip().startswith("st agent spawn --report ")]
+    assert "--summary " not in command
+    path = Path(command.split("--summary-file ")[1])
+    path.write_text("Findings with `quotes`\nand a second line")
+    args = command.replace("<done|blocked|failed>", "done").split()[3:]
+    assert _st(root, *args) in (cli.OK, cli.CANNOT_TELL)
+    assert eph.read(root, rec["name"])["result"]["summary"].startswith(path.read_text())
 
 
 def test_an_ordinary_report_still_reaches_publication(live, monkeypatch):

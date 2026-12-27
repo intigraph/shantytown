@@ -53,6 +53,7 @@ from __future__ import annotations
 
 from . import publication_providers as providers
 from .operator_policy import QUIPU_REPO, normalize_label
+from .notice_bundle import Policy as NoticeBundle, parse as parse_notice_bundle
 from .admin_wake_budget import Policy as AdminWakeBudget, parse as parse_admin_wake_budget
 
 import math
@@ -166,6 +167,7 @@ class Ephemeral:
     # also opens the issue label routes and a job could take a hold off a PR.
     # Unset keeps the old behaviour: the job posts with its own token.
     forge_review_token_ref: str | None = None
+    forge_hold_labels: dict = field(default_factory=dict, kw_only=True)
     max_agents: int = 2
     # True only when the file sets something in [ephemeral]. The defaults above
     # allow a spawn anywhere, so they cannot say whether a deployment runs a pool.
@@ -193,6 +195,7 @@ class Ephemeral:
     unattended: bool | None = None
     require_verified_identity: bool = False
     task_publish_first: bool = True
+    board_binding: bool = False
     publication_items: dict = field(default_factory=dict)
     # The pool drain recruiting task jobs from ranked ready work when a slot
     # frees (shantytown/recruit.py). Off by default: on by default it was a
@@ -283,12 +286,16 @@ class Ephemeral:
     # Claude Code's scratch folder of an ended job (shantytown/job_scratch.py):
     # off, list (report only) or remove.
     scratch_reap: str = "off"
+    scratch_parent: str = ""
+    scratch_jobs: int | str = 0
+    scratch_min_free_gb: int = 0
     # Added to an item when its task job ends with `part`, so that a merge does not
     # close it (shantytown/job_item_status.py). Empty = st changes no label.
     part_label: str = ""
     # CPUWeight on each job's pane scope (systemd default 100), so crew and desktop
     # sessions win when the host is busy. 0 = leave the scope alone.
     cpu_weight: int = 0
+    cpu_quota_percent: int = 0
     build_root: str = ""
     build_idle_minutes: int = 30
     build_stuck_minutes: int = 30
@@ -525,6 +532,7 @@ class Config:
     modes: dict[str, list[str]] = field(default_factory=lambda: dict(BUILTIN_MODES))
     hibernate: Hibernate = field(default_factory=Hibernate)
     triage_recipient_role: str = "administrator"
+    notice_bundle: NoticeBundle = field(default_factory=NoticeBundle)
     admin_wake_budget: AdminWakeBudget = field(default_factory=AdminWakeBudget)
     # [directives.<key>] — operator directives bound to a compliance check. A
     # directive declared without `check` reports UNCHECKED, never PASS.
@@ -796,7 +804,7 @@ def load_or_default(root) -> tuple[Config, str | None]:
 
 # --- parsing ----------------------------------------------------------------
 
-_TOP_KEYS = {"capture", "triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
+_TOP_KEYS = {"capture", "triage", "agents", "startup", "modes", "hibernate", "notice_bundle", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
              "roles", "precedence", "governor", "session_budget", "hostmem", "hostcpu", "hostio", "quiet_time", "halt",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "velocity", "memory",
@@ -812,7 +820,8 @@ _HOST_KEYS = {"name", "peers", "min_sync_version", "admission_owner",
 _HOST_PEER_KEYS = {"ssh", "root"}
 _DREAM_KEYS = {"lead_stop", "priority", "lanes", "class_label", "enabled", "interval_minutes", "min_headroom_pct", "domains", "sprint"}
 _SPRINT_KEYS = {"enabled", "provider", "window", "pct", "length_hours", "lanes", "administrator",
-                "weekly", "codex_pct", "claude_pct", "podcast_to"}
+                "weekly", "codex_pct", "claude_pct", "podcast_to", "drain_pct",
+                "keep", "retro", "priority_max", "retro_wait_minutes", "drain_notice_hours"}
 _CYCLE_ADVICE_KEYS = set(CycleAdvicePolicy.__dataclass_fields__)
 
 
@@ -1010,6 +1019,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   model_fallback_by_role=model_fallback_by_role,
                   hibernate=_hibernate(path, _table(path, data, "hibernate")),
                   triage_recipient_role=recipient,
+                  notice_bundle=parse_notice_bundle(path, _table(path, data, "notice_bundle")),
                   admin_wake_budget=_admin_wake_budget(path, _table(path, data, "admin_wake_budget")),
                   directives=_directives(path, _table(path, data, "directives")),
                   local_checks=_local_checks(path, data.get("doctor", {})),
@@ -1283,7 +1293,26 @@ def _dream_sprint(path: Path, tbl) -> "SprintPolicy":
         if type(value) not in (int, float) or not 0 < value <= 100:
             raise ConfigError(f"{path}: dream.sprint.{key} must be a number in (0, 100]")
         thresholds[key] = float(value)
-    return SprintPolicy(weekly=weekly, podcast_to=podcast.strip(), **thresholds,
+    drain = tbl.get("drain_pct", {})
+    if (not isinstance(drain, dict) or drain.keys() - {"codex", "claude"}
+            or any(type(v) not in (int, float) or not 0 < v <= 100 for v in drain.values())
+            or (drain and not weekly)):
+        raise ConfigError(f"{path}: dream.sprint.drain_pct needs weekly and harness percentages in (0, 100]")
+    for key in ("keep", "retro"):
+        names = tbl.get(key, [])
+        if (not isinstance(names, list) or any(not isinstance(n, str) or not n.strip()
+                or "/" in n or n != n.strip() for n in names)):
+            raise ConfigError(f"{path}: dream.sprint.{key} must be an array of names")
+        thresholds[key] = tuple(dict.fromkeys(names))
+    hours = tbl.get("drain_notice_hours", d.drain_notice_hours)
+    if type(hours) is not int or hours < 1:
+        raise ConfigError(f"{path}: dream.sprint.drain_notice_hours must be a positive integer")
+    maximum = tbl.get("priority_max", d.priority_max)
+    wait = tbl.get("retro_wait_minutes", d.retro_wait_minutes)
+    if type(maximum) is not int or maximum not in range(5) or type(wait) is not int or wait < 1:
+        raise ConfigError(f"{path}: dream.sprint needs priority_max 0..4 and positive retro_wait_minutes")
+    return SprintPolicy(drain_notice_hours=hours, drain_pct=drain, priority_max=maximum, retro_wait_minutes=wait,
+                        weekly=weekly, podcast_to=podcast.strip(), **thresholds,
                         enabled=enabled, provider=tbl.get("provider", d.provider).strip(),
                         window=tbl.get("window", d.window).strip(), pct=float(pct),
                         length_hours=length, lanes=tuple(x.strip() for x in lanes),
@@ -1906,7 +1935,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "publication_items", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool", "foreground_signal", "mini", "forge_by_repo", "forge_hold_labels", "publication_items", "board_binding", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "forge_review_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "max_context_k_override",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "review_only", "lane_release", "jobs", "limits", "repo_limits",
@@ -1914,7 +1943,8 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes", "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
                    "disk_floor_gb", "disk_path", "tool_cache_margin_gb", "test_workers",
-                   "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap", "part_label", "cpu_weight", "build_root", "build_idle_minutes",
+                   "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap",
+                   "scratch_parent", "scratch_jobs", "scratch_min_free_gb", "part_label", "cpu_weight", "cpu_quota_percent", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "legacy_job_wakes", "paused_agents", "spawn_roles", "ssh_gates"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
@@ -1953,6 +1983,9 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     if type(publish_first) is not bool:
         raise ConfigError(f'{path}: ephemeral.task_publish_first must be true or false')
     values['task_publish_first'] = publish_first
+    if type(tbl.get('board_binding', False)) is not bool:
+        raise ConfigError(f'{path}: ephemeral.board_binding must be true or false')
+    values['board_binding'] = tbl.get('board_binding', False)
     if 'publication_items' in tbl:
         from . import publication_binding
         try:
@@ -1993,6 +2026,19 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             or kind not in providers.SUPPORTED for repo, kind in forges.items())):
         raise ConfigError(f"{path}: ephemeral.forge_by_repo requires owner/name = github or forgejo")
     values['forge_by_repo'] = dict(forges)
+    holds = tbl.get('forge_hold_labels', {})
+    if not isinstance(holds, dict):
+        raise ConfigError(f"{path}: ephemeral.forge_hold_labels must be a repository table")
+    for repo, labels in holds.items():
+        if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+                or any(part in (".", "..") for part in repo.split("/"))
+                or not isinstance(labels, list) or len(labels) not in (1, 2) or labels[0] != "hold"
+                or not isinstance(labels[-1], str) or not labels[-1].strip()
+                or labels[-1] != labels[-1].strip() or not labels[-1].isprintable()
+                or len(labels) == 2 and labels[1].casefold() == "hold"):
+            raise ConfigError(f"{path}: ephemeral.forge_hold_labels requires owner/name "
+                              "and an array of hold and optionally one other label")
+    values['forge_hold_labels'] = {repo: tuple(labels) for repo, labels in holds.items()}
     values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
     review_ref = tbl.get('forge_review_token_ref')
@@ -2013,13 +2059,13 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         values['forge_review_token_ref'] = review_ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "queue_age_limit_hours",
-                "priority_slots", "stranded_grace_minutes", "disk_floor_gb", "tool_cache_margin_gb",
-                "test_workers", "cpu_weight", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
+                "priority_slots", "stranded_grace_minutes", "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb",
+                "test_workers", "cpu_weight", "cpu_quota_percent", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
                              "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
-                             "disk_floor_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight",
+                             "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb", "test_workers", "cpu_weight", "cpu_quota_percent",
                              "lifetime_minutes",
                              "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:
@@ -2030,6 +2076,14 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f"{path}: ephemeral.priority_slots must be below max_agents "
                           f"({values['max_agents']}), or ordinary work never runs; "
                           f"got {values['priority_slots']}")
+    parent = tbl.get("scratch_parent", "")
+    if not isinstance(parent, str):
+        raise ConfigError(f"{path}: ephemeral.scratch_parent must be a string")
+    values["scratch_parent"] = parent
+    jobs = tbl.get("scratch_jobs", 0)
+    if jobs not in ("", "all") and (type(jobs) is not int or jobs < 0):
+        raise ConfigError(f"{path}: ephemeral.scratch_jobs must be empty, all or a nonnegative integer")
+    values["scratch_jobs"] = jobs or 0
     values["scratch_reap"] = tbl.get("scratch_reap", Ephemeral.scratch_reap)
     if values["scratch_reap"] not in ("off", "list", "remove"):
         raise ConfigError(f"{path}: ephemeral.scratch_reap must be off, list or remove, "

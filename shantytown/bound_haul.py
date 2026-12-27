@@ -153,6 +153,7 @@ def prepare(rec):
 
 
 def instructions(rec):
+    from .ephemeral import report_args
     group = rec["bound_haul"]
     text = brief(rec)
     if path := group.get("file"):
@@ -161,18 +162,22 @@ def instructions(rec):
                 + "\n".join(f"{m['position']}. {m['id']} {m['title']}"
                             + (f"\n{_notice(m)}" if _notice(m) else "") for m in group["members"])
                 + "\nPlan: " + json.dumps(group["plan"]))
-    return """
+    return f"""
 This is one bound haul. Work in order in this session and worktree, with ONE pull request.
+Run each st agent spawn --report or st haul handoff command alone in its own call, with no ;, &&, pipe or wrapper.
 Before working each member run st agent spawn --report --member ID --begin-member
+If you cannot begin the first member, run st haul handoff --reason blocked with
+--note ID "nothing started" "what is left" for every member. No push is needed.
 Finish it, make at least one commit per completed member, test, then record its result:
-st agent spawn --report --member ID --verdict done|blocked|failed --summary 'before -> after'
+st agent spawn --report --member ID --verdict done|blocked|failed {report_args(rec, "before -> after")}
+Use the format 'before -> after' for each member summary.
 Follow the boundary instruction. A yield ends the job inside that report and opens the
 pull request for the finished members, so test first and give each member a conventional
 type(scope): summary commit. If told to hand off, commit,
 test and publish first, then use st haul handoff --reason context|oversize|blocked|failing
 with --note ID "what was done" "what is left" for each unfinished member. The handoff opens
 the pull request for the finished members, and each note goes to the next job for its member. Skip dependents of failures. Never close members or open separate PRs.
-After all eligible members, publish the combined work and report once without --member.
+After all eligible members, publish the combined work and submit one accepted report without --member.
 """ + text + "\n"
 
 
@@ -248,9 +253,17 @@ def save(root, rec):
         eph.write(root, current)
 
 
-def result(rec, member, create, comment):
+def result(root, rec, member, create, comment):
     body = f"{rec['name']} {member['outcome']}: {member['summary']}"
-    evidence = create(dict(rec, item=member["id"]), body)
+    from .config import load_or_default
+    settings, _ = load_or_default(root)
+    target = dict(rec, item=member["id"])
+    if settings.ephemeral.board_binding:
+        target["binding_member"] = True
+    evidence = create(target, body)
+    if settings.ephemeral.board_binding:
+        # A final publication can come much later than the first member report.
+        member["result_child"] = evidence
     comment(member["id"], f"{body} (evidence {evidence})")
 
 
@@ -319,6 +332,12 @@ def handoff(root, name, tracker, reason, notes):
         if missing := unfinished - checkpoint.keys():
             raise eph.Refused("missing --note ID DONE LEFT for " + ", ".join(sorted(missing)))
         if reason == "blocked":
+            # Before the first begin there is no member work to publish or mark blocked.
+            if all("base" not in m and "outcome" not in m for m in group["members"]):
+                group.update(handoff=reason, checkpoint=checkpoint)
+                save(root, rec)
+                return "haul handoff (blocked), nothing started" + "".join(
+                    f"\n{k}: {v}" for k, v in checkpoint.items())
             for member in group["members"]:
                 if "outcome" in member:
                     continue
@@ -422,7 +441,7 @@ def record(root, name, tracker, create, comment, key, begin, verdict, summary, c
                 if reason == "yield" and member["outcome"] == "done":
                     continue
                 try:
-                    result(rec, member, create, comment)
+                    result(root, rec, member, create, comment)
                     member["reported"] = True
                 except Exception as error:
                     errors.append(f"{member['id']} result UNKNOWN ({error})")
@@ -515,7 +534,7 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
                 row.update(outcome="blocked", summary=row["summary"] + " — " + location)
             if not row.get("reported"):
                 try:
-                    result(rec, row, create, comment)
+                    result(root, rec, row, create, comment)
                     row["reported"] = True
                 except Exception as error:
                     row["report_error"] = str(error)
@@ -556,7 +575,7 @@ def finish(root, rec, tracker, create, comment, verdict, cause, now):
             if (tokens := measure(root, rec)) is not None:
                 row["context_after"] = tokens
             try:
-                result(rec, row, create, comment)
+                result(root, rec, row, create, comment)
             except Exception as error:
                 problems.append(f"{key} result UNKNOWN ({error})")
         if url and row.get("outcome") == "done":

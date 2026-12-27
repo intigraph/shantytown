@@ -369,7 +369,7 @@ def pull_request_records(proof, address: str, job: str | None = None, *,
 
 
 @declared_read_operation("closed-statuses")
-def closed_statuses(proof, identifiers, *, timeout: int = 30) -> dict[str, bool | None]:
+def closed_statuses(proof, identifiers, *, timeout: int = 30, batch_size=25) -> dict[str, bool | None]:
     """Bounded candidate-only conditions; never a pre-mutation freshness check.
 
     Each target retains the single-reader's exact identity, shadow and status
@@ -378,8 +378,8 @@ def closed_statuses(proof, identifiers, *, timeout: int = 30) -> dict[str, bool 
     targets = list(dict.fromkeys(identifiers))
     verdicts = dict.fromkeys(targets)
     graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
-    for offset in range(0, len(targets), 25):
-        batch = targets[offset:offset + 25]
+    for offset in range(0, len(targets), batch_size):
+        batch = targets[offset:offset + batch_size]
         try:
             branches = []
             for identifier in batch:
@@ -1763,6 +1763,44 @@ def _external_state_ready(value, now: str, *, edges=(), identifier=None) -> bool
         return True
     except (TypeError, ValueError, OverflowError, RecursionError):
         return False
+
+
+@declared_read_operation("unlock-ledgers")
+def unlocks_idle(proof, *, timeout: int) -> bool:
+    """Skip producer work only with complete, already settled gate ledgers.
+
+    Even after ACK, Seeds reconciliation hydrates every historical gate item.
+    External conditions can change independently, so leave them to Seeds.
+    """
+    branches = [
+        f"{{ GRAPH {_iri(graph)} {{ ?s <{SEEDS}ontology/{predicate}> ?{value} }} }}"
+        for graph in (proof.graph, proof.graph + "#seeds-ephemeral")
+        for predicate, value in (("externalBlockerState", "ledger"), ("externalBlockedOn", "edge"))
+    ]
+    query = "SELECT ?s ?ledger ?edge WHERE { " + " UNION ".join(branches) + " } LIMIT 1000"
+    rows = _query(proof, query, timeout)["rows"]
+    if len(rows) >= 1000:
+        return False
+    seen = set()
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for row in rows:
+        subject = row.get("s")
+        if (not isinstance(subject, str) or not subject.startswith(SEEDS + "item/")
+                or subject in seen or row.get("edge") is not None):
+            return False
+        seen.add(subject)
+        identifier = unquote(subject.removeprefix(SEEDS + "item/"))
+        if not _external_state_ready(row.get("ledger"), now, identifier=identifier):
+            return False
+        ledger = json.loads(row["ledger"])
+        if not ledger.get("gates") or any(not event.get("receipt") for event in ledger["events"]):
+            return False
+        # A previous unlock receipt cannot settle a later lapse on a reopened item.
+        settled = {event["ready_generation"] for event in ledger["events"]}
+        if any(not gate.get("lapse_generation") or gate["lapse_generation"] not in settled
+               for gate in ledger["gates"]):
+            return False
+    return True
 
 
 def readiness_evidence():

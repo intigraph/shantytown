@@ -3037,7 +3037,7 @@ def _two_queued(store, monkeypatch, bad_item="it-bad"):
     return root, panes, launched
 
 
-def test_one_crashing_ticket_fails_and_the_drain_launches_the_next(store, monkeypatch, capsys):
+def test_a_twice_crashing_ticket_fails_and_the_next_drain_launches_the_other(store, monkeypatch, capsys):
     root, panes, launched = _two_queued(store, monkeypatch)
 
     real = cli._spawn_item_context
@@ -3048,9 +3048,13 @@ def test_one_crashing_ticket_fails_and_the_drain_launches_the_next(store, monkey
             raise FileNotFoundError("/nonexistent/checkout")
         return real(a, item)
     monkeypatch.setattr(cli, "_spawn_item_context", crash)
+    (bad,) = [t for t in eph.tickets(root) if t["item"] == "it-bad"]
+    eph._put(root, dict(bad, recoveries=1))        # it crashed once already
     assert _st(root, "--drain") != cli.OK          # the crash is reported, not raised
     err = capsys.readouterr().err
     assert "launch crashed: FileNotFoundError" in err
+    assert eph.live(root) == []                    # a process that crashed takes no other ticket
+    assert _st(root, "--drain") == cli.OK
     assert [r["item"] for r in eph.live(root)] == ["it-good"]
     assert eph.tickets(root) == []
     assert _st(root, "--list") == cli.OK
@@ -3851,12 +3855,15 @@ def test_despite_live_rides_a_queued_ticket_into_the_drain(store, monkeypatch, c
                for r in eph.live(root))
 
 
-@pytest.mark.parametrize("job", ["review", "triage"])
-def test_despite_live_is_for_task_jobs_only(store, capsys, job):
+def test_despite_live_is_for_task_and_review_jobs_only(store, capsys):
     root, _panes, _launched = store
-    assert _st(root, "--ephemeral", "--job", job, "--item", "it-1", "--harness", "claude",
+    assert _st(root, "--ephemeral", "--job", "triage", "--item", "it-1", "--harness", "claude",
                "--despite-live", "why", "-n") == cli.REFUSED
-    assert "task jobs only" in capsys.readouterr().err
+    assert "task and review jobs only" in capsys.readouterr().err
+    # A review takes it as a deliberate second opinion of a head already reviewed.
+    assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "claude",
+               "--despite-live", "why", "-n") == cli.REFUSED
+    assert "jobs only" not in capsys.readouterr().err
 
 
 def test_a_refused_retry_leaves_the_original_running(store, monkeypatch, capsys):
@@ -3944,9 +3951,9 @@ def test_merge_and_review_holders_name_live_jobs_and_tickets_per_pr_and_head(tmp
     assert eph.merge_holders(tmp_path, "o/n", 8, ticket="q-00000000000a") == []
     assert eph.merge_holders(tmp_path, "o/other", 7) == []
     _merge_ticket(tmp_path, "q-00000000000b", job="review", item="it-9", pr=9, head="h1")
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == ["q-00000000000b (queued ticket)"]
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h2") == []   # new head: new review
-    assert eph.review_holders(tmp_path, "it-8", "o/n", 9, "h1") == []
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1") == ["q-00000000000b (queued ticket)"]
+    assert eph.review_holders(tmp_path, "o/n", 9, "h2") == []   # new head: new review
+    assert eph.review_holders(tmp_path, "o/other", 9, "h1") == []
 
 
 def test_guarded_merge_of_an_already_queued_pr_reports_enqueued_and_never_merges(store, capsys):
@@ -4185,8 +4192,12 @@ def test_account_capacity_queues_and_release_starts_priority_once(store, monkeyp
     assert not launched
     assert [t['item'] for t in eph.tickets(root)] == ['it-b', 'it-a', 'it-c']
     assert kicks == [root]
+    # The ticket says what it waits for, or a stop takes it for one about to start.
+    waiting = eph.tickets(root)[0]['account_wait']
+    assert waiting['why'] == 'account cap codex 4/4'
     # A capacity wait during a drain preserves the ticket and terminates the pass.
     assert _st(root, '--drain') == cli.OK
+    assert eph.tickets(root)[0]['account_wait']['at'] > waiting['at']
     assert len(eph.tickets(root)) == 3 and not eph.dropped(root, NOW)
     full[0] = False
     monkeypatch.setattr(eph, 'kick_drain', lambda r: _st(r, '--drain'))
@@ -4347,41 +4358,33 @@ def test_a_headless_review_matches_the_review_its_launch_pinned(tmp_path):
     # exactly, None != h1, so the queued ticket launched a second review of h1.
     live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head="h1",
                 head_pin="pinned from the open PR at launch", state=eph.LIVE)
-    _merge_ticket(tmp_path, "q-00000000000b", job="review", item="it-9", pr=9, head=None)
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, ticket="q-00000000000b",
-                              current_head="h1") == [f"{live['name']} (live)"]
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == [
+    ticket = _merge_ticket(tmp_path, "q-00000000000b", job="review", item="it-9", pr=9,
+                           head=None, seen_head="h1")
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1", ticket=ticket) == [f"{live['name']} (live)"]
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1") == [
         f"{live['name']} (live)", "q-00000000000b (queued ticket)"]
-    # An explicit new head is still a new review of a pinned one.
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h2") == ["q-00000000000b (queued ticket)"]
+    assert eph.review_holders(tmp_path, "o/n", 9, "h2") == []
 
 
 def test_a_headless_review_is_not_blocked_by_a_review_of_an_older_head(tmp_path):
-    # The PR moved from h1 to h2 while a review of h1 still ran. A headless
-    # request reviews h2, so the h1 review must not block it.
     live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head="h1",
                 head_pin="pinned from the open PR at launch", state=eph.LIVE)
     _merge_ticket(tmp_path, "q-00000000000c", job="review", item="it-9", pr=9, head="h1")
-    assert eph.pinned_review_heads(tmp_path, "it-9", "o/n", 9) == {"h1"}
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h2") == []
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h1") == [
+    assert eph.review_holders(tmp_path, "o/n", 9, "h2") == []
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1") == [
         f"{live['name']} (live)", "q-00000000000c (queued ticket)"]
-    # The PR's head unread: no pinned review can be proved current, so none blocks.
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None) == []
-    _merge_ticket(tmp_path, "q-00000000000d", job="review", item="it-9", pr=9, head=None)
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None, current_head="h2") == [
-        "q-00000000000d (queued ticket)"]
+    assert eph.review_holders(tmp_path, "o/n", 9, None) == []
+    _merge_ticket(tmp_path, "q-00000000000d", job="review", item="it-9", pr=9,
+                  head=None, seen_head="h2")
+    assert eph.review_holders(tmp_path, "o/n", 9, "h2") == ["q-00000000000d (queued ticket)"]
 
 
 def test_an_explicit_head_is_not_blocked_by_a_live_review_whose_pin_failed(tmp_path):
-    # A live review with no head pinned may be reviewing any head, so it does
-    # not prove that this explicit head is covered. A queued headless ticket
-    # does: it has not launched, and it reviews the PR's head when it does.
-    live = _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head=None, state=eph.LIVE)
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == []
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, None) == [f"{live['name']} (live)"]
+    _rec(tmp_path, job="review", item="it-9", repo="o/n", pr=9, head=None, state=eph.LIVE)
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1") == []
+    assert eph.review_holders(tmp_path, "o/n", 9, None) == []
     _merge_ticket(tmp_path, "q-00000000000e", job="review", item="it-9", pr=9, head=None)
-    assert eph.review_holders(tmp_path, "it-9", "o/n", 9, "h1") == ["q-00000000000e (queued ticket)"]
+    assert eph.review_holders(tmp_path, "o/n", 9, "h1") == []
 
 
 @pytest.mark.parametrize("now, blocked", [("h2", False), ("h1", True)])
@@ -6807,8 +6810,14 @@ def test_context_budget_only_overridden_claude(store, monkeypatch, capsys):
 @pytest.mark.parametrize("name", ["claude", "codex"])
 def test_context_budget_default_command_is_unchanged(store, monkeypatch, name):
     """Only a raised Claude budget may change the command a job starts with."""
+    import shlex
     from shantytown.harness import ClaudeHarness, CodexHarness
     root, _, launched = store
+    if name == "codex":
+        worker = root / "settings/codex/worker/packages/standalone/current/codex"
+        worker.parent.mkdir(parents=True, exist_ok=True)
+        worker.write_text("#!/bin/sh\necho 'codex-cli 0.177.3'\n")
+        worker.chmod(0o755)
     assert _task(root, "it-1", "--harness", name) == cli.OK
     monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
     job, = eph.live(root)
@@ -6826,6 +6835,7 @@ def test_context_budget_default_command_is_unchanged(store, monkeypatch, name):
     assert line(max_context_k_overridden=False, pool_max_context_k=300) == before
     raised = line(max_context_k_overridden=True, max_context_k=800, autocompact_k=900)
     if name == "codex":
+        assert str(worker.resolve()) in shlex.split(before)
         assert raised == before
     else:
         assert raised != before
@@ -7456,7 +7466,10 @@ def test_bound_haul_member_results(bound_store, monkeypatch, capsys):
 def test_bound_haul_queue_uses_first_member(bound_store, monkeypatch):
     root, _, launched, sd = bound_store
     assert _st(root, "--pool", "pause") == cli.OK
-    assert _bound_spawn(root, "--priority", "4") == cli.OK
+    assert _bound_spawn(root, "--priority", "4") == cli.REFUSED     # its first member is P0
+    assert not eph.tickets(root)
+    sd.calls.clear()
+    assert _bound_spawn(root) == cli.OK
     ticket, = eph.tickets(root)
     assert ticket["priority"] == 0 and ticket["max_context_k"] == 258
     assert eph.task_holders(root, "it-a") and eph.task_holders(root, "it-b")
@@ -7565,6 +7578,70 @@ def running_haul(bound_store, monkeypatch):
 
 def _handoff(root, reason, *notes):
     return cli.main(["--root", str(root), "haul", "handoff", "--reason", reason, *notes])
+
+
+def test_bound_haul_standalone(running_haul):
+    from shantytown import bound_haul
+    _, rec, _ = running_haul
+    instructions = bound_haul.instructions(rec)
+    for text in (instructions, eph._REPORT_RULE):
+        assert "alone in its own call" in text
+        assert "no ;, &&, pipe or wrapper" in text
+    assert "st haul handoff --reason blocked" in instructions
+
+
+@pytest.mark.parametrize("operation", ["member", "report", "handoff"])
+def test_report_read_only(running_haul, monkeypatch, capsys, operation):
+    import errno
+    root, rec, tracker = running_haul
+    capsys.readouterr()
+    if operation == "report":
+        for member in rec["bound_haul"]["members"]:
+            member.update(outcome="blocked", reported=True)
+        with eph.lock(root):
+            eph.write(root, rec)
+    calls = tracker.calls.copy()
+
+    def readonly(filename, directory):
+        raise OSError(errno.EROFS, "Read-only file system", filename)
+
+    monkeypatch.setattr(eph, "_create_lock", readonly)
+    if operation == "member":
+        code = _st(root, "--report", "--member", "it-a", "--begin-member")
+    elif operation == "handoff":
+        code = _handoff(root, "blocked", "--note", "it-a", "none", "all",
+                        "--note", "it-b", "none", "all")
+    else:
+        code = _st(root, "--report", "--verdict", "blocked", "--summary", "stop")
+    assert code == cli.REFUSED
+    line, = capsys.readouterr().err.splitlines()
+    assert "Nothing was saved" in line
+    if operation == "handoff":
+        assert "must stand alone" in line and "run the same command again by itself" in line
+    else:
+        assert "EROFS" in line and "ONE plain command" in line
+    assert tracker.calls == calls
+    assert not eph.read(root, rec["name"]).get("result")
+
+
+@pytest.mark.parametrize("begun", [False, True])
+def test_bound_haul_nothing_started(running_haul, capsys, begun):
+    root, rec, tracker = running_haul
+    notes = ("--note", "it-a", "none", "retry", "--note", "it-b", "none", "retry")
+    if begun:
+        assert _st(root, "--report", "--member", "it-a", "--begin-member") == cli.OK
+        assert _handoff(root, "blocked", *notes) == cli.REFUSED
+        assert "may run" in capsys.readouterr().err
+        assert not eph.read(root, rec["name"]).get("result")
+        return
+    assert _handoff(root, "blocked", *notes[:4]) == cli.REFUSED
+    assert _handoff(root, "blocked", *notes) == cli.OK
+    assert _handoff(root, "blocked", *notes) == cli.REFUSED
+    result = eph.read(root, rec["name"])["result"]
+    assert result["verdict"] == "blocked" and "nothing started" in result["summary"]
+    assert [c[6] for c in tracker.calls if c[0] == "finish"] == ["blocked"]
+    assert not any(c[0] == "update" for c in tracker.calls)
+    assert tracker.actuals["members"] == [dict(id=k, outcome="not-started") for k in ("it-a", "it-b")]
 
 
 def test_bound_haul_checkpoint(running_haul, monkeypatch, capsys):
@@ -8875,6 +8952,44 @@ def test_protected_report_retry_stops_at_mailbox_submission(tmp_path, monkeypatc
     assert capsys.readouterr().err.strip() == "refused: protected job report unproved (OSError)"
 
 
+def test_review_scope_reports_all_bad_lines_and_verdict_errors():
+    from shantytown import review_scope as scope
+    summary = f"APPROVE\n{scope.IN}\nCI unknown\n1. Missing bar\n{scope.OUT}\n2. Empty |\n3) Wrong | reason"
+    with pytest.raises(ValueError) as error:
+        scope.validate("request-changes", summary)
+    message = str(error.value)
+    assert message.index("CI unknown") < message.index("1. Missing bar") < message.index("2. Empty")
+    assert "3) Wrong" in message and "scope reason" in message
+    assert "disagrees" in message and "needs an in-scope finding" in message
+
+
+def test_review_scope_limits_and_masks_bad_line():
+    from shantytown import review_scope as scope
+    line = "token=hidden-value " + "x" * 150
+    with pytest.raises(ValueError) as error:
+        scope.groups(f"APPROVE\n{scope.IN}\n{line}\n{scope.OUT}")
+    message = str(error.value)
+    assert "hidden-value" not in message and "[REDACTED]" in message
+    assert "x" * 90 in message and "x" * 120 not in message
+    assert len(message.splitlines()) == 1
+
+
+def test_review_scope_notes_alone_cannot_request_changes():
+    from shantytown import review_scope as scope
+    summary = f"REQUEST CHANGES\n{scope.IN}\n{scope.OUT}\nCI unknown"
+    with pytest.raises(ValueError, match="needs an in-scope finding"):
+        scope.validate("request-changes", summary)
+
+
+@pytest.mark.parametrize("sections", [
+    ["OUT", "IN"], ["IN", "IN", "OUT"], ["IN", "OUT", "OUT"], ["IN"], ["OUT"],
+])
+def test_review_scope_requires_both_sections_once_in_order(sections):
+    from shantytown import review_scope as scope
+    with pytest.raises(ValueError):
+        scope.validate("approve", "\n".join(["APPROVE", *(getattr(scope, name) for name in sections)]))
+
+
 @pytest.mark.parametrize("answer", [True, False, None, 1, OSError()])
 def test_result_delivery_survives_restart_and_repeated_ending(tmp_path, answer, capsys):
     from shantytown.stop_event import _drain
@@ -9130,3 +9245,224 @@ def test_report_parser_retry(tmp_path, capsys):
     with pytest.raises(SystemExit):
         _st(tmp_path, "--report", "--summary")
     assert capsys.readouterr().err.rstrip().endswith(cli._REPORT_RETRY)
+
+
+@pytest.mark.parametrize("failure", [None, "write", "provision"])
+def test_queued_codex_scratch(codex_store, monkeypatch, tmp_path, failure):
+    root, _, launched, _, _ = codex_store
+    disk = tmp_path / "disk"
+    disk.mkdir(mode=0o700)
+    config = root / "shantytown.toml"
+    config.write_text(config.read_text().replace(
+        "[ephemeral]", f'[ephemeral]\nscratch_parent = "{disk}"\nscratch_jobs = 1'))
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    assert _st(root, "--pool", "pause") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert len(eph.tickets(root)) == 1 and not launched
+    assert _st(root, "--pool", "resume") == cli.OK
+    seen = []
+    write = eph.write
+    sandbox = eph.write_codex_job_sandbox
+
+    def persist(root, rec, **kwargs):
+        if failure == "write" and rec.get("scratch_identity") and not seen:
+            seen.append(rec["scratch_tmpdir"])
+            raise OSError("ledger unavailable")
+        return write(root, rec, **kwargs)
+
+    def provision(rec, *args, **kwargs):
+        seen.append(eph.read(root, rec["name"])["scratch_tmpdir"])
+        if failure == "provision":
+            raise OSError("sandbox unavailable")
+        return sandbox(rec, *args, **kwargs)
+
+    monkeypatch.setattr(eph, "write", persist)
+    monkeypatch.setattr(eph, "write_codex_job_sandbox", provision)
+    _st(root, "--drain")
+    assert len(seen) == 1 and Path(seen[0]).parent == disk
+    if failure:
+        # The crashed start keeps its reservation, so the request is not lost.
+        # The next drain clears it, with its folder, before anything starts.
+        first = Path(seen[0])
+        (crashed,) = eph.live(root)
+        assert not launched and crashed["state"] == eph.LAUNCHING
+        assert set(disk.iterdir()) == ({first} if failure == "provision" else set())
+        failure = None
+        eph.write(root, dict(crashed, relaunch=dict(crashed["relaunch"], not_before=None)))
+        _st(root, "--drain")
+        assert not first.exists()
+        (again,) = eph.live(root)
+        assert launched and again["state"] == eph.LIVE and again["item"] == "it-1"
+        assert set(disk.iterdir()) == {Path(again["scratch_tmpdir"])}
+        return
+    (rec,) = eph.live(root)
+    assert launched and rec["state"] == eph.LIVE and rec["scratch_tmpdir"] == seen[0]
+    sandbox_file = Path(rec["codex_sandbox"])
+    assert f'shell_environment_policy.set.TMPDIR="{seen[0]}"' in json.loads(sandbox_file.read_text())["args"]
+    eph.codex_daemon_sandbox_args(rec["name"], sandbox_file.parent, rec)
+    sandbox_file.write_text(sandbox_file.read_text().replace(str(disk), "/other"))
+    with pytest.raises(eph.Refused):
+        eph.codex_daemon_sandbox_args(rec["name"], sandbox_file.parent, rec)
+
+
+@pytest.fixture
+def codex_report(store, monkeypatch):
+    root, panes, _ = store
+    rec = _rec(root, state=eph.LIVE, harness="codex", workspace=str(root), repo="o/n", read_only=True)
+    panes.verified_actor = rec["name"]
+    monkeypatch.setenv("SHANTY_AGENT", rec["name"])
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(eph, "detached_teardown", lambda *args: None)
+    eph.make_job_tmpdir(rec)
+    return root, rec, eph.report_file(rec)
+
+
+@pytest.mark.parametrize("stage", ["run", "lock", "result", "after"])
+@pytest.mark.parametrize("code", ["EROFS", "EACCES", "EPERM"])
+def test_report_readonly_ledger(codex_report, monkeypatch, capsys, stage, code):
+    import errno
+    root, rec, path = codex_report
+    path.write_text("done")
+    create, write = eph._create_lock, eph._write_record
+
+    def lock(filename, directory):
+        if stage == "run" and filename == f".run-{rec['name']}.lock":
+            raise OSError(getattr(errno, code), "denied")
+        if stage == "lock" and filename == eph._reporter_file(rec["name"]):
+            raise OSError(getattr(errno, code), "denied")
+        return create(filename, directory)
+
+    def store_result(root, target, data):
+        if not data.get("result") or stage != "result":
+            write(root, target, data)
+        if stage != "lock" and data.get("result"):
+            raise OSError(getattr(errno, code), "denied")
+
+    monkeypatch.setattr(eph, "_create_lock", lock)
+    monkeypatch.setattr(eph, "_write_record", store_result)
+    assert _st(root, "--report", "--verdict", "done", "--summary-file", str(path)) != cli.OK
+    err = capsys.readouterr().err
+    result = eph.read(root, rec["name"])["result"]
+    if stage == "after":
+        assert result["verdict"] == "done" and "Nothing was saved" not in err
+    else:
+        assert result is None and code in err
+        assert err.rstrip().endswith(
+            "Write the report to a file in your own folder and run ONE plain command: "
+            "st agent spawn --report --verdict V --summary-file FILE. Nothing was saved.")
+
+
+@pytest.mark.parametrize("code", ["EROFS", "EACCES", "EPERM"])
+@pytest.mark.parametrize("operation", ["review", "haul", "member", "begin"])
+def test_codex_first_lock_report(codex_report, monkeypatch, capsys, operation, code):
+    import errno
+    root, rec, path = codex_report
+    row = {"id": "it-a"}
+    if operation == "review":
+        rec.update(job="review", pr=1)
+        args = ["--verdict", "approve", "--head", "a" * 40]
+    else:
+        rec.update(bound_haul={"started": True, "members": [row]})
+        args = ["--member", "it-a"]
+        if operation == "begin":
+            args += ["--begin-member"]
+        elif operation == "member":
+            row.update(base="b" * 40)
+            args += ["--verdict", "done"]
+        else:
+            row.update(outcome="done", reported=True)
+            args = ["--verdict", "done"]
+    if operation != "begin":
+        args += ["--summary-file", str(path)]
+    eph.write(root, rec)
+
+    def deny(filename, directory):
+        assert filename == f".run-{rec['name']}.lock"
+        raise OSError(getattr(errno, code), "denied")
+
+    monkeypatch.setattr(eph, "_create_lock", deny)
+    assert _st(root, "--report", *args) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert code in err and "Nothing was saved" in err and "ONE plain command" in err
+    assert "st agent spawn --report " + " ".join(args) in err
+    assert eph.read(root, rec["name"]) == rec
+
+
+@pytest.mark.parametrize("state", ["stored", "unreadable", "ending", "member", "started", "unknown"])
+def test_codex_first_lock_no_replay(codex_report, monkeypatch, capsys, state):
+    import errno
+    root, rec, path = codex_report
+    row = {"id": "it-a", "base": "b" * 40}
+    rec.update(bound_haul={"started": True, "members": [row]})
+    if state == "stored":
+        rec.update(result={"verdict": "done"})
+    elif state == "ending":
+        rec["bound_haul"]["ending"] = True
+    elif state == "member":
+        row.update(outcome="done", reported=True)
+    elif state == "unknown":
+        row.update(outcome="done")
+    eph.write(root, rec)
+
+    def unreadable(*args):
+        raise PermissionError("unreadable")
+
+    def deny(filename, directory):
+        if state == "unreadable":
+            monkeypatch.setattr(eph, "read", unreadable)
+        raise OSError(errno.EROFS, "denied")
+
+    monkeypatch.setattr(eph, "_create_lock", deny)
+    args = ["--begin-member"] if state == "started" else ["--verdict", "done", "--summary-file", str(path)]
+    assert _st(root, "--report", "--member", "it-a", *args) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "EROFS" in err and "Nothing was saved" not in err
+    assert "again" not in err and "st agent spawn" not in err
+
+
+@pytest.mark.parametrize("state", ["active", "publication", "reviewed", "missing", "stored"])
+def test_codex_review_first_lock_no_replay(codex_report, monkeypatch, capsys, state):
+    import errno
+    root, rec, path = codex_report
+    rec.update(job="review", pr=1)
+    if state == "active":
+        monkeypatch.setattr(eph, "reporter", lambda *args: {"pid": None})
+    elif state == "publication":
+        rec["end_publication"] = {"state": "unknown"}
+    elif state == "reviewed":
+        # The verdict comment is out, the ending never started.
+        rec["reviewed_head"] = "a" * 40
+    elif state == "missing":
+        del rec["result"]
+    else:
+        rec["result"] = {"verdict": "approve"}
+    eph.write(root, rec)
+
+    def deny(filename, directory):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(eph, "_create_lock", deny)
+    assert _st(root, "--report", "--verdict", "approve", "--head", "a" * 40,
+               "--summary-file", str(path)) == cli.REFUSED
+    assert capsys.readouterr().err.strip() == "cannot lock report ledger (EACCES)"
+
+
+def test_codex_report_only_own_plain_file(codex_report):
+    root, rec, path = codex_report
+    secret = path.with_name("other")
+    secret.write_text("private")
+    args = ("--report", "--verdict", "done", "--summary-file")
+    assert _st(root, *args, str(secret)) == cli.REFUSED
+    path.symlink_to(secret)
+    assert _st(root, *args, str(path)) == cli.REFUSED
+    path.unlink()
+    path.hardlink_to(secret)
+    assert _st(root, *args, str(path)) == cli.REFUSED
+    path.unlink()
+    assert eph.read(root, rec["name"])["result"] is None
+    summary = "test `command`\nwith 'quotes'"
+    path.write_text(summary)
+    assert _st(root, *args, str(path)) in (cli.OK, cli.CANNOT_TELL)
+    assert eph.read(root, rec["name"])["result"]["summary"].split("\nend publication:")[0] == summary

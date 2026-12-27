@@ -317,10 +317,10 @@ action = "drain"
                               timeout=10, **kwargs)
 
     try:
-        tmux('new-session', '-d', '-s', 'fixture', 'bash --noprofile --norc -i', check=True)
-        tmux('send-keys', '-t', 'fixture', '-l',
-             'source ' + shlex.quote(str(launch_file)), check=True)
-        tmux('send-keys', '-t', 'fixture', 'Enter', check=True)
+        # Bash can flush queued keystrokes while initializing the terminal.
+        command = shlex.join(['bash', '--noprofile', '--norc', '-ic',
+                              'source ' + shlex.quote(str(launch_file))])
+        tmux('new-session', '-d', '-s', 'fixture', command, check=True)
         deadline = time.monotonic() + 10
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -501,10 +501,10 @@ def test_real_launch_chain_foregrounds_agent(tmp_path, monkeypatch, program, mod
             return subprocess.run(base + list(args), capture_output=True, text=True,
                                   timeout=10, **kwargs)
         try:
-            tmux('new-session', '-d', '-s', 'fixture', 'bash --noprofile --norc -i', check=True)
-            tmux('send-keys', '-t', 'fixture', '-l',
-                 'source ' + shlex.quote(str(launch_file)), check=True)
-            tmux('send-keys', '-t', 'fixture', 'Enter', check=True)
+            # Bash can flush queued keystrokes while initializing the terminal.
+            command = shlex.join(['bash', '--noprofile', '--norc', '-ic',
+                                  'source ' + shlex.quote(str(launch_file))])
+            tmux('new-session', '-d', '-s', 'fixture', command, check=True)
             deadline = time.monotonic() + 10
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)

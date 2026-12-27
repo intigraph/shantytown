@@ -942,8 +942,26 @@ def codex_standalone_binary(home: Path) -> Path:
     return managed
 
 
+def _codex_job_binary(root: Path) -> Path:
+    """Pin the worker release even if a standing launch rewrites the PATH shim."""
+    worker = Path(root).resolve() / "settings" / "codex" / "worker"
+    standalone = worker / "packages" / "standalone"
+    selected = standalone / "current" / "codex"
+    try:
+        binary = selected.resolve(strict=True)
+        if (binary.is_relative_to(standalone) and binary.is_file()
+                and os.access(binary, os.X_OK)):
+            return binary
+    except (OSError, RuntimeError):
+        pass
+    raise Unsupported(
+        f"Job requires an executable worker Codex at {selected} inside {standalone}. "
+        "Refusing to fall back to PATH."
+    )
+
+
 def require_codex_model_version(model: str | None, binary: Path | None,
-                                home: Path) -> None:
+                                home: Path, *, bound_job: bool = False) -> None:
     """Reject known incompatible model/package pairs before creating a pane.
 
     Role-local updaters can leave an infrequently used role behind the model
@@ -952,6 +970,8 @@ def require_codex_model_version(model: str | None, binary: Path | None,
     that every model is available to the authenticated account.
     """
     minimum = {"gpt-6.1-sol": (0, 160, 0)}.get(model)
+    if bound_job and model == "gpt-6.3-astra":
+        minimum = (0, 177, 3)
     if minimum is None:
         return
     floor = ".".join(map(str, minimum))
@@ -1232,10 +1252,16 @@ class CodexHarness:
                     '[env] in shantytown.toml.',
                     file=sys.stderr,
                 )
-        require_codex_model_version(
-            model, managed if remote_control else (
-                Path(local) if (local := shutil.which("codex")) else None), home,
-        )
+        executable = "codex"
+        if bound_job:
+            binary = _codex_job_binary(root)
+            executable = shlex.quote(str(binary))
+        elif remote_control:
+            binary = managed
+        else:
+            local = shutil.which("codex")
+            binary = Path(local) if local else None
+        require_codex_model_version(model, binary, home, bound_job=bound_job)
         if remote_control:
             current = managed.parent
             path_shim_setup = codex_path_shim_setup(managed)
@@ -1361,7 +1387,7 @@ class CodexHarness:
                 # roots, written by the spawner into this card's own daemon
                 # home. Every other card reads nothing here.
                 from .ephemeral import codex_daemon_sandbox_args
-                job_args = codex_daemon_sandbox_args(card.name, daemon_home)
+                job_args = codex_daemon_sandbox_args(card.name, daemon_home, job_record)
                 if job_args:
                     daemon_sandbox += " ".join(shlex.quote(x) for x in job_args) + " "
 
@@ -1448,7 +1474,7 @@ class CodexHarness:
             # StoreUnproven, the same no-network failure the profile fixes.
             from .ephemeral import codex_daemon_sandbox_args
             from .codex_daemon import runtime_home
-            job_args = codex_daemon_sandbox_args(card.name, runtime_home(card.name))
+            job_args = codex_daemon_sandbox_args(card.name, runtime_home(card.name), job_record)
             if job_args:
                 flags += " " + " ".join(shlex.quote(x) for x in job_args)
         # HONOUR THE CARD'S MODEL AT LAUNCH (GitHub #17/#9), same as claude.
@@ -1464,7 +1490,7 @@ class CodexHarness:
         # the role set OPAQUELY (GitHub #37). None of that is Claude Code's; it
         # is how a shantytown agent knows who it is, whatever program it runs.
         launch = (
-            f"{daemon_start}exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{identity_env}{codex_mod().HOME_VAR}={home} codex {flags}"
+            f"{daemon_start}exec env -u SHANTY_MODEL -u QUIPU_AGENT_CLASS {credential_options}{identity_env}{codex_mod().HOME_VAR}={shlex.quote(str(home))} {executable} {flags}"
         )
         # NO SECRET REACHES THE SESSION ENVIRONMENT (aegis-6qau3t). This used to
         # read `set -a; . <root>/provision/secrets.env; set +a;` so that codex

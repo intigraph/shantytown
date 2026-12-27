@@ -1,0 +1,375 @@
+"""Durable recipient queues shared by prompt hooks, job endings and the reaper."""
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+import json
+import re
+import sys
+import time
+import uuid
+
+
+@dataclass(frozen=True)
+class Policy:
+    agents: tuple[str, ...] = ()
+    minutes: int = 30
+    count: int = 10
+
+
+def parse(path, table):
+    from .config import ConfigError
+    agents = table.get("agents", [])
+    minutes, count = table.get("minutes", 30), table.get("count", 10)
+    if (set(table) - {"agents", "minutes", "count"}
+            or not isinstance(agents, list)
+            or any(not isinstance(a, str) or not re.fullmatch("[a-z][a-z0-9_-]{0,63}", a)
+                   for a in agents)
+            or any(type(n) is not int or n <= 0 for n in (minutes, count))):
+        raise ConfigError(f"{path}: notice_bundle expects agents and positive integer minutes and count")
+    return Policy(tuple(agents), minutes, count)
+
+
+TRACKER_TIMEOUT = 5
+
+
+def read_item(root, item):
+    from contextvars import copy_context
+    from queue import Queue
+    from threading import Thread
+    from types import SimpleNamespace
+    from .cli import _raw_tracker
+    from .br import BrTracker, show
+    from .files import FilesTracker
+    from .work_item import opaque_id
+
+    opaque_id(item)
+    # Store verification and multi-store lookups can take several subprocesses.
+    # Bound the hook's total wait even when an individual read hangs.
+    answer = Queue()
+
+    def lookup():
+        try:
+            tracker = _raw_tracker(SimpleNamespace(root=root, backend=None))
+            if isinstance(tracker, BrTracker):
+                tracker.timeout = min(tracker.timeout, TRACKER_TIMEOUT)
+                answer.put(show(tracker, item))
+            elif isinstance(tracker, FilesTracker):
+                answer.put(json.loads(tracker._path(item).read_text()))
+            else:
+                answer.put(None)
+        except (Exception, SystemExit):
+            answer.put(None)
+
+    Thread(target=copy_context().run, args=(lookup,), daemon=True).start()
+    return answer.get(timeout=TRACKER_TIMEOUT)
+
+
+def routine(root, item, now, *, record=None, recorded=True, lost=False):
+    """Read raw fields because display defaults can hide an unknown priority."""
+    try:
+        row = read_item(root, item)
+        if not row:
+            return False
+        priority = row["priority"]
+        if row["id"] != item or type(priority) is not int or not 1 <= priority <= 4:
+            return False
+        # An explicit empty field is a known absence. A missing field is unreadable.
+        if row["due_at"] not in (None, ""):
+            due = datetime.fromisoformat(row["due_at"])
+            if due.tzinfo is None or now <= due.timestamp() <= now + 7200:
+                return False
+        if record is not None:
+            from .job_evidence import authorship_failure, requires_alert_evidence
+            if (not recorded or authorship_failure(record) or requires_alert_evidence(record)
+                    or record.get("review_capped")):
+                return False
+            if priority == 1 and record["result"]["verdict"] in ("blocked", "failed"):
+                return replaced(root, record)
+        return not (priority == 1 and lost)
+    except (Exception, SystemExit):
+        return False
+
+
+def replaced(root, record):
+    from . import ephemeral as eph
+    try:
+        if record.get("pr") and not record.get("repo"):
+            return False
+        target = ("item", "job", "forge", "repo", "pr", "head")
+        return any(not other.get("result")
+                   and all(other.get(k) == record.get(k) for k in target)
+                   and (other.get("name") or other.get("id")) != (record.get("name") or record.get("id"))
+                   for other in eph.live(root) + eph.tickets(root, strict=True))
+    except Exception:
+        return False
+
+
+def database(root):
+    return Path(root) / "notice-bundles.sqlite3"
+
+
+def connect(root):
+    import sqlite3
+    db = sqlite3.connect(database(root), timeout=2)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS notices (
+            id TEXT PRIMARY KEY, recipient TEXT, kind TEXT, heading TEXT, line TEXT,
+            created REAL, urgent INTEGER, state TEXT DEFAULT 'pending',
+            destination TEXT, batch TEXT, channel TEXT, attempted REAL, late INTEGER DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS waiting ON notices(state, recipient, created);
+        CREATE TABLE IF NOT EXISTS reminders (batch TEXT PRIMARY KEY, reported_in TEXT);
+        CREATE INDEX IF NOT EXISTS delivery ON notices(batch, state);
+        CREATE INDEX IF NOT EXISTS uncertain ON notices(recipient, batch) WHERE state='UNKNOWN';
+        CREATE VIEW IF NOT EXISTS counters AS
+            SELECT recipient, kind, count(distinct CASE WHEN channel='pane' AND state='sent'
+                THEN batch END) AS wakes, sum(1-urgent) AS bundled, sum(urgent) AS immediate,
+                sum(state='UNKNOWN') AS unknown, sum(state='pending') AS pending
+            FROM notices GROUP BY recipient, kind;
+    """)
+    return db
+
+
+def bundle_entries(rows):
+    # The stop line identifies the lead and item. Keep the original rows for
+    # the age threshold, delivery receipts and per-notice counters.
+    groups = {}
+    for row in rows:
+        key = row["line"] if row["kind"] == "stop" else row["id"]
+        groups.setdefault((row["kind"], key), []).append(row)
+    for group in groups.values():
+        line = group[0]["line"]
+        if len(group) > 1:
+            last = datetime.fromtimestamp(group[-1]["created"], timezone.utc).isoformat()
+            line += f" ({len(group)}x, last {last})"
+        yield group[0]["heading"], line
+
+
+def render(bundle, late):
+    lines = ["Overdue notice bundle" if late else "Crew notices"]
+    for heading in ("Needs a decision", "Approved", "Done"):
+        entries = [line for section, line in bundle if section == heading]
+        if entries:
+            lines.append(heading)
+            lines.extend(entries)
+    return "\n".join(lines)
+
+
+def reminders(db, recipient, now):
+    # A claim can outlive its sender. Only a confirmed carrier retires a reminder.
+    earlier = db.execute("""
+        SELECT batch, attempted, line FROM notices AS n
+        WHERE recipient=? AND state='UNKNOWN' AND attempted<=?
+          AND NOT EXISTS (
+              SELECT 1 FROM reminders AS r JOIN notices AS carrier ON carrier.batch=r.reported_in
+              WHERE r.batch=n.batch AND carrier.state='sent')
+        ORDER BY attempted, rowid""", (recipient, now - 120))
+    items = {}
+    for row in earlier:
+        items.setdefault((row["batch"], row["attempted"]), []).append(row["line"].split()[0])
+    lines = {}
+    for (previous, attempted), names in items.items():
+        when = datetime.fromtimestamp(attempted, timezone.utc).isoformat()
+        lines[previous] = (f"earlier bundle of {len(names)} entries not confirmed at {when}: "
+                           + ", ".join(names))
+    return lines
+
+
+def deliver(db, policy, recipient, destination, send, now, *, turn=False, urgent_id=None):
+    # Commit the ambiguous state BEFORE crossing the pane boundary. A kill
+    # after typing and before receipt must never turn into an automatic replay.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute("""SELECT * FROM notices WHERE recipient=? AND state='pending'
+                             AND (? OR (urgent=1 AND id=?) OR (urgent=0 AND ? IS NULL))
+                             ORDER BY urgent DESC, created, rowid""",
+                          (recipient, turn, urgent_id, urgent_id)).fetchall()
+        if not rows:
+            return
+        bundle = list(bundle_entries(rows))
+        if (not turn and urgent_id is None and recipient in policy.agents
+                and len(bundle) < policy.count and now - rows[0]["created"] < policy.minutes * 60):
+            return
+        late = not rows[0]["late"] and now - rows[0]["created"] > policy.minutes * 120
+        batch = uuid.uuid4().hex
+        summaries = reminders(db, recipient, now)
+        body = "\n".join([render(bundle, late), *summaries.values()])
+        db.executemany("""UPDATE notices SET state='UNKNOWN', destination=?, batch=?,
+                          channel=?, attempted=?, late=max(late,?) WHERE id=?""",
+                       [(destination, batch, "turn" if turn else "pane", now, late, r["id"])
+                        for r in rows])
+    if late:
+        print(f"notice_bundle: overdue for {recipient} ({batch})", file=sys.stderr)
+    try:
+        result = send(destination, body)
+    except Exception:
+        result = None
+    if result is None:
+        print(f"notice_bundle: delivery UNKNOWN for {recipient} ({batch})", file=sys.stderr)
+        return
+    with db:
+        if result:
+            db.executemany("INSERT OR REPLACE INTO reminders VALUES (?,?)",
+                           [(previous, batch) for previous in summaries])
+        db.execute("UPDATE notices SET state=? WHERE batch=?", ("sent" if result else "pending", batch))
+    return result
+
+
+def dispatch(root, db, policy, recipient, routes, now):
+    from . import halt
+    from .stopped import FilesStops
+    cards, up, wake = routes
+    destination = recipient
+    if cards and up:
+        card = cards(recipient)
+        if card and (FilesStops(Path(root) / "stopped").get(recipient) or not up(card)):
+            destination = card.reports_to or recipient
+    if halt.active(root) is not None or wake is None:
+        return
+    # Snapshot IDs so a confirmed non-send cannot starve another urgent row
+    # or an aged routine bundle. Each claim still rechecks pending under lock.
+    urgent = db.execute("""SELECT id FROM notices WHERE recipient=? AND state='pending'
+                           AND urgent=1 ORDER BY created, rowid""", (recipient,)).fetchall()
+    for row in urgent:
+        deliver(db, policy, recipient, destination, wake, now, urgent_id=row["id"])
+    deliver(db, policy, recipient, destination, wake, now)
+
+
+def submit(root, policy, routes, recipient, key, kind, heading, line, item, *,
+           record=None, recorded=True, lost=False):
+    now = time.time()
+    urgent = kind != "stop" and not routine(
+        root, item, now, record=record, recorded=recorded, lost=lost)
+    with closing(connect(root)) as db:
+        with db:
+            db.execute("""INSERT OR IGNORE INTO notices
+                          (id,recipient,kind,heading,line,created,urgent) VALUES(?,?,?,?,?,?,?)""",
+                       (key, recipient, kind, heading, " ".join(line.split()), now, urgent))
+        try:
+            dispatch(root, db, policy, recipient, routes, now)
+        except Exception as exc:
+            # The queue owns this key now. Falling back to a second transport
+            # could repeat a submission whose final receipt failed.
+            print(f"notice_bundle: {key} UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
+def result(root, policy, routes, recipient, rec, recorded):
+    from .ephemeral import reported_pr_head
+    from .job_evidence import authorship_failure
+    verdict = rec["result"]["verdict"]
+    repo, pr, _ = reported_pr_head(rec)
+    target = f"{repo}#{pr}" if pr else "PR —"
+    failure = verdict in ("blocked", "failed")
+    decision = (verdict == "request-changes"
+                or rec.get("review_capped") or rec.get("lifecycle_refusal")
+                or (rec.get("landing") or {}).get("state") in ("unproved", "elsewhere"))
+    decision = decision or not recorded or bool(authorship_failure(rec))
+    heading = "Needs a decision" if decision or failure else "Approved" if verdict == "approve" else "Done"
+    line = f"{rec['item']} {target} {rec['name']} {verdict}"
+    if authorship_failure(rec):
+        line += " (authorship UNKNOWN)"
+    if rec.get("review_capped"):
+        line += " (review cap reached)"
+    if evidence := (rec.get("report_evidence") or {}).get("item"):
+        if recorded:
+            line += f" evidence {evidence}"
+    if not recorded:
+        line += " (item record UNKNOWN, inspect ledger)"
+    submit(root, policy, routes, recipient, "result:" + rec["name"], "result", heading,
+           line, rec["item"], record=rec, recorded=recorded)
+
+
+def sweep(root, policy, routes):
+    try:
+        with closing(connect(root)) as db:
+            for row in db.execute("SELECT DISTINCT recipient FROM notices WHERE state='pending'").fetchall():
+                try:
+                    dispatch(root, db, policy, row[0], routes, time.time())
+                except Exception as exc:
+                    print(f"notice_bundle: {row[0]} UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+    except Exception as exc:
+        print(f"notice_bundle: sweep UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
+def on_turn(root, me, emit):
+    if not root or not database(root).exists():
+        return
+    from .config import load_or_default
+    try:
+        cfg, error = load_or_default(root)
+        if not error and me in cfg.notice_bundle.agents:
+            with closing(connect(root)) as db:
+                return deliver(db, cfg.notice_bundle, me, me, emit, time.time(), turn=True)
+    except Exception as exc:
+        print(f"notice_bundle: turn UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+
+
+def main():
+    import argparse
+    import os
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, required=True)
+    args = parser.parse_args()
+
+    def emit(_, text):
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                "additionalContext": text}}), flush=True)
+        return True
+
+    on_turn(args.root, os.environ.get("SHANTY_AGENT"), emit)
+
+
+def lead_stop(root, reg, panes, me, to, item):
+    from .config import load_or_default
+    from .deployment import local_host
+    from types import SimpleNamespace
+    try:
+        cfg, error = load_or_default(root)
+        if error or to not in cfg.notice_bundle.agents or reg.get(me).role != "lead":
+            return False
+        host = getattr(reg.get(to), "host", None)
+        if host and local_host(root) != host:
+            return False  # Keep the remote inbox relay.
+        from .cli import _spawn_result_route
+        routes = _spawn_result_route(SimpleNamespace(root=root), panes)
+        submit(root, cfg.notice_bundle, routes, to, "stop:" + uuid.uuid4().hex,
+               "stop", "Done", f"{item or '?'} PR — {me} stopped", item)
+        return True
+    except (Exception, SystemExit) as exc:
+        print(f"notice_bundle: stop UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+        return False
+
+def stop_turn(root, me, run):
+    """Append to a lead's existing block, never manufacture another turn."""
+    import io
+    from contextlib import redirect_stdout
+    out = io.StringIO()
+    with redirect_stdout(out):
+        status = run()
+    raw = out.getvalue()
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = None
+    emitted = False
+
+    def emit(_, text):
+        nonlocal emitted
+        print(json.dumps({**payload, "reason": payload["reason"] + "\n\n" + text}), flush=True)
+        emitted = True
+        return True
+
+    if (isinstance(payload, dict) and payload.get("decision") == "block"
+            and isinstance(payload.get("reason"), str)):
+        on_turn(root, me, emit)
+    if not emitted:
+        print(raw, end="", flush=True)
+    return status
+
+
+if __name__ == "__main__":
+    main()

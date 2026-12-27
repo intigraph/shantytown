@@ -7,7 +7,7 @@ from pathlib import Path
 from . import ephemeral as eph, pr_preflight as preflight
 
 
-def _save(root, rec, *, publication_items=None):
+def _save(root, rec, *, publication_items=None, board_binding=False):
     with eph.lock(root):
         current = eph.read(root, rec['name'])
         if current is None:
@@ -15,11 +15,21 @@ def _save(root, rec, *, publication_items=None):
         for key in ('end_publication', 'publication', 'pr', 'publication_binding', 'branch_checkpoint'):
             if key in rec:
                 current[key] = rec[key]
+        # A restarted ending must earn its own snapshot even if an earlier
+        # checkpoint reached the forge before the process died.
+        current.pop('board_binding', None)
+        current.pop('board_binding_intent', None)
         eph.write(root, current)
         if publication_items is not None:
             from . import publication_binding
             try:
-                publication_binding.publish(root, current, publication_items)
+                document = publication_binding.publish(root, current, publication_items,
+                                                       board_binding=board_binding)
+                if board_binding and document:
+                    # Repairs replace the branch file. Retries need this publisher's snapshot.
+                    current.pop('board_binding_intent', None)
+                    current['board_binding'] = document
+                    eph.write(root, current)
             except (OSError, ValueError, eph.Refused, TypeError, AttributeError) as error:
                 # A failed private projection cannot undo a verified forge write.
                 return f'private publication binding UNKNOWN ({type(error).__name__})'
@@ -184,6 +194,43 @@ def kept_title(current, proposed, *, scope_change=False):
     return existing
 
 
+# Receipts can share a line with the change and its test results. Match
+# their status syntax so a description of the reporting code survives.
+_GATE_NAME = (r'(?:internal gates?|deployment preflight|(?:per-job )?Shuttle key check|'
+              r'shuttle_run|task-order|hook pairing)')
+# Inline copies end at sentence boundaries. A dot inside a file name is data.
+_RECEIPT_DETAIL = r'(?:[^.;]|[.;](?=\S))+'
+_REPORT_RECEIPT = re.compile(
+    r'(?:(?:^|[ \t])(?:'
+    rf'publication recorded(?:; tested head [\da-f]+, published head [\da-f]+: {_RECEIPT_DETAIL})?'
+    rf'|publication receipt retained: {_RECEIPT_DETAIL}'
+    r'|(?:SKIPPED|MISSING|PASSED|FAILED): (?:per-job )?Shuttle key check(?: \(source-only work\))?'
+    r')|'
+    # Without a colon, only a standalone status is distinguishable from prose.
+    rf'(?:(?:^|[ \t]){_GATE_NAME}:|(?:^|(?<=[.;]))[ \t]*{_GATE_NAME}) '
+    r'(?:passed|failed|skipped|missing|unknown|error|ok)'
+    r')(?:[.;](?=\s|$)|\s*$)', re.I)
+
+
+def _description(summary):
+    """Keep report bookkeeping on the evidence item, including appended receipts."""
+    from .entities_used import FENCE
+    lines = []
+    in_block = False
+    for line in summary.splitlines():
+        if in_block:
+            in_block = line.strip() != '```'
+        elif line.strip() == '```' + FENCE:
+            in_block = True
+        else:
+            cleaned = _REPORT_RECEIPT.sub('', line)
+            if cleaned == line:
+                lines.append(line)
+            elif cleaned.strip():
+                lines.append(cleaned.strip())
+    return '\n'.join(lines).strip()
+
+
 def final_metadata(rec, head, summary):
     """Title and body for a DONE ending, taken from the job's own record.
 
@@ -218,6 +265,8 @@ def final_metadata(rec, head, summary):
     body = (declared_body or summary or '').strip()
     if not body:
         raise eph.Refused('DONE publication refused: the result summary is empty')
+    if not declared_body:
+        body = _description(body) or title
     if rec.get("bound_haul"):
         # Public metadata must not include tracker identifiers.
         body += "\n\nCompleted members\n" + "".join(
@@ -261,7 +310,7 @@ def record_body_set(rec, pr):
     A job on an existing PR wrote install notes and deployment values into the
     body with --publish --pr-body-file; its DONE ending then replaced that body
     with the report summary and the notes were lost without a word. The marker
-    tells finalize() to keep the body and add the summary below it. It is kept
+    lets private PRs keep the body and add the summary below it. It is kept
     apart from the declared body, which replaces the summary on a new PR."""
     return _write_declared(rec, {**_declared_doc(rec), 'body_set_on': pr})
 
@@ -334,28 +383,30 @@ SUMMARY_HEADING = '## Result summary'
 # its first occurrence. The marker line is st's, so only st's section is cut.
 SUMMARY_MARKER = '<!-- st:result-summary -->'
 SUMMARY_SECTION = f'{SUMMARY_MARKER}\n{SUMMARY_HEADING}'
-_FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
 
 
-def _summary_start(body):
-    """Offset of the line holding st's own summary marker, or None.
+def _last_unfenced_marker(body, marker):
+    """Return the last marker offset and the fence to close before appending.
 
-    A marker inside a fenced code block is text the job wrote, not st's. The
-    last unfenced marker is taken because st appends its section at the end."""
-    fence, start, offset = None, None, 0
+    Only a completed example protects a marker. Older private endings could
+    append a real report or link after an unmatched opening fence.
+    """
+    from .entities_used import markdown_fence_after
+    fence, pending, start, offset = None, None, None, 0
     for line in body.splitlines(keepends=True):
         bare = line.rstrip('\r\n')
-        opened = _FENCE.match(bare)
-        if fence is None and opened:
-            fence = opened.group(1)
-        elif fence is not None:
-            if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence) \
-                    and not bare[opened.end():].strip():
-                fence = None
-        elif bare.strip() == SUMMARY_MARKER:
-            start = offset
+        fence = markdown_fence_after(bare, fence)
+        if fence is None:
+            pending = None
+            if bare.rstrip() == marker:
+                start = offset
+        elif bare.rstrip() == marker:
+            pending = offset
         offset += len(line)
-    return start
+    if pending is not None:
+        return pending, fence
+    # A fence opened in the discarded report needs no closer in the prefix.
+    return start, fence if start is None else None
 
 
 def kept_body(current, summary):
@@ -366,16 +417,71 @@ def kept_body(current, summary):
     nothing of the job's own body remains, or when the result would exceed the
     forge limit (then the caller keeps the current body as it is)."""
     base = re.sub(r'(?:\n|\A)\s*Bead:\s*\S+\s*\Z', '', current or '')
-    start = _summary_start(base)
+    start, fence = _last_unfenced_marker(base, SUMMARY_MARKER)
     if start is not None:
         base = base[:start]
     base = base.rstrip()
     if not base.strip():
         return None
+    if fence:
+        base += f'\n{fence}'
     return f'{base}\n\n{SUMMARY_SECTION}\n\n{summary.strip()}'
 
 
-def _sanitize(api, repo, forge, fields):
+def _ending_public(api, repo, forge):
+    from . import publication_providers, publication_text
+    if not publication_providers.provider_for(forge).accepts_client(api):
+        raise eph.Refused('publication refused: target forge mismatch')
+    try:
+        return publication_text.public_target(api, repo, forge=forge)
+    except publication_text.Refused:
+        # No positive private evidence means no report or private trailer.
+        return True
+
+
+def _public_copy(text):
+    from .entities_used import public_text
+    start, _ = _last_unfenced_marker(text, SUMMARY_MARKER)
+    if start is not None:
+        text = text[:start].rstrip()
+    return public_text(text)
+
+
+def _without_item_trailer(text, trailer):
+    # A forge may add a final newline. Trim only for matching, since a
+    # trailing space or line break in the authored prefix can be meaningful.
+    end = text.rstrip()
+    for suffix in (trailer, trailer.replace('\n', '\r\n')):
+        if end.endswith(suffix):
+            link = trailer.strip()
+            start, _ = _last_unfenced_marker(end, link)
+            if start == len(end) - len(link):
+                return end[:-len(suffix)]
+    return text
+
+
+def _public_body(rec, head, title):
+    """Only a declaration or the tested diff can supply new public prose."""
+    _, declared = declared_metadata(rec)
+    body = _public_copy(declared or '')
+    if body.strip():
+        return body
+    base = rec.get('worktree_base_sha') or f'{head}^'
+    paths = preflight.git(rec['workspace'], 'diff', '--name-only', base, head, '--')
+    lines = [title, '', 'Changed files', '']
+    footer = 'Tests: see the checks of this pull request'
+    remaining = METADATA_BODY_MAX - len((title + footer).encode()) - 64
+    for path in paths.splitlines():
+        line = f'- `{path}`'
+        remaining -= len(line.encode()) + 1
+        if remaining < 0:
+            lines.append('- …')
+            break
+        lines.append(line)
+    return '\n'.join([*lines, '', footer])
+
+
+def _sanitize(api, repo, forge, fields, *, public=None):
     """Redact guarded tokens from the job's own metadata instead of refusing it.
 
     Two finished jobs stayed WIP drafts because their summaries named tracker
@@ -384,7 +490,11 @@ def _sanitize(api, repo, forge, fields):
     they are replaced, and the redacted text is re-scanned before any write."""
     from . import publication_text
     try:
-        public = publication_text.public_target(api, repo, forge=forge)
+        if public is None:
+            public = publication_text.public_target(api, repo, forge=forge)
+        if public:
+            fields = [(key, _public_copy(value) if key == 'PR body' else value)
+                      for key, value in fields]
         fields, removed = publication_text.redact(
             fields, item_exists=publication_text.item_checker(), public=public)
     except publication_text.Refused as error:
@@ -432,14 +542,14 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
             raise eph.Refused(str(error)) from None
     path = f'repos/{repo}/pulls/{pr}'
 
-    def bound(info):
-        current = task_publication.pr_binding(repo, pr, info, forge=forge)
-        if current['head'] != receipt['head'] or current['branch'] != receipt['branch']:
+    info = api(path)
+    current = task_publication.pr_binding(repo, pr, info, forge=forge)
+    if current['head'] != receipt['head'] or current['branch'] != receipt['branch']:
+        if not task_publication.advanced_by_own_publish(rec, receipt, current):
             raise eph.Refused('PR head moved after publication; metadata unchanged')
-        return info
+        receipt = {**receipt, 'head': current['head']}
 
     kept = None
-    info = bound(api(path))
     was_draft = _is_draft(info, forge)
     if 'title' in patch:
         wanted = kept_title(info.get('title'), patch['title'], scope_change=scope_change)
@@ -461,7 +571,9 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
     if not patch:
         return {**receipt, 'metadata': [], **({'title_kept': kept} if kept else {})}
     api(path, patch, method='PATCH')
-    info = bound(api(path))
+    info = api(path)
+    if task_publication.pr_binding(repo, pr, info, forge=forge) != current:
+        raise eph.Refused('PR head moved after publication; metadata unchanged')
     if ('title' in patch and info.get('title') != patch['title']
             or 'body' in patch and (info.get('body') or '').strip() != patch['body'].strip()):
         raise eph.Refused('PR metadata read-back UNKNOWN; inspect the PR before retrying')
@@ -478,7 +590,7 @@ def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
             **({'title_kept': kept} if kept else {})}
 
 
-def finalize(rec, receipt, title, body, *, api):
+def finalize(rec, receipt, title, body, *, api, public=None):
     """Bring an existing job PR to its DONE state: real title/body, not draft.
 
     GitHub does not re-run checks when a draft is merely undrafted after a stale
@@ -491,8 +603,6 @@ def finalize(rec, receipt, title, body, *, api):
     """
     from . import task_publication
     repo, pr, forge = rec['repo'], receipt['pr'], rec.get('forge', 'github')
-    values, public, redacted = _sanitize(api, repo, forge, [('PR title', title), ('PR body', body)])
-    title, body = values['PR title'], values['PR body']
     path = f'repos/{repo}/pulls/{pr}'
 
     def bound(info):
@@ -502,17 +612,41 @@ def finalize(rec, receipt, title, body, *, api):
         return info
 
     info = bound(api(path))
+    # A private read before the push can be stale by the time we edit the PR.
+    if not public:
+        public = _ending_public(api, repo, forge)
     body_kept = None
-    if body_set_on(rec) == pr:
+    current = info.get('body') or ''
+    # A private checkpoint can outlive a change in repository visibility.
+    trailer = preflight.item_trailer('', rec['item'], public=False)
+    existing = current
+    if public:
+        existing = _without_item_trailer(_public_copy(current), trailer)
+    placeholder = existing.strip().replace('\r\n', '\n') in (
+        '', trailer.strip(), WIP_BODY, WIP_BODY + trailer)
+    append_summary = not public and body_set_on(rec) == pr
+    if 'body' not in info or (not placeholder and not append_summary):
+        # Omit unchanged prose so a concurrent author edit cannot be rolled back.
+        body_kept = 'existing description preserved'
+        body = existing if existing != current else None
+    elif public:
+        body = _public_body(rec, receipt['head'], kept_title(info.get('title'), title))
+    fields = [('PR title', title)]
+    if not body_kept:
+        fields.append(('PR body', body))
+    values, _, redacted = _sanitize(api, repo, forge, fields, public=public)
+    title, body = values['PR title'], values.get('PR body', body)
+    if append_summary and body is not None:
         # The job wrote this body during its run; replacing it with the summary
         # silently lost its install notes and deployment values.
-        composed = kept_body(info.get('body'), body)
+        composed = kept_body(current, body)
         if composed is not None and len(composed.encode()) > METADATA_BODY_MAX:
             body, body_kept = info.get('body') or '', 'kept as is; the summary would pass the size limit'
         elif composed is not None:
             body, body_kept = composed, f'kept; summary added under {SUMMARY_HEADING!r}'
     try:
-        body += preflight.item_trailer(body, rec['item'], public)
+        if body is not None:
+            body += preflight.item_trailer(body, rec['item'], public)
     except preflight.Refused as error:
         raise eph.Refused(str(error)) from None
     parked = _parked(info, forge)
@@ -521,10 +655,11 @@ def finalize(rec, receipt, title, body, *, api):
     title = kept_title(info.get('title'), title)
     if parked:
         title = _draft_title(info, forge, title) or info.get('title')
-    patch = {'body': body}
+    patch = {'body': body} if body is not None else {}
     if info.get('title') != title:
         patch['title'] = title
-    api(path, patch, method='PATCH')
+    if patch:
+        api(path, patch, method='PATCH')
     if not providers.provider_for(forge).title_drafts and info.get('draft') and not parked:
         node = info.get('node_id')
         if not isinstance(node, str) or not node:
@@ -534,14 +669,14 @@ def finalize(rec, receipt, title, body, *, api):
                         'variables': {'id': node}})
     info = bound(api(path))
     if (info.get('title') != title or _still_draft(info, forge) != parked
-            or (info.get('body') or '').strip() != body.strip()):
+            or 'body' in patch and (info.get('body') or '').strip() != body.strip()):
         raise eph.Refused('final publication read-back UNKNOWN; inspect the PR before retrying')
     return {**receipt, 'final': True, **({'redacted': redacted} if redacted else {}),
             **({'body_kept': body_kept} if body_kept else {}),
             **({'draft_kept': 'existing draft kept; a person un-drafts it'} if parked else {})}
 
 
-def push_branch(rec, head, *, api, git=eph._git):
+def push_branch(rec, head, *, api, git=eph._git, ending_public=None):
     """Push the job's own branch, never opening a PR (aegis-b3d9).
 
     Unfinished work must not surface as a public pull request: nine draft
@@ -564,7 +699,9 @@ def push_branch(rec, head, *, api, git=eph._git):
         raise eph.Refused('checkpoint HEAD differs from tested commit')
     try:
         preflight.verify_origin(ws, rec['repo'], api)
-        public = publication_text.public_target(api, rec['repo'], forge=rec.get('forge', 'github'))
+        public = ending_public
+        if public is None:
+            public = publication_text.public_target(api, rec['repo'], forge=rec.get('forge', 'github'))
         preflight.git(ws, 'fetch', '--no-tags', 'origin', 'refs/heads/main')
         fresh = preflight.git(ws, 'rev-parse', 'FETCH_HEAD^{commit}')
         publication_text.commits(lambda *args: preflight.git(ws, *args), fresh, head,
@@ -698,6 +835,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             raise
     else:
         title, body = WIP_TITLE, WIP_BODY
+    public = _ending_public(api, rec['repo'], rec.get('forge', 'github')) if final else None
     if not rec.get('pr') and rec.get('job') == 'task' and rec.get('workspace'):
         rec = task_publication.adopt_pending_pr(rec)
     if not rec.get('pr'):
@@ -705,13 +843,13 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             return push_branch(rec, head, api=api, git=git)
         # The branch may already be on the forge from an earlier checkpoint at an
         # older head; creation needs the forge branch to be exactly this head.
-        push_branch(rec, head, api=api, git=git)
+        push_branch(rec, head, api=api, git=git, ending_public=public)
     # aegis-n27d.8.2 P3 (adopt_pending_pr above): a job that already has its own
     # PR continues on it; the existing-PR path re-proves the branch, head,
     # ancestry and lease against the forge before it pushes.
     if rec.get('pr'):
-        receipt = task_publication.publish(rec, head, gh=api, git=git)
-        return finalize(rec, receipt, title, body, api=api) if final else receipt
+        receipt = task_publication.publish(rec, head, gh=api, git=git, ending_public=public)
+        return finalize(rec, receipt, title, body, api=api, public=public) if final else receipt
     if (rec.get('job') != 'task' or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)):
         raise eph.Refused('draft checkpoint requires a live attended task job')
@@ -728,17 +866,24 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
     from .bound_haul import draft
     as_draft = not final or draft(rec)
     if final:
+        if public:
+            body = _public_body(rec, head, title)
         values, _, redacted = _sanitize(api, rec['repo'], rec.get('forge', 'github'),
-                                        [('PR title', title), ('PR body', body)])
+                                        [('PR title', title), ('PR body', body)], public=public)
         title, body = values['PR title'], values['PR body']
     reconcile_resumed_pr(rec, api)
     from . import pr_hold
     options = {'hold': True} if pr_hold.wanted(rec) else {}
-    if options and rec.get('hold_details'):
+    if root and providers.for_record(rec).controller_hold:
+        from . import config
+        policy, _ = config.load_or_default(Path(root))
+        if policy.ephemeral.forge_review_token_ref:
+            options['queue_hold'] = True
+    if pr_hold.wanted(rec) and rec.get('hold_details'):
         options['hold_details'] = rec['hold_details']
     try:
         result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
-                               create=True, draft=as_draft, api=api, hold_paths=True, **options)
+                               create=True, draft=as_draft, api=api, hold_paths=True, ending_public=public, **options)
     except Exception as error:
         # The forge may have created the PR and lost only the reply: its
         # existence is UNKNOWN, never absent, until a forge read settles it.
@@ -753,6 +898,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                                               forge=rec.get('forge', 'github'))
         if binding['head'] != head or binding['branch'] != branch:
             raise eph.Refused('draft publication read-back UNKNOWN')
+        if result.get('hold') and providers.for_record(rec).title_drafts:
+            result['hold']['draft'] = pr_hold.forgejo_draft(info)
     except Exception as error:
         if (result.get('hold') or {}).get('set') is False:
             error.needs_hold = True
@@ -763,7 +910,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': unverified_pr(number)}
         raise
     receipt = {**binding, 'verified': True, 'url': result['created']}
-    if options or result.get('hold'):
+    if pr_hold.wanted(rec) or result.get('hold'):
         receipt['hold'] = result.get('hold') or {'set': False, 'reason': 'no hold outcome'}
     if redacted:
         receipt['redacted'] = redacted
@@ -811,7 +958,8 @@ def _take_over_hold(root, rec):
         return f'hold takeover UNKNOWN ({type(error).__name__}); check the hold label after an approve'
 
 
-def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='', publication_items=None):
+def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
+             publication_items=None, board_binding=False):
     """One attempt per ending; a refusal remains evidence, never a retry route."""
     if rec.get('read_only'):
         return ''  # Not even the snapshot commit; ephemeral.finish records the ending.
@@ -932,7 +1080,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='',
         outcome['checkpoint'] = dict(saved)
     rec['end_publication'] = outcome
     final = verdict == 'done' and outcome.get('final') is True and outcome['state'] == 'published'
-    warning = _save(root, rec, publication_items=(publication_items or {}) if final else None)
+    warning = _save(root, rec, publication_items=(publication_items or {}) if final else None,
+                    board_binding=board_binding)
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
     if outcome.get('branch_only'):

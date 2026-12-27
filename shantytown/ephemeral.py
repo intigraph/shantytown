@@ -128,6 +128,32 @@ class NameTaken(Refused):
     a name whose runtime home exists."""
 
 
+class Passing(Refused):
+    """Refused for a reason that ends by itself: a red default branch, a usage
+    tier, an answer nobody could read.
+
+    A fresh request is refused as for any other reason. A queued ticket stays
+    in the queue and is tried again after HOLD_RETRY_S: dropping it lost hours
+    of waiting over a state that was gone minutes later. `reason` is what the
+    queue shows meanwhile. `red_base` is set when it holds every task job of the
+    repository, `lane` names the harness when it holds that whole lane."""
+
+    def __init__(self, message: str, *, reason: str | None = None, red_base: bool = False,
+                 lane: str | None = None):
+        super().__init__(message)
+        self.reason = reason or str(message)
+        self.red_base, self.lane = red_base, lane
+
+
+class PassingText(str):
+    """A reason some check returned as text, for a state that ends by itself."""
+
+
+def refused(why, **kw) -> Refused:
+    """The refusal for a reason text; passing when the check marked it so."""
+    return Passing(why, **kw) if isinstance(why, PassingText) else Refused(why)
+
+
 # --- naming + the ledger ------------------------------------------------------
 
 def is_ephemeral_name(name: str | None) -> bool:
@@ -364,12 +390,18 @@ def _validate_ended(path, rec):
 @contextmanager
 def _open_record(root, path):
     with _ledger_directory(root, path.parent) as directory:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        with os.fdopen(fd) as stream:
-            meta = os.fstat(fd)
-            if not stat.S_ISREG(meta.st_mode):
-                raise OSError("not a ledger file")
-            yield stream, meta
+        with _open_record_at(directory, path.name) as record:
+            yield record
+
+
+@contextmanager
+def _open_record_at(directory, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd) as stream:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode):
+            raise OSError("not a ledger file")
+        yield stream, meta
 
 
 def _read_record(root, path, *, trusted=False):
@@ -782,6 +814,9 @@ def write(root, rec: dict, *, _run_update: bool = False, _apply_update: bool = F
         current = _read_record(root, p, trusted=True)
     except FileNotFoundError:
         current = None
+    # A lifecycle snapshot can predate the writer that added the version.
+    if current is not None and "identity_version" in current:
+        rec = dict(rec, identity_version=current["identity_version"])
     if not _run_update and current is not None and "shuttle_run" in current:
         rec = dict(rec, shuttle_run=current["shuttle_run"])
     if not _apply_update and current is not None and "apply_messages" in current:
@@ -1363,15 +1398,17 @@ def unmerged_refusal(item: str, prior: dict | None, comments: dict | None, now: 
 
 
 def done_head_refusal(item: str, prior: dict | None, *, repo: str, pr: int, head: str,
-                      failing, changes_requested: bool, despite: str | None) -> str | None:
+                      failing, changes_requested: bool, despite: str | None,
+                      conflict: bool | None = False) -> str | None:
     """Why a task job must not launch on a PR its item's last report called done, or None.
 
     A refill loop over the ready list relaunched items whose task job had
     already reported done on a still-open PR; spawn adopted that PR and the new
     job worked a head that had nothing left to do. Only new commits on the PR
-    (a different head), red CI on the head, or a changes-requested review since
-    the report lift the hold; --despite-done REASON is the override. `failing`
-    None means CI is UNKNOWN, which proves nothing red and so does not lift it."""
+    (a different head), red CI on the head, a changes-requested review since
+    the report, or a proven conflict with the base lift the hold; --despite-done
+    REASON is the override. `failing` None means CI is UNKNOWN, which proves
+    nothing red and so does not lift it; the same holds for `conflict` None."""
     if prior is None or (despite or "").strip():
         return None
     if (prior.get("result") or {}).get("verdict") not in ("done", "merged"):
@@ -1379,11 +1416,12 @@ def done_head_refusal(item: str, prior: dict | None, *, repo: str, pr: int, head
     was_repo, was_pr, was_head = reported_pr_head(prior)
     if was_repo != repo or was_pr != pr or was_head != head:
         return None
-    if failing or changes_requested:
+    if failing or changes_requested or conflict:
         return None
+    merge = "mergeability UNKNOWN" if conflict is None else "no conflict with its base"
     ci = "CI UNKNOWN" if failing is None else "CI not red"
     return (f"{item}: {prior['name']} reported done on {repo}#{pr} at head {head}, and the "
-            f"PR is still open at that head ({ci}, no changes-requested review since). "
+            f"PR is still open at that head ({ci}, {merge}, no changes-requested review since). "
             f"Another task job would find nothing new; nothing was launched or queued. "
             f"Review or merge the PR, or re-run with: --despite-done REASON")
 
@@ -1441,6 +1479,13 @@ def item_state_refusal(item: str, snapshot, despite: str | None) -> str | None:
             f"with: --despite-blocker REASON")
 
 
+def base_red(repo: str, branch: str, head: str, failing) -> str:
+    """What a red default branch is, in one line."""
+    names = list(failing)
+    shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
+    return f"{repo} {branch} is red at {head[:12]}: {shown}"
+
+
 def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | None,
                     *, fixing: tuple[str, str] | None = None) -> str | None:
     """Why a fresh task job must not launch on a red base, or None.
@@ -1458,9 +1503,7 @@ def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | N
     # own main-red event recruits its own job.
     if fixing is not None and tuple(fixing) == (branch, head):
         return None
-    names = list(failing)
-    shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
-    return (f"{repo} {branch} is red at {head[:12]}: {shown}. A task job cut from it cannot "
+    return (f"{base_red(repo, branch, head, failing)}. A task job cut from it cannot "
             f"show its own change green. Nothing was launched or queued. Fix the base, or, "
             f"for work that does not need green CI, re-run with: --despite-red-base REASON")
 
@@ -1479,53 +1522,70 @@ def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
     return held
 
 
-def _same_review(r, item, repo, pr) -> bool:
-    return (r.get("job") == "review" and r.get("item") == item and r.get("repo") == repo
-            and str(r.get("pr")) == str(pr))
+def review_holders(root, repo, pr, head, *, forge=None, ticket: dict | None = None,
+                   superseded: str | None = None) -> list[str]:
+    """Live or launching review jobs and queued or claimed review tickets for the
+    same forge repo#pr at the same head, whatever item they report on.
 
+    Keyed on the item until two tickets for one PR and head, queued by two
+    requesters, both launched while the pool was full. A new head is a new
+    review and does not coalesce, and an unknown head holds nothing: refusing
+    on a head nobody read would block the review it was meant to dedupe.
+    A ticket matches by the head read when it was queued (`seen_head`), since
+    its own `head` stays empty so that the drain reviews the PR as it is then.
+    Caller holds lock()."""
+    if not head:
+        return []
 
-def pinned_review_heads(root, item: str, repo, pr) -> set[str]:
-    """Heads that live reviews and queued review tickets of this PR are pinned to.
-
-    Read without lock(): it only decides whether a headless request needs the
-    PR's current head before review_holders runs under the lock."""
-    return {r["head"] for r in [*live(root), *tickets(root)]
-            if _same_review(r, item, repo, pr) and r.get("head")}
-
-
-def review_holders(root, item: str, repo, pr, head, *, ticket: str | None = None,
-                   superseded: str | None = None, current_head: str | None = None) -> list[str]:
-    """Live review jobs and queued or claimed review tickets for the same
-    (item, repo#pr, head) (aegis-1jtb, sattler 2026-11-28: five duplicate review
-    tickets queued for one item within two minutes). A new head is a new review
-    and does not coalesce. Caller holds lock().
-
-    A request without a head reviews whatever head the PR has at launch, and
-    the launch pins that head onto its record. So a headless request matches a
-    review pinned to `current_head`, the PR's head now: compared exactly, a
-    queued headless ticket and a live review pinned to the current head both
-    launched (two reviews of one PR head, measured 2026-12-25). It does not
-    match a review pinned to an older head, because after the PR moves that
-    review is not this one and the new head still needs its review. With the
-    current head unread, a headless request matches only headless reviews.
-
-    An explicit head matches a headless queued ticket, which will review the
-    PR's head when it launches, but not a headless live review: that launch
-    could not pin its head, so nothing shows it is reviewing this one."""
-    head = head or None
-
-    def same(r, queued):
-        theirs = r.get("head") or None
-        if head is None:
-            matches = theirs is None or (current_head is not None and theirs == current_head)
-        else:
-            matches = theirs == head or (queued and theirs is None)
-        return _same_review(r, item, repo, pr) and matches
+    def same(r):
+        return (r.get("job") == "review" and r.get("repo") == repo
+                and (r.get("forge") or "github") == (forge or "github")
+                and str(r.get("pr")) == str(pr) and (r.get("head") or r.get("seen_head")) == head)
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
-            if same(r, False) and r.get("name") != superseded]
-    held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
-             if same(t, True) and t.get("id") != ticket]
+            if same(r) and r.get("name") != superseded]
+    for other in tickets(root):
+        if not same(other):
+            continue
+        if ticket is not None:
+            if other["id"] == ticket["id"]:
+                continue
+            # A later second opinion must not displace the review it supplements.
+            if (other.get("despite_live") and not ticket.get("despite_live")
+                    and other["enqueued_at"] >= ticket["enqueued_at"]):
+                continue
+        held.append(f"{other['id']} ({other.get('state')} ticket)")
     return held
+
+
+def reported_review_head(rec: dict) -> str | None:
+    """The head a finished review reported its verdict at: the head named in
+    the report, else the head its approval armed, else the head it launched on."""
+    landing = rec.get("landing")
+    return (rec.get("reviewed_head")
+            or (landing.get("head") if isinstance(landing, dict) else None)
+            or rec.get("head"))
+
+
+def review_verdicts_at(root, repo, pr, head, *, forge=None,
+                       superseded: str | None = None) -> list[str]:
+    """Review jobs, archived ones included, that reported approve or
+    request-changes for repo#pr at exactly `head`. A second review of that head
+    would only repeat a verdict that already stands. Caller holds lock()."""
+    if not head:
+        return []
+
+    def candidate(r):
+        return (r.get("job") == "review" and r.get("repo") == repo
+                and str(r.get("pr")) == str(pr)
+                and (r.get("forge") or "github") == (forge or "github"))
+    out = []
+    for r in records(root, include_archive=True, where=candidate):
+        result = r.get("result")
+        if (candidate(r) and r.get("name") != superseded and isinstance(result, dict)
+                and result.get("verdict") in ("approve", "request-changes")
+                and reported_review_head(r) == head):
+            out.append(f"{r['name']} ({result['verdict']} verdict at {head[:12]})")
+    return out
 
 
 def apply_holders(root, req: Request, *, ticket: str | None = None) -> list[str]:
@@ -1775,10 +1835,16 @@ def foreign_forge_line(job: str, repo: str, forge: str, pr: int | None = None,
 BALANCE_HARNESSES = ("claude", "codex")
 
 
+def taking_slots(queued):
+    """The tickets that will take a free slot. One whose item may not start takes
+    none; counted, a few of them would keep slots empty for as long as they wait."""
+    return [t for t in queued if not t.get("waits_on")]
+
+
 def harness_rooms(policy, live, queued, job=None):
     """Count tickets as reservations so a burst cannot all pick the same slot.
     The room is for `job`; without one, for ordinary work."""
-    used = [*slot_holders(live), *queued]
+    used = [*slot_holders(live), *taking_slots(queued)]
     return {h: room([r for r in used if r.get("harness") == h], harness_cap(policy, h),
                     policy.priority_slots, job) for h in BALANCE_HARNESSES}
 
@@ -2129,6 +2195,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
             ended = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(deadline))
             raise Refused(f"job deadline expired: terminal verification window ended {ended}")
     record = {
+        "identity_version": 1,
         "name": name, "job": req.job, "item": req.item, "repo": req.repo,
         "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "harness": harness,
         "model": model_for(harness, policy),
@@ -2208,6 +2275,10 @@ _TICKET = re.compile(r"q-[0-9a-f]{12}")
 QUEUED, CLAIMED = "queued", "claimed"
 #: A claim whose claimer died is revived this many times, then dropped.
 MAX_RECOVERIES = 1
+#: A ticket kept for a passing reason is not tried, and its reason not read
+#: again, before this long. The next drain after that tries it: a job end or a
+#: tend pass starts one.
+HOLD_RETRY_S = 5 * 60
 #: How long a dropped ticket stays on --list.
 DROPPED_VISIBLE_S = 24 * 3600
 #: Default of [ephemeral] queue_age_limit_hours. It was one day: shorter than a weekend
@@ -2216,6 +2287,11 @@ QUEUE_TTL_S = 7 * 24 * 3600
 #: Priority a ticket sorts at when neither --priority nor the item gave one:
 #: after every real tracker priority (0 is the highest, bd's convention).
 UNRANKED = 99
+#: Priority a ticket sorts at while nobody could read its item yet: the middle. A
+#: failed read must not put the work behind everything else.
+UNREAD = 2
+#: What item_state answers, before the reason, for an item that may not start yet.
+WAITS = "waits: "
 #: Item statuses that mean "nothing left to do": their tickets are dropped.
 CLOSED_STATUSES = ("closed", "tombstone")
 
@@ -2268,6 +2344,14 @@ def carry_scope(ticket, rec):
         ticket["terminal_scope"] = rec["terminal_scope"]
 
 
+def update_ticket_without_grant(root, ticket: dict) -> None:
+    """Store an existing ticket under the caller's lock() without touching its root grant.
+
+    A priority refresh cannot authorize root from the ticket the drain must verify.
+    """
+    _put(root, ticket)
+
+
 def enqueue(root, ticket: dict) -> None:
     """Caller holds lock(): the cap check that found no slot and this write are
     one step, or a slot freed in between would sit idle behind a ticket."""
@@ -2311,12 +2395,12 @@ def root_grant_refusal(root, ticket: dict) -> str | None:
     if not ticket.get("allow_root"):
         return None
     tid = ticket.get("id")
-    lead = (f"{tid} carries --allow-root, but the controller has no record that the "
+    lead = (f"{tid} requests root, but the controller has no record that the "
             "administrator queued it with root")
     try:
         grant = json.loads(_root_grant_path(root, tid).read_text())
     except FileNotFoundError:
-        return lead + "; not launched (spawn it again with --allow-root to give it root)"
+        return lead + "; not launched"
     except (OSError, ValueError, Refused) as error:
         return lead + f" (grant unreadable: {type(error).__name__}); not launched"
     if not isinstance(grant, dict) or any(grant.get(k) != ticket.get(k)
@@ -2334,7 +2418,14 @@ def _forget_root_grant(root, tid: str) -> None:
 
 def _priority(t: dict) -> int:
     p = t.get("priority")
-    return p if isinstance(p, int) else UNRANKED
+    return p if isinstance(p, int) else UNREAD if t.get("item_unread") else UNRANKED
+
+
+def holds_back(t: dict) -> bool:
+    """Whether a start condition of the item (a blocker, a hold or parked label, a
+    later date) keeps this ticket waiting. A task is new work on the item. A review or an
+    apply finishes work that exists, and is often what the item waits for."""
+    return t.get("job") == "task" and not (t.get("despite_blocker") or "").strip()
 
 
 def _rank(t: dict):
@@ -2395,7 +2486,15 @@ def settle(root, tid: str) -> None:
     _forget_root_grant(root, tid)
 
 
-def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
+def on_hold(ticket: dict, now: float) -> bool:
+    """Kept for a passing reason and not due yet, so it wants no slot now."""
+    return (ticket.get("state") == QUEUED and bool(ticket.get("held"))
+            and (ticket.get("not_before") or 0) > now)
+
+
+def give_back(root, ticket: dict, *, not_before: float | None = None,
+              held: str | None = None,
+              account_wait: tuple[str, str] | None = None) -> bool:
     """Return a claim that launched nothing. Caller holds lock().
 
     The caller, here or on another host, holds the only other copy, so a ticket
@@ -2404,7 +2503,7 @@ def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
     replaced returns nothing: queueing it would launch the work twice."""
     tid, since = ticket["id"], ticket.get("claimed_at") or 0
     if owns_claim(root, ticket):
-        release(root, tid, not_before=not_before)
+        release(root, tid, not_before=not_before, held=held, account_wait=account_wait)
         return True
     if (_ticket_path(root, tid).exists() or (removed_dir(root) / f"{tid}.json").exists()
             or (queue_dir(root) / "dropped" / f"{tid}.json").exists()
@@ -2416,8 +2515,36 @@ def give_back(root, ticket: dict, *, not_before: float | None = None) -> bool:
             or unreadable_since(root, since)):
         return False
     _put(root, ticket)
-    release(root, tid, not_before=not_before)
+    release(root, tid, not_before=not_before, held=held, account_wait=account_wait)
     return True
+
+
+def hold_red_base(root, first: dict, reason: str, not_before: float) -> list[str]:
+    """Hold the other queued tickets that the same red base would refuse.
+
+    One launch read that base. Without this every waiting ticket of the
+    repository reads it again in the same drain. Caller holds lock()."""
+    out = []
+    for t in tickets(root):
+        if (t["id"] == first["id"] or t.get("state") != QUEUED or t.get("job") != "task"
+                or (t.get("repo"), t.get("forge")) != (first.get("repo"), first.get("forge"))
+                or t.get("read_only") or t.get("main_red_event")
+                or (t.get("preflight_overrides") or {}).get("red-base")
+                # Waiting longer for a reason of its own.
+                or (t.get("not_before") or 0) > not_before):
+            continue
+        _put(root, dict(t, held=reason, not_before=not_before))
+        out.append(t["id"])
+    return out
+
+
+def claim_active(ticket, now, pid_alive):
+    return (now - (ticket.get("claimed_at") or 0) <= LAUNCH_GRACE_S
+            and pid_alive(ticket.get("claimed_by")))
+
+
+def recovery_exhausted(ticket):
+    return (ticket.get("recoveries") or 0) >= MAX_RECOVERIES
 
 
 def starting(root, jobs, now: float, *, pid_alive=None) -> list[dict]:
@@ -2428,8 +2555,7 @@ def starting(root, jobs, now: float, *, pid_alive=None) -> list[dict]:
     were refused after their checks. A claimer that died reserves nothing."""
     alive = pid_alive or _pid_alive
     return [t for t in tickets(root) if t.get("state") == CLAIMED
-            and claim_record(t, jobs) is None and alive(t.get("claimed_by"))
-            and now - (t.get("claimed_at") or 0) <= LAUNCH_GRACE_S]
+            and claim_record(t, jobs) is None and claim_active(t, now, alive)]
 
 
 def slots_ahead(root, me: dict, now: float, *, policy=None) -> list[dict]:
@@ -2491,19 +2617,38 @@ def unreadable_tickets(root) -> list[str]:
     return sorted(out)
 
 
+def account_waiting(harness: str, why: str) -> dict:
+    """The ticket field that says an account had no room for it, and when."""
+    return {"account_wait": {"harness": harness, "why": why, "at": time.time()}}
+
+
 def release(root, tid: str, *, recovered: bool = False,
-            not_before: float | None = None) -> None:
+            not_before: float | None = None, held: str | None = None,
+            account_wait: tuple[str, str] | None = None) -> None:
     """Back to queued, keeping its age: the claimer found no slot after all.
-    `recovered` counts a dead claimer, which claim_next() tolerates only once.
+    `recovered` counts a claimer that died or crashed, tolerated only once in a
+    row: a return for any other reason proves st itself worked, and clears it.
+    `held` is the passing reason the queue shows for it.
     `not_before` (a busy merge lane's spacing end) keeps the drain from
-    claiming it again before then."""
+    claiming it again before then. `account_wait` (harness, why) records that no
+    account had room: the stop gate took such a ticket for one about to launch."""
     t = read_ticket(root, tid)
     if t is not None:
-        t.pop("claim_id", None)
-        t.pop("unknown", None)
-        n = (t.get("recoveries") or 0) + (1 if recovered else 0)
-        _put(root, dict(t, state=QUEUED, claimed_by=None, claimed_at=None, recoveries=n,
-                        not_before=not_before))
+        _put(root, released_ticket(t, recovered=recovered, not_before=not_before,
+                                   held=held, account_wait=account_wait))
+
+
+def released_ticket(ticket, *, recovered=False, not_before=None, held=None, account_wait=None):
+    """Project a release so a read-only caller can route a recovered claim."""
+    t = ticket.copy()
+    for key in ("account_wait", "claim_id", "unknown", "held"):
+        t.pop(key, None)
+    if held:
+        t["held"] = held
+    n = (t.get("recoveries") or 0) + 1 if recovered else 0
+    return dict(t, state=QUEUED, claimed_by=None, claimed_at=None, recoveries=n,
+                not_before=not_before,
+                **(account_waiting(*account_wait) if account_wait else {}))
 
 
 def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
@@ -2533,6 +2678,33 @@ def drop(root, tid: str, reason: str, now: float, *, lost: bool = False) -> str:
             kept = f"ticket unreadable ({type(exc).__name__})"
         line += "; alert intent released" if kept is None else f"; alert intent kept: {kept}"
     return line
+
+
+def kept_path(root, tid: str) -> Path | None:
+    """The file of a dropped or cancelled ticket, or None."""
+    _ticket_path(root, tid)            # refuses anything that is not a ticket id
+    return next((p for d in (queue_dir(root) / "dropped", removed_dir(root))
+                 if (p := d / f"{tid}.json").exists()), None)
+
+
+def requeue_hint(root, ticket: dict) -> str:
+    """Where a dropped ticket is kept and the one command that queues it again,
+    or "" for a job that only its own event may ask for again."""
+    from . import investigate_alert as alerts
+    path = kept_path(root, ticket["id"])
+    if path is None or ticket.get("job") == "merge" or alerts.alert_ticket(ticket):
+        return ""
+    command = f"st agent spawn --requeue {ticket['id']}"
+    note = " The ticket asked for root; the administrator decides that again." if ticket.get("allow_root") else ""
+    return (f"Kept at {path}.{note} Queue it again with its text and overrides: {command} "
+            "(add the --despite-... option named above if one applies)")
+
+
+def write_kept(path: Path, ticket: dict) -> None:
+    """Replace under the ledger lock so a crash leaves either complete record."""
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(ticket, indent=2, sort_keys=True))
+    os.replace(tmp, path)
 
 
 def dropped(root, now: float, within: float = DROPPED_VISIBLE_S) -> list[dict]:
@@ -2773,10 +2945,12 @@ def automatic_task(ticket):
 
 
 def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
-          shares: dict, job_caps: dict | None = None, priority_slots: int = 0) -> list[dict]:
+          shares: dict, job_caps: dict | None = None, priority_slots: int = 0,
+          now: float | None = None) -> list[dict]:
     """Queued tickets that could launch NOW, best first. Pure: the caller reads
     the queue and the live jobs. Automatic tasks can use either enabled lane.
-    With only reserved slots free, that is the P0 tickets (room)."""
+    With only reserved slots free, that is the P0 tickets (room). A ticket whose item
+    may not start is passed over, whatever its priority."""
     running = slot_holders(running)
     if cap <= 0 or len(running) >= cap:
         return []
@@ -2786,9 +2960,12 @@ def route(ts: list[dict], running: list[dict], *, cap: int, harness_caps: dict,
         by_job.setdefault(r.get("job"), []).append(r)
     job_caps = job_caps or {}
     deficit = track_deficits(running, shares)
+    now = time.time() if now is None else now
     def fits(t, held, limit):
         return room(held, limit, priority_slots, t) > 0
     ready = [t for t in ts if t.get("state") == QUEUED and fits(t, running, cap)
+             # Its item may not start. Past this time the item is asked again.
+             and ((t.get("waits_on") or {}).get("until") or 0) <= now
              and any(fits(t, by_harness.get(h, []), harness_caps.get(h, cap))
                      for h in (BALANCE_HARNESSES if automatic_task(t) else (t.get("harness"),)))
              # Only a cap of its own: the pool's cap was checked above, on every job.
@@ -2804,11 +2981,11 @@ def claimable(queue: list[dict], running: list[dict], reserved: list[dict], now:
     live claim (`reserved`, see starting()) holds for a more urgent ticket is not
     free, and a ticket still waiting out its own delay does not start."""
     out = []
-    for t in route(queue, running, **routing):
+    for t in route(queue, running, now=now, **routing):
         if (t.get("not_before") or 0) > now:
             continue
         before = [c for c in reserved if _order(c) < _order(t)]
-        if not before or route([t], [*running, *before], **routing):
+        if not before or route([t], [*running, *before], now=now, **routing):
             out.append(t)
     return out
 
@@ -2844,6 +3021,10 @@ def routing(policy) -> dict:
 
 def _waits_since(t: dict) -> float:
     return t.get("capacity_ready_at", t["enqueued_at"])
+
+
+def queue_expired(ticket, now, age_limit_s):
+    return bool(age_limit_s and now - _waits_since(ticket) - ticket.get("held_s", 0) >= age_limit_s)
 
 
 def _credit_hold(root, since: float, now: float) -> None:
@@ -2920,7 +3101,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     a slot is free. The claim reserves that slot: a slot another live claim holds
     for a more urgent ticket is not free. Caller holds lock().
 
-    item_state(item) answers "open", "closed", "missing" or "unknown". Closed and
+    item_state(item) answers "open", "closed", "missing", "unknown" or WAITS and a
+    reason, which keeps a task ticket queued behind the next one. Closed and
     missing tickets are dropped, never launched, except a closed one carrying the
     requester's --despite-blocker reason; unknown ones stay queued and are
     skipped this pass, so a tracker hiccup does not lose work.
@@ -2951,8 +3133,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         if job is not None:
             settle(root, t["id"])
             lines.append(f"{t['id']}: already launched; ticket settled, not relaunched")
-        elif (not pid_alive(t.get("claimed_by"))
-              or now - (t.get("claimed_at") or 0) > LAUNCH_GRACE_S):
+        elif not claim_active(t, now, pid_alive):
             # Once, not forever (aegis-za4f.16): q-ecb33cbe0cca's launch killed
             # every claimer, and each drain revived it, claimed it first and
             # died again, so nothing launched for ~4h behind one ticket.
@@ -2962,7 +3143,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                     _put(root, dict(t, unknown=why))
                 lines.append(f"{t['id']}: UNKNOWN: {why}")
                 continue
-            if (t.get("recoveries") or 0) >= MAX_RECOVERIES:
+            if recovery_exhausted(t):
                 lines.append(drop(root, t["id"], "claimer died before launch "
                                   f"{(t.get('recoveries') or 0) + 1} times; not retried", now,
                                   lost=True))
@@ -2979,7 +3160,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         # the spawn drain sweeps them (investigate_alert.stale_reason).
         if not age_limit_s or not selected(t) or alert_ids is not None:
             continue
-        if t.get("state") == QUEUED and now - _waits_since(t) - t.get("held_s", 0) >= age_limit_s:
+        if t.get("state") == QUEUED and queue_expired(t, now, age_limit_s):
             # Lost, not ended: nothing starts this work again, so the item must hear it.
             lines.append(drop(root, t["id"], f"queue age limit: waited {age_limit_s / 3600:g}h "
                               "without launching", now, lost=True))
@@ -3007,6 +3188,14 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             held = True
             continue
         state = item_state(t["item"])
+        if state.startswith(WAITS):
+            if holds_back(t):
+                from .queue_priority import HOLD_S
+                why = state.removeprefix(WAITS)
+                _put(root, dict(t, waits_on={"why": why, "until": now + HOLD_S}))
+                lines.append(f"{t['id']}: passed over, item {t['item']}: {why}")
+                continue
+            state = "open"
         if state == "closed" and (t.get("despite_blocker") or "").strip():
             # The requester overrode the item's state with a recorded reason;
             # the launch re-evaluates it with that reason (--despite-blocker).
@@ -3019,6 +3208,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             continue
         claimed = dict(t, state=CLAIMED, claimed_by=os.getpid() if pid is None else pid,
                        claimed_at=now, claim_id=secrets.token_hex(16))
+        claimed.pop("waits_on", None)
         _put(root, claimed)
         return claimed, lines
     if held:
@@ -3146,13 +3336,20 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
         age = int(max(0, now - (t.get("enqueued_at") or now)) // 60)
         out.append(f"{t['id']}  queued #{n}  {t['job']:<6} {t['item']}  "
                    f"{t.get('harness', '?')}  {track_of(t)}  "
-                   f"P{p if p is not None else '?'}  by {t.get('requester')}  "
+                   f"P{p if p is not None else '?'}"
+                   + (f" (item not read yet, stands as P{UNREAD})" if t.get("item_unread")
+                      and p is None else "") + f"  by {t.get('requester')}  "
                    f"waiting {age}m" + (f"  UNKNOWN: {t['unknown']}" if t.get("unknown") else
                       "  (launching)" if t.get("state") == CLAIMED else "")
+                   + (f"  KEPT, next try after {time.strftime('%H:%MZ', time.gmtime(t['not_before']))}: "
+                      f"{t['held']}" if on_hold(t, now) else
+                      f"  KEPT, due now: {t['held']}" if t.get("held") and t.get("state") == QUEUED
+                      else "")
                    + ("  OVERDUE" if t.get("overdue_reported_at") else "")
                    + ("  read-only" if t.get("read_only") else "")
                    + ("  hold" if t.get("hold") else "")
                    + (f"  {why}" if (why := raised_text(t)) else "")
+                   + (f"  passed over: {t['waits_on']['why']}" if t.get("waits_on") else "")
                    + (f"  ROOT allowed: {t['allow_root']}" if t.get("allow_root") else "")
                    + (f"  {t.get('limit')}/{t.get('tags')} at {(t.get('head') or '?')[:12]}"
                       if t["job"] == "apply" else ""))
@@ -3179,18 +3376,32 @@ def pool_path(root) -> Path:
     return ledger_dir(root) / "pool.json"
 
 
-def pool_state(root) -> dict:
-    return _with_halt(root, _pool_file_state(root))
+def pool_state(root, *, strict=False) -> dict:
+    return _with_halt(root, _pool_file_state(root, strict=strict))
 
 
-def _pool_file_state(root) -> dict:
+def _pool_file_state(root, *, strict=False) -> dict:
     out = {"size": None, "paused": False, "draining": False}
     try:
         raw = json.loads(pool_path(root).read_text())
+    except FileNotFoundError:
+        return out
     except (OSError, ValueError):
+        if strict:
+            raise
         return out
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("invalid pool state")
         return out
+    if strict:
+        for key in ("paused", "draining"):
+            if key in raw and not isinstance(raw[key], bool):
+                raise ValueError(key)
+        for key, minimum in (("size", 1), ("priority_slots", 0)):
+            value = raw.get(key)
+            if value is not None and (type(value) is not int or value < minimum):
+                raise ValueError(key)
     size = raw.get("size")
     out["size"] = size if isinstance(size, int) and not isinstance(size, bool) and size >= 1 else None
     slots = raw.get("priority_slots")
@@ -3250,7 +3461,11 @@ def raised_text(job: dict) -> str:
     raised = job.get("raised")
     if not raised:
         return ""
-    level = "?" if raised.get("from") is None else raised["from"]
+    level = job.get("item_priority", raised.get("from"))
+    if level is None:
+        level = "?"
+    elif _priority(job) >= level:
+        return ""               # the item itself has come up to it since
     return (f"P{job.get('priority')} raised by {raised.get('by')}, item is P{level}"
             + (f": {raised['reason']}" if raised.get("reason") else ""))
 
@@ -3271,11 +3486,12 @@ def priority_use(root, policy, now: float) -> dict:
     # A ticket whose launch has its record already waits no longer.
     started = {r["ticket"] for r in live_jobs(jobs) if r.get("ticket")}
     waits += [(now - _waits_since(t), t["item"], True) for t in queued
-              if urgent(t) and t["id"] not in started and now > _waits_since(t)]
+              if urgent(t) and not t.get("waits_on") and t["id"] not in started
+              and now > _waits_since(t)]
     # A ticket, its job and a retry carry one raise: count it once.
     raises = {(r["raised"].get("at"), r["raised"].get("by"), r["item"])
               for r in (*jobs, *queued)
-              if urgent(r) and r.get("raised") and (r["raised"].get("at") or 0) >= since}
+              if urgent(r) and raised_text(r) and (r["raised"].get("at") or 0) >= since}
     by = {}
     for _at, who, _item in raises:
         by[who] = by.get(who, 0) + 1
@@ -3328,7 +3544,9 @@ def pool_status(root, policy, config_max: int, now: float) -> list[str]:
              else "off" if size <= 0 else "open")
     retained, running = running, slot_holders(running)
     lines = [f"pool: {state}; {len(running)}/{size} slot(s) live ({src}); "
-             f"{len(queued)} queued"]
+             f"{len(queued)} queued"
+             + (f", {held} of them kept for a passing reason"
+                if (held := sum(bool(t.get("held")) for t in queued)) else "")]
     if pool["draining"] and not running:
         lines[0] += "; drained (no live jobs)"
     if reason := pool_refusal(pool):
@@ -3403,6 +3621,7 @@ def report_overdue(root, administrator: str | None, ttl_minutes: int, now: float
 def render_dropped(ts: list[dict], now: float) -> list[str]:
     return [f"{t['id']}  failed     {t['job']:<6} {t['item']}  "
             f"{int(max(0, now - (t.get('dropped_at') or now)) // 60)}m ago: {t.get('reason')}"
+            + ("; queued again since" if t.get("requeued_at") else "")
             for t in ts]
 
 
@@ -3422,7 +3641,7 @@ def render_dropped(ts: list[dict], now: float) -> list[str]:
 # arbitrary files. gh rules are bound to the job's exact PR and repo. The job
 # has NO write channel of its own: it does not run `gh pr comment`; st posts
 # its stdin summary as the verdict comment (cli._spawn_post_review_comment),
-# and an attended --report refuses a --summary-file path. A prefix rule cannot
+# and Claude refuses report file paths. A prefix rule cannot
 # stop arguments appended after it, so no allowed command may write a file or
 # send data elsewhere whatever is appended.
 _DENY = ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch",
@@ -3662,6 +3881,7 @@ def _attended_rules(rec: dict) -> dict | None:
     if job == "review":
         allow.append(f"Bash(gh pr diff {target}:*)")
         allow.extend(["Bash(st agent spawn --read pr-delta:*)", "Bash(st agent spawn --read pr-status)"])
+        allow.append("Bash(st agent spawn --read ci-runs:*)")
     else:
         allow.append("Bash(st agent spawn --merge:*)")
     if _ITEM.fullmatch(str(rec.get("item") or "")):
@@ -3734,6 +3954,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
         lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read"], decision="allow", justification="st job: bound forge PR reads")')
     elif rec.get("job") == "review":
         lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read", ["pr-delta", "pr-status"]], decision="allow", justification="st job: bound PR comparison and checks")')
+        if providers.for_record(rec).review_ci:
+            lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read", "ci-runs"], decision="allow", '
+                         'justification="st job: bound CI verdict read")')
     if not report_only and not providers.for_record(rec).bound_review:
         lines.append(f"prefix_rule(pattern=[\"gh\", \"pr\", {q(reads)}, {q(pr)}, \"--repo\", {q(repo)}], "
                      "decision=\"allow\", justification=\"st job: read its own PR\")")
@@ -3953,11 +4176,12 @@ def prepare_source_worktree(shared, rec, *, ensure):
                                     "origin", head], 60, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True)
         if git(shared, "cat-file", "-e", head + "^{commit}").returncode:
-            raise Refused("approved head unavailable; nothing launched")
+            # The forge just named this head, so the fetch failed, not the head.
+            raise Passing("approved head unavailable; nothing launched")
         ws = ensure(shared, rec["name"], base=head)
         observed = git(ws, "rev-parse", "HEAD")
     except (OSError, subprocess.SubprocessError) as error:
-        raise Refused("approved head unavailable (" + type(error).__name__ + ")") from None
+        raise Passing("approved head unavailable (" + type(error).__name__ + ")") from None
     # Existing trees may hold work. Never reset them, or switch through an
     # already projected read-only trust surface on a subsequent request.
     if observed.returncode or observed.stdout.strip() != head:
@@ -4308,6 +4532,8 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
             roots.append(extra)
     if short := job_tmpdir(rec):
         roots.append(str(short))
+        if rec.get("scratch_identity"):
+            roots.append(rec["scratch_tmpdir"])
     from .job_writable_tracked import writable_files
     try:
         if not rec.get("read_only"):
@@ -4450,7 +4676,7 @@ def codex_job_tool_env(rec: dict) -> dict:
         return {}
     env = {key: str(base / leaf) for key, leaf in JOB_TOOL_ENV.items()}
     if short := job_tmpdir(rec):
-        env["TMPDIR"] = str(short)
+        env["TMPDIR"] = rec.get("scratch_tmpdir", str(short))
         # systemd 259 reaches the user manager only through
         # $XDG_RUNTIME_DIR/systemd/private and ignores DBUS_SESSION_BUS_ADDRESS
         # for --user. Under the worktree that socket path passed AF_UNIX's
@@ -4764,6 +4990,10 @@ def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
             raise Refused(f"{p} is a symlink; refusing to write the job sandbox through it")
     body = json.dumps({"schema": "st-job-sandbox/v1", "name": rec["name"], "args": args},
                       indent=2, sort_keys=True) + "\n"
+    if rec.get("scratch_identity"):
+        # Rebuilding arguments at launch would depend on the launcher's
+        # current PATH, cache location and git configuration.
+        rec["codex_sandbox_sha256"] = hashlib.sha256(body.encode()).hexdigest()
     if path.exists():
         if path.read_text() == body:
             return path
@@ -4814,7 +5044,7 @@ def codex_job_build_args() -> list:
     return args
 
 
-def codex_daemon_sandbox_args(name: str, home: Path) -> list:
+def codex_daemon_sandbox_args(name: str, home: Path, job_record=None) -> list:
     """The job's build defaults and recorded overrides; [] for other cards.
 
     Only an ephemeral card reads the file, and only the declared tool keys pass:
@@ -4826,16 +5056,27 @@ def codex_daemon_sandbox_args(name: str, home: Path) -> list:
     build_args = codex_job_build_args() + ["-c", "features.shell_snapshot=false",
                                          "-c", "features.shell_snapshot_v2=false"]
     path = Path(home) / CODEX_SANDBOX_FILE
+    alternate = job_record and job_record.get("scratch_identity")
     if not path.is_file() or path.is_symlink():
+        if alternate:
+            raise Refused(f"{path} is missing or unsafe for the recorded job sandbox")
         return build_args
     try:
-        data = json.loads(path.read_text())
+        body = path.read_bytes()
+        data = json.loads(body)
     except (OSError, ValueError):
         raise Refused(f"{path} is unreadable; refusing to guess the job sandbox") from None
+    from . import job_tmp
     args = data.get("args") if isinstance(data, dict) else None
-    if (data.get("name") != name or not isinstance(args, list) or len(args) % 2
+    if alternate:
+        if (job_record.get("name") != name
+                or hashlib.sha256(body).hexdigest() != job_record.get("codex_sandbox_sha256")):
+            raise Refused(f"{path} differs from the recorded job sandbox")
+    if (not isinstance(data, dict) or data.get("name") != name or not isinstance(args, list) or len(args) % 2
             or any(args[i] != "-c" or not isinstance(args[i + 1], str)
-                   or not (_SANDBOX_ARG.fullmatch(args[i + 1]) or _no_push_arg(args[i + 1])) for i in range(0, len(args), 2))):
+                   or not (_SANDBOX_ARG.fullmatch(args[i + 1]) or _no_push_arg(args[i + 1])
+                           or job_tmp.sandbox_arg(args[i + 1], args, job_record))
+                   for i in range(0, len(args), 2))):
         raise Refused(f"{path} is not an st job sandbox; refusing to launch with it")
     return build_args + args
 
@@ -4916,7 +5157,54 @@ def card_for(rec: dict, *, unattended: bool) -> dict:
 
 # --- the job prompt -----------------------------------------------------------
 
-_REPORT_RULE = """Only one ACCEPTED report counts. A refused report does not count.
+def report_file(rec: dict) -> Path:
+    # Keep the summary out of the checkout and automatic source checkpoints.
+    folder = job_tmpdir(rec) if not rec.get("uid_binding") else None
+    return (folder or Path(".")) / "report.txt"
+
+
+def report_args(rec: dict, example: str) -> str:
+    if rec.get("harness") == "codex":
+        return f"--summary-file {report_file(rec)}"
+    return f"--summary '{example}'"
+
+
+def report_instruction(rec: dict) -> str:
+    if rec.get("harness") == "codex":
+        return (f"Write your nonempty summary (under 1500 chars) to {report_file(rec)}. "
+                "Run the report as ONE plain command. Do not wrap it in a heredoc, pipe or shell script.")
+    return "Run this command directly with ONE quoted summary. Do not wrap it in a heredoc or pipe."
+
+
+def read_report_file(rec: dict, path: Path) -> str:
+    # A prefix permission accepts appended options. Never turn it into a
+    # reader for arbitrary paths, even via a link or a swapped directory.
+    folder = job_tmpdir(rec)
+    if rec.get("harness") != "codex" or not folder or path != report_file(rec):
+        raise Refused("use inline text, stdin (--summary-file -) or the designated Codex report file")
+    try:
+        directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            meta = os.fstat(directory)
+            if meta.st_uid != os.geteuid() or stat.S_IMODE(meta.st_mode) != 0o700:
+                raise Refused("unsafe report directory")
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1:
+                raise Refused("unsafe report file")
+            data = stream.read(65537)
+            if len(data) > 65536:
+                raise Refused("report file exceeds 64 KiB")
+            return data.decode("utf-8")
+    except (OSError, UnicodeError) as error:
+        raise Refused(f"cannot read report file ({error})") from None
+
+
+_REPORT_RULE = """Run the report command alone in its own call, with no ;, &&, pipe or wrapper.
+Only one ACCEPTED report counts. A refused report does not count.
 If st says nothing was saved, correct the report and run the same command again.
 Never retry an accepted report or one whose delivery is uncertain."""
 
@@ -4931,9 +5219,8 @@ You never spawn agents, never take other board work, and never change items othe
 
 """ + _REPORT_RULE + """
 When you are done, report (this posts your result on {item}, tells {administrator}, and tears you down):
-  st agent spawn --report --verdict <{verdicts}> --summary '<nonempty summary, under 1500 chars>'
-Run this command directly with the summary as ONE quoted argument. Do not wrap it in a heredoc,
-pipe, shell script or bash -c: the attended Codex report permission matches the direct command only.
+  st agent spawn --report --verdict <{verdicts}> {report_args}
+{report_instruction}
 {item_outcome}If you cannot do the job, report --verdict blocked with what is missing. Do not keep trying past your bounds.
 """
 
@@ -5046,7 +5333,8 @@ _BOUND_COMMON = """You are {name}, an ephemeral task agent for bound haul {item}
 Do not spawn agents or take other work. Record member results only through the controller.
 """ + _REPORT_RULE + """
 After the last eligible member, send one final job report. Run this command directly:
-st agent spawn --report --verdict <done|blocked|failed> --summary '<one quoted summary>'
+st agent spawn --report --verdict <done|blocked|failed> {report_args}
+{report_instruction}
 Report done for the combined delivery if at least one member succeeded and publication is eligible.
 If no member succeeded, report blocked or failed.
 """
@@ -5067,16 +5355,18 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
 2. If you (or the agent identity you run as) authored any commit on it, report --verdict blocked: a review must be independent.
    The commit authors are in the `commits` field of step 1's output; that is the command for them (never git).
 3. Review for correctness, tests that can fail, security and scope. Check CI with
-   `gh pr checks {pr} --repo {repo} --json name,workflow,state,bucket,startedAt,link`. It lists a CANCELLED job as a
-   failure. A cancelled run with a NEWER run of the same workflow and check name on the same head (later startedAt,
-   higher run id in its link), whatever state that newer run is in, is SUPERSEDED: report it as superseded and
-   never block or request changes on it. Only a non-cancelled failure, or a cancelled run nothing replaced, on the
-   current head counts against CI; a pending newer run is pending, not red.
+   `st agent spawn --read ci-runs --read-id <the head SHA from step 1>`. Its `ci_state` (red, pending or green) is
+   the CI line: never judge CI from `gh pr checks`, which lists checks of superseded runs too. Every check in a
+   `superseded_run_ids` run (a cancelled run with a newer run of the same workflow on the same head) is listed in
+   `superseded_job_ids`, whatever its own conclusion, FAILURE included: report it as superseded and never block or
+   request changes on it. Only `blocking_run_ids` and `blocking_job_ids` count against CI; `pending_job_ids` or a
+   newer run still running is pending, not red. Report `hold` separately from CI.
+   If the read is refused, CI is UNKNOWN: say so, never guess it.
 4. Post ONE verdict comment on the PR naming the exact head SHA, headed APPROVE or REQUEST CHANGES with numbered
    findings: `gh pr comment {pr} --repo {repo} --body-file -`. (One shared forge account: a forge approval is
    impossible and does not count. The approval that counts is the signed verdict record st writes in step 5.)
 5. NEVER push, never merge, never edit the branch. Report with the head you read and the comment's URL:
-     st agent spawn --report --verdict <approve|request-changes> --head <sha> --evidence <comment-url> --summary '<summary>'
+     st agent spawn --report --verdict <approve|request-changes> --head <sha> --evidence <comment-url> {review_args}
    st signs that verdict as a Quipu GateApproval record naming you as the reviewer; the merge gate reads it.""",
     "review_attended": """JOB: an INDEPENDENT, NON-AUTHOR review of {repo}#{pr}.
 1. Read the PR at its current head: `gh pr view {pr} --repo {repo} --json headRefOid,author,title,body,files,commits`
@@ -5084,15 +5374,17 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
 2. If you (or the agent identity you run as) authored any commit on it, report --verdict blocked: a review must be independent.
    The commit authors are in the `commits` field of step 1's output; that is the command for them (never git).
 3. Review for correctness, tests that can fail, security and scope. Check CI with
-   `gh pr checks {pr} --repo {repo} --json name,workflow,state,bucket,startedAt,link`. It lists a CANCELLED job as a
-   failure. A cancelled run with a NEWER run of the same workflow and check name on the same head (later startedAt,
-   higher run id in its link), whatever state that newer run is in, is SUPERSEDED: report it as superseded and
-   never block or request changes on it. Only a non-cancelled failure, or a cancelled run nothing replaced, on the
-   current head counts against CI; a pending newer run is pending, not red.
-4. Do NOT comment on the PR, push, merge or edit anything: your permissions allow only the commands above.
+   `st agent spawn --read ci-runs --read-id <the head SHA from step 1>`. Its `ci_state` (red, pending or green) is
+   the CI line: never judge CI from `gh pr checks`, which lists checks of superseded runs too. Every check in a
+   `superseded_run_ids` run (a cancelled run with a newer run of the same workflow on the same head) is listed in
+   `superseded_job_ids`, whatever its own conclusion, FAILURE included: report it as superseded and never block or
+   request changes on it. Only `blocking_run_ids` and `blocking_job_ids` count against CI; `pending_job_ids` or a
+   newer run still running is pending, not red. Report `hold` separately from CI.
+   If the read is refused, CI is UNKNOWN: say so, never guess it.
+4. Do NOT comment on the PR, push, merge or edit source: your permissions allow only the commands above.
    st posts your summary as the ONE verdict comment on the PR.
-5. Report with the summary as ONE quoted argument (never a file), headed APPROVE or REQUEST CHANGES with numbered findings:
-     st agent spawn --report --verdict <approve|request-changes> --head <sha> --summary '<summary>'
+5. Report with a summary headed APPROVE or REQUEST CHANGES with numbered findings:
+     st agent spawn --report --verdict <approve|request-changes> --head <sha> {review_args}
    st posts it on the PR, then signs the verdict record naming you as the reviewer.""",
     "merge": """JOB: merge {repo}#{pr} at EXACTLY head {head} THROUGH THE SERIALIZED MERGE LANE. st holds the lane for {repo}
 for you for as long as you live; it is why no other merge can run beside you. Never merge any other PR or head.
@@ -5271,6 +5563,26 @@ def validation_command() -> str:
     return f"{shlex.quote(sys.executable)} -m shantytown.job_validation"
 
 
+def main_check_command() -> str:
+    """Keep a worktree package from shadowing the installed main check."""
+    import shlex
+    return f"{shlex.quote(sys.executable)} -I -m shantytown.main_check"
+
+
+def main_check_guidance() -> str:
+    """How a source job decides whether main moved.
+
+    Two repair jobs in one evening wrote "main had not moved" and skipped the
+    merge while main had landed two PRs: each compared against a local `main`
+    or an origin/main fetched when its worktree was cut, and the PR went
+    CONFLICTING. The check fetches at decision time and names the sha.
+    """
+    return ("\nMAIN CHECK: before deciding whether main moved (whether to merge main), run "
+            f"`{main_check_command()}` in your worktree. It fetches origin/main at that moment; "
+            "never decide from a local `main` or an origin/main you did not just fetch. "
+            "verdict=moved: merge the sha it names. Quote its MAIN CHECK line, with that sha, in your result.")
+
+
 def landing_guidance() -> str:
     """What a job does with a PR that looks ready to merge but is not armed.
 
@@ -5329,7 +5641,8 @@ def task_pr_metadata(rec: dict) -> str:
                 "a second refusal, or an uncertain acknowledgement remain blocked. "
                 "Use a `type(scope): description` PR title with no tracker ID. "
                 "The private job record carries the item binding; the PR body must not "
-                "contain the item ID or other private operational details.")
+                "contain the item ID or other private operational details.\n"
+                "On a public repository, --pr-body-file is what the world reads. Your report stays on the item.")
     return ("Use a `type(scope): description` PR title with no tracker ID; "
             "put the item ID in the PR body.")
 
@@ -5382,6 +5695,8 @@ def prompt(rec: dict) -> str:
         from .grants import briefing
         from .job_context import render as render_context
         fields = dict(rec, target=target, verdicts="|".join(job_verdicts(rec)),
+                      report_args=report_args(rec, "<nonempty summary, under 1500 chars>"),
+                      report_instruction=report_instruction(rec),
                       bounds=_bounds_prompt(rec), item_outcome="")
         return (first + _COMMON.format(**fields) + "\n" + read_only_job.job_text(rec)
                 + "\n\n" + _directive_read() + _item_block(rec) + render_context(rec.get("quipu_context"))
@@ -5402,6 +5717,8 @@ def prompt(rec: dict) -> str:
                    "Resolve paths by editing or `git restore --ours --worktree -- <paths>` "
                    "(or `--theirs`), then `git add` and commit; no branch switch is needed. "
                    "Publication refuses if the PR branch or head has moved since launch.")
+    if rec.get("worktree_of"):
+        source += main_check_guidance()
     from .mini_dispatch import proposal_instructions
     source += proposal_instructions(rec)
     metadata = task_pr_metadata(rec) if source_job(rec) else ""
@@ -5412,7 +5729,7 @@ def prompt(rec: dict) -> str:
                      "Continue broad validation on later commits without --focused; each --publish pushes "
                      "the same branch. The PR opens only when you report done, with the title and body you "
                      "last gave --publish --pr-title/--pr-body-file, else titled from your own "
-                     "conventional commit and described by your summary; never open a PR yourself. "
+                     "conventional commit. Never open a PR yourself. "
                      "On every ending the controller commits unfinished source and pushes the branch; "
                      "the result comment on the item names the branch and head, and the next job for the "
                      "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")
@@ -5442,6 +5759,8 @@ def prompt(rec: dict) -> str:
                   target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
+                  report_args=report_args(rec, "<nonempty summary, under 1500 chars>"),
+                  report_instruction=report_instruction(rec), review_args=report_args(rec, "<summary>"),
                   bounds=_bounds_prompt(rec), item_outcome=item_statement(rec))
     # Protected jobs must never inherit the attended triage prompt's permission
     # to fix and publish. UID binding is controller ledger data, not an agent
@@ -5476,9 +5795,10 @@ with full commit IDs. Inspect the files, patch, incoming main commits and merge 
 Files unchanged from main are intentionally omitted. This is complete evidence and no reason for BLOCKED.
 If output is cut, append :1 to the read ID, then read every numbered part through the displayed total.
 Restart if the main SHA changes between parts.
-Use st agent spawn --read pr-status to check the hold label. A red hold-gate alone while held
+Use st agent spawn --read pr-status for the hold label and plain check list. On GitHub only ci_state
+from ci-runs decides CI. A failed hold-gate in the Hold gate workflow while held
 and checks still running are no reason for BLOCKED. Report them and give a review verdict.
-Other failures still count. Never lift a hold."""
+Never lift a hold."""
         fields["scope_brief"] = review_scope.prompt(rec)
         fields["boundary_read"] = _boundary_read(rec)
         job_prompt += "\n\n" + _STACK_BOUNDARY_REVIEW + "{scope_brief}"
@@ -6658,6 +6978,9 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 if evidence is not None:
                     rec['terminal_reconciliation'] = evidence
             from .job_item_status import request_settle
+            if rec.get("board_binding_intent"):
+                from .publication_binding import recover
+                recover(root, rec)
             request_settle(rec)
             write(root, rec)
     return rec
@@ -6872,7 +7195,7 @@ def failure_recipient(name, card_of, administrator):
 
 
 def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
-           wake=None, assignee_of=None, paused=(), legacy=False) -> list[str]:
+           wake=None, assignee_of=None, paused=(), legacy=False, bundle=None) -> list[str]:
     """Tell whoever is waiting on the job (result_recipient) and the item. Each
     leg is best-effort and named when it fails: one lost leg must not hide the
     other, and none may block teardown (an agent that cannot report must still
@@ -6918,6 +7241,17 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         route = TO_LEAD
     elif route is not None and queued_by_crew(rec, card_of, is_up):
         route = TO_LEAD     # result_recipient below names the spawner
+    def bundled(to, recorded):
+        if bundle is None or to not in bundle[1].agents:
+            return False
+        from . import notice_bundle
+        try:
+            notice_bundle.result(*bundle, to, rec, recorded)
+            return True
+        except Exception as exc:
+            problems.append(f"notice bundle for {to} UNKNOWN ({type(exc).__name__})")
+            return False
+
     if route == LIFECYCLE:
         # The item comment (or the posted evidence item) and the ledger are the
         # record; no stop event and no wake. Only when that record could not be
@@ -6932,6 +7266,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         if recorded:
             return problems
         to, why = rec["administrator"], "PR lifecycle result with no item record"
+        if bundled(to, False):
+            return problems
         try:
             persist_event(to=to, frm=rec["name"], reason=RESULT_REASON, rose=True,
                           item=rec["item"], item_status=None, detail=f"({why}) {text}"[:600],
@@ -6965,6 +7301,18 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     if rec.get("report_evidence") and len(detail) > 600:
         # The routing note is optional. The evidence ID at the end is essential.
         detail = text
+    commented = False
+    if bundle is not None and to in bundle[1].agents:
+        recorded = receipt.get("state") == "posted"
+        if not alert and not receipt:
+            commented = True
+            try:
+                comment(rec["item"], text)
+                recorded = True
+            except Exception as exc:
+                problems.append(f"item comment NOT written ({type(exc).__name__}: {str(exc)[:120]})")
+        if bundled(to, recorded):
+            return problems
     event = None
     try:
         event = persist_event(to=to, frm=rec["name"], reason=RESULT_REASON,
@@ -7001,7 +7349,7 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
                 problems.append(f"live wake of spawner {to} NOT delivered; "
                                 "the durable event is pending")
     try:
-        if not alert and not receipt:
+        if not commented and not alert and not receipt:
             comment(rec["item"], text)
     except Exception as exc:  # noqa: BLE001
         problems.append(f"item comment NOT written ({type(exc).__name__}: {str(exc)[:120]})")
@@ -7466,6 +7814,9 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     # Workspace stashes preserve source, not unrelated database/test scratch.
     # The job has ended; TMPDIR retains its own identity checks and receipt.
     out['tmpdir_teardown'] = remove_job_tmpdir(rec)
+    if rec.get("scratch_identity"):
+        from . import job_tmp
+        out["scratch_teardown"] = job_tmp.remove(rec)
     # Exact external owner declarations also apply to scratch-only jobs.
     from . import event_cleanup
     try:
@@ -7517,6 +7868,8 @@ def _usage_ticket(rec):
                         requester=rec["spawned_by"], now=now, not_before=ready)
     ticket.update(capacity_ready_at=ready, attempt=rec.get("attempt", 1),
                   last_reason="usage limit")
+    if ticket["priority"] is None:
+        ticket["item_unread"] = True
     if "account" in rec:
         ticket["account"] = rec["account"]
     for key in ("request_id", "recruit", "main_red_event", "external_thread", "merge_queue_failure",
@@ -7527,7 +7880,8 @@ def _usage_ticket(rec):
     for key in ("despite_live", "despite_blocker"):
         if rec.get(key):
             ticket[key] = rec[key]["reason"]
-    return ticket
+    from .queue_priority import place
+    return place(ticket, rec.get("item_priority"), rec.get("item_priority_at") or 0)
 
 
 def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None,
@@ -7748,6 +8102,9 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                 summary += f'\nmerge held: proposals retained in mini {name} at head {cursor}'
             elif outcome['phase'] != 'retired':
                 verdict = 'blocked'
+    # Receipt errors and file names can contain arbitrary prose and newlines.
+    # Keep them on the evidence item without parsing them back out of PR text.
+    checkpoint_summary = summary
     from .publication_receipt import merge
     try:
         if note := merge(root, name):
@@ -7778,7 +8135,8 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             try:
                 if note := task_checkpoint.preserve(root, current, api_context=request,
                                                      publication_items=policy.ephemeral.publication_items,
-                                                     verdict=verdict, summary=summary):
+                                                     board_binding=policy.ephemeral.board_binding,
+                                                     verdict=verdict, summary=checkpoint_summary):
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
@@ -7786,8 +8144,14 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             if verdict == 'done' and held.get('set') is False:
                 # First, so that a shortened summary still says why.
                 from . import pr_hold
-                verdict = 'blocked'
-                summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
+                ending = current['end_publication']
+                if (providers.for_record(current).title_drafts and ending.get('state') == 'published'
+                        and ending.get('final') is True and ending.get('pr') and held.get('draft') is True):
+                    if held.get('controller') != 'queued':
+                        summary = f"hold missing on PR #{ending['pr']}, still a draft\n" + summary
+                else:
+                    verdict = 'blocked'
+                    summary = 'BLOCKED: ' + pr_hold.line(held) + '\n' + summary
         if current and not current.get("result"):
             group = current.get("bound_haul") or {}
             if (group.get("started") or group.get("start_pending")) and not group.get("ending"):
@@ -7830,7 +8194,8 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     problems = group_problems + evidence_problems + notify(
         rec, persist_event=persist_event, comment=comment, card_of=card_of,
         is_up=is_up, wake=wake, assignee_of=assignee_of,
-        paused=cfg.ephemeral.paused_agents, legacy=cfg.ephemeral.legacy_job_wakes)
+        paused=cfg.ephemeral.paused_agents, legacy=cfg.ephemeral.legacy_job_wakes,
+        bundle=(root, cfg.notice_bundle, (card_of, is_up, wake)) if cfg.notice_bundle.agents else None)
     if create_evidence is None:
         from .job_evidence import requires_alert_evidence
         if requires_alert_evidence(rec):

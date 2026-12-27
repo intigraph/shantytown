@@ -809,9 +809,14 @@ def worker_governor_admissions(root, reg, workers):
 def admitted_haul(beads, card, verdict, log, *, root=None):
     """Keep refused work queued; both haul triggers use dispatch's own rule."""
     from .frozen import eligible
+    from . import dream_drain
+    maximum = dream_drain.limit(root, card)
     admitted = []
     for bead in eligible(beads, root=root, log=log):
         item = _Item(bead)
+        if maximum is not None and (item.priority is None or item.priority > maximum):
+            log(f"haul: {card.name} {item.id} parked by dream drain (P{maximum} or higher)")
+            continue
         if verdict is not None and verdict.admit_class:
             from .work_class import read_item
             item = read_item(root, item)
@@ -924,6 +929,15 @@ def gate_inputs(root, reg, panes, runtime, me: str | None = None, admits=None,
         else:
             held.append((bid, title, '; '.join(reasons)))
     return sorted(targets) if ok else free, ok, held
+
+
+def pool_inputs(root, reg, ready_beads):
+    """(ready items, HELD-BY-GOVERNOR items) for a job pool.
+
+    gate_inputs' filters without a worker in them: a pool slot starts work
+    whether or not a crew agent is free, so none is looked for and no pane read."""
+    ready_beads = startable_here(root, reg, ready_beads)
+    return throttle(dispatchable(set(), ready_beads), ready_beads, governor_admits(root))
 
 
 def _br_tracker(root, reg):

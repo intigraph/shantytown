@@ -125,6 +125,8 @@ PY
             else echo "  FAIL $2"; fail=1; fi; }
     echo "$out" | sed 's/^/    | /'
     echo "selftest assertions:"
+    chk "test_needs_the_setter confirmation 3" "confirms the third isolated failure"
+    chk "failure trace: confirming whole suite" "replays the suite for stable disagreements"
     chk "HIDDEN"                      "reports HIDDEN"
     chk "test_b_dependent.py::test_needs_the_setter"  "names the hidden test"
     chk "INDUCED"                     "reports INDUCED"
@@ -139,6 +141,39 @@ PY
         echo "  FAIL a clean test was named as a finding"; fail=1
     else echo "  ok   the clean test is not named as a finding"; fi
     [ "$rc" = "1" ] && echo "  ok   exit 1 on a finding" || { echo "  FAIL exit was $rc, want 1"; fail=1; }
+    # Replay a shard that failed both tests against a passing whole run.
+    # No stable disagreement remains to justify a second whole run.
+    probe="$tmp/probe"
+    mkdir "$probe"
+    cat > "$probe/test_retry.py" <<'PY'
+from pathlib import Path
+
+def test_ppp():
+    pass
+
+def test_ppf():
+    counter = Path(".attempts")
+    n = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(n + 1))
+    assert n < 2
+PY
+    echo '2 passed' > "$probe/whole.log"
+    : > "$probe/whole.ids"
+    echo './test_retry.py' > "$probe/alone-0.files"
+    printf '%s\n' test_retry.py::test_ppp test_retry.py::test_ppf > "$probe/alone-0.ids"
+    started=$SECONDS
+    out=$(ORDERCHECK_ROOT="$probe" ORDERCHECK_TESTS=. ORDERCHECK_PHASE=compare \
+        ORDERCHECK_SHARDS=1 ORDERCHECK_SHARD=0 ORDERCHECK_OUTDIR="$probe" "$0" 2>&1)
+    rc=$?
+    echo "unstable confirmation wall seconds: $((SECONDS-started))"
+    chk 'FLAKY --' 'reports unstable retries'
+    chk 'test_ppp (alone over 3 runs: PPP' 'failed alone then PPP is flaky'
+    chk 'test_ppf (alone over 3 runs: PPF' 'failed alone then PPF is flaky'
+    if [ "$rc" != 1 ] || [ -e "$probe/whole2.log" ] || [[ "$out" == *"HIDDEN --"* ]]; then
+        echo "$out"
+        echo "  FAIL expected only flaky findings without a second suite"
+        fail=1
+    fi
     [ "$fail" = "0" ] && { echo "SELFTEST PASSED"; exit 0; } || { echo "SELFTEST FAILED"; exit 1; }
 fi
 
@@ -273,16 +308,7 @@ disagree=$(printf '%s\n%s\n' "$hidden" "$induced" | grep -v '^$' | sort -u)
 flaky=""
 if [ -n "$disagree" ]; then
     echo "== confirm: re-measuring $(printf '%s\n' "$disagree" | wc -l) disagreement(s) =="
-    # shellcheck disable=SC2086
-    $PYTEST -q --tb=short -rfE "$TESTS" > "$outdir/whole2.log" 2>&1
-    rc=$?
-    if { [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 5 ]; } || ! usable "$outdir/whole2.log"; then
-        echo "CANNOT TELL: the confirming whole-suite run produced no result line." >&2
-        cat "$outdir/whole2.log" >&2
-        exit 2
-    fi
-    failure_trace "$outdir/whole2.log" "confirming whole suite"
-    ids_from "$outdir/whole2.log" > "$outdir/whole2.ids"
+    stable=()
     : > "$outdir/flaky.ids"
     for id in $disagree; do
         seen=""
@@ -298,16 +324,38 @@ if [ -n "$disagree" ]; then
             if [ "$rc" -eq 0 ]; then seen="${seen}P"; else seen="${seen}F"; fi
             failure_trace "$outdir/c.log" "$id confirmation $confirm_round"
         done
-        w1=N; grep -qxF "$id" "$outdir/whole.ids"  && w1=Y
-        w2=N; grep -qxF "$id" "$outdir/whole2.ids" && w2=Y
-        if [ "$seen" != "PPP" ] && [ "$seen" != "FFF" ]; then
-            flaky="$flaky    $id (alone over 3 runs: $seen -- not stable)"$'\n'
+        expected=PPP
+        if grep -qxF "$id" "$outdir/alone.ids"; then expected=FFF; fi
+        if [ "$seen" != "$expected" ]; then
+            flaky="$flaky    $id (alone over 3 runs: $seen -- expected $expected)"$'\n'
             echo "$id" >> "$outdir/flaky.ids"
-        elif [ "$w1" != "$w2" ]; then
-            flaky="$flaky    $id (whole run failed=$w1 then $w2 -- not stable)"$'\n'
-            echo "$id" >> "$outdir/flaky.ids"
+        else
+            stable+=("$id")
         fi
     done
+
+    # One expensive replay serves all remaining candidates in a mixed batch.
+    if (( ${#stable[@]} )); then
+        echo "== confirm: repeating whole suite =="
+        # shellcheck disable=SC2086
+        $PYTEST -q --tb=short -rfE "$TESTS" > "$outdir/whole2.log" 2>&1
+        rc=$?
+        if { [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 5 ]; } || ! usable "$outdir/whole2.log"; then
+            echo "CANNOT TELL: the confirming whole-suite run produced no result line." >&2
+            cat "$outdir/whole2.log" >&2
+            exit 2
+        fi
+        failure_trace "$outdir/whole2.log" "confirming whole suite"
+        ids_from "$outdir/whole2.log" > "$outdir/whole2.ids"
+        for id in "${stable[@]}"; do
+            w1=N; grep -qxF "$id" "$outdir/whole.ids"  && w1=Y
+            w2=N; grep -qxF "$id" "$outdir/whole2.ids" && w2=Y
+            if [ "$w1" != "$w2" ]; then
+                flaky="$flaky    $id (whole run failed=$w1 then $w2 -- not stable)"$'\n'
+                echo "$id" >> "$outdir/flaky.ids"
+            fi
+        done
+    fi
     if [ -s "$outdir/flaky.ids" ]; then
         # Drop them from both order sets: a different defect, and leaving them
         # here would bury the real ones.

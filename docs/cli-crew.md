@@ -504,8 +504,25 @@ should share the canonical ST observation and avoid retaining it under another
 independent 15-second output TTL. Check age at final rendering.
 
 At an administrator stop, a routed turn-ended agent whose pane is now at its
-prompt appears in `PRIORITIZE`: `continue <item>` when it holds work, or
-`assign work` when its plate is empty. Background shells are reported as custody
+prompt normally appears in `PRIORITIZE` with `continue <item>` for held work
+or `assign work` for an empty plate. With a declared job pool, only suggest a
+task job for work with a single repository and no explicit wait. Standing roles
+(marked `standing-role` or type `role`), `no-repo`, holds, blocked and parked
+items stay off the job list. A paused, draining or disabled pool, or zero
+capacity across all task harnesses, also suppresses job advice. The stop
+itself still arrives once.
+
+An administrator can run
+`python -m shantytown.stop_event leave-on-lane HOLDER ITEM` from their pane
+to silence the current suggestion on this host. The decision applies to the
+holder and item for up to 24 hours while the status, labels, assignee,
+priority and blockers match the saved values. If a field changes and then
+changes back within those 24 hours, the decision applies again for the
+rest of the original period. Pool changes,
+including a pause and resume, leave the decision in effect. Tracker
+ownership and escalations stay intact.
+
+Background shells are reported as custody
 facts; they never suppress this step, ranked haul pickup, or idle continuation
 nudges. The same holds when Claude Code's footer counts the work as `N shells` or
 `N background tasks` in place of the `shift+tab` hint: without `esc to interrupt`

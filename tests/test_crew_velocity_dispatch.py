@@ -64,6 +64,7 @@ class World:
         monkeypatch.setattr(cli, "_tracker", lambda a, **k: self.tracker)
         monkeypatch.setattr(cli, "_priority_snapshot", lambda a, **kw: (list(self.ready), []))
         monkeypatch.setattr(cli, "_live_by_governor", lambda *a: {})
+        monkeypatch.setattr(vf.Forges, "repo_work", lambda *args: None)
         monkeypatch.setattr(vf.Forges, "repo_events", lambda self, source, cutoff: cv.repo_row(
             cutoff - cv.MERGE_COVERAGE_S - 1, [], [], cutoff))
 
