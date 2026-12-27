@@ -1351,9 +1351,9 @@ requirements = [{ name = "demo" }]
 name = "demo"
 version = "1.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/demo.tar.gz", hash = "sha256:SUM", size = 1 }
+sdist = { url = "https://files.pythonhosted.org/packages/demo-1.0.tar.gz", hash = "sha256:SUM", size = 1 }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/demo.whl", hash = "sha256:SUM", size = 2, upload-time = "2024-01-01T00:00:00Z" },
+    { url = "https://files.pythonhosted.org/packages/demo-1.0-py3-none-any.whl", hash = "sha256:SUM", size = 2, upload-time = "2024-01-01T00:00:00Z" },
 ]
 """.replace("SUM", LOCK_SUM)
 
@@ -1399,6 +1399,17 @@ def test_script_lock_public_artifacts(script_repo, requires, version):
     script.unlink()
     lock.write_text("unrelated working tree")
     guard.commits(read, read("rev-parse", "HEAD^"), read("rev-parse", "HEAD"))
+
+
+def test_script_lock_normalized_artifacts(script_repo):
+    read, _, lock, check = script_repo
+    content = _SCRIPT_LOCK.replace('"demo"', '"demo-lib"').replace("demo-1.0", "demo_lib-1.0")
+    content = content.replace("py3-none-any", "cp310-abi3-manylinux1_i686.manylinux2014_i686")
+    content = content.replace("size = 1", "size = 0").replace("size = 2", "size = 9223372036854775807")
+    lock.write_text(content.replace("2024-01-01T00:00:00Z", "2024-02-29T23:59:59.123Z"))
+    read("add", ".")
+    check(True)
+    check(False)
 
 
 @pytest.mark.parametrize("location", ["manifest", "dependencies", "optional"])
@@ -1457,9 +1468,39 @@ def test_script_lock_manifest_specifier(script_repo, specifier):
     ("files.pythonhosted.org", "user:pass@files.pythonhosted.org"),
     ("files.pythonhosted.org", "files.pythonhosted.org@other.invalid"),
     ("files.pythonhosted.org", "files.pythonhosted.org.invalid"),
-    ("demo.whl", "demo.whl?query"),
-    ("demo.whl", "demo.whl#fragment"),
-    ("demo.whl", LOCK_SUM + ".whl"),
+] + [
+    ("demo-1.0-py3-none-any.whl", bad) for bad in (
+        "", "aa/bb/", "demo.whl", "demo-1.0.tar.gz", "other-1.0-py3-none-any.whl",
+        "demo-2.0-py3-none-any.whl", "demo-1.0-py3--any.whl",
+        "demo-1.0-py3-none.whl", "demo-1.0-py3-none-any..win32.whl",
+        "/demo-1.0-py3-none-any.whl", "../demo-1.0-py3-none-any.whl",
+        "a/./demo-1.0-py3-none-any.whl", "demo-1.0-py3-none-any.whl/",
+    )
+] + [
+    ("demo-1.0.tar.gz", "demo-1.0-py3-none-any.whl"),
+    ("demo-1.0.tar.gz", "demo.tar.gz"),
+    ("demo-1.0.tar.gz", "other-1.0.tar.gz"),
+    ("demo-1.0.tar.gz", "demo-1.1.tar.gz"),
+    ("version = 1", "version = true"),
+    ("revision = 3", "revision = true"),
+    ("revision = 3", "revision = 0"),
+    ("revision = 3", "revision = 4"),
+    ("revision = 3", "revision = 4294967296"),
+    ("size = 1", "size = true"),
+    ("size = 1", "size = -1"),
+    ("size = 2", "size = 1.5"),
+    ("size = 2", "size = 9223372036854775808"),
+    ("size = 1", "size = 18446744073709551616"),
+    ("size = 1", 'size = 1, upload-time = "!"'),
+    ('"2024-01-01T00:00:00Z"', "true"),
+    ("2024-01-01T00:00:00Z", "!"),
+    ("2024-01-01T00:00:00Z", "2023-02-29T00:00:00Z"),
+    ("2024-01-01T00:00:00Z", "2024-01-01T24:00:00Z"),
+    ("2024-01-01T00:00:00Z", "2024-01-01T00:00:00"),
+    ("2024-01-01T00:00:00Z", "2024-01-01T00:00:00.1234Z"),
+    ("demo-1.0-py3-none-any.whl", "demo-1.0-py3-none-any.whl?query"),
+    ("demo-1.0-py3-none-any.whl", "demo-1.0-py3-none-any.whl#fragment"),
+    ("demo-1.0-py3-none-any.whl", LOCK_SUM + ".whl"),
     ("size = 1", "extra = 1, size = 1"),
     ("revision = 3", "revision = 3 # node.example.test"),
     ("revision = 3", "revision = 3 # comment"),
@@ -1500,7 +1541,7 @@ def test_script_lock_requires_complete_tracked_pair(script_repo, case):
 ])
 def test_script_lock_scans_unchanged_artifact(script_repo, word, kind):
     read, _, lock, check = script_repo
-    lock.write_text(_SCRIPT_LOCK.replace("demo.whl", word + ".whl"))
+    lock.write_text(_SCRIPT_LOCK.replace("demo-1.0-py3-none-any.whl", word + "/demo-1.0-py3-none-any.whl"))
     read("add", ".")
     read("commit", "-qm", "existing")
     lock.write_text(lock.read_text().replace("size = 1", "size = 7"))
@@ -1520,7 +1561,7 @@ def test_script_lock_checks_tracker_on_unchanged_artifact(script_repo, monkeypat
         return present and candidate == "r1ab"
 
     monkeypatch.setattr(guard, "item_checker", lambda: exists)
-    lock.write_text(_SCRIPT_LOCK.replace("demo.whl", "r1ab.whl"))
+    lock.write_text(_SCRIPT_LOCK.replace("demo-1.0-py3-none-any.whl", "r1ab/demo-1.0-py3-none-any.whl"))
     read("add", ".")
     read("commit", "-qm", "existing")
     lock.write_text(lock.read_text().replace("size = 1", "size = 7"))

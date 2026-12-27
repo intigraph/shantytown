@@ -3,6 +3,7 @@
 # arming: library -- called by PR creation and both guarded push paths.
 """
 from collections import Counter
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -614,15 +615,62 @@ def _script_dependencies(entries, allowed):
                 raise ValueError
 
 
+_SCRIPT_URL = re.compile(
+    r"https://files\.pythonhosted\.org/packages/"
+    r"(?:[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/)*([^/]+)"
+)
+_SCRIPT_UPLOAD = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z", re.ASCII)
+_PLATFORM = (
+    r"(?:win32|win_(?:amd64|arm64)|macosx_[0-9]{1,2}_[0-9]{1,2}_(?:x86_64|arm64)"
+    r"|(?:manylinux(?:1|2010|2014)|(?:manylinux|musllinux)_[0-9]{1,2}_[0-9]{1,2})"
+    r"_(?:x86_64|aarch64|i686))"
+)
+_SCRIPT_WHEEL = re.compile(
+    rf"-(?:(?:py2\.)?py3-none-any|(?P<cp>cp3[0-9]{{1,2}})-(?:abi3|(?P=cp)t?)-"
+    rf"{_PLATFORM}(?:\.{_PLATFORM})*)\.whl"
+)
+
+
+def _script_artifact(artifact, stem, *, wheel):
+    """Accept normalized tarballs and pure Python or CPython wheels without build tags."""
+    if (artifact.keys() - {"url", "hash", "size", "upload-time"}
+            or not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", artifact["hash"])
+            or type(artifact["size"]) is not int or not 0 <= artifact["size"] < 2**63):
+        raise ValueError
+    if "upload-time" in artifact:
+        stamp = artifact["upload-time"]
+        if not _SCRIPT_UPLOAD.fullmatch(stamp):
+            raise ValueError
+        datetime.fromisoformat(stamp)
+
+    # Check raw path components before any URL normalization can hide empty
+    # segments, traversal or encoded separators.
+    match = _SCRIPT_URL.fullmatch(artifact["url"])
+    if not match or not match[1].startswith(stem):
+        raise ValueError
+    suffix = match[1][len(stem):]
+    if wheel:
+        if not _SCRIPT_WHEEL.fullmatch(suffix):
+            raise ValueError
+    elif suffix != ".tar.gz":
+        raise ValueError
+    artifact["hash"] = False
+
+
 def _script_hash_spans(text):
-    """Prove literal positions against the parsed document, even for repeated hashes."""
+    """Prove literal positions for the supported uv v1 revision 3 subset.
+
+    Require a manifest, release constraints, registry packages and at least
+    one artifact per package. Only allow signed TOML nonnegative sizes and
+    optional UTC timestamps with second or millisecond precision.
+    """
     lock = tomllib.loads(text)
     # Only supported marker comparisons need apostrophes inside a TOML string.
     outside_markers = re.sub(rf'\bmarker[ \t]*=[ \t]*"{_SCRIPT_MARKER.pattern}"', "", text)
     if ("#" in text or "\\" in text or '"""' in text or "'" in outside_markers
             or lock.keys() - {"version", "revision", "requires-python", "manifest", "package"}
             or type(lock["version"]) is not int or lock["version"] != 1
-            or type(lock["revision"]) is not int or lock["revision"] < 1
+            or type(lock["revision"]) is not int or lock["revision"] != 3
             or not _script_specifiers(lock["requires-python"])
             or lock["manifest"].keys() != {"requirements"}
             or not isinstance(lock["package"], list) or not lock["package"]):
@@ -644,15 +692,11 @@ def _script_hash_spans(text):
         wheels = package.get("wheels", [])
         if not isinstance(wheels, list) or not (wheels or "sdist" in package):
             raise ValueError
-        for artifact in wheels + ([package["sdist"]] if "sdist" in package else []):
-            if (artifact.keys() - {"url", "hash", "size", "upload-time"}
-                    or not re.fullmatch(r"https://files\.pythonhosted\.org/packages/[A-Za-z0-9._+/-]+",
-                                        artifact["url"])
-                    or not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", artifact["hash"])
-                    or type(artifact["size"]) is not int or artifact["size"] < 0
-                    or not isinstance(artifact.get("upload-time", ""), str)):
-                raise ValueError
-            artifact["hash"] = False
+        stem = package["name"].replace("-", "_") + "-" + package["version"]
+        for artifact in wheels:
+            _script_artifact(artifact, stem, wheel=True)
+        if "sdist" in package:
+            _script_artifact(package["sdist"], stem, wheel=False)
 
     # tomllib has no source locations. Replacing just the candidate assignments
     # must change exactly the validated leaves and nothing else in the tree.
