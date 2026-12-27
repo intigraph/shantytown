@@ -566,7 +566,10 @@ def test_a_job_cannot_restart_another_agent_through_its_harness(
     def launch(args, updated, panes, runtime, *, reuse_session):
         assert reuse_session and not killed
         assert (tmp_path / "crew" / "crewone.json").read_bytes() == card
-        args._commit_harness_switch(tmp_path / "settings/codex/worker/config.toml")
+        command, selected = args._switch_launch
+        assert Path(selected) == tmp_path / "settings/codex/worker/config.toml"
+        assert f"CODEX_HOME={Path(selected).parent}" in command
+        args._commit_harness_switch()
         restarts.append(updated.pane)
         return cli.OK
 

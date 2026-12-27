@@ -554,11 +554,11 @@ def test_remote_exec_tools_are_denied_to_claude_jobs_only(tmp_path):
 
 
 @pytest.mark.parametrize("extra, off", [({}, True), ({"allow_root": {"reason": "r", "by": "b"}}, False)])
-def test_remote_exec_tools_are_disabled_for_codex_jobs(tmp_path, monkeypatch, extra, off):
+def test_remote_exec_tools_are_disabled_for_codex_jobs(tmp_path, extra, off):
     eph.write(tmp_path, dict(name="eph-task-a1b2c3", job="task", item="it-1", state="live", **extra))
-    target = tmp_path / "config.toml"
+    target = tmp_path / "settings" / "codex" / "worker" / "config.toml"
+    target.parent.mkdir(parents=True)
     target.write_text("")
-    monkeypatch.setattr(provision, "_codex_config", lambda card, root: target)
     card = Card(name="eph-task-a1b2c3", role="worker", workspace=str(tmp_path), harness="codex")
     provision._project_codex_mcp(card, tmp_path, json.dumps(
         {"mcpServers": {"ops": {"type": "http", "url": "http://ops.invalid/mcp"}}}))
