@@ -240,6 +240,7 @@ class Inputs:
     dispatchable_rest: str = ""
     # The state Rule Zero last blocked on, from its ledger.
     zero_last: str | None = None
+    zero_reopened: dict[str, tuple[str, str, float]] = field(default_factory=dict)
     # The declared job pool, or None. With one, its slots and queue take the
     # place of the free workers in ranks 2 and 2a.
     pool: stop_pool.Pool | None = None
@@ -629,11 +630,13 @@ def _dispatch_names(inp: Inputs) -> str:
 def zero_state(inp: Inputs) -> str:
     """The fingerprint Rule Zero refuses to block on twice: the first items and
     the free workers. The count is in it only when no item is named. The number
-    of a pool's free slots is not: jobs end all day, and an item that was started
-    is held and so no longer among the first."""
+    of a pool's free slots is not: jobs end all day. A full pool skips the
+    board, so a job can start and its item reopen between two idle stops."""
     ids = sorted(str(item[0]) for item in inp.dispatchable_items[:NAMED_ITEMS])
     idle = (f"crew={','.join(sorted(inp.free_feedable))}" if inp.pool is None else "pool")
-    return f"{','.join(ids) or inp.dispatchable}|{idle}"
+    state = f"{','.join(ids) or inp.dispatchable}|{idle}"
+    reopened = {i: inp.zero_reopened[i] for i in ids if i in inp.zero_reopened}
+    return f"{state}|{json.dumps(reopened)}" if reopened else state
 
 
 def zero_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
@@ -696,7 +699,7 @@ class Holdings:
     unknown: str = ""
     unread: list = field(default_factory=list)
     peers: tuple = ()
-    reopened: set[str] = field(default_factory=set)
+    reopened: dict[str, tuple[str, str, float]] = field(default_factory=dict)
 
     def why_unworked(self) -> str:
         where = "this host" + (f" or {', '.join(self.peers)}" if self.peers else "")
@@ -774,12 +777,12 @@ def job_holdings(records: JobRecords, board=(), *, now=None) -> Holdings:
     for host, r in records.reports:
         if r["item"] not in newest or r["ended_at"] > newest[r["item"]][1]["ended_at"]:
             newest[r["item"]] = (host, r)
-    reopened = set()
+    reopened = {}
     for item, (host, r) in newest.items():
         if report_holds(r, board.get(item), now):
             held.setdefault(item, _report_why(host, r))
         elif r["verdict"] != "blocked":
-            reopened.add(item)
+            reopened[item] = (host, r["name"], r["settled"][1])
     for child, why in list(held.items()):
         seen, up = {child}, parents.get(child)
         while up and up not in seen:
@@ -1026,6 +1029,7 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
                     # The recruiter skips finished items even after reopening.
                     # Only those exceptions need a hand start.
                     h = read_holdings([*queue[0], *queue[1]])
+                    inp.zero_reopened = h.reopened
                     rows = [r for r in rows if r.get("id") in h.reopened
                             and r["id"] not in h.held]
                 ready, held = feed_mod.pool_inputs(root, reg, rows)
@@ -1045,6 +1049,8 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
                 # second read.
                 seen = queue or ((), ())
                 h = read_holdings([*seen[0], *seen[1]])
+                if pool is not None:
+                    inp.zero_reopened = h.reopened
                 ready = [item for item in ready if item[0] not in h.held]
             except Exception as exc:  # noqa: BLE001 — keep the unfiltered list
                 print(f"stop_policy: Rule Zero holdings read FAILED ({exc!r}) — "

@@ -171,8 +171,11 @@ The line is printed on the final allow (`job-pool` when no other rank decided).
 The administrator's own ready P0s still block at rank 2a while a self slot is
 free, because the pool does not start owned items. A host that declares no pool
 keeps the rule about free feedable workers. The number of free slots is not part
-of the state: jobs end all day, and an item that was started is held and so no
-longer among the first five.
+of the state. A full pool skips the board read, so an item can start, enter
+review and reopen between idle stops. For each reopened item among the first
+five, Rule Zero remembers the reporting host, job name and settlement time.
+Each new settlement followed by reopening earns one fresh prompt. Later edits
+to the same open item do not.
 
 **A ticket that cannot launch takes no slot.** Every queued ticket used to count,
 and the gate allowed a stop beside a slot that then stayed empty. A ticket counts
