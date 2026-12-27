@@ -475,3 +475,66 @@ def test_low_notice_once_with_five_largest(tmp_path, monkeypatch):
     assert "dir1" not in notices[0] and "dir0" not in notices[0]
     tc.low_notice(tmp_path, policy, reading, notices.append, run=run, now=86402)
     assert len(notices) == 2
+
+
+def test_admission_only_ended_cargo_worktrees(tmp_path, monkeypatch):
+    from shantytown import ephemeral as eph
+    monkeypatch.setattr(tc.shutil, "which", lambda name: None)
+    monkeypatch.setattr(tc.shutil, "disk_usage", usage(22))
+    removed = []
+    policy = config.Ephemeral(cache_before_spawn=True, disk_floor_gb=25, disk_path=str(tmp_path))
+    records = []
+    for owner, state in [("old", eph.DONE), ("active", eph.LIVE), ("linked", eph.DONE)]:
+        tree = tmp_path / owner
+        if owner == "linked":
+            tree.symlink_to(tmp_path / "active")
+        else:
+            (tree / "target").mkdir(parents=True)
+        records.append(dict(name=owner, state=state, workspace=str(tree), worktree_of="repo"))
+
+    def jobs(root, *, ended):
+        assert ended
+        return records
+
+    def run(cmd, **kwargs):
+        assert cmd[0] in ("du", "pgrep")
+        return subprocess.CompletedProcess(cmd, int(cmd[0] == "pgrep"), "32")
+
+    monkeypatch.setattr(eph, "records", jobs)
+    monkeypatch.setattr(tc.disk, "purge_build_caches",
+                        lambda tree, **kw: removed.append((tree, kw["owner"])))
+    lines = tc.before_spawn(tmp_path, policy, tc.disk.read(policy, tmp_path), run=run)
+    assert "uv: skipped, uv not installed" in lines
+    assert removed == [(tmp_path / "old", "old")]
+
+
+def test_failed_cleanup_notifies_admin_once(tmp_path, monkeypatch):
+    from shantytown import cli
+    import json
+    (tmp_path / "crew").mkdir()
+    (tmp_path / "crew" / "admin.json").write_text(json.dumps(
+        {"role": "administrator", "pane": "st-admin", "dangerous": True}))
+    monkeypatch.setattr(tc.shutil, "disk_usage", usage(22))
+    monkeypatch.setattr(tc.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli, "_pressure_reap", lambda *args: [])
+    notices = []
+    inbox = SimpleNamespace(deliver=lambda to, body, frm: notices.append((to, body)))
+    monkeypatch.setattr(cli, "_inbox", lambda *a, **kw: inbox)
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "pgrep":
+            return subprocess.CompletedProcess(cmd, 2)
+        assert cmd[0] == "du"
+        return subprocess.CompletedProcess(cmd, 0, "".join(
+            f"{i}\t{cmd[-1]}/folder{i}\n" for i in range(6)))
+
+    monkeypatch.setattr(tc, "_run", run)
+    policy = config.Ephemeral(cache_before_spawn=True, disk_floor_gb=25, disk_path=str(tmp_path))
+    args = SimpleNamespace(root=tmp_path, dry_run=True)
+    assert not cli._spawn_floor_reap(args, policy)
+    assert not notices
+    args.dry_run = False
+    assert cli._spawn_floor_reap(args, policy)
+    assert not cli._spawn_floor_reap(args, policy)
+    assert len(notices) == 1 and notices[0][0] == "admin"
+    assert "folder5" in notices[0][1] and "folder0" not in notices[0][1]

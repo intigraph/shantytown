@@ -278,7 +278,8 @@ class Pass:
 
     def safe(self, path):
         try:
-            if not path.is_absolute() or ".." in path.parts or path == Path("/"):
+            if (not path.is_absolute() or ".." in path.parts or path == Path("/")
+                    or path == Path.home() or ".colima" in path.parts or ".ssh" in path.parts):
                 return False
             if any(parent.is_symlink() for parent in reversed(path.parents)):
                 return False
@@ -440,12 +441,16 @@ def _candidates(p, root):
     pattern = r"(^|/|[[:space:]])(cargo|rustc|rustup)([[:space:]]|$)"
     if p.left("cargo") is None or p.held("cargo", pattern, "cargo"):
         return
+    seen = set()
     for rec in eph.records(root, ended=True):
         if rec.get("state") != eph.DONE or not rec.get("worktree_of"):
             continue
         for entry in [rec, *rec.get("worktrees", [])]:
             if entry.get("workspace"):
                 path = Path(entry["workspace"]) / "target"
+                if path in seen or path.parent.name != rec["name"]:
+                    continue
+                seen.add(path)
                 if p.safe(path) and p.allowed("cargo", path):
                     yield Cache("cargo", path, pattern, [], rec["name"])
 
