@@ -2543,13 +2543,20 @@ def claim_pid_known(pid):
     return type(pid) is int and 0 <= pid <= 2**31 - 1
 
 
+def claim_time_known(value):
+    # Compare before coercion: math.isfinite overflows on large JSON integers.
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
 def claim_active(ticket, now, pid_alive):
-    # An unreadable owner cannot prove death. Keep its reservation while
-    # letting the drain consider unrelated work in the remaining slots.
-    if not claim_pid_known(ticket.get("claimed_by")):
+    since = ticket.get("claimed_at")
+    if not claim_time_known(since):
         return True
-    return (now - (ticket.get("claimed_at") or 0) <= LAUNCH_GRACE_S
-            and pid_alive(ticket.get("claimed_by")))
+    if now - since > LAUNCH_GRACE_S:
+        return False
+    # An unreadable owner cannot prove death during the launch grace period.
+    pid = ticket.get("claimed_by")
+    return not claim_pid_known(pid) or pid_alive(pid)
 
 
 def recovery_exhausted(ticket):

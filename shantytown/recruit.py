@@ -16,7 +16,6 @@ brakes; there is no override.
 from __future__ import annotations
 
 import json
-import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -785,8 +784,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
             for t in queued_now:
                 if t.get("state") == eph.CLAIMED and (
                         not eph.claim_pid_known(t.get("claimed_by"))
-                        or type(t.get("claimed_at")) not in (int, float)
-                        or not math.isfinite(t["claimed_at"])
+                        or not eph.claim_time_known(t.get("claimed_at"))
                         or not t.get("job")):
                     return None, "claim occupancy UNKNOWN"
             # Until settlement the same launch appears in both ledgers. Only

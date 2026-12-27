@@ -2809,6 +2809,8 @@ def test_capacity_task_reservation(capacity_case, monkeypatch, at_release, prior
     ("dead", 1, True), ("expired", 1, True), ("represented", 1, True),
     ("oversized", 1, False), ("oversized_uncapped", 1, False),
     ("launched", 1, False), ("unknown", 1, False),
+    ("huge", 1, False), ("huge_uncapped", 1, False),
+    ("string", 1, False), ("string_uncapped", 1, False),
 ])
 def test_capacity_claim_reservation(capacity_case, monkeypatch, at_release, claim, priority, allowed):
     from dataclasses import replace
@@ -2819,7 +2821,7 @@ def test_capacity_claim_reservation(capacity_case, monkeypatch, at_release, clai
     context = cli._drain_ready_context
     # With two ordinary task slots, counting both a claim and its launch would refuse.
     cap = 3 if claim == "represented" else 2
-    limits = {} if claim == "oversized_uncapped" else {"task": {"max_concurrent": cap}}
+    limits = {} if claim.endswith("_uncapped") else {"task": {"max_concurrent": cap}}
 
     def reserved(a, ctx):
         ctx = context(a, ctx)
@@ -2853,8 +2855,10 @@ def test_capacity_claim_reservation(capacity_case, monkeypatch, at_release, clai
         assert held["id"] == tid and held["state"] == eph.CLAIMED
         if claim == "expired":
             case.offset += eph.LAUNCH_GRACE_S + 1
-        if claim == "unknown":
-            eph.write_kept(eph._ticket_path(case.root, tid), dict(held, claimed_at=None))
+        times = {"unknown": None, "huge": 10**400, "string": "invalid"}
+        kind = claim.removesuffix("_uncapped")
+        if kind in times:
+            eph.write_kept(eph._ticket_path(case.root, tid), dict(held, claimed_at=times[kind]))
         if claim.startswith("oversized"):
             eph.write_kept(eph._ticket_path(case.root, tid), dict(held, claimed_by=2**80))
         if claim in ("represented", "launched"):
@@ -2877,7 +2881,7 @@ def test_capacity_claim_reservation(capacity_case, monkeypatch, at_release, clai
     admitted = [t for t in eph.tickets(case.root) if t["item"] == case.ev["item"]]
     assert len(admitted) == int(at_release and allowed)
 
-    if claim.startswith("oversized"):
+    if kind in times or kind == "oversized":
         assert not pe.settled(case.root)
         assert case.marker.with_suffix(".slot").exists() == at_release
         with eph.lock(case.root):
@@ -2885,9 +2889,32 @@ def test_capacity_claim_reservation(capacity_case, monkeypatch, at_release, clai
                 if ticket["item"].startswith("fill-"):
                     eph.settle(case.root, ticket["id"])
             enqueue("unrelated")
-            other, _ = eph.claim_next(case.root, cap=5, item_state=lambda _: "open", now=now)
+            drain = dict(cap=5, item_state=lambda _: "open",
+                         pid_alive=lambda _: pytest.fail("uncertain claim was probed"))
+            other, _ = eph.claim_next(case.root, now=now, **drain)
             assert other and other["item"] == "unrelated"
-            assert eph.read_ticket(case.root, tid)["state"] == eph.CLAIMED
+            eph.settle(case.root, other["id"])
+            boundary = now + eph.LAUNCH_GRACE_S
+            assert eph.claim_next(case.root, now=boundary, **drain)[0] is None
+            assert eph.read_ticket(case.root, tid)["claim_id"] == held["claim_id"]
+            recovered, _ = eph.claim_next(case.root, now=boundary + 1, **drain)
+            if kind in times:
+                assert recovered is None
+                assert eph.read_ticket(case.root, tid)["state"] == eph.CLAIMED
+                return
+            assert recovered and recovered["id"] == tid and recovered["recoveries"] == 1
+            assert recovered["claim_id"] != held["claim_id"]
+            assert not eph.owns_claim(case.root, held)
+            assert eph.claim_next(case.root, cap=5, now=boundary + 1,
+                                  item_state=lambda _: "open", pid_alive=lambda _: True)[0] is None
+            eph.settle(case.root, tid)
+
+        case.offset += eph.LAUNCH_GRACE_S + 1
+        if not at_release:
+            case.offer()
+        case.release()
+        case.release()
+        assert [t["item"] for t in eph.tickets(case.root)] == [case.ev["item"]]
 
 
 @pytest.mark.parametrize("at_release", [False, True])
