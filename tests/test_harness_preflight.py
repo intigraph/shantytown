@@ -332,7 +332,7 @@ def test_failed_commit_preserves_workspace_policy(live_admin, monkeypatch, failu
 @pytest.mark.parametrize("override", [True, False])
 def test_late_missing_stop_preserves_session(live_admin, monkeypatch, override, capsys):
     root, reg, switch, panes = live_admin
-    before = replace(reg.get("scratch"), harness="codex", chrome=False)
+    before = replace(reg.get("scratch"), harness="codex")
     reg.set(before)
     role = cli._emit_role_settings(root, {"administrator"})[0]
     agent = root / "settings" / harness.get("claude").agent_settings_name("scratch")
@@ -347,3 +347,36 @@ def test_late_missing_stop_preserves_session(live_admin, monkeypatch, override, 
     assert switch("claude", "--now") == cli.REFUSED
     assert "lifecycle hooks" in capsys.readouterr().err
     assert reg.get("scratch") == before and panes.exists("original")
+
+
+def test_valid_late_override_reaches_respawn(live_admin, monkeypatch):
+    root, reg, switch, panes = live_admin
+    reg.set(replace(reg.get("scratch"), harness="codex"))
+    role = cli._emit_role_settings(root, {"administrator"})[0]
+    agent = root / "settings" / harness.get("claude").agent_settings_name("scratch")
+
+    def add_override(*args, **kwargs):
+        agent.write_bytes(role.read_bytes())
+        return []
+
+    replaced = []
+
+    def stop_at_respawn(session, cwd):
+        replaced.append(session)
+        raise RuntimeError("stop before launching a process")
+
+    monkeypatch.setattr(cli, "provision_ws", add_override)
+    monkeypatch.setattr(panes, "respawn", stop_at_respawn)
+    assert switch("claude", "--now") == cli.REFUSED
+    assert replaced == ["original"]
+    assert reg.get("scratch").harness == "claude"
+
+
+@pytest.mark.parametrize("name", ["openai", "ollama", "lmstudio"])
+def test_builtin_provider_needs_no_custom_table(conversion, name):
+    from shantytown import codex_auth
+
+    root, _, _ = conversion
+    config = root / "config.toml"
+    config.write_text(f'model_provider = "{name}"\n')
+    assert codex_auth.provider_key(config) is None
