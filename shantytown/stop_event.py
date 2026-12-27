@@ -601,9 +601,10 @@ def _ephemeral_bounds(root: Path, me: str, context_k, now: float | None = None,
         if not rec.get("bound_warned"):
             rec["bound_warned"] = cause
             eph.write(root, rec)
+            summary = eph.report_args(rec, "findings") if rec.get("harness") == "codex" else "--summary-file -"
             reason = (f"EPHEMERAL BOUND REACHED ({cause}). Stop working now and report "
                       f"one accepted result: `st agent spawn --report --verdict <blocked|done|...> "
-                      f"--summary-file -` with what you found. Your next stop ends this "
+                      f"{summary}` with what you found. Your next stop ends this "
                       f"job either way.")
             print(json.dumps({"decision": "block", "reason": reason}))
             return "warned"

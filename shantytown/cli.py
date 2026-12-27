@@ -171,6 +171,7 @@ from __future__ import annotations
 
 from .plate_capacity import PlateFull, CapacityUnknown
 import argparse
+import errno
 import contextlib
 import dataclasses
 import functools
@@ -6906,7 +6907,18 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, statem
     return (rec if detached else eph.read(a.root, name) or rec), problems
 
 
-def _spawn_report_end(a, name, verdict, summary, **kw):
+_REPORT_STORAGE_ERRORS = (errno.EROFS, errno.EACCES, errno.EPERM)
+
+
+def _report_storage_message(error):
+    return (
+        f"cannot store report ({errno.errorcode[error.errno]}). "
+        "Write the report to a file in your own folder and run ONE plain command: "
+        "st agent spawn --report --verdict V --summary-file FILE. Nothing was saved."
+    )
+
+
+def _spawn_report_end(a, name, verdict, summary, *, retry_safe=False, **kw):
     """The ending a job reports from inside its own pane. Marked until it has
     returned, so that the teardown it starts, or a reaper, does not stop it."""
     from . import ephemeral as eph
@@ -6914,8 +6926,28 @@ def _spawn_report_end(a, name, verdict, summary, **kw):
         pane_pid = _panes(a).pane_pid(f"st-{name}")
     except (AttributeError, OSError, RuntimeError, ValueError):
         pane_pid = None
-    with eph.reporting(a.root, name, pane_pid):
-        return _spawn_end(a, name, verdict, summary, "report", detached=True, **kw)
+    entered = False
+    try:
+        with eph.reporting(a.root, name, pane_pid):
+            entered = True
+            return _spawn_end(a, name, verdict, summary, "report", detached=True, **kw)
+    except (eph.Refused, OSError) as error:
+        cause = error.__cause__ if isinstance(error, eph.Refused) else error
+        if not retry_safe or not isinstance(cause, OSError) or cause.errno not in _REPORT_STORAGE_ERRORS:
+            raise
+        # A directory sync or teardown can fail after the atomic replacement.
+        # An absent or unreadable record proves nothing about delivery.
+        try:
+            current = eph.read(a.root, name)
+        except (OSError, ValueError, eph.Refused):
+            current = None
+        if (not current or "result" not in current or current["result"] is not None
+                or (entered and not current.get("read_only") and (
+                    current.get("end_publication") or current.get("bound_haul") or current.get("mini")))):
+            if isinstance(error, OSError):
+                raise eph.Refused(str(error)) from error
+            raise
+        raise eph.Refused(_report_storage_message(cause)) from error
 
 
 def _spawn_release_slot(a, policy, actor, role_of):
@@ -6990,8 +7022,52 @@ def _report_identity(a, policy, actor, inside):
     return me
 
 
-def _report_ledger_read_only(root, name):
-    import errno
+def _first_lock_report_message(job, report, error):
+    import shlex
+    from . import bound_haul, ephemeral as eph
+
+    failure = f"cannot lock report ledger ({errno.errorcode[error.errno]})"
+    if not isinstance(job, dict) or "result" not in job or job["result"] is not None:
+        return failure
+    group = job.get("bound_haul") or {}
+    # A recorded review head means that the verdict comment may already be out.
+    if (job.get("end_publication") or job.get("reviewed_head")
+            or not isinstance(group, dict) or group.get("ending")):
+        return failure
+    if report.member:
+        # A member can already have evidence even though the job has no result.
+        rows = group.get("members")
+        if (not group.get("started") or group.get("handoff") or group.get("context_stop")
+                or not isinstance(rows, list) or not all(isinstance(m, dict) for m in rows)):
+            return failure
+        row = bound_haul.pending(group)
+        if (not row or row.get("id") != report.member or row.get("reported") or row.get("result_child")
+                or report.begin_member == ("base" in row)):
+            return failure
+    if job.get("harness") != "codex":
+        return None
+    if job.get("job") != "review" and not group:
+        return _report_storage_message(error)
+
+    command = ["st", "agent", "spawn", "--report"]
+    if report.member:
+        command.extend(["--member", report.member])
+    if report.begin_member:
+        command.append("--begin-member")
+        action = "Run ONE plain command"
+    else:
+        action = "Write the report to the indicated file and run ONE plain command"
+        command.extend(["--verdict", report.verdict or "V"])
+        if job.get("job") == "review":
+            if report.head or report.verdict in ("approve", "request-changes"):
+                command.extend(["--head", report.head or "SHA"])
+            if report.evidence:
+                command.extend(["--evidence", report.evidence])
+        command.extend(["--summary-file", str(eph.report_file(job))])
+    return f"{failure}. Nothing was saved. {action}: {shlex.join(command)}"
+
+
+def _report_ledger_read_only(root, name, *, report=None):
     from . import ephemeral as eph
 
     # Check before posting comments or changing a member. Once delivery starts
@@ -7000,6 +7076,18 @@ def _report_ledger_read_only(root, name):
         with eph.run_lock(root, name):
             return False
     except OSError as error:
+        if error.errno not in _REPORT_STORAGE_ERRORS:
+            raise
+        if report is not None:
+            try:
+                job = eph.read(root, name)
+                if eph.reporter(root, name) is not None:
+                    job = None
+            except (OSError, ValueError, eph.Refused):
+                job = None
+            if message := _first_lock_report_message(job, report, error):
+                print(message, file=sys.stderr)
+                return True
         if error.errno != errno.EROFS:
             raise
         print("Nothing was saved. The ledger is read-only. The command must stand alone. Please "
@@ -7477,7 +7565,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # Migrated hosts require the verified job principal. Compatibility
             # mode retains the workspace/ancestry and matching-claim checks.
             me = _report_identity(a, policy, actor, inside)
-            if not a.dry_run and _report_ledger_read_only(a.root, me):
+            if not a.dry_run and _report_ledger_read_only(a.root, me, report=a):
                 return REFUSED
             # Before the verdict is read: a job that dropped its own deny rules
             # has no verdict worth taking, whatever it says.
@@ -7485,14 +7573,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 return _spawn_settings_changed(a, me, changed)
             if member:
                 from . import bound_haul
-                if a.dry_run or getattr(a, "summary_file", None) or (begin and a.verdict):
-                    raise eph.Refused("use --begin-member or an inline member result")
+                member_summary = a.summary or ""
+                if a.dry_run or (begin and (a.verdict or getattr(a, "summary_file", None))):
+                    raise eph.Refused("use --begin-member or a member result")
+                if getattr(a, "summary_file", None):
+                    member_summary = eph.read_report_file(eph.read(a.root, me) or {}, a.summary_file)
                 tracker = _tracker(a)
                 report_unsaved = False
                 with _declared_actor(tracker, me):
                     message, reason = bound_haul.record(
                         a.root, me, tracker, _spawn_result_evidence(a), _spawn_item_comment(a, actor=me),
-                        member, begin, a.verdict, a.summary or "",
+                        member, begin, a.verdict, member_summary,
                         lambda rec, row: _haul_challenger(a, cfg, policy, tracker, rec, row))
                 print(message, flush=True)
                 if reason:
@@ -7529,17 +7620,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # Before any write: a refused statement must leave the report free to run again.
             said = _spawn_statement(a, job)
             attended = eph.attended_review(job)
+            file_summary = None
             if (not job.get("uid_binding") and getattr(a, "summary_file", None) is not None
                     and str(a.summary_file) != "-"):
-                # An appended `--summary-file <path>` would publish any file the
-                # job's UID can read; only inline text or stdin is admitted.
-                raise eph.Refused("an attended job reports inline with --summary or on stdin (--summary-file -)")
+                file_summary = eph.read_report_file(job, a.summary_file)
             if a.dry_run:
                 print(f"would report {me}: {a.verdict}")
                 return OK
-            summary = _spawn_summary(a)
+            summary = file_summary if file_summary is not None else _spawn_summary(a)
             if not summary.strip():
-                raise eph.Refused("--report needs a nonempty summary; use --summary '<summary>' directly")
+                raise eph.Refused("--report needs a nonempty summary")
             from . import entities_used
             if entities_used.briefed(job):
                 # Warn, never refuse: enforcement waits on the measured share.
@@ -7578,7 +7668,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     evidence, posted = "", f"PR verdict comment unproved: {type(exc).__name__}"
                 if posted:
                     summary = (summary.rstrip() + "\n\n" + posted).strip()
-            if a.verdict in ("blocked", "failed") and (job.get('job') != 'task' or not policy.task_publish_first):
+            recover_work = a.verdict in ("blocked", "failed") and (
+                job.get('job') != 'task' or not policy.task_publish_first)
+            if recover_work:
                 recovery = {**job, "name": me}
                 if pushed := eph.push_stranded_work(recovery, gh=_gh_json):
                     summary = (summary.rstrip() + "\n\n" + pushed).strip()
@@ -7642,7 +7734,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # The PR may have moved since the launch. `head` stays the launch pin,
                 # and a verdict settles a lost review only at the head that was read.
                 _spawn_record_landing(a.root, me, a.head, field="reviewed_head")
-            rec, problems = _spawn_report_end(a, me, a.verdict, summary, statement=said)
+            rec, problems = _spawn_report_end(
+                a, me, a.verdict, summary, statement=said,
+                retry_safe=job.get("harness") == "codex" and (not recover_work or job.get("read_only"))
+                and job.get("job") != "review")
             if problem:
                 problems = [problem, *problems]
             for p in problems:
@@ -9458,7 +9553,7 @@ def _spawn_prompt_text(rec):
     from . import investigate_alert
     if investigate_alert.alert_ticket(rec):
         from .alert_triage_job import frozen_prompt
-        return frozen_prompt(investigate_alert.job_identity(rec))
+        return frozen_prompt(investigate_alert.job_identity(rec), rec.get("harness"))
     from . import pr_events as pe
     if not rec.get("external_thread"):
         return _spawn_main_red_prompt(rec)

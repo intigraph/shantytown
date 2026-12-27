@@ -3595,7 +3595,7 @@ def render_dropped(ts: list[dict], now: float) -> list[str]:
 # arbitrary files. gh rules are bound to the job's exact PR and repo. The job
 # has NO write channel of its own: it does not run `gh pr comment`; st posts
 # its stdin summary as the verdict comment (cli._spawn_post_review_comment),
-# and an attended --report refuses a --summary-file path. A prefix rule cannot
+# and Claude refuses report file paths. A prefix rule cannot
 # stop arguments appended after it, so no allowed command may write a file or
 # send data elsewhere whatever is appended.
 _DENY = ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch",
@@ -5111,6 +5111,52 @@ def card_for(rec: dict, *, unattended: bool) -> dict:
 
 # --- the job prompt -----------------------------------------------------------
 
+def report_file(rec: dict) -> Path:
+    # Keep the summary out of the checkout and automatic source checkpoints.
+    folder = job_tmpdir(rec) if not rec.get("uid_binding") else None
+    return (folder or Path(".")) / "report.txt"
+
+
+def report_args(rec: dict, example: str) -> str:
+    if rec.get("harness") == "codex":
+        return f"--summary-file {report_file(rec)}"
+    return f"--summary '{example}'"
+
+
+def report_instruction(rec: dict) -> str:
+    if rec.get("harness") == "codex":
+        return (f"Write your nonempty summary (under 1500 chars) to {report_file(rec)}. "
+                "Run the report as ONE plain command. Do not wrap it in a heredoc, pipe or shell script.")
+    return "Run this command directly with ONE quoted summary. Do not wrap it in a heredoc or pipe."
+
+
+def read_report_file(rec: dict, path: Path) -> str:
+    # A prefix permission accepts appended options. Never turn it into a
+    # reader for arbitrary paths, even via a link or a swapped directory.
+    folder = job_tmpdir(rec)
+    if rec.get("harness") != "codex" or not folder or path != report_file(rec):
+        raise Refused("use inline text, stdin (--summary-file -) or the designated Codex report file")
+    try:
+        directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            meta = os.fstat(directory)
+            if meta.st_uid != os.geteuid() or stat.S_IMODE(meta.st_mode) != 0o700:
+                raise Refused("unsafe report directory")
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1:
+                raise Refused("unsafe report file")
+            data = stream.read(65537)
+            if len(data) > 65536:
+                raise Refused("report file exceeds 64 KiB")
+            return data.decode("utf-8")
+    except (OSError, UnicodeError) as error:
+        raise Refused(f"cannot read report file ({error})") from None
+
+
 _REPORT_RULE = """Run the report command alone in its own call, with no ;, &&, pipe or wrapper.
 Only one ACCEPTED report counts. A refused report does not count.
 If st says nothing was saved, correct the report and run the same command again.
@@ -5127,9 +5173,8 @@ You never spawn agents, never take other board work, and never change items othe
 
 """ + _REPORT_RULE + """
 When you are done, report (this posts your result on {item}, tells {administrator}, and tears you down):
-  st agent spawn --report --verdict <{verdicts}> --summary '<nonempty summary, under 1500 chars>'
-Run this command directly with the summary as ONE quoted argument. Do not wrap it in a heredoc,
-pipe, shell script or bash -c: the attended Codex report permission matches the direct command only.
+  st agent spawn --report --verdict <{verdicts}> {report_args}
+{report_instruction}
 {item_outcome}If you cannot do the job, report --verdict blocked with what is missing. Do not keep trying past your bounds.
 """
 
@@ -5242,7 +5287,8 @@ _BOUND_COMMON = """You are {name}, an ephemeral task agent for bound haul {item}
 Do not spawn agents or take other work. Record member results only through the controller.
 """ + _REPORT_RULE + """
 After the last eligible member, send one final job report. Run this command directly:
-st agent spawn --report --verdict <done|blocked|failed> --summary '<one quoted summary>'
+st agent spawn --report --verdict <done|blocked|failed> {report_args}
+{report_instruction}
 Report done for the combined delivery if at least one member succeeded and publication is eligible.
 If no member succeeded, report blocked or failed.
 """
@@ -5274,7 +5320,7 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
    findings: `gh pr comment {pr} --repo {repo} --body-file -`. (One shared forge account: a forge approval is
    impossible and does not count. The approval that counts is the signed verdict record st writes in step 5.)
 5. NEVER push, never merge, never edit the branch. Report with the head you read and the comment's URL:
-     st agent spawn --report --verdict <approve|request-changes> --head <sha> --evidence <comment-url> --summary '<summary>'
+     st agent spawn --report --verdict <approve|request-changes> --head <sha> --evidence <comment-url> {review_args}
    st signs that verdict as a Quipu GateApproval record naming you as the reviewer; the merge gate reads it.""",
     "review_attended": """JOB: an INDEPENDENT, NON-AUTHOR review of {repo}#{pr}.
 1. Read the PR at its current head: `gh pr view {pr} --repo {repo} --json headRefOid,author,title,body,files,commits`
@@ -5289,10 +5335,10 @@ mode, and wait for that same process. If the wait ends first, wait again; never 
    request changes on it. Only `blocking_run_ids` and `blocking_job_ids` count against CI; `pending_job_ids` or a
    newer run still running is pending, not red. Report `hold` separately from CI.
    If the read is refused, CI is UNKNOWN: say so, never guess it.
-4. Do NOT comment on the PR, push, merge or edit anything: your permissions allow only the commands above.
+4. Do NOT comment on the PR, push, merge or edit source: your permissions allow only the commands above.
    st posts your summary as the ONE verdict comment on the PR.
-5. Report with the summary as ONE quoted argument (never a file), headed APPROVE or REQUEST CHANGES with numbered findings:
-     st agent spawn --report --verdict <approve|request-changes> --head <sha> --summary '<summary>'
+5. Report with a summary headed APPROVE or REQUEST CHANGES with numbered findings:
+     st agent spawn --report --verdict <approve|request-changes> --head <sha> {review_args}
    st posts it on the PR, then signs the verdict record naming you as the reviewer.""",
     "merge": """JOB: merge {repo}#{pr} at EXACTLY head {head} THROUGH THE SERIALIZED MERGE LANE. st holds the lane for {repo}
 for you for as long as you live; it is why no other merge can run beside you. Never merge any other PR or head.
@@ -5603,6 +5649,8 @@ def prompt(rec: dict) -> str:
         from .grants import briefing
         from .job_context import render as render_context
         fields = dict(rec, target=target, verdicts="|".join(job_verdicts(rec)),
+                      report_args=report_args(rec, "<nonempty summary, under 1500 chars>"),
+                      report_instruction=report_instruction(rec),
                       bounds=_bounds_prompt(rec), item_outcome="")
         return (first + _COMMON.format(**fields) + "\n" + read_only_job.job_text(rec)
                 + "\n\n" + _directive_read() + _item_block(rec) + render_context(rec.get("quipu_context"))
@@ -5665,6 +5713,8 @@ def prompt(rec: dict) -> str:
                   target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
+                  report_args=report_args(rec, "<nonempty summary, under 1500 chars>"),
+                  report_instruction=report_instruction(rec), review_args=report_args(rec, "<summary>"),
                   bounds=_bounds_prompt(rec), item_outcome=item_statement(rec))
     # Protected jobs must never inherit the attended triage prompt's permission
     # to fix and publish. UID binding is controller ledger data, not an agent
