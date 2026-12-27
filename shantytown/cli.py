@@ -7030,7 +7030,9 @@ def _first_lock_report_message(job, report, error):
     if not isinstance(job, dict) or "result" not in job or job["result"] is not None:
         return failure
     group = job.get("bound_haul") or {}
-    if job.get("end_publication") or not isinstance(group, dict) or group.get("ending"):
+    # A recorded review head means that the verdict comment may already be out.
+    if (job.get("end_publication") or job.get("reviewed_head")
+            or not isinstance(group, dict) or group.get("ending")):
         return failure
     if report.member:
         # A member can already have evidence even though the job has no result.

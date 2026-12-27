@@ -9411,7 +9411,7 @@ def test_codex_first_lock_no_replay(codex_report, monkeypatch, capsys, state):
     assert "again" not in err and "st agent spawn" not in err
 
 
-@pytest.mark.parametrize("state", ["active", "publication", "missing", "stored"])
+@pytest.mark.parametrize("state", ["active", "publication", "reviewed", "missing", "stored"])
 def test_codex_review_first_lock_no_replay(codex_report, monkeypatch, capsys, state):
     import errno
     root, rec, path = codex_report
@@ -9420,6 +9420,9 @@ def test_codex_review_first_lock_no_replay(codex_report, monkeypatch, capsys, st
         monkeypatch.setattr(eph, "reporter", lambda *args: {"pid": None})
     elif state == "publication":
         rec["end_publication"] = {"state": "unknown"}
+    elif state == "reviewed":
+        # The verdict comment is out, the ending never started.
+        rec["reviewed_head"] = "a" * 40
     elif state == "missing":
         del rec["result"]
     else:
