@@ -362,3 +362,27 @@ def test_required_checks_must_be_proven_on_current_head(tmp_path, problem):
         commit["statusCheckRollup"] = None
     data = sweep(tmp_path, provider, NOW+1440)
     assert data["complete"] and "work" not in data["repos"]["o/r"]
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("parent,members", [(None, ["a"]), (None, []), ("haul", ["a"])])
+def test_bound_job_requires_parent_for_idle_evidence(tmp_path, live, parent, members):
+    provider = reader(inventory())
+    for offset in (0, 720, 1440):
+        data = sweep(tmp_path, provider, NOW+offset)
+        assert data["lead_work"]["owen"]["items"] == [dict(state="runnable", since=NOW)]
+
+    job = dict(state="live" if live else "queued", kind="task" if members else "sweep",
+               item=parent, bound_members=members)
+    if not live:
+        queue = ephemeral.queue_dir(tmp_path)
+        queue.mkdir(parents=True)
+        (queue / "q-000000000000.json").write_text(json.dumps(job))
+    data = sweep(tmp_path, provider, NOW+2160, live=[job] if live else [])
+    assert data["complete"] and data["idle_with_ready_seconds"]["owen"] == 2160
+    if members and parent is None:
+        assert "lead_work" not in data
+    elif members:
+        assert data["lead_work"]["owen"]["items"] == [dict(state="running" if live else "queued")]
+    else:
+        assert data["lead_work"]["owen"]["items"] == [dict(state="runnable", since=NOW)]

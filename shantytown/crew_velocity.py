@@ -271,11 +271,14 @@ def _job_items(jobs):
         members = job.get("bound_members", [])
         if not isinstance(members, list) or not all(isinstance(m, str) and m for m in members):
             raise ValueError("invalid job members")
+        item = job.get("item")
+        # As in haul_holds, an itemless sweep cannot reserve haul members.
+        if item is None and not members:
+            continue
+        if not isinstance(item, str) or not item:
+            raise ValueError("invalid job item")
+        items.add(item)
         items.update(members)
-        if job.get("item") is not None:
-            if not isinstance(job["item"], str) or not job["item"]:
-                raise ValueError("invalid job item")
-            items.add(job["item"])
     return items
 
 
