@@ -1268,7 +1268,8 @@ whole pass within the original 90 seconds.
 
 A locked or archived GitHub repository, or an archived Forgejo repository
 or one with pull requests disabled, reports a frozen queue. The counted
-Forgejo pull listing proves holds and drafts. Other Forgejo changes leave
+Forgejo pull listing proves holds and drafts, including the extra hold
+label configured for that repository in `[ephemeral.forge_hold_labels]`. Other Forgejo changes leave
 the record unknown because the listing lacks head checks and reviews.
 The private `velocity/work.json` keeps continuous clocks by repository, PR,
 head and phase, and by lead and ready item. The first observation after

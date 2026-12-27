@@ -279,11 +279,12 @@ def _flags(*values):
     return any(values)
 
 
-def _held(labels):
+def _held(labels, extra=()):
+    from .review_hold import HOLD_NAMES
     if not isinstance(labels, list):
         raise Unknown("missing labels")
     names = {label["name"].casefold() for label in labels}
-    return bool(names & {"hold", "do-not-merge"})
+    return bool(names & (HOLD_NAMES | {name.casefold() for name in extra}))
 
 
 def _github_state(row):
@@ -432,7 +433,7 @@ class Forgejo(Provider):
     # listing answers the same question in a fraction of a second.
     pulls_filter = "&type=pulls"
 
-    def work(self, repo, stamp, previous):
+    def work(self, repo, stamp, previous, *, hold_labels=()):
         info = self._identity[repo]
         frozen = _flags(info["archived"]) or not _flags(info["allow_pull_requests"])
         pulls = []
@@ -445,7 +446,7 @@ class Forgejo(Provider):
                 self.check_pull(repo, row, row["number"])
                 if row["state"] != "open" or not 0 < _stamp(row["updated_at"]) <= stamp:
                     raise Unknown("inconsistent pull inventory")
-                if _held(row["labels"]):
+                if _held(row["labels"], hold_labels):
                     state = "held"
                 elif _flags(row["draft"]):
                     state = "draft"
@@ -579,8 +580,11 @@ class Forges:
     def repo_events(self, source: Source, cutoff: int) -> dict:
         return self.provider(source.forge).repo_events(source.repo, cutoff)
 
-    def repo_work(self, source: Source, cutoff: int, previous: dict):
+    def repo_work(self, source: Source, cutoff: int, previous: dict, forge_hold_labels: dict):
         provider = self.provider(source.forge)
+        if source.forge == "forgejo":
+            return provider.work(source.repo, cutoff, previous,
+                                 hold_labels=forge_hold_labels.get(source.repo, ()))
         return provider.work(source.repo, cutoff, previous)
 
     def _commit(self, link):

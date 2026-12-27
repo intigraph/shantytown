@@ -24911,7 +24911,8 @@ def _crew_velocity_census(a, cfg, agents, panes, governors, verdicts, forges, bu
 
     sources = cv.Sources(lanes=lanes, ready_rows=ready_rows, leads=leads,
                          repo_events=forges.repo_events, live_jobs=live,
-                         repo_work=forges.repo_work,
+                         repo_work=lambda source, at, previous: forges.repo_work(
+                             source, at, previous, cfg.ephemeral.forge_hold_labels if cfg.ephemeral else {}),
                          repos=lambda: forges.inventory(cfg.velocity_repos), stale=stale,
                          check_budget=budget.timeout)
     return "crew velocity: " + cv.tend_callback(root, Path(cfg.velocity_census), sources,

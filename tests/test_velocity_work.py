@@ -158,6 +158,13 @@ def test_forgejo_requires_count_and_definite_exclusion(tmp_path):
     total = 2
     assert "work" not in sweep(tmp_path, provider)["repos"]["o/r"]
     total = 1
+    row.update(labels=[dict(name="Pause")], draft=False)
+    forges = vf.Forges({"forgejo": lambda: provider})
+    source = vf.Source("git.example", "o/r", "forgejo")
+    detail, _ = forges.repo_work(source, NOW, {}, {"o/r": ("hold", "pause")})
+    assert detail["changes"][0]["state"] == "held"
+    with pytest.raises(cv.Unknown):
+        forges.repo_work(source, NOW, {}, {"o/other": ("hold", "pause")})
     row.update(labels=[], draft=False)
     assert "work" not in sweep(tmp_path, provider)["repos"]["o/r"]
 
