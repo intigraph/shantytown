@@ -1874,6 +1874,9 @@ class ClaudeRuntime:
         return harness_mod.for_card(card, root=self._root).hooks(card)
 
     def compose(self, card: Agent) -> str:
+        return self.compose_launch(card)[0]
+
+    def compose_launch(self, card: Agent, *, prepare_account=False) -> tuple[str, str]:
         """Build the launch string, or RAISE. Never returns a settings-less launch.
 
         Order matters. Resolve the harness the CARD names FIRST — an unknown one
@@ -1886,7 +1889,7 @@ class ClaudeRuntime:
         from . import job_launch
         prepared = job_launch.for_card(self._root, card)
         if prepared:
-            return job_launch.command(*prepared)
+            return job_launch.command(*prepared), prepared[0]["settings"]
         # THE ARGV, THE SETTINGS FORMAT, AND THE CAPABILITY ARE ALL THE HARNESS'S
         # (harness.py). This method keeps only what is the RUNTIME's — the
         # settings-or-nothing invariant and the assert below — and asks the harness
@@ -1902,7 +1905,8 @@ class ClaudeRuntime:
         require_capability(program, card, consequence="Nothing launched.",
                            catalog=deployment_catalog(self._root))
         from .account_auth import settings_path as account_settings_path
-        settings_path = account_settings_path(card, self._resolve(card), self._root)
+        settings_path = account_settings_path(card, self._resolve(card), self._root,
+                                             prepare=prepare_account)
         if not settings_path:
             # A new store may have a card whose role has never been emitted.
             # Name the generating command, rooted to THIS store, so repair does
@@ -1943,7 +1947,7 @@ class ClaudeRuntime:
             "compose produced a settings-less launch"
         from .account_auth import wrap
         from .credentials import wrap as credential_wrap
-        return credential_wrap(card, wrap(card, launch, self._root), self._root)
+        return credential_wrap(card, wrap(card, launch, self._root), self._root), settings_path
 
     def settings_path(self, card: Agent) -> str | None:
         """The graph-aware settings artifact resolved for this launch."""
@@ -1970,7 +1974,7 @@ class ClaudeRuntime:
         from .account_auth import settings_path
         settings_path(card, self._resolve(card), self._root, prepare=True)
 
-    def start(self, card: Agent, pane: str) -> None:
+    def start(self, card: Agent, pane: str, *, command: str | None = None) -> None:
         """The seam: compose (may refuse) THEN deliver via Panes. Panes stays
         runtime-blind — it only ever sees a finished string.
 
@@ -1987,8 +1991,12 @@ class ClaudeRuntime:
         # purpose — that is what starting an agent IS. The send guard
         # (tmux.PaneNotAgent) refuses shells for message traffic, and this
         # is the one caller for which a shell is the correct target.
-        self.prepare_account_settings(card)
-        self._panes.send(pane, self.compose(card), allow_shell=True)
+        # A switch already projected the kit into the admitted home. Another
+        # account copy here would erase it after the old pane was gone.
+        if command is None:
+            self.prepare_account_settings(card)
+            command = self.compose(card)
+        self._panes.send(pane, command, allow_shell=True)
 
     def is_live(self, screen: str) -> bool:
         """Is the runtime OBSERVED live in this captured pane? Runtime-specific:

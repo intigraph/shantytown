@@ -4077,8 +4077,12 @@ def _default_settings(root: Path, agents=(), *, prepare_missing=False):
         if (program.name in ("claude", "codex")
                 and (card.name in load(root).operator_capture_by_agent
                      or capture_stamp.is_file())):
-            p, _, rendered, _ = _render_role_settings(root, profile, program.name, agent=card.name)
-            write_text_atomic(p, rendered)
+            p, existing, rendered, _ = _render_role_settings(root, profile, program.name, agent=card.name)
+            if program.name == "codex":
+                from .codex import publish_rendered
+                publish_rendered(p, existing, rendered)
+            else:
+                write_text_atomic(p, rendered)
             # Remember ownership so removing an opt-in restores the role default.
             write_text_atomic(capture_stamp, "managed\n")
             return str(p)
@@ -12898,11 +12902,16 @@ def _prepare_harness_switch(a, card, agents):
         from .agy import check_workspace_controls
         check_workspace_controls(card.workspace)
     resolve = _default_settings(root, agents, prepare_missing=True)
-    selected = resolve(card)
+    base = resolve(card)
     profile = _hook_profile(card, {agent.reports_to for agent in agents})
-    _check_switch_hooks(program, selected, profile, root)
-    # Compose checks role capabilities and provider options without a pane.
-    ClaudeRuntime(None, lambda _: selected, root=root).compose(card)
+    _check_switch_hooks(program, base, profile, root)
+    # Validate the provider before account preparation can link credentials.
+    if program.name == "codex":
+        codex_auth.provider_key(_switch_codex_config(root, base))
+    command, selected = ClaudeRuntime(None, lambda _: base, root=root).compose_launch(
+        card, prepare_account=True)
+    if selected != base:
+        _check_switch_hooks(program, selected, profile, root)
     # A previously provisioned home may have an independent login. Do not
     # replace it with the invoking operator's credentials during a switch.
     config = None
@@ -12917,7 +12926,7 @@ def _prepare_harness_switch(a, card, agents):
             print(f"  ⚠ {note}", file=sys.stderr)
     if config is not None and a.now and not codex_auth.login_available(config):
         raise SettingsError("Codex authentication unavailable in the selected home")
-    return profile
+    return profile, command, selected
 
 
 def _save_harness_switch(a, reg, original, updated, selected=None):
@@ -13019,7 +13028,7 @@ def _cmd_harness(a) -> int:
     reg = _registry(a)
     try:
         updated = harness_options.converted(card, current, plan.to_harness, plan.model)
-        profile = _prepare_harness_switch(a, updated, reg.all().exact())
+        profile, command, selected = _prepare_harness_switch(a, updated, reg.all().exact())
         if not plan.restart_now:
             _save_harness_switch(a, reg, card, updated)
     except (OSError, ValueError, LookupError, CouldNotLook, PartialAnswer, QuipuQueryRejected,
@@ -13050,18 +13059,22 @@ def _cmd_harness(a) -> int:
     from copy import copy
     launch_args = copy(a)
 
-    def commit_switch(selected):
+    def commit_switch():
         # An agent override can appear during admission or provisioning.
         program = harness_mod.for_card(updated, root=a.root)
+        override = Path(a.root) / "settings" / program.agent_settings_name(updated.name)
+        if override.is_file() and override != Path(selected):
+            _check_switch_hooks(program, override, profile, Path(a.root))
         _check_switch_hooks(program, selected, profile, Path(a.root))
         _save_harness_switch(launch_args, reg, card, updated, selected)
 
     launch_args._commit_harness_switch = commit_switch
+    launch_args._switch_launch = command, selected
     panes = _panes(a)
     try:
         rc = _launch(launch_args, updated, panes, _runtime(a, panes),
                      reuse_session=panes.exists(_session_for(updated)))
-    except (ProvisionError, OSError) as exc:
+    except (ProvisionError, OSError, ValueError) as exc:
         print(f"  conversion incomplete, verify controls and session: {exc}", file=sys.stderr)
         return CANNOT_TELL
     if rc == OK:
@@ -13661,9 +13674,13 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # (aegis-85ox). It belongs here with the others: same seam, same outcome.
     try:
         harness_mod.require_role_harness(card, root=a.root)
-        if not dry_run and hasattr(runtime, "prepare_account_settings"):
-            runtime.prepare_account_settings(card)
-        launch = runtime.compose(card)
+        switch_launch = getattr(a, "_switch_launch", None)
+        if switch_launch:
+            launch, selected_settings = switch_launch
+        else:
+            if not dry_run and hasattr(runtime, "prepare_account_settings"):
+                runtime.prepare_account_settings(card)
+            launch = runtime.compose(card)
     except (CapabilityError, SettingsError, harness_mod.UnknownHarness,
             harness_mod.Unsupported, IdentityError, ValueError, OSError) as e:
         return _launch_refused(a, e)
@@ -13707,10 +13724,11 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         # ops tools, and looks identical to a healthy one on every surface. Five
         # agents worked P1 beads for a night that way. Refuse instead.
         try:
-            selected_settings = (runtime.settings_path(card)
-                                 if hasattr(runtime, "settings_path") else None)
-            if hasattr(a, "_commit_harness_switch"):
+            if switch_launch:
                 prov_mod.preserve_switch_controls(card, a._switch_rollback)
+            else:
+                selected_settings = (runtime.settings_path(card)
+                                     if hasattr(runtime, "settings_path") else None)
             servers = provision_ws(card, Path(a.root), settings_path=selected_settings)
             # Provisioning just rewrote the workspace consent file; a Claude
             # job's exact allowlist goes back on top (aegis-e579 finding 3).
@@ -13792,7 +13810,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         _check_admission(a)
     if commit_switch := getattr(a, "_commit_harness_switch", None):
         try:
-            commit_switch(runtime.settings_path(card))
+            commit_switch()
             a._switch_rollback.pop_all()
         except (OSError, ValueError, LookupError, SettingsError) as exc:
             return _launch_refused(a, exc)
@@ -13866,7 +13884,10 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     _check_admission(a)
     from .roster_events import mutation
     with mutation(a.root, launched=card.name):
-        runtime.start(card, session)
+        if switch_launch:
+            runtime.start(card, session, command=launch)
+        else:
+            runtime.start(card, session)
     _release_admission(a, card)
     # STAMP WHAT IT LAUNCHED ON, before we report anything. The
     # agent has now read its --settings and will never read them again; this
@@ -13874,7 +13895,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # rather than silently unapplied. Best-effort on purpose: a stamp that cannot
     # be written leaves the agent reporting `unknown`, which is the truth. It must
     # never turn a successful launch into a failure.
-    _launched_now(a, card.name, runtime.settings_path(card))
+    _launched_now(a, card.name, selected_settings if switch_launch else runtime.settings_path(card))
     ledger_ok = _record_launch_unretirement(a, card)
     def note(why):
         if not getattr(a, "_startup_failure", ""):
@@ -15927,7 +15948,11 @@ def _emit_role_settings(root: Path, roles: set[str],
                   f"matcher={matcher!r} command={command!r}; "
                   "absent from regenerated settings; register intended hooks "
                   "with st ops hooks register before re-emitting", file=sys.stderr)
-        write_text_atomic(p, rendered)
+        if program.name == "codex":
+            from .codex import publish_rendered
+            publish_rendered(p, existing, rendered)
+        else:
+            write_text_atomic(p, rendered)
         written.append(p)
     return written
 

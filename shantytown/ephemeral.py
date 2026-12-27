@@ -5101,12 +5101,8 @@ def trust_codex_workspace(rec: dict, settings_path) -> str:
     """
     from . import codex
     cfg = _codex_config(settings_path)
-    before = cfg.read_text() if cfg.exists() else ""
-    after = codex.trust_projects(before, [rec["workspace"]])
-    if after != before:
-        tmp = cfg.with_name(f".{cfg.name}.{os.getpid()}.tmp")
-        tmp.write_text(after)
-        os.replace(tmp, cfg)
+    codex.update_config(cfg, lambda text: codex.trust_projects(text, [rec["workspace"]]),
+                        create=True)
     # Read back: trust_projects leaves an unparseable config untouched, and a
     # job launched without the record would stop on the dialog.
     try:
@@ -5128,12 +5124,7 @@ def untrust_codex_workspace(rec: dict) -> str:
     from . import codex
     try:
         path = Path(cfg)
-        before = path.read_text()
-        after = codex.untrust_projects(before, [rec["workspace"]])
-        if after != before:
-            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-            tmp.write_text(after)
-            os.replace(tmp, path)
+        codex.update_config(path, lambda text: codex.untrust_projects(text, [rec["workspace"]]))
         return "removed"
     except OSError as e:
         return f"left in place ({type(e).__name__})"

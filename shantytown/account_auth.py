@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import shlex
-import stat
 import subprocess
 import shutil
 import sys
@@ -169,7 +168,7 @@ def settings_path(card, path, root, *, prepare=False):
     account = selected(card, load(root))
     if account is None or account.harness != 'codex':
         return path
-    from .files import write_text_atomic
+    from . import codex
     if not card.name or Path(card.name).name != card.name or card.name in {'.', '..'}:
         raise AccountError('agent name is unsafe for an account profile')
     original = Path(path).resolve()
@@ -177,11 +176,34 @@ def settings_path(card, path, root, *, prepare=False):
     dest = home / original.name
     if not prepare:
         return str(dest)
+    if dest.is_symlink() or home.resolve() != Path(root).resolve() / home.relative_to(root):
+        raise AccountError('account settings are redirected')
     home.mkdir(parents=True, exist_ok=True)
-    text = original.read_text()
-    if not dest.is_file() or dest.read_text() != text:
-        write_text_atomic(dest, text)
-        os.chmod(dest, stat.S_IMODE(original.stat().st_mode))
+
+    def project(existing):
+        # Refresh the role without discarding local project policy. An explicit
+        # denial in either home wins over an earlier grant in the other.
+        import tomllib
+        text = original.read_text()
+        local = tomllib.loads(existing).get("projects", {})
+        if not isinstance(local, dict):
+            raise AccountError("invalid account project policy")
+        if not local:
+            return text
+        data = tomllib.loads(text)
+        projects = data.setdefault("projects", {})
+        if not isinstance(projects, dict):
+            raise AccountError("invalid role project policy")
+        for name, entry in local.items():
+            inherited = projects.setdefault(name, {})
+            if not isinstance(inherited, dict) or not isinstance(entry, dict):
+                raise AccountError("invalid project policy")
+            projects[name] = {**inherited, **entry}
+            if inherited.get("trust_level", "trusted") != "trusted":
+                projects[name]["trust_level"] = inherited["trust_level"]
+        return codex.dumps(data, existing=text)
+
+    codex.update_config(dest, project, create=True, private=True)
     # Credential links point outside the tracked deployment, while config and
     # managed packages continue to come from its selected settings artifact.
     for name in ('packages', 'plugins'):

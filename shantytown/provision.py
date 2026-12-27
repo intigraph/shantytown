@@ -398,7 +398,9 @@ def _codex_job_skills(card, root, manifest, *, repair=False):
         raise ProvisionError("cannot access Codex job skills") from exc
 
 
-def _codex_config(card: Agent, root) -> Path | None:
+def _codex_config(card: Agent, root, settings_path=None) -> Path | None:
+    if settings_path is not None:
+        return Path(settings_path)
     from . import codex as codex_mod
     settings = Path(root) / "settings" / "codex"
     candidates = (settings / f"agent-{card.name}" / codex_mod.CONFIG_FILE,
@@ -477,10 +479,11 @@ def codex_servers_in(path) -> list[str]:
     return sorted((data.get("mcp_servers") or {}).keys())
 
 
-def _project_codex_mcp(card: Agent, root, rendered: str, template: str | None = None) -> None:
+def _project_codex_mcp(card: Agent, root, rendered: str, template: str | None = None,
+                       *, settings_path=None) -> None:
     if card.harness != "codex":
         return
-    config = _codex_config(card, root)
+    config = _codex_config(card, root, settings_path)
     if config is None:
         raise ProvisionError(f"cannot project MCP kit for {card.name}: no Codex "
                              "config.toml exists for the agent or its role")
@@ -497,27 +500,16 @@ def _project_codex_mcp(card: Agent, root, rendered: str, template: str | None = 
     if _job_root_denied(card, root):
         from .job_ssh import without_remote_exec
         servers = {name: without_remote_exec(server) for name, server in servers.items()}
-    existing = config.read_text()
-    if template is not None or profile is not None:
-        current = tomllib.loads(existing)
-        current.pop("mcp_servers", None)
-        existing = codex_mod.dumps(current)
-    # THIS FILE NOW CARRIES THE BEARER (see _codex_servers), so it is written the
-    # same way .mcp.json is: created privately, then atomically published. A
-    # plain write_text() would inherit the umask on first creation and leave the
-    # secret world-readable for the life of the file. Resolve first, because a
-    # deployment points its per-card CODEX_HOME at this path through a symlink
-    # and replace() onto the link would swap the link for a regular file.
-    target = Path(os.path.realpath(config))
-    with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as tmp:
-        temporary = Path(tmp.name)
-        try:
-            tmp.write(codex_mod.render({"mcp_servers": servers}, existing, root=root))
-            tmp.close()
-            os.chmod(temporary, 0o600)
-            temporary.replace(target)
-        finally:
-            temporary.unlink(missing_ok=True)
+
+    def project(existing):
+        if template is not None or profile is not None:
+            current = tomllib.loads(existing)
+            current.pop("mcp_servers", None)
+            existing = codex_mod.dumps(current)
+        return codex_mod.render({"mcp_servers": servers}, existing, root=root)
+
+    # Headers may contain credentials even if the old role file was public.
+    codex_mod.update_config(config, project, private=True)
 
 
 _UNREAD = object()
@@ -1611,7 +1603,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         except ValueError:
             raise ProvisionError("rendered tooling MCP is not valid JSON") from None
         if card.harness == "codex":
-            config = _codex_config(card, root)
+            config = _codex_config(card, root, settings_path)
             if config is None:
                 raise ProvisionError("cannot project tooling: Codex config is missing")
             try:
@@ -1719,12 +1711,10 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
     # hooks at a temporary venv. An ephemeral card reads the role file as is.
     if card.harness == "codex" and not is_ephemeral_name(card.name):
         from . import codex as codex_mod
-        config = _codex_config(card, root)
+        config = _codex_config(card, root, settings_path)
         if config is not None:
-            before = config.read_text()
-            after = codex_mod.with_workspace_hooks(before, card.role, root, agent=card.name)
-            if after != before:
-                config.write_text(after)
+            codex_mod.update_config(config, lambda text: codex_mod.with_workspace_hooks(
+                text, card.role, root, agent=card.name))
 
     d = provision_dir(root)
     tmpl = d / MCP_TEMPLATE
@@ -1809,7 +1799,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
     _record_job_mcp(card, root, ws, rendered,
                     kit=crew_kit,
                     source=tooling.source_identity(root) if manifest is not None else None)
-    _project_codex_mcp(card, root, rendered, template)
+    _project_codex_mcp(card, root, rendered, template, settings_path=settings_path)
     if card.harness == "agy":
         from .agy import project_mcp
         # A profiled job's kit is exactly the selected servers; never merge in

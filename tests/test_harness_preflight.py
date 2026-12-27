@@ -380,3 +380,161 @@ def test_builtin_provider_needs_no_custom_table(conversion, name):
     config = root / "config.toml"
     config.write_text(f'model_provider = "{name}"\n')
     assert codex_auth.provider_key(config) is None
+
+
+@pytest.mark.parametrize("receiver", ["admin", "lead-only", "both", "account", "account-denied"])
+def test_switch_delivers_projected_home(live_admin, monkeypatch, receiver):
+    root, reg, switch, panes = live_admin
+    if receiver in ("lead-only", "both"):
+        reg.set(replace(reg.get("scratch"), role="worker"))
+        reg.set(Agent(name="report", role="worker", reports_to="scratch"))
+    role = "lead" if receiver in ("lead-only", "both") else "administrator"
+    selected = cli._emit_role_settings(root, {role}, harness_name="codex")[0]
+    if receiver.startswith("account"):
+        from shantytown import account_auth, config
+
+        monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+        (root / "shantytown.toml").write_text("""
+[accounts.sample]
+harness = "codex"
+model = "model-codex"
+credential_ref = "secret:TEST_ACCOUNT"
+default = true
+[accounts.sample.governor]
+source = "stub"
+stub_pct = 20
+max_agents = 2
+[[accounts.sample.governor.tier]]
+at = 95
+action = "drain"
+""")
+        account = config.load(root).accounts["sample"]
+        profile = account_auth.profile(root, account)
+        profile.mkdir(parents=True)
+        login = profile / "auth.json"
+        role_config = selected
+        original = role_config.read_bytes()
+        selected = root / "settings/accounts/sample/scratch/config.toml"
+    else:
+        login = selected.with_name("auth.json")
+    login.write_text('{"OPENAI_API_KEY":"fixture"}')
+    if receiver == "account-denied":
+        before = reg.get("scratch")
+        selected.parent.mkdir(parents=True)
+        selected.write_text(f'[projects."{before.workspace}"]\ntrust_level = "untrusted"\n')
+        assert switch("codex", "--now") == cli.REFUSED
+        assert reg.get("scratch") == before
+        project = tomllib.loads(selected.read_text())["projects"][before.workspace]
+        assert project["trust_level"] == "untrusted"
+        return
+    if receiver == "both":
+        worker = cli._emit_role_settings(root, {"worker"}, harness_name="codex")[0]
+        original = worker.read_bytes()
+    kit = provision.provision_dir(root)
+    kit.mkdir(parents=True, exist_ok=True)
+    (kit / provision.MCP_TEMPLATE).write_text(
+        '{"mcpServers":{"sample":{"command":"fixture-tool","args":["test"]}}}')
+    monkeypatch.setattr(cli, "provision_ws", provision.provision)
+    monkeypatch.setattr(panes, "respawn", lambda *args, **kw: None)
+    monkeypatch.setattr(cli, "_observe_live", lambda *args, **kwargs: True)
+    monkeypatch.setattr(cli, "_verify_live_hooks", lambda *args: cli.OK)
+    monkeypatch.setattr(cli, "_deliver_job_startup", lambda *args: True)
+    override = root / "settings" / harness.get("codex").agent_settings_name("scratch")
+    save = FilesRegistry.set
+
+    def change_during_save(registry, card):
+        save(registry, card)
+        override.parent.mkdir(exist_ok=True)
+        override.write_text("")
+
+    monkeypatch.setattr(FilesRegistry, "set", change_during_save)
+    assert switch("codex", "--now") == cli.OK
+    assert len(panes.sent) == 1
+    pane, command = panes.sent[0]
+    assert pane == "original"
+    assert f"CODEX_HOME={selected.parent}" in command
+    assert str(override.parent) not in command
+    assert provision.codex_servers_in(selected) == ["sample"]
+    assert tomllib.loads(selected.read_text())["projects"][reg.get("scratch").workspace][
+        "trust_level"] == "trusted"
+    if receiver == "account":
+        assert "SHANTY_ACCOUNT=sample" in command
+        assert role_config.read_bytes() == original
+        assert not role_config.with_name("auth.json").exists()
+    if receiver == "both":
+        assert worker.read_bytes() == original
+
+
+@pytest.mark.parametrize("undo", [False, True])
+def test_trust_conflict_during_write(conversion, monkeypatch, undo):
+    from contextlib import ExitStack
+    from shantytown import codex, files
+
+    root, reg, _ = conversion
+    config = cli._emit_role_settings(root, {"worker"}, harness_name="codex")[0]
+    workspace = reg.get("scratch").workspace
+    rollback = ExitStack()
+    if undo:
+        codex.trust_switch_workspace(config, workspace, rollback=rollback)
+    write = files.write_text_atomic
+    edited = f'[projects."{workspace}"]\ntrust_level = "untrusted"\nextra = "keep"\n'
+
+    def intervene(path, *args, **kwargs):
+        config.write_text(edited)
+        write(path, *args, **kwargs)
+
+    monkeypatch.setattr(files, "write_text_atomic", intervene)
+    with pytest.raises(OSError, match="changed"):
+        if undo:
+            rollback.close()
+        else:
+            codex.trust_switch_workspace(config, workspace)
+    assert config.read_text() == edited
+
+
+def test_shared_config_writers_hold_same_lock(conversion, monkeypatch):
+    import fcntl
+    import os
+    from contextlib import ExitStack
+    from shantytown import codex, ephemeral
+
+    root, reg, _ = conversion
+    card = replace(reg.get("scratch"), harness="codex")
+    config = cli._emit_role_settings(root, {"worker"}, harness_name="codex")[0]
+    replace_file = os.replace
+    writes = []
+
+    def check_lock(source, target):
+        if Path(target) == config:
+            fd = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                writes.append(target)
+            finally:
+                os.close(fd)
+        replace_file(source, target)
+
+    monkeypatch.setattr(os, "replace", check_lock)
+    with ExitStack() as rollback:
+        codex.trust_switch_workspace(config, card.workspace, rollback=rollback)
+        job = {"workspace": str(root / "job")}
+        job["codex_trust_config"] = ephemeral.trust_codex_workspace(job, config)
+        provision._project_codex_mcp(card, root, '{"mcpServers":{"sample":{"command":"tool"}}}')
+        cli._emit_role_settings(root, {"worker"}, harness_name="codex")
+    data = tomllib.loads(config.read_text())
+    assert card.workspace not in data["projects"]
+    assert data["projects"][job["workspace"]]["trust_level"] == "trusted"
+    assert "sample" in data["mcp_servers"]
+    assert ephemeral.untrust_codex_workspace(job) == "removed"
+    assert len(writes) == 6
+
+
+def test_distrust_survives_shared_trust_writers(conversion):
+    from shantytown import codex
+
+    _, reg, _ = conversion
+    workspace = reg.get("scratch").workspace
+    denied = f'[projects."{workspace}"]\ntrust_level = "untrusted"\n'
+    assert codex.trust_projects(denied, [workspace]) == denied
+    assert codex.untrust_projects(denied, [workspace]) == denied

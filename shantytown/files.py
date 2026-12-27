@@ -44,7 +44,8 @@ def write_json_atomic(path: Path, value) -> None:
     os.replace(tmp, path)
 
 
-def write_text_atomic(path: Path, text: str) -> None:
+def write_text_atomic(path: Path, text: str, *, expected: str | None = None,
+                      private: bool = False) -> None:
     """write_json_atomic for TEXT a caller already rendered (TOML, JSON with its
     own layout), with the three properties a file other processes LAUNCH on
     needs (aegis-yb8ifi, emitted role settings):
@@ -74,7 +75,11 @@ def write_text_atomic(path: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, mode)
+        os.chmod(tmp, 0o600 if private else mode)
+        # Detect out-of-band edits during rendering or fsync. Cooperating
+        # writers still need a lock through the rename.
+        if expected is not None and (path.resolve() != target or target.read_text() != expected):
+            raise OSError("settings changed during update")
         os.replace(tmp, target)
     except BaseException:
         try:

@@ -88,6 +88,7 @@ The TOML writer at the bottom is ours because the package has ZERO dependencies
 and the stdlib reads TOML (tomllib) but does not write it.
 """
 from __future__ import annotations
+from contextlib import contextmanager
 import hashlib
 import json
 import re
@@ -410,6 +411,35 @@ def with_workspace_hooks(existing: str, role: str, root=None, *, agent=None) -> 
     return dumps(cfg, existing=existing)
 
 
+@contextmanager
+def config_lock(config: Path):
+    """Lock the home directory since replacing config.toml changes its inode."""
+    import fcntl
+    import os
+    fd = os.open(config.resolve().parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def update_config(config: Path, transform, *, private=False, create=False):
+    from .files import write_text_atomic
+    with config_lock(config):
+        before = None if create and not config.exists() else config.read_text()
+        after = transform(before or "")
+        if after != before or private:
+            write_text_atomic(config, after, expected=before, private=private)
+
+
+def publish_rendered(config: Path, existing: str, rendered: str):
+    """Role emission can spend time rendering hooks before taking the lock."""
+    from .files import write_text_atomic
+    with config_lock(config):
+        write_text_atomic(config, rendered, expected=existing if config.exists() else None)
+
+
 def trust_projects(existing: str, workspaces) -> str:
     """`existing` config.toml with each workspace recorded as a TRUSTED project.
 
@@ -433,7 +463,7 @@ def trust_projects(existing: str, workspaces) -> str:
     workspace is per-AGENT, so a role's config needs one entry per agent
     workspace and the caller must pass the workspaces of the cards it just wrote.
 
-    RETURNS `existing` UNCHANGED when every workspace is already trusted. This is
+    RETURNS `existing` UNCHANGED when every workspace has a trust decision. This is
     not an optimisation: render() is a parse-and-re-emit, so it drops an
     operator's comments and key order (see there). Rewriting a file we had
     nothing to add to would spend that cost on every `roles set`.
@@ -454,7 +484,7 @@ def trust_projects(existing: str, workspaces) -> str:
         projects = {}
     missing = [w for w in wanted
                if not (isinstance(projects.get(w), dict)
-                       and projects[w].get("trust_level") == "trusted")]
+                       and "trust_level" in projects[w])]
     if not missing:
         return existing
     merged = dict(projects)
@@ -478,33 +508,32 @@ def trust_switch_workspace(config: Path, workspace: str, *, rollback=None) -> No
             raise ValueError("refusing to override Codex workspace trust policy")
         return entry
 
-    before = config.read_text()
-    if project(before).get("trust_level") == "trusted":
-        return
-    after = trust_projects(before, [workspace])
-    if after != before:
-        # Shared configs may contain private MCP headers. Keep the file mode.
-        write_text_atomic(config, after)
-        if rollback is not None:
-            rollback.callback(_undo_switch_trust, config, workspace, before, after)
-    if project(config.read_text()).get("trust_level") != "trusted":
-        raise ValueError("could not verify Codex workspace trust")
+    with config_lock(config):
+        if config.is_symlink():
+            raise OSError("Codex config redirected during trust grant")
+        before = config.read_text()
+        if project(before).get("trust_level") == "trusted":
+            return
+        after = trust_projects(before, [workspace])
+        if after != before:
+            write_text_atomic(config, after, expected=before)
+            if rollback is not None:
+                rollback.callback(_undo_switch_trust, config, workspace, before, after)
+        if project(config.read_text()).get("trust_level") != "trusted":
+            raise ValueError("could not verify Codex workspace trust")
 
 
 def _undo_switch_trust(config: Path, workspace: str, before: str, after: str) -> None:
     """Restore the exact file when possible, otherwise undo only our grant."""
-    from .files import write_text_atomic
+    def undo(current):
+        if config.is_symlink():
+            raise OSError("Codex config redirected during trust rollback")
+        if current == after:
+            return before
+        tomllib.loads(current)  # A malformed rollback target needs operator attention.
+        return untrust_projects(current, [workspace])
 
-    if config.is_symlink():
-        raise OSError("Codex config redirected during trust rollback")
-    current = config.read_text()
-    if current == after:
-        write_text_atomic(config, before)
-        return
-    projects = tomllib.loads(current).get("projects")
-    entry = projects.get(workspace) if isinstance(projects, dict) else None
-    if isinstance(entry, dict) and entry.get("trust_level") == "trusted":
-        write_text_atomic(config, untrust_projects(current, [workspace]))
+    update_config(config, undo)
 
 
 def _role_settings(data: bytes) -> tuple[set[str], str]:
@@ -564,7 +593,7 @@ def untrust_projects(existing: str, workspaces) -> str:
     changed = False
     for w in gone:
         entry = merged.get(w)
-        if not isinstance(entry, dict) or "trust_level" not in entry:
+        if not isinstance(entry, dict) or entry.get("trust_level") != "trusted":
             continue
         rest = {k: v for k, v in entry.items() if k != "trust_level"}
         if rest:

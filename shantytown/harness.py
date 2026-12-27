@@ -1613,10 +1613,8 @@ class CodexHarness:
         if workspaces:
             try:
                 cfg = Path(settings_path)
-                before = cfg.read_text() if cfg.exists() else ""
-                after = codex_mod().trust_projects(before, workspaces)
-                if after != before:
-                    cfg.write_text(after)
+                codex_mod().update_config(
+                    cfg, lambda text: codex_mod().trust_projects(text, workspaces), create=True)
             except OSError as e:
                 notes.append(
                     f"could not record trusted workspaces in {settings_path} "
