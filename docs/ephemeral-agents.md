@@ -2893,6 +2893,20 @@ the clone and its build output there. The job-end cleanup and the later reap pas
 remove it, also when the worktree itself is kept for diagnosis or for unpushed work.
 A copy in use, or a folder with any other content, stays.
 
+**Codex runtime storage.** On each reap pass, including quiet `st fleet tend`,
+st warns on stderr when the runtime filesystem reaches
+`[ephemeral] runtime_warn_percent` (default 80, range 1–100). This measures
+the whole filesystem that holds the control sockets. Pressure never shortens
+the grace period.
+
+On Linux with `XDG_RUNTIME_DIR` set, a pass considers up to 24 homes after
+`runtime_grace_minutes` (default 15) from teardown. Set it to 0 to stop
+retirement while keeping warnings. Only newly tracked Codex homes qualify.
+They need a saved job report, completed teardown, no crew card, and clear
+pane and process checks. Older, replaced, uncertain and separately owned
+homes stay in place. The runtime symlinks disappear with the home. Saved
+sessions on disk and shared configuration remain. A dry run never retires homes.
+
 **Disk floor** (aegis-xa6w). `[ephemeral] disk_floor_gb` (default `0` = off) is
 the free space, in GB, the filesystem worktrees land on must keep. That path is
 `disk_path` when set, else the mounted worktree storage root, else the st root.
