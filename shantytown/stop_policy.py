@@ -649,8 +649,10 @@ def zero_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
         return zero_state(inp)
     if verdict.by in (BY_URGENT, BY_ADMIN_BUDGET, BY_STOOD_DOWN, BY_ERROR):
         return None
-    if inp.pool is not None and not inp.pool.startable:
-        return None          # the board was not read: nothing is known to be gone
+    if inp.pool is not None and not (inp.pool.startable and inp.pool.ordinary):
+        # The board was not read, or only its P0 rows because just the reserve
+        # is open: nothing is known to be gone.
+        return None
     return None if inp.zero_ready else ""
 
 

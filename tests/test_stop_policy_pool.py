@@ -371,6 +371,43 @@ def test_each_reopening_blocks_once_across_full_pool_stops(tmp_path, monkeypatch
         assert not _stop(tmp_path, capsys)[0]
 
 
+@pytest.mark.parametrize("recruit", [False, True])
+def test_a_reserved_slot_does_not_forget_the_reopened_item(tmp_path, monkeypatch, capsys, recruit):
+    """With only the P0 reserve open the gate reads no ordinary work, so it
+    knows nothing about it. That stop must not make the old prompt new."""
+    _deployment(tmp_path, POOL.format(size=2)
+                + f"priority_slots = 1\nrecruit = {str(recruit).lower()}\n")
+    row = _row(1, prio=1, owner="")
+    board = [row]
+    _board(monkeypatch, board)
+
+    def reopen(name, ago):
+        settled = time.time() - ago
+        _ended(tmp_path, name, "item-1", ago=ago + 10)
+        _settle(tmp_path, name, "in_review", at=settled)
+        row["updated_at"] = _iso(settled + 60)
+
+    def other(state):
+        eph.write(tmp_path, dict(name="eph-task-0000ff", item="item-9", state=state, job="task",
+                                 repo="example/repo", harness="claude"))
+
+    reopen("eph-task-000001", 1200)
+    prompt = "1 dispatchable item(s) (item-1)"
+    assert prompt in _stop(tmp_path, capsys)[0]
+    other(eph.LIVE)
+    assert not _stop(tmp_path, capsys)[0]
+    other(eph.DONE)
+    assert not _stop(tmp_path, capsys)[0]
+    other(eph.LIVE)
+    board.append(_row(2, prio=0, owner=""))
+    # The reserve still serves a P0, which a recruiting pool starts by itself.
+    assert ("item-2" in _stop(tmp_path, capsys)[0]) is not recruit
+    board.pop()
+    other(eph.DONE)
+    reopen("eph-task-000002", 600)
+    assert prompt in _stop(tmp_path, capsys)[0]
+
+
 def test_rule_zero_offers_a_reopened_item(tmp_path, monkeypatch, capsys):
     _deployment(tmp_path)
     settled = time.time() - 600
