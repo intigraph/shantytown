@@ -207,6 +207,22 @@ def test_ledger_helpers_match_on_pr_and_head_not_item(tmp_path):
     assert json.dumps(eph.review_verdicts_at(tmp_path, "o/n", 3, None)) == "[]"
 
 
+def test_drain_launches_first_review_even_when_head_stays_unknown(forge, monkeypatch, capsys):
+    root, _, launched = forge
+    assert _review(root, "it-0", pr="9") == cli.OK
+    monkeypatch.setattr(cli, "_gh_json", _offline)
+    assert _review(root, "it-1") == cli.OK
+    (ticket,) = eph.tickets(root)
+    capsys.readouterr()
+    _slots(root, 2)
+    assert _st(root, "--drain") == cli.OK
+    assert "review head UNKNOWN" in capsys.readouterr().err
+    (review,) = [r for r in eph.live(root) if r["pr"] == 3]
+    assert review["ticket"] == ticket["id"]
+    assert review["head"] is None and review["head_pin"].startswith("UNKNOWN: ")
+    assert len(launched) == 2 and not eph.tickets(root)
+
+
 @pytest.mark.parametrize("reported", [False, True])
 def test_drain_defers_unknown_reviews_until_recovery(forge, monkeypatch, reported):
     root, _, launched = forge

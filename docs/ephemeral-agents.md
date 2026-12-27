@@ -1445,8 +1445,13 @@ first, for this check only; the ticket keeps that head as `seen_head` and still
 replays no `--head`, so the drain reviews the PR as it is then. A head that
 cannot be read is UNKNOWN: the spawn says so, the ticket records it as
 `head_pin`, and nothing is refused. A new head is always admitted, so delta
-reviews pass. If the drain cannot read the head, it keeps the ticket queued
-and moves on until the next pass. Once the head resolves, the drain checks
+reviews pass. If the drain cannot read the head, the first review launches
+with UNKNOWN. Another ticket, live review or recorded verdict for the same
+forge, repository and PR could cover that head. In that case the drain
+keeps the ticket for the next pass so an outage cannot launch duplicate reviews.
+The usual queue age limit applies (168 hours by default, excluding pauses,
+with expiry on the next drain, or unlimited when set to zero).
+Once the head resolves, the drain checks
 again under the queue lock. A ticket whose head got a
 verdict, or a live review, while it waited is dropped with that reason and a
 line on its item. For a deliberate second opinion, pass `--despite-live REASON`;

@@ -8413,7 +8413,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if not head and a._review_head_pin is not None:
                     head, note = a._review_head_pin
                 if not head and req.repo and req.pr:
-                    if ticket is not None:
+                    if ticket is not None and eph.review_needs_head(a.root, ticket, superseded=retry_of):
                         # Release this claim once per pass so another ready ticket can run.
                         eph.release(a.root, own)
                         a._ticket_yielded = f"review head UNKNOWN for {req.repo}#{req.pr} ({note})"

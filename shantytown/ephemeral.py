@@ -1501,6 +1501,26 @@ def review_waits_for_original(ticket, queue):
     return False
 
 
+def review_needs_head(root, ticket, *, superseded=None):
+    """An outage matters only if another review could cover this PR. Caller holds lock()."""
+    def candidate(r):
+        return (r.get("job") == "review" and r.get("repo") == ticket["repo"]
+                and str(r.get("pr")) == str(ticket["pr"])
+                and (r.get("forge") or "github") == (ticket.get("forge") or "github"))
+
+    if any(t["id"] != ticket["id"] and candidate(t) for t in tickets(root)):
+        return True
+    for r in records(root, include_archive=True, where=candidate):
+        if not candidate(r) or r.get("name") == superseded:
+            continue
+        result = r.get("result")
+        if _is_live(r) or (isinstance(result, dict)
+                           and result.get("verdict") in ("approve", "request-changes")
+                           and reported_review_head(r)):
+            return True
+    return False
+
+
 def review_holders(root, repo, pr, head, *, forge=None, ticket: dict | None = None,
                    superseded: str | None = None) -> list[str]:
     """Live or launching review jobs and queued or claimed review tickets for the
