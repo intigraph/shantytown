@@ -8016,9 +8016,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # Only the protected queue consumer may supply the independent
                 # intent. Neither argv nor ticket attribution grants authority.
                 alert_reader = getattr(a, "_alert_reader", None)
-                intent = investigate_alert.check_intent(
-                    a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
-                    read_current=alert_reader)
+
+                def check_alert_intent():
+                    return investigate_alert.check_intent(
+                        a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
+                        read_current=alert_reader)
+
+                intent = check_alert_intent()
                 req = investigate_alert.bind_request(
                     req, ticket, intent,
                     authenticate=_spawn_actor, role_of=role_of)
@@ -8716,9 +8720,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec["ticket"] = ticket["id"]
                 rec["ticket_claim"] = ticket["claim_id"]
                 if alert_bound:
-                    proven = investigate_alert.check_intent(
-                        a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
-                        read_current=alert_reader)
+                    proven = check_alert_intent()
                     investigate_alert.attribute_job(rec, ticket, proven["graph"])
                 elif (ticket.get("requester") == pool_requester
                       and (ticket.get("recruit") or {}).get("source") == chase_source):
@@ -8987,6 +8989,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
             return OK
         if alert_bound:
+            # Governor admission can outlast the alert. Don't consume the
+            # episode's permanent reservation on stale evidence.
+            check_alert_intent()
             investigate_alert.check_job(a.root, rec, reserve=True)
         if uid_launch:
             # Staged by the operator under the target UID. Never copy the
@@ -9145,6 +9150,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_end(a, rec['name'], 'failed', a._startup_failure,
                            'launch refused', detached=False)
                 return rc
+        if alert_bound:
+            # Provisioning can also take time. A refusal here ends the
+            # launching record but leaves the once-only job fence intact.
+            investigate_alert.check_job(a.root, rec)
+            check_alert_intent()
         a._job_memory = req.memory_fields()
         a._bound_launch = rec if group else None
         # Only a direct spawn reports its busy requeue as the one "queued"
