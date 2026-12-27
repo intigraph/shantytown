@@ -92,6 +92,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import re
+import threading
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -411,6 +412,9 @@ def with_workspace_hooks(existing: str, role: str, root=None, *, agent=None) -> 
     return dumps(cfg, existing=existing)
 
 
+_locked_homes = threading.local()
+
+
 @contextmanager
 def config_lock(config: Path):
     """Lock the home directory since replacing config.toml changes its inode."""
@@ -418,8 +422,20 @@ def config_lock(config: Path):
     import os
     fd = os.open(config.resolve().parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
+        # Provisioning, trust grants and their undo run inside the launch
+        # lock. A second flock on a new descriptor would wait on ourselves.
+        stat = os.fstat(fd)
+        key = (os.getpid(), stat.st_dev, stat.st_ino)
+        held = vars(_locked_homes).setdefault("held", set())
+        if key in held:
+            yield
+            return
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.remove(key)
     finally:
         os.close(fd)
 

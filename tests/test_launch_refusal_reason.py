@@ -208,7 +208,8 @@ def bare_refusals(source: str) -> list[int]:
             and n.value.id == "REFUSED"]
 
 
-@pytest.mark.parametrize("fn", [cli._launch, cli._launch_locked, cli._launch_admitted])
+@pytest.mark.parametrize("fn", [cli._launch, cli._launch_locked, cli._launch_admitted,
+                                cli._launch_with_controls])
 def test_no_launch_refusal_skips_the_recorder(fn):
     assert bare_refusals(inspect.getsource(fn)) == []
 

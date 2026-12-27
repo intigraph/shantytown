@@ -385,6 +385,7 @@ def test_builtin_provider_needs_no_custom_table(conversion, name):
 @pytest.mark.parametrize("receiver,named", [
     ("admin", False), ("lead-only", False), ("both", False),
     ("admin", True), ("lead-only", True), ("both", True), ("account-denied", True),
+    ("deferred", True),
 ])
 def test_switch_delivers_projected_home(live_admin, monkeypatch, receiver, named):
     root, reg, switch, panes = live_admin
@@ -471,6 +472,19 @@ action = "drain"
     monkeypatch.setattr(cli, "_prepare_harness_switch", remember)
     monkeypatch.setattr(fcntl, "flock", nonblocking_competitor)
 
+    emitted = []
+
+    def emit_without_hooks():
+        from shantytown import codex
+        existing = selected.read_text()
+        data = tomllib.loads(existing)
+        del data["hooks"]["Stop"]
+        try:
+            codex.publish_rendered(selected, existing, codex.dumps(data))
+        except BlockingIOError:
+            return
+        emitted.append(True)
+
     def change_during_save(registry, card):
         projected = selected.read_bytes()
         # Fail immediately at the real lock rather than waiting for this
@@ -481,6 +495,9 @@ action = "drain"
                 attempt.result(timeout=5)
         assert selected.read_bytes() == projected
         assert prepared == [owner]
+        if not named:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(emit_without_hooks).result(timeout=5)
         save(registry, card)
         override.parent.mkdir(exist_ok=True)
         override.write_text("")
@@ -493,22 +510,39 @@ action = "drain"
             assert "SHANTY_ACCOUNT=sample" in text
         assert provision.codex_servers_in(selected) == ["sample"]
         cli._check_switch_hooks(harness.get("codex"), selected, role, root)
+        import os
+        fd = os.open(selected.parent, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
         with (root / "lifecycle-locks/scratch.lock").open("a") as other:
             with pytest.raises(BlockingIOError):
                 flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return send(pane, text, **kwargs)
 
     monkeypatch.setattr(panes, "send", inspect_at_send)
-    monkeypatch.setattr(FilesRegistry, "set", change_during_save)
-    assert switch("codex", "--now") == cli.OK
+    if receiver == "deferred":
+        assert switch("codex") == cli.OK
+        assert not provision.codex_servers_in(role_config)
+        panes._live.clear()
+        monkeypatch.setattr(cli, "_refresh_clone", lambda *_: None)
+        args = attempts[0]
+        assert cli._launch(args, reg.get("scratch"), panes, cli._runtime(args, panes)) == cli.OK
+    else:
+        monkeypatch.setattr(FilesRegistry, "set", change_during_save)
+        assert switch("codex", "--now") == cli.OK
+        assert not emitted
     assert len(panes.sent) == 1
     pane, command = panes.sent[0]
     assert pane == "original"
     assert f"CODEX_HOME={selected.parent}" in command
     assert str(override.parent) not in command
     assert provision.codex_servers_in(selected) == ["sample"]
-    assert tomllib.loads(selected.read_text())["projects"][reg.get("scratch").workspace][
-        "trust_level"] == "trusted"
+    if receiver != "deferred":
+        assert tomllib.loads(selected.read_text())["projects"][reg.get("scratch").workspace][
+            "trust_level"] == "trusted"
     if named:
         assert "SHANTY_ACCOUNT=sample" in command
         assert role_config.read_bytes() == original

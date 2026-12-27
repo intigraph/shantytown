@@ -13040,7 +13040,13 @@ def _switch_under_lock(a, card, current, plan):
         updated = harness_options.converted(card, current, plan.to_harness, plan.model)
         profile, command, selected = _prepare_harness_switch(a, updated, reg.all().exact())
         if not plan.restart_now:
-            _save_harness_switch(a, reg, card, updated)
+            if updated.harness == "codex":
+                from .codex import config_lock
+                with config_lock(_switch_codex_config(a.root, selected)):
+                    _check_switch_hooks(harness_mod.get("codex"), selected, profile, Path(a.root))
+                    _save_harness_switch(a, reg, card, updated)
+            else:
+                _save_harness_switch(a, reg, card, updated)
     except (OSError, ValueError, LookupError, CouldNotLook, PartialAnswer, QuipuQueryRejected,
             CapabilityError, SettingsError,
             IdentityError, ProvisionError, harness_mod.Unsupported, harness_mod.UnknownHarness) as e:
@@ -13561,9 +13567,7 @@ def _launch(a, card, panes, runtime, *, dry_run: bool = False,
     # Match cycle's lock order: lifecycle BEFORE fleet admission. Taking it
     # only inside _launch_admitted would deadlock against a concurrent cycle.
     # A switch already owns this reentrant lock, so no second flock occurs.
-    with cycle_mod.lifecycle_lock(a.root, card.name), contextlib.ExitStack() as rollback:
-        if hasattr(a, "_commit_harness_switch"):
-            a._switch_rollback = rollback
+    with cycle_mod.lifecycle_lock(a.root, card.name):
         return _launch_locked(a, card, panes, runtime, dry_run=False,
             window_restore=window_restore, reuse_session=reuse_session)
 
@@ -13620,6 +13624,17 @@ def _deliver_job_startup(a, card, panes, session) -> bool:
 def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                      window_restore: bool = False,
                      reuse_session: bool = False) -> int:
+    # Acquire home locks after admission. Rollback must finish before a
+    # waiting role publisher can replace the settings we are restoring.
+    with contextlib.ExitStack() as homes, contextlib.ExitStack() as rollback:
+        if hasattr(a, "_commit_harness_switch"):
+            a._switch_rollback = rollback
+        return _launch_with_controls(a, card, panes, runtime, homes, dry_run=dry_run,
+                                     window_restore=window_restore, reuse_session=reuse_session)
+
+
+def _launch_with_controls(a, card, panes, runtime, homes, *, dry_run, window_restore,
+                          reuse_session):
     """LAUNCH ONE AGENT. The whole seam: refuse-first, then workspace, then kit,
     then session, then verify. Returns 0 (live + hooks + startup verified) / 1 (refused) /
     2 (launched but not verified).
@@ -13686,12 +13701,14 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     try:
         harness_mod.require_role_harness(card, root=a.root)
         switch_launch = getattr(a, "_switch_launch", None)
-        if switch_launch:
-            launch, selected_settings = switch_launch
+        prepared = switch_launch
+        if not prepared and not dry_run and hasattr(runtime, "compose_launch"):
+            prepared = runtime.compose_launch(card, prepare_account=True)
+        if prepared:
+            launch, selected_settings = prepared
         else:
-            if not dry_run and hasattr(runtime, "prepare_account_settings"):
-                runtime.prepare_account_settings(card)
             launch = runtime.compose(card)
+            selected_settings = None
     except (CapabilityError, SettingsError, harness_mod.UnknownHarness,
             harness_mod.Unsupported, IdentityError, ValueError, OSError) as e:
         return _launch_refused(a, e)
@@ -13737,9 +13754,11 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         try:
             if switch_launch:
                 prov_mod.preserve_switch_controls(card, a._switch_rollback)
-            else:
-                selected_settings = (runtime.settings_path(card)
-                                     if hasattr(runtime, "settings_path") else None)
+            if not prepared and hasattr(runtime, "settings_path"):
+                selected_settings = runtime.settings_path(card)
+            if selected_settings and harness_mod.name_for(card, root=a.root) == "codex":
+                from .codex import config_lock
+                homes.enter_context(config_lock(Path(selected_settings)))
             servers = provision_ws(card, Path(a.root), settings_path=selected_settings)
             # Provisioning just rewrote the workspace consent file; a Claude
             # job's exact allowlist goes back on top (aegis-e579 finding 3).
@@ -13895,10 +13914,11 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     _check_admission(a)
     from .roster_events import mutation
     with mutation(a.root, launched=card.name):
-        if switch_launch:
+        if prepared:
             runtime.start(card, session, command=launch)
         else:
             runtime.start(card, session)
+    homes.close()
     _release_admission(a, card)
     # STAMP WHAT IT LAUNCHED ON, before we report anything. The
     # agent has now read its --settings and will never read them again; this
@@ -13906,7 +13926,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # rather than silently unapplied. Best-effort on purpose: a stamp that cannot
     # be written leaves the agent reporting `unknown`, which is the truth. It must
     # never turn a successful launch into a failure.
-    _launched_now(a, card.name, selected_settings if switch_launch else runtime.settings_path(card))
+    _launched_now(a, card.name, selected_settings if prepared else runtime.settings_path(card))
     ledger_ok = _record_launch_unretirement(a, card)
     def note(why):
         if not getattr(a, "_startup_failure", ""):
