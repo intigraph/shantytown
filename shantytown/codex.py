@@ -519,29 +519,31 @@ def trust_projects(existing: str, workspaces) -> str:
     return dumps({**current, "projects": merged}, existing=existing)
 
 
+def check_switch_workspace(text: str, workspace: str) -> bool:
+    """Reject explicit denial and report whether trust is already granted."""
+    projects = tomllib.loads(text).get("projects", {})
+    entry = projects.get(workspace, {}) if isinstance(projects, dict) else None
+    if not isinstance(entry, dict) or entry.get("trust_level", "trusted") != "trusted":
+        raise ValueError("refusing to override Codex workspace trust policy")
+    return entry.get("trust_level") == "trusted"
+
+
 def trust_switch_workspace(config: Path, workspace: str, *, rollback=None) -> None:
     """Record only the admitted workspace, respecting explicit operator policy."""
     from .files import write_text_atomic
-
-    def project(text):
-        projects = tomllib.loads(text).get("projects", {})
-        entry = projects.get(workspace, {}) if isinstance(projects, dict) else None
-        if not isinstance(entry, dict) or entry.get("trust_level", "trusted") != "trusted":
-            raise ValueError("refusing to override Codex workspace trust policy")
-        return entry
 
     with config_lock(config):
         if config.is_symlink():
             raise OSError("Codex config redirected during trust grant")
         before = config.read_text()
-        if project(before).get("trust_level") == "trusted":
+        if check_switch_workspace(before, workspace):
             return
         after = trust_projects(before, [workspace])
         if after != before:
             write_text_atomic(config, after, expected=before)
             if rollback is not None:
                 rollback.callback(_undo_switch_trust, config, workspace, before, after)
-        if project(config.read_text()).get("trust_level") != "trusted":
+        if not check_switch_workspace(config.read_text(), workspace):
             raise ValueError("could not verify Codex workspace trust")
 
 

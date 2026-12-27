@@ -409,9 +409,9 @@ def test_builtin_provider_needs_no_custom_table(conversion, name):
 @pytest.mark.parametrize("receiver,named", [
     ("admin", False), ("lead-only", False), ("both", False),
     ("admin", True), ("lead-only", True), ("both", True), ("account-denied", True),
-    ("deferred", True),
+    ("deferred", True), ("deferred-denied", False), ("deferred-denied", True),
 ])
-def test_switch_delivers_projected_home(live_admin, monkeypatch, receiver, named):
+def test_switch_delivers_projected_home(live_admin, monkeypatch, receiver, named, capsys):
     root, reg, switch, panes = live_admin
     if receiver in ("lead-only", "both"):
         reg.set(replace(reg.get("scratch"), role="worker"))
@@ -446,11 +446,21 @@ action = "drain"
     else:
         login = selected.with_name("auth.json")
     login.write_text('{"OPENAI_API_KEY":"fixture"}')
-    if receiver == "account-denied":
+    if receiver in ("account-denied", "deferred-denied"):
         before = reg.get("scratch")
-        selected.parent.mkdir(parents=True)
-        selected.write_text(f'[projects."{before.workspace}"]\ntrust_level = "untrusted"\n')
-        assert switch("codex", "--now") == cli.REFUSED
+        card = root / "crew/scratch.json"
+        card_bytes = card.read_bytes()
+        selected.parent.mkdir(parents=True, exist_ok=True)
+        with selected.open("a") as stream:
+            stream.write(f'\n[projects."{before.workspace}"]\ntrust_level = "untrusted"\n')
+        if receiver == "deferred-denied":
+            monkeypatch.setattr(cli, "_panes", lambda *_: pytest.fail("unexpected pane access"))
+            assert switch("codex") == cli.REFUSED
+        else:
+            assert switch("codex", "--now") == cli.REFUSED
+        assert "trust policy" in capsys.readouterr().err
+        assert card.read_bytes() == card_bytes
+        assert not list(card.parent.glob("scratch.json.bak-harness-*"))
         assert reg.get("scratch") == before
         project = tomllib.loads(selected.read_text())["projects"][before.workspace]
         assert project["trust_level"] == "untrusted"
@@ -543,6 +553,7 @@ action = "drain"
     monkeypatch.setattr(panes, "send", inspect_at_send)
     if receiver == "deferred":
         assert switch("codex") == cli.OK
+        assert reg.get("scratch").workspace not in tomllib.loads(selected.read_text()).get("projects", {})
         assert not provision.codex_servers_in(role_config)
         panes._live.clear()
         monkeypatch.setattr(cli, "_refresh_clone", lambda *_: None)

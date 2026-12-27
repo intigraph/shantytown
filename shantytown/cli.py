@@ -13041,9 +13041,12 @@ def _switch_under_lock(a, card, current, plan):
         profile, command, selected = _prepare_harness_switch(a, updated, reg.all().exact())
         if not plan.restart_now:
             if updated.harness == "codex":
-                from .codex import config_lock
-                with config_lock(_switch_codex_config(a.root, selected)):
+                from .codex import check_switch_workspace, config_lock
+                config = _switch_codex_config(a.root, selected)
+                with config_lock(config):
                     _check_switch_hooks(harness_mod.get("codex"), selected, profile, Path(a.root))
+                    if updated.workspace:
+                        check_switch_workspace(config.read_text(), str(updated.workspace))
                     _save_harness_switch(a, reg, card, updated)
             else:
                 _save_harness_switch(a, reg, card, updated)
