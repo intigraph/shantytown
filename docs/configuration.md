@@ -952,6 +952,25 @@ pool size it stops new automatic task recruitment.
 Explicit launches and existing tickets are unaffected. See
 [Ephemeral agents](ephemeral-agents.md#the-pool-recruits-from-ready-work).
 
+An optional `[ephemeral.pool.ready_capacity]` table enables slot-release checks
+for new single-task ready-work events. Omit the table to keep this off. Only
+configure it after authorizing the installed read-only producer and its active
+board configuration. All fields are required.
+
+| Field | Value |
+| --- | --- |
+| `authorized` | Boolean true after operational approval |
+| `executable`, `config` | Absolute paths to the trusted producer and its active configuration |
+| `graph` | Exact producer board graph |
+| `policy` | Approved effective configuration hash, 64 lowercase hexadecimal characters |
+| `since` | Quoted UTC activation time, for example `"2030-01-01T00:00:00Z"` |
+| `rest_limit`, `rest_reserve` | Nonnegative integers for the release drain's GitHub REST budget and core reserve |
+
+The pin identifies settings. Verify the executable separately. Changing the
+binding leaves existing waits inactive. No event can select the executable,
+configuration, board or pin.
+
+
 `ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
 `["github-actions[bot]", "release-please[bot]", "release-plz[bot]"]`. It accepts
 at most 16 entries, each matching the full pattern `[\w-]+\[bot\]` (a literal

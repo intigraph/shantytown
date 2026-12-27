@@ -2444,6 +2444,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--startup-failures", action="store_true",
                          help="launches whose Codex submission was not verified, once each, "
                               "including requeued ones, and what became of the work")
+    sp.add_argument("--slot-released", action="store_true", help=argparse.SUPPRESS)
     sp_mode.add_argument("--drain", action="store_true",
                          help="launch queued tickets into free slots (the job end paths run this)")
     sp_mode.add_argument("--requeue", metavar="TICKET",
@@ -11167,11 +11168,53 @@ def _recheck_ready_haul(a, rec, ticket):
         raise eph.Refused("ready haul priority changed")
 
 
+def _release_ready_capacity(a, binding):
+    from . import pr_events as pe, ready_capacity as capacity
+    from .pr_drain_budget import Budget, active
+
+    with pe.lock(a.root):
+        try:
+            prior = capacity.prior_keys(a.root)
+        except (ValueError, OSError, AttributeError, TypeError):
+            print("  capacity wait history UNKNOWN", file=sys.stderr)
+            return
+        settled = pe.settled(a.root)
+        token = active.set(Budget(binding["rest_limit"], binding["rest_reserve"]))
+        try:
+            for path in sorted(capacity.directory(a.root).glob("*.json")):
+                try:
+                    ev = capacity.read(path, binding)
+                    slot = path.with_suffix(".slot")
+                    if path.stem not in settled:
+                        if path.stem in prior:
+                            continue
+                        try:
+                            slot.stat()
+                        except FileNotFoundError:
+                            pe.settle(a.root, ev, "admitted", time.time(), "capacity slot consumed")
+                        else:
+                            ctx = {"_items": {ev["item"]}, "_release": binding}
+                            counts = dict(pending=0, admitted=0, superseded=0)
+                            if not _drain_ready_work(a, pe, ev, {}, counts, ctx):
+                                continue
+                    path.unlink()
+                    slot.unlink(missing_ok=True)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                    print(f"  capacity wait UNKNOWN ({error})", file=sys.stderr)
+        finally:
+            active.reset(token)
+
+
 def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     """One chaski ready-work event (aegis-fh6.1.2). The event is a hint; the
     live re-check (recruit.ready_work_check) decides. True when the event was
     settled cleanly (admitted or superseded), False when it stays pending."""
     from . import ephemeral as eph, recruit as recruit_mod
+    from . import ready_capacity as capacity
+    releasing = ctx.get("_release")
+    if not releasing and capacity.marker(a.root, ev).exists():
+        counts["pending"] += 1
+        return False
     label = f"task {ev['item']}@r{ev['revision']}"
     grouped = "bound_members" in ev
     ctx = _drain_ready_context(a, {"_items": {ev["item"]}, "_haul": True} if grouped else ctx)
@@ -11228,11 +11271,28 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         counts["admitted"] += 1
         print(f"  would queue {label} ({recruit_mod.repo_of(row)})  ({reason})")
         return True
+    binding = ctx["policy"].ready_capacity
+    scoped = guarded = capacity.scoped(binding, ev)
+    if guarded and not releasing:
+        try:
+            if "_prior_keys" not in ctx:
+                ctx["_prior_keys"] = capacity.prior_keys(a.root)
+            guarded = ev["event_id"] not in ctx["_prior_keys"] and ev["event_id"] not in refused
+        except (ValueError, OSError, AttributeError, TypeError):
+            _drain_event_pending(a, pe, ev, label, refused, counts, "event history UNKNOWN")
+            return False
+    if releasing and (not guarded or binding != releasing):
+        return False
+    if scoped and (not capacity.matches(ev, ctx["rows"], recruit_mod.repo_of(row))
+                    or not capacity.eligible(binding, ev)):
+        _drain_event_pending(a, pe, ev, label, refused, counts, "current producer eligibility unproved")
+        return False
     try:
         ticket, why = recruit_mod.enqueue_ready_work(
             a.root, ctx["policy"], ev, row, admits=ctx["admits"], balance=ctx.get("balance"),
-            forgejo=ctx["forgejo"], bound=bound, observed_at=observed_at)
-    except eph.Refused as error:
+            forgejo=ctx["forgejo"], bound=bound, observed_at=observed_at,
+            capacity=guarded, releasing=bool(releasing))
+    except (eph.Refused, OSError, ValueError) as error:
         ticket, why = None, str(error)
     if ticket is None:
         _drain_event_pending(a, pe, ev, label, refused, counts, why)
@@ -11250,7 +11310,8 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
             print(f"  ready-work: {ev['item']}: item comment NOT written ({type(error).__name__})",
                   file=sys.stderr)
-    eph.kick_drain(a.root)
+    if not releasing:
+        eph.kick_drain(a.root)
     return True
 
 
@@ -11817,6 +11878,12 @@ def _drain_event_pending(a, pe, ev, label, refused, counts, why, *, execution=No
     lost, because nothing offers it again when the label comes off. The history
     is read only when the event would otherwise expire. Unreadable is UNKNOWN
     and expires nothing."""
+    if pe.is_ready_work(ev):
+        from . import ready_capacity
+        if ready_capacity.marker(a.root, ev).exists():
+            counts["pending"] += 1
+            print(f"  capacity wait {label}: {why}", file=sys.stderr)
+            return
     now = time.time()
     first = refused.get(ev["event_id"])
     if a.dry_run:
@@ -12234,6 +12301,9 @@ def _spawn_drain_pass(a, policy, *, alert_readers=None) -> int:
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
     from . import host_admission
     host_cfg, _err = config.load_or_default(Path(a.root))
+    if (not a.dry_run and alert_readers is None and getattr(a, "slot_released", False)
+            and not _err and host_cfg.ephemeral.ready_capacity):
+        _release_ready_capacity(a, host_cfg.ephemeral.ready_capacity)
     if alert_readers is None and not a.dry_run:
         with eph.lock(a.root):
             for ticket in eph.tickets(a.root):

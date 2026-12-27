@@ -552,7 +552,7 @@ def parse(line: str) -> dict:
     if is_thread(ev):
         return _parse_thread(ev)
     if is_ready_work(ev):
-        return _parse_ready_work(ev)
+        return _parse_ready_work(json.loads(line, object_pairs_hook=_unique_haul_fields))
     if is_stale_draft(ev):
         from . import stale_draft
         return stale_draft.parse(ev)

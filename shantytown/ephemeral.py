@@ -3258,7 +3258,7 @@ def _recruits(root) -> bool:
     return not err and bool(getattr(cfg.ephemeral, "recruit", False))
 
 
-def kick_drain(root, *, source=None) -> bool:
+def kick_drain(root, *, source=None, slot_released=False) -> bool:
     """Start a drain in its own session if anything is queued. The end paths
     call this after a slot frees; it returns at once so an ending job (or a tend
     pass) never waits on the next launch. SHANTY_AGENT is dropped: the drain
@@ -3269,7 +3269,7 @@ def kick_drain(root, *, source=None) -> bool:
     work. Before, an empty queue returned here and the slot sat idle until a
     human spawned into it."""
     if (not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")) and not _recruits(root)
-            and not abandoned_launches(root)):
+            and not slot_released and not abandoned_launches(root)):
         return False
     # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
@@ -3285,7 +3285,7 @@ def kick_drain(root, *, source=None) -> bool:
         return False
     subprocess.Popen([sys.executable, "-c",
                       "import sys; from shantytown.cli import main; sys.exit(main(sys.argv[1:]))",
-                      "--root", str(root), "agent", "spawn", "--drain"],
+                      "--root", str(root), "agent", "spawn", *(["--slot-released"] if slot_released else []), "--drain"],
                      start_new_session=True, stdin=subprocess.DEVNULL, cwd=str(root),
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     return True
@@ -3313,7 +3313,10 @@ def account_slot_released(root, *, source=None):
     if why := job_caller.drain_refusal(root, source=source):
         print(f"queue drain: {why}", file=sys.stderr)
         return
-    if source is None:
+    from . import ready_capacity
+    if ready_capacity.waiting(root):
+        kick_drain(root, source=source, slot_released=True)
+    elif source is None:
         kick_drain(root)
     else:
         kick_drain(root, source=source)
@@ -3322,7 +3325,8 @@ def account_slot_released(root, *, source=None):
         if peer.name == cfg.host_name:
             continue
         command = ('PATH="$HOME/.local/bin:$PATH" st --root '
-                   + shlex.quote(peer.root) + ' agent spawn --drain')
+                   + shlex.quote(peer.root) + ' agent spawn --drain'
+                   + (' --slot-released' if cfg.ephemeral.ready_capacity else ''))
         subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
                           '--', peer.ssh, command], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

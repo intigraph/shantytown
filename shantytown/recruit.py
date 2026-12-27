@@ -715,7 +715,8 @@ READY_WORK_SOURCE = "chaski:ready-work"
 
 
 def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, forgejo=frozenset(),
-                       now=None, bound=None, observed_at=0.0) -> tuple[dict | None, str]:
+                       now=None, bound=None, observed_at=0.0, capacity=False,
+                       releasing=False) -> tuple[dict | None, str]:
     """Queue ONE task ticket for a ready-work event that passed ready_work_check.
 
     Returns (ticket, "") or (None, why). The ticket is the pool's own kind
@@ -749,18 +750,50 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
     chase = ev.get("reason") == "stale-blocker"
     request_id = ev["producer_event_id"] if chase else ev["event_id"]
     with eph.lock(root):
-        live_now, queued_now = occupancy(root, policy)
+        if capacity:
+            from . import ready_capacity
+            pool = eph.pool_state(root, strict=True)
+            policy = eph.pooled(policy, pool)
+            if eph.pool_refusal(pool) or target(policy) <= 0:
+                return None, "pool unavailable"
+            history = eph.records(root, strict=True, include_archive=True,
+                                  where=lambda r: r.get("item") == ev["item"])
+            unreadable = []
+            kept = eph.kept_tickets(root, unreadable=unreadable)
+            if unreadable or any(r.get("request_id") == request_id for r in history) or any(
+                    t.get("request_id") == request_id for _, t in kept.values()):
+                return None, "prior admission or occupancy UNKNOWN"
+            # A job may have reported or been dropped during the producer call.
+            done, blocked = _latest_reports(history)
+            recent = [t for location, t in kept.values() if location == "dropped"
+                      and now - t["dropped_at"] <= eph.DROPPED_VISIBLE_S]
+            current = State(done=done, blocked_reports=blocked, pr_heads={repo: []},
+                            cooling=cooling(root, now, history, recent))
+            if why := skip_reason(dict(row, assignee=None), current):
+                return None, why
+            live_now, queued_now = eph.live_jobs(history), eph.tickets(root, strict=True)
+            limit = eph.job_cap(policy, "task")
+            if limit is not None and sum(r.get("job") == "task" for r in
+                                         eph.slot_holders(live_now)) >= limit:
+                return None, "task concurrency cap"
+        else:
+            live_now, queued_now = occupancy(root, policy)
         if any(t.get("request_id") == request_id for t in [*live_now, *queued_now]):
             return None, "already queued or live for this event"
         keys = {ev["item"], *(req.bound_members if bound else ())}
         if keys & claimed(root, live_now, queued_now):
             return None, "claimed"
-        if free_slots(root, policy, live_now, queued_now) <= 0:
+        full = free_slots(root, policy, live_now, queued_now) <= 0
+        if full and not capacity:
             return None, "pool full"
         rooms = eph.harness_rooms(policy, live_now, queued_now)
         harness = harness_for(policy, rooms, admitted, balance, default)
         if harness is None:
             return None, "governor or harness cap refused " + ", ".join(eph.BALANCE_HARNESSES)
+        if full:
+            if not releasing:
+                ready_capacity.save(root, ev, policy.ready_capacity)
+            return None, "waiting for pool capacity"
         if not bound:
             req = eph.Request(job="task", item=ev["item"], repo=repo, harness=harness,
                               forge="forgejo" if repo in forgejo else "github")
@@ -782,5 +815,8 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
             ticket["source"] = SOURCE
             ticket["recruit"] = dict(source=SOURCE, requester="chaski", dependent=ev["dependent"],
                                      revision=ev["revision"])
-        eph.enqueue(root, ticket)
+        if releasing:
+            ready_capacity.enqueue(root, ev, ticket)
+        else:
+            eph.enqueue(root, ticket)
     return ticket, ""

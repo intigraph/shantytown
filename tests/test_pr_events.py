@@ -2492,3 +2492,277 @@ def test_ready_haul_rejects_ambiguous_wire():
     for changes in (dict(reason="stale-blocker"), dict(repo=None), dict(job="review")):
         with pytest.raises(ValueError):
             pe.parse(json.dumps(dict(wire, **changes)))
+
+
+def test_unconfigured_capacity_expiry(store, tmp_path, monkeypatch):
+    from shantytown import recruit
+    root, _, _ = store
+    _ready_ctx(monkeypatch, root, [_row(item="demo-1")])
+    path = _write(tmp_path / "ready.jsonl", _ready(item="demo-1"))
+    ev = pe.parse(json.dumps(_ready(item="demo-1")))
+    start = cli.time.time()
+    for offset in (0, 86399, 86400, 86401):
+        monkeypatch.setattr(cli.time, "time", lambda: start + offset)
+        monkeypatch.setattr(recruit, "free_slots", lambda *args: int(offset > 86400))
+        _st(root, "--drain-events", str(path))
+        assert pe.settled(root).get(ev["event_id"], {}).get("outcome") == (
+            "expired" if offset >= 86400 else None)
+    assert not eph.tickets(root)
+    assert not eph.kick_drain(root)
+
+
+@pytest.fixture
+def capacity_case(store, tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from shantytown import config, ready_capacity as capacity, recruit
+
+    root, _, _ = store
+    with (root / "shantytown.toml").open("a") as stream:
+        stream.write(f"""
+[ephemeral.pool.ready_capacity]
+authorized = true
+since = "2026-12-01T00:00:00Z"
+executable = "/fixture/ready"
+config = "/fixture/active.yaml"
+graph = "https://example.test/board"
+policy = "{'a' * 64}"
+rest_limit = 10
+rest_reserve = 100
+""")
+    binding = config.load(root).ephemeral.ready_capacity
+    event = pe.parse(json.dumps(_ready(item="demo-1")))
+    path = _write(tmp_path / "ready.jsonl", _ready(item="demo-1"), _ready(item="demo-1"))
+    case = SimpleNamespace(root=root, binding=binding, ev=event, rows=[_row(item="demo-1")], free=0,
+                           calls=[], args=SimpleNamespace(root=root, dry_run=False),
+                           marker=capacity.marker(root, event), change=lambda r: None)
+    case.offer = lambda: _st(root, "--drain-events", str(path))
+    case.release = lambda: cli._release_ready_capacity(case.args, binding)
+    _ready_ctx(monkeypatch, root, case.rows)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: lambda *args: None)
+    case.real_free_slots = recruit.free_slots
+    monkeypatch.setattr(recruit, "free_slots", lambda *args: case.free)
+    monkeypatch.setattr(cli.time, "time", lambda: 1800000000 + case.offset)
+    case.offset = 0
+
+    def run(argv, **kwargs):
+        assert argv[:-1] == ["/fixture/ready", "--config", "/fixture/active.yaml", "--decide"]
+        request = json.loads(argv[-1])
+        assert set(request) == {"schema", "nonce", "graph", "item", "revision", "job", "repo"}
+        assert request["graph"] == binding["graph"]
+        case.calls.append(request["nonce"])
+        response = dict(schema=capacity.SCHEMA, request=request, revision=3, repo="o/n",
+                        policy=binding["policy"], decision="eligible", reason="clear",
+                        observed_at=datetime.fromtimestamp(cli.time.time(), timezone.utc).isoformat())
+        case.change(response)
+        return SimpleNamespace(stdout=json.dumps(response).encode(), returncode=0)
+
+    monkeypatch.setattr(capacity, "subprocess", SimpleNamespace(run=run, DEVNULL=-1, PIPE=-2,
+                                                               TimeoutExpired=TimeoutError))
+    return case
+
+
+def test_capacity_wait_survives_empty_queue_and_concurrent_release(capacity_case, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    case = capacity_case
+    for offset in (0, 86399, 86400, 86401):
+        case.offset = offset
+        assert case.offer() == cli.CANNOT_TELL
+        assert case.marker.exists()
+        assert not pe.settled(case.root) and not eph.tickets(case.root)
+    started = []
+    with monkeypatch.context() as patch:
+        patch.setattr(eph.subprocess, "Popen", lambda argv, **kw: started.append(argv))
+        eph.account_slot_released(case.root)
+    assert started[0][-2:] == ["--slot-released", "--drain"]
+    case.free = 1
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: case.release(), range(2)))
+    case.release()
+    assert case.offer() == cli.OK
+    assert len(set(case.calls)) == len(case.calls) == 2
+    assert [t["request_id"] for t in eph.tickets(case.root)] == [case.ev["event_id"]]
+    assert pe.settled(case.root)[case.ev["event_id"]]["outcome"] == "admitted"
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.update(policy="b" * 64),
+    lambda r: r.update(decision="ineligible", reason="parent"),
+    lambda r: r.update(decision="unknown", reason="incomplete"),
+    lambda r: r.update(revision=4),
+    lambda r: r.update(revision=3.0),
+    lambda r: r["request"].update(revision=3.0),
+    lambda r: r["request"].update(nonce="old"),
+    lambda r: r["request"].update(graph="wrong"),
+    lambda r: r.update(repo="o/other"),
+    lambda r: r.update(extra=True),
+    lambda r: r.pop("reason"),
+    lambda r: r.update(observed_at="2026-01-01T00:00:00Z"),
+])
+def test_capacity_release_requires_fresh_proof(capacity_case, change):
+    case = capacity_case
+    case.offer()
+    assert case.marker.exists()
+    case.free = 1
+    case.change = change
+    case.release()
+    assert len(case.calls) == 2
+    assert not eph.tickets(case.root)
+
+
+@pytest.mark.parametrize("row, options", [
+    (dict(blocker_kind="external"), {}), (dict(labels=["repo:o/n", "parked"]), {}),
+    (dict(revision=4), {}), ({}, dict(admits=lambda h: False)), ({}, dict(disk="held")),
+    ({}, dict(cooling=["demo-1"])), ({}, dict(done=["demo-1"])),
+    ({}, dict(heads=["work/demo-1"])), ({}, dict(claimed=["demo-1"])),
+])
+@pytest.mark.parametrize("at_release", [False, True])
+def test_capacity_local_refusals(capacity_case, monkeypatch, row, options, at_release):
+    case = capacity_case
+    if at_release:
+        case.offer()
+        assert case.marker.exists()
+        case.free = 1
+    _ready_ctx(monkeypatch, case.root, [_row(item="demo-1", **row)], **options)
+    if at_release:
+        case.release()
+    else:
+        case.offer()
+        assert not case.marker.exists()
+    assert not eph.tickets(case.root)
+
+
+def test_capacity_crash_after_enqueue(capacity_case, monkeypatch):
+    case = capacity_case
+    case.offer()
+    case.free = 1
+    with monkeypatch.context() as patch:
+        def crash(*args, **kwargs):
+            raise RuntimeError("crash")
+        patch.setattr(pe, "settle", crash)
+        with pytest.raises(RuntimeError, match="crash"):
+            case.release()
+    ticket, = eph.tickets(case.root)
+    eph.settle(case.root, ticket["id"])
+    case.release()
+    assert not eph.tickets(case.root)
+    assert pe.settled(case.root)[case.ev["event_id"]]["outcome"] == "admitted"
+
+
+def test_capacity_real_pool_release_runs_normal_queue(capacity_case, monkeypatch):
+    from shantytown import recruit
+    case = capacity_case
+    monkeypatch.setattr(recruit, "free_slots", case.real_free_slots)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    other = eph.ticket_for(eph.Request("task", "demo-2", repo="o/n"), harness="claude",
+                           priority=1, requester="pool", now=cli.time.time())
+    with eph.lock(case.root):
+        eph.enqueue(case.root, other)
+    case.offer()
+    assert case.marker.exists()
+    with eph.lock(case.root):
+        eph.settle(case.root, other["id"])
+    assert _st(case.root, "--drain") == cli.OK
+    assert not eph.records(case.root)
+    assert _st(case.root, "--slot-released", "--drain") == cli.OK
+    job, = eph.records(case.root)
+    assert job["request_id"] == case.ev["event_id"]
+
+
+@pytest.mark.parametrize("hold", ["paused", "draining"])
+def test_capacity_pool_hold_is_not_capacity(capacity_case, hold):
+    case = capacity_case
+    eph.set_pool(case.root, actor="test", now=cli.time.time(), **{hold: True})
+    case.offer()
+    assert not case.marker.exists()
+
+
+def test_capacity_does_not_convert_old_refusal(capacity_case):
+    case = capacity_case
+    pe.settle(case.root, case.ev, "refused", cli.time.time() - 86400, "pool full")
+    case.offer()
+    assert not case.marker.exists()
+    assert pe.settled(case.root)[case.ev["event_id"]]["outcome"] == "expired"
+
+
+@pytest.mark.parametrize("payload", [b'{"decision":"eligible","decision":"eligible"}',
+                                     b'{"request":{"nonce":"x","nonce":"y"}}'])
+def test_capacity_duplicate_fields(payload):
+    from shantytown import ready_capacity
+    with pytest.raises(ValueError, match="duplicate"):
+        json.loads(payload, object_pairs_hook=ready_capacity.unique)
+    with pytest.raises(ValueError, match="duplicate"):
+        pe.parse('{"revision":3,' + json.dumps(_ready(item="demo-1"))[1:])
+
+
+def test_capacity_release_rejects_changed_binding_and_partial_history(capacity_case):
+    case = capacity_case
+    case.offer()
+    case.free = 1
+    cli._release_ready_capacity(case.args, dict(case.binding, graph="other"))
+    assert not eph.tickets(case.root)
+    pe.ledger_path(case.root).write_text('{"event_id":')
+    case.release()
+    assert not eph.tickets(case.root)
+    assert case.marker.exists()
+
+
+@pytest.mark.parametrize("bad", [dict(authorized=1), dict(executable="from-path"),
+                                  dict(policy="abc"), dict(rest_limit=True)])
+def test_capacity_requires_local_authorization(capacity_case, bad):
+    from shantytown import ready_capacity
+    with pytest.raises(ValueError):
+        ready_capacity.configuration(dict(capacity_case.binding, **bad))
+
+
+@pytest.mark.parametrize("failure", ["timeout", "nonzero", "duplicate", "trailing"])
+def test_capacity_failed_producer_call(capacity_case, monkeypatch, failure):
+    from shantytown import ready_capacity
+    case = capacity_case
+    case.offer()
+    case.free = 1
+    run = ready_capacity.subprocess.run
+
+    def failed(*args, **kwargs):
+        if failure == "timeout":
+            raise TimeoutError()
+        result = run(*args, **kwargs)
+        if failure == "nonzero":
+            result.returncode = 1
+        elif failure == "duplicate":
+            result.stdout = result.stdout.replace(b'"revision": 3', b'"revision": 3, "revision": 3')
+        else:
+            result.stdout += b'{}'
+        return result
+
+    monkeypatch.setattr(ready_capacity.subprocess, "run", failed)
+    case.release()
+    assert not eph.tickets(case.root)
+    assert case.marker.exists()
+
+
+def test_capacity_harness_full_is_not_pool_only(capacity_case, monkeypatch):
+    case = capacity_case
+    monkeypatch.setattr(eph, "harness_rooms", lambda *args: dict.fromkeys(eph.BALANCE_HARNESSES, 0))
+    case.offer()
+    assert not case.marker.exists()
+
+
+def test_capacity_incomplete_ready_read(capacity_case, monkeypatch):
+    case = capacity_case
+    case.offer()
+    case.free = 1
+    monkeypatch.setattr(cli, "_drain_ready_context", lambda a, ctx: {"error": "incomplete"})
+    case.release()
+    assert not eph.tickets(case.root)
+    assert case.marker.exists()
+
+
+def test_capacity_producer_refusal_cannot_fall_through_on_second_offer(capacity_case):
+    case = capacity_case
+    case.change = lambda r: r.update(decision="unknown")
+    case.offer()
+    assert not case.marker.exists()
+    case.free = 1
+    case.offer()
+    assert not eph.tickets(case.root)
