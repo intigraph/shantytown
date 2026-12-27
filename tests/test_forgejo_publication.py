@@ -492,3 +492,68 @@ def test_overlap_handoff_without_comments_on_retry(candidate, failed, large):
     with pytest.raises(p.Refused, match="already has an open PR"):
         create(api)
     assert api.world.writes[1:] == ([] if failed else [{"labels": [7]}])
+
+
+@pytest.mark.parametrize("backend", [Forge, Forgejo])
+@pytest.mark.parametrize("size", [
+    65_400,  # Required trailers fit, but the disposition would reach 65,632.
+    65_536 - 104 - 128 - 106,
+    65_536 - 104 - 128 - 106 + 1,
+    65_536 - 104 - 128,
+    65_536 - 104 - 128 + 1,
+    65_536 - 104,
+    65_536 - 104 + 1,
+])
+def test_private_body_budget(candidate, backend, size):
+    from test_pr_preflight import OTHER, pull
+
+    attempts = []
+
+    class LimitedForge(backend):
+        def __call__(self, path, body=None):
+            if body is not None:
+                attempts.append(path)
+                assert path == f"repos/{REPO}/pulls"
+                length = len(body["body"])
+                if length > 65_536:
+                    error = p.ForgejoError if backend is Forgejo else p.GitHubError
+                    raise error("POST", path, 1, 422, f"body too long ({length})")
+            return super().__call__(path, body)
+
+    api = LimitedForge()
+    world = api.world if backend is Forgejo else api
+    world.rows = [pull()]
+    description = "x" * size
+    reason = "Different behavior in the shared module; integration covered."
+    decision = {"number": 1, "head": OTHER, "action": "independent", "reason": reason}
+    disposition = f"\n- PR #1 @ {OTHER}: independent — {reason}"
+    assert len(disposition) == 128
+
+    def submit():
+        return p.run(".", REPO, "main", "project-new", description, "Title",
+                     [decision], create=True, api=api, ending_public=False)
+
+    if size + 104 > 65_536:
+        with pytest.raises(p.Refused, match="body limit") as refused:
+            submit()
+        assert refused.value.create_sent is False
+        assert attempts == []
+        return
+
+    result = submit()
+    assert result["created"] and len(attempts) == 1
+    assert result["dispositions"] == [decision]
+    assert result["overlaps"][0]["files"] == candidate["files"]
+    paths = f"\n- Advisory: PR #1 @ {OTHER}; files: src/shared.py; item families: (none)"
+    assert len(paths) == 106
+    trailer = "\n\nBead: project-new\n\nOverlap preflight: " + result["inventory_digest"]
+    assert len(trailer) == 104
+    expected = description + trailer
+    full = expected + paths + disposition
+    warning = "Overlap details withheld to fit the PR body limit."
+    assert (warning in result["warnings"]) == (len(full) > 65_536)
+    if len(full) <= 65_536:
+        expected = full
+    elif len(expected + disposition) <= 65_536:
+        expected += disposition
+    assert world.writes[0]["body"] == expected

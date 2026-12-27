@@ -928,6 +928,9 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     required = item_trailer(body, bead, public)
     if not public:
         required += "\n\nOverlap preflight: " + review["inventory_digest"]
+    budget = 65_536 - len(body)
+    if len(required) > budget:
+        raise Refused("Description and required trailers exceed the PR body limit.")
     appendix = required
     if public and (review["overlaps"] or review["warnings"]):
         appendix += "\n\nOverlap preflight (advisory):"
@@ -945,10 +948,13 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     if not public:
         for d in chosen:
             dispositions_text += f"\n- PR #{d['number']} @ {d['head']}: {d['action']} — {d['reason']}"
-    # Advisory detail must never turn a valid description into a rejected create.
-    if appendix != required and len(body) + len(appendix) + len(dispositions_text) > 65_536:
+    appendix += dispositions_text
+    # Prefer decisions over paths, but neither may prevent a valid create.
+    if len(appendix) > budget:
         review["warnings"].append("Overlap details withheld to fit the PR body limit.")
         appendix = required
+        if len(required) + len(dispositions_text) <= budget:
+            appendix += dispositions_text
     elif public and appendix:
         # An unsafe filename used to suppress the separate advisory comment.
         # Keep that failure advisory without exempting the final body from scanning.
@@ -957,7 +963,6 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
         except publication_text.Refused as error:
             review["warnings"].append("Overlap details withheld: " + str(error))
             appendix = ""
-    appendix += dispositions_text
     because = ""
     if hold_paths and not hold:
         from . import pr_hold
