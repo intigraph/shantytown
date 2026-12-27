@@ -261,6 +261,11 @@ conversion without a saved target model, use `--model <target-model>` when the
 current card has an explicit model. Unsupported options are retained with a notice
 and omitted from the target command. `--dry-run` writes nothing; a real conversion
 backs up the card and takes effect on the next relaunch unless `--now` is chosen.
+Before saving, conversion checks the executable, prepares missing role settings,
+validates the selected hooks and composes the target launch. With `--now`,
+launch admission and workspace provisioning also precede the card write and
+pane replacement. Repeat the target with `--now` to finish a deferred or interrupted
+conversion, even when the card already names it. This restarts a live pane.
 See [harness preferences](harnesses.md#and-which-model-that-program-runs) for the
 card schema and named-account behavior.
 

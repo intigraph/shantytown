@@ -537,7 +537,7 @@ def _render_manifest(manifest: tooling.Manifest, secrets: dict) -> dict:
     return {"mcpServers": expand(manifest.mcp)}
 
 
-def preflight_credentials(card: Agent, root) -> None:
+def preflight_credentials(card: Agent, root, *, check_transport=False) -> None:
     """Check launch credential sources before accepting a replacement request.
 
     Resolve the same sources as provision(), without projecting kit or borrowing
@@ -554,12 +554,27 @@ def preflight_credentials(card: Agent, root) -> None:
                     if cfg.source_document is not None else tooling.load(root))
         if manifest is not None:
             template = json.dumps({"mcpServers": manifest.mcp})
-            _render_manifest(manifest, load_secrets(root, template, agent=card.name))
+            data = _render_manifest(manifest, load_secrets(root, template, agent=card.name))
         else:
             path = provision_dir(root) / MCP_TEMPLATE
-            if path.is_file():
-                template = path.read_text()
-                render(template, load_secrets(root, template, agent=card.name))
+            if not path.is_file():
+                return
+            template = path.read_text()
+            rendered = render(template, load_secrets(root, template, agent=card.name))
+            if not check_transport:
+                return
+            data = json.loads(rendered)
+        if check_transport:
+            # Reject untranslatable entries before provisioning writes workspace
+            # hooks or replaces the previous harness's MCP file.
+            if card.harness == "agy":
+                from .agy import translate_servers
+                translate_servers(json.dumps(data))
+            elif card.harness == "opencode":
+                from .opencode import translate_servers
+                translate_servers(data)
+            elif card.harness == "codex":
+                _codex_servers(data.get("mcpServers", data))
     except (tooling.ToolingError, config_mod.ConfigError, OSError, ValueError) as exc:
         raise ProvisionError(str(exc)) from None
 

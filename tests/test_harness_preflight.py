@@ -1,0 +1,117 @@
+"""Conversion may prepare a target but must leave a working pane alone on refusal."""
+from dataclasses import replace
+import json
+from pathlib import Path
+
+import pytest
+
+from shantytown import cli, harness, provision
+from shantytown.files import FilesRegistry
+from shantytown.protocols import Agent
+from shantytown.tmux import NullPanes
+
+
+@pytest.fixture
+def conversion(tmp_path, monkeypatch, harness_home):
+    root = tmp_path / "store"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    reg = FilesRegistry(root / "crew")
+    reg.set(Agent(name="scratch", role="worker", pane="original", harness="claude",
+                  chrome=True, workspace=str(workspace)))
+    monkeypatch.setattr(cli, "_harness_lane_held", lambda *args: False)
+    monkeypatch.setattr(cli, "_panes", lambda *_: pytest.fail("unexpected pane access"))
+
+    def switch(target, *args):
+        return cli.main(["--root", str(root), "--backend", "files", "agent",
+                         "harness", "scratch", target, *args])
+
+    return root, reg, switch
+
+
+@pytest.mark.parametrize("target", ["claude", "codex", "opencode", "agy"])
+def test_prepare_each_target(conversion, target):
+    root, reg, switch = conversion
+    card = reg.get("scratch")
+    if target == "claude":
+        card = replace(card, harness="codex")
+        reg.set(card)
+    assert switch(target) == cli.OK
+    updated = reg.get("scratch")
+    assert updated.harness == target
+    assert updated.chrome == (target == "claude")
+    path = root / "settings" / harness.get(target).settings_name("worker")
+    assert path.is_file()
+    if target == "agy":
+        assert json.loads(path.with_name("launch-settings.json").read_text()) == {
+            "useG1Credits": False}
+
+
+@pytest.mark.parametrize("failure", ["binary", "settings", "effort", "transport"])
+@pytest.mark.parametrize("now", [(), ("--now",)])
+def test_refusal_preserves_card_and_workspace(conversion, harness_home, failure, now):
+    root, reg, switch = conversion
+    card = reg.get("scratch")
+    directory = Path(card.workspace) / ".agents"
+    directory.mkdir()
+    controls = [directory / "hooks.json", directory / "mcp_config.json"]
+    for path in controls:
+        path.write_text('{"personal": {}}')
+    if failure == "binary":
+        (harness_home / "agy").unlink()
+    elif failure == "settings":
+        path = root / "settings" / harness.get("agy").agent_settings_name(card.name)
+        path.parent.mkdir(parents=True)
+        path.write_text("{}")
+    elif failure == "effort":
+        card = replace(card, harness_options={"agy": {"effort": "unknown"}})
+        reg.set(card)
+    else:
+        template = provision.provision_dir(root) / provision.MCP_TEMPLATE
+        template.parent.mkdir(parents=True)
+        template.write_text(json.dumps({"mcpServers": {
+            "sample": {"url": "https://example.invalid", "headersHelper": "helper"}}}))
+    original = (root / "crew/scratch.json").read_bytes()
+    assert switch("agy", *now) == cli.REFUSED
+    assert (root / "crew/scratch.json").read_bytes() == original
+    assert not list((root / "crew").glob("*.bak*"))
+    assert all(path.read_text() == '{"personal": {}}' for path in controls)
+
+
+@pytest.mark.parametrize("current", ["claude", "codex"])
+def test_admin_restart_and_partial_recovery(conversion, monkeypatch, current):
+    root, reg, switch = conversion
+    reg.set(Agent(name="scratch", role="administrator", harness=current,
+                  pane="original", chrome=True))
+    panes = NullPanes(live={"original"})
+    monkeypatch.setattr(cli, "_panes", lambda *_: panes)
+    monkeypatch.setattr(cli, "_window_launch_gate", lambda *_: None)
+    from shantytown import codex_daemon
+    from unittest.mock import Mock
+    monkeypatch.setattr(codex_daemon, "repair", Mock(return_value=Mock(blocked=False)))
+
+    def refuse(card, *args, **kwargs):
+        assert reg.get(card.name).harness == current
+        assert reg.get(card.name).chrome
+        raise cli.ProvisionError("fixture refusal")
+
+    monkeypatch.setattr(cli, "provision_ws", refuse)
+    assert switch("codex", "--now") == cli.REFUSED
+    assert reg.get("scratch").chrome
+    assert panes.exists("original")
+    assert not list((root / "crew").glob("*.bak*"))
+
+    monkeypatch.setattr(cli, "provision_ws", lambda *args, **kw: [])
+    replaced = []
+
+    def replace_pane(session, cwd):
+        updated = reg.get("scratch")
+        assert updated.harness == "codex" and not updated.chrome
+        assert updated.harness_options["claude"]["chrome"]
+        assert (root / "settings/codex/administrator/config.toml").is_file()
+        replaced.append(session)
+        raise RuntimeError("stop before launching a process")
+
+    monkeypatch.setattr(panes, "respawn", replace_pane)
+    assert switch("codex", "--now") == cli.REFUSED
+    assert replaced == ["original"]

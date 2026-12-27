@@ -886,3 +886,19 @@ def _neutral_operator_policy(monkeypatch):
     config. A test that needs another policy sets its own."""
     from shantytown import config, operator_policy
     monkeypatch.setattr(operator_policy, '_load', lambda root=None: (config.OperatorPolicy(), None))
+
+
+@pytest.fixture
+def harness_home(tmp_path, monkeypatch):
+    """Keep settings emission away from operator logins and real CLIs."""
+    home = tmp_path / "home"
+    binaries = home / "bin"
+    binaries.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setenv("PATH", str(binaries))
+    for name in ("claude", "codex", "opencode", "agy"):
+        path = binaries / name
+        path.write_text("#!/bin/sh\nexit 99\n")
+        path.chmod(0o700)
+    return binaries

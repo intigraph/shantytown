@@ -56,9 +56,7 @@ class Refusal:
 class Plan:
     """The conversion to perform. `None` fields mean "do not write this".
 
-    `from_harness == to_harness` is not represented here — that is
-    [`NoChange`], because an idempotent re-run must be distinguishable from a
-    real edit by the caller that logs it.
+    A same-harness plan can change a model or finish a deferred restart.
     """
 
     agent: str
@@ -118,7 +116,7 @@ def plan_switch(*, agent: str, current: str, target: str, role: str,
     # that already happened must not be able to fail on a pin or a hold that
     # would forbid making the change today — the change is already made, and a
     # verb that refuses to confirm the state it produced is not idempotent.
-    if current == target and (model is None or model == current_model):
+    if not restart_now and current == target and (model is None or model == current_model):
         return NoChange(agent=agent, harness=target)
 
     # Model IDs are provider-defined, so neither their spelling nor a guessed

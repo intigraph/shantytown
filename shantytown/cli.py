@@ -12838,6 +12838,49 @@ def _harness_lane_held(a, cfg, target: str) -> bool:
         return False
 
 
+def _prepare_harness_switch(a, card, agents):
+    """Resolve the same override and receiver profile as the real launch."""
+    import shutil
+    from . import hook_bundles
+    root = Path(a.root)
+    harness_mod.require_role_harness(card, root=root)
+    program = harness_mod.for_card(card, root=root)
+    if not shutil.which(program.name):
+        raise SettingsError(f"{program.name} executable unavailable on PATH")
+    prov_mod.preflight_credentials(card, root, check_transport=True)
+    resolve = _default_settings(root, agents)
+    selected = resolve(card)
+    if not selected:
+        # A new harness may have no agents in this role yet. Never regenerate
+        # an existing file shared with a running agent.
+        receiver = any(other.reports_to == card.name for other in agents)
+        role = "lead" if receiver and card.role == "worker" else card.role
+        _emit_role_settings(root, {role}, harness_name=program.name)
+        selected = resolve(card)
+    if not selected or not hook_bundles._read_hooks(program.name, Path(selected)):
+        raise SettingsError(f"{program.name} settings unreadable or missing hooks")
+    # Compose checks role capabilities and provider options without a pane.
+    ClaudeRuntime(None, resolve, root=root).compose(card)
+    for note in program.provision(selected, root=root, workspaces=()):
+        print(f"  ⚠ {note}", file=sys.stderr)
+
+
+def _save_harness_switch(a, reg, original, updated):
+    import shutil
+    from datetime import datetime, timezone
+    if reg.get(a.agent) != original:
+        raise ValueError("card changed during conversion, retry")
+    if original == updated:
+        return
+    src = Path(getattr(reg, "root", Path(a.root) / "crew")) / f"{a.agent}.json"
+    if src.is_file():
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+        backup = src.with_name(f"{a.agent}.json.bak-harness-{stamp}")
+        shutil.copy2(src, backup)
+        print(f"  card backed up: {backup.name}", file=sys.stderr)
+    reg.set(updated)
+
+
 def _cmd_harness(a) -> int:
     """`st agent harness <agent> [claude|codex]` — convert one agent, in one command.
 
@@ -12908,26 +12951,23 @@ def _cmd_harness(a) -> int:
         if gaming.held:
             return _refuse_gaming(a, gaming)
 
-    # BACK UP THE CARD FIRST. The five manual conversions this replaces had no
-    # backups, and one had to be reverted from memory.
-    import shutil
-    from datetime import datetime, timezone
+    from .actor_identity import IdentityError
     reg = _registry(a)
-    src = Path(getattr(reg, "root", Path(a.root) / "crew")) / f"{a.agent}.json"
-    if src.is_file():
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        backup = src.with_name(f"{a.agent}.json.bak-harness-{stamp}")
-        shutil.copy2(src, backup)
-        print(f"  card backed up: {backup.name}", file=sys.stderr)
-
-    updated = harness_options.converted(card, current, plan.to_harness, plan.model)
-    harness_options.warn_unsupported(updated, plan.to_harness)
-    reg.set(updated)
-    print(f"{a.agent}: {plan.from_harness} -> {plan.to_harness}"
-          + (f", model {plan.model}" if plan.model else ""))
-    print(f"  takes effect {plan.takes_effect}")
-
+    try:
+        updated = harness_options.converted(card, current, plan.to_harness, plan.model)
+        _prepare_harness_switch(a, updated, reg.all().exact())
+        if not plan.restart_now:
+            _save_harness_switch(a, reg, card, updated)
+    except (OSError, ValueError, LookupError, CapabilityError, SettingsError,
+            IdentityError, ProvisionError, harness_mod.Unsupported, harness_mod.UnknownHarness) as e:
+        return _launch_refused(a, e)
+    if plan.to_harness != "claude" and harness_options.chrome(updated):
+        print(f"  notice: Claude Chrome unavailable on {plan.to_harness}, "
+              "preference retained", file=sys.stderr)
     if not plan.restart_now:
+        print(f"{a.agent}: {plan.from_harness} -> {plan.to_harness}"
+              + (f", model {plan.model}" if plan.model else ""))
+        print(f"  takes effect {plan.takes_effect}")
         # THE GOVERNOR MOVES NOW, THE PROCESS MOVES LATER, and an operator who
         # does not know that will read the next lane count as wrong. Measured:
         # `_live_by_governor` buckets by `_governor_for` -> `harness.name_for`,
@@ -12940,17 +12980,14 @@ def _cmd_harness(a) -> int:
         print(f"  relaunch when ready:  st agent harness {a.agent} {plan.to_harness} --now")
         return OK
 
-    # VERIFY BY THE PANE, NOT THE CARD (sattler). The card is what we just wrote,
-    # so reading it back proves only that the write landed — it cannot show which
-    # program the agent is actually running.
+    # Use the launcher's locked admission and provisioning path. Only commit
+    # the conversion once it is ready to replace the pane.
+    from copy import copy
+    launch_args = copy(a)
+    launch_args._commit_harness_switch = lambda: _save_harness_switch(a, reg, card, updated)
     panes = _panes(a)
-    runtime = _runtime(a, panes)
-    session = _session_for(updated)
-    try:
-        panes.kill_session(session)
-    except Exception:
-        pass
-    rc = _launch(a, updated, panes, runtime)
+    rc = _launch(launch_args, updated, panes, _runtime(a, panes),
+                 reuse_session=panes.exists(_session_for(updated)))
     if rc == OK:
         print(f"  relaunched {a.agent} on {plan.to_harness}")
     return rc
@@ -13672,6 +13709,11 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             bound_haul.start(a.root, bound_job, tracker)
         # Admission can expire while the tracker is answering.
         _check_admission(a)
+    if commit_switch := getattr(a, "_commit_harness_switch", None):
+        try:
+            commit_switch()
+        except (OSError, ValueError, LookupError) as exc:
+            return _launch_refused(a, exc)
     try:
         if reuse_session:
             panes.respawn(session, cwd=card.workspace)
