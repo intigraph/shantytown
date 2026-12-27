@@ -146,17 +146,17 @@ their own lane. A free crew agent is then no reason to block a stop. Ranks 2 and
 
 | the pool | ranks 2 and 2a |
 |---|---|
-| a slot is free **and** no queued ticket can launch now | **BLOCK** over ready work, once per unchanged first five items |
+| a task opening remains after the queue drains into available slots | **BLOCK** over ready work, once per unchanged first five items |
 | every slot is in use | allow: `Job pool full: 8 of 8 slot(s) in use, 12 ticket(s) queued` |
-| a queued ticket can launch now | allow, with the number of free slots and tickets |
+| queued launches leave no task opening | allow, with the number of free slots, tickets and launches |
 | no job can start here: paused, draining, halted, below the disk floor, host pressure, no administrator card, no ready account for unattended jobs | allow, naming the hold and the number of tickets |
 | it fills its own slots (`recruit = true`) | allow, except for reopened work the recruiter skips |
 | its configuration, pool state file, a job record or a ticket cannot be read | allow: `Job pool UNKNOWN (<why>)` |
 
-One launchable ticket allows a stop even with two free slots. The queue is
-already starting work, so the administrator need not race the drain to fill
-the other slot. The gate asks for a hand start only when the queue cannot
-make progress. Both queued tickets and ready tasks must fit the pool, harness
+With three usable slots and one runnable ticket, two openings remain.
+With one slot and four runnable tickets, one can launch and no opening
+remains. The gate predicts launches in drain order and counts each active
+claim without a job record once. Both queued tickets and ready tasks must fit the pool, harness
 and job limits at their priority. A harness waiting for an account is unavailable
 for hand starts as well as queued tickets until a later start clears the wait.
 With two slots, one reserved for P0
@@ -250,7 +250,7 @@ number rather than as a new rank:
 | source | starts | measured as |
 |---|---|---|
 | free crew | unassigned items | Rule Zero's free feedable workers (idle, unhauled); none where a job pool is declared (§3.4) |
-| ephemeral slots | unassigned items | In a declared pool, all P0 openings including reserved slots. Without a pool, `shantytown.ephemeral.free_slots(root)` minus this host's queued tickets that can launch now (and claimed tickets whose job record is not written yet), which take a free slot before a hand start could; with a declared pool, one such ticket is enough to ask for nothing (§3.4); counted only while `[ephemeral] recruit = false`. With recruitment on, the pool fills its own slots from ranked ready work, and rank 2a leaves reopened work to Rule Zero. An unreadable queue keeps the free count and the block says `queue UNKNOWN` |
+| ephemeral slots | unassigned items | In a declared pool, P0 openings including reserved slots left after predicted launches (§3.4). Without a pool, `shantytown.ephemeral.free_slots(root)` minus this host's queued tickets that can launch now (and claimed tickets whose job record is not written yet), which take a free slot before a hand start could; counted only while `[ephemeral] recruit = false`. With recruitment on, the pool fills its own slots from ranked ready work, and rank 2a leaves reopened work to Rule Zero. An unreadable queue keeps the free count and the block says `queue UNKNOWN` |
 | self slots | the administrator's own items | `[fleet] admin_self_slots` (default 1) minus the administrator's own `in_progress` items — its in-flight (subagent) work is counted HERE, as occupancy |
 
 A coordinator is never told to execute unassigned work itself: a self slot

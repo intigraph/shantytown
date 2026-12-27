@@ -35,7 +35,7 @@ class Pool:
     ordinary: int = 0
     p0: int = 0
     queued: int = 0             # tickets that have no job yet
-    launchable: int = 0         # of those, how many can take a slot now
+    planned: int = 0            # launches already charged to ordinary and P0 room
     waiting: dict = field(default_factory=dict)     # why the others cannot -> count
     hold: str = ""              # why no job can start here, whatever the slots
     recruits: bool = False
@@ -46,9 +46,18 @@ class Pool:
         return 0 if self.unknown or self.hold else max(0, self.size - self.used)
 
     @property
+    def launchable(self) -> int:
+        """Tickets still competing for the openings handed to rank 2a.
+
+        Capacity discounts pending launches itself. A ticket in the drain
+        plan already occupies its slot and must not be charged twice.
+        """
+        return self.queued - self.planned - sum(self.waiting.values())
+
+    @property
     def startable(self) -> int:
         """Task openings including those only a P0 may use."""
-        return 0 if not self.free or self.launchable else self.p0
+        return self.p0 if self.free else 0
 
     def stuck(self) -> str:
         """The queued tickets that leave a free slot empty, and why, or ''."""
@@ -67,9 +76,10 @@ class Pool:
         if not self.free:
             return (f"Job pool full: {self.used} of {self.size} slot(s) in use, "
                     f"{self.queued} ticket(s) queued.")
-        if self.launchable:
+        if self.planned:
             return (f"Job pool has {self.free} free slot(s) and {self.queued} ticket(s) queued, "
-                    f"{self.launchable} can launch now.")
+                    f"{self.planned} can launch now. {self.startable} task opening(s) remain, "
+                    f"{self.ordinary} ordinary.")
         if self.recruits:
             return f"Job pool has {self.free} free slot(s) and recruits its own work."
         if not self.p0:
@@ -115,6 +125,11 @@ def queue(root, jobs, policy, now) -> tuple[int, int, dict, set]:
     record is already among the jobs. What only the launch itself finds out, such
     as a closed item, is not known here and counts as launchable. Raises when a
     ticket cannot be read."""
+    queued, starting, ready, waiting, no_account = _queue(root, jobs, policy, now)
+    return queued, len(starting) + len(ready), dict(waiting), no_account
+
+
+def _queue(root, jobs, policy, now):
     from .investigate_alert import alert_ticket
     tickets = eph.tickets(root, strict=True)
     waiting: Counter = Counter()
@@ -150,7 +165,7 @@ def queue(root, jobs, policy, now) -> tuple[int, int, dict, set]:
     routes["harness_caps"].update(dict.fromkeys(no_account, 0))
     running = eph.live_jobs(jobs)
     full = len(eph.slot_holders([*running, *starting])) >= policy.max_agents
-    launchable = len(starting)
+    ready = []
     for t in candidates:
         if max(t.get("not_before") or 0, (t.get("waits_on") or {}).get("until") or 0) > now:
             waiting[NOT_DUE] += 1
@@ -159,12 +174,12 @@ def queue(root, jobs, policy, now) -> tuple[int, int, dict, set]:
             # one too, by its priority, which the caps below do not show.
             waiting[NO_ACCOUNT] += 1
         elif eph.claimable([dict(t, state=eph.QUEUED)], running, starting, now, **routes):
-            launchable += 1
+            ready.append(dict(t, state=eph.QUEUED))
         elif full:
             waiting[NO_SLOT] += 1
         else:
             waiting[NO_ACCOUNT if t.get("harness") in no_account else AT_LIMIT] += 1
-    return queued, launchable, dict(waiting), no_account
+    return queued, starting, ready, waiting, no_account
 
 
 def _task_room(policy, running, priority, no_account):
@@ -196,7 +211,17 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
         policy = eph.pooled(cfg.ephemeral, state)
         running = eph.slot_holders(eph.live_jobs(jobs))
         used = len(running)
-        queued, launchable, waiting, no_account = queue(root, jobs, policy, now)
+        queued, starting, ready, waiting, no_account = _queue(root, jobs, policy, now)
+        # Individually eligible tickets can compete for the same harness or
+        # job limit. Replay the drain so each launch uses its actual lane.
+        running.extend(starting)
+        routes = eph.routing(policy)
+        routes["harness_caps"].update(dict.fromkeys(no_account, 0))
+        plan = eph.drain_plan(ready, running, now=now, **routes)
+        running.extend(plan)
+        if len(plan) < len(ready):
+            reason = NO_SLOT if len(running) >= policy.max_agents else AT_LIMIT
+            waiting[reason] += len(ready) - len(plan)
         ordinary = _task_room(policy, running, 2, no_account)
         p0 = _task_room(policy, running, 0, no_account)
         hold = launch_gate(root, cfg) or eph.pool_refusal(state)
@@ -204,5 +229,6 @@ def read(root, cfg, error, *, now=None) -> Pool | None:
             hold = disk.read(policy, root).refusal() or host_admission.read(cfg).refusal
     except Exception as exc:  # noqa: BLE001 - UNKNOWN is the answer, and it is said
         return Pool(unknown=type(exc).__name__)
-    return Pool(size=policy.max_agents, used=used, queued=queued, launchable=launchable,
-                ordinary=ordinary, p0=p0, waiting=waiting, hold=hold, recruits=bool(policy.recruit))
+    return Pool(size=policy.max_agents, used=used, queued=queued, planned=len(starting) + len(plan),
+                ordinary=ordinary, p0=p0, waiting=dict(waiting), hold=hold,
+                recruits=bool(policy.recruit))

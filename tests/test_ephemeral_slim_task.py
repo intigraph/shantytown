@@ -121,3 +121,13 @@ def test_task_brief_says_not_to_wait_for_a_build_hold(harness):
 
 def test_review_brief_has_no_build_hold_publication_steps():
     assert "BUILD HOLD:" not in eph.prompt(dict(REC, harness="claude", job="review", pr=7))
+
+
+@pytest.mark.parametrize("harness", ["opencode", "codex", "claude"])
+def test_test_tree_limits_in_generated_prompt(harness):
+    text = eph.prompt(dict(REC, harness=harness))
+    for rule in ("own scratch folder", "git worktree add --detach", "git clone --shared",
+                 "never `cp -a`", "Link node_modules read-only", "at most 2 trees",
+                 "Before reporting, remove only your own test trees", "another session's folder",
+                 "uncommitted or unpushed work", "Keep review logs and small results"):
+        assert rule in text

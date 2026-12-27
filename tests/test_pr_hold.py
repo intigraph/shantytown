@@ -1259,6 +1259,22 @@ def test_controller_label_configuration_requires_hold_and_at_most_one_extra(tmp_
     assert "forge_hold_labels" in error
     assert not cfg.ephemeral.forge_hold_labels
 
+
+def test_review_explanation_does_not_prove_exclusive_review_ownership(ending):
+    # A single explanation must not hide either reason for keeping the draft.
+    fake, _, rec = ending(hold=True, listed=HOLD_LIST, files=GUARD_CHANGE)
+    assert parse_hold(fake.comments[0]["body"])["kind"] == "security"
+    policy = rec["end_publication"]["hold_policy"]
+    assert policy == rec["publication"]["hold_policy"]
+    assert policy["sources"] == ["manual", "protected"]
+    assert policy["review_only"] is False
+    assert pr_hold.LIST in policy["because"]
+    assert rec["end_publication"]["hold"] == {
+        "set": True, "draft": True, "event": 1, "actor": "writer",
+        "because": policy["because"],
+    }
+
+
 @pytest.mark.parametrize("details,expected_source", [
     (None, "manual"),
     (hold_comment.DEFAULT, "manual"),

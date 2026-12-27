@@ -67,6 +67,8 @@ def _pressure(cfg, resource: hostcpu.Resource) -> hostcpu.Verdict | None:
     limits = getattr(cfg, resource.table, None)
     if limits is None or not limits.active:
         return None
+    if resource is hostcpu.IO and getattr(cfg, "path", None) is not None:
+        return hostcpu.check(limits, resource=resource, io_state=cfg.path.with_name("hostio.state"))
     return hostcpu.check(limits, resource=resource)
 
 

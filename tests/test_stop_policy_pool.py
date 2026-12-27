@@ -108,14 +108,46 @@ def test_a_full_pool_allows_and_says_how_many(tmp_path, monkeypatch, capsys):
     assert "Job pool full: 2 of 2 slot(s) in use, 3 ticket(s) queued" in line
 
 
-@pytest.mark.parametrize("size", [2, 4])
-def test_one_launchable_ticket_allows_even_with_spare_slots(tmp_path, monkeypatch, capsys, size):
-    _deployment(tmp_path, POOL.format(size=size))
-    _board(monkeypatch, [*READY, _row(9)])         # a P0 too: rank 2a obeys the rule
+def test_one_ticket_leaves_two_of_three_slots(tmp_path, monkeypatch, capsys):
+    _deployment(tmp_path, POOL.format(size=3))
+    _board(monkeypatch, [*READY, _row(9)])
     _ticket(tmp_path, 1)
+    inp = _gather(tmp_path)
+    assert inp.pool.startable == inp.pool.ordinary == 2
+    assert inp.capacity.spawnable_slots == 2
+    assert "job pool has 2 free slot(s)" in _stop(tmp_path, capsys)[0]
+
+
+def test_four_tickets_take_the_last_slot(tmp_path, monkeypatch, capsys):
+    _deployment(tmp_path)
+    _live(tmp_path, 1)
+    _board(monkeypatch, [*READY, _row(9)])
+    for n in range(4):
+        _ticket(tmp_path, n)
     reason, err = _stop(tmp_path, capsys)
-    assert reason == ""
-    assert f"{size} free slot(s) and 1 ticket(s) queued, 1 can launch now" in err
+    assert not reason and "1 free slot(s) and 4 ticket(s) queued, 1 can launch now" in err
+
+
+@pytest.mark.parametrize("automatic, remaining", [(False, 2), (True, 1)])
+def test_shared_harness_room_is_used_once(tmp_path, monkeypatch, automatic, remaining):
+    _deployment(tmp_path, POOL.format(size=3) +
+                "[ephemeral.max_agents_by_harness]\nclaude = 1\ncodex = 2\n")
+    _board(monkeypatch, READY)
+    for n in (1, 2):
+        _ticket(tmp_path, n, auto_harness=automatic)
+    before = eph.tickets(tmp_path)
+    assert _gather(tmp_path).pool.startable == remaining
+    assert eph.tickets(tmp_path) == before
+
+
+@pytest.mark.parametrize("priority, ordinary", [(0, 1), (2, 0)])
+def test_queued_priority_determines_remaining_reserve(tmp_path, monkeypatch, priority, ordinary):
+    _deployment(tmp_path, POOL.format(size=2) + "priority_slots = 1\n")
+    _board(monkeypatch, READY)
+    _ticket(tmp_path, 1, priority=priority)
+    inp = _gather(tmp_path)
+    assert inp.pool.startable == 1 and inp.pool.ordinary == ordinary
+    assert sp.decide(inp).block == bool(ordinary)
 
 
 @pytest.mark.parametrize("limit", ["", "[ephemeral.limits.task]\nmax_concurrent = 2\n",
