@@ -2923,6 +2923,24 @@ a paused pool still apply, and a queued reclaim ticket gets a drain from the
 `st fleet tend` sweep. `--reclaim` is refused to a setting-only role, like the
 `--despite-*` overrides.
 
+**Cleanup before admission.** Set `[ephemeral] cache_before_spawn = true`
+(default false) with a positive `disk_floor_gb` to try cleanup before a spawn
+or drain queues work and during the tend disk check. Below `cache_target_gb`
+(default 30 GiB, at least the floor), one pass per six hours tries caches
+oldest directory modification time first. It stops when the watched filesystem
+reaches the target. The ordinary disk floor still decides admission.
+
+The pass runs `uv cache prune`, `npm cache clean --force`, `go clean -cache`,
+`brew cleanup --prune=all` (writes confined to downloads by `sandbox-exec`),
+and `pip cache purge` with a 60-second limit per command. Missing tools,
+unknown or busy processes, links, other filesystems and paths outside
+`tool_cache_allowed_roots` are skipped. Only ended jobs' ignored, idle Cargo
+targets qualify. The pass replaces the shared cache sweep below, including its
+temp folder steps. It logs allocated bytes before and after each cleanup and
+free space to stderr. If space remains below the floor the host administrator
+gets one inbox notice per day with the five largest readable home folders.
+Dry runs and governor status reads do no cleanup.
+
 **Shared tool caches.** No job owns the Go build cache, uv's cache or the temp
 folders that test runs leave in the user's temp root, so neither the job-end
 cleanup nor the reap sweep removed them. `[ephemeral] tool_cache_margin_gb`

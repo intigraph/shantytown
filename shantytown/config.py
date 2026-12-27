@@ -273,6 +273,8 @@ class Ephemeral:
     # Below disk_floor_gb + this margin, the job end and the reap sweep clear shared
     # tool caches that rebuild themselves (shantytown/tool_caches.py). 0 = off.
     tool_cache_margin_gb: int = 0
+    cache_before_spawn: bool = False
+    cache_target_gb: int = 30
     # Test workers one job may run, below its share of max(1, cores // max_agents)
     # (shantytown/test_share.py). 0 = only the share; a larger value never raises it.
     test_workers: int = 0
@@ -1941,7 +1943,7 @@ _EPHEMERAL_KEYS = {"apply", "max_lifetime_minutes", "terminal_verifiers", "pool"
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes", "queue_age_limit_hours", "priority_slots", "stranded_grace_minutes",
-                   "disk_floor_gb", "disk_path", "tool_cache_margin_gb", "test_workers",
+                   "disk_floor_gb", "disk_path", "cache_before_spawn", "cache_target_gb", "tool_cache_margin_gb", "test_workers",
                    "tool_cache_temp_globs", "tool_cache_allowed_roots", "scratch_reap",
                    "scratch_parent", "scratch_jobs", "scratch_min_free_gb", "part_label", "cpu_weight", "cpu_quota_percent", "build_root", "build_idle_minutes",
                    "build_stuck_minutes", "build_headroom_gb", "release_bots", "queue_jump_label", "queue_jump_priority", "names", "plain_names", "legacy_job_wakes", "paused_agents", "spawn_roles", "ssh_gates"}
@@ -2059,7 +2061,7 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "queue_age_limit_hours",
                 "priority_slots", "stranded_grace_minutes", "disk_floor_gb", "scratch_min_free_gb", "tool_cache_margin_gb",
-                "test_workers", "cpu_weight", "cpu_quota_percent", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
+                "cache_target_gb", "test_workers", "cpu_weight", "cpu_quota_percent", "build_idle_minutes", "build_stuck_minutes", "build_headroom_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
         # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
@@ -2109,6 +2111,9 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f"{path}: ephemeral.names must be a list of unique names "
                           "matching [a-z][a-z0-9]{1,15}")
     values["names"] = tuple(names)
+    values["cache_before_spawn"] = tbl.get("cache_before_spawn", False)
+    if not isinstance(values["cache_before_spawn"], bool):
+        raise ConfigError(f"{path}: ephemeral.cache_before_spawn must be true or false")
     legacy = tbl.get("legacy_job_wakes", False)
     if not isinstance(legacy, bool):
         raise ConfigError(f"{path}: ephemeral.legacy_job_wakes must be true or false")

@@ -417,3 +417,61 @@ def test_a_pass_within_its_budget_is_not_cut(tmp_path, tools):
              now=1_000_000.0, user="u", tmp=tmp_path / "T", clock=clock)
     assert host.ran("cache", "prune")
     assert not any("cut short" in l for l in lines)
+
+
+def test_admission_oldest_first_stops_at_target(tmp_path, tools, monkeypatch):
+    free = [27]
+    monkeypatch.setattr(tc.shutil, "disk_usage", lambda path: usage(free[0])(path))
+    policy = config.Ephemeral(cache_before_spawn=True, disk_floor_gb=25, disk_path=str(tmp_path))
+    for name, stamp in [("uv", 20), ("go", 10), ("pip", 30)]:
+        folder = tmp_path / name
+        folder.mkdir()
+        os.utime(folder, (stamp, stamp))
+    (tmp_path / "npm").symlink_to(tmp_path / "go")
+    actions = []
+
+    def run(cmd, timeout, **kwargs):
+        assert 0 < timeout <= 60
+        binary = Path(cmd[0]).name
+        if binary == "pgrep":
+            return subprocess.CompletedProcess(cmd, 0 if "brew" in cmd[-1] else 1)
+        if binary == "du":
+            return subprocess.CompletedProcess(cmd, 0, "12" if Path(cmd[-1]).name in actions else "50")
+        if cmd[1:] in (["cache", "dir"], ["env", "GOCACHE"], ["config", "get", "cache"]):
+            return subprocess.CompletedProcess(cmd, 0, str(tmp_path / binary))
+        actions.append(binary)
+        free[0] += 1.5
+        return subprocess.CompletedProcess(cmd, 0, "freed 999 bytes")
+
+    def attempt(now):
+        return tc.before_spawn(tmp_path, policy, tc.disk.read(policy, tmp_path), run=run, now=now)
+
+    lines = attempt(1000)
+    assert actions == ["go", "uv"]
+    assert sum("before=51200 after=12288 freed=38912 bytes" in line for line in lines) == 2
+    assert any("brew: skipped" in line for line in lines)
+    assert any("npm: skipped" in line for line in lines)
+    free[0] = 27
+    assert not attempt(1000 + 21599)
+    assert attempt(1000 + 21600)
+    assert actions == ["go", "uv"] * 2
+
+
+def test_low_notice_once_with_five_largest(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    policy = config.Ephemeral(cache_before_spawn=True, disk_floor_gb=25, disk_path=str(tmp_path))
+    notices = []
+
+    def run(cmd, **kwargs):
+        assert cmd[0] == "du"
+        return subprocess.CompletedProcess(cmd, 0, "".join(
+            f"{i}\t{tmp_path}/dir{i}\n" for i in range(7)) + f"100\t{tmp_path}\n")
+
+    for now, free in [(1, 25), (2, 22), (3, 22), (86401, 23)]:
+        reading = tc.disk.read(policy, tmp_path, usage=usage(free))
+        tc.low_notice(tmp_path, policy, reading, notices.append, run=run, now=now)
+    assert len(notices) == 1
+    assert all(f"dir{i}" in notices[0] for i in range(2, 7))
+    assert "dir1" not in notices[0] and "dir0" not in notices[0]
+    tc.low_notice(tmp_path, policy, reading, notices.append, run=run, now=86402)
+    assert len(notices) == 2

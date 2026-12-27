@@ -127,7 +127,7 @@ def purge_build_caches(dest, *, git, root=None, owner=None) -> list[str]:
         return []  # Retention observations need a durable monitoring destination.
     from . import job_caller
     job_caller.require(root, "remove build output of ended jobs")
-    if guard(root, owner, dest, run=git):
+    if guard(root, owner, dest, run=git, attempt_rescue=False):
         return []
     removed = []
     for name in BUILD_CACHES:
@@ -142,7 +142,8 @@ def purge_build_caches(dest, *, git, root=None, owner=None) -> list[str]:
             continue
         # An ignored target/ that is not cargo's is someone's output, not
         # debris: the same proof teardown demands (#765, aegis-g68w.32).
-        if not ((cache / "CACHEDIR.TAG").is_file() or (dest / "Cargo.toml").is_file()):
+        if not any(not marker.is_symlink() and marker.is_file()
+                   for marker in (cache / "CACHEDIR.TAG", dest / "Cargo.toml")):
             continue
         from .event_cleanup import in_use
         if in_use(cache) is not False:
