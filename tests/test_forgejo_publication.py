@@ -568,7 +568,7 @@ def test_private_body_budget(candidate, backend, size):
     "src/shared.py",
 ])
 def test_generated_advice(candidate, backend, public, filename):
-    from test_pr_preflight import pull
+    from test_pr_preflight import OTHER, pull
 
     api = backend()
     world = api.world if backend is Forgejo else api
@@ -589,12 +589,12 @@ def test_generated_advice(candidate, backend, public, filename):
         assert filename in submitted
         assert "Overlap dispositions absent" in submitted
     else:
-        assert submitted == required
+        assert submitted == required + f"\n- Advisory: PR #1 @ {OTHER}"
         assert any("withheld" in w for w in result["warnings"])
 
 
 @pytest.mark.parametrize("backend", [Forge, Forgejo])
-@pytest.mark.parametrize("size", [20, 65_300])
+@pytest.mark.parametrize("size", [20, 65_300, 65_400])
 def test_generated_advice_disposition(candidate, backend, size):
     from test_pr_preflight import OTHER, pull
 
@@ -608,9 +608,9 @@ def test_generated_advice_disposition(candidate, backend, size):
                    [decision], create=True, api=api, ending_public=False)
     assert result["created"] and len(world.writes) == 1 and not world.comments
     assert result["dispositions"] == [decision]
-    assert world.writes[0]["body"] == (
-        description + "\n\nBead: project-new\n\nOverlap preflight: " + result["inventory_digest"]
-    )
+    required = description + "\n\nBead: project-new\n\nOverlap preflight: " + result["inventory_digest"]
+    heading = f"\n- Advisory: PR #1 @ {OTHER}"
+    assert world.writes[0]["body"] == required + (heading if size < 65_400 else "")
     assert any("issue links" in w for w in result["warnings"])
 
 

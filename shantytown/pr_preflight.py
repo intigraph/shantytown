@@ -940,7 +940,8 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
         raise Refused(str(error)) from None
     review = {**review, "warnings": list(dict.fromkeys(warnings)), "draft": draft,
               "dispositions": chosen}
-    required = item_trailer(body, bead, public)
+    trailer = item_trailer(body, bead, public)
+    required = trailer
     if not public:
         required += "\n\nOverlap preflight: " + review["inventory_digest"]
     budget = 65_536 - len(body)
@@ -949,12 +950,14 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     appendix = required
     if public and (review["overlaps"] or review["warnings"]):
         appendix += "\n\nOverlap preflight (advisory):"
+    headings = []
     for overlap in review["overlaps"]:
         # A path with a newline must not introduce a PR body trailer.
         files = ", ".join(name if name.splitlines() == [name]
                           else json.dumps(name) for name in overlap["files"])
-        appendix += (f"\n- Advisory: PR #{overlap['number']} @ {overlap['head']}"
-                     f"; files: {files or '(none)'}")
+        heading = f"\n- Advisory: PR #{overlap['number']} @ {overlap['head']}"
+        headings.append(heading)
+        appendix += heading + f"; files: {files or '(none)'}"
         if not public:
             appendix += f"; item families: {', '.join(overlap['families']) or '(none)'}"
     for warning in review["warnings"]:
@@ -967,7 +970,13 @@ def _run(checkout, repo, base, bead, body, title, decisions, *, bead_families=()
     # Prefer decisions over paths, but neither may prevent a valid create.
     if _advice_has_issue_reference(review, public):
         review["warnings"].append("Overlap details withheld to avoid unintended issue links.")
+        # Only inventory identities survive. Even a head can match a privacy rule.
+        compact = "".join(headings)
         appendix = required
+        if len(required) + len(compact) <= budget and not publication_text.findings(
+                [("PR body", body + trailer + compact)],
+                item_exists=item_exists, public=public):
+            appendix += compact
     elif len(appendix) > budget:
         review["warnings"].append("Overlap details withheld to fit the PR body limit.")
         appendix = required
