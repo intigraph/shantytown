@@ -537,6 +537,41 @@ def _render_manifest(manifest: tooling.Manifest, secrets: dict) -> dict:
     return {"mcpServers": expand(manifest.mcp)}
 
 
+def preserve_switch_controls(card, rollback):
+    """Keep the old session's controls until the conversion commits.
+
+    Provision can fail its read-back after writing the new kit. Hold the old
+    bytes in memory only, since MCP files can contain credentials.
+    """
+    if not card.workspace:
+        return
+    ws = Path(card.workspace).expanduser().resolve()
+    paths = [mcp_path(ws, card.name), ws / ".claude" / CONSENT_TEMPLATE]
+    if card.harness == "agy":
+        paths.extend([ws / ".agents/hooks.json", ws / ".agents/mcp_config.json"])
+    for path in paths:
+        if path.is_symlink() or path.parent.is_symlink() or (path.exists() and not path.is_file()):
+            raise ProvisionError(f"unsafe conversion control destination: {path.name}")
+        before = path.read_bytes() if path.exists() else None
+        rollback.callback(_restore_switch_control, path, before)
+
+
+def _restore_switch_control(path, before):
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ProvisionError(f"conversion control destination changed: {path.name}")
+    if before is None:
+        path.unlink(missing_ok=True)
+    elif not path.exists() or path.read_bytes() != before:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            temporary = Path(out.name)
+            try:
+                out.write(before)
+                out.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+
 def preflight_credentials(card: Agent, root, *, check_transport=False) -> None:
     """Check launch credential sources before accepting a replacement request.
 

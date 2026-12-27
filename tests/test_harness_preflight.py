@@ -93,15 +93,25 @@ def test_admin_restart_and_partial_recovery(conversion, monkeypatch, current):
     from unittest.mock import Mock
     monkeypatch.setattr(codex_daemon, "repair", Mock(return_value=Mock(blocked=False)))
 
+    workspace = Path(reg.get("scratch").workspace)
+    mcp = workspace / ".mcp.json"
+    consent = workspace / ".claude" / provision.CONSENT_TEMPLATE
+    mcp.write_text('{"mcpServers": {}}')
+
     def refuse(card, *args, **kwargs):
         assert reg.get(card.name).harness == current
         assert reg.get(card.name).chrome
+        mcp.write_text('{"mcpServers": {"partial": {}}}')
+        consent.parent.mkdir(exist_ok=True)
+        consent.write_text("{}")
         raise cli.ProvisionError("fixture refusal")
 
     monkeypatch.setattr(cli, "provision_ws", refuse)
     assert switch("codex", "--now") == cli.REFUSED
     assert reg.get("scratch").chrome
     assert panes.exists("original")
+    assert mcp.read_text() == '{"mcpServers": {}}'
+    assert not consent.exists()
     assert not list((root / "crew").glob("*.bak*"))
 
     monkeypatch.setattr(cli, "provision_ws", lambda *args, **kw: [])
@@ -132,3 +142,21 @@ def test_invalid_native_mcp_preserves_hooks(conversion):
     assert reg.get("scratch").harness == "claude"
     assert hooks.read_text() == '{"personal": {}}'
     assert mcp.read_text() == '{"mcpServers": []}'
+
+
+def test_native_controls_restored_after_late_failure(conversion):
+    from contextlib import ExitStack
+    root, reg, switch = conversion
+    card = replace(reg.get("scratch"), harness="agy")
+    directory = Path(card.workspace) / ".agents"
+    directory.mkdir()
+    hooks = directory / "hooks.json"
+    mcp = directory / "mcp_config.json"
+    hooks.write_bytes(b'{"personal": {}}\n')
+    mcp.write_bytes(b'{"mcpServers": {}}\n')
+    with ExitStack() as rollback:
+        provision.preserve_switch_controls(card, rollback)
+        hooks.write_text("{}")
+        mcp.unlink()
+    assert hooks.read_bytes() == b'{"personal": {}}\n'
+    assert mcp.read_bytes() == b'{"mcpServers": {}}\n'

@@ -13000,8 +13000,12 @@ def _cmd_harness(a) -> int:
     launch_args = copy(a)
     launch_args._commit_harness_switch = lambda: _save_harness_switch(a, reg, card, updated)
     panes = _panes(a)
-    rc = _launch(launch_args, updated, panes, _runtime(a, panes),
-                 reuse_session=panes.exists(_session_for(updated)))
+    try:
+        rc = _launch(launch_args, updated, panes, _runtime(a, panes),
+                     reuse_session=panes.exists(_session_for(updated)))
+    except (ProvisionError, OSError) as exc:
+        print(f"  conversion incomplete, verify controls and session: {exc}", file=sys.stderr)
+        return CANNOT_TELL
     if rc == OK:
         print(f"  relaunched {a.agent} on {plan.to_harness}")
     return rc
@@ -13475,7 +13479,9 @@ def _launch(a, card, panes, runtime, *, dry_run: bool = False,
             window_restore=window_restore, reuse_session=reuse_session)
     # Match cycle's lock order: lifecycle BEFORE fleet admission. Taking it
     # only inside _launch_admitted would deadlock against a concurrent cycle.
-    with cycle_mod.lifecycle_lock(a.root, card.name):
+    with cycle_mod.lifecycle_lock(a.root, card.name), contextlib.ExitStack() as rollback:
+        if hasattr(a, "_commit_harness_switch"):
+            a._switch_rollback = rollback
         return _launch_locked(a, card, panes, runtime, dry_run=False,
             window_restore=window_restore, reuse_session=reuse_session)
 
@@ -13645,6 +13651,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         try:
             selected_settings = (runtime.settings_path(card)
                                  if hasattr(runtime, "settings_path") else None)
+            if hasattr(a, "_commit_harness_switch"):
+                prov_mod.preserve_switch_controls(card, a._switch_rollback)
             servers = provision_ws(card, Path(a.root), settings_path=selected_settings)
             # Provisioning just rewrote the workspace consent file; a Claude
             # job's exact allowlist goes back on top (aegis-e579 finding 3).
@@ -13653,7 +13661,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                 _eph.reapply_attended_settings(a.root, card.name)
         except _eph_refused() as e:
             return _launch_refused(a, e)
-        except ProvisionError as e:
+        except (ProvisionError, OSError, ValueError) as e:
             return _launch_refused(a, e)
         if not servers and _eph.is_ephemeral_name(card.name):
             # aegis-za4f D3: a task job with no MCP kit cannot query Quipu or
@@ -13727,6 +13735,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     if commit_switch := getattr(a, "_commit_harness_switch", None):
         try:
             commit_switch()
+            a._switch_rollback.pop_all()
         except (OSError, ValueError, LookupError) as exc:
             return _launch_refused(a, exc)
     try:

@@ -264,7 +264,8 @@ backs up the card and takes effect on the next relaunch unless `--now` is chosen
 Before saving, conversion checks the executable, prepares missing role settings,
 validates the selected hooks and composes the target launch. With `--now`,
 launch admission and workspace provisioning also precede the card write and
-pane replacement. For agy, preflight also checks the workspace hook and MCP destinations.
+pane replacement. If provisioning fails, conversion restores the workspace MCP
+and consent files. For agy, this includes the native hook and MCP files.
 Repeat the target with `--now` to finish a deferred or interrupted
 conversion, even when the card already names it. This restarts a live pane.
 `st ops provision` and `st ops doctor` list unavailable capabilities separately
