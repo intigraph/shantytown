@@ -12852,6 +12852,8 @@ def _check_switch_hooks(program, selected, profile, root):
     from .hook_bundles import _read_hooks
     from .runtime import role_stop_hooks, session_start_hooks
 
+    if not selected:
+        raise SettingsError(f"missing {program.name} launch settings")
     hooks = _read_hooks(program.name, Path(selected))
     # A capture hook also fires on Stop. Its presence says nothing about
     # delivery, or whether a receiver will drain its reports.
@@ -12908,12 +12910,14 @@ def _prepare_harness_switch(a, card, agents):
     if program.name == "codex":
         config = _switch_codex_config(root, selected)
         login = codex_auth.auth_file(config)
-        provision = not (login.exists() or login.is_symlink() or codex_auth.provider_key(config))
+        key = codex_auth.provider_key(config)
+        provision = not (key or login.exists() or login.is_symlink())
     if provision:
         for note in program.provision(selected, root=root):
             print(f"  ⚠ {note}", file=sys.stderr)
     if config is not None and a.now and not codex_auth.login_available(config):
         raise SettingsError("Codex authentication unavailable in the selected home")
+    return profile
 
 
 def _save_harness_switch(a, reg, original, updated, selected=None):
@@ -12929,7 +12933,7 @@ def _save_harness_switch(a, reg, original, updated, selected=None):
         if not codex_auth.login_available(config):
             raise SettingsError("Codex authentication unavailable in the selected home")
         if updated.workspace:
-            codex.trust_switch_workspace(config, str(updated.workspace))
+            codex.trust_switch_workspace(config, str(updated.workspace), rollback=a._switch_rollback)
     if original == updated:
         return
     src = Path(getattr(reg, "root", Path(a.root) / "crew")) / f"{a.agent}.json"
@@ -13015,7 +13019,7 @@ def _cmd_harness(a) -> int:
     reg = _registry(a)
     try:
         updated = harness_options.converted(card, current, plan.to_harness, plan.model)
-        _prepare_harness_switch(a, updated, reg.all().exact())
+        profile = _prepare_harness_switch(a, updated, reg.all().exact())
         if not plan.restart_now:
             _save_harness_switch(a, reg, card, updated)
     except (OSError, ValueError, LookupError, CouldNotLook, PartialAnswer, QuipuQueryRejected,
@@ -13045,7 +13049,14 @@ def _cmd_harness(a) -> int:
     # the conversion once it is ready to replace the pane.
     from copy import copy
     launch_args = copy(a)
-    launch_args._commit_harness_switch = lambda selected: _save_harness_switch(a, reg, card, updated, selected)
+
+    def commit_switch(selected):
+        # An agent override can appear during admission or provisioning.
+        program = harness_mod.for_card(updated, root=a.root)
+        _check_switch_hooks(program, selected, profile, Path(a.root))
+        _save_harness_switch(launch_args, reg, card, updated, selected)
+
+    launch_args._commit_harness_switch = commit_switch
     panes = _panes(a)
     try:
         rc = _launch(launch_args, updated, panes, _runtime(a, panes),

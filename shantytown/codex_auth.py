@@ -81,6 +81,9 @@ def provider_key(config: Path) -> str | None:
     name = settings.get("model_provider", "openai")
     if not isinstance(providers, dict) or not isinstance(name, str):
         raise ValueError("invalid Codex provider settings")
+    # Only built-ins may be selected without a model_providers table.
+    if name not in providers and name not in {"openai", "ollama", "lmstudio"}:
+        raise ValueError("undefined Codex model_provider")
     provider = providers.get(name, {})
     if not isinstance(provider, dict):
         raise ValueError("invalid Codex provider")

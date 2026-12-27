@@ -467,7 +467,7 @@ def trust_projects(existing: str, workspaces) -> str:
     return dumps({**current, "projects": merged}, existing=existing)
 
 
-def trust_switch_workspace(config: Path, workspace: str) -> None:
+def trust_switch_workspace(config: Path, workspace: str, *, rollback=None) -> None:
     """Record only the admitted workspace, respecting explicit operator policy."""
     from .files import write_text_atomic
 
@@ -485,8 +485,26 @@ def trust_switch_workspace(config: Path, workspace: str) -> None:
     if after != before:
         # Shared configs may contain private MCP headers. Keep the file mode.
         write_text_atomic(config, after)
+        if rollback is not None:
+            rollback.callback(_undo_switch_trust, config, workspace, before, after)
     if project(config.read_text()).get("trust_level") != "trusted":
         raise ValueError("could not verify Codex workspace trust")
+
+
+def _undo_switch_trust(config: Path, workspace: str, before: str, after: str) -> None:
+    """Restore the exact file when possible, otherwise undo only our grant."""
+    from .files import write_text_atomic
+
+    if config.is_symlink():
+        raise OSError("Codex config redirected during trust rollback")
+    current = config.read_text()
+    if current == after:
+        write_text_atomic(config, before)
+        return
+    projects = tomllib.loads(current).get("projects")
+    entry = projects.get(workspace) if isinstance(projects, dict) else None
+    if isinstance(entry, dict) and entry.get("trust_level") == "trusted":
+        write_text_atomic(config, untrust_projects(current, [workspace]))
 
 
 def _role_settings(data: bytes) -> tuple[set[str], str]:

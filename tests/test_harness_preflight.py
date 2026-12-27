@@ -254,3 +254,96 @@ def test_explicit_workspace_distrust_survives_conversion(conversion):
     with pytest.raises(ValueError, match="trust policy"):
         codex.trust_switch_workspace(config, workspace)
     assert config.read_text() == before
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_unknown_provider_refuses_unrelated_login(conversion, harness_home, local):
+    root, reg, switch = conversion
+    before = reg.get("scratch")
+    config = cli._emit_role_settings(root, {"worker"}, harness_name="codex")[0]
+    config.write_text('model_provider = "sampel"\n' + config.read_text()
+                      + '\n[model_providers.sample]\nenv_key = "SAMPLE_KEY"\n')
+    login = config.with_name("auth.json")
+    source = login if local else harness_home.parent / ".codex/auth.json"
+    source.parent.mkdir(exist_ok=True)
+    source.write_text('{"OPENAI_API_KEY":"fixture"}')
+    assert switch("codex", "--now") == cli.REFUSED
+    assert reg.get("scratch") == before
+    assert not login.is_symlink()
+    assert login.exists() == local
+
+
+@pytest.fixture
+def live_admin(conversion, monkeypatch):
+    from unittest.mock import Mock
+    from shantytown import codex_daemon
+
+    root, reg, switch = conversion
+    reg.set(replace(reg.get("scratch"), role="administrator"))
+    panes = NullPanes(live={"original"})
+    monkeypatch.setattr(panes, "respawn", lambda *a, **kw: pytest.fail("pane replaced"))
+    monkeypatch.setattr(cli, "_panes", lambda *_: panes)
+    monkeypatch.setattr(cli, "_window_launch_gate", lambda *_: None)
+    monkeypatch.setattr(cli, "_refresh_clone", lambda *_: pytest.fail("live checkout"))
+    monkeypatch.setattr(codex_daemon, "repair", Mock(return_value=Mock(blocked=False)))
+    monkeypatch.setattr(cli, "provision_ws", lambda *a, **kw: [])
+    return root, reg, switch, panes
+
+
+@pytest.mark.parametrize("failure", ["backup", "save", "concurrent", "prior", "distrust"])
+def test_failed_commit_preserves_workspace_policy(live_admin, monkeypatch, failure, capsys):
+    import shutil
+    from shantytown import codex
+
+    root, reg, switch, panes = live_admin
+    before = reg.get("scratch")
+    config = cli._emit_role_settings(root, {"administrator"}, harness_name="codex")[0]
+    config.with_name("auth.json").write_text('{"OPENAI_API_KEY":"fixture"}')
+    initial = codex.trust_projects(config.read_text(), ["/existing"])
+    if failure == "prior":
+        initial = codex.trust_projects(initial, [before.workspace])
+    config.write_text(initial)
+
+    def fail(*args):
+        if failure in ("concurrent", "distrust"):
+            data = tomllib.loads(config.read_text())
+            project = data["projects"][before.workspace]
+            project["extra"] = "keep"
+            if failure == "distrust":
+                project["trust_level"] = "untrusted"
+            config.write_text(codex.dumps(data))
+        raise OSError("fixture commit failed")
+
+    if failure == "backup":
+        monkeypatch.setattr(shutil, "copy2", fail)
+    else:
+        monkeypatch.setattr(FilesRegistry, "set", fail)
+    assert switch("codex", "--now") == cli.REFUSED
+    assert "fixture commit failed" in capsys.readouterr().err
+    expected = tomllib.loads(initial)
+    if failure in ("concurrent", "distrust"):
+        expected["projects"][before.workspace] = {"extra": "keep"}
+        if failure == "distrust":
+            expected["projects"][before.workspace]["trust_level"] = "untrusted"
+    assert tomllib.loads(config.read_text()) == expected
+    assert reg.get("scratch") == before and panes.exists("original")
+
+
+@pytest.mark.parametrize("override", [True, False])
+def test_late_missing_stop_preserves_session(live_admin, monkeypatch, override, capsys):
+    root, reg, switch, panes = live_admin
+    before = replace(reg.get("scratch"), harness="codex", chrome=False)
+    reg.set(before)
+    role = cli._emit_role_settings(root, {"administrator"})[0]
+    agent = root / "settings" / harness.get("claude").agent_settings_name("scratch")
+
+    def change_settings(*args, **kwargs):
+        settings = json.loads(role.read_text())
+        del settings["hooks"]["Stop"]
+        (agent if override else role).write_text(json.dumps(settings))
+        return []
+
+    monkeypatch.setattr(cli, "provision_ws", change_settings)
+    assert switch("claude", "--now") == cli.REFUSED
+    assert "lifecycle hooks" in capsys.readouterr().err
+    assert reg.get("scratch") == before and panes.exists("original")
