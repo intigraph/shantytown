@@ -155,6 +155,7 @@ def _spawn_approval(monkeypatch, tmp_path, quipu):
 def test_a_timed_out_verify_leaves_the_approval_unapproved(monkeypatch, tmp_path):
     pytest.importorskip("rdflib")
     from test_gate_verdict import GRAPH, SEED, SIGNER, FakeQuipu, _record
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     fake = FakeQuipu()
     fake.register(SIGNER, SEED)
     gv.write(_record(), quipu=fake, graph=GRAPH, seed=SEED, verifier=SIGNER)
