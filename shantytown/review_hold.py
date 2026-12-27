@@ -234,7 +234,10 @@ def release(root, rec: dict, approved: str, *, gh, run=subprocess.run) -> tuple[
         if approved != current:
             return (f"hold kept on {repo}#{pr}: the approve at {str(approved)[:12]} is not the "
                     f"current head {current[:12]}"), ""
-        if LABEL not in _labels(info):
+        labels = _labels(info)
+        if info.get("draft") is not False or "do-not-merge" in labels:
+            return f"hold kept on {repo}#{pr}: ready status or exclusive review hold unproved", ""
+        if LABEL not in labels:
             _drop_record(root, repo, pr)
             return f"hold: the {LABEL} label st set on {repo}#{pr} is already gone", ""
         newest = _last_labelling(gh, repo, pr) if record.get("event") is not None else None

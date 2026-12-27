@@ -1257,3 +1257,10 @@ def test_controller_label_configuration_requires_hold_and_at_most_one_extra(tmp_
     cfg, error = config.load_or_default(tmp_path)
     assert "forge_hold_labels" in error
     assert not cfg.ephemeral.forge_hold_labels
+
+
+def test_review_explanation_does_not_prove_exclusive_review_ownership(ending):
+    # An explicit hold can mask a second, path-based reason for the same draft.
+    fake, _, rec = ending(hold=True, listed=HOLD_LIST, files=GUARD_CHANGE)
+    assert parse_hold(fake.comments[0]["body"])["kind"] == "review"
+    assert rec["end_publication"]["hold"] == {"set": True, "draft": True}

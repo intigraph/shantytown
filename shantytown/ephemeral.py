@@ -255,7 +255,7 @@ def _name_hold_path(root, name: str) -> Path:
 def hold_name(root, rec: dict) -> None:
     """Keep a requeued launch's name until its worktree and branch are gone.
 
-    A requeue drops the ledger record, which freed the name while the tree
+    Dropping the ledger record on requeue freed the name while the tree
     and its wt/<name> branch, cut at that launch's PR head, were still there.
     Two --pr task jobs requeued together came back with each other's names,
     so each one's worktree add reused the other's branch and started at the
@@ -5657,6 +5657,12 @@ def _bounds_prompt(rec: dict) -> str:
     root = (ROOT_REFUSED + ROOT_STOP + job_ssh.start_text(rec) if root_denied(rec) else
             "Root is allowed for this job only because the administrator declared "
             f"--allow-root: {rec['allow_root'].get('reason')}. Use it for nothing else.\n")
+    root += ("For test trees in your own scratch folder "
+             + ("" if attended_review(rec) else "use `git worktree add --detach` or `git clone --shared`, ")
+             + "never `cp -a`. Link node_modules read-only, never copy it. "
+             "Keep at most 2 trees at once. Before reporting, remove only your own test trees. "
+             "Never delete another session's folder or uncommitted or unpushed work. "
+             "Keep review logs and small results.\n")
     if rec.get("test_workers"):
         # Agents passed -n auto, or a larger -n, and several jobs overloaded one host.
         root += (f"Test runs: this job's share of the host is {rec['test_workers']} test "
@@ -8025,7 +8031,6 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if requeue is None or rec.get("result"):
                 write(root, rec)
             else:
-                # No DONE record between the reservation and its replacement.
                 # A concurrent pool fill must see one owner throughout.
                 carry_scope(requeue, rec)
                 # The ledger's diagnostic goes with it, so its receipt must name
@@ -8034,7 +8039,21 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 launch_failures.requeued(root, rec, requeue["id"], now=rec["torn_down_at"])
                 enqueue(root, requeue)
                 hold_name(root, rec)
-                _path(root, name).unlink()
+                # A retry owns the work, but only the old record can prove
+                # the kit hashes when disposal left a worktree behind.
+                started = rec.get("turns") or (rec.get("delivery") or {}).get("state") == "verified"
+                if (rec.get("job") == "review" or started) and _ended_trees(rec):
+                    # A legacy claim matches by ticket alone. The old attempt
+                    # must never satisfy a claim on its replacement.
+                    rec.pop("ticket", None)
+                    rec.pop("ticket_claim", None)
+                    rec["requeued_as"] = requeue["id"]
+                    rec["result"] = dict(verdict="failed", cause="launch requeued",
+                                         summary=f"Requeued as {requeue['id']}", at=rec["torn_down_at"])
+                    write(root, rec)
+                else:
+                    _path(root, name).unlink()
+                requeue = None
                 review_target_path(root, name).unlink(missing_ok=True)
         if "terminal_scope" in rec:
             # A crash or refusal here leaves DONE without a final receipt;
