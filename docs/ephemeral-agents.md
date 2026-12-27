@@ -2442,6 +2442,15 @@ incomplete, the original stays open.
   jobs recheck the limit at admission. The result goes to the lead with the
   administrator as fallback. A manual repair remains available and receives
   the prior review summaries for the PR as untrusted data.
+
+  After three distinct heads of the same forge PR receive change requests,
+  the crew can dispatch a consolidated review of a new head. The reviewer
+  checks all earlier findings together. A live or queued review reserves
+  the PR across pushes during this round. A fourth challenged head ends
+  crew review dispatch for this PR, even if the item changes or a caller
+  requests a second opinion. The lead resolves the remaining issues directly.
+  Required independent approval, active vetoes and CI still apply. An
+  approved head continues through the normal landing path.
 - A `merge` event whose reason is not `green-and-approved` is refused as an
   emitter bug, except `ci-green` on a Forgejo PR (a GitHub `ci-green` merge is
   refused the same way). `--dry-run` prints the spawns and settles nothing.

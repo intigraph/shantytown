@@ -1522,7 +1522,7 @@ def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
     return held
 
 
-def review_holders(root, repo, pr, head, *, forge=None, ticket: dict | None = None,
+def review_holders(root, repo, pr, head, *, forge=None, any_head=False, ticket: dict | None = None,
                    superseded: str | None = None) -> list[str]:
     """Live or launching review jobs and queued or claimed review tickets for the
     same forge repo#pr at the same head, whatever item they report on.
@@ -1533,14 +1533,16 @@ def review_holders(root, repo, pr, head, *, forge=None, ticket: dict | None = No
     on a head nobody read would block the review it was meant to dedupe.
     A ticket matches by the head read when it was queued (`seen_head`), since
     its own `head` stays empty so that the drain reviews the PR as it is then.
+    For a consolidated review, any_head reserves the whole PR across pushes.
     Caller holds lock()."""
-    if not head:
+    if not head and not any_head:
         return []
 
     def same(r):
         return (r.get("job") == "review" and r.get("repo") == repo
                 and (r.get("forge") or "github") == (forge or "github")
-                and str(r.get("pr")) == str(pr) and (r.get("head") or r.get("seen_head")) == head)
+                and str(r.get("pr")) == str(pr)
+                and (any_head or (r.get("head") or r.get("seen_head")) == head))
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
             if same(r) and r.get("name") != superseded]
     for other in tickets(root):
