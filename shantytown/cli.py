@@ -12903,19 +12903,17 @@ def _prepare_harness_switch(a, card, agents):
     ClaudeRuntime(None, lambda _: selected, root=root).compose(card)
     # A previously provisioned home may have an independent login. Do not
     # replace it with the invoking operator's credentials during a switch.
+    config = None
+    provision = True
     if program.name == "codex":
         config = _switch_codex_config(root, selected)
         login = codex_auth.auth_file(config)
-        if codex_auth.login_available(config):
-            return
-        if not (login.exists() or login.is_symlink()):
-            for note in program.provision(selected, root=root):
-                print(f"  ⚠ {note}", file=sys.stderr)
-        if a.now and not codex_auth.login_available(config):
-            raise SettingsError("Codex authentication unavailable in the selected home")
-    else:
+        provision = not (login.exists() or login.is_symlink() or codex_auth.provider_key(config))
+    if provision:
         for note in program.provision(selected, root=root):
             print(f"  ⚠ {note}", file=sys.stderr)
+    if config is not None and a.now and not codex_auth.login_available(config):
+        raise SettingsError("Codex authentication unavailable in the selected home")
 
 
 def _save_harness_switch(a, reg, original, updated, selected=None):
@@ -12924,20 +12922,14 @@ def _save_harness_switch(a, reg, original, updated, selected=None):
     if reg.get(a.agent) != original:
         raise ValueError("card changed during conversion, retry")
     if a.now and updated.harness == "codex":
-        from . import codex_auth, ephemeral
-        import tomllib
+        from . import codex, codex_auth
         # Only after admission and the job trust guard. Recheck the actual
         # launch home after workspace provisioning, even on same-card recovery.
         config = _switch_codex_config(a.root, selected)
         if not codex_auth.login_available(config):
             raise SettingsError("Codex authentication unavailable in the selected home")
         if updated.workspace:
-            workspace = str(updated.workspace)
-            projects = tomllib.loads(config.read_text()).get("projects", {})
-            entry = projects.get(workspace, {}) if isinstance(projects, dict) else None
-            if not isinstance(entry, dict) or entry.get("trust_level", "trusted") != "trusted":
-                raise SettingsError("refusing to override Codex workspace trust policy")
-            ephemeral.trust_codex_workspace({"workspace": workspace}, config)
+            codex.trust_switch_workspace(config, str(updated.workspace))
     if original == updated:
         return
     src = Path(getattr(reg, "root", Path(a.root) / "crew")) / f"{a.agent}.json"
@@ -13791,7 +13783,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         try:
             commit_switch(runtime.settings_path(card))
             a._switch_rollback.pop_all()
-        except (OSError, ValueError, LookupError, SettingsError, _eph_refused()) as exc:
+        except (OSError, ValueError, LookupError, SettingsError) as exc:
             return _launch_refused(a, exc)
     try:
         if reuse_session:

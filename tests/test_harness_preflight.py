@@ -110,6 +110,7 @@ def test_admin_restart_and_partial_recovery(conversion, monkeypatch, current, ha
     if auth == "independent":
         cli._emit_role_settings(root, {"administrator"}, harness_name="codex")
         config.write_text(config.read_text() + '\n[projects."/existing"]\ntrust_level = "trusted"\n')
+        config.chmod(0o600)
         login.write_text('{"OPENAI_API_KEY":"independent"}')
     if auth == "trust_failure":
         from shantytown import codex
@@ -145,6 +146,7 @@ def test_admin_restart_and_partial_recovery(conversion, monkeypatch, current, ha
         projects = tomllib.loads(config.read_text())["projects"]
         assert projects[str(workspace)]["trust_level"] == "trusted"
         if auth == "independent":
+            assert config.stat().st_mode & 0o777 == 0o600
             assert projects["/existing"]["trust_level"] == "trusted"
             assert not login.is_symlink()
             assert json.loads(login.read_text())["OPENAI_API_KEY"] == "independent"
@@ -225,3 +227,30 @@ def test_restart_requires_role_routing(conversion, event, capsys):
     assert switch("claude", "--now") == cli.REFUSED
     assert "lifecycle hooks" in capsys.readouterr().err
     assert reg.get("scratch") == before
+
+
+def test_missing_provider_key_never_links_an_unrelated_login(conversion, harness_home, monkeypatch):
+    root, reg, switch = conversion
+    source = harness_home.parent / ".codex/auth.json"
+    source.parent.mkdir()
+    source.write_text('{"OPENAI_API_KEY":"fixture"}')
+    config = cli._emit_role_settings(root, {"worker"}, harness_name="codex")[0]
+    config.write_text('model_provider = "sample"\n' + config.read_text()
+                      + '\n[model_providers.sample]\nenv_key = "SAMPLE_KEY"\n')
+    monkeypatch.delenv("SAMPLE_KEY", raising=False)
+    assert switch("codex", "--now") == cli.REFUSED
+    assert reg.get("scratch").harness == "claude"
+    assert not config.with_name("auth.json").is_symlink()
+
+
+def test_explicit_workspace_distrust_survives_conversion(conversion):
+    from shantytown import codex
+
+    root, reg, _ = conversion
+    workspace = reg.get("scratch").workspace
+    config = cli._emit_role_settings(root, {"worker"}, harness_name="codex")[0]
+    before = config.read_text() + f'\n[projects."{workspace}"]\ntrust_level = "untrusted"\n'
+    config.write_text(before)
+    with pytest.raises(ValueError, match="trust policy"):
+        codex.trust_switch_workspace(config, workspace)
+    assert config.read_text() == before

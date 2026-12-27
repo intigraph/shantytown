@@ -72,22 +72,28 @@ def auth_file(codex_config) -> Path | None:
     return Path(codex_config).parent / "auth.json" if codex_config else None
 
 
-def login_available(config: Path) -> bool:
-    """Check local evidence only. Revocation can still surface at launch."""
+def provider_key(config: Path) -> str | None:
+    """None selects normal login. An invalid provider must never inherit it."""
     import tomllib
 
     settings = tomllib.loads(config.read_text())
     providers = settings.get("model_providers", {})
     name = settings.get("model_provider", "openai")
     if not isinstance(providers, dict) or not isinstance(name, str):
-        return False
+        raise ValueError("invalid Codex provider settings")
     provider = providers.get(name, {})
     if not isinstance(provider, dict):
-        return False
-    if "env_key" in provider:
-        key = provider["env_key"]
-        return isinstance(key, str) and bool(os.environ.get(key, "").strip())
+        raise ValueError("invalid Codex provider")
+    key = provider.get("env_key")
+    if key is not None and (not isinstance(key, str) or not key.strip()):
+        raise ValueError("invalid Codex provider env_key")
+    return key
 
+
+def login_available(config: Path) -> bool:
+    """Check local evidence only. Revocation can still surface at launch."""
+    if key := provider_key(config):
+        return bool(os.environ.get(key, "").strip())
     login = auth_file(config)
     try:
         if not login.is_file():

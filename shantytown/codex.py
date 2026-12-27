@@ -467,6 +467,28 @@ def trust_projects(existing: str, workspaces) -> str:
     return dumps({**current, "projects": merged}, existing=existing)
 
 
+def trust_switch_workspace(config: Path, workspace: str) -> None:
+    """Record only the admitted workspace, respecting explicit operator policy."""
+    from .files import write_text_atomic
+
+    def project(text):
+        projects = tomllib.loads(text).get("projects", {})
+        entry = projects.get(workspace, {}) if isinstance(projects, dict) else None
+        if not isinstance(entry, dict) or entry.get("trust_level", "trusted") != "trusted":
+            raise ValueError("refusing to override Codex workspace trust policy")
+        return entry
+
+    before = config.read_text()
+    if project(before).get("trust_level") == "trusted":
+        return
+    after = trust_projects(before, [workspace])
+    if after != before:
+        # Shared configs may contain private MCP headers. Keep the file mode.
+        write_text_atomic(config, after)
+    if project(config.read_text()).get("trust_level") != "trusted":
+        raise ValueError("could not verify Codex workspace trust")
+
+
 def _role_settings(data: bytes) -> tuple[set[str], str]:
     """Separate job-owned workspace trust from the settings a role needs to reload."""
     from .ephemeral import is_ephemeral_name
