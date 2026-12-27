@@ -8,6 +8,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import tomllib
 from urllib.parse import quote
 
 
@@ -569,6 +570,99 @@ def _common_additions(patches):
     return "\n".join(out)
 
 
+_SCRIPT_HASH = re.compile(r'\bhash[ \t]*=[ \t]*"sha256:([a-fA-F0-9]{64})"')
+
+
+def _script_dependencies(entries, allowed):
+    if not isinstance(entries, list):
+        raise ValueError
+    for dep in entries:
+        if (not isinstance(dep, dict) or dep.keys() - allowed
+                or not isinstance(dep.get("name"), str) or not dep["name"]):
+            raise ValueError
+        for key, value in dep.items():
+            if key == "extra":
+                if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                    raise ValueError
+            elif not isinstance(value, str):
+                raise ValueError
+
+
+def _script_hash_spans(text):
+    """Prove literal positions against the parsed document, even for repeated hashes."""
+    lock = tomllib.loads(text)
+    if ("#" in text or "\\" in text or '"""' in text or "'" in text
+            or lock.keys() - {"version", "revision", "requires-python", "manifest", "package"}
+            or type(lock["version"]) is not int or lock["version"] != 1
+            or type(lock["revision"]) is not int or lock["revision"] < 1
+            or not isinstance(lock["requires-python"], str) or not lock["requires-python"]
+            or lock["manifest"].keys() != {"requirements"}
+            or not isinstance(lock["package"], list) or not lock["package"]):
+        raise ValueError
+    _script_dependencies(lock["manifest"]["requirements"], {"name", "specifier", "marker", "extra"})
+    for package in lock["package"]:
+        if (package.keys() - {"name", "version", "source", "dependencies", "optional-dependencies",
+                              "sdist", "wheels"}
+                or not all(isinstance(package[k], str) and package[k] for k in ("name", "version"))
+                or package["source"] != {"registry": "https://pypi.org/simple"}):
+            raise ValueError
+        for deps in [package.get("dependencies", []), *package.get("optional-dependencies", {}).values()]:
+            _script_dependencies(deps, {"name", "extra", "marker"})
+        wheels = package.get("wheels", [])
+        if not isinstance(wheels, list) or not (wheels or "sdist" in package):
+            raise ValueError
+        for artifact in wheels + ([package["sdist"]] if "sdist" in package else []):
+            if (artifact.keys() - {"url", "hash", "size", "upload-time"}
+                    or not re.fullmatch(r"https://files\.pythonhosted\.org/packages/[A-Za-z0-9._+/-]+",
+                                        artifact["url"])
+                    or not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", artifact["hash"])
+                    or type(artifact["size"]) is not int or artifact["size"] < 0
+                    or not isinstance(artifact.get("upload-time", ""), str)):
+                raise ValueError
+            artifact["hash"] = False
+
+    # tomllib has no source locations. Replacing just the candidate assignments
+    # must change exactly the validated leaves and nothing else in the tree.
+    if tomllib.loads(_SCRIPT_HASH.sub("hash = false", text)) != lock:
+        raise ValueError
+    return {match.span(1) for match in _SCRIPT_HASH.finditer(text)}
+
+
+def _scan_script_lock(read, commit, path, item_exists):
+    try:
+        script = path.removesuffix(".lock")
+        if (PurePosixPath(script).suffix != ".py"
+                or path.startswith("/") or ".." in PurePosixPath(path).parts):
+            raise ValueError
+        paths = ("--", ":(literal)" + script, ":(literal)" + path)
+        entries = (read("ls-tree", "-z", commit, *paths) if commit else
+                   read("ls-files", "--stage", "-z", *paths))
+        modes = {}
+        for entry in entries.removesuffix("\0").split("\0"):
+            meta, name = entry.split("\t", 1)
+            mode, second, third = meta.split()
+            if mode not in ("100644", "100755") or name in modes:
+                raise ValueError
+            if not commit and third != "0":
+                raise ValueError
+            modes[name] = third if commit else second
+        if modes.keys() != {script, path}:
+            raise ValueError
+        if not commit and read("hash-object", "--no-filters", "--", path).strip() != modes[path]:
+            raise ValueError
+        text = read("show", f"{commit}:{path}")
+        spans = _script_hash_spans(text)
+    except Exception:
+        raise Refused("public publication refused: unproved script lock digest") from None
+
+    for field, kind, start, end in findings([("script lock", text)], item_exists=item_exists, spans=True):
+        if kind != "digest" or (start, end) not in spans:
+            line = text.count("\n", 0, start) + 1
+            column = start - text.rfind("\n", 0, start)
+            raise Refused(f"public publication refused: {field}: {kind} at {line}:{column}")
+    return text.splitlines()
+
+
 def _scan_patch(read, patch, head, *, item_exists, public):
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     additions = []
@@ -579,6 +673,8 @@ def _scan_patch(read, patch, head, *, item_exists, public):
     new_line = 0
     proven_literals = set()
     post_images = {}
+    script_lines = None
+    pending_script = False
 
     def prove_literal(value, number):
         literal = re.fullmatch(r'\s*"([a-f0-9]{64})",?\s*', value, re.I)
@@ -599,6 +695,9 @@ def _scan_patch(read, patch, head, *, item_exists, public):
             proven_literals.add((len(additions), literal.start(1) + 1))
 
     def flush():
+        # Empty and binary additions can have a diff header but no +++ line.
+        if pending_script:
+            raise Refused("public publication refused: missing script lock post-image")
         hits = findings([("added lines", "\n".join(additions))], item_exists=item_exists,
              workflow_checksums=workflow, release_checksums=True, public=public, test_vectors=test_path(path),
              lockfile_checksums=lockfile_kind(path),
@@ -621,8 +720,15 @@ def _scan_patch(read, patch, head, *, item_exists, public):
             in_hunk = False
             workflow = False
             path = ""
+            script_lines = None
+            pending_script = public and line.endswith((".py.lock", '.py.lock"'))
+        elif pending_script and line.startswith("deleted file mode "):
+            pending_script = False
         elif not in_hunk and line.startswith("+++ b/"):
-            path = line[6:]
+            path = line[6:].removesuffix("\t")
+            if public and path.endswith(".py.lock"):
+                script_lines = _scan_script_lock(read, commit, path, item_exists)
+                pending_script = False
             workflow = (path.startswith(".github/workflows/")
                         and path.endswith((".yml", ".yaml")))
         elif line.startswith("@@ "):
@@ -631,8 +737,12 @@ def _scan_patch(read, patch, head, *, item_exists, public):
             new_line = int(hunk[1]) if hunk else 0
             in_hunk = True
         elif in_hunk and line.startswith("+"):
-            additions.append(line[1:])
-            prove_literal(line[1:], new_line)
+            if script_lines is not None:
+                if not 1 <= new_line <= len(script_lines) or line[1:] != script_lines[new_line - 1]:
+                    raise Refused("public publication refused: script lock patch mismatch")
+            else:
+                additions.append(line[1:])
+                prove_literal(line[1:], new_line)
             new_line += 1
         elif in_hunk and line.startswith(" "):
             new_line += 1

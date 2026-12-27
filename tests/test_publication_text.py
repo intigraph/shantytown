@@ -1338,3 +1338,148 @@ def test_forge_mismatch_refuses_before_repository_read(monkeypatch, forge):
     api = p.ForgejoAPI("forge.example.test", environ={}) if forge == "github" else p.github
     with pytest.raises(guard.Refused, match="target forge mismatch"):
         guard.public_target(api, "owner/hidden", forge=forge)
+
+
+_SCRIPT_LOCK = """version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[manifest]
+requirements = [{ name = "demo" }]
+
+[[package]]
+name = "demo"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/demo.tar.gz", hash = "sha256:SUM", size = 1 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/demo.whl", hash = "sha256:SUM", size = 2, upload-time = "2024-01-01T00:00:00Z" },
+]
+""".replace("SUM", LOCK_SUM)
+
+
+@pytest.fixture
+def script_repo(tmp_path, monkeypatch):
+    monkeypatch.setattr(guard, "item_checker", lambda: lambda _: False)
+    def read(*args):
+        return p.git(tmp_path, *args)
+
+    read("init", "-q")
+    read("config", "user.name", "Author")
+    read("config", "user.email", "author@example.org")
+    read("commit", "--allow-empty", "-qm", "base")
+    base = read("rev-parse", "HEAD")
+    folder = tmp_path / "tools"
+    folder.mkdir()
+    script = folder / "demo.py"
+    lock = folder / "demo.py.lock"
+    script.touch()
+    lock.write_text(_SCRIPT_LOCK)
+
+    def check(stage):
+        if stage:
+            guard.staged(read, "lock", public=True)
+        else:
+            read("commit", "-qm", "lock")
+            guard.commits(read, base, read("rev-parse", "HEAD"))
+
+    return read, script, lock, check
+
+
+def test_script_lock_public_artifacts(script_repo):
+    read, script, lock, check = script_repo
+    read("add", ".")
+    check(True)
+    check(False)
+    script.unlink()
+    lock.write_text("unrelated working tree")
+    guard.commits(read, read("rev-parse", "HEAD^"), read("rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("old,new", [
+    ("pypi.org", "private.invalid"),
+    ('registry = "https://pypi.org/simple"', 'git = "https://code.invalid/demo"'),
+    ('registry = "https://pypi.org/simple"', 'path = "."'),
+    ("files.pythonhosted.org", "user:pass@files.pythonhosted.org"),
+    ("files.pythonhosted.org", "files.pythonhosted.org@other.invalid"),
+    ("files.pythonhosted.org", "files.pythonhosted.org.invalid"),
+    ("demo.whl", "demo.whl?query"),
+    ("demo.whl", "demo.whl#fragment"),
+    ("demo.whl", LOCK_SUM + ".whl"),
+    ("size = 1", "extra = 1, size = 1"),
+    ("revision = 3", "revision = 3 # node.example.test"),
+    ("revision = 3", "revision = 3 # comment"),
+    ("revision = 3", "revision = 3\nunknown = 1"),
+    ("[[package]]", "[[package]"),
+    ("sha256:", "sha512:"),
+    (LOCK_SUM, LOCK_SUM[:-1]),
+    ('name = "demo"', f'name = "{LOCK_SUM}"'),
+])
+@pytest.mark.parametrize("stage", [True, False])
+def test_script_lock_refuses_unproved_content(script_repo, old, new, stage):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace(old, new, 1))
+    read("add", ".")
+    with pytest.raises(guard.Refused):
+        check(stage)
+
+
+@pytest.mark.parametrize("case", ["missing", "untracked", "other", "partial", "symlink"])
+def test_script_lock_requires_complete_tracked_pair(script_repo, case):
+    read, script, lock, check = script_repo
+    if case in ("missing", "symlink"):
+        script.unlink()
+    if case == "symlink":
+        script.symlink_to(lock.name)
+    if case == "other":
+        lock.rename(lock.with_suffix(".other.lock"))
+    read("add", str(lock) if case == "untracked" else ".")
+    if case == "partial":
+        lock.write_text(_SCRIPT_LOCK.replace("size = 1", "size = 7"))
+    with pytest.raises(guard.Refused):
+        check(True)
+
+
+@pytest.mark.parametrize("word,kind", [
+    ("node.example.test", "configured-internal-host"),
+    ("example-private123", "configured-item-id"),
+])
+def test_script_lock_scans_unchanged_artifact(script_repo, word, kind):
+    read, _, lock, check = script_repo
+    lock.write_text(_SCRIPT_LOCK.replace("demo.whl", word + ".whl"))
+    read("add", ".")
+    read("commit", "-qm", "existing")
+    lock.write_text(lock.read_text().replace("size = 1", "size = 7"))
+    read("add", ".")
+    with pytest.raises(guard.Refused, match=kind):
+        check(True)
+
+
+@pytest.mark.parametrize("content", ["", "broken", "binary\0data"])
+def test_script_lock_no_valid_post_image(script_repo, content):
+    read, _, lock, check = script_repo
+    lock.write_text(content)
+    read("add", ".")
+    with pytest.raises(guard.Refused):
+        check(True)
+
+
+def test_script_lock_configured_digest_still_refuses(script_repo, publication_policy):
+    read, _, _, check = script_repo
+    with (publication_policy / "shantytown.toml").open("a") as config:
+        config.write("digest = '[a-f0-9]{64}'\n")
+    read("add", ".")
+    with pytest.raises(guard.Refused, match="configured-digest"):
+        check(False)
+
+
+def test_script_lock_patch_must_match_post_image(script_repo):
+    read, _, _, _ = script_repo
+    read("add", ".")
+
+    def mismatch(*args):
+        value = read(*args)
+        return value.replace("size = 1", "size = 9") if args[0] == "diff" else value
+
+    with pytest.raises(guard.Refused, match="patch mismatch"):
+        guard.staged(mismatch, "lock", public=True)
