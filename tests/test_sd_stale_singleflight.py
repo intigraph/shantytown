@@ -6,7 +6,7 @@ import threading
 import time
 
 import pytest
-from shantytown import sd, seeds_read_cache, actor_identity
+from shantytown import sd, seeds_read_cache, seeds_read_flight, actor_identity
 
 # Same adapter-test admission as test_sd_backend: the runner is replaced by
 # the fixture below, so no executable or store is reached.
@@ -32,7 +32,10 @@ def sdk(tmp_path, monkeypatch):
         with lock:
             state['calls'] += 1
             value = state['value']
-        time.sleep(.1)
+        if 'joined' in state:
+            assert state['joined'].wait(timeout=5), 'missing flight waiters'
+        else:
+            time.sleep(.1)
         if state['mode'] == 'timeout':
             raise subprocess.TimeoutExpired(cmd, 1)
         if state['mode'] == 'failure':
@@ -125,8 +128,29 @@ def test_other_owner_retains_its_own_sdk_cache_key(sdk):
     assert state['calls'] == 2
 
 
-def test_failed_sdk_cohort_dispatches_one_child_and_never_reports_success(sdk):
+@pytest.fixture
+def cohort(sdk, monkeypatch):
     tracker, state = sdk
+    joined = state['joined'] = threading.Event()
+    participants = set()
+    lock = threading.Lock()
+    flight = seeds_read_flight.flight
+
+    def register(*args, **kwargs):
+        # coalesce has recorded this reader's start before requesting the lock.
+        # A barrier before call() can release a straggler after failure backoff.
+        with lock:
+            participants.add(threading.get_ident())
+            if len(participants) == 8:
+                joined.set()
+        return flight(*args, **kwargs)
+
+    monkeypatch.setattr(seeds_read_flight, 'flight', register)
+    return tracker, state
+
+
+def test_failed_sdk_cohort_dispatches_one_child_and_never_reports_success(cohort):
+    tracker, state = cohort
     state['mode'] = 'failure'
     barrier = threading.Barrier(8)
     def read(_):
@@ -140,8 +164,8 @@ def test_failed_sdk_cohort_dispatches_one_child_and_never_reports_success(sdk):
     assert state['calls'] == 1
 
 
-def test_timed_out_sdk_cohort_dispatches_one_child(sdk):
-    tracker, state = sdk
+def test_timed_out_sdk_cohort_dispatches_one_child(cohort):
+    tracker, state = cohort
     state['mode'] = 'timeout'
     barrier = threading.Barrier(8)
     def read(_):
