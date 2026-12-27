@@ -45,7 +45,7 @@ def write_json_atomic(path: Path, value) -> None:
 
 
 def write_text_atomic(path: Path, text: str, *, expected: str | None = None,
-                      private: bool = False) -> None:
+                      private: bool = False, require_absent: bool = False) -> None:
     """write_json_atomic for TEXT a caller already rendered (TOML, JSON with its
     own layout), with the three properties a file other processes LAUNCH on
     needs (aegis-yb8ifi, emitted role settings):
@@ -80,7 +80,15 @@ def write_text_atomic(path: Path, text: str, *, expected: str | None = None,
         # writers still need a lock through the rename.
         if expected is not None and (path.resolve() != target or target.read_text() != expected):
             raise OSError("settings changed during update")
-        os.replace(tmp, target)
+        if require_absent:
+            # Another writer may have created an explicit distrust decision
+            # since rendering began. Never follow a newly created final symlink.
+            if expected is not None or path.parent.resolve() / path.name != target:
+                raise OSError("settings changed during update")
+            os.link(tmp, target)
+            os.unlink(tmp)
+        else:
+            os.replace(tmp, target)
     except BaseException:
         try:
             os.unlink(tmp)

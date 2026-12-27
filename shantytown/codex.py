@@ -427,17 +427,23 @@ def config_lock(config: Path):
 def update_config(config: Path, transform, *, private=False, create=False):
     from .files import write_text_atomic
     with config_lock(config):
-        before = None if create and not config.exists() else config.read_text()
+        try:
+            before = config.read_text()
+        except FileNotFoundError:
+            if not create:
+                raise
+            before = None
         after = transform(before or "")
         if after != before or private:
-            write_text_atomic(config, after, expected=before, private=private)
+            write_text_atomic(config, after, expected=before, private=private,
+                              require_absent=before is None)
 
 
-def publish_rendered(config: Path, existing: str, rendered: str):
+def publish_rendered(config: Path, existing: str | None, rendered: str):
     """Role emission can spend time rendering hooks before taking the lock."""
     from .files import write_text_atomic
     with config_lock(config):
-        write_text_atomic(config, rendered, expected=existing if config.exists() else None)
+        write_text_atomic(config, rendered, expected=existing, require_absent=existing is None)
 
 
 def trust_projects(existing: str, workspaces) -> str:

@@ -861,3 +861,18 @@ concurrent workers share that budget. Rotation bounds diagnostics during a
 noisy capture, rather than waiting for another stop. An oversized existing
 segment retains only its newest 2 MiB when the next diagnostic arrives.
 Transcript JSONL, manifests and `hook.log` are outside this diagnostic limit.
+
+## Concurrent harness changes
+
+A harness switch locks the agent before preparing account settings. It checks
+the original card again under that lock and keeps the lock through save and,
+for an immediate switch, delivery or rollback. A second switch for that agent
+must wait before it can regenerate the account home.
+
+Codex configuration writers share a directory lock. When the destination was
+absent, publication creates it without replacing a file that appeared during
+rendering. If the filesystem cannot do this, publication fails. For an existing
+file, the writer checks the previous contents before replacement. An external
+writer that ignores the lock can still change an existing file between the
+check and replacement, or after validation and before launch. Keep such writers
+out of the settings directory during conversion and launch.

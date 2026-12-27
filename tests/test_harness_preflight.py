@@ -382,15 +382,18 @@ def test_builtin_provider_needs_no_custom_table(conversion, name):
     assert codex_auth.provider_key(config) is None
 
 
-@pytest.mark.parametrize("receiver", ["admin", "lead-only", "both", "account", "account-denied"])
-def test_switch_delivers_projected_home(live_admin, monkeypatch, receiver):
+@pytest.mark.parametrize("receiver,named", [
+    ("admin", False), ("lead-only", False), ("both", False),
+    ("admin", True), ("lead-only", True), ("both", True), ("account-denied", True),
+])
+def test_switch_delivers_projected_home(live_admin, monkeypatch, receiver, named):
     root, reg, switch, panes = live_admin
     if receiver in ("lead-only", "both"):
         reg.set(replace(reg.get("scratch"), role="worker"))
         reg.set(Agent(name="report", role="worker", reports_to="scratch"))
     role = "lead" if receiver in ("lead-only", "both") else "administrator"
     selected = cli._emit_role_settings(root, {role}, harness_name="codex")[0]
-    if receiver.startswith("account"):
+    if named:
         from shantytown import account_auth, config
 
         monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
@@ -429,7 +432,7 @@ action = "drain"
         return
     if receiver == "both":
         worker = cli._emit_role_settings(root, {"worker"}, harness_name="codex")[0]
-        original = worker.read_bytes()
+        worker_before = worker.read_bytes()
     kit = provision.provision_dir(root)
     kit.mkdir(parents=True, exist_ok=True)
     (kit / provision.MCP_TEMPLATE).write_text(
@@ -442,11 +445,60 @@ action = "drain"
     override = root / "settings" / harness.get("codex").agent_settings_name("scratch")
     save = FilesRegistry.set
 
+    import fcntl
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import copy
+
+    owner = threading.get_ident()
+    prepare = cli._prepare_harness_switch
+    flock = fcntl.flock
+    attempts = []
+    prepared = []
+
+    def remember(a, card, agents):
+        prepared.append(threading.get_ident())
+        if prepared != [owner]:
+            pytest.fail("second switch reached projection during save")
+        attempts.append(copy(a))
+        return prepare(a, card, agents)
+
+    def nonblocking_competitor(fd, operation):
+        if threading.get_ident() != owner and operation == fcntl.LOCK_EX:
+            operation |= fcntl.LOCK_NB
+        return flock(fd, operation)
+
+    monkeypatch.setattr(cli, "_prepare_harness_switch", remember)
+    monkeypatch.setattr(fcntl, "flock", nonblocking_competitor)
+
     def change_during_save(registry, card):
+        projected = selected.read_bytes()
+        # Fail immediately at the real lock rather than waiting for this
+        # save to finish. A late lock would already have allowed projection.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            attempt = pool.submit(cli._cmd_harness, attempts[0])
+            with pytest.raises(BlockingIOError):
+                attempt.result(timeout=5)
+        assert selected.read_bytes() == projected
+        assert prepared == [owner]
         save(registry, card)
         override.parent.mkdir(exist_ok=True)
         override.write_text("")
 
+    send = panes.send
+
+    def inspect_at_send(pane, text, **kwargs):
+        assert f"CODEX_HOME={selected.parent}" in text
+        if named:
+            assert "SHANTY_ACCOUNT=sample" in text
+        assert provision.codex_servers_in(selected) == ["sample"]
+        cli._check_switch_hooks(harness.get("codex"), selected, role, root)
+        with (root / "lifecycle-locks/scratch.lock").open("a") as other:
+            with pytest.raises(BlockingIOError):
+                flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return send(pane, text, **kwargs)
+
+    monkeypatch.setattr(panes, "send", inspect_at_send)
     monkeypatch.setattr(FilesRegistry, "set", change_during_save)
     assert switch("codex", "--now") == cli.OK
     assert len(panes.sent) == 1
@@ -457,12 +509,12 @@ action = "drain"
     assert provision.codex_servers_in(selected) == ["sample"]
     assert tomllib.loads(selected.read_text())["projects"][reg.get("scratch").workspace][
         "trust_level"] == "trusted"
-    if receiver == "account":
+    if named:
         assert "SHANTY_ACCOUNT=sample" in command
         assert role_config.read_bytes() == original
         assert not role_config.with_name("auth.json").exists()
     if receiver == "both":
-        assert worker.read_bytes() == original
+        assert worker.read_bytes() == worker_before
 
 
 @pytest.mark.parametrize("undo", [False, True])
@@ -538,3 +590,80 @@ def test_distrust_survives_shared_trust_writers(conversion):
     denied = f'[projects."{workspace}"]\ntrust_level = "untrusted"\n'
     assert codex.trust_projects(denied, [workspace]) == denied
     assert codex.untrust_projects(denied, [workspace]) == denied
+
+
+@pytest.mark.parametrize("writer", ["update", "publish"])
+@pytest.mark.parametrize("race", ["render", "publish"])
+def test_missing_config_never_replaces_new_distrust(tmp_path, monkeypatch, writer, race):
+    import os
+    from shantytown import codex
+
+    config = tmp_path / "config.toml"
+    distrust = b'[projects."/example"]\ntrust_level = "untrusted"\n'
+
+    def render(text):
+        if race == "render":
+            config.write_bytes(distrust)
+        return text + "# generated\n"
+
+    if race == "publish":
+        for method in ("replace", "link"):
+            original = getattr(os, method)
+
+            def compete(src, dest, *args, original=original, **kwargs):
+                if Path(dest) == config:
+                    config.write_bytes(distrust)
+                return original(src, dest, *args, **kwargs)
+
+            monkeypatch.setattr(os, method, compete)
+    with pytest.raises(OSError):
+        if writer == "update":
+            codex.update_config(config, render, create=True)
+        else:
+            codex.publish_rendered(config, None, render(""))
+    assert config.read_bytes() == distrust
+    assert list(tmp_path.iterdir()) == [config]
+
+
+@pytest.mark.parametrize("now", [(), ("--now",)])
+def test_account_preparation_requires_card_lock(live_admin, monkeypatch, now):
+    import fcntl
+
+    root, reg, switch, panes = live_admin
+    before = reg.get("scratch")
+    seen = []
+
+    def prepare(a, card, agents):
+        path = root / "lifecycle-locks" / "scratch.lock"
+        path.parent.mkdir(exist_ok=True)
+        with path.open("a") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        seen.append(card.name)
+        raise ValueError("preparation refused")
+
+    monkeypatch.setattr(cli, "_prepare_harness_switch", prepare)
+    assert switch("codex", *now) == cli.REFUSED
+    assert seen == ["scratch"]
+    assert reg.get("scratch") == before
+    assert not panes.sent
+
+
+def test_render_keeps_absence_distinct_from_empty_and_inherited(conversion):
+    from shantytown import codex
+
+    root, _, _ = conversion
+    cli._emit_role_settings(root, {"worker"}, harness_name="codex")
+    dest, original, rendered, _ = cli._render_role_settings(
+        root, "worker", "codex", agent="scratch")
+    assert original is None and rendered
+    dest.write_text("")
+    with pytest.raises(FileExistsError):
+        codex.publish_rendered(dest, original, rendered)
+    assert dest.read_bytes() == b""
+    dest, original, rendered, _ = cli._render_role_settings(
+        root, "worker", "codex", agent="scratch")
+    assert original == ""
+    dest.unlink()
+    with pytest.raises(FileNotFoundError):
+        codex.publish_rendered(dest, original, rendered)
+    assert not dest.exists()

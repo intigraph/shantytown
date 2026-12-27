@@ -13024,9 +13024,19 @@ def _cmd_harness(a) -> int:
         if gaming.held:
             return _refuse_gaming(a, gaming)
 
+    # Account projection itself replaces settings. Serialize it with the
+    # save, launch and rollback, including deferred conversions.
+    with cycle_mod.lifecycle_lock(a.root, card.name):
+        return _switch_under_lock(a, card, current, plan)
+
+
+def _switch_under_lock(a, card, current, plan):
+    from . import harness_options
     from .actor_identity import IdentityError
     reg = _registry(a)
     try:
+        if reg.get(a.agent) != card:
+            raise ValueError("card changed during conversion, retry")
         updated = harness_options.converted(card, current, plan.to_harness, plan.model)
         profile, command, selected = _prepare_harness_switch(a, updated, reg.all().exact())
         if not plan.restart_now:
@@ -13550,6 +13560,7 @@ def _launch(a, card, panes, runtime, *, dry_run: bool = False,
             window_restore=window_restore, reuse_session=reuse_session)
     # Match cycle's lock order: lifecycle BEFORE fleet admission. Taking it
     # only inside _launch_admitted would deadlock against a concurrent cycle.
+    # A switch already owns this reentrant lock, so no second flock occurs.
     with cycle_mod.lifecycle_lock(a.root, card.name), contextlib.ExitStack() as rollback:
         if hasattr(a, "_commit_harness_switch"):
             a._switch_rollback = rollback
@@ -15988,8 +15999,17 @@ def _render_role_settings(root: Path, role: str, harness_name: str | None = None
     # file format to keep the rule.
     # ATOMIC (aegis-yb8ifi): every agent on this role launches on this file,
     # and write_text truncates first, so a failure mid-write left it 0 bytes.
-    existing = _read_text(p)
-    if agent and not p.exists():
+    # Keep the destination observation separate from the inherited role.
+    # A missing file must still be absent when Codex publishes the result.
+    if program.name == "codex":
+        try:
+            original = p.read_text()
+        except FileNotFoundError:
+            original = None
+    else:
+        original = _read_text(p) if p.exists() else None
+    existing = original or ""
+    if agent and original is None:
         existing = _read_text(sdir / program.settings_name(role))
     rendered = program.render(emitted, existing, root=root)
     # Compare the actual artifacts: registry membership alone misses manual
@@ -16002,7 +16022,7 @@ def _render_role_settings(root: Path, role: str, harness_name: str | None = None
         removed = hb._commands_in(groups) - hb._commands_in(after.get(event))
         for matcher, command in sorted(removed, key=lambda item: (str(item[0]), item[1])):
             dropped.append((event, matcher, command))
-    return p, existing, rendered, dropped
+    return p, original if program.name == "codex" else existing, rendered, dropped
 
 
 def _read_text(path: Path) -> str:
