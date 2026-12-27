@@ -486,3 +486,30 @@ def test_live_claim_reserves_only_through_launch_grace(tmp_path, overdue):
     _ticket(tmp_path, 1, state=eph.CLAIMED, claimed_by=os.getpid(),
             claimed_at=now - eph.LAUNCH_GRACE_S - int(overdue), recoveries=eph.MAX_RECOVERIES)
     assert stop_pool.queue(tmp_path, [], policy, now)[1] == int(not overdue)
+
+
+@pytest.mark.parametrize("changed", [-60, 60])
+def test_recruiting_pool_offers_only_reopened_p1(tmp_path, monkeypatch, capsys, changed):
+    _deployment(tmp_path, POOL.format(size=2) + "recruit = true\n")
+    settled = time.time() - 600
+    _ended(tmp_path, "eph-task-dddddd", "item-1", ago=610)
+    _settle(tmp_path, "eph-task-dddddd", "in_review", at=settled)
+    _board(monkeypatch, [_row(1, prio=1, owner="", updated_at=_iso(settled + changed))])
+    reason, _ = _stop(tmp_path, capsys)
+    if changed > 0:
+        assert "1 dispatchable item(s) (item-1)" in reason
+    else:
+        assert not reason
+
+
+@pytest.mark.parametrize("codex", [0, 1])
+def test_hand_start_needs_a_harness_with_account_room(tmp_path, monkeypatch, capsys, codex):
+    _deployment(tmp_path, POOL.format(size=2) +
+                f"[ephemeral.max_agents_by_harness]\nclaude = 2\ncodex = {codex}\n")
+    _ticket(tmp_path, 1, account_wait=_wait("claude"))
+    _board(monkeypatch, [_row(1, prio=1, owner="")])
+    reason, err = _stop(tmp_path, capsys)
+    if codex:
+        assert "1 dispatchable item(s) (item-1)" in reason
+    else:
+        assert not reason and "no task capacity" in err
