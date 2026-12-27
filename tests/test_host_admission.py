@@ -139,6 +139,35 @@ def test_io_hold_survives_reloading_until_both_windows_clear(tmp_path, host):
     assert not sample(55, 55)
 
 
+def test_io_hold_survives_one_failed_state_read(tmp_path, host, monkeypatch):
+    (tmp_path / "shantytown.toml").write_text(IO_TOML)
+    cfg = config.load(tmp_path)
+
+    def sample(short, long):
+        host.io(short, long)
+        return host_admission.pressure_refusal(cfg)
+
+    assert not sample(49, 49)
+    fdopen = os.fdopen
+
+    def fail_read(size):
+        raise OSError("transient state read failure")
+
+    def open_with_failed_read(*args, **kwargs):
+        state = fdopen(*args, **kwargs)
+        state.read = fail_read
+        return state
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", open_with_failed_read)
+        assert sample(70, 65)
+    assert sample(55, 55)
+    assert sample(49, 50)
+    assert sample(50, 49)
+    assert not sample(49, 49)
+    assert not sample(55, 55)
+
+
 def test_unknown_io_state_requires_a_clear_reading(tmp_path, host):
     (tmp_path / "shantytown.toml").write_text(IO_TOML)
     cfg = config.load(tmp_path)

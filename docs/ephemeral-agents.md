@@ -2976,7 +2976,12 @@ be blocked on its disk while its CPU reading is calm.
 Once disk pressure holds new work, both averages must fall strictly below
 `clear_pct` to release it. Admissions and queue drains share `hostio.state` beside
 `shantytown.toml`. A missing, unreadable or invalid file counts as held until a
-clear reading, including on first use. With the settings below, 55% on both
+clear reading, including on first use. If reading the locked file fails, the
+drain truncates it under the lock so the next drain cannot reuse an old clear
+marker. If opening, locking or truncating fails, the current check assumes a
+hold but cannot guarantee that the next drain remembers it.
+
+With the settings below, 55% on both
 windows admits after a calm reading and holds after a 70%/65% reading. With
 `[hostio]` off, the state file is left untouched.
 

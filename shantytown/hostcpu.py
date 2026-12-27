@@ -155,7 +155,12 @@ def check(limits: Limits, reading: Reading | None = None, resource: Resource = C
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise OSError("expected a regular disk pressure state file")
                 fcntl.flock(state, fcntl.LOCK_EX)
-                held = state.read(len(_CLEAR) + 1) != _CLEAR
+                try:
+                    held = state.read(len(_CLEAR) + 1) != _CLEAR
+                except OSError:
+                    # A later drain could otherwise read stale clearance after a refusal.
+                    state.truncate(0)
+                    held = True
                 if reading is None:
                     reading = read(IO_PRESSURE)
                 verdict = _verdict(limits, reading, resource, held)
