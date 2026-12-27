@@ -2547,15 +2547,21 @@ def recovery_exhausted(ticket):
     return (ticket.get("recoveries") or 0) >= MAX_RECOVERIES
 
 
-def starting(root, jobs, now: float, *, pid_alive=None) -> list[dict]:
+def starting(root, jobs, now: float, *, pid_alive=None, queue=None) -> list[dict]:
     """Claimed tickets whose launch has no job record yet. Caller holds lock().
 
     A claim reserves the slot it was made for. Drains that did not count each
     other's claims all claimed for the same free slot, and all but one of them
     were refused after their checks. A claimer that died reserves nothing."""
     alive = pid_alive or _pid_alive
-    return [t for t in tickets(root) if t.get("state") == CLAIMED
+    if queue is None:
+        queue = tickets(root)
+    return [t for t in queue if t.get("state") == CLAIMED
             and claim_record(t, jobs) is None and claim_active(t, now, alive)]
+
+
+def claims_ahead(reserved, ticket):
+    return [c for c in reserved if _order(c) < _order(ticket)]
 
 
 def slots_ahead(root, me: dict, now: float, *, policy=None) -> list[dict]:
@@ -2984,7 +2990,7 @@ def claimable(queue: list[dict], running: list[dict], reserved: list[dict], now:
     for t in route(queue, running, now=now, **routing):
         if (t.get("not_before") or 0) > now:
             continue
-        before = [c for c in reserved if _order(c) < _order(t)]
+        before = claims_ahead(reserved, t)
         if not before or route([t], [*running, *before], now=now, **routing):
             out.append(t)
     return out

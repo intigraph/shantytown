@@ -2803,6 +2803,77 @@ def test_capacity_task_reservation(capacity_case, monkeypatch, at_release, prior
         assert not eph.tickets(case.root)
 
 
+@pytest.mark.parametrize("at_release", [False, True])
+@pytest.mark.parametrize("claim,priority,allowed", [
+    ("active", 1, False), ("active", 0, True), ("later", 1, True),
+    ("dead", 1, True), ("expired", 1, True), ("represented", 1, True),
+    ("launched", 1, False), ("unknown", 1, False),
+])
+def test_capacity_claim_reservation(capacity_case, monkeypatch, at_release, claim, priority, allowed):
+    from dataclasses import replace
+    from shantytown import recruit
+
+    case = capacity_case
+    case.rows[0].update(priority=priority, rank="2" if claim == "later" else None)
+    context = cli._drain_ready_context
+    # With two ordinary task slots, counting both a claim and its launch would refuse.
+    cap = 3 if claim == "represented" else 2
+
+    def reserved(a, ctx):
+        ctx = context(a, ctx)
+        ctx["policy"] = replace(ctx["policy"], max_agents=5, recruit_reserve=1,
+                                priority_slots=1, limits={"task": {"max_concurrent": cap}})
+        return ctx
+
+    monkeypatch.setattr(cli, "_drain_ready_context", reserved)
+    monkeypatch.setattr(recruit, "free_slots", case.real_free_slots)
+    now = cli.time.time()
+
+    def enqueue(item):
+        ticket = eph.ticket_for(eph.Request("task", item, repo="o/n"), harness="claude",
+                                priority=1, requester="pool", now=now - 1)
+        eph.enqueue(case.root, ticket)
+        return ticket["id"]
+
+    if at_release:
+        with eph.lock(case.root):
+            fillers = [enqueue(f"fill-{i}") for i in range(3)]
+        case.offer()
+        assert case.marker.exists()
+        with eph.lock(case.root):
+            for tid in fillers:
+                eph.settle(case.root, tid)
+
+    with eph.lock(case.root):
+        tid = enqueue("demo-2")
+        held, _ = eph.claim_next(case.root, cap=5, item_state=lambda _: "open", now=now,
+                                 pid=0 if claim == "dead" else None)
+        assert held["id"] == tid and held["state"] == eph.CLAIMED
+        if claim == "expired":
+            case.offset += eph.LAUNCH_GRACE_S + 1
+        if claim == "unknown":
+            eph.write_kept(eph._ticket_path(case.root, tid), dict(held, claimed_at=None))
+        if claim in ("represented", "launched"):
+            job = dict(held, name="eph-task-demo", state=eph.LIVE, ticket=tid, ticket_claim=held["claim_id"])
+            eph.write_kept(eph.record_path(case.root, "eph-task-demo"), job)
+        else:
+            assert not eph.records(case.root)
+        if not at_release:
+            for i in range(1 if claim in ("represented", "launched") else 2):
+                enqueue(f"fill-{i}")
+
+    if at_release:
+        case.release()
+        case.release()
+        assert case.marker.exists() == (not allowed)
+        assert (case.ev["event_id"] in pe.settled(case.root)) == allowed
+    else:
+        case.offer()
+        assert case.marker.exists() == allowed
+    admitted = [t for t in eph.tickets(case.root) if t["item"] == case.ev["item"]]
+    assert len(admitted) == int(at_release and allowed)
+
+
 def test_capacity_missing_slot_is_not_admission(capacity_case):
     case = capacity_case
     case.offer()

@@ -16,6 +16,7 @@ brakes; there is no override.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -727,7 +728,6 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
     that enqueues; the governor and the disk floor are re-checked at launch.
     Nothing here overrides a cap, a governor or a priority."""
     from .priority_advisory import priority
-    now = time.time() if now is None else now
     repo = repo_of(row)
     if (("bound_members" in ev) != (bound is not None)
             or ("bound_members" in row or row.get("issue_type") == "haul") != (bound is not None)):
@@ -750,6 +750,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
     chase = ev.get("reason") == "stale-blocker"
     request_id = ev["producer_event_id"] if chase else ev["event_id"]
     with eph.lock(root):
+        now = time.time() if now is None else now
         if capacity:
             from . import ready_capacity
             pool = eph.pool_state(root, strict=True)
@@ -772,11 +773,6 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
             if why := skip_reason(dict(row, assignee=None), current):
                 return None, why
             live_now, queued_now = eph.live_jobs(history), eph.tickets(root, strict=True)
-            limit = eph.job_cap(policy, "task")
-            if limit is not None:
-                tasks = [r for r in eph.slot_holders(live_now) if r.get("job") == "task"]
-                if eph.room(tasks, limit, policy.priority_slots, {"priority": level}) <= 0:
-                    return None, "task concurrency cap"
         else:
             live_now, queued_now = occupancy(root, policy)
         if any(t.get("request_id") == request_id for t in [*live_now, *queued_now]):
@@ -791,10 +787,6 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
         harness = harness_for(policy, rooms, admitted, balance, default)
         if harness is None:
             return None, "governor or harness cap refused " + ", ".join(eph.BALANCE_HARNESSES)
-        if full:
-            if allow_wait:
-                ready_capacity.save(root, ev, policy.ready_capacity)
-            return None, "waiting for pool capacity"
         if not bound:
             req = eph.Request(job="task", item=ev["item"], repo=repo, harness=harness,
                               forge="forgejo" if repo in forgejo else "github")
@@ -802,6 +794,25 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
             eph.ticket_for(req, harness=harness, priority=level, requester=REQUESTER, now=now),
             level, observed_at)
         ticket["rank"] = row.get("rank")
+        if capacity and (limit := eph.job_cap(policy, "task")) is not None:
+            # Use the strict snapshot and the actual ticket (including rank and
+            # tie-breaking id). A second, tolerant read could lose a reservation.
+            for t in queued_now:
+                if t.get("state") == eph.CLAIMED and (
+                        type(t.get("claimed_by")) is not int
+                        or type(t.get("claimed_at")) not in (int, float)
+                        or not math.isfinite(t["claimed_at"])
+                        or not t.get("job")):
+                    return None, "claim occupancy UNKNOWN"
+            reserved = eph.starting(root, history, now, queue=queued_now)
+            holders = [*eph.slot_holders(live_now), *eph.claims_ahead(reserved, ticket)]
+            tasks = [r for r in holders if r.get("job") == "task"]
+            if eph.room(tasks, limit, policy.priority_slots, ticket) <= 0:
+                return None, "task concurrency cap"
+        if full:
+            if allow_wait:
+                ready_capacity.save(root, ev, policy.ready_capacity)
+            return None, "waiting for pool capacity"
         if bound:
             from .pr_events import ready_work_wire
             ticket["ready_haul"] = ready_work_wire(ev)
