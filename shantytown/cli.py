@@ -5978,6 +5978,36 @@ def _spawn_review_mode(a, repo, *, reader=None, pr=None, head=None, gh=None, det
     return mode
 
 
+def _spawn_claim_review_landing(root, job, head, *, posted, comment_note):
+    """A mailbox result can be replayed between the forge write and teardown."""
+    from . import ephemeral as eph
+    with eph.lock(root):
+        current = eph.read(root, job["name"])
+        if (not current or current.get("state") not in (eph.LAUNCHING, eph.LIVE)
+                or any(current.get(key) != job.get(key)
+                       for key in ("job", "uid_binding", "repo", "pr", "head", "forge"))):
+            raise eph.Refused("review binding changed before landing")
+        if "landing" in current:
+            prior = current["landing"]
+            if not isinstance(prior, dict) or prior.get("head") != head:
+                raise eph.Refused("prior review landing identity UNKNOWN")
+            return (prior.get("notes") or prior.get("receipt") or prior.get("error")
+                    or "prior landing UNKNOWN")
+        # A replay can lose confirmation of a previously posted comment.
+        # Only the first pass may record that landing was held.
+        if not posted:
+            notes = REVIEW_COMMENT_LANDING_HELD + "\n\n" + comment_note
+            current["landing"] = {"state": "unproved", "head": head,
+                                  "error": REVIEW_COMMENT_LANDING_HELD, "notes": notes}
+            eph.write(root, current)
+            return notes
+        # A crash after this point cannot prove whether the forge acted.
+        current["landing"] = {"state": "unproved", "head": head,
+                              "error": "review landing acknowledgement UNKNOWN, not retried"}
+        eph.write(root, current)
+        return ""
+
+
 def _spawn_record_landing(root, name, outcome, *, field="landing"):
     """Keep the APPROVE's arm outcome (or a refused fix round, under `field`)
     in the job record. Never raises.
@@ -12460,6 +12490,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                 spec, digest = job_launch.load(rec['name'])
                                 if rec['uid_binding'] == {'uid': spec['uid'], 'sha256': digest}:
                                     verified = job_review.confirmed(spec, result)
+                                    if verified and verdict == "approve" and rec.get("forge") != "forgejo":
+                                        verified = (spec["principal"] == rec["name"] and all(
+                                            spec["review"][key] == rec.get(key)
+                                            for key in ("repo", "pr", "head")))
                             except (IdentityError, VerdictError, OSError, ValueError):
                                 pass
                         if verified:
@@ -12488,12 +12522,15 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                 problems.append(f"{rec['name']}: {refused}")
                                 _spawn_record_landing(a.root, rec['name'], refused[:300],
                                                       field="lifecycle_refusal")
-                        if verified and verdict == 'approve' and not posted:
-                            summary += "\n\n" + REVIEW_COMMENT_LANDING_HELD
-                            _spawn_record_landing(a.root, rec['name'], {
-                                "state": "unproved", "head": result["review"]["head"],
-                                "error": REVIEW_COMMENT_LANDING_HELD})
-                        elif verified and verdict == 'approve':
+                        prior = ""
+                        if verified and verdict == "approve":
+                            prior = _spawn_claim_review_landing(
+                                a.root, rec, result["review"]["head"], posted=posted,
+                                comment_note=comment_note if comment is not None else "")
+                        if prior:
+                            summary += "\n\n" + prior
+                        elif verified and verdict == "approve":
+                            notes = []
                             cleared, uncleared = _spawn_clear_own_changes(
                                 rec, result['review']['head'])
                             released, unreleased = _spawn_release_own_hold(
@@ -12501,24 +12538,26 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                             cleared, uncleared = cleared + released, "; ".join(
                                 p for p in (uncleared, unreleased) if p)
                             if cleared or uncleared:
-                                summary += "\n\n" + "\n".join(
-                                    cleared + ([uncleared] if uncleared else []))
+                                notes.append("\n".join(cleared + ([uncleared] if uncleared else [])))
+                            head = result["review"]["head"]
                             try:
-                                _state, receipt = _spawn_auto_merge(
-                                    a, rec["repo"], rec["pr"], result["review"]["head"])
-                                summary += "\n\n" + receipt
+                                state, receipt = _spawn_auto_merge(a, rec["repo"], rec["pr"], head)
+                                landing = {"state": state, "head": head, "receipt": str(receipt)[:600]}
+                                notes.append(landing["receipt"])
                             except Exception as error:  # preserve reporting and teardown
                                 detail = f"auto-merge unproved ({type(error).__name__}: {str(error)[:240]})"
-                                summary += "\n\n" + detail
+                                notes.append(detail)
                                 problems.append(f"{rec['name']}: {detail}")
-                                # A refused landing needs a lead's decision.
-                                _spawn_record_landing(a.root, rec['name'], {
-                                    "state": "unproved", "head": result["review"]["head"],
-                                    "error": detail})
+                                landing = {"state": "unproved", "head": head, "error": detail}
+                            if comment is not None:
+                                notes.append(comment_note)
+                            landing["notes"] = "\n\n".join(notes)
+                            _spawn_record_landing(a.root, rec["name"], landing)
+                            summary += "\n\n" + landing["notes"]
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary
-                        elif comment is not None:
+                        elif verdict == "request-changes" and comment is not None:
                             summary = summary.rstrip() + "\n\n" + comment_note
                     _spawn_end(a, rec['name'], verdict, summary, 'report', detached=False,
                                statement=result.get('item'))
@@ -12612,6 +12651,14 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                     comment=_spawn_item_comment(a))
     except Exception as error:  # noqa: BLE001 — a TTL read must never stop the reap
         problems.append(f"queue TTL check unproved ({type(error).__name__})")
+    # Keep size probes off the low-disk spawn path and ahead of optional cleanup.
+    if not dry_run:
+        from . import job_scratch
+        try:
+            with _measure_sweep('scratch-usage'):
+                job_scratch.observe(a.root)
+        except (OSError, ValueError, eph.Refused) as error:
+            problems.append(f"scratch usage unknown ({type(error).__name__})")
     # Ended trees: the hourly sweep, plus the pressure reap below the floor.
     # Here and not in front of every spawn, which waited on its git I/O.
     if not dry_run:
@@ -21675,15 +21722,21 @@ def _self_serve_blocker(read) -> str:
     return f"never idle (last read: {read.state})"
 
 
-def _cycle_input_empty(screen: str, card, root=None) -> bool:
+def _cycle_running_name(panes, session):
+    try:
+        return harness_mod.running_name(panes.cmdline(session))
+    except Exception:  # A failed process read must never select the launch default.
+        return None
+
+
+def _cycle_input_empty(screen: str, harness_name: str | None) -> bool:
     state = triage_mod.input_state(screen)
     if state == triage_mod.INPUT_EMPTY:
         return True
     # Codex paints this dim prompt while its buffer is empty (aegis-apk6dv).
     # Match only the observed placeholder, after the attribute classifier has
     # ruled out every non-dim run. Other suggestions remain a refusal.
-    if (state != triage_mod.INPUT_PLACEHOLDER
-            or harness_mod.name_for(card, root) != "codex"):
+    if state != triage_mod.INPUT_PLACEHOLDER or harness_name != "codex":
         return False
     prompt = triage_mod.strip_attrs(triage_mod.input_evidence(screen)).strip()
     return prompt == "› Ask Codex to do anything"
@@ -21701,7 +21754,7 @@ def _soft_marker_owned(root, agent: str) -> bool:
     return not isinstance(asked, (int, float)) or sent >= asked
 
 
-def _cycle_plan(a, card, session: str, panes, runtime):
+def _cycle_plan(a, card, session: str, panes, runtime, running=None):
     """Observe the pane, then ask cycle.plan. Observation here, policy there.
 
     Every fact is read ONCE and passed in. A policy that reaches for its own
@@ -21720,6 +21773,10 @@ def _cycle_plan(a, card, session: str, panes, runtime):
               file=sys.stderr)
     live = bool(session) and panes.exists(session)
     idle = input_empty = False
+    target = harness_mod.name_for(card, a.root)
+    if running is None:
+        running = (_cycle_running_name(panes, session)
+                   if live and getattr(a, "_automatic_cycle", False) else target)
     if live:
         try:
             # attrs=True: work_state's input-box check needs the RENDERING
@@ -21738,15 +21795,15 @@ def _cycle_plan(a, card, session: str, panes, runtime):
         # branch, and it is the very state a cycle exists for. Reading it as not
         # idle planned every saturated cycle as a RESPAWN "mid-turn".
         idle = state in (triage_mod.IDLE, triage_mod.SATURATED)
-        input_empty = _cycle_input_empty(screen, card, a.root)
+        input_empty = _cycle_input_empty(screen, running)
     return cycle_mod.plan(
-        clear_command=harness_mod.clear_command_for(card, a.root),
+        clear_command=harness_mod.clear_command_for(card, a.root) if running == target else None,
         session_live=live,
         owned=live and not _foreign_session_refusal(a, card.name, session, panes),
         idle=idle,
         input_empty=input_empty,
         dangerous=bool(getattr(card, "dangerous", False)),
-        bypass_verifiable=harness_mod.bypass_verifiable(card, a.root),
+        bypass_verifiable=running == target and harness_mod.bypass_verifiable(card, a.root),
         prefer_soft=not getattr(a, "no_in_place", False))
 
 
@@ -21938,13 +21995,18 @@ def _page_operator_for_holds(a, findings, administrator, log) -> list[str]:
 
 def _automatic_cycle_refusal(card, session: str, panes, runtime, root=None,
                              *, allow_limited=False, allow_shell_grace=False,
-                             advance_shell_grace=False) -> str:
+                             advance_shell_grace=False, running=None) -> str:
     """Observe a quiet pane and fresh shell ownership under the lifecycle lock."""
     if not session or not panes.exists(session):
         return ""
     from .stop_failure import state as failure_state
     if failure_state(root, card.name) == "safeguard-blocked":
         return "pane reads safeguard-blocked, held for administrator review"
+
+    # A pending switch changes the launch card before it changes the process.
+    name = _cycle_running_name(panes, session) if running is None else running
+    if not name:
+        return "running harness unreadable, so zero is not visible"
 
     def pane_refusal(screen):
         plain = triage_mod.strip_attrs(screen)
@@ -21958,7 +22020,7 @@ def _automatic_cycle_refusal(card, session: str, panes, runtime, root=None,
                             and not asks_a_question(runtime, plain))
         if state not in (triage_mod.IDLE, triage_mod.SATURATED) and not limited_boundary:
             return f"pane reads {state}, not idle"
-        if not _cycle_input_empty(screen, card, root):
+        if not _cycle_input_empty(screen, name):
             return "the input box is not empty"
         return ""
 
@@ -21966,13 +22028,13 @@ def _automatic_cycle_refusal(card, session: str, panes, runtime, root=None,
         screen = panes.capture(session, attrs=True)
         if refusal := pane_refusal(screen):
             return refusal
-        name = harness_mod.name_for(card, root)
         from . import claude_shells
         refusal = notify_mod.unattended_shell_block(
             triage_mod.strip_attrs(screen), name, agent=card.name, root=root,
             process_shells=claude_shells.counter(panes, session))
         def shell_boundary(reason):
-            if not reason or not allow_shell_grace or root is None:
+            if (not reason or not allow_shell_grace or root is None
+                    or name != harness_mod.name_for(card, root)):
                 return reason
             if 'zero is not visible' in reason and name != 'codex':
                 return reason
@@ -22009,8 +22071,10 @@ def _perform_cycle(a, card, agent_name: str, session: str, panes, runtime,
             opts = {'allow_limited': True} if getattr(a, '_account_card', None) else {}
             if not getattr(a, 'no_in_place', False) and not getattr(a, '_runtime_update', False):
                 opts.update(allow_shell_grace=True)
+            # Plan against the same process whose shell count we verified.
+            running = (_cycle_running_name(panes, session) or "") if session and panes.exists(session) else ""
             if refusal := _automatic_cycle_refusal(card, session, panes, runtime,
-                                                   a.root, **opts):
+                                                   a.root, running=running, **opts):
                 if 'unreadable' in refusal or 'zero is not visible' in refusal:
                     _record_cycle_unknown(a.root, agent_name, refusal)
                     print(f"  UNKNOWN: {agent_name}: {refusal}; request remains pending",
@@ -22026,7 +22090,7 @@ def _perform_cycle(a, card, agent_name: str, session: str, panes, runtime,
                     _record_cycle_refusal(a.root, agent_name,
                                           "runtime checkpoint/session no longer verified", [])
                     return REFUSED, chosen.mode
-            chosen = _cycle_plan(a, card, session, panes, runtime)
+            chosen = _cycle_plan(a, card, session, panes, runtime, running)
         rc, performed = _perform_cycle_locked(a, card, agent_name, session, panes,
                                               runtime, chosen, verdict)
         if rc == OK:

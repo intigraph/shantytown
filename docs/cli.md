@@ -471,6 +471,11 @@ an attached operator. `--no-in-place` forces a respawn when you want the process
 restarted as well as emptied — a wedged runtime, a settings file it must re-read,
 a new model on its card.
 
+While a harness change is pending, the waiter checks input and background
+shells using the process still running in the pane. The replacement launches
+with the harness on the card. A running shell or an unreadable process or
+shell count leaves the replacement request pending.
+
 Before a restart, cycle checks admission under the same account lock used by
 launches. A replacement reuses its own live local slot; at the cap that permits
 a replacement, but an already over-cap fleet still refuses it. A refused launch
