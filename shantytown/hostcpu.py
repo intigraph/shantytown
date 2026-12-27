@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -150,6 +151,9 @@ def check(limits: Limits, reading: Reading | None = None, resource: Resource = C
         try:
             fd = os.open(io_state, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "r+b", buffering=0) as state:
+                # A pipe in place of the state file must not stall a drain.
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("expected a regular disk pressure state file")
                 fcntl.flock(state, fcntl.LOCK_EX)
                 held = state.read(len(_CLEAR) + 1) != _CLEAR
                 if reading is None:

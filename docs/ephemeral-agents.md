@@ -2968,7 +2968,7 @@ CPU. New work is held when either the 60 s or the 300 s average is at or above
 `pressure_pct` and both are at or above `clear_pct` (default 75% of it), so one short
 burst does not hold and a long hold clears once the last minute is calm.
 
-`[hostio]` uses the same trigger and keys to `/proc/pressure/io`, the share of
+`[hostio]` uses the same trigger and keys for `/proc/pressure/io`, the share of
 time a task waited for the disk. Its numbers are its own and nothing is inherited from
 `[hostcpu]`. CPU pressure does not count a task that waits for the disk, so a host can
 be blocked on its disk while its CPU reading is calm.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -150,6 +151,17 @@ def test_unknown_io_state_requires_a_clear_reading(tmp_path, host):
         damage()
         host.io(55, 55)
         assert host_admission.read(cfg).refusal
+
+
+@pytest.mark.parametrize("make_unusable", [os.mkdir, os.mkfifo])
+def test_unavailable_io_state_holds_unless_both_windows_clear(tmp_path, host, make_unusable):
+    (tmp_path / "shantytown.toml").write_text(IO_TOML)
+    cfg = config.load(tmp_path)
+    make_unusable(tmp_path / "hostio.state")
+    host.io(55, 55)
+    assert host_admission.read(cfg).refusal
+    host.io(49, 49)
+    assert not host_admission.read(cfg).refusal
 
 
 @pytest.mark.parametrize("cpu, io, holding", [
