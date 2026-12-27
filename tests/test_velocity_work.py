@@ -14,12 +14,13 @@ def connection(*rows):
 
 
 def change(n=1, *, held=False, checks=1, pending=None, head=A):
-    contexts = [dict(status="COMPLETED", conclusion="SUCCESS") for _ in range(checks)]
+    contexts = [dict(name=f"check-{i}", status="COMPLETED", conclusion="SUCCESS") for i in range(checks)]
     if pending:
         contexts.append(dict(status=pending, conclusion=None))
     rollup = dict(state="PENDING" if pending else "SUCCESS", contexts=connection(*contexts))
     return dict(number=n, headRefOid=head, isDraft=False, mergeable="MERGEABLE",
                 updatedAt=cv._iso(NOW-1), mergeStateStatus="CLEAN", reviewDecision="APPROVED",
+                baseRef=dict(branchProtectionRule=None),
                 labels=connection(dict(name="hold")) if held else connection(),
                 latestReviews=connection(dict(state="APPROVED", commit=dict(oid=head))),
                 commits=dict(nodes=[dict(commit=dict(oid=head, statusCheckRollup=rollup))]))
@@ -260,3 +261,76 @@ def test_request_delta_for_seventeen_repositories(tmp_path):
         if work:
             assert sorted(calls) == sorted(repos)
             assert all(len(row["work"]["changes"]) == 8 for row in data["repos"].values())
+
+
+def test_symlink_ticket_cannot_suppress_idle(tmp_path):
+    provider = reader(inventory())
+    sweep(tmp_path, provider)
+    queue = ephemeral.queue_dir(tmp_path)
+    queue.mkdir(parents=True)
+    stale = tmp_path / "old-ticket"
+    stale.write_text(json.dumps(dict(state="queued", item="a")))
+    (queue / "q-000000000000.json").symlink_to(stale)
+    data = sweep(tmp_path, provider, NOW+720)
+    assert data["complete"] and "lead_work" not in data
+    assert data["idle_with_ready_seconds"]["owen"] == 720
+
+
+@pytest.mark.parametrize("damage", ["missing", "partial", "future"])
+def test_incomplete_clocks_reseed_without_suppressing_raw_alerts(tmp_path, damage):
+    provider = reader(inventory(change(), change(2)))
+    rows = [dict(id=k, assignee="owen") for k in ("a", "b")]
+
+    def sample(offset):
+        return sweep(tmp_path, provider, NOW+offset, ready_rows=lambda: rows)
+
+    sample(0)
+    sample(720)
+    sample(1440)
+    path = tmp_path / "velocity/work.json"
+    old = json.loads(path.read_text())
+    lead, repo = old["leads"]["owen"], old["repos"]["source"]
+    if damage == "missing":
+        del lead["starts"]
+        repo.clear()
+    else:
+        for record in (lead, repo):
+            starts = record["starts"]
+            key = next(iter(starts))
+            if damage == "partial":
+                del starts[key]
+            else:
+                starts[key] = NOW+1441
+    path.write_text(json.dumps(old))
+    data = sample(2160)
+    assert data["complete"] and data["idle_with_ready_seconds"]["owen"] == 2160
+    assert "owen" not in data["lead_work"] and "work" not in data["repos"]["o/r"]
+    recovered = sample(2880)
+    assert {i["since"] for i in recovered["lead_work"]["owen"]["items"]} == {NOW+2160}
+    assert {c["since"] for c in recovered["repos"]["o/r"]["work"]["changes"]} == {NOW+2160}
+
+
+@pytest.mark.parametrize("problem", ["blocked", "missing", "skipped", "wrong_app", "no_rollup"])
+def test_required_checks_must_be_proven_on_current_head(tmp_path, problem):
+    row = change(checks=2)
+    app = dict(id="ci")
+    row["baseRef"]["branchProtectionRule"] = dict(
+        requiredStatusChecks=[dict(context="check-0", app=app)])
+    commit = row["commits"]["nodes"][0]["commit"]
+    check = commit["statusCheckRollup"]["contexts"]["nodes"][0]
+    check["checkSuite"] = dict(app=app)
+    provider = reader(inventory(row))
+    sweep(tmp_path, provider)
+    assert sweep(tmp_path, provider, NOW+720)["repos"]["o/r"]["work"]["changes"][0]["state"] == "green"
+    if problem == "blocked":
+        row["mergeStateStatus"] = "BLOCKED"
+    elif problem == "missing":
+        check["name"] = "other"
+    elif problem == "skipped":
+        check["conclusion"] = "SKIPPED"
+    elif problem == "wrong_app":
+        check["checkSuite"] = dict(app=dict(id="other"))
+    else:
+        commit["statusCheckRollup"] = None
+    data = sweep(tmp_path, provider, NOW+1440)
+    assert data["complete"] and "work" not in data["repos"]["o/r"]

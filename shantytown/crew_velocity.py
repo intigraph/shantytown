@@ -306,7 +306,7 @@ def lead_work(root, leads, rows, live, stamp, previous):
     """Use the same ready and live inventories as raw idle, plus one queue scan."""
     from . import ephemeral as eph, feed_hold
     now = datetime.fromtimestamp(stamp, timezone.utc)
-    tickets = [json.loads(path.read_text()) for path in
+    tickets = [eph._read_record(root, path) for path in
                eph._listed(eph.queue_dir(root), eph.is_ticket_file)]
     if any(t["state"] not in (eph.QUEUED, eph.CLAIMED) or "item" not in t
            for t in tickets):
@@ -337,7 +337,7 @@ def lead_work(root, leads, rows, live, stamp, previous):
                 items.append(item)
             details[lead] = dict(complete=True, timestamp=stamp, items=items,
                                  feed_held_until=until)
-            clocks[lead] = dict(until=until, starts=starts)
+            clocks[lead] = dict(until=until, starts=starts, count=len(starts))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
             continue
     return details, clocks
@@ -869,6 +869,28 @@ def _cause(exc: Exception) -> str:
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
+def _prior_clocks(old, group):
+    # A truncated map looks just like a release. Check the saved size before
+    # treating absent keys as newly runnable work, even for an empty map.
+    records = old.get(group)
+    valid = {}
+    if not isinstance(records, dict):
+        return valid
+    for name, record in records.items():
+        if not isinstance(record, dict):
+            continue
+        starts = record.get("starts")
+        if (not isinstance(starts, dict) or type(record.get("count")) is not int
+                or len(starts) != record["count"]
+                or any(not key or type(t) is not int or not 0 < t <= old["timestamp"]
+                       for key, t in starts.items())):
+            continue
+        if group == "leads" and (type(record.get("until")) is not int or record["until"] < 0):
+            continue
+        valid[name] = record
+    return valid
+
+
 def _work_evidence(path, sources, data, inventory, rows, observed, stamp):
     from .velocity_forge import each
     try:
@@ -877,13 +899,15 @@ def _work_evidence(path, sources, data, inventory, rows, observed, stamp):
             old = {}
     except (OSError, ValueError, KeyError, TypeError):
         old = {}
+    leads = _prior_clocks(old, "leads")
+    repos = _prior_clocks(old, "repos")
     clocks = {"timestamp": stamp, "repos": {}}
     if sources.live_jobs is not None:
         try:
             data["lead_work"], clocks["leads"] = lead_work(
-                path.parent.parent, observed, rows, sources.live_jobs, stamp, old.get("leads", {}))
+                path.parent.parent, observed, rows, sources.live_jobs, stamp, leads)
             for lead, state in clocks["leads"].items():
-                if (state["starts"] and lead not in old.get("leads", {})
+                if (state["starts"] and lead not in leads
                         and state["until"] <= stamp and data["idle_with_ready_seconds"][lead]):
                     del data["lead_work"][lead]
         except Exception:  # An unreadable queue cannot prove any lead idle or busy.
@@ -892,7 +916,7 @@ def _work_evidence(path, sources, data, inventory, rows, observed, stamp):
         def read(name):
             try:
                 source = inventory[name]
-                return sources.repo_work(source, stamp, old.get("repos", {}).get(str(source), {}))
+                return sources.repo_work(source, stamp, repos.get(str(source), {}).get("starts", {}))
             except Exception:  # Optional coverage is local to this repository.
                 return None
 
@@ -900,10 +924,10 @@ def _work_evidence(path, sources, data, inventory, rows, observed, stamp):
             if result is not None:
                 key = str(inventory[name])
                 detail, starts = result
-                clocks["repos"][key] = starts
+                clocks["repos"][key] = dict(starts=starts, count=len(starts))
                 # A new clock after a coverage gap cannot prove that an
                 # existing wait is short. Seed it without muting a raw alert.
-                if not starts or key in old.get("repos", {}):
+                if not starts or key in repos:
                     data["repos"][name]["work"] = detail
     try:
         write_private_json(path, clocks)

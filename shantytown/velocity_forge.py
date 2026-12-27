@@ -236,12 +236,13 @@ query($owner:String!, $name:String!) {
     pullRequests(first:50, states:[OPEN]) {
       totalCount nodes {
         number headRefOid isDraft mergeable mergeStateStatus reviewDecision updatedAt
+        baseRef {branchProtectionRule {requiredStatusChecks {context app {id}}}}
         labels(first:50) {totalCount nodes {name}}
         latestReviews(first:50) {totalCount nodes {state commit {oid}}}
         commits(last:1) {nodes {commit {oid statusCheckRollup {
           state contexts(first:100) {totalCount nodes {
-            ... on CheckRun {status conclusion}
-            ... on StatusContext {state}
+            ... on CheckRun {name status conclusion checkSuite {app {id}}}
+            ... on StatusContext {context state}
           }}
         }}}}
       }
@@ -287,6 +288,31 @@ def _held(labels, extra=()):
     return bool(names & (HOLD_NAMES | {name.casefold() for name in extra}))
 
 
+def _require_coverage(row, checks):
+    # A successful rollup covers only contexts that have reported. A required
+    # check may still be absent, or a namesake may come from a different app.
+    if row["mergeStateStatus"] != "CLEAN":
+        raise Unknown("unresolved merge state")
+    rule = row["baseRef"]["branchProtectionRule"]
+    if rule is None:
+        return
+    required = rule["requiredStatusChecks"]
+    if not isinstance(required, list):
+        raise Unknown("unknown required checks")
+    for requirement in required:
+        name, app = requirement["context"], requirement["app"]
+        if not isinstance(name, str) or not name:
+            raise Unknown("invalid required context")
+        matches = [c for c in checks if c.get("name", c.get("context")) == name]
+        if len(matches) != 1:
+            raise Unknown("missing or ambiguous required check")
+        check = matches[0]
+        if check.get("state", check.get("conclusion")) != "SUCCESS":
+            raise Unknown("required check did not succeed")
+        if app is not None and (not app["id"] or check["checkSuite"]["app"]["id"] != app["id"]):
+            raise Unknown("wrong check provider")
+
+
 def _github_state(row):
     if _held(_nodes(row["labels"])):
         return "held"
@@ -308,8 +334,8 @@ def _github_state(row):
         raise Unknown("checks on another head")
     rollup = commit["commit"]["statusCheckRollup"]
     if rollup is None:
-        if ("APPROVED" in decisions and row["reviewDecision"] == "APPROVED"
-                and row["mergeStateStatus"] == "CLEAN"):
+        if "APPROVED" in decisions and row["reviewDecision"] == "APPROVED":
+            _require_coverage(row, [])
             return "approved"
         raise Unknown("no check evidence")
     checks = _nodes(rollup["contexts"])
@@ -334,8 +360,8 @@ def _github_state(row):
         if states & {"QUEUED", "PENDING", "WAITING", "REQUESTED"}:
             return "queued"
     if (rollup["state"] == "SUCCESS" and "SUCCESS" in states
-            and states <= {"SUCCESS", "NEUTRAL", "SKIPPED"}
-            and row["mergeStateStatus"] in ("CLEAN", "HAS_HOOKS", "BLOCKED")):
+            and states <= {"SUCCESS", "NEUTRAL", "SKIPPED"}):
+        _require_coverage(row, checks)
         return "green"
     raise Unknown("unresolved checks")
 

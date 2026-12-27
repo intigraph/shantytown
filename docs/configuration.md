@@ -1260,6 +1260,10 @@ The optional `repos[repo].work` and `lead_work[lead]` records share the census
 timestamp. A missing record leaves the original rate or idle signal in force.
 The pass reads the open GitHub inventory in one GraphQL request per repository
 (up to 50 PRs, 50 labels, 50 latest reviews and 100 check contexts per PR).
+Green or approved changes need a clean merge state. Each required check
+listed by branch protection must have one successful result on the head
+from the specified app, if any. A blocked merge or missing required result
+leaves eligibility unknown.
 Pending checks add one repository-wide read for the nearest-rank p95 duration
 of successful pull request workflows created in the last seven days, including
 queue time. More than 100 runs or any incomplete inventory leaves that
@@ -1276,8 +1280,10 @@ head and phase, and by lead and ready item. The first observation after
 release starts a fresh wait. A change from queued to running preserves it.
 Feed expiry uses the recorded deadline. An early clear records its actual
 release time beside the hold.
-After a gap of 15 minutes or more, the first observation seeds missing
-wait clocks while raw alerting continues. An unreadable or conditional
+After a gap of 15 minutes or more or an incomplete saved clock map, the
+first observation seeds wait clocks while raw alerting continues. Queue
+tickets must pass the job ledger reader. A symlink or unreadable ticket
+leaves raw idle in force across leads. An unreadable or conditional
 feed hold leaves raw idle in force. The producer reads the local job queue once and reuses live jobs and
 ready rows without further tracker requests.
 
