@@ -373,8 +373,14 @@ daemon startup failures still refuse rather than silently switching modes.
 Before starting a pane, the launcher checks known model compatibility floors
 against the selected executable's `codex --version`, with a five-second timeout.
 `gpt-6.1-sol` requires Codex 0.160.0 or newer. Remote Control checks the managed
-payload in the selected role or agent home; local launches (including the missing
-managed-package fallback) check the `codex` executable on PATH. An older version,
+payload in the selected role or agent home. Local standing launches check
+`codex` on PATH.
+
+Bound jobs keep their own `CODEX_HOME` and run the resolved executable under
+`settings/codex/worker/packages/standalone/current/codex`. A missing or
+non-executable payload, or a link outside the worker package, refuses launch.
+The shared PATH shim can change between role launches without redirecting a job.
+For these jobs, `gpt-6.3-astra` requires Codex 0.177.3 or newer. An older version,
 failed probe, or unrecognizable version refuses the launch and names the model,
 minimum version, selected executable, and home to update. The launcher does not
 change the model or update packages itself. Other models retain their existing
