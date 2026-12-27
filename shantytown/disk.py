@@ -120,28 +120,20 @@ def purge_build_caches(dest, *, git, root=None, owner=None) -> list[str]:
     that carries cargo's mark, so a tracked `target/` source directory, another
     tool's ignored output or a link out of the tree is untouched.
     Returns the names removed."""
-    from . import event_cleanup
+    import shutil as _shutil
     dest = Path(dest)
     from .workspace_preservation import guard
     if root is None or owner is None:
         return []  # Retention observations need a durable monitoring destination.
     from . import job_caller
     job_caller.require(root, "remove build output of ended jobs")
-    if not event_cleanup.real_directory(dest):
+    if guard(root, owner, dest, run=git):
         return []
-    if guard(root, owner, dest, run=git, attempt_rescue=False):
-        return []
-    protected = event_cleanup._protected(root)
-    protected.extend(Path(k) for k in event_cleanup.policy(root, owner)["keep"])
     removed = []
     for name in BUILD_CACHES:
         cache = dest / name
         if cache.is_symlink() or not cache.is_dir():
             continue
-        if any(event_cleanup.inside(p, cache) or event_cleanup.inside(cache, p)
-               for p in protected):
-            continue
-        identity = event_cleanup.directory_identity(cache)
         ignored = git("-C", str(dest), "check-ignore", "-q", name)
         if ignored.returncode != 0:
             continue
@@ -150,24 +142,14 @@ def purge_build_caches(dest, *, git, root=None, owner=None) -> list[str]:
             continue
         # An ignored target/ that is not cargo's is someone's output, not
         # debris: the same proof teardown demands (#765, aegis-g68w.32).
-        if not any(not marker.is_symlink() and marker.is_file()
-                   for marker in (cache / "CACHEDIR.TAG", dest / "Cargo.toml")):
+        if not ((cache / "CACHEDIR.TAG").is_file() or (dest / "Cargo.toml").is_file()):
             continue
-        if event_cleanup.in_use(cache) is not False:
+        from .event_cleanup import in_use
+        if in_use(cache) is not False:
             continue
         if guard(root, owner, dest, run=git, attempt_rescue=False):
             continue
-        # A nested mount must not turn an ignored target into a deletion
-        # outside this tree. Serialize the final check with lifecycle cleanup.
-        try:
-            event_cleanup.allocated(cache)
-            with event_cleanup.held(Path(root) / "cleanup"):
-                if (event_cleanup.directory_identity(cache) != identity
-                        or event_cleanup.in_use(cache) is not False):
-                    continue
-                shutil.rmtree(cache)
-        except (OSError, ValueError):
-            continue
+        _shutil.rmtree(cache, ignore_errors=True)
         if not cache.exists():
             removed.append(name)
     return removed

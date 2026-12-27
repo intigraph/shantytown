@@ -50,6 +50,7 @@ TOOL_TIMEOUT_S = 600
 #: One pass, every step together. 2026-12-25 review: with a limit per call only, a job
 #: end could wait on du, go clean, du and uv prune at 600 s each, 40 minutes in all.
 PASS_BUDGET_S = 600
+ADMISSION_BUDGET_S = 180
 LIVE, NONE, UNKNOWN = "live", "none", "unknown"
 
 # Every go subcommand that reads or writes GOCACHE, and gopls, which builds through it.
@@ -61,10 +62,10 @@ PYTEST = r"pytest"
 TEST_RUN = r"pytest|(^|/)go (test|run)( |$)|\.test( |$)"
 
 
-def live(pattern: str, *, run=subprocess.run) -> str:
+def live(pattern: str, *, run=subprocess.run, timeout=30) -> str:
     """Whether a process whose command line matches the pattern runs now."""
     try:
-        done = run(["pgrep", "-f", pattern], capture_output=True, text=True, timeout=30)
+        done = run(["pgrep", "-f", pattern], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return UNKNOWN
     # pgrep: 0 = a match, 1 = no match, anything else = it could not tell.
@@ -139,17 +140,17 @@ class Cache:
     path: Path
     pattern: str
     command: list[str]
-    owner: str = ""
 
 
 class Pass:
     """One pass over the steps; each line it logs is also kept in `lines`."""
 
     def __init__(self, watched: Path, *, run, usage, log, now, roots=(), uid=None,
-                 clock=time.monotonic, budget=PASS_BUDGET_S):
+                 clock=time.monotonic, budget=PASS_BUDGET_S, deadline=None):
         self.watched, self.run, self.usage, self.now = watched, run, usage, now
         self.roots, self.uid = tuple(roots), uid
-        self.clock, self.deadline = clock, clock() + budget
+        self.clock, self.budget = clock, budget
+        self.deadline = clock() + budget if deadline is None else deadline
         self.cut = False
         self.lines: list[str] = []
         self._log = log
@@ -161,7 +162,7 @@ class Pass:
             return remaining
         if not self.cut:
             self.cut = True
-            self.log(f"{step}: pass cut short, {PASS_BUDGET_S} s budget spent; "
+            self.log(f"{step}: pass cut short, {self.budget} s budget spent; "
                      "the rest waits for the next pass")
         return None
 
@@ -187,7 +188,10 @@ class Pass:
             return f"free UNKNOWN ({type(error).__name__})"
 
     def held(self, step: str, pattern: str, what: str) -> bool:
-        state = live(pattern, run=self.run)
+        limit = self.timeout(step, 30)
+        if limit is None:
+            return True
+        state = live(pattern, run=self.run, timeout=limit)
         if state == NONE:
             return False
         reason = f"{what} is live" if state == LIVE else f"cannot tell whether {what} is live"
@@ -240,9 +244,8 @@ class Pass:
             return
         return Cache(step, path, pattern, command)
 
-    def clean(self, cache, root=None):
+    def clean(self, cache, *, admission=False):
         step, path, command = cache.step, cache.path, cache.command
-        admission = root is not None
         limit = self.timeout(step, 30 if admission else TOOL_TIMEOUT_S)
         if limit is None or (admission and not self.safe(path)):
             return
@@ -254,12 +257,6 @@ class Pass:
                 self.log(f"{step}: skipped, size UNKNOWN")
                 return
             if self.held(step, cache.pattern, step) or not self.safe(path):
-                return
-            if cache.owner:
-                from . import ephemeral as eph
-                removed = disk.purge_build_caches(path.parent, root=root,
-                                                  owner=cache.owner, git=eph._git)
-                self.report(step, path, before, "done" if removed else "retained")
                 return
         limit = self.timeout(step, 60 if admission else TOOL_TIMEOUT_S)
         if limit is None:
@@ -431,35 +428,22 @@ _PROGRAMS = (
 )
 
 
-def _candidates(p, root):
-    from . import ephemeral as eph
+def _candidates(p):
     for binary, where, action, names in _PROGRAMS:
         pattern = rf"(^|/|[[:space:]])({names})([[:space:]]|$)"
         cache = p.locate(binary, binary, where, action, pattern, binary, admission=True)
         if cache:
             yield cache
-    pattern = r"(^|/|[[:space:]])(cargo|rustc|rustup)([[:space:]]|$)"
-    if p.left("cargo") is None or p.held("cargo", pattern, "cargo"):
-        return
-    seen = set()
-    for rec in eph.records(root, ended=True):
-        if rec.get("state") != eph.DONE or not rec.get("worktree_of"):
-            continue
-        for entry in [rec, *rec.get("worktrees", [])]:
-            if entry.get("workspace"):
-                path = Path(entry["workspace"]) / "target"
-                if path in seen or path.parent.name != rec["name"]:
-                    continue
-                seen.add(path)
-                if p.safe(path) and p.allowed("cargo", path):
-                    yield Cache("cargo", path, pattern, [], rec["name"])
 
 
 def _claim(root, name, now, interval):
     """Claim before starting. Concurrent launches and crashes share the cooldown."""
     from . import ephemeral as eph
     with eph._lock_file(root, name) as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
         meta = os.fstat(stream.fileno())
         if meta.st_size and now - meta.st_mtime < interval:
             return False
@@ -473,8 +457,10 @@ def _run(command, **kwargs):
     return subprocess.run(command, cwd=Path.home(), **kwargs)
 
 
-def before_spawn(root, policy, reading, *, run=None, now=None):
+def before_spawn(root, policy, reading, *, run=None, now=None, deadline=None):
     from . import job_caller
+    if deadline is None:
+        deadline = time.monotonic() + ADMISSION_BUDGET_S
     target = max(policy.cache_target_gb, reading.floor_gb) * disk.GB
     if (not policy.cache_before_spawn or reading.state not in (disk.OK, disk.LOW)
             or reading.free_gb * disk.GB >= target):
@@ -485,10 +471,11 @@ def before_spawn(root, policy, reading, *, run=None, now=None):
         return []
     p = Pass(Path(reading.path), run=run or _run, usage=shutil.disk_usage, now=now,
              log=lambda line: print(f"  tool caches: {line}", file=sys.stderr),
-             roots=policy.tool_cache_allowed_roots)
+             roots=policy.tool_cache_allowed_roots, clock=time.monotonic, budget=ADMISSION_BUDGET_S,
+             deadline=deadline)
     p.log(f"before cleanup on {p.watched}: {p.free()}")
     candidates = []
-    for cache in _candidates(p, root):
+    for cache in _candidates(p):
         try:
             candidates.append((cache.path.lstat().st_mtime_ns, cache))
         except OSError:
@@ -497,17 +484,17 @@ def before_spawn(root, policy, reading, *, run=None, now=None):
         if p.left(cache.step) is None or p.usage(p.watched).free >= target:
             break
         try:
-            p.clean(cache, root)
+            p.clean(cache, admission=True)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             p.log(f"{cache.step}: failed ({type(error).__name__})")
     p.log(f"after cleanup on {p.watched}: {p.free()}")
     return p.lines
 
 
-def largest(home, run):
+def largest(home, run, timeout):
     """One bounded, physical, single-filesystem scan. Keep partial results on EACCES."""
     try:
-        result = run(["du", "-kx", "-d", "1", str(home)], timeout=60,
+        result = run(["du", "-kx", "-d", "1", str(home)], timeout=timeout,
                      capture_output=True, text=True, errors="replace")
     except (OSError, subprocess.SubprocessError):
         return "UNKNOWN"
@@ -519,10 +506,11 @@ def largest(home, run):
     return ", ".join(f"{path!r} ({n} bytes)" for n, path in sorted(folders, reverse=True)[:5]) or "UNKNOWN"
 
 
-def low_notice(root, policy, reading, deliver, *, run=None, now=None):
+def low_notice(root, policy, reading, deliver, *, run=None, now=None, deadline=None):
     from . import job_caller
     if not policy.cache_before_spawn or reading.state != disk.LOW:
         return
     job_caller.require(root, "report disk pressure")
-    if _claim(root, ".cache-low-notice", time.time() if now is None else now, 86400):
-        deliver(f"{reading.line()}. Largest home folders: {largest(Path.home(), run or _run)}")
+    limit = 60 if deadline is None else min(60, deadline - time.monotonic())
+    if limit > 0 and _claim(root, ".cache-low-notice", time.time() if now is None else now, 86400):
+        deliver(f"{reading.line()}. Largest home folders: {largest(Path.home(), run or _run, limit)}")

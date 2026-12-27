@@ -477,35 +477,40 @@ def test_low_notice_once_with_five_largest(tmp_path, monkeypatch):
     assert len(notices) == 2
 
 
-def test_admission_only_ended_cargo_worktrees(tmp_path, monkeypatch):
-    from shantytown import ephemeral as eph
-    monkeypatch.setattr(tc.shutil, "which", lambda name: None)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_disabled_admission_keeps_low_reap_without_reread(tmp_path, monkeypatch, dry_run):
+    from shantytown import cli
+    policy = config.Ephemeral(disk_floor_gb=25, disk_path=str(tmp_path))
+    reading = tc.disk.read(policy, tmp_path, usage=usage(22))
+    monkeypatch.setattr(tc.disk, "read", lambda *a: pytest.fail("extra disk reading"))
+    monkeypatch.setattr(cli, "_pressure_reap", lambda *a: ["reaped"])
+    args = SimpleNamespace(root=tmp_path, dry_run=dry_run)
+    assert cli._spawn_floor_reap(args, policy, reading) == ["reaped"]
+
+
+def test_admission_budget_includes_sizes_and_notice(tmp_path, monkeypatch):
+    from shantytown import cli
+    host = Host(tmp_path)
+    clock = Clock(host, step=0)
+    monkeypatch.setattr(tc.time, "monotonic", clock)
+    monkeypatch.setattr(tc.shutil, "which", lambda name: name if name in ("go", "uv") else None)
     monkeypatch.setattr(tc.shutil, "disk_usage", usage(22))
-    removed = []
+    monkeypatch.setattr(cli, "_pressure_reap", lambda *a: ["reaped"])
+    timeouts = []
+
+    def run(cmd, timeout, **kwargs):
+        assert clock.t < 180
+        timeouts.append(timeout)
+        clock.t += min(timeout, 25)
+        return host(cmd)
+
+    monkeypatch.setattr(tc, "_run", run)
     policy = config.Ephemeral(cache_before_spawn=True, disk_floor_gb=25, disk_path=str(tmp_path))
-    records = []
-    for owner, state in [("old", eph.DONE), ("active", eph.LIVE), ("linked", eph.DONE)]:
-        tree = tmp_path / owner
-        if owner == "linked":
-            tree.symlink_to(tmp_path / "active")
-        else:
-            (tree / "target").mkdir(parents=True)
-        records.append(dict(name=owner, state=state, workspace=str(tree), worktree_of="repo"))
-
-    def jobs(root, *, ended):
-        assert ended
-        return records
-
-    def run(cmd, **kwargs):
-        assert cmd[0] in ("du", "pgrep")
-        return subprocess.CompletedProcess(cmd, int(cmd[0] == "pgrep"), "32")
-
-    monkeypatch.setattr(eph, "records", jobs)
-    monkeypatch.setattr(tc.disk, "purge_build_caches",
-                        lambda tree, **kw: removed.append((tree, kw["owner"])))
-    lines = tc.before_spawn(tmp_path, policy, tc.disk.read(policy, tmp_path), run=run)
-    assert "uv: skipped, uv not installed" in lines
-    assert removed == [(tmp_path / "old", "old")]
+    lines = cli._spawn_floor_reap(SimpleNamespace(root=tmp_path), policy)
+    assert timeouts == [30, 60, 30, 60, 30, 30, 30, 5]
+    assert host.calls[-1][0] == "du" and clock.t == 180
+    assert any("180 s budget spent" in line for line in lines)
+    assert lines[-1] == "reaped"
 
 
 def test_failed_cleanup_notifies_admin_once(tmp_path, monkeypatch):

@@ -2933,9 +2933,11 @@ reaches the target. The ordinary disk floor still decides admission.
 The pass runs `uv cache prune`, `npm cache clean --force`, `go clean -cache`,
 `brew cleanup --prune=all` (writes confined to downloads by `sandbox-exec`),
 and `pip cache purge` with a 60-second limit per command. Missing tools,
-unknown or busy processes, links, other filesystems and paths outside
-`tool_cache_allowed_roots` are skipped. Only ended jobs' ignored, idle Cargo
-targets qualify. The pass replaces the shared cache sweep below, including its
+unknown or busy processes, linked cache roots, other filesystems and paths
+outside `tool_cache_allowed_roots` are skipped. A tool starting after the
+process check may need to retry a download or rebuild its cache.
+The pass has 180 seconds total, including process checks, size readings and
+the notice scan. The pass replaces the shared cache sweep below, including its
 temp folder steps. It logs allocated bytes before and after each cleanup and
 free space to stderr. If space remains below the floor the host administrator
 gets one inbox notice per day with the five largest readable home folders.
