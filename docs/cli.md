@@ -127,8 +127,11 @@ st agent                      one agent
                               child and the summary must reach that same board.
                               Recheck the alert and its owner after governor admission before
                               reserving the episode, before launch setup, and after pane setup
-                              immediately before runtime start. Changed or unknown eligibility
-                              stops launch and any new pane is torn down. The episode
+                              immediately before runtime start. After the final owner read,
+                              verify the saved job against the original binding and episode
+                              reservation again. Changed or unknown eligibility stops launch
+                              and any new pane is torn down. An unreadable or rebound job
+                              record is left intact for recovery. The episode
                               stays reserved even if launch fails or the controller crashes.
                               A queued alert is dropped, releasing its intent, when its item
                               closes or goes missing or no replay passes a recheck for 24h.

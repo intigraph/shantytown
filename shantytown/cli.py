@@ -9103,6 +9103,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             files.root.mkdir(parents=True, exist_ok=True)
             (files.root / f"{rec['name']}.json").write_text(
                 json.dumps(eph.card_for(rec, unattended=unattended), indent=2))
+        if alert_bound:
+            # Settings preparation reloads the ledger. Keep the binding we
+            # actually reserved independent of any later version on disk.
+            alert_binding = {key: rec[key] for key in (
+                "name", "request_id", "ticket", "ticket_claim", "harness", "item",
+                "alert_event", "alert_drainer", "alert_graph")}
         card = files.get(rec["name"])
         if not rec.get("uid_binding"):
             try:
@@ -9150,19 +9156,36 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 _spawn_end(a, rec['name'], 'failed', a._startup_failure,
                            'launch refused', detached=False)
                 return rc
+        alert_job_uncertain = False
         if alert_bound:
-            # Provisioning can also take time. A refusal here ends the
-            # launching record but leaves the once-only job fence intact.
-            def recheck_alert(name):
-                current = eph.read(a.root, rec["name"])
-                if (name != rec["name"] or not current or current.get("state") != eph.LAUNCHING
-                        or any(current.get(k) != rec[k] for k in
-                               ("name", "request_id", "ticket", "ticket_claim", "harness"))):
+            def check_alert_job(name):
+                nonlocal alert_job_uncertain
+                alert_job_uncertain = True
+                try:
+                    current = eph.read(a.root, alert_binding["name"])
+                except (OSError, ValueError) as exc:
+                    raise eph.Refused("alert launch record unreadable") from exc
+                if (name != alert_binding["name"] or not isinstance(current, dict)
+                        or current.get("state") != eph.LAUNCHING
+                        or any(current.get(k) != v for k, v in alert_binding.items())):
                     raise eph.Refused("alert launch binding changed")
                 investigate_alert.check_job(a.root, current)
-                check_alert_intent()
+                alert_job_uncertain = False
 
-            recheck_alert(card.name)
+            def recheck_alert(name):
+                check_alert_job(name)
+                # Even a refused tracker read can outlast our ownership.
+                try:
+                    check_alert_intent()
+                finally:
+                    check_alert_job(name)
+
+            try:
+                recheck_alert(card.name)
+            except eph.Refused as exc:
+                if alert_job_uncertain:
+                    return _launch_refused(a, exc)
+                raise
         a._job_memory = req.memory_fields()
         a._bound_launch = rec if group else None
         a._recheck_alert = recheck_alert if alert_bound else None
@@ -9176,6 +9199,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             a._recheck_alert = None
             a._job_memory = None
             a._admission_requeues = False
+        if alert_job_uncertain:
+            # Delivery receipts and teardown both write by name. Only the
+            # empty pane created by this launch is ours to clean up.
+            _spawn_kill_session(panes, card.pane, root=a.root)
+            return rc
         started = rec.get("bound_haul", {}).get("started")
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
         from . import launch_health
@@ -13761,6 +13789,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)
     from .roster_events import mutation
+    from .fleet_governor import AdmissionUnavailable
+    admission_error = None
     with mutation(a.root, launched=card.name):
         # The lifecycle, admission and roster locks and pane setup can all
         # outlast eligibility. Refuse normally so the journal can settle
@@ -13771,7 +13801,14 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
                 _check_admission(a)
             except eph.Refused as exc:
                 return _launch_refused(a, exc)
-        runtime.start(card, session)
+            except AdmissionUnavailable as exc:
+                # Finish the known no-start mutation before the outer
+                # admission handler requeues the ticket and stops the drain.
+                admission_error = exc
+        if admission_error is None:
+            runtime.start(card, session)
+    if admission_error is not None:
+        raise admission_error
     _release_admission(a, card)
     # STAMP WHAT IT LAUNCHED ON, before we report anything. The
     # agent has now read its --settings and will never read them again; this

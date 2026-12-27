@@ -524,8 +524,110 @@ def test_alert_binding_changed_in_setup_refuses_start(codex_store, monkeypatch):
     monkeypatch.setattr(cli, '_weigh_job', rebind)
     assert cli._cmd_spawn(ns) == cli.REFUSED
     job, = eph.records(root)
-    assert job['state'] == eph.DONE and job['alert_graph'] == 'other-board'
+    assert job['state'] == eph.LAUNCHING and job['alert_graph'] == 'other-board'
     assert not launched and not panes.exists(f"st-{job['name']}")
+
+
+def _adopt_alert_roster(root, monkeypatch):
+    from shantytown import roster_events
+
+    monkeypatch.setattr(roster_events, '_local', lambda *args: {})
+    monkeypatch.setattr(roster_events, '_wake', lambda root: None)
+    roster_events.adopt(root, 'fleet', 'local')
+
+
+@pytest.mark.parametrize('failure', ['expired', 'io', 'malformed', 'rebound', 'fence'])
+def test_alert_final_read_failure(codex_store, monkeypatch, failure):
+    from shantytown import fleet_governor, investigate_alert, roster_events
+    from shantytown.protocols import Agent
+
+    root, panes, launched, _, _ = codex_store
+    ns, _, _, _ = _queued_alert_spawn(codex_store, monkeypatch)
+    _alert_runtime(codex_store, monkeypatch)
+    _adopt_alert_roster(root, monkeypatch)
+    read = ns._alert_reader
+    setup = []
+    saved = []
+    fences = []
+
+    def current(item):
+        result = read(item)
+        if setup:
+            job, = eph.records(root)
+            saved.append(job)
+            if failure == 'expired':
+                ns._admission = fleet_governor.Admission(process=object(), deadline=0)
+            elif failure == 'rebound':
+                eph.write(root, job | dict(alert_graph='other-board'))
+            elif failure == 'fence':
+                fence, = (root / 'alert-intents').glob('*.job.json')
+                fences.append((fence, fence.read_bytes()))
+                fence.write_bytes(b'{}')
+            elif failure == 'malformed':
+                eph._path(root, job['name']).write_bytes(b'{')
+            else:
+                def unavailable(*args):
+                    raise OSError('job unavailable')
+                patch.setattr(eph, 'read', unavailable)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, '_weigh_job', lambda a, card, p, session: setup.append(session))
+        patch.setattr(ns, '_alert_reader', current)
+        rc = cli._cmd_spawn(ns)
+    assert not roster_events.status(root)['unknown']
+    job, = saved
+    if failure == 'fence':
+        (fence, original), = fences
+        assert fence.read_bytes() == b'{}'
+        fence.write_bytes(original)
+    assert not launched and not panes.exists(setup.pop())
+    assert ns._admission is None and ns._admission_release is None
+    investigate_alert.check_job(root, job)
+    if failure == 'expired':
+        assert rc == cli.OK and ns._admission_busy and ns._ticket_requeued
+        # Requeue adds attempt metadata. Replay the original, eligible
+        # ticket too so only the permanent reservation prevents a start.
+        with eph.lock(root):
+            assert eph.read_ticket(root, job['ticket'])
+            eph.settle(root, job['ticket'])
+    else:
+        assert rc == cli.REFUSED
+        if failure == 'malformed':
+            assert eph._path(root, job['name']).read_bytes() == b'{'
+        else:
+            expected = job | dict(alert_graph='other-board') if failure == 'rebound' else job
+            assert eph.read(root, job['name']) == expected
+        # Simulate recovery of the original record before reclaiming its ticket.
+        eph._path(root, job['name']).write_text(json.dumps(job))
+        cli._spawn_end(ns, job['name'], 'failed', 'recovered', 'launch refused',
+                       detached=False, drain=False)
+    _retry_alert(root, ns, job)
+    assert not launched
+    investigate_alert.check_job(root, job)
+    other = Agent('other', pane='st-other', workspace=str(root), harness='codex')
+    assert real_launch(ns, other, panes, cli._runtime(ns, panes)) == cli.OK
+    assert launched == [other]
+
+
+def test_alert_runtime_error_remains_ambiguous(codex_store, monkeypatch):
+    from shantytown import roster_events
+
+    root, panes, launched, _, _ = codex_store
+    ns, _, _, _ = _queued_alert_spawn(codex_store, monkeypatch)
+    _alert_runtime(codex_store, monkeypatch)
+    _adopt_alert_roster(root, monkeypatch)
+
+    def uncertain_start(card, session):
+        launched.append(card)
+        raise OSError('start outcome unknown')
+
+    monkeypatch.setattr(cli._runtime(ns, panes), 'start', uncertain_start)
+    with pytest.raises(OSError, match='start outcome unknown'):
+        cli._cmd_spawn(ns)
+    card, = launched
+    assert panes.exists(card.pane)
+    assert roster_events.status(root)['interrupted']
 
 
 def test_eligible_alert_starts_once_after_setup(codex_store, monkeypatch):
