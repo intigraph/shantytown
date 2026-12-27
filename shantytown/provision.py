@@ -1580,7 +1580,19 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                 link.parent.mkdir(parents=True, exist_ok=True)
                 _parent_unchanged(ws, link, parents[link], "skill link")
                 if link.is_symlink():
-                    if link.resolve() == src.resolve():
+                    try:
+                        target = link.resolve(strict=True)
+                    except FileNotFoundError:
+                        # A dangling link can be repaired. Other lookup errors
+                        # must never turn an unreadable link into a mismatch.
+                        target = None
+                    except (OSError, RuntimeError) as exc:
+                        raise ProvisionError(f"skill link target unavailable: {name}") from exc
+                    try:
+                        source = src.resolve(strict=True)
+                    except (OSError, RuntimeError) as exc:
+                        raise ProvisionError(f"canonical skill source unavailable: {name}") from exc
+                    if target == source:
                         continue
                     _parent_unchanged(ws, link, parents[link], "skill link")
                     link.unlink()

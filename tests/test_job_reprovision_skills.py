@@ -5,7 +5,9 @@ source, outside the worktree. The ownership guard resolved them, found the
 target outside, and refused the whole host-wide `st ops provision` while any
 job was live. These tests pin the repair and every guard it must keep.
 """
+import errno
 import json
+import os
 import subprocess
 
 import pytest
@@ -491,6 +493,7 @@ def test_redirect_during_target_comparison_preserves_tracked_link(job, monkeypat
     P.provision(card, root)
     link = ws / '.claude/skills/search'
     link.unlink()
+    (ws / 'untracked').mkdir()
     link.symlink_to(ws / 'untracked')
     owned = ws / 'owned/search'
     owned.parent.mkdir()
@@ -516,3 +519,43 @@ def test_redirect_during_target_comparison_preserves_tracked_link(job, monkeypat
     with pytest.raises(P.ProvisionError, match='parent changed before write: search'):
         P.provision(card, root)
     assert owned.readlink() == P.Path('original')
+
+
+def test_unreadable_skill_target_preserves_link(job, monkeypatch):
+    root, ws, _, card = job
+    P.provision(card, root)
+    link = ws / '.claude/skills/search'
+    link.unlink()
+    link.symlink_to(ws / 'untracked')
+    before = links(ws)
+    real_mkdir = P.Path.mkdir
+    real_readlink = os.readlink
+
+    def readlink(path, *args, **kwargs):
+        if P.Path(os.fsdecode(path)) == link:
+            patch.setattr(os, 'readlink', real_readlink)
+            raise OSError(errno.EIO, 'target read failed')
+        return real_readlink(path, *args, **kwargs)
+
+    def mkdir(self, *args, **kwargs):
+        real_mkdir(self, *args, **kwargs)
+        if self == link.parent:
+            # Leave the ownership probe and the parent lookup undisturbed.
+            patch.setattr(os, 'readlink', readlink)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(P.Path, 'mkdir', mkdir)
+        with pytest.raises(P.ProvisionError, match='skill link target unavailable: search') as error:
+            P.provision(card, root)
+    assert error.value.__cause__.errno == errno.EIO
+    assert links(ws) == before
+
+
+def test_missing_skill_target_is_replaced(job):
+    root, ws, source, card = job
+    P.provision(card, root)
+    link = ws / '.claude/skills/search'
+    link.unlink()
+    link.symlink_to(ws / 'missing')
+    P.provision(card, root)
+    assert link.readlink() == source
