@@ -537,8 +537,8 @@ def test_hold_reaches_the_record_the_prompt_and_the_list(store, monkeypatch, cap
     assert _task(root, "it-2") == cli.OK
     held, plain = sorted(eph.live(root), key=lambda r: r["item"])
     assert held["hold"] is True and "hold" not in plain
-    assert held["hold_source"] == ["manual"]
-    assert plain["hold_source"] == ["review-policy"]
+    assert held["hold_source"] == "manual"
+    assert plain["hold_source"] == "review-policy"
     assert "MERGE HOLD: st sets the hold label" in eph.prompt(held)
     assert "MERGE HOLD" not in eph.prompt(plain)
     assert "requires manual clearance after review" in capsys.readouterr().out
@@ -1259,19 +1259,19 @@ def test_controller_label_configuration_requires_hold_and_at_most_one_extra(tmp_
     assert "forge_hold_labels" in error
     assert not cfg.ephemeral.forge_hold_labels
 
-@pytest.mark.parametrize("details,source", [
+@pytest.mark.parametrize("details,expected_source", [
     (None, "manual"),
     (hold_comment.DEFAULT, "manual"),
     (dict(kind="decision", reason="awaits a decision", until="decision"), "decision"),
 ])
-def test_explicit_hold_cannot_mask_protected_path(ending, details, source):
+def test_explicit_hold_cannot_mask_protected_path(ending, details, expected_source):
     fake, note, rec = ending(listed=HOLD_LIST, files=GUARD_CHANGE, details=details)
     policy = rec["publication"]["hold_policy"]
     assert policy == rec["end_publication"]["hold_policy"]
-    assert policy["sources"] == [source, "protected"] and not policy["review_only"]
+    assert policy["sources"] == [expected_source, "protected"] and not policy["review_only"]
     assert pr_hold.LIST in note and fake.pull["draft"]
     comment = parse_hold(fake.comments[0]["body"])
-    assert comment["kind"] == ("security" if source == "manual" else "decision")
+    assert comment["kind"] == ("security" if expected_source == "manual" else "decision")
     assert rec["publication"]["hold"]["actor"] == "writer"
 
 
@@ -1304,3 +1304,19 @@ def test_task_review_policy_to_queue_once(ending, source, monkeypatch, path, exe
     for _ in range(2):
         assert forge.arm(review_mode=mode, verdict=verdict)[0] == "enqueued"
     assert len(forge.calls) == 1
+
+def test_explicit_repair_still_checks_protected_paths(existing, monkeypatch):
+    monkeypatch.setattr(pr_hold, "branch_reason", lambda *args: "path list unreadable")
+    receipt = pub.publish(existing.rec, existing.head, gh=existing.gh, git=existing.git)
+    assert receipt["hold_policy"]["sources"] == ["manual", "protected"]
+    assert receipt["hold_policy"]["because"] == "path list unreadable"
+    assert parse_hold(existing.forge.comments[0]["body"])["kind"] == "security"
+
+
+def test_protected_publication_takes_over_prior_review_label(reviewed):
+    del reviewed.rec["hold"]
+    reviewed.refuse()
+    reviewed.rec["publication"] = {"pr": 7, "hold": {"set": True, "because": "protected path"}}
+    eph.write(reviewed.root, reviewed.rec)
+    reviewed.approve()
+    assert reviewed.names() == ["hold"] and not reviewed.armed()

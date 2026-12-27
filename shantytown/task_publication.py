@@ -372,8 +372,8 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run, ending_public=None):
     forge = rec.get("forge", "github")
     held = pr_hold.wanted(rec)
     because = ""
-    if branch == f"wt/{name}":
-        # A PR this job opened earlier: a listed file may have come after that.
+    if held or branch == f"wt/{name}":
+        # An explicit repair hold can coincide with a newly protected file.
         because = pr_hold.branch_reason(read, (info.get("base") or {}).get("ref"), head)
     policy = pr_hold.policy(held, rec.get("hold_details"), because)
     held = not policy["review_only"]

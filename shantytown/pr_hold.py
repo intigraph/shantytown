@@ -31,6 +31,12 @@ def wanted(rec):
     return bool(rec) and rec.get("hold") is True
 
 
+def launch_source(explicit, details):
+    if not explicit:
+        return "review-policy"
+    return "decision" if (details or {}).get("kind") == "decision" else "manual"
+
+
 def policy(explicit, details, because):
     """Record independent vetoes. Ordinary review belongs to the merge gate.
 
@@ -39,7 +45,7 @@ def policy(explicit, details, because):
     """
     sources = []
     if explicit:
-        sources.append("decision" if (details or {}).get("kind") == "decision" else "manual")
+        sources.append(launch_source(explicit, details))
     if because:
         sources.append("protected")
     return {"sources": sources, "review_only": not sources,
@@ -215,7 +221,7 @@ def hold_existing(api, repo, number, *, forge="github", details=None, **disarm_o
     except Exception as error:
         return {"set": _state(api, repo, number)[0], "reason": _why(error)}
     held = {}
-    comment = prepare(details, interval)
+    comment = prepare(explanation(details, ""), interval)
     if forge == "github":
         try:
             from .pr_auto_merge import disarm

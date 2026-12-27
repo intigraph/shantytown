@@ -8891,7 +8891,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["hold"] = True
             rec["hold_details"] = getattr(a, "hold_details", hold_comment.DEFAULT)
         if req.job == "task" and not no_pr and not read_only:
-            rec["hold_source"] = pr_hold.policy(pr_hold.wanted(rec), rec.get("hold_details"), "")["sources"] or ["review-policy"]
+            rec["hold_source"] = pr_hold.launch_source(pr_hold.wanted(rec), rec.get("hold_details"))
         # From checkout onwards, never infer that launch had no effects.
         reservation = None
         # An apply edits nothing: the dispatcher reads its own declared checkout.

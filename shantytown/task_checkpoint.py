@@ -897,6 +897,11 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None
                                               forge=rec.get('forge', 'github'))
         if binding['head'] != head or binding['branch'] != branch:
             raise eph.Refused('draft publication read-back UNKNOWN')
+        policy = result.get('hold_policy')
+        if policy and (policy['base'] != info['base'].get('sha')
+                       or policy['base_ref'] != info['base'].get('ref')
+                       or policy['node_id'] != (info.get('node_id') or info.get('id'))):
+            raise eph.Refused('publication hold target changed during read-back')
         if result.get('hold') and rec.get('forge') == 'forgejo':
             result['hold']['draft'] = pr_hold.forgejo_draft(info)
     except Exception as error:
