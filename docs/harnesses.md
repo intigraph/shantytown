@@ -869,8 +869,17 @@ the original card again under that lock and keeps the lock through save and,
 for an immediate switch, delivery or rollback. A second switch for that agent
 must wait before it can regenerate the account home.
 
-Codex configuration writers share a directory lock. When the destination was
-absent, publication creates it without replacing a file that appeared during
+After a deferred switch, the next ordinary launch prepares the account home
+once. It provisions the MCP kit into that home and sends the command composed
+for it. Rebuilding the home from role settings at send time would discard the kit.
+
+Codex configuration writers share a directory lock. A deferred switch holds it
+while rechecking hooks and saving the card. Launch holds it from provisioning
+through command delivery, including the final checks and card save for an
+immediate switch. If the save fails, rollback finishes under the same lock.
+
+When the destination was absent, publication creates it without replacing a
+file that appeared during
 rendering. If the filesystem cannot do this, publication fails. For an existing
 file, the writer checks the previous contents before replacement. An external
 writer that ignores the lock can still change an existing file between the

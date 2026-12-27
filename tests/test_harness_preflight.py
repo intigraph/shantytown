@@ -290,6 +290,21 @@ def live_admin(conversion, monkeypatch):
     return root, reg, switch, panes
 
 
+def assert_home_lock(config, *, held):
+    import fcntl
+    import os
+
+    fd = os.open(config.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        if held:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+
 @pytest.mark.parametrize("failure", ["backup", "save", "concurrent", "prior", "distrust"])
 def test_failed_commit_preserves_workspace_policy(live_admin, monkeypatch, failure, capsys):
     import shutil
@@ -303,6 +318,14 @@ def test_failed_commit_preserves_workspace_policy(live_admin, monkeypatch, failu
     if failure == "prior":
         initial = codex.trust_projects(initial, [before.workspace])
     config.write_text(initial)
+    undo = codex._undo_switch_trust
+
+    def check_undo(*args):
+        # Probe before undo takes its own lock to catch a gap after save.
+        assert_home_lock(config, held=True)
+        undo(*args)
+
+    monkeypatch.setattr(codex, "_undo_switch_trust", check_undo)
 
     def fail(*args):
         if failure in ("concurrent", "distrust"):
@@ -320,6 +343,7 @@ def test_failed_commit_preserves_workspace_policy(live_admin, monkeypatch, failu
         monkeypatch.setattr(FilesRegistry, "set", fail)
     assert switch("codex", "--now") == cli.REFUSED
     assert "fixture commit failed" in capsys.readouterr().err
+    assert_home_lock(config, held=False)
     expected = tomllib.loads(initial)
     if failure in ("concurrent", "distrust"):
         expected["projects"][before.workspace] = {"extra": "keep"}
@@ -510,13 +534,7 @@ action = "drain"
             assert "SHANTY_ACCOUNT=sample" in text
         assert provision.codex_servers_in(selected) == ["sample"]
         cli._check_switch_hooks(harness.get("codex"), selected, role, root)
-        import os
-        fd = os.open(selected.parent, os.O_DIRECTORY | os.O_RDONLY)
-        try:
-            with pytest.raises(BlockingIOError):
-                flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        finally:
-            os.close(fd)
+        assert_home_lock(selected, held=True)
         with (root / "lifecycle-locks/scratch.lock").open("a") as other:
             with pytest.raises(BlockingIOError):
                 flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -534,6 +552,7 @@ action = "drain"
         monkeypatch.setattr(FilesRegistry, "set", change_during_save)
         assert switch("codex", "--now") == cli.OK
         assert not emitted
+    assert_home_lock(selected, held=False)
     assert len(panes.sent) == 1
     pane, command = panes.sent[0]
     assert pane == "original"
