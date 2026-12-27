@@ -1248,11 +1248,26 @@ shell started runs in a session of its own and outlives that, so teardown also
 stops what is left in the job's systemd scope, before it removes the worktree.
 The launch records that scope in `process_scope` while the pane is the only thing
 in it. Once the job has a stored result, teardown sends TERM to every process
-still in that scope except a running report (below) and, after five seconds, KILL.
-The recorded scope is the only selector: never a process name, a directory or an
-environment. Each pass appends a receipt to `scope_stops`, with the pid, executable
+still in that scope except a running report (below) and, after ten seconds, KILL.
+If launch explicitly recorded a missing scope, teardown on Linux checks same-user
+processes for both the exact `SHANTY_AGENT` and the job-specific `TMPDIR`. This
+fallback requires a workspace and excludes jobs running under a separate UID.
+A process in a tmux pane scope is excluded even if it inherited both marks.
+Detached children must also inherit the launch pane ID in `TMUX_PANE` and the
+server socket path and PID in `TMUX`. Launch records all three together because
+different servers can use the same pane number. Teardown spares foreign panes.
+If the identity is missing, conflicting or ambiguous, or the start time is
+unreadable, teardown lists the PID as unknown and skips it for the rest of
+the pass. Teardown pins each target with a pidfd before checking
+ancestry and checks again before signalling. If an ancestor disappears during
+either check, the receipt lists the target as unknown and teardown spares it.
+An unreadable recorded scope never triggers the fallback. Neither executable
+names nor working directories establish ownership. Each pass appends a receipt to `scope_stops`, with the pid, executable
 basename (or `?` if unreadable) and last signal of each process it stopped.
-The receipt excludes arguments and environment variables. Each pass reports
+The receipt excludes arguments and environment variables. It counts survivors
+in `left_count` and unreadable processes in `unknown_count`. The corresponding
+`left` and `unknown` lists each name up to 40 PIDs. Unreadable processes are
+left alone and may include unrelated processes when checking environment marks. Each pass reports
 one of these results:
 
 | `result` | Meaning |
@@ -1261,7 +1276,7 @@ one of these results:
 | `stopped` | the listed processes were stopped and the scope read back empty, except for a report named in `reporter` |
 | `still running` | the pids in `left` survived KILL, or st may not signal them |
 | `not touched` | no stored result, an attended apply that has not finished, or no usable scope record; `reason` says which |
-| `unknown` | the scope could not be read, or a report runs in it that cannot be recognised; `reason` says which |
+| `unknown` | a process or scope could not be read, or a report runs in it that cannot be recognised; `reason` says which |
 
 A job reports from inside that same scope: after the result is stored, the report
 still writes the evidence, the item comment and the event, and frees the lane and

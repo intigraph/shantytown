@@ -9,12 +9,14 @@ needs no systemd and covers what must never select a target.
 import errno
 import functools
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -452,8 +454,11 @@ def test_only_a_recorded_private_scope_is_ever_read_or_signalled(monkeypatch, en
     assert receipt["result"] == "not touched" and receipt["reason"]
 
 
-def _fake_scope(monkeypatch, pids):
+def _fake_scope(monkeypatch, pids, *, fake_pin=True):
+    if fake_pin:
+        monkeypatch.setattr(job_scope, "_pin", lambda pid: nullcontext(-1))
     monkeypatch.setattr(job_scope, "_left", lambda path: list(pids))
+    monkeypatch.setattr(job_scope, "_protected", lambda *args: False)
     for name in ("SETTLE_S", "TERM_WAIT_S", "KILL_WAIT_S"):
         monkeypatch.setattr(job_scope, name, 0.1)
     return {"state": eph.ENDING, "result": {"verdict": "done"},
@@ -462,8 +467,11 @@ def _fake_scope(monkeypatch, pids):
 
 def test_a_process_that_survives_is_reported_and_not_called_stopped(monkeypatch):
     rec = _fake_scope(monkeypatch, [4242])
-    monkeypatch.setattr(job_scope, "_signal", lambda pid, path, sig: False)
+    monkeypatch.setattr(job_scope, "started", lambda pid: "1")
+    monkeypatch.setattr(job_scope, "_describe", lambda pid: "sleep")
+    monkeypatch.setattr(job_scope, "_signal", lambda *args: False)
     receipt = job_scope.stop_left_over(rec)
+    assert receipt["left_count"] == 1
     assert (receipt["result"], receipt["left"], receipt["count"]) == ("still running", [4242], 0)
 
 
@@ -627,3 +635,276 @@ def test_scope_read_and_stat_both_fail(monkeypatch, code, expected):
         "state": eph.ENDING, "result": {"verdict": "done"},
         "process_scope": {"scope": GOOD, "cgroup": _path(GOOD)}})
     assert calls and receipt["result"] == expected
+
+
+def test_unreadable_process_is_named_and_spared(monkeypatch):
+    rec = _fake_scope(monkeypatch, [4242])
+    monkeypatch.setattr(job_scope, "started", lambda pid: "")
+    monkeypatch.setattr(job_scope, "_signal", lambda *args: pytest.fail("signalled"))
+    receipt = job_scope.stop_left_over(rec)
+    assert receipt["result"] == "unknown"
+    assert receipt["unknown"] == [4242] and receipt["unknown_count"] == 1
+
+
+def test_transient_unreadable_identity_is_never_retried(monkeypatch):
+    rec = _fake_scope(monkeypatch, [4242])
+    reads = iter(["1", "", "1"])
+    sent = []
+    monkeypatch.setattr(job_scope, "started", lambda pid: next(reads, "1"))
+    monkeypatch.setattr(job_scope, "_describe", lambda pid: "helper")
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: _path(GOOD))
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda fd, sig: sent.append(sig), raising=False)
+    receipt = job_scope.stop_left_over(rec)
+    assert sent == []
+    assert list(reads) == ["1"]
+    assert receipt["result"] == "unknown"
+    assert receipt["unknown"] == [4242] and receipt["unknown_count"] == 1
+
+
+@pytest.fixture(params=["fixture", "tmux"])
+def pane_servers(request, monkeypatch, tmp_path):
+    if request.param == "fixture":
+        return [("123", "/tmp/origin"), ("456", "/tmp/other")]
+    if not shutil.which("tmux"):
+        pytest.skip("requires tmux")
+    from shantytown.tmux import Tmux
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR"):
+        monkeypatch.delenv(key, raising=False)
+    servers = []
+    for _ in range(2):
+        socket = f"test-{uuid.uuid4().hex}"
+        cmd = ["tmux", "-L", socket]
+        subprocess.run([*cmd, "-f", "/dev/null", "new-session", "-d", "-s", "test",
+                        "sleep 60"], check=True, timeout=5)
+        request.addfinalizer(lambda cmd=cmd: subprocess.run([*cmd, "kill-server"], timeout=5))
+        shell, pane, pid, path = Tmux(socket).pane_identity("test")
+        assert pane == "%0"
+        env = Path(f"/proc/{shell}/environ").read_bytes().split(b"\0")
+        assert b"TMUX_PANE=%0" in env and os.fsencode(f"TMUX={path},{pid},0") in env
+        servers.append((pid, path))
+    assert servers[0][0] != servers[1][0] and servers[0][1] != servers[1][1]
+    return servers
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+def test_detached_server_and_grandchild_without_scope(tmp_path, pane_servers):
+    (pid, path), (other_pid, other_path) = pane_servers
+    rec = _rec(tmp_path, workspace=str(tmp_path / "checkout"), state=eph.ENDING,
+               process_scope={"scope": None, "reason": "no private scope", "pane_id": "%0",
+                              "socket_path": path, "server_pid": pid},
+               result={"verdict": "done", "summary": "saved", "at": 1.0})
+    env = dict(os.environ, SHANTY_AGENT=rec["name"], TMPDIR=str(eph.job_tmpdir(rec)),
+               TMUX_PANE="%0", TMUX=f"{path},{pid},0")
+    program = """
+import http.server, subprocess, sys
+with http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler) as server:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                             start_new_session=True)
+    print(child.pid, flush=True)
+    server.serve_forever()
+"""
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                             env=dict(env, SHANTY_AGENT=rec["name"] + "2"))
+    foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                               env=dict(env, TMUX_PANE="%99"))
+    twin = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                            env=dict(env, TMUX=f"{other_path},{other_pid},0"))
+    server = subprocess.Popen([sys.executable, "-c", program], env=env, start_new_session=True,
+                              stdout=subprocess.PIPE, text=True)
+    child = None
+    try:
+        child = int(server.stdout.readline())
+        assert os.getsid(child) == child and os.getsid(server.pid) == server.pid
+        # Teardown runs beside the job, so its own descendant exclusion stays real.
+        subprocess.run([sys.executable, "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+from shantytown import ephemeral as eph, panemem, job_scope
+from pathlib import Path
+root, name, parent, *pids = sys.argv[2:]
+# Restrict discovery to the fixture and catch any foreign signal before delivery.
+class FixturePath(type(Path())):
+    def iterdir(self):
+        assert self == Path("/proc")
+        return (self / pid for pid in pids)
+
+job_scope.Path = FixturePath
+panemem._cgroup_path_of_pid = lambda pid: "/user.slice"
+send = job_scope._signal
+def guarded(pid, *args):
+    assert str(pid) in pids[:2], f"foreign signal to {pid}"
+    return send(pid, *args)
+job_scope._signal = guarded
+eph.JOB_TMP_PARENT = Path(parent)
+eph._stop_left_over(root, name, eph.read(root, name))
+""", SOURCE, str(tmp_path), rec["name"], str(eph.JOB_TMP_PARENT),
+            str(server.pid), str(child), str(twin.pid), str(foreign.pid), str(other.pid)],
+            check=True, timeout=30)
+        after = eph.read(tmp_path, rec["name"])
+        assert after["result"] == rec["result"]
+        receipt, = after["scope_stops"]
+        assert {p["pid"] for p in receipt["processes"]} == {server.pid, child}, receipt
+        assert server.wait(timeout=3) == -signal.SIGTERM and not _alive(child)
+        assert other.poll() is None and foreign.poll() is None and twin.poll() is None
+    finally:
+        if child and _alive(child):
+            os.kill(child, signal.SIGKILL)
+        for proc in (server, other, foreign, twin):
+            proc.kill()
+            proc.wait()
+        server.stdout.close()
+
+
+def test_kill_requires_ten_seconds_after_term(monkeypatch):
+    assert job_scope.TERM_WAIT_S == 10
+    rec = _fake_scope(monkeypatch, [4242])
+    monkeypatch.setattr(job_scope, "TERM_WAIT_S", 10)
+    monkeypatch.setattr(job_scope, "started", lambda pid: "1")
+    monkeypatch.setattr(job_scope, "_describe", lambda pid: "sleep")
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda seconds: setattr(clock, "now", clock.now + seconds)
+    monkeypatch.setattr(job_scope, "time", SimpleNamespace(time=time.time, monotonic=clock.monotonic,
+                                                         sleep=clock.sleep))
+    sent = []
+
+    def send(pid, path, sig, start, fd, protected):
+        sent.append((sig, clock.now))
+        return True
+
+    monkeypatch.setattr(job_scope, "_signal", send)
+    job_scope.stop_left_over(rec)
+    assert [sig for sig, _ in sent] == [signal.SIGTERM, signal.SIGKILL]
+    assert sent[1][1] - sent[0][1] >= 10
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+def test_reused_pid_in_same_scope_does_not_inherit_kill(monkeypatch):
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: _path(GOOD))
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda *args: pytest.fail("signalled"))
+    assert not job_scope._signal(os.getpid(), _path(GOOD), signal.SIGKILL, "old", -1, set())
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfds")
+def test_active_report_excluded_from_scope(tmp_path, held, monkeypatch):
+    rec, process = held
+    rec.update(process_scope={"scope": GOOD, "cgroup": _path(GOOD)})
+    monkeypatch.setattr(job_scope, "_left", lambda path: [process.pid])
+    # The fixture is also our child. Exercise report protection on its own.
+    protected = job_scope._protected
+    monkeypatch.setattr(job_scope, "_protected",
+                        lambda pid, spared: protected(pid, spared - {os.getpid()}))
+    monkeypatch.setattr(job_scope, "_signal", lambda *args: pytest.fail("signalled reporter"))
+    eph._stop_left_over(tmp_path, rec["name"], rec)
+    after = eph.read(tmp_path, rec["name"])
+    assert after["result"] == rec["result"]
+    assert after["scope_stops"][0]["reporter"]["pid"] == process.pid
+    assert process.poll() is None
+
+
+@pytest.mark.parametrize("race", ["reuse", "lost_parent", "late_protection"])
+def test_protection_is_checked_under_pin(monkeypatch, race):
+    protected = job_scope._protected
+    rec = _fake_scope(monkeypatch, [4242], fake_pin=False)
+    monkeypatch.setattr(job_scope, "SETTLE_S", 0)
+    started = []
+    pinned = []
+    checks = []
+    sent = []
+
+    def stat(path):
+        if path == "/proc/77/stat":
+            raise FileNotFoundError("parent gone")
+        assert path == "/proc/4242/stat"
+        if race == "lost_parent":
+            return b"4242 (helper) S 77"
+        # A reporter child replaces the listed process before its first start
+        # read, or its protected parent becomes visible at the final check.
+        if pinned and (race == "reuse" or started):
+            checks.append(path)
+            return b"4242 (helper) S 101"
+        return b"4242 (helper) S 1"
+
+    monkeypatch.setattr(job_scope, "_protected", protected)
+    monkeypatch.setattr(job_scope, "Path", lambda path: SimpleNamespace(read_bytes=lambda: stat(path)))
+    monkeypatch.setattr(job_scope, "os", SimpleNamespace(
+        getpid=lambda: 100, pidfd_open=lambda pid: pinned.append(pid) or 17,
+        close=lambda fd: pinned.pop()))
+    monkeypatch.setattr(job_scope, "started", lambda pid: started.append(pid) or "replacement")
+    monkeypatch.setattr(job_scope, "_describe", lambda pid: "helper")
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: _path(GOOD))
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda *args: sent.append(args),
+                        raising=False)
+    receipt = job_scope.stop_left_over(rec, reporter=lambda: {"pid": 101})
+    assert not sent and not pinned
+    if race == "lost_parent":
+        assert receipt["result"] == "unknown" and receipt["unknown"] == [4242]
+    else:
+        assert checks and receipt["count"] == 0
+
+
+@pytest.mark.parametrize("foreign", ["scope", "pane", "neither"])
+def test_matching_marks_do_not_claim_an_independent_pane(monkeypatch, tmp_path, foreign):
+    proc = tmp_path / "4242"
+    proc.mkdir()
+    marks = job_scope._Marks(b"SHANTY_AGENT=test", b"TMPDIR=/job", "%42", "123", "/tmp/a,b")
+    env = [marks.agent, marks.tmpdir, b"TMUX=/tmp/a,b,123,2"]
+    env.append(b"TMUX_PANE=%99" if foreign == "pane" else b"TMUX_PANE=%42")
+    (proc / "environ").write_bytes(b"\0".join(env))
+    monkeypatch.setattr(job_scope, "Path", lambda path: proc)
+    group = _path(GOOD) if foreign == "scope" else "/user.slice"
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: group)
+    assert job_scope._marked(4242, marks) is (foreign == "neither")
+
+
+@pytest.mark.parametrize("output, expected", [
+    ("7 %42 123 /tmp/a b\n", "%42"), ("7 %42\n", None),
+    ("7 %42 123 /tmp/a\n8 %99 123 /tmp/a\n", None),
+])
+def test_launch_records_only_an_unambiguous_pane(tmp_path, monkeypatch, output, expected):
+    from shantytown.tmux import Tmux
+
+    rec = _rec(tmp_path)
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(job_scope, "observe", lambda pid: {"scope": None})
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(
+        returncode=0, stdout=output))
+    cli._record_job_scope(SimpleNamespace(root=tmp_path), SimpleNamespace(name=rec["name"]),
+                          Tmux(), "s")
+    entry = eph.read(tmp_path, rec["name"])["process_scope"]
+    assert entry["scope"] is None and entry.get("pane_id") == expected
+    assert entry.get("server_pid") == ("123" if expected else None)
+    assert entry.get("socket_path") == ("/tmp/a b" if expected else None)
+
+
+@pytest.mark.parametrize("changes, identity", [
+    ({"pane_id": None}, b"TMUX_PANE=%0\0TMUX=/a,123,0"),
+    ({"server_pid": None}, b"TMUX_PANE=%0\0TMUX=/a,123,0"),
+    ({"socket_path": None}, b"TMUX_PANE=%0\0TMUX=/a,123,0"),
+    ({}, b""),
+    ({}, b"TMUX_PANE=%0"),
+    ({}, b"TMUX=/a,123,0"),
+    ({}, b"TMUX_PANE=%0\0TMUX=/a,456,0"),
+    ({}, b"TMUX_PANE=%0\0TMUX=/b,123,0"),
+    ({}, b"TMUX_PANE=%0\0TMUX=/a,123,0\0TMUX=/b,456,0"),
+    ({}, b"TMUX_PANE=%0\0TMUX_PANE=%1\0TMUX=/a,123,0"),
+    ({}, b"TMUX_PANE=bad\0TMUX=/a,123,0"),
+    ({}, b"TMUX_PANE=%0\0TMUX=/a,123"),
+])
+def test_ambiguous_pane_is_named_and_spared(tmp_path, monkeypatch, changes, identity):
+    entry = {"scope": None, "pane_id": "%0", "server_pid": "123", "socket_path": "/a"}
+    rec = _rec(tmp_path, workspace=str(tmp_path / "checkout"), state=eph.ENDING,
+               process_scope=entry | changes, result={"verdict": "done"})
+    proc = tmp_path / "4242"
+    proc.mkdir()
+    env = [b"SHANTY_AGENT=" + rec["name"].encode(), b"TMPDIR=" + os.fsencode(eph.job_tmpdir(rec)),
+           identity]
+    (proc / "environ").write_bytes(b"\0".join(env))
+    monkeypatch.setattr(job_scope, "Path", lambda path: tmp_path if path == "/proc" else proc)
+    monkeypatch.setattr(panemem, "_cgroup_path_of_pid", lambda pid: "/user.slice")
+    monkeypatch.setattr(job_scope, "_pin", lambda pid: pytest.fail("selected ambiguous target"))
+    receipt = job_scope.stop_left_over(rec)
+    assert receipt["result"] == "unknown" and receipt["unknown"] == [4242]
+    assert receipt["unknown_count"] == 1 and receipt["count"] == 0

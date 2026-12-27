@@ -13190,12 +13190,17 @@ def _record_job_scope(a, card, panes, session) -> None:
     """Name the job's own scope in its ledger while only the pane is in it.
 
     Teardown stops what the job left running there. A miss never refuses a
-    launch: that job's leftovers are then not touched, and its record says why."""
+    launch. Its record explains why cleanup needs the job environment marks."""
     from . import ephemeral as eph, job_scope
     if not eph.is_ephemeral_name(card.name) or sys.platform == "darwin":
         return
     try:
-        entry = job_scope.observe(panes.pane_pid(session))
+        if hasattr(panes, "pane_identity"):
+            pid, pane_id, server_pid, socket_path = panes.pane_identity(session)
+            entry = dict(job_scope.observe(pid), pane_id=pane_id,
+                         server_pid=server_pid, socket_path=socket_path)
+        else:
+            entry = job_scope.observe(panes.pane_pid(session))
     except (AttributeError, OSError, RuntimeError, ValueError) as error:
         entry = {"scope": None, "reason": type(error).__name__}
     # Reopening a lock already held by the launcher waits on our own descriptor.
